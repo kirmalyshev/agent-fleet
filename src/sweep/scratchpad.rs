@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::{Phrase, PrHead, Prober, Report};
+use super::{Keep, Phrase, PrHead, Prober, Report};
 
 const LEFTOVER_IDLE: Duration = super::DAILY;
 
@@ -49,10 +49,10 @@ impl Found {
 }
 
 /// `Err` is a keep: something in `dir` could not be read, or is a repository `judge` cannot see.
-pub(super) fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
-    let unproven = |p: &Path, e: std::io::Error| (p.to_path_buf(), format!("unproven: {e}"));
+pub(super) fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, Keep)> {
+    let unproven = |p: &Path, e: std::io::Error| (p.to_path_buf(), Keep::unproven(e));
     if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
-        return Err((dir.to_path_buf(), "unproven: a bare repository".into()));
+        return Err((dir.to_path_buf(), Keep::unproven("a bare repository")));
     }
     // The directory's own mtime too: a file moved in keeps its old one.
     let own = std::fs::symlink_metadata(dir).map_err(|e| unproven(dir, e))?;
@@ -79,7 +79,7 @@ pub(super) fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)>
             } else {
                 return Err((
                     dir.to_path_buf(),
-                    "unproven: its .git is no clone's and no worktree's".into(),
+                    Keep::unproven("its .git is no clone's and no worktree's"),
                 ));
             }
         } else if meta.is_dir() {
@@ -103,7 +103,7 @@ fn submodule_of_walked(dir: &Path, top: &Path) -> bool {
 
 /// Why a clone among `others` outside `pad` keeps it: it borrows objects from inside it, or
 /// what it borrows cannot be read.
-pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> Option<String> {
+pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> Option<Keep> {
     others
         .iter()
         .filter(|c| !c.starts_with(pad))
@@ -111,7 +111,7 @@ pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> Option<String> {
             Ok(from) => from
                 .iter()
                 .any(|a| a.starts_with(pad))
-                .then(|| "another clone borrows its objects".to_string()),
+                .then(|| Keep::plain(super::LENDS)),
             Err(why) => Some(why),
         })
 }
@@ -121,7 +121,7 @@ pub(super) async fn prove(
     pad: &Path,
     found: &Found,
     pr_head: PrHead,
-) -> Result<(), (PathBuf, String)> {
+) -> Result<(), (PathBuf, Keep)> {
     for c in &found.clones {
         super::judge_clone(c, Some(pad), pr_head)
             .await
@@ -151,24 +151,24 @@ pub(super) fn in_progress(gitdir: &Path) -> bool {
 }
 
 /// `judge_clone`'s counterpart for a linked worktree: the HEAD that may go.
-async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, String> {
+async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
     // Before the scratch-merge shortcut: a stopped bisect reads clean and detached.
     let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
     if gitdir.is_some_and(|g| in_progress(&g)) {
-        return Err(Phrase::Rebase.to_string());
+        return Err(Keep::work(Phrase::Rebase.text()));
     }
-    super::only_build_output_ignored(tree).await?;
-    let head = super::git(tree, &["rev-parse", "HEAD"])
+    super::only_build_output_ignored(tree, Phrase::Dirty).await?;
+    let head = super::ask(tree, &["rev-parse", "HEAD"])
         .await?
         .trim()
         .to_string();
     // Its own reflog goes with it: a commit only that holds would be lost.
-    let log = super::git(tree, &["reflog", "show", "--format=%H", "HEAD"]).await?;
+    let log = super::ask(tree, &["reflog", "show", "--format=%H", "HEAD"]).await?;
     let mut args = vec!["rev-list", "--no-merges", "--count"];
     args.extend(log.split_whitespace());
     args.extend(["--not", "--remotes", "--all"]);
-    if !log.trim().is_empty() && super::git(tree, &args).await?.trim() != "0" {
-        return Err(Phrase::Reflog.to_string());
+    if !log.trim().is_empty() && super::ask(tree, &args).await?.trim() != "0" {
+        return Err(Keep::work(Phrase::Reflog.text()));
     }
     if super::scratch_merge(tree).await? {
         return Ok(head);
@@ -181,7 +181,7 @@ pub(super) async fn remove_trees(
     trees: &[PathBuf],
     pr_head: PrHead,
     rep: &mut Report,
-) -> Result<(), (PathBuf, String)> {
+) -> Result<(), (PathBuf, Keep)> {
     for t in trees {
         let size = super::measured_size(t).await;
         let gone = match judge_scratch_tree(t, pr_head).await {
@@ -189,7 +189,7 @@ pub(super) async fn remove_trees(
             Err(e) => Err(e),
         };
         if let Err(e) = gone {
-            return Err((t.clone(), format!("remove failed: {e}")));
+            return Err((t.clone(), e.remove_failed()));
         }
         rep.freed += size;
         rep.removed
@@ -249,20 +249,20 @@ pub async fn sweep_scratchpads(
             continue;
         }
         let bytes = super::measured_size(&pad).await;
-        let keep = |rep: &mut Report, at: &Path, why: String| {
-            rep.kept.push((at.display().to_string(), bytes, why));
+        let keep = |rep: &mut Report, at: &Path, why: Keep| {
+            rep.keep(at.display().to_string(), bytes, why);
         };
         if kept_by_name(&pad) {
-            keep(rep, &pad, Phrase::KeptByName.to_string());
+            keep(rep, &pad, Keep::quiet(Phrase::KeptByName.text()));
             continue;
         }
         match &live {
             Err(e) => {
-                keep(rep, &pad, format!("unproven: {e}"));
+                keep(rep, &pad, Keep::unproven(e));
                 continue;
             }
             Ok(l) if l.contains(&id) => {
-                keep(rep, &pad, Phrase::SessionLive.to_string());
+                keep(rep, &pad, Keep::quiet(Phrase::SessionLive.text()));
                 continue;
             }
             Ok(_) => {}
@@ -273,11 +273,11 @@ pub async fn sweep_scratchpads(
         }
         match probe(&pad).await {
             Err(e) => {
-                keep(rep, &pad, format!("unproven: {e}"));
+                keep(rep, &pad, Keep::unproven(e));
                 continue;
             }
             Ok(p) if !p.holders.is_empty() => {
-                keep(rep, &pad, "in use".into());
+                keep(rep, &pad, Keep::plain("in use"));
                 continue;
             }
             Ok(_) => {}
@@ -297,7 +297,7 @@ pub async fn sweep_scratchpads(
             _ => false,
         };
         if !still || prove(&pad, &again, pr_head).await.is_err() {
-            keep(rep, &pad, "changed since the proof".into());
+            keep(rep, &pad, Keep::plain("changed since the proof"));
             continue;
         }
         // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
@@ -319,11 +319,8 @@ pub async fn sweep_scratchpads(
         }
         let left = super::measured_size(&pad).await;
         if left > 0 {
-            rep.kept.push((
-                pad.display().to_string(),
-                left,
-                Phrase::FreshLeftovers.to_string(),
-            ));
+            let why = Keep::quiet(Phrase::FreshLeftovers.text());
+            rep.keep(pad.display().to_string(), left, why);
         }
     }
 }
@@ -495,7 +492,10 @@ pub(super) mod tests {
                 Phrase::Unpushed
             };
             assert_eq!(rep.kept[0].2, why.text(), "{rep:?}");
-            assert!(super::super::unique_work_keep(&rep.kept[0].2), "{rep:?}");
+            assert!(
+                rep.kept[0].2.class() == super::super::Class::Work,
+                "{rep:?}"
+            );
         }
     }
 
@@ -838,7 +838,10 @@ pub(super) mod tests {
                 Phrase::Unpushed
             };
             assert_eq!(rep.kept[0].2, format!("submodule s: {}", why.text()));
-            assert!(super::super::unique_work_keep(&rep.kept[0].2), "{rep:?}");
+            assert!(
+                rep.kept[0].2.class() == super::super::Class::Work,
+                "{rep:?}"
+            );
         }
     }
 

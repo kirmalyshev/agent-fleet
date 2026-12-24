@@ -1,0 +1,217 @@
+//! Why a sweep keeps something, as a value: who hears of it (`Class`), the reason its dedupe key
+//! and its `sweep.kept` code name, and the text. Whoever finds the reason says its class, so a
+//! new reason cannot land in one by its wording. Only what a retire refuses arrives as text
+//! (`Keep::refused`).
+
+use super::Phrase;
+
+/// What `select_told` does with a keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Expected state rather than news: a live agent holds it, time alone will take it, or a
+    /// person keeps it. Nobody can act on it, so it is never told.
+    Quiet,
+    /// An unreadable path inside: the one keep a person can act on, so it becomes an ask.
+    Unreadable,
+    /// The sweep itself is broken (its configuration, a repo's clean, a cache prune, a
+    /// filesystem that cannot be read). It has no size, so the floor must not silence it.
+    Problem,
+    /// Work that may exist nowhere else: uncommitted or unpushed changes, a stopped rebase or
+    /// bisect, commits no branch or merged PR protects. News however small the tree is.
+    Work,
+    /// Bytes that stay: told only over `KEPT_TELL_FLOOR`.
+    Plain,
+}
+
+/// One reason something was kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keep {
+    class: Class,
+    text: String,
+    /// The part that names the episode when the text also carries evidence: the pid that happened
+    /// to hold it, a command's stderr. `None`: the text itself.
+    stable: Option<Box<str>>,
+    /// `stable` once a removal failed on it.
+    failed: Option<Box<str>>,
+    /// For `Unreadable`: the proof itself, without what is written around it. One path is one ask
+    /// however the sweep reached it.
+    unreadable: Option<Box<str>>,
+}
+
+impl Keep {
+    pub fn new(class: Class, text: impl Into<String>) -> Self {
+        Keep {
+            class,
+            text: text.into(),
+            stable: None,
+            failed: None,
+            unreadable: None,
+        }
+    }
+
+    pub fn quiet(text: impl Into<String>) -> Self {
+        Self::new(Class::Quiet, text)
+    }
+
+    pub fn problem(text: impl Into<String>) -> Self {
+        Self::new(Class::Problem, text)
+    }
+
+    pub fn work(text: impl Into<String>) -> Self {
+        Self::new(Class::Work, text)
+    }
+
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self::new(Class::Plain, text)
+    }
+
+    /// A command failed, as `<what and how>: <its output>`. The output is evidence.
+    pub fn output(text: String) -> Self {
+        let head = text.split_once(": ").map(|(head, _)| head.into());
+        Keep {
+            stable: head,
+            ..Self::problem(text)
+        }
+    }
+
+    /// Something could not be read or proven, so it stays.
+    pub fn unproven(why: impl std::fmt::Display) -> Self {
+        Self::plain(format!("unproven: {why}"))
+    }
+
+    pub fn in_use_by(pid: u32, name: &str) -> Self {
+        Self::plain(format!("in use by pid {pid}{name}")).stable("in use by pid")
+    }
+
+    pub fn leaked(pids: &[u32]) -> Self {
+        let text = format!("in use; leaked pids {pids:?} not stopped (host log says why)");
+        Self::plain(text).stable("in use; leaked pids not stopped")
+    }
+
+    pub fn no_idle_shell(pid: u32, what: &str) -> Self {
+        let held = |pid: &str| format!("pid {pid} ({what}) in it is no idle shell");
+        Self::plain(held(&pid.to_string())).stable(held("<pid>"))
+    }
+
+    pub fn pr_lookup_failed(error: &str) -> Self {
+        let stable = format!("{}; PR lookup failed", Phrase::Unpushed);
+        Self::work(format!("{stable}: {error}")).stable(stable)
+    }
+
+    pub fn prs_unreadable(error: &str) -> Self {
+        let stable = Phrase::PrsUnreadable.text();
+        Self::work(format!("{stable}: {error}")).stable(stable)
+    }
+
+    /// `git <args>` failed; its stderr is evidence once a removal failed on it.
+    pub fn git(args: &[&str], error: String) -> Self {
+        let head = format!("git {}", args.join(" "));
+        Keep {
+            failed: error.starts_with(&head).then(|| head.into()),
+            ..Self::plain(error)
+        }
+    }
+
+    /// What `retire` says keeps a tree: prose for the person who asked for the retire, so its
+    /// class is read from the phrases it shares with the sweep.
+    pub fn refused(why: impl Into<String>) -> Self {
+        let text = why.into();
+        if let Some(at) = text.find(Phrase::Unreadable.text()) {
+            return Keep {
+                unreadable: Some(text[at..].into()),
+                ..Self::new(Class::Unreadable, text)
+            };
+        }
+        let work = [
+            Phrase::Uncommitted,
+            Phrase::Unpushed,
+            Phrase::Reflog,
+            Phrase::CannotPatch,
+            Phrase::NoBranch,
+            Phrase::NoRemote,
+        ];
+        if work.iter().any(|p| text.contains(p.text())) {
+            Self::work(text)
+        } else {
+            Self::plain(text)
+        }
+    }
+
+    /// The same reason with `stable` naming the episode.
+    pub fn stable(mut self, stable: impl Into<Box<str>>) -> Self {
+        self.stable = Some(stable.into());
+        self
+    }
+
+    /// The same reason found inside something, or by a step that `prefix` names.
+    pub fn within(self, prefix: &str) -> Self {
+        Keep {
+            // What is expected of the thing itself is news of a step that failed on it.
+            class: match self.class {
+                Class::Quiet => Class::Plain,
+                class => class,
+            },
+            text: format!("{prefix}{}", self.text),
+            stable: None,
+            failed: None,
+            ..self
+        }
+    }
+
+    /// The same reason, met while the thing was being removed.
+    pub fn remove_failed(self) -> Self {
+        const FAILED: &str = "remove failed: ";
+        let stable = self.failed.as_ref();
+        let stable = stable.map(|head| format!("{FAILED}{head}").into());
+        Keep {
+            stable,
+            ..self.within(FAILED)
+        }
+    }
+
+    /// The same reason, its work written out to `notes` first.
+    pub fn saved_in(self, notes: &str) -> Self {
+        Keep {
+            stable: Some(self.reason().into()),
+            text: format!("{}; its work is in {notes}", self.text),
+            ..self
+        }
+    }
+
+    pub fn class(&self) -> Class {
+        self.class
+    }
+
+    /// The reason without the evidence around it, which is no new episode.
+    pub fn reason(&self) -> &str {
+        self.stable.as_deref().unwrap_or(&self.text)
+    }
+
+    /// What the dedupe key names.
+    pub fn episode(&self) -> &str {
+        self.unreadable.as_deref().unwrap_or(self.reason())
+    }
+}
+
+impl std::fmt::Display for Keep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// A test reads the text as a string.
+#[cfg(test)]
+impl std::ops::Deref for Keep {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+#[cfg(test)]
+impl<T: AsRef<str> + ?Sized> PartialEq<T> for Keep {
+    fn eq(&self, other: &T) -> bool {
+        self.text == other.as_ref()
+    }
+}

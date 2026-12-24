@@ -13,6 +13,7 @@ the others ask it and do not write it again. The file list is the
 | Spawns and handoffs | a request and its one answer, the trees it names | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next` |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
 | Processes | what may be stopped | `proof.rs` |
+| Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only what a retire refused is classed by its text (`Keep::refused`) | `sweep::Keep`, `sweep::select_told` |
 
 ## One word, several meanings
 
@@ -23,6 +24,7 @@ Name the meaning when the context does not.
 | gone | an agent down for 10 min (`GONE_AFTER`: tells, the merge gate); down for 1 h (`Life::Gone`); a tree missing from disk (`Tree::Gone`); a review nobody can post any more (`ReviewState::Gone`) |
 | session | the multiplexer's session, in an agent id; one `agent.up` (`Agent.session`); the program's own conversation (`context_session`) |
 | claim | a spawn that holds a tree until its agent is up; a `tree.claim` event, which proves nothing; a retire's hold on the tree it removes; taking a task |
+| keep | a tree or file the sweep leaves, and why (`sweep::Keep`); a person's `keep` file or directory; `agent-fleet keep`, which spares a process |
 | hold, holder | a lead's CHANGES; who has a lock; an agent, or a process, in a tree |
 | knows an agent | `State::knows_agent` is false while the agent boots; `worktree::knows` is true |
 | implementer, author | the implementer is the worker whose READY bound the PR; a PR a lead wrote has an author and no implementer |
