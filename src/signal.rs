@@ -80,16 +80,11 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
     ))
 }
 
-/// The event id in a doorbell typed as a prompt (`[agent-fleet a→b] … (event ID; ack: …)`), or
-/// nothing for any other prompt: the prompt text itself never leaves the machine.
+/// The event id in a doorbell typed as a prompt, or nothing for any other prompt: the prompt
+/// text itself never leaves the machine.
 fn doorbell_id(prompt: &str) -> String {
-    let Some(rest) = prompt.trim_start().strip_prefix("[agent-fleet ") else {
-        return String::new();
-    };
-    rest.rsplit_once("(event ")
-        .and_then(|(_, t)| t.split([';', ')']).next())
+    crate::host::doorbell_id(prompt)
         .unwrap_or_default()
-        .trim()
         .to_string()
 }
 
@@ -1097,6 +1092,10 @@ mod tests {
         assert_eq!(
             d("[agent-fleet a→b] DECIDE r#1: do it (event 01ABC; ack: agent-fleet read)")
                 .as_deref(),
+            Some("01ABC")
+        );
+        assert_eq!(
+            d("[fleet a→b] DECIDE r#1: do it (ack 01ABC)").as_deref(),
             Some("01ABC")
         );
         assert_eq!(d("my own secret prompt (event 01ABC)"), None);
