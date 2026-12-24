@@ -18,7 +18,6 @@ use rustix::fs::{FlockOperation, flock};
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use crate::client::Held;
@@ -92,26 +91,9 @@ pub enum Outcome {
     Refused(Keep),
 }
 
-/// Pinned so repo config cannot run code while a retire reads: no fsmonitor command, no
-/// pager, no external diff. The worktree is the retiring agent's — its config is not trusted.
+/// The worktree is the retiring agent's: its config runs nothing while a retire reads.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        // Reads take no optional lock (an index refresh), as the sweep's do.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
+    let out = crate::git::untrusted(dir, args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -120,14 +102,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// `git` with `input` on its stdin. It fetches nothing a partial clone lacks.
 fn git_fed(dir: &Path, args: &[&str], input: &str) -> Option<String> {
     use std::io::Write;
-    let mut child = Command::new("git")
-        .args(["-c", "core.fsmonitor=false", "-C"])
-        .arg(dir)
-        .args(args)
+    let mut child = crate::git::untrusted(dir, args)
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -147,19 +123,7 @@ fn git_fed(dir: &Path, args: &[&str], input: &str) -> Option<String> {
 }
 
 fn git_bytes(dir: &Path, args: &[&str], index: Option<&Path>) -> Option<Vec<u8>> {
-    let mut c = Command::new("git");
-    c.args([
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-    ])
-    .arg("-C")
-    .arg(dir)
-    .args(args)
-    .env_remove("GIT_DIR")
-    .env_remove("GIT_WORK_TREE")
-    .env_remove("GIT_INDEX_FILE");
+    let mut c = crate::git::untrusted(dir, args);
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
@@ -169,27 +133,9 @@ fn git_bytes(dir: &Path, args: &[&str], index: Option<&Path>) -> Option<Vec<u8>>
 
 /// `git status` pinned so config cannot hide work: untracked files shown, submodules not ignored.
 fn status(wt: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "status.showUntrackedFiles=normal",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-C",
-        ])
-        .arg(wt)
-        .args(["status", "--porcelain", "--ignore-submodules=none"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let shown = ["-c", "status.showUntrackedFiles=normal"];
+    let args = ["status", "--porcelain", "--ignore-submodules=none"];
+    git(wt, &[&shown[..], &args].concat())
 }
 
 fn is_gitlink(wt: &Path, p: &str) -> bool {
@@ -239,14 +185,8 @@ fn head_advertised(inner: &Path) -> bool {
         .unwrap_or_default()
         .lines()
         .any(|r| {
-            let mut c = Command::new("git");
-            c.args(["-c", "core.fsmonitor=false", "-C"])
-                .arg(inner)
-                .args(["ls-remote", "--", r])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE");
+            let mut c = crate::git::untrusted(inner, &["ls-remote", "--", r]);
+            c.env("GIT_TERMINAL_PROMPT", "0");
             if !own_ssh {
                 c.env(
                     "GIT_SSH_COMMAND",
@@ -922,12 +862,8 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
             return Err(Keep::work(format!("{what}, which a {}", Phrase::CannotPatch)).into());
         }
         // `--no-index` exits 1 when the two differ, which against /dev/null is always.
-        let o = Command::new("git")
-            .arg("-C")
-            .arg(wt)
-            .arg("diff")
-            .args(PIN)
-            .args(["--no-index", "--", "/dev/null", f])
+        let of = ["--no-index", "--", "/dev/null", f];
+        let o = crate::git::untrusted(wt, &[&["diff"], &PIN[..], &of].concat())
             .output()
             .with_context(|| format!("diff {f}"))?;
         if o.status.code() != Some(1) || o.stdout.is_empty() {
@@ -1073,11 +1009,7 @@ pub async fn run_hook(
             (cmd, format!("retire script {script}"))
         }
         None => {
-            let mut cmd = tokio::process::Command::new("git");
-            cmd.args(["-C", wt, "worktree", "remove"])
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE");
+            let mut cmd = crate::git::command_async(Path::new(wt), &["worktree", "remove"]);
             // Every removal, forced or not, deletes the repositories inside the tree: a plain
             // `git worktree remove` takes ignored files, and a repo in an ignored dir with them.
             if let Err(why) = repos_pushed(Path::new(wt), reviewer) {
@@ -4306,6 +4238,7 @@ async fn try_path(
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
 
     #[tokio::test]
     async fn retire_of_an_in_place_agent_succeeds_and_touches_no_tree() {
