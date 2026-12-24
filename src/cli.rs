@@ -663,6 +663,8 @@ pub(crate) enum Cmd {
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
     /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text,
     /// and the PR's head sha in the text.
+    /// One that does not move the PR, as another agent is its implementer, is sent with a note
+    /// on stderr of what is missing.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.

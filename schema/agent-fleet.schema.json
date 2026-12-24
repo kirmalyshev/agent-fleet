@@ -7874,6 +7874,23 @@
           ],
           "type": "object"
         },
+        "OwnedBefore": {
+          "description": "The owner directly before the newest one (#1586), a release in between or not.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "given": {
+              "description": "A person, a lead or the root gave the task to its newest owner, or asked for the spawn it\ncame with. False: that owner took it itself.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "agent",
+            "given"
+          ],
+          "type": "object"
+        },
         "Pending": {
           "description": "An answer the operator pressed that the hub has not sent yet (#1269).",
           "properties": {
@@ -10628,6 +10645,17 @@
                 "string",
                 "null"
               ]
+            },
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OwnedBefore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whom the newest owner had it from. Beside the phase, not in it: it holds through a\nrelease and a finish, until another agent owns the task."
             },
             "blocked_by": {
               "items": {
