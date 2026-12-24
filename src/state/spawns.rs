@@ -3356,4 +3356,72 @@ mod tests {
         }));
         assert_eq!(sp.branch(), "b-2");
     }
+
+    #[test]
+    fn a_spawn_names_its_trees_and_whether_the_fleet_made_one() {
+        let read = |asked: Option<&str>, in_place: bool, answer: Option<(bool, &str)>| {
+            let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+                "branch": "a", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            req.worktree = asked.map(Into::into);
+            req.in_place = in_place;
+            let result = answer.map(|(ok, tree)| SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok,
+                pane: None,
+                worktree: Some(tree.into()),
+                error: None,
+            });
+            let at = result.is_some().then(Utc::now);
+            let sp = Spawn::requested(req, "x".into(), "p".into(), Utc::now())
+                .with_answer_for_test(result, at);
+            let own = |t: Option<&str>| t.map(str::to_string);
+            let trees: Vec<String> = sp.trees().map(Into::into).collect();
+            (
+                trees.join(" "),
+                own(sp.landed()),
+                own(sp.fleet_made()),
+                sp.stands(),
+            )
+        };
+        let w = |t: &str| Some(t.to_string());
+        for (what, got, want) in [
+            (
+                "unanswered",
+                read(None, false, None),
+                ("", None, None, true),
+            ),
+            (
+                "given a tree",
+                read(Some("/a"), false, None),
+                ("/a", None, None, true),
+            ),
+            (
+                "new tree",
+                read(None, false, Some((true, "/b"))),
+                ("/b", w("/b"), w("/b"), true),
+            ),
+            (
+                "its undo left it",
+                read(None, false, Some((false, "/b"))),
+                ("/b", None, w("/b"), false),
+            ),
+            (
+                "landed in one",
+                read(Some("/a"), false, Some((true, "/b"))),
+                ("/a /b", w("/b"), None, true),
+            ),
+            (
+                "in place",
+                read(None, true, Some((true, "/b"))),
+                ("/b", w("/b"), None, true),
+            ),
+        ] {
+            let (trees, landed, made, stands) = want;
+            assert_eq!(got, (trees.to_string(), landed, made, stands), "{what}");
+        }
+    }
 }
