@@ -18,7 +18,9 @@ mod limited;
 
 #[cfg(target_os = "linux")]
 pub(crate) use hidden::{hides, own_hidden_host};
-pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal, session_socket};
+pub(crate) use hook::{
+    GROK_UNKNOWN_CALL, checkout_guard, from_grok, herdr_hook, hook, pane_refusal, session_socket,
+};
 pub(crate) use limited::{
     TimedOut, limited, limited_cap, limited_filed, limited_in_group, limited_sync,
 };

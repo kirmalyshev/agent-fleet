@@ -400,6 +400,31 @@ pub(super) const UNMANAGED_REFUSAL: &str = "agent-fleet: every agent runs in her
 (--version, --help, auth status, doctor, models, mcp list|get, update --check) pass, and so \
 do one-shot `claude -p`, `codex exec`, `agy -p` and `cursor-agent -p` from an agent that is itself in herdr.";
 
+pub(crate) const GROK_UNKNOWN_CALL: &str = "agent-fleet: this tool call is not one the fleet's \
+guard can read, so it is refused. Tell your lead which command it was.";
+
+/// Grok Build's shell tool, by the names its own hook documentation gives it (2.0.25).
+const GROK_SHELL: &[&str] = &["run_terminal_command", "run_terminal_cmd"];
+
+/// Grok's `PreToolUse` payload (`toolName`, `toolInput`) in the shape the guards read. `None`
+/// for anything else, a command Grok cut short included: the caller refuses it.
+pub(crate) fn from_grok(stdin: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+    let tool = v["toolName"].as_str()?;
+    if !GROK_SHELL.contains(&tool) || v["toolInputTruncated"].as_bool() == Some(true) {
+        return None;
+    }
+    let command = v["toolInput"]["command"].as_str()?;
+    Some(
+        serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+            "cwd": v["cwd"],
+        })
+        .to_string(),
+    )
+}
+
 /// The PreToolUse hook for Claude Code and Devin CLI (same format): the tool call on stdin,
 /// refused with exit 2 when it is a shell command running a raw kill or starting an agent
 /// program outside herdr. Anything it cannot read passes.
@@ -1481,5 +1506,44 @@ mod tests {
             None
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// The `PreToolUse` example of Grok Build 2.0.25's own hook documentation.
+    #[test]
+    fn groks_call_is_read_and_one_that_cannot_be_is_refused() {
+        let call = json!({
+            "hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
+            "sessionId": "abc-123", "cwd": "/w", "workspaceRoot": "/w",
+            "permissionMode": "default", "toolName": "run_terminal_command",
+            "toolInput": { "command": "kill 4242" }, "toolUseId": "t1",
+            "toolInputTruncated": false,
+        });
+        let known = from_grok(&call.to_string()).unwrap();
+        assert!(hook(&known).unwrap().contains("kill 4242"));
+        // The same call unread would have passed: that is why `--grok` exists.
+        assert_eq!(hook(&call.to_string()), None);
+        let mut older = call.clone();
+        older["toolName"] = json!("run_terminal_cmd");
+        older["toolInput"]["command"] = json!("git status");
+        assert_eq!(hook(&from_grok(&older.to_string()).unwrap()), None);
+        for (from, to) in [("toolName", "tool_name"), ("toolInput", "tool_input")] {
+            let renamed = call
+                .to_string()
+                .replace(&format!("\"{from}\""), &format!("\"{to}\""));
+            assert_eq!(from_grok(&renamed), None, "{from}");
+        }
+        let renamed = call.to_string().replace("\"command\"", "\"cmd\"");
+        assert_eq!(from_grok(&renamed), None);
+        for (field, value) in [
+            ("toolName", json!("search_replace")),
+            ("toolName", json!("Bash")),
+            ("toolInput", json!({})),
+            ("toolInputTruncated", json!(true)),
+        ] {
+            let mut bad = call.clone();
+            bad[field] = value;
+            assert_eq!(from_grok(&bad.to_string()), None, "{bad}");
+        }
+        assert_eq!(from_grok("not json"), None);
     }
 }

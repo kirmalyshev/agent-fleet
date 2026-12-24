@@ -182,9 +182,21 @@ async fn main() -> Result<()> {
         // cannot be made.
         let paths = Paths::from_env(&cli.instance).ok();
         match cmd {
-            HookCmd::Bash => {
+            HookCmd::Bash { grok } => {
                 let mut input = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+                let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                if *grok {
+                    // Grok's guard: every way out but a recognised, allowed call is exit 2.
+                    match read.ok().and_then(|_| kill::from_grok(&input)) {
+                        Some(known) => input = known,
+                        None => {
+                            eprintln!("{}", kill::GROK_UNKNOWN_CALL);
+                            std::process::exit(2);
+                        }
+                    }
+                } else {
+                    read?;
+                }
                 if let Some(msg) = kill::hook(&input) {
                     eprintln!("{msg}");
                     std::process::exit(2);

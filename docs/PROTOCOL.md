@@ -2556,7 +2556,10 @@ the profile may pick the model and the reasoning effort only, and the fleet adds
 when the scratch does, since Grok loads permission rules from `$HOME/.claude/settings.json`;
 `GROK_HOME`, the `XDG_*` folders, cargo's, rustup's, gh's and git's stay where they were. The
 guard is `.grok/hooks/agent-fleet.json` in the agent's tree (`failClosed`, kept out of git by
-`info/exclude`), so a person's own Grok never runs it. The spawn fails unless `grok --trust
+`info/exclude`), so a person's own Grok never runs it. It runs `agent-fleet hook bash --grok`:
+Grok names its fields `toolName` and `toolInput`, so the plain hook would pass every call. With
+`--grok` a call whose tool is not Grok's shell tool, whose command cannot be read or was cut
+short is refused. The spawn fails unless `grok --trust
 inspect --json`, run with the agent's environment, shows no permission rule, the folder trusted
 and that hook on. It never works in place. Its signed-out screen is a blocking screen. The
 folder stays in Grok's `trusted_folders.toml`.

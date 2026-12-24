@@ -6417,7 +6417,7 @@ profile = "devin"
         let body = format!(
             "#!/bin/sh\nprintf '{{\"projectTrusted\":true,\"permissions\":{{\"loaded\":{loaded},\
              \"sources\":[]}},\"hooks\":[{{\"event\":\"pre_tool_use\",\"matcher\":\"Bash\",\
-             \"target\":\"agent-fleet hook bash\",\"source\":{{\"type\":\"project\",\
+             \"target\":\"agent-fleet hook bash --grok\",\"source\":{{\"type\":\"project\",\
              \"path\":\"%s/.grok/hooks\"}}}}]}}' \"$PWD\"\n"
         );
         crate::write_script(&bin.join("grok"), &body);
