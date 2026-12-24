@@ -559,6 +559,10 @@ machine that is to run one:
 3. `herdr integration install cursor`.
 4. Add the `cursor` profile to `fleet.toml` if `init` did not (see `docs/fleet.example.toml`).
 
+Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. The
+fleet cannot drive Grok Build yet: where `cursor-agent --version` answers `grok …`, a `cursor`
+spawn and `coordinator cursor` refuse, and `init` writes no `cursor` profile.
+
 Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for
 another machine. A spawn on a machine that is signed out fails and says so, without typing
 anything into the pane: any key there starts a login.

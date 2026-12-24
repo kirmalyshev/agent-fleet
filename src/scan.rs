@@ -118,7 +118,7 @@ impl Procs {
                 })
                 .filter(|s| !s.is_empty());
             let mut name = name.trim().to_string();
-            crate::kill::name_cursor(&mut name, || {
+            crate::kill::name_program(pid, &mut name, || {
                 args.as_deref().unwrap_or("").split(' ').collect()
             });
             let started =
@@ -363,7 +363,7 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
                 .next()?
                 .trim_start_matches('-')
                 .to_string();
-            crate::kill::name_cursor(&mut name, || f[11..].to_vec());
+            crate::kill::name_program(pid, &mut name, || f[11..].to_vec());
             let args = f.get(11..).map(|a| a.join(" ")).filter(|a| !a.is_empty());
             Some((
                 pid,
