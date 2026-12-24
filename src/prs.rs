@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::state::State;
@@ -171,7 +171,7 @@ pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
     if mine {
         c.args(["--author", "@me"]);
     }
-    let out = c.output()?;
+    let out = crate::kill::limited_sync(c, crate::gh::LIMIT).context("run gh pr list")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }

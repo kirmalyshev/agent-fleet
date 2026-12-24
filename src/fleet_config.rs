@@ -13,7 +13,7 @@ use crate::event::Level;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetConfig {
-    /// The herdr session agents run in; absent, the session the CLI runs in (`HERDR_SESSION`).
+    /// The herdr session agents run in; absent, the session the CLI runs in (`with_session`).
     #[serde(default = "default_session")]
     pub session: String,
     /// The branch point for a new worktree.
@@ -947,18 +947,35 @@ fn toplevel() -> Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
-fn with_session(found: (FleetConfig, PathBuf)) -> Result<(FleetConfig, PathBuf)> {
+/// `found` with a session: fleet.toml's or `HERDR_SESSION`, else, on a herdr machine, the one
+/// herdr puts us in (`mux::session_here`, read by `var`).
+fn with_session(
+    mut found: (FleetConfig, PathBuf),
+    machine: Option<&Path>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<(FleetConfig, PathBuf)> {
     if found.0.session.is_empty() {
-        bail!(
-            "fleet.toml names no `session` and HERDR_SESSION is not set; run inside herdr or set `session`"
-        );
+        let herdr = match machine {
+            Some(dir) => crate::setup::mux_kind(dir)? == crate::setup::MuxKind::Herdr,
+            None => true,
+        };
+        match herdr.then(|| crate::mux::session_here(var)).flatten() {
+            Some(session) => found.0.session = session,
+            None => bail!(
+                "fleet.toml names no `session` and HERDR_SESSION is not set; run inside herdr or set `session`"
+            ),
+        }
     }
     Ok(found)
 }
 
 /// The fleet.toml of the git checkout holding the current directory.
 pub fn find(instance: &str) -> Result<(FleetConfig, PathBuf)> {
-    with_session(load(&toplevel()?, instance)?)
+    with_session(
+        load(&toplevel()?, instance)?,
+        machine_dir(instance).as_deref(),
+        |k| std::env::var(k).ok(),
+    )
 }
 
 /// The checkout whose fleet.toml routes work on `repo`, as the host resolves it: this machine's
@@ -1017,7 +1034,7 @@ pub fn find_for(instance: &str, repo: &str) -> Result<(FleetConfig, PathBuf)> {
             found
         }
     };
-    with_session(found)
+    with_session(found, machine.as_deref(), |k| std::env::var(k).ok())
 }
 
 impl FleetConfig {
@@ -1100,6 +1117,37 @@ pub fn slug_of(dir: &Path) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_nameless_fleet_toml_takes_the_herdr_session_we_are_in() {
+        let machine = tempfile::tempdir().unwrap();
+        let found = || {
+            (toml::from_str::<FleetConfig>(
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap(), PathBuf::new())
+        };
+        let pane = |k: &str| (k == "HERDR_PANE_ID").then(|| "w:1".to_string());
+        let session = |var: &dyn Fn(&str) -> Option<String>| {
+            let mut nameless = found();
+            nameless.0.session.clear();
+            with_session(nameless, Some(machine.path()), var).map(|(f, _)| f.session)
+        };
+        assert_eq!(session(&pane).unwrap(), "default");
+        let outside = session(&|_| None).unwrap_err().to_string();
+        assert!(
+            outside.contains("run inside herdr or set `session`"),
+            "{outside}"
+        );
+        for mux in ["tmux", "orca"] {
+            std::fs::write(
+                machine.path().join("fleet.toml"),
+                format!("mux = \"{mux}\"\n"),
+            )
+            .unwrap();
+            assert!(session(&pane).is_err(), "{mux}");
+        }
+    }
 
     #[test]
     fn a_spawn_routes_by_the_target_repos_fleet_toml_not_the_callers() {

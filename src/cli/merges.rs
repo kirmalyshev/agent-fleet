@@ -450,6 +450,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         machine: &machine_cfg,
         checkout: &co,
         tick: std::time::Duration::from_secs(1),
+        gh_limit: crate::gh::LIMIT,
     };
     let merged = loop {
         let out = merge::run(&ask, &|l| eprintln!("{l}")).await;

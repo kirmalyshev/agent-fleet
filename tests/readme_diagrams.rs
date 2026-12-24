@@ -139,17 +139,15 @@ fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
     assert!(flat.contains("host-spawned reviewer"), "{life}");
     assert!(flat.contains("a lead or the root"), "{life}");
     assert!(flat.contains("review = \"sonnet\""), "{life}");
-    // Every link into the guide names a heading the guide has (a `#` line in a code block is
-    // not one).
-    let mut in_code = false;
-    let anchors: Vec<String> = guide
-        .lines()
-        .filter(|l| {
-            in_code ^= l.starts_with("```");
-            !in_code && l.starts_with('#')
-        })
-        .map(slug)
-        .collect();
+    // Every link into the guide or the start page names one heading there (a `#` line in a code
+    // block is not one), and no heading of theirs comes twice.
+    let start = std::fs::read_to_string(root.join("docs/START.md")).unwrap();
+    let targets = [("GUIDE.md", anchors(&guide)), ("START.md", anchors(&start))];
+    for (page, anchors) in &targets {
+        for (i, a) in anchors.iter().enumerate() {
+            assert!(!anchors[..i].contains(a), "docs/{page} has #{a} twice");
+        }
+    }
     let mut docs = vec![root.join("README.md"), root.join("CONTRIBUTING.md")];
     for entry in std::fs::read_dir(root.join("docs")).unwrap() {
         let path = entry.unwrap().path();
@@ -159,15 +157,31 @@ fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
     }
     for doc in docs {
         let text = std::fs::read_to_string(&doc).unwrap();
-        for (i, _) in text.match_indices("GUIDE.md#") {
-            let anchor: String = text[i + 9..].chars().take_while(|c| *c != ')').collect();
-            assert!(
-                anchors.contains(&anchor),
-                "{} links to GUIDE.md#{anchor}, which has no heading",
-                doc.display()
-            );
+        for (page, anchors) in &targets {
+            let link = format!("{page}#");
+            for (i, _) in text.match_indices(&link) {
+                let rest = &text[i + link.len()..];
+                let anchor: String = rest.chars().take_while(|c| *c != ')').collect();
+                assert!(
+                    anchors.contains(&anchor),
+                    "{} links to {link}{anchor}, which has no heading",
+                    doc.display()
+                );
+            }
         }
     }
+}
+
+/// The anchors of `text`'s headings, code blocks skipped.
+fn anchors(text: &str) -> Vec<String> {
+    let mut in_code = false;
+    text.lines()
+        .filter(|l| {
+            in_code ^= l.starts_with("```");
+            !in_code && l.starts_with('#')
+        })
+        .map(slug)
+        .collect()
 }
 
 /// GitHub's anchor for a heading line: lowercase, punctuation dropped, spaces to dashes.
