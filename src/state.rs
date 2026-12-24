@@ -7605,3 +7605,8 @@ pub(crate) fn zz_measure_1() -> usize {
 pub(crate) fn zz_measure_2() -> usize {
     2
 }
+
+/// Measurement only.
+pub(crate) fn zz_measure_3() -> usize {
+    3
+}
