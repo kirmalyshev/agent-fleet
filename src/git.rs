@@ -34,6 +34,18 @@ pub fn command(dir: &Path, args: &[&str]) -> Command {
     cmd
 }
 
+/// `command`, for a repository whose config is not trusted (an agent's own): its config names no
+/// program that runs, neither a hook nor an fsmonitor.
+pub fn untrusted(dir: &Path, args: &[&str]) -> Command {
+    const OFF: [&str; 4] = [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ];
+    command(dir, &[&OFF[..], args].concat())
+}
+
 /// `command`, to be awaited.
 pub fn command_async(dir: &Path, args: &[&str]) -> tokio::process::Command {
     command(dir, args).into()
@@ -89,6 +101,34 @@ mod tests {
             .output();
         assert!(plain.unwrap().status.success());
         assert_ne!(index(), before);
+    }
+
+    #[test]
+    fn an_untrusted_repositorys_config_runs_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let (tree, hooks) = (t.path().join("tree"), t.path().join("hooks"));
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir(&hooks).unwrap();
+        repo(&tree);
+        for name in ["fsmonitor", "reference-transaction"] {
+            let mark = t.path().join(name);
+            let script = format!("#!/bin/sh\ntouch {}\n", mark.display());
+            crate::write_script(&hooks.join(name), &script);
+        }
+        let monitor = hooks.join("fsmonitor");
+        for (key, value) in [("fsmonitor", &monitor), ("hooksPath", &hooks)] {
+            let key = format!("core.{key}");
+            let set = command(&tree, &["config", &key, value.to_str().unwrap()]).status();
+            assert!(set.unwrap().success());
+        }
+        let ran = |start: fn(&Path, &[&str]) -> Command, branch: &str| {
+            for args in [&["status"][..], &["branch", branch]] {
+                assert!(start(&tree, args).output().unwrap().status.success());
+            }
+            ["fsmonitor", "reference-transaction"].map(|n| t.path().join(n).exists())
+        };
+        assert_eq!(ran(untrusted, "one"), [false, false]);
+        assert_eq!(ran(command, "two"), [true, true], "the config names them");
     }
 
     /// The environment of a test cannot change under the others, so the test runs itself again
