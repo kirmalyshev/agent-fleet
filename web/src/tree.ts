@@ -15,7 +15,7 @@ export type WorktreeRow = {
   procs?: Procs | null; flags: Flag[]; agents: AgentRow[];
 };
 /** A lead's team among some rows: folded, unless a filter found one of them. */
-export type TeamNode<T> = Team & {head: string; name: string; rows: T[]; isFound: boolean};
+export type TeamNode<T> = Team & {head: string; name: string; rows: T[]; findings: number; isFound: boolean};
 export type RepoRow = {
   teams: TeamNode<WorktreeRow>[];
   key: string; name: string; host: string; worktrees: number; agents: number;
@@ -44,7 +44,7 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
   const rows = new Map(agentRows(fleet, '').map(row => [row.id, row]));
   const asks = state.asks as Record<string, {by: string}> | undefined;
   /** The rows whose agents all stand under one seat, by seat, apart from those that stay. */
-  const byTeam = <T>(all: T[], agentsOf: (row: T) => string[], words: (row: T) => string) => {
+  const byTeam = <T>(all: T[], agentsOf: (row: T) => string[], words: (row: T) => string, keyOf?: (row: T) => string) => {
     const own: T[] = [];
     const teams = new Map<string, T[]>();
     for (const row of all) {
@@ -57,6 +57,8 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
       return {
         ...summary(ids.flatMap(id => rows.get(id) ?? []), asks),
         head, name: shortId(head), rows: members,
+        // Counted as the repository's row counts them: the worktrees' and their agents'.
+        findings: [...(keyOf ? members.map(keyOf) : []), ...ids].reduce((n, subject) => n + ix.findingCount(subject), 0),
         isFound: !!filter.trim() && members.some(row => matches(filter, words(row), ...agentsOf(row))),
       };
     });
@@ -94,7 +96,7 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
     .map(([key, repo]): RepoRow => {
       const rows = repo.worktrees.map(worktreeRow).sort((a, b) => a.weight - b.weight || (a.worktree.branch ?? '').localeCompare(b.worktree.branch ?? ''));
       const agents = rows.flatMap(row => row.agents);
-      const {own, teams} = byTeam(rows.filter(row => row.weight < QUIET), row => row.agents.map(a => a.id), row => row.branch);
+      const {own, teams} = byTeam(rows.filter(row => row.weight < QUIET), row => row.agents.map(a => a.id), row => row.branch, row => row.key);
       return {
         teams,
         key, name: last(repo.repo), host: repo.host, worktrees: rows.length, agents: agents.length,
