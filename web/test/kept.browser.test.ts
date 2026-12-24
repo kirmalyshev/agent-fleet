@@ -15,12 +15,19 @@ for (const width of [390, 1440])
         await tab.getByRole('heading', {name}).waitFor();
       // The second and third lists are one line a reason, and open to 20 paths at a time.
       const line = tab.getByRole('button', {name: /^Files git cannot judge.*: 102/});
-      assert.equal(await tab.locator('[data-kept]').count(), 20);
+      assert.equal(await tab.locator('[data-kept]').count(), 5);
+      // A row of the operator's gives its commands only when it is opened.
+      assert.equal(await tab.locator('[data-command]').count(), 0);
+      await tab.locator('[data-kept]').first().getByRole('button').first().press('Enter');
+      await tab.locator('[data-command]').first().waitFor();
+      // The size stays on one line.
+      const size = tab.locator('[data-kept]').first().getByText(/ (GB|MB)$/);
+      assert.ok((await size.boundingBox())!.height < 30);
       await line.press('Enter');
       await tab.getByRole('button', {name: 'Show 20 more of 82'}).waitFor();
-      assert.equal(await tab.locator('[data-kept]').count(), 40);
+      assert.equal(await tab.locator('[data-kept]').count(), 25);
       await tab.getByRole('button', {name: 'Show 20 more of 82'}).press('Enter');
-      assert.equal(await tab.locator('[data-kept]').count(), 60);
+      assert.equal(await tab.locator('[data-kept]').count(), 45);
       assert.deepEqual(await overflow(tab), []);
       assert.deepEqual(await tab.evaluate(shortened), []);
       assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

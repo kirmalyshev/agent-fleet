@@ -40,6 +40,13 @@ test('work of an agent that is up is not the operator’s to decide', () => {
 test('each kind of reason has its command; a reason no rule knows is shown as written', () => {
   const of = (reason: string) => keptItems([record("/w/it's", reason)], fleet, NOW)[0];
   assert.equal(of('unpushed').look, `git -C '/w/it'\\''s' log --oneline --branches --not --remotes`);
-  for (const [reason, where] of [['2_commits_on_no_remote_and_no_merged_or_closed_pr', 'yours'], ['remove_failed_in_use', 'left'], ['in_use_leaked_pids_not_stopped', 'left'], ['unproven_its_prs_are_unreadable', 'yours'], ['pid_pid_a_process_in_it_is_no_idle_shell', 'later']]) assert.equal(of(reason).where, where, reason);
+  for (const [reason, where] of [['2_commits_on_no_remote_and_no_merged_or_closed_pr', 'yours'], ['remove_failed_in_use', 'left'], ['in_use_leaked_pids_not_stopped', 'left'], ['unproven_its_prs_are_unreadable', 'left'], ['pid_pid_a_process_in_it_is_no_idle_shell', 'later']]) assert.equal(of(reason).where, where, reason);
   assert.deepEqual([of('a_new_reason').where, of('a_new_reason').why], ['left', 'a new reason']);
+});
+
+test('what GitHub or a slow check did not answer is not the operator’s to decide', () => {
+  for (const [reason, why] of [['unpushed_pr_lookup_failed', 'GitHub could not be asked about its commits'], ['unproven_its_prs_are_unreadable', 'GitHub could not be asked about its commits'], ['skipped_timed_out_after_120s_its_process_group_k', 'The check took too long']]) {
+    const [item] = keptItems([record('/w', reason)], fleet, NOW);
+    assert.deepEqual([item.where, item.why, item.look], ['left', why, undefined], reason);
+  }
 });

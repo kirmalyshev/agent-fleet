@@ -33,6 +33,9 @@ type Rule = [RegExp, Where, string, string, string?];
  * once the named thing ends or time passes; whatever hangs on a further proof is `left`.
  */
 const RULES: Rule[] = [
+  // GitHub could not be asked: not yet anyone's to decide, the next sweep asks again.
+  [/pr_lookup_failed|prs_are_unreadable/, 'left', 'GitHub could not be asked about its commits', 'The next sweep asks again'],
+  [/^skipped_timed_out/, 'left', 'The check took too long', 'The next sweep tries again'],
   [/^remove_failed/, 'left', 'Removing it failed', 'The next sweep tries again; nothing says it will work'],
   [/unreadable_(?!.*prs)/, 'left', 'Something in it cannot be read', 'It stays until someone can read it'],
   [/^git_/, 'left', 'A git command failed in it', 'It stays while git fails there'],
@@ -54,7 +57,6 @@ const RULES: Rule[] = [
   [/stash/, 'yours', 'It has a stash', '', 'stash list'],
   [/reflog/, 'yours', 'Commits that only its reflog holds', '', 'reflog'],
   [/unpushed|on_no_remote|on_no_branch/, 'yours', 'Commits are on no remote', '', LOG],
-  [/prs_are_unreadable/, 'yours', 'Commits GitHub could not be asked about', '', LOG],
   [/rebase_or_bisect/, 'yours', 'A rebase or bisect stopped halfway', '', 'status'],
   [/patch_cannot_carry/, 'yours', 'Work a patch cannot carry', '', 'status --short'],
   [/^unproven/, 'left', 'The sweep could not prove it is safe to remove', 'It stays until the proof can be read'],
