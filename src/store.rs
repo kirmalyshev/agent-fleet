@@ -311,12 +311,14 @@ impl Store {
         let marks = vec!["?"; types.len()].join(",");
         // `+id`: else the window's lower bound picks the id index, and every type in it is read.
         let sql = format!(
-            "SELECT seq, json FROM events WHERE type IN ({marks}) AND seq > {seq} AND +id >= ? \
-             ORDER BY seq LIMIT {}",
-            i64::try_from(limit).unwrap_or(i64::MAX)
+            "SELECT seq, json FROM events WHERE type IN ({marks}) AND seq > ? AND +id >= ? \
+             ORDER BY seq LIMIT ?"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
-        let args = rusqlite::params_from_iter(types.iter().copied().chain([min_id]));
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut args: Vec<&dyn rusqlite::ToSql> = types.iter().map(|t| t as _).collect();
+        args.extend([&seq as &dyn rusqlite::ToSql, &min_id, &limit]);
+        let args = rusqlite::params_from_iter(args);
         let rows = stmt.query_map(args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         rows.map(|row| {
             let (seq, json) = row?;
@@ -397,8 +399,6 @@ mod tests {
         }
     }
 
-    /// #1563: only a test build may skip the fsync. The product's log is opened with SQLite's
-    /// full sync, 2.
     /// #1722: the read by types finds its events through the index, keeps log order and the
     /// cursor, and reads a file that has no index.
     #[test]
@@ -446,6 +446,8 @@ mod tests {
         assert_eq!(read(&ro, 0, "", 10), ["1", "2", "4"]);
     }
 
+    /// #1563: only a test build may skip the fsync. The product's log is opened with SQLite's
+    /// full sync, 2.
     #[test]
     fn the_products_log_is_opened_with_full_sync() {
         let dir = tempfile::tempdir().unwrap();

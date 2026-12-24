@@ -73,6 +73,9 @@ pub struct Hub {
     stats_gate: StatsGate,
     /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
     flow_gate: StatsGate,
+    /// The freed-space tally and the log position it has read to (#1715): each `/disk` answer
+    /// adds only what the log got since.
+    freed: Arc<tokio::sync::Mutex<(crate::freed::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -346,6 +349,7 @@ impl Hub {
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            freed: Default::default(),
             stats_folds: 0,
             local: panes::Local::default(),
             instance: None,
@@ -1977,6 +1981,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/state", get(get_state))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
+        .route("/disk", get(get_disk))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
@@ -2839,6 +2844,34 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
 }
 
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
+/// The space retires and sweeps freed (#1715). The first answer reads every record of the log
+/// that can carry a size, off the runtime; each later one only what was appended since.
+async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
+    let kept = hub.lock().unwrap().freed.clone();
+    let mut kept = kept.lock_owned().await;
+    let r = tokio::task::spawn_blocking(move || {
+        let (tally, read) = &mut *kept;
+        let db = hub.lock().unwrap().db.clone();
+        let types = crate::freed::TYPES;
+        let new_of = |s: &Store| s.of_types(&types, *read, "", usize::MAX);
+        let new = match db {
+            Some(db) => new_of(&Store::open_readonly(&db)?)?,
+            None => new_of(&hub.lock().unwrap().store)?,
+        };
+        for (seq, e) in new {
+            tally.add(&e);
+            *read = seq;
+        }
+        Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
 async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
     let gate = hub.lock().unwrap().flow_gate.clone();
@@ -4788,6 +4821,49 @@ mod tests {
         let after = ev(2, "msg.read", read()).id;
         let got = client.events_of(&["agent.down"], Some(&after)).await;
         assert_eq!(ids(got.unwrap()), ["3"]);
+    }
+
+    /// #1715: `/disk` keeps its tally: a record appended after an answer is added to the next,
+    /// and no record counts twice.
+    #[tokio::test]
+    async fn disk_adds_what_the_log_got_since_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let retired = |n: u32| {
+            let e = serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+                "type": "retire.result",
+                "data": {"agent": "agent:h/s/a", "ok": true,
+                         "text": "retired /w/a (freed 2.0 GB unshared)"}
+            }))
+            .unwrap();
+            shared.lock().unwrap().store.append(&e).unwrap();
+        };
+        let disk = async || {
+            http.get(format!("{base}/disk"))
+                .bearer_auth("tok")
+                .send()
+                .await
+                .unwrap()
+                .json::<crate::freed::Report>()
+                .await
+                .unwrap()
+        };
+        assert_eq!(disk().await.total, 0);
+        retired(1);
+        assert_eq!(disk().await.total, 2_000_000_000);
+        retired(2);
+        let got = disk().await;
+        assert_eq!((got.total, got.cleanups), (4_000_000_000, 2));
+        assert_eq!(disk().await.total, 4_000_000_000);
     }
 
     /// #774: `/board` carries the first paint; a write must still show on the very next read.
