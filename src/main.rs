@@ -11,6 +11,7 @@ mod dev;
 mod devin;
 mod doctor;
 mod event;
+mod files;
 mod fleet_config;
 mod flow;
 mod handoff;

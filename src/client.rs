@@ -1057,6 +1057,22 @@ impl Client {
         Ok(res)
     }
 
+    /// One uploaded file's bytes (#1713).
+    pub async fn file(&self, file: &str) -> Result<Vec<u8>> {
+        let path = format!("/files/{file}");
+        let res = self.get_within(&path, Duration::from_secs(60)).await?;
+        Ok(res.bytes().await?.into())
+    }
+
+    /// Says `host` brings uploaded files to its agents.
+    pub async fn brings_files(&self, host: &str) -> Result<()> {
+        self.get_with("/files", Duration::from_secs(10), |_, r| {
+            r.query(&[("host", host)])
+        })
+        .await
+        .map(drop)
+    }
+
     pub async fn state(&self) -> Result<State> {
         self.state_within(Duration::from_secs(10)).await
     }

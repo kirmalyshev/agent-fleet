@@ -1390,7 +1390,9 @@ async fn run_spawn(
         (Some(config), Some(scratch)) => {
             let mut mcp = prof.mcp.clone();
             mcp.extend(r.mcp.iter().filter(|n| !prof.mcp.contains(n)).cloned());
+            let received = crate::files::received(&host.cfg.data_dir);
             let keep = Keep {
+                received: Some(&received),
                 mcp: &mcp,
                 checkout: Some(&checkout),
                 connectors: false,
@@ -1409,6 +1411,11 @@ async fn run_spawn(
         Some(n) => format!("{brief}\n\n{n}"),
         None => brief,
     };
+    // A brief may quote a file the operator attached (#1713): it is named on this machine.
+    let received = crate::files::received(&host.cfg.data_dir);
+    let brief = crate::files::localized(&host.client, &received, &brief, host.fs, Utc::now())
+        .await
+        .0;
     let brief = if shell {
         brief
     } else {

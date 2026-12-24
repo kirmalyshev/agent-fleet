@@ -1245,7 +1245,9 @@ pub fn coordinator_argv(
 /// settings and MCP files in `<cfg_dir>/lean`.
 pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     let c = coordinator_config(cfg_dir)?;
+    let received = crate::files::received_for(cfg_dir);
     let keep = crate::spawn::Keep {
+        received: received.as_deref(),
         mcp: &c.mcp,
         connectors: c.connectors,
         checkout: None,

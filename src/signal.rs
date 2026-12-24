@@ -368,12 +368,23 @@ pub async fn unread_with(
         .await
         .ok()?;
     let offset = shown::length(transcript);
-    let state = tokio::time::timeout(HOOK_BUDGET, client.state())
+    let mut state = tokio::time::timeout(HOOK_BUDGET, client.state())
         .await
         .ok()?
         .ok()?;
     let now = chrono::Utc::now();
     let (mut seen, mut hold, mut keep, mut lost) = (vec![], vec![], vec![], vec![]);
+    // A tell whose file is not here within the budget is held: not printed with no path.
+    let received = crate::files::received(handed.parent().unwrap_or(handed));
+    let brought = crate::files::localize_mail(
+        client,
+        &received,
+        &mut state,
+        &me.id,
+        crate::sweep::real_fs,
+        now,
+    );
+    hold.extend(tokio::time::timeout(HOOK_BUDGET, brought).await.ok()?);
     let mut given_up: Vec<String> = vec![];
     for h in shown::load(handed) {
         match h.fate(now) {
