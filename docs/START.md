@@ -203,7 +203,9 @@ folder whose `origin` is another repository: find the right checkout, do not cha
 If `agent-fleet ps` already shows a `coordinator`, go to step 6. Otherwise take the first program
 on this list that the person has and is signed in to.
 
-**Claude Code.** Make a pane in the repository and start it there:
+**Claude Code.** In a folder that is new to it, Claude Code first asks whether to trust the folder,
+and the coordinator waits for the answer. Tell the person now that this question comes and that the
+answer is theirs. Then make a pane in the repository and start it there:
 
 ```sh
 herdr workspace create --label coordinator --cwd <checkout> --no-focus
@@ -211,9 +213,8 @@ agent-fleet coordinator claude --pane <pane>
 herdr pane read <pane>
 ```
 
-In a folder that is new to Claude Code, the pane asks whether to trust it, and the coordinator waits
-for the answer. That is the person's decision. Ask them to run `herdr`, open the workspace
-`coordinator` and answer.
+If the pane shows the question, ask them to run `herdr`, open the workspace `coordinator` and
+answer. Do not answer it yourself.
 
 **Oh My Pi.** The same, but run the command in the pane:
 
