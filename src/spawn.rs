@@ -2534,14 +2534,23 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     }
 }
 
+/// How often and how many times a handoff asks whether the old agent's down folded.
+const DOWN_POLLS: u32 = 20;
+const DOWN_POLL_SHIPPED: Duration = Duration::from_millis(500);
+const DOWN_POLL: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    DOWN_POLL_SHIPPED
+};
+
 /// #710: work the replaced agent acquired after the close-time read is released as its orphan
 /// when its `agent.down` folds. Wait (bounded) until the hub shows that fold, then move what it
 /// released. Returns the tasks whose assignment was refused, or `None` when the down never
 /// folded in time, so that what it released could not be checked.
 async fn move_after_down(host: &Host, sp: &Spawn) -> Option<Vec<String>> {
     let r = &sp.request;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..DOWN_POLLS {
+        tokio::time::sleep(DOWN_POLL).await;
         let Ok(fresh) = host.client.state().await else {
             continue;
         };
@@ -5258,6 +5267,23 @@ profile = "devin"
         .unwrap();
     }
 
+    /// What the host's presence loop does once the multiplexer closed the pane: the old
+    /// agent's `agent.down`. Without it a handoff waits out its whole bound for it.
+    fn down_once_closed(host: &Arc<Host>, stub: &Arc<Stub>, agent: &str) {
+        let (host, stub, agent) = (host.clone(), stub.clone(), agent.to_string());
+        tokio::spawn(async move {
+            while !stub.calls().contains(&"pane.close".into()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let down = Known::AgentDown(AgentDown {
+                agent,
+                reason: None,
+                session: None,
+            });
+            write_replayed(&host, &Envelope::new(host_actor(), "p", down).into_event()).await;
+        });
+    }
+
     /// The replacement request and its successful answer, folded as the host's replica has
     /// them once the spawn is done.
     pub(crate) fn fold_replacement_success(s: &mut State, r: &SpawnRequested) {
@@ -7185,6 +7211,7 @@ profile = "devin"
         write_replayed(&host, &asked).await;
         state.apply(&asked);
         host.replica.lock().unwrap().append(&asked).unwrap();
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         execute(&host, &asked.id, &spawn_of(r), &state, busy(&host)).await;
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
@@ -7304,6 +7331,7 @@ profile = "devin"
         .task(task);
         host.client.write_exclusive(&owned).await.unwrap();
 
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         finish_up(&host, &spawn_of(r), true).await;
 
         let fresh = host.client.state().await.unwrap();
@@ -7357,6 +7385,12 @@ profile = "devin"
         assert_eq!(fresh.roles[&r.agent].domain.as_deref(), Some("payments"));
         // No `agent.down` was ever written, though the pane closed.
         assert_eq!(move_after_down(&host, &spawn_of(r)).await, None);
+    }
+
+    /// #1563: a test build asks sooner; the product's bound for a down is ten seconds.
+    #[test]
+    fn a_handoff_waits_ten_seconds_for_the_old_agents_down() {
+        assert_eq!(DOWN_POLL_SHIPPED * DOWN_POLLS, Duration::from_secs(10));
     }
 
     /// #1225: an ok answer whose role and task were never written is finished by the next
@@ -7480,6 +7514,7 @@ profile = "devin"
             host.replica.lock().unwrap().append(&e).unwrap();
         }
 
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         finish_up(&host, &spawn_of(r), true).await;
 
         assert!(
@@ -7842,6 +7877,7 @@ profile = "devin"
             host.replica.lock().unwrap().append(&e).unwrap();
         }
 
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         finish_up(&host, &spawn_of(r), true).await;
 
         let fresh = host.client.state().await.unwrap();
@@ -8392,6 +8428,7 @@ profile = "devin"
             state.apply(e);
         }
         state.apply(&asked);
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         execute(&host, &asked.id, &spawn_of(r), &state, busy(&host)).await;
 
         let events = host.client.all_events().await.unwrap();
