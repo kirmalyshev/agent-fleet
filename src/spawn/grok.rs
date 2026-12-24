@@ -36,19 +36,23 @@ thread_local! {
 pub(super) fn admit(args: &[String], in_place: bool) -> Result<()> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        match a.split_once('=') {
-            Some(("--model" | "--reasoning-effort" | "--effort", _)) => {}
+        let value = match a.split_once('=') {
+            Some(("--model" | "--reasoning-effort" | "--effort", value)) => Some(value),
             None if matches!(
                 a.as_str(),
                 "--model" | "-m" | "--reasoning-effort" | "--effort"
             ) =>
             {
-                it.next();
+                it.next().map(String::as_str)
             }
-            _ => bail!(
-                "a grok profile may only pick the model and the reasoning effort, not {a:?}: \
-                 the fleet starts Grok in its asking mode"
-            ),
+            _ => None,
+        };
+        // A value that starts with `-` would be read as an option of its own.
+        if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
+            bail!(
+                "a grok profile may only pick the model and the reasoning effort, not {a:?} \
+                 (args {args:?}): the fleet starts Grok in its asking mode"
+            );
         }
     }
     if in_place {
@@ -146,17 +150,33 @@ pub(super) async fn write_hook(tree: &Path) -> Result<()> {
     )
     .await?;
     let exclude = PathBuf::from(common.trim()).join("info/exclude");
-    let mut said = std::fs::read_to_string(&exclude).unwrap_or_default();
+    exclude_hook(&exclude).with_context(|| format!("add the hook to {}", exclude.display()))
+}
+
+/// Appends the hook's line to a person's `info/exclude`. The file is never rewritten, and only
+/// a missing one reads as empty.
+fn exclude_hook(exclude: &Path) -> Result<()> {
+    use std::io::Write as _;
+    let said = match std::fs::read(exclude) {
+        Ok(said) => said,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
     let line = format!("/{HOOK_FILE}");
-    if !said.lines().any(|l| l == line) {
-        if !said.is_empty() && !said.ends_with('\n') {
-            said.push('\n');
-        }
-        said.push_str(&line);
-        said.push('\n');
-        std::fs::create_dir_all(exclude.parent().context("info/exclude has no folder")?)?;
-        std::fs::write(&exclude, said)?;
+    if said.split(|&b| b == b'\n').any(|l| l == line.as_bytes()) {
+        return Ok(());
     }
+    let gap = if said.is_empty() || said.ends_with(b"\n") {
+        ""
+    } else {
+        "\n"
+    };
+    std::fs::create_dir_all(exclude.parent().context("info/exclude has no folder")?)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(exclude)?;
+    file.write_all(format!("{gap}{line}\n").as_bytes())?;
     Ok(())
 }
 
@@ -235,6 +255,11 @@ mod tests {
             &["--allow", "Bash"],
             &["--permission-mode=bypassPermissions"],
             &["--model", "x", "--yolo"],
+            &["--model", "--always-approve"],
+            &["-m", "--yolo"],
+            &["--effort=--yolo"],
+            &["--model"],
+            &["--model="],
         ] {
             assert!(admit(&args(bad), false).is_err(), "{bad:?}");
         }
@@ -284,6 +309,21 @@ mod tests {
         let mut off = good.clone();
         off["hooks"][0]["disabled"] = json!(true);
         assert!(guarded(&off, tree).is_err());
+    }
+
+    #[test]
+    fn a_persons_exclude_file_is_appended_to_and_never_lost() {
+        let t = tempfile::tempdir().unwrap();
+        let exclude = t.path().join("exclude");
+        std::fs::write(&exclude, b"caf\xe9/\nlast").unwrap();
+        exclude_hook(&exclude).unwrap();
+        exclude_hook(&exclude).unwrap();
+        let want = [b"caf\xe9/\nlast\n/".as_slice(), HOOK_FILE.as_bytes(), b"\n"].concat();
+        assert_eq!(std::fs::read(&exclude).unwrap(), want);
+        // A file that cannot be read is left alone and fails the spawn: here, a folder.
+        let unread = t.path().join("dir");
+        std::fs::create_dir(&unread).unwrap();
+        assert!(exclude_hook(&unread).is_err());
     }
 
     #[tokio::test]
