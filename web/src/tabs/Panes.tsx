@@ -20,6 +20,7 @@ import {useAnswers, useKept} from '../inboxStore.ts';
 import {Caps} from '../KeyHint.tsx';
 import {keyFor} from '../keys.ts';
 import {PaneTerm} from '../PaneTerm.tsx';
+import {PlainWords} from '../PlainWords.tsx';
 import {TitleStart} from '../StartNew.tsx';
 import {fill, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
 import {load, save, TALK_SEEN} from '../storage.ts';
@@ -83,7 +84,7 @@ function AgentRow({row, isSelected}: {row: Row; isSelected: boolean}) {
       }
       description={
         <Text type="supporting" color={row.isUnread ? 'primary' : 'secondary'} maxLines={1}>
-          {row.second}
+          <PlainWords text={row.second} />
         </Text>
       }
       startContent={<TalkMark row={row} />}

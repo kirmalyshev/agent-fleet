@@ -135,7 +135,7 @@ export function boardAlerts({state: s, findings, inbox}: Board, tab: string): Al
       .map(([id, stop]) => ({wait: true as const, who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
     ...Object.entries(s.asks ?? {})
       .filter(([id]) => !carded.has(id))
-      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: headingOf(id, ask, s.tasks)})),
+      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: codeParts(headingOf(id, ask, s.tasks)).join('')})),
   ];
   const found =
     tab === 'findings'

@@ -223,6 +223,21 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
       }),
     ));
 
+  test(`on ${where} a command to run has its block with Copy under the terminal`, () =>
+    asking({ask: {...ask, question: 'Run `make release`?', context: '$ studio: make release'}}, () =>
+      onAgent(async page => {
+        await card(page).locator('[data-command]').getByRole('button', {name: 'Copy'}).waitFor();
+        await card(page).getByText('make release', {exact: true}).first().waitFor();
+        if (where === 'a phone') return;
+        await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+        await card(page).focus();
+        await page.keyboard.press('y');
+        await card(page).getByRole('button', {name: 'Copied'}).waitFor();
+        // The row in the list reads the question as words.
+        assert.equal(await page.locator('[data-talk] [role="navigation"]').getByText('`').count(), 0);
+      }),
+    ));
+
   test(`on ${where} an answered question stays answered, and a change says what it replaces`, () =>
     asking({ask, answer: {answer: 'Yes', approve: false, at: new Date().toISOString()}}, () =>
       onAgent(async page => {

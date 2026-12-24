@@ -2,6 +2,7 @@
 // questions the page already has. No DOM here.
 import type {Tab} from './address.ts';
 import {taskState, type Board} from './board.ts';
+import {codeParts} from './findings.ts';
 import {headingOf} from './inbox.ts';
 import {keyFor, type Key} from './keys.ts';
 
@@ -27,7 +28,7 @@ export function commands(board: Board | null, views: Views, nextMode: 'light' | 
   const tasks = board.state.tasks as Record<string, {title?: string; phase?: {kind: string}; state?: string}>;
   const questions = (board.inbox ?? [])
     .filter(item => !item.answer)
-    .map((item): Command => ({id: `question:${item.id}`, label: headingOf(item.id, item.ask, tasks), detail: item.ask.by.split('/').pop(), group: 'Questions', go: {kind: 'question', id: item.id}}));
+    .map((item): Command => ({id: `question:${item.id}`, label: codeParts(headingOf(item.id, item.ask, tasks)).join(''), detail: item.ask.by.split('/').pop(), group: 'Questions', go: {kind: 'question', id: item.id}}));
   const agents = Object.keys(board.state.agents).map((id): Command => {
     const name = id.split('/').pop()!;
     return {id, label: name, detail: (board.state.agents[id] as {host?: string}).host, group: 'Agents', go: {kind: 'agent', name}};
