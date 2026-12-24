@@ -123,8 +123,6 @@ fn every_instance(matches: &clap::ArgMatches, base: &std::path::Path) -> Result<
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    eprint!(""); // TEMPORARY
-    eprint!(""); // TEMPORARY 2
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)

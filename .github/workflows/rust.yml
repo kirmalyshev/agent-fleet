@@ -40,8 +40,6 @@ jobs:
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
-    - run: du -sh target/debug/incremental || true
-      timeout-minutes: 1
 
   test:
     runs-on: ubuntu-latest
@@ -103,7 +101,7 @@ jobs:
     needs: changes
     # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
     # `changes` job that failed, or did not run, leaves the output empty.
-    if: false
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
     # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
@@ -115,6 +113,10 @@ jobs:
     # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
     # job's covers both steps and the setup.
     timeout-minutes: 40
+    # No incremental results: they make each cache several times larger, the 10 GB are shared,
+    # and this job comes after the merge (#1525).
+    env:
+      CARGO_INCREMENTAL: "0"
 
     steps:
     - uses: actions/checkout@v4

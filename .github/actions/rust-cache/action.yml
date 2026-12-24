@@ -10,7 +10,7 @@ description: The registry and target/, saved by every run of main and restored b
 runs:
   using: composite
   steps:
-  - if: always()
+  - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
       path: |
@@ -23,7 +23,7 @@ runs:
       restore-keys: |
         rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
         rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-  - if: false
+  - if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
       path: |
