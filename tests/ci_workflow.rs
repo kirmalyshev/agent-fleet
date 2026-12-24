@@ -45,11 +45,17 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     let text = workflow();
     assert!(
         text.contains(
-            "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
+            "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
         ),
         "superseded runs must not keep competing for macOS runners"
     );
     let macos = macos_job(&text);
+    assert!(
+        macos.contains(
+            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: false\n"
+        ),
+        "main's macOS jobs run one at a time, and a running one finishes"
+    );
     let runner = macos
         .lines()
         .find_map(|l| l.trim().strip_prefix("runs-on:"))
@@ -57,9 +63,10 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
         .expect("build-macos runs-on");
     // Intel is the way back when ARM runners cannot be had (#588): one line.
     assert!(["macos-26", "macos-26-intel"].contains(&runner), "{runner}");
+    let (top, _) = text.split_once("\njobs:\n").expect("jobs");
     for profile in ["DEV", "TEST"] {
         assert!(
-            macos.contains(&format!("      CARGO_PROFILE_{profile}_DEBUG: \"0\"\n")),
+            top.contains(&format!("  CARGO_PROFILE_{profile}_DEBUG: \"0\"\n")),
             "debug info doubles the ARM test build"
         );
     }
@@ -103,6 +110,10 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
         linux.contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""),
         "the Linux tests fail without tmux instead of skipping"
     );
+    assert!(
+        linux.contains("        RUST_TEST_THREADS: \"32\"\n"),
+        "the tests mostly wait: one a core takes three times as long"
+    );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
 }
@@ -142,6 +153,10 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         lines.collect::<Vec<_>>().join("\n")
     };
     assert!(!code(binary).contains("cache"), "a cache can be poisoned");
+    assert!(
+        binary.contains("      CARGO_INCREMENTAL: \"0\"\n"),
+        "the shipped binary is not built incrementally"
+    );
     for own in ["checkout", "cargo", "rustup"] {
         assert!(
             !code(publish).contains(own),
@@ -181,7 +196,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             step.iter().any(|l| l.starts_with("timeout-minutes: ")),
             "a step without a timeout: {step:?}"
         );
-        if step[0].contains("rust-cache") {
+        if step[0].contains("actions/rust-cache") {
             caches += 1;
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
@@ -203,7 +218,15 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     // The arm64 binary takes a second place, on a push only.
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
-    assert!(!text.replace(binary, "").contains("matrix"));
+    // The web tests' two machines are Linux.
+    let shards = job(&text, "web-shard");
+    assert!(shards.contains("    runs-on: ubuntu-latest\n"));
+    assert!(
+        !text
+            .replace(binary, "")
+            .replace(shards, "")
+            .contains("matrix")
+    );
     let lint = step(macos_job(&text), "Lint AGENTS.md rules");
     assert!(lint.contains("run: scripts/lint-agents.sh"), "{lint}");
     assert!(macos_job(&text).contains("fetch-depth: 0"));
@@ -225,6 +248,7 @@ fn only_an_explicit_false_skips_the_macos_build() {
 fn macos_needed(paths: &[&str]) -> String {
     let mut child =
         Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-macos-needed.sh"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -241,32 +265,112 @@ fn macos_needed(paths: &[&str]) -> String {
 }
 
 #[test]
-fn a_diff_of_safe_paths_skips_the_macos_build_and_anything_else_runs_it() {
-    let safe = [
+fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
+    let after_merge = [
         "README.md",
-        "docs/GUIDE.md",
-        "docs/images/claim.gif",
-        "web/src/findings.ts",
-        "src/board-next.html",
-        "src/board-next.licenses.md",
-    ];
-    assert_eq!(macos_needed(&safe), "false");
-    for path in [
-        "src/hub.rs",
-        "tests/ci_workflow.rs",
         "Cargo.lock",
-        "build.rs",
-        ".github/workflows/rust.yml",
-        "scripts/lint-agents.sh",
-        "agents/coordinator.md",
-        "docs/brief.example.md",
-        "docs/fleet.example.toml",
-        "schema/agent-fleet.schema.json",
+        "web/src/findings.ts",
+        "src/hub.rs",
+        "src/event.rs",
+        "src/state/mail.rs",
+        "src/host.rs",
+        "tests/ci_workflow.rs",
         "a/new/thing",
+    ];
+    assert_eq!(macos_needed(&after_merge), "false");
+    for path in [
+        "src/kill.rs",
+        "src/kill/groups.rs",
+        "src/mux/tmux.rs",
+        "src/scan/stop.rs",
+        "src/worktree.rs",
+        "src/update.rs",
+        "src/merge.rs",
+        "src/host/disk.rs",
+        "src/cli/teardown.rs",
+        // Code under a macOS `cfg`, outside the list.
+        "src/stats.rs",
+        ".github/workflows/rust.yml",
+        "scripts/ci-macos-needed.sh",
     ] {
         assert_eq!(macos_needed(&["README.md", path]), "true", "{path}");
     }
     assert_eq!(macos_needed(&[]), "true", "an empty diff proves nothing");
+}
+
+/// The lines of `text` that delete or signal, outside its test module.
+fn deletes_or_signals(text: &str) -> usize {
+    let tests = text
+        .match_indices("#[cfg(test)]\n")
+        .find(|(i, m)| {
+            let next = &text[i + m.len()..];
+            next.starts_with("mod ") || next.starts_with("pub(crate) mod ")
+        })
+        .map_or(text.len(), |(i, _)| i);
+    text[..tests]
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .filter(|l| {
+            [
+                "remove_dir",
+                "remove_file",
+                "libc::kill",
+                "killpg",
+                ".kill()",
+                "start_kill",
+                "\"worktree\", \"remove\"",
+            ]
+            .iter()
+            .any(|call| l.contains(call))
+        })
+        .count()
+}
+
+/// Every file with code outside tests: a `tests.rs` or a `tests` folder is a test module.
+fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !path.ends_with("tests") {
+            sources(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// The list cannot rot: a delete or a signal outside it is one of these, or the list grows.
+#[test]
+fn no_file_outside_the_macos_list_gains_a_delete_or_a_signal() {
+    // Its own temporary directory; old pictures and part files; its own detached job; its own
+    // small files.
+    let known = [
+        ("src/bench.rs", 1),
+        ("src/hub.rs", 2),
+        ("src/main.rs", 2),
+        ("src/shown.rs", 2),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    sources(&root.join("src"), &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let calls = deletes_or_signals(&std::fs::read_to_string(&file).unwrap());
+        let path = file
+            .strip_prefix(root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        if calls > 0 && macos_needed(&[&path]) == "false" {
+            found.push((path, calls));
+        }
+    }
+    found.sort();
+    let known: Vec<(String, usize)> = known.map(|(p, n)| (p.to_string(), n)).into();
+    assert_eq!(
+        found, known,
+        "add a file that deletes or signals to scripts/ci-macos-needed.sh, or justify it here"
+    );
 }
 
 /// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).
@@ -288,4 +392,192 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
     for path in proved.split("../").skip(1) {
         assert!(listed.lines().any(|l| l == path.trim()), "{path}: {listed}");
     }
+}
+
+/// #1563: the merge gate reads `build`, and a skipped required job counts as success.
+#[test]
+fn build_passes_only_when_every_part_succeeded() {
+    let text = workflow();
+    let build = job(&text, "build");
+    for line in [
+        "    needs: [clippy, test]\n",
+        "    if: always()\n",
+        "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
+        "        [ \"$RESULTS\" = \"success success\" ]\n",
+    ] {
+        assert!(build.contains(line), "{line}");
+    }
+    assert!(job(&text, "clippy").contains("cargo clippy --all-targets -- -D warnings\n"));
+    assert!(job(&text, "test").contains("run: scripts/ci-test.sh\n"));
+    assert!(
+        job(&text, "test")
+            .contains("run: find target/debug -type f -executable -size +50M -delete\n"),
+        "the cache keeps no linked binary"
+    );
+    let script =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
+            .unwrap();
+    for part in [
+        "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
+        "cargo test --no-fail-fast --bins || failed=1\n",
+        "wait \"$others\" || failed=1\n",
+        "exit \"$failed\"\n",
+    ] {
+        assert!(script.contains(part), "ci-test.sh lacks {part}");
+    }
+    // `--bins` and `--test '*'` are all the tests only while the crate has no other target.
+    for other in ["src/lib.rs", "examples", "benches"] {
+        assert!(
+            !Path::new(env!("CARGO_MANIFEST_DIR")).join(other).exists(),
+            "scripts/ci-test.sh does not run the tests of {other}"
+        );
+    }
+}
+
+/// #1563: what a pull request built must never be what `main` restores.
+#[test]
+fn only_a_push_to_main_saves_the_rust_cache() {
+    let (top, _) = workflow()
+        .split_once("\njobs:\n")
+        .map(|(t, j)| (t.to_string(), j.len()))
+        .unwrap();
+    assert!(
+        top.contains("  CARGO_INCREMENTAL: \"1\"\n"),
+        "the cache keeps them for nothing"
+    );
+    let action = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
+    )
+    .unwrap();
+    let main = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
+    let other = "github.event_name != 'push' || github.ref != 'refs/heads/main'";
+    let all: Vec<&str> = action.split("\n  - ").skip(1).collect();
+    assert_eq!(all.len(), 4);
+    // The toolchain downloads beside the restore, and is waited for even when that failed.
+    assert!(
+        all[0].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
+        "{}",
+        all[0]
+    );
+    assert!(
+        all[3].starts_with("if: always()\n")
+            && all[3].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        "{}",
+        all[3]
+    );
+    let steps = &all[1..3];
+    for (step, (condition, uses)) in steps.iter().zip([
+        (main, "uses: actions/cache@"),
+        (other, "uses: actions/cache/restore@"),
+    ]) {
+        assert!(step.starts_with(&format!("if: {condition}\n")), "{step}");
+        let (_, rev) = step.split_once(uses).expect(uses);
+        let rev = rev.split(' ').next().unwrap();
+        assert!(
+            rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{rev}"
+        );
+    }
+    assert!(!workflow().contains("Swatinem"));
+}
+
+/// #1563: `web` is a sum as `build` is, of the shards and the job that tests against the hub.
+#[test]
+fn web_passes_only_when_every_part_succeeded() {
+    let text = workflow();
+    let web = job(&text, "web");
+    for line in [
+        "    needs: [web-shard, host-install]\n",
+        "    if: always()\n",
+        "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
+        "        [ \"$RESULTS\" = \"success success\" ]\n",
+    ] {
+        assert!(web.contains(line), "{line}");
+    }
+}
+
+/// The script of `publish`'s `Publish` step, run with a `gh` that answers as told. `ours` and
+/// `main` are the two workflow trees, `create` how `gh release create` ends. Returns the exit
+/// code and the calls that write.
+fn publish_step(ours: &str, main: &str, create: i32) -> (i32, String) {
+    let text = workflow();
+    let (_, step) = job(&text, "publish")
+        .split_once("    - name: Publish\n")
+        .expect("the Publish step");
+    let (_, run) = step.split_once("      run: |\n").expect("its script");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
+        .collect();
+    let gh = r#"gh() {
+      case "$1 $2" in
+        "api "*"ref=main") echo "$MAIN" ;;
+        "api "*) echo "$OURS" ;;
+        "release view") return 1 ;;
+        "release create") echo "create" >&2; return "$CREATE" ;;
+        *) echo "$*" >&2 ;;
+      esac
+    }
+    "#;
+    let out = Command::new("bash")
+        .args(["-eo", "pipefail", "-c", &format!("{gh}{script}")])
+        .env("GITHUB_SHA", "0123456789abcdef")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("OURS", ours)
+        .env("MAIN", main)
+        .env("CREATE", create.to_string())
+        .output()
+        .unwrap();
+    let written = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code().unwrap(), written)
+}
+
+#[test]
+fn publish_skips_a_commit_its_token_may_not_tag_and_fails_on_any_other_refusal() {
+    assert_eq!(publish_step("a", "a", 0), (0, "create\n".into()));
+    // main has other workflow files: nothing is asked of GitHub.
+    assert_eq!(publish_step("a", "b", 0), (0, String::new()));
+    // Refused though the files match: a real failure.
+    assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
+}
+
+/// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.
+#[test]
+fn a_closed_pr_cancels_its_run_and_runs_no_job() {
+    let cancel = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/cancel-closed.yml"),
+    )
+    .unwrap();
+    let main = workflow();
+    assert!(main.starts_with("name: Rust\n"), "the group below names it");
+    assert!(main.contains("group: ${{ github.workflow }}-${{ github.event.pull_request.number ||"));
+    assert!(cancel.contains(
+        "  group: Rust-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n"
+    ));
+    let (on, jobs) = cancel.split_once("\njobs:\n").expect("jobs");
+    assert!(on.contains("  pull_request:\n    types: [closed]\n") && !on.contains("push:"));
+    assert!(jobs.contains("\n    if: false\n"), "{jobs}");
+}
+
+/// #1563: under the step's `bash -e`, a failed toolchain download still marks itself done.
+#[test]
+fn a_failed_toolchain_download_is_not_waited_for() {
+    let action = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
+    )
+    .unwrap();
+    let run = action
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("run: (rustup "))
+        .expect("the download");
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new("bash")
+        .args(["-eo", "pipefail", "-c"])
+        .arg(format!("rustup() {{ return 1; }}\n(rustup {run}\nwait"))
+        .env("RUNNER_TEMP", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.path().join("rustup.done").exists(), "waited for ever");
 }
