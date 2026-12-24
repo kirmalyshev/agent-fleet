@@ -1387,7 +1387,7 @@ async fn grouped(
                 _ = &mut read => Ok::<_, std::io::Error>((child.wait().await?, true)),
                 status = child.wait() => {
                     let status = status?;
-                    Ok((status, tokio::time::timeout(DRAIN, &mut read).await.is_ok()))
+                    Ok((status, tokio::time::timeout(drain(), &mut read).await.is_ok()))
                 }
             }
         })
@@ -1431,7 +1431,7 @@ async fn grouped(
         };
         say(format!(
             "#{pr}: {what} ended, but {who} still held its output after {} s; {}",
-            DRAIN.as_secs(),
+            drain().as_secs(),
             if ours {
                 "its process group was killed"
             } else {
@@ -1448,6 +1448,17 @@ async fn grouped(
 
 /// How long a command's output is read once the command itself has ended.
 const DRAIN: Duration = Duration::from_secs(5);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_DRAIN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn drain() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_DRAIN.get() {
+        return short;
+    }
+    DRAIN
+}
 
 /// The `pipe:[inode]` `/proc` calls the pipe behind `end`; `None` where there is no `/proc`.
 fn pipe_name(end: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
@@ -1584,6 +1595,79 @@ async fn run_gate(
     Ok(())
 }
 
+/// The gate of one `agent-fleet job-run` (#1412).
+pub(crate) async fn gate_job(s: &crate::job::Spec) -> Result<()> {
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let checkout = || Ok(s.checkout.clone());
+    let ask = Ask {
+        gh: &gh,
+        repo: &s.repo,
+        pr: s.pr,
+        sha: &s.head,
+        allow_pin_rewind: s.allow_pin_rewind.as_deref(),
+        skip_review: None,
+        caller: None,
+        hub: None,
+        hub_now: None,
+        machine: &Config::default(),
+        checkout: &checkout,
+        tick: Duration::from_secs(1),
+    };
+    run_gate(&ask, &s.gate, &s.base, &s.head, &|l| println!("{l}")).await
+}
+
+/// Where the host runs a gate apart from itself: its data dir and the request it serves.
+pub(crate) struct Detach<'a> {
+    pub host: &'a crate::host::Host,
+    pub request: &'a str,
+}
+
+impl Detach<'_> {
+    async fn run_gate(
+        &self,
+        a: &Ask<'_>,
+        gate: &str,
+        base: &str,
+        head: &str,
+        say: &(dyn Fn(String) + Sync),
+    ) -> Result<()> {
+        let checkout = (a.checkout)()?;
+        let checkout = checkout
+            .canonicalize()
+            .with_context(|| format!("canonicalize {}", checkout.display()))?;
+        let survives = crate::job::can_survive().await;
+        let spec = crate::job::Spec {
+            request: self.request.to_string(),
+            checkout,
+            repo: a.repo.to_string(),
+            pr: a.pr,
+            base: base.to_string(),
+            gate: gate.to_string(),
+            head: head.to_string(),
+            allow_pin_rewind: a.allow_pin_rewind.map(str::to_string),
+            survives,
+        };
+        // The same label `serve` guards this merge with.
+        let _parked = survives.then(|| self.host.park(format!("merge of {}#{}", a.repo, a.pr)));
+        let update = update_lock(&spec.checkout).await?;
+        // Asked only for a new job: a running one is followed over a due update.
+        let start = |dir: &Path| {
+            if update_held(&update) {
+                return Err(UpdateFirst(update.clone()).into());
+            }
+            crate::job::start(dir, survives)
+        };
+        crate::job::run(
+            &self.host.cfg.data_dir,
+            &spec,
+            &start,
+            say,
+            Duration::from_secs(1),
+        )
+        .await
+    }
+}
+
 /// The lock a gate run holds, in its checkout's git common dir.
 const GATE_LOCK: &str = "agent-fleet-merge.lock";
 
@@ -1602,7 +1686,7 @@ pub(crate) async fn update_lock(checkout: &Path) -> Result<PathBuf> {
 
 /// A gate not started because a host holds `UPDATE_LOCK` at this path.
 #[derive(Debug)]
-pub struct UpdateFirst(PathBuf);
+pub struct UpdateFirst(pub(crate) PathBuf);
 
 impl std::fmt::Display for UpdateFirst {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1951,6 +2035,15 @@ impl std::error::Error for NotOpen {}
 
 /// Every check, then `gh pr merge`. Err is the refusal, as `agent-fleet merge` prints it.
 pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
+    run_detaching(a, None, say).await
+}
+
+/// `run`, with the gate run as a job of its own when `detach` says where (#1412).
+pub(crate) async fn run_detaching(
+    a: &Ask<'_>,
+    detach: Option<&Detach<'_>>,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<Merged> {
     let n = a.pr;
     let pr = pr_view(a).await?;
     // A repeated request (a host restarted before its answer went out) finds its own merge.
@@ -2029,9 +2122,11 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     }
     // The gate adds to the head's required checks and does not replace them (#1051).
     if let Some(g) = &cfg.merge.gate {
-        run_gate(a, g, &pr.base, &head, say)
-            .await
-            .map_err(|e| with_retry(e, a, pushed, &head))?;
+        match detach {
+            Some(d) => d.run_gate(a, g, &pr.base, &head, say).await,
+            None => run_gate(a, g, &pr.base, &head, say).await,
+        }
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
     required_checks(a, cfg.merge.gate.is_some(), pushed, say)
         .await
@@ -2754,6 +2849,8 @@ esac
     /// Merges with a gate that leaves `start` running with its output and exits `exit`; returns
     /// that process, the merge's result and the line that names it.
     async fn merge_past_a_leftover(start: &str, exit: u8) -> (Left, Result<Merged>, String) {
+        // What the gate leaves never lets go of its output: the merge waits the whole bound.
+        SHORT_DRAIN.set(Some(Duration::from_secs(2)));
         let mut f = Fake::new();
         f.machine = config_of("[merge]\ngate = \"gate.sh\"\n").unwrap();
         let co = f.dir.path().join("checkout");
@@ -2772,12 +2869,19 @@ esac
         let t = std::time::Instant::now();
         let (r, said) = f.run(H, None).await;
         assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
+        assert!(t.elapsed() >= drain(), "the output was not read out");
         let pid = std::fs::read_to_string(&left).unwrap();
         let left = Left(pid.trim().parse().unwrap());
         assert!(said.iter().any(|l| l == "said"), "{said:?}");
         let named = said.iter().find(|l| l.contains("still held its output"));
         let named = named.unwrap_or_else(|| panic!("{said:?}")).clone();
         (left, r, named)
+    }
+
+    /// #1563: the shipped wait for an ended command's output.
+    #[test]
+    fn a_gates_output_is_read_for_five_seconds_after_it_ended() {
+        assert_eq!(DRAIN, Duration::from_secs(5));
     }
 
     #[tokio::test]
