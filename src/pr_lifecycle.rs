@@ -1696,6 +1696,78 @@ mod tests {
         }
     }
 
+    /// Each kind of author, and what each kind may still do.
+    #[test]
+    fn an_author_is_one_kind_and_each_rule_names_the_kinds_it_refuses() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let told = |implementer_candidate| ReadyEvidence {
+            worker: a.into(),
+            sha: None,
+            implementer_candidate,
+            profile: None,
+            repo: None,
+            lead: None,
+            at: Utc::now(),
+        };
+        let open = |implementer: Option<&str>, before: &[&str], leads: &[&str], evidence| OpenPr {
+            implementer: implementer.map(Into::into),
+            implementer_predecessors: before.iter().map(|i| i.to_string()).collect(),
+            lead_authors: leads.iter().map(|i| i.to_string()).collect(),
+            ready_evidence: evidence,
+            ..Default::default()
+        };
+        // What `a` is, whether it may review `b`'s work, and whether it may be named.
+        for (what, open, kind, independent, nameable) in [
+            ("nobody", open(None, &[], &[], vec![]), None, true, true),
+            (
+                "bound",
+                open(Some(a), &[], &[a], vec![]),
+                Some(Author::Implementer),
+                false,
+                false,
+            ),
+            (
+                "before it",
+                open(Some(b), &[a], &[], vec![]),
+                Some(Author::Implementer),
+                false,
+                false,
+            ),
+            (
+                "a lead",
+                open(None, &[], &[a], vec![]),
+                Some(Author::Lead),
+                true,
+                false,
+            ),
+            (
+                "a lead passing it on",
+                open(Some(b), &[], &[a], vec![told(false)]),
+                None,
+                true,
+                true,
+            ),
+            (
+                "a worker not bound",
+                open(Some(b), &[], &[], vec![told(true)]),
+                Some(Author::Ready),
+                true,
+                false,
+            ),
+            (
+                "nobody bound",
+                open(None, &[], &[], vec![told(false)]),
+                Some(Author::Ready),
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(author(&open, a), kind, "{what}");
+            assert_eq!(independent_reviewer(&open, a, b), independent, "{what}");
+            assert_eq!(naming_refused(&open, a, b).is_none(), nameable, "{what}");
+        }
+    }
+
     #[test]
     fn every_state_refuses_the_moves_the_table_does_not_list() {
         let mut s = PrLifecycle::default();
@@ -3553,123 +3625,5 @@ mod tests {
             "{:?}",
             open.review
         );
-    }
-}
-
-/// #1541 slice 3, removed in the next commit.
-#[cfg(test)]
-pub(crate) mod old {
-    use super::*;
-    pub(crate) fn old_independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
-        reviewer != worker
-            && open.implementer.as_deref() != Some(reviewer)
-            && !open
-                .implementer_predecessors
-                .iter()
-                .any(|old| old == reviewer)
-    }
-
-    pub(crate) fn old_lead_author(open: &OpenPr, agent: &str) -> bool {
-        open.implementer.is_none() && open.lead_authors.iter().any(|a| a == agent)
-    }
-
-    pub(crate) fn old_naming_refused(open: &OpenPr, reviewer: &str, by: &str) -> Option<String> {
-        if reviewer == by {
-            return Some(format!("{by} cannot name itself the reviewer"));
-        }
-        let worker = open.ready.as_ref().map(|r| r.worker.as_str());
-        if !old_independent_reviewer(open, reviewer, worker.unwrap_or(""))
-            || old_lead_author(open, reviewer)
-            || open.ready_evidence.iter().any(|r| {
-                r.worker == reviewer && (r.implementer_candidate || open.implementer.is_none())
-            })
-        {
-            return Some(format!("{reviewer} is the PR's author"));
-        }
-        None
-    }
-
-    pub const A: &str = "agent:h/s/a";
-    pub const B: &str = "agent:h/s/b";
-    pub const C: &str = "agent:h/s/c";
-    pub const SHA: &str = "0123456789012345678901234567890123456789";
-    pub fn t0() -> DateTime<Utc> {
-        "2026-01-01T00:00:00Z".parse().unwrap()
-    }
-
-    /// Every way agents can have written a PR. A predecessor needs an implementer: the fold adds
-    /// it in the step that binds the replacement, and nothing unbinds one.
-    pub fn authored() -> Vec<OpenPr> {
-        let mut out = vec![];
-        let own = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
-        let told = |worker: &str, implementer_candidate| ReadyEvidence {
-            worker: worker.into(),
-            sha: Some(SHA.into()),
-            implementer_candidate,
-            profile: None,
-            repo: None,
-            lead: None,
-            at: t0(),
-        };
-        for implementer in [None, Some(A), Some(B)] {
-            for predecessors in [&[][..], &[A], &[C, A]] {
-                if implementer.is_none() && !predecessors.is_empty() {
-                    continue;
-                }
-                for leads in [&[][..], &[A], &[C], &[A, C]] {
-                    for ready in [None, Some(A), Some(B)] {
-                        for evidence in [
-                            vec![],
-                            vec![told(A, true)],
-                            vec![told(A, false)],
-                            vec![told(B, true), told(C, false)],
-                        ] {
-                            out.push(OpenPr {
-                                implementer: implementer.map(Into::into),
-                                implementer_predecessors: own(predecessors),
-                                lead_authors: own(leads),
-                                ready: ready.map(|w: &str| Ready {
-                                    sha: SHA.into(),
-                                    worker: w.into(),
-                                    profile: None,
-                                    repo: None,
-                                    lead: None,
-                                    at: t0(),
-                                }),
-                                ready_evidence: evidence,
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn slice3_authors_are_read_as_before() {
-        let mut seen = std::collections::BTreeMap::<String, usize>::new();
-        for open in authored() {
-            for who in [A, B, C, "agent:h/s/d"] {
-                assert_eq!(
-                    lead_author(&open, who),
-                    old_lead_author(&open, who),
-                    "{open:?}"
-                );
-                for other in [A, B, C, ""] {
-                    assert_eq!(
-                        independent_reviewer(&open, who, other),
-                        old_independent_reviewer(&open, who, other),
-                        "{who} {other} {open:?}"
-                    );
-                    let new = naming_refused(&open, who, other);
-                    assert_eq!(new, old_naming_refused(&open, who, other), "{who} {open:?}");
-                }
-                *seen.entry(format!("{:?}", author(&open, who))).or_default() += 1;
-            }
-        }
-        println!("{seen:?}");
-        assert_eq!(seen.len(), 4, "{seen:?}");
     }
 }
