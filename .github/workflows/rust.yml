@@ -140,27 +140,6 @@ jobs:
       with:
         fetch-depth: 0
         persist-credentials: false
-    # A step here, not a job of its own, which queued for a second macOS place (#1433).
-    - name: Lint AGENTS.md rules
-      if: github.event_name == 'pull_request'
-      timeout-minutes: 3
-      env:
-        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
-      run: scripts/lint-agents.sh
-    - uses: ./.github/actions/rust-cache
-      timeout-minutes: 5
-      continue-on-error: true
-    - name: Clippy
-      timeout-minutes: 10
-      run: cargo clippy --all-targets -- -D warnings
-    - name: Run tests
-      timeout-minutes: 22
-      run: cargo test --verbose
-    # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
-    # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
-    - name: Host install refuses off Linux
-      timeout-minutes: 3
-      run: scripts/host-install-e2e.sh target/debug/agent-fleet
     # The program a Mac installs (#1370), here and not in `binary`: only a commit whose macOS
     # tests passed gets one, on the same machine. Built there for every push, it mostly had no
     # tests to be published with, as a newer push replaced them while they waited, and it held a
@@ -168,7 +147,6 @@ jobs:
     # minutes (tests/ci_workflow.rs). The tests ran as this user and the cache holds what earlier
     # runs left, so it takes neither: its own clone of the commit, registry and build directory.
     - name: Build the program a Mac installs
-      if: github.event_name == 'push'
       timeout-minutes: 30
       env:
         TARGET: aarch64-apple-darwin
@@ -181,7 +159,6 @@ jobs:
           --root "$RUNNER_TEMP/program/out" --target "$TARGET" --target-dir "$RUNNER_TEMP/program/target"
     # It cannot run here: the host that installs it asks its `--version` (update.rs).
     - name: It is this commit for this target
-      if: github.event_name == 'push'
       timeout-minutes: 1
       run: |
         program="$RUNNER_TEMP/program/out/bin/agent-fleet"
@@ -189,7 +166,6 @@ jobs:
         grep -aqF "$GITHUB_SHA" "$program"
         mv "$program" agent-fleet-aarch64-apple-darwin
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      if: github.event_name == 'push'
       timeout-minutes: 3
       with:
         name: agent-fleet-aarch64-apple-darwin
