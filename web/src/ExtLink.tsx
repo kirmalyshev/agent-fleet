@@ -7,7 +7,7 @@ import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
  * Astryx's external link, with the mark held to the last character: a long address wraps, and
  * `isExternalLink`'s own mark can then drop onto a line of its own.
  */
-// Measurement only, change 1.
+// Measurement only, change 2.
 export function ExtLink({children, ...props}: Omit<ComponentProps<typeof Link>, 'children' | 'isExternalLink'> & {children: string}) {
   const characters = Array.from(children);
   const last = characters.pop();
