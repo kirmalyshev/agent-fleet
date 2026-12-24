@@ -12,7 +12,21 @@ const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 
 /// A ring held by a dialog or an unreadable screen this long alerts the recipient's lead (#832).
 const HELD_ALERT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
 /// How long after a queued ring the host waits before it looks for the text on the screen.
-const QUEUE_CHECK: Duration = Duration::from_secs(2);
+/// How long a ring waits for herdr to show the agent `working` again. A test that expects none
+/// sits it out; one that expects it is woken by the event.
+const SAW_WORKING_SHIPPED: Duration = Duration::from_secs(20);
+const SAW_WORKING: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    SAW_WORKING_SHIPPED
+};
+/// How long after typing into a busy pane its screen is read for the ring.
+const QUEUE_CHECK_SHIPPED: Duration = Duration::from_secs(2);
+const QUEUE_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    QUEUE_CHECK_SHIPPED
+};
 
 impl Host {
     /// Rings doorbells for this host's agents. `msg.delivered` is written only after this host
@@ -884,7 +898,7 @@ impl Host {
 
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + SAW_WORKING;
         loop {
             let next = self.seen.notified();
             let now = self.panes.read().running(pane).map(|l| l.working);
@@ -1183,13 +1197,25 @@ mod tests {
         host_with_delivered_kind(dir, status, ago_min, rings, read, program, managed, "ASK").await
     }
 
+    /// The ring was typed, and the check that reads the screen after it is over.
+    async fn rung_and_checked(fake: &FakeHerdr) {
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
+    }
+
+    /// #1563: a test build reads sooner; the product waits two seconds.
+    #[test]
+    fn a_queued_ring_is_read_back_after_two_seconds() {
+        assert_eq!(QUEUE_CHECK_SHIPPED, Duration::from_secs(2));
+    }
+
     /// #504: a tell typed once into an agent that then restarts is rung to the new one.
     #[tokio::test]
     async fn an_unseen_ring_is_typed_again_to_a_restarted_agent() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         host.agent_down("w:1", "agent left the pane").await;
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
@@ -1210,14 +1236,14 @@ mod tests {
             .unwrap();
         let first = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         first.abort();
         let _ = first.await;
         fake.set("idle").await;
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
     }
 
@@ -1240,7 +1266,7 @@ mod tests {
         fake.set("idle").await;
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
     }
 
@@ -1301,7 +1327,7 @@ mod tests {
         let first = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         // One more pass, which saves what the loop holds now.
         host.wake.notify_one();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2435,7 +2461,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "it was typed once");
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
     }
@@ -2445,7 +2471,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
         // Past RETRY_AFTER, still unseen: no second typing.
@@ -2458,6 +2484,8 @@ mod tests {
             if types(&host).contains(&"msg.delivered".to_string()) {
                 break;
             }
+            // The loop looks again when woken, not only on its own 10 s tick.
+            host.wake.notify_one();
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(types(&host).contains(&"msg.delivered".to_string()));
@@ -2469,10 +2497,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         fake.set("idle").await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(
             fake.prompts.lock().unwrap().len(),
             1,
@@ -2500,6 +2528,12 @@ mod tests {
         }
         assert!(ok, "delivered off the transcript");
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
+    }
+
+    /// #1563: a test build gives up sooner; the product's bound is twenty seconds.
+    #[test]
+    fn a_ring_waits_twenty_seconds_for_working() {
+        assert_eq!(SAW_WORKING_SHIPPED, Duration::from_secs(20));
     }
 
     #[tokio::test]
