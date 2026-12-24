@@ -227,6 +227,7 @@ pub fn end(
 ) -> Vec<String> {
     let signal = |m: Member, sig: i32| {
         if still(tree.server, m, owner, named) {
+            // lint-allow(proof): this module proves its own stand-ins, read again just above.
             // SAFETY: a plain signal to a pid just proven to be this process.
             unsafe { libc::kill(m.pid as i32, sig) };
         }
