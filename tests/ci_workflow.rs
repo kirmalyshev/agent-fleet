@@ -104,6 +104,10 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
         linux.contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""),
         "the Linux tests fail without tmux instead of skipping"
     );
+    assert!(
+        linux.contains("        RUST_TEST_THREADS: \"32\"\n"),
+        "the tests mostly wait: one a core takes three times as long"
+    );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
 }

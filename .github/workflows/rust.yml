@@ -58,6 +58,9 @@ jobs:
       timeout-minutes: 20
       env:
         AGENT_FLEET_REQUIRE_TMUX: "1"
+        # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
+        # 40 (#1563).
+        RUST_TEST_THREADS: "32"
       run: cargo test --verbose
 
   # The check the merge gate reads. It runs whatever became of its parts and passes only when each
