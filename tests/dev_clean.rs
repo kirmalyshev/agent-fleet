@@ -118,16 +118,12 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         .unwrap();
     let sleeper = String::from_utf8_lossy(&out.stdout).trim().to_string();
     // Merged PR, a `dev up` service in its slot: `down --release`, then retired.
-    let port = loop {
-        let p = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if (20000..65000).contains(&p) {
-            break p;
-        }
-    };
+    // Below the ports the system gives to a `bind` of port 0 (Linux from 32768, macOS from 49152):
+    // no test running beside this one can be given it before `dev up` uses it. Under `dev_env`'s
+    // range, which starts at 20000.
+    let port = (12000 + std::process::id() as u16 % 4000..20000)
+        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+        .expect("a free port below 20000");
     let served_dir = t.join("served");
     git(
         &a,
