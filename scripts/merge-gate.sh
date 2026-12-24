@@ -55,6 +55,8 @@ slow() {
 # The tests, after their compile: `two_hosts`, one test of half a minute that mostly waits, runs
 # beside every other test binary (#1790). Both are waited for, and either refuses.
 run_tests() {
+    # The machine's load before the tests add to it: two gates' times compare only at like load.
+    step "load at the start of the test step: $(uptime | sed 's/.*load average[s]*: *//')"
     build test --no-run
     slow "$log"
     others=--bins
