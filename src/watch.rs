@@ -74,21 +74,12 @@ impl Evidence {
         let deepest = self
             .deepest
             .as_deref()
-            .map(|d| format!("; deepest: {}", short_cmd(d)))
+            .map(|d| format!("; deepest: {}", crate::cmdline::short_cmd(d)))
             .unwrap_or_default();
         format!(
             "{}% CPU, {out}, no working child for {ticks_min}m{deepest}",
             self.cpu_pct
         )
-    }
-}
-
-/// A command line cut to fit a one-line notice.
-pub fn short_cmd(c: &str) -> String {
-    const MAX: usize = 120;
-    match c.char_indices().nth(MAX) {
-        Some((i, _)) => format!("{}…", &c[..i]),
-        None => c.to_string(),
     }
 }
 
@@ -1058,7 +1049,7 @@ impl<'a> Tick<'a> {
         }
         // An MCP server is skipped, not busy: its parent can still be hung. A listener is a
         // server it keeps, and keeps its parent busy. A skipped subtree's streaks end.
-        let mcp = is_mcp(p);
+        let mcp = crate::scan::is_mcp(p);
         if mcp || self.seen.listening.contains(&pid) {
             self.skip(pid);
             return !mcp;
@@ -1103,15 +1094,6 @@ impl<'a> Tick<'a> {
         push(self, verdict);
         false
     }
-}
-
-/// ponytail: "mcp" in a non-flag argv word marks an MCP server started through a shell
-/// (`npx -y some-mcp`, `docker run … github-mcp-server`); a task naming mcp counts too.
-pub(crate) fn is_mcp(p: &Proc) -> bool {
-    p.args.as_deref().is_some_and(|a| {
-        a.split_whitespace()
-            .any(|w| !w.starts_with('-') && w.to_lowercase().contains("mcp"))
-    })
 }
 
 // ---------- the host's tick ----------
@@ -1474,7 +1456,7 @@ impl Sample {
                 p.name
             ));
         }
-        if command == Some(pid) || is_mcp(p) {
+        if command == Some(pid) || crate::scan::is_mcp(p) {
             return Some(format!(
                 "pid {pid} ({}) is an agent's own child or an MCP server, which the watch never reports",
                 p.name
@@ -1945,7 +1927,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             .0
             .get(&pid)
             .map_or((String::from("?"), String::new()), |p| {
-                let cmd = short_cmd(p.args.as_deref().unwrap_or(&p.name));
+                let cmd = crate::cmdline::short_cmd(p.args.as_deref().unwrap_or(&p.name));
                 let age = p
                     .started
                     .map(|t| format!(", up {}", crate::ui::ago(now, t)))
@@ -2304,7 +2286,7 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
         if question.chars().count() > crate::hub::MAX_ASK_QUESTION {
             question = asked("A worktree");
         }
-        let q = crate::rotate::sh_quote;
+        let q = crate::cmdline::sh_quote;
         let text = format!(
             "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --option push --option 'remove the worktree' --option keep --context {}",
             st.unpushed,

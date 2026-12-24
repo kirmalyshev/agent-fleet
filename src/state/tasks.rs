@@ -1241,6 +1241,12 @@ pub fn task_project(repo: &str) -> &str {
     repo.rsplit('/').next().unwrap_or(repo)
 }
 
+/// `task:<repo name>/<issue>`: the one id an issue has, whether a spawn assigns it or the agent
+/// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
+pub fn task_id(repo: &str, issue: u64) -> String {
+    format!("task:{}/{issue}", task_project(repo))
+}
+
 /// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the
 /// project names; a slug that is not all digits names work with no issue (#785).
 pub fn issue_of(task: &str) -> Option<(&str, u64)> {

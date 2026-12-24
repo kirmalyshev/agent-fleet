@@ -112,12 +112,6 @@ pub fn render(template: &str, vals: &BTreeMap<String, String>) -> Result<String>
 }
 
 use crate::state::task_project;
-/// `task:<repo name>/<issue>`: the one id an issue has, whether a spawn assigns it or the agent
-/// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
-pub fn task_id(repo: &str, issue: u64) -> String {
-    format!("task:{}/{issue}", task_project(repo))
-}
-
 /// `task:<repo name>/<name>`: the task of a `--title` spawn, which has no issue.
 pub fn title_task_id(repo: &str, name: &str) -> String {
     format!("task:{}/{name}", task_project(repo))
@@ -134,7 +128,7 @@ pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
 /// with no issue has none; the replaced agent's task stays where it is.
 pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
     match (r.issue, &r.replaces) {
-        (Some(i), _) => Some(task_id(&r.repo, i)),
+        (Some(i), _) => Some(crate::state::task_id(&r.repo, i)),
         (None, None) => Some(title_task_id(&r.repo, &r.name)),
         (None, Some(_)) => None,
     }
@@ -2758,11 +2752,11 @@ pub fn background_shells(procs: &crate::scan::Procs, shell: u32) -> Vec<String> 
             continue;
         }
         let Some(p) = procs.0.get(&pid) else { continue };
-        if crate::watch::is_mcp(p) {
+        if crate::scan::is_mcp(p) {
             continue;
         }
         if p.ppid != shell && SHELLS.contains(&p.name.rsplit('/').next().unwrap_or(&p.name)) {
-            let args = p.args.as_deref().map(crate::watch::short_cmd);
+            let args = p.args.as_deref().map(crate::cmdline::short_cmd);
             let line = format!("{}({pid}) {}", p.name, args.unwrap_or_default());
             out.push((pid, line.trim_end().to_string()));
             continue;
@@ -10312,7 +10306,7 @@ profile = "devin"
 
     #[test]
     fn an_issue_has_one_task_id() {
-        assert_eq!(task_id("owner/repo", 7), "task:repo/7");
+        assert_eq!(crate::state::task_id("owner/repo", 7), "task:repo/7");
         assert_eq!(task_project("owner/repo"), "repo");
     }
 
@@ -10879,7 +10873,7 @@ profile = "devin"
         assert!(
             export.contains(&format!(
                 "CLAUDE_CONFIG_DIR={}",
-                crate::rotate::sh_quote(&home.join("claude-work").to_string_lossy())
+                crate::cmdline::sh_quote(&home.join("claude-work").to_string_lossy())
             )),
             "{export}"
         );

@@ -2173,7 +2173,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
                 h.command
                     .as_deref()
-                    .map_or("?".into(), crate::watch::short_cmd),
+                    .map_or("?".into(), crate::cmdline::short_cmd),
                 h.pid,
                 h.agent
                     .as_deref()

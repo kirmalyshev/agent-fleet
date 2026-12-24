@@ -7,6 +7,7 @@ mod checkpoint;
 mod chores;
 mod cli;
 mod client;
+mod cmdline;
 mod dev;
 mod devin;
 mod doctor;

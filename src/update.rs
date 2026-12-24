@@ -542,17 +542,6 @@ fn keep_prev(exe: &Path, prev: &Path, link: bool) -> Result<()> {
     done.map_err(|e| anyhow!("keep the old binary as {}: {e}", prev.display()))
 }
 
-/// The running binary's path. Linux names a binary replaced under it `<path> (deleted)`.
-pub(crate) fn this_exe() -> Result<PathBuf> {
-    Ok(not_deleted(std::env::current_exe()?))
-}
-
-fn not_deleted(exe: PathBuf) -> PathBuf {
-    exe.to_str()
-        .and_then(|s| s.strip_suffix(" (deleted)"))
-        .map_or(exe.clone(), PathBuf::from)
-}
-
 /// The requests that ask `me` (or every host) and it has not answered: still fresh enough to
 /// run, or — however old — whose `target` is the commit `running` already is, which want only
 /// the `current` answer (a restarted host proves its update took without pulling again).
@@ -1266,7 +1255,7 @@ pub async fn update_loop(host: Arc<Host>) {
             refuse_updates(&io, &me, COMMIT).await;
         }
     }
-    let exe = this_exe();
+    let exe = crate::cmdline::this_exe();
     match &exe {
         Ok(exe) => {
             if let Some(dir) = exe.parent() {
@@ -2325,14 +2314,17 @@ chmod +x "$root/bin/agent-fleet"
     /// The host spawns while a replaced binary waits for a gate (#1285): from the file now there.
     #[test]
     fn the_host_starts_itself_from_the_path_of_a_replaced_binary() {
-        let path = |p: &str| not_deleted(PathBuf::from(p));
+        let path = |p: &str| crate::cmdline::not_deleted(PathBuf::from(p));
         assert_eq!(
             path("/x/agent-fleet (deleted)"),
             PathBuf::from("/x/agent-fleet")
         );
         assert_eq!(path("/x/agent-fleet"), PathBuf::from("/x/agent-fleet"));
         for src in [include_str!("queued.rs"), include_str!("chores.rs")] {
-            assert!(!src.contains("env::current_exe"), "use update::this_exe");
+            assert!(
+                !src.contains("env::current_exe"),
+                "use crate::cmdline::this_exe"
+            );
         }
     }
 

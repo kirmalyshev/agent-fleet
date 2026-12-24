@@ -16,8 +16,7 @@ use crate::event::*;
 use crate::host::Host;
 use crate::mux::herdr_call;
 use crate::spawn::{
-    Profile, hand_off, host_handoff_request, load_in, quota_kind, reached_working,
-    replacement_open, task_id,
+    Profile, hand_off, host_handoff_request, load_in, quota_kind, reached_working, replacement_open,
 };
 use crate::state::{Agent, Quota, Spawn, State};
 pub(crate) use crate::state::{QUOTA_WAIT, RL_DEFAULT, limited, recorded_reset, retry_in};
@@ -2504,7 +2503,7 @@ fn never_started(
     let task_done = sp
         .request
         .issue
-        .map(|i| task_id(&sp.request.repo, i))
+        .map(|i| crate::state::task_id(&sp.request.repo, i))
         .and_then(|t| state.tasks.get(&t).map(|t| t.state()))
         .is_some_and(|st| st.is_terminal());
     if state
@@ -4974,7 +4973,7 @@ profile = "work"
         );
         // a completed task is never reported
         s.tasks.insert(
-            task_id("o/r", 7),
+            crate::state::task_id("o/r", 7),
             crate::state::task_for_test("r", "t", TaskState::Completed, None, Utc::now()),
         );
         assert_eq!(
