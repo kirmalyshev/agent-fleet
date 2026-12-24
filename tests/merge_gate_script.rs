@@ -188,6 +188,31 @@ fn two_hosts_runs_beside_the_other_tests_and_either_failing_refuses() {
 }
 
 #[test]
+fn the_gates_own_target_is_removed_when_over_the_limit_and_only_then() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    // As here: the gate's `git clean` leaves an ignored target/.
+    let tip = commit(&work, ".gitignore", "target/\n");
+    git(&work, &["push", "-q", "origin", "main"]);
+    // The first run makes the gate's tree and, with the fake cargo, its target/.
+    assert!(gate(t.path(), &work, &head, &tip).0);
+    let cleaned = || {
+        let args = std::fs::read_to_string(t.path().join("cargo.log.args")).unwrap();
+        args.lines()
+            .filter(|l| l.starts_with("clean "))
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    assert!(gate(t.path(), &work, &head, &tip).0);
+    assert!(cleaned().is_empty(), "under 20 GB: {:?}", cleaned());
+    let env = [("AGENT_FLEET_GATE_TARGET_MAX_KB", "0")];
+    assert!(gate_with(t.path(), &work, &head, &tip, &env).0);
+    let tree = t.path().canonicalize().unwrap().join("merge-gate.result");
+    let want = format!("clean -q --target-dir {}/target", tree.display());
+    assert_eq!(cleaned(), [want]);
+}
+
+#[test]
 fn a_conflict_refuses_and_a_moved_head_refuses() {
     let t = tempfile::tempdir().unwrap();
     let (work, head) = setup(t.path());
