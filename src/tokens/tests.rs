@@ -245,6 +245,7 @@ fn a_folder_is_counted_before_it_is_removed_and_what_is_not_read_is_said() {
         at("10:05:00"),
         Duration::from_secs(5),
     );
+    // lint-allow(proof): a test removes its own temp folder.
     std::fs::remove_dir_all(f.projects.join("p")).unwrap();
     assert_eq!(f.pass("11:00:00"), [row("", 3)]);
 
@@ -252,6 +253,7 @@ fn a_folder_is_counted_before_it_is_removed_and_what_is_not_read_is_said() {
     f.write("s1.jsonl", &[answer("m2", "11:30:00", 3)]);
     f.ledger
         .before_delete(&f.projects.join("p"), at("11:40:00"), Duration::ZERO);
+    // lint-allow(proof): a test removes its own temp folder.
     std::fs::remove_dir_all(f.projects.join("p")).unwrap();
     let got = f.pass("13:00:00");
     assert_eq!(got.len(), 1);
