@@ -361,3 +361,66 @@ test('Talk keeps Start new, and J, K and Enter open a row of its list', async ()
     board = BOARD;
   }
 });
+
+// Playwright has no on-screen keyboard: what iOS tells the page about one is told by hand (#1669).
+const keyboard = (page: Page, height: number, top = 0) =>
+  page.evaluate(
+    ([height, top]) => {
+      const view = window.visualViewport!;
+      Object.defineProperty(view, 'height', {configurable: true, get: () => height});
+      Object.defineProperty(view, 'offsetTop', {configurable: true, get: () => top});
+      view.dispatchEvent(new Event('resize'));
+    },
+    [height, top],
+  );
+/** `at` comes to lie whole inside what is seen, with nothing over it. */
+const inSight = async (page: Page, at: Locator, height: number, top = 0) => {
+  await page.waitForFunction(
+    ([node, top, height]) => {
+      const r = (node as Element).getBoundingClientRect();
+      return r.height > 0 && r.top >= (top as number) && r.bottom <= (top as number) + (height as number) && [r.top + 2, r.bottom - 2].every(y => (node as Element).contains(document.elementFromPoint(r.left + Math.min(r.width / 2, 20), y)));
+    },
+    [await at.elementHandle(), top, height] as const,
+    {timeout: 5000},
+  );
+};
+
+test('with a phone keyboard up the terminal keeps its input line and keys in sight, and the question its note and Send', () =>
+  asking({ask}, () =>
+    hub.open('#tab=kanban&token=good', PHONE, async page => {
+      const pane = await live(page);
+      await shows(page, count => count === 30);
+      const card = page.locator('[data-talk] [data-card="q9"]');
+      const key = page.getByRole('button', {name: 'Esc'});
+      for (const top of [0, 60]) {
+        await page.locator('[data-pane]').tap();
+        await keyboard(page, 420, top);
+        await inSight(page, page.getByRole('button', {name: 'Back'}), 420, top);
+        await inSight(page, key, 420, top);
+        // xterm lays layers over its rows: the input line is measured against the box that scrolls it.
+        await page.waitForFunction(
+          ([top]) => {
+            const box = document.querySelector('[data-pane]')!.parentElement!.getBoundingClientRect();
+            const last = document.querySelector('[data-pane] .xterm-rows > div:last-child')!.getBoundingClientRect();
+            return box.top >= top && box.bottom <= top + 420 && last.top >= box.top && last.bottom <= box.bottom;
+          },
+          [top] as const,
+          {timeout: 5000},
+        );
+        assert.equal(await card.isVisible(), false);
+        await keyboard(page, 844);
+        await card.waitFor();
+      }
+      const note = card.getByRole('textbox');
+      await note.fill('Keep the old format too.');
+      await note.focus();
+      await keyboard(page, 420, 60);
+      await inSight(page, page.getByRole('button', {name: 'Back'}), 420, 60);
+      await inSight(page, note, 420, 60);
+      await inSight(page, card.getByRole('button', {name: 'Send', exact: true}), 420, 60);
+      await keyboard(page, 844);
+      await inSight(page, page.locator('[data-talk]'), 844);
+      await shows(page, count => count === 30);
+      assert.deepEqual(pane.said, [], 'the pane was sent nothing');
+    }),
+  ));
