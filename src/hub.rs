@@ -777,9 +777,7 @@ impl Hub {
             .iter()
             .map(|(id, linked)| {
                 let agent = self.state.agents.get(id);
-                let host = id
-                    .strip_prefix("agent:")
-                    .and_then(|rest| rest.split('/').next());
+                let host = crate::agent_id::agent_host(id);
                 let tasks: Vec<Value> = linked
                     .tasks
                     .iter()

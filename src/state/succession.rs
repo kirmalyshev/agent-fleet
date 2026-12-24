@@ -264,6 +264,7 @@ impl State {
         };
         let before = self.clone();
         self.retire_name(&d.agent, prev, from);
+        self.merge_given(from, &d.agent);
         self.rename(from, &d.agent);
         // `rename` leaves a state that does not round-trip as it was: then nothing moves.
         if !self.agents.contains_key(&d.agent) {
@@ -410,15 +411,15 @@ pub(crate) mod tests {
     use crate::tell::MailState;
     use chrono::Duration;
 
-    const NAME: &str = "agent:h/s/ui-lead";
-    const NEXT: &str = "agent:h/s/ui-lead-next";
+    pub(crate) const NAME: &str = "agent:h/s/ui-lead";
+    pub(crate) const NEXT: &str = "agent:h/s/ui-lead-next";
     const PREV: &str = "agent:h/s/ui-lead-prev";
     const HOST: &str = "host:h";
 
     /// A fold whose events are a second apart.
-    struct Fleet {
-        s: State,
-        at: DateTime<Utc>,
+    pub(crate) struct Fleet {
+        pub(crate) s: State,
+        pub(crate) at: DateTime<Utc>,
     }
 
     impl Fleet {
@@ -431,7 +432,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn event(&mut self, by: &str, body: Known, re: Option<&str>) -> Event {
+        pub(crate) fn event(&mut self, by: &str, body: Known, re: Option<&str>) -> Event {
             let mut e = from(by, body);
             e.re = re.map(Into::into);
             let mut e = e.into_event();
@@ -440,7 +441,7 @@ pub(crate) mod tests {
             e
         }
 
-        fn fold(&mut self, by: &str, body: Known, re: Option<&str>) -> Event {
+        pub(crate) fn fold(&mut self, by: &str, body: Known, re: Option<&str>) -> Event {
             let e = self.event(by, body, re);
             self.s.apply(&e);
             e
@@ -476,7 +477,12 @@ pub(crate) mod tests {
             self.fold(HOST, body, None);
         }
 
-        fn ask(&mut self, agent: &str, replaces: Option<&str>, takes_name: bool) -> String {
+        pub(crate) fn ask(
+            &mut self,
+            agent: &str,
+            replaces: Option<&str>,
+            takes_name: bool,
+        ) -> String {
             let mut r: SpawnRequested = serde_json::from_value(serde_json::json!({
                 "name": crate::agent_id::short(agent), "agent": agent, "host": "h",
                 "session": "s", "repo": "o/r", "branch": "b", "profile": "p", "brief": "x",
@@ -540,7 +546,7 @@ pub(crate) mod tests {
         }
 
         /// `NAME` up in `w0`, a lead with one agent under it.
-        fn lead() -> (Self, String) {
+        pub(crate) fn lead() -> (Self, String) {
             let mut f = Self::new();
             f.up("agent:h/s/boss", "wb");
             let asked = f.ask(NAME, None, false);
@@ -553,7 +559,7 @@ pub(crate) mod tests {
         }
 
         /// A handoff of `NAME` whose successor is up in `pane` and has the name to take.
-        fn due(&mut self, pane: &str) {
+        pub(crate) fn due(&mut self, pane: &str) {
             let asked = self.ask(NEXT, Some(NAME), true);
             self.up(NEXT, pane);
             self.answer(NEXT, &asked, pane);
@@ -564,7 +570,7 @@ pub(crate) mod tests {
             );
         }
 
-        fn take(&mut self, pane: &str) -> Event {
+        pub(crate) fn take(&mut self, pane: &str) -> Event {
             let prev = self.s.prev_id(NAME).unwrap();
             self.event(HOST, succeed(NAME, NEXT, &prev, pane), None)
         }
