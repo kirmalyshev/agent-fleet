@@ -665,6 +665,8 @@ mod tests {
         let (_hub, url) = hung_hub().await;
         let args = ["tell", "b", "FYI", "o/r#1", "kept"];
         let ctx = ctx_with_replica(dir.path(), &url, &args);
+        // This post waits for an answer that never comes.
+        crate::client::SHORT_POST.set(Some(std::time::Duration::from_secs(3)));
         crate::cli::tells::tell(&ctx).await.unwrap();
         let spool = std::fs::read_to_string(ctx.paths.spool()).unwrap();
         assert!(

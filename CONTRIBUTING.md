@@ -5,7 +5,8 @@ the shape before you write it.
 
 ## Set up
 
-You need stable Rust. To run the fleet itself you also need the tools in the guide's
+You need Rust with rustup: `rust-toolchain.toml` pins the version, and rustup installs it on first
+use. To run the fleet itself you also need the tools in the guide's
 [Prerequisites](docs/GUIDE.md#prerequisites); the tests do not need herdr, `gh` or a running hub.
 
 ```sh
@@ -181,6 +182,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
+| `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
@@ -249,22 +251,27 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 ## CI
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
-checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
+checks formatting and runs clippy with warnings as errors in one job and tests in another, and
+`build` passes only when both did; on macOS it runs
 clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
 forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
-build,
-not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
-the crate. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
+build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
+the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
+beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
+which also downloads the pinned toolchain meanwhile); a pull request restores it. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
 touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops processes or updates
 the binary, code only macOS compiles, and that CI itself), and a push to `main` always runs it.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
-newer push. The `web`
-job builds the page from `web/`, fails if the committed file differs, and runs its tests.
+macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
+time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The web tests
+run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
+the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
+did. One of the three builds the page from `web/` and fails if the committed file differs.
 CI must be green before a PR merges.
 
 On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
 arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
-A commit whose run was dropped or not green has no build; a later one holds its changes.
+A commit whose run was dropped or not green has no build, nor has one whose workflow files differ
+from `main`'s by the time it publishes (the job's token may not tag it); a later one holds its changes.
