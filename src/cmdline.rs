@@ -48,5 +48,19 @@ pub(crate) fn tail_bytes(s: &str, n: usize) -> String {
     s[i..].to_string()
 }
 
+/// `word` occurs in `text` case-insensitively and not as part of a longer word.
+pub(crate) fn has_word(text: &str, word: &str) -> bool {
+    let (t, w) = (text.as_bytes(), word.as_bytes());
+    let edge = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if w.is_empty() || t.len() < w.len() {
+        return false;
+    }
+    (0..=t.len() - w.len()).any(|i| {
+        t[i..i + w.len()].eq_ignore_ascii_case(w)
+            && (i == 0 || !edge(t[i - 1]))
+            && (i + w.len() == t.len() || !edge(t[i + w.len()]))
+    })
+}
+
 /// The commit this binary was built from (`build.rs`); `None` outside a git checkout.
 pub const COMMIT: Option<&str> = option_env!("AGENT_FLEET_COMMIT");

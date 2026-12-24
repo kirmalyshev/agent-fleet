@@ -1165,7 +1165,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             } else {
                 // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved. codex's
                 // model-switch picker (#385) holds the agent until someone answers it: handed off too.
-                let picker = cause.detail == crate::spawn::SWITCH_PICKER_CAUSE;
+                let picker = cause.detail == crate::screens::SWITCH_PICKER_CAUSE;
                 let broke = cause.detail == NO_CREDIT;
                 let far = picker || broke || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
                 let until = cause
@@ -1857,8 +1857,8 @@ pub async fn check(
         });
     // codex's pre-limit model-switch picker (#385) shows mid-run too, on a worked agent: unlike a
     // startup screen it reads as quota, handed off at once, never answered.
-    let on_screen = crate::spawn::blocking_screen(a.kind.as_deref(), &screen);
-    let picker = on_screen == Some(crate::spawn::SWITCH_PICKER_CAUSE);
+    let on_screen = crate::screens::blocking_screen(a.kind.as_deref(), &screen);
+    let picker = on_screen == Some(crate::screens::SWITCH_PICKER_CAUSE);
     let startup = on_screen.filter(|_| !picker);
     let quota_key = a.kind.as_deref().map(|k| agent_quota_kind(host, s, id, k));
     let quota = quota_key
@@ -1930,7 +1930,7 @@ pub async fn check(
         });
         cause = Cause {
             kind: StuckCause::Quota,
-            detail: crate::spawn::SWITCH_PICKER_CAUSE.into(),
+            detail: crate::screens::SWITCH_PICKER_CAUSE.into(),
             until: until.filter(|u| now < *u),
         };
     }

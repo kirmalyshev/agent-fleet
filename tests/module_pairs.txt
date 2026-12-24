@@ -16,7 +16,6 @@ kill mux
 kill scan
 merge red_main
 merge update
-mux spawn
 mux stuck
 orphanpr watch
 presence state
@@ -25,7 +24,6 @@ queued state
 retire sweep
 retire worktree
 rotate stuck
-setup spawn
 state tell
 sweep treelock
 sweep worktree

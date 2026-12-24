@@ -1185,7 +1185,7 @@ impl Host {
             // Unread repositories prove nothing either way: the field stays absent (#489).
             let claude_untrusted = checkouts.as_ref().and_then(|checkouts| {
                 directories::BaseDirs::new().map(|b| {
-                    crate::spawn::claude_untrusted(
+                    crate::lean::claude_untrusted(
                         checkouts,
                         self.cfg.config_dir.as_deref(),
                         b.home_dir(),

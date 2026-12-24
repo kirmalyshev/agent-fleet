@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 
 use super::quota_kind;
 use crate::brief::Issue;
+use crate::cmdline::has_word;
 use crate::event::*;
 use crate::fleet_config::{FleetConfig, SPAWN_DISK};
 use crate::state::State;
@@ -34,20 +35,6 @@ pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
         })
         .transpose()?;
     Ok((repo.to_string(), n))
-}
-
-/// `word` occurs in `text` case-insensitively and not as part of a longer word.
-pub(crate) fn has_word(text: &str, word: &str) -> bool {
-    let (t, w) = (text.as_bytes(), word.as_bytes());
-    let edge = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    if w.is_empty() || t.len() < w.len() {
-        return false;
-    }
-    (0..=t.len() - w.len()).any(|i| {
-        t[i..i + w.len()].eq_ignore_ascii_case(w)
-            && (i == 0 || !edge(t[i - 1]))
-            && (i + w.len() == t.len() || !edge(t[i + w.len()]))
-    })
 }
 
 /// The first keyword of the rule that hits, if any. Only the issue routes: `--scope` narrows the
