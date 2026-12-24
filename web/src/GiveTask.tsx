@@ -118,7 +118,8 @@ function Sent({state, says, text, said, more, agents = []}: {state: Given['state
             {text}
           </Text>
         </StackItem>
-        <Text type="supporting" color="secondary">
+        {/* One line: the task's text is what gives way, with its ellipsis. */}
+        <Text type="supporting" color="secondary" textWrap="nowrap">
           {said}
         </Text>
       </HStack>

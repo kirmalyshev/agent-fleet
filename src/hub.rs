@@ -5372,6 +5372,7 @@ console.log("ok");
                 renames: true,
                 succeeds: true,
                 scanned_at: None,
+                heavy_running: None,
                 ts: now,
                 started: Some(now),
             },

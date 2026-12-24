@@ -265,7 +265,7 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
 (`test`), both required of a PR; on macOS it runs
 clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
-forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
+34 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
 beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,

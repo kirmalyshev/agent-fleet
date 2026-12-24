@@ -602,6 +602,7 @@ mod tests {
             renames: None,
             succeeds: None,
             scanned_at: None,
+            heavy_running: None,
         }))
     }
 

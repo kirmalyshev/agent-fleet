@@ -1077,6 +1077,7 @@ impl Host {
                 // This build folds a succession (#1356).
                 succeeds: Some(true),
                 scanned_at: None,
+                heavy_running: None,
             }))))
             .await;
         if sent {
@@ -1185,6 +1186,7 @@ impl Host {
                 // This build folds a succession (#1356).
                 succeeds: Some(true),
                 scanned_at,
+                heavy_running: None,
             }))))
             .await;
             // `publish` logs a refusal. The loop runs, so the pass counts: only a hang, never a
@@ -5080,6 +5082,7 @@ pub(crate) mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
                 })),
             )
             .into_event();
