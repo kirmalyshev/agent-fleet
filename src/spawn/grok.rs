@@ -3,7 +3,8 @@
 //! folder (which retire removes). The fleet's guard is a hook of the agent's tree, so a
 //! person's own Grok never runs it, and `failClosed` denies when it cannot run. The spawn goes
 //! on only when `grok inspect`, run as the agent will run, shows that hook and no permission
-//! rule at all.
+//! rule at all. Grok runs under its own kernel sandbox, which keeps a shell or a file tool from
+//! rewriting that hook, Grok's trust and settings files and the agent's `HOME`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,11 @@ use serde_json::{Value, json};
 /// The hook's file in the agent's tree, kept out of git by the repository's `info/exclude`.
 const HOOK_FILE: &str = ".grok/hooks/agent-fleet.json";
 const HOOK_COMMAND: &str = "agent-fleet hook bash --grok";
+/// The sandbox profile the agent runs under, defined in the tree as [`SANDBOX_FILE`].
+const SANDBOX: &str = "agent-fleet";
+const SANDBOX_FILE: &str = ".grok/sandbox.toml";
+/// The first line of the fleet's profile: a file without it is someone else's.
+const SANDBOX_MARK: &str = "# written by agent-fleet";
 
 /// Whether a live run has proven that Grok honours `failClosed`, that the matcher catches its
 /// shell tool and that the hook runs before an allow rule or a prompt. Until then no spawn
@@ -69,9 +75,16 @@ pub(super) fn admit(args: &[String], in_place: bool) -> Result<()> {
     Ok(())
 }
 
-/// The arguments the fleet adds: the tree is one Grok has not seen, and only the asking mode.
-pub(super) fn args() -> [&'static str; 3] {
-    ["--trust", "--permission-mode", "default"]
+/// The arguments the fleet adds: the tree is one Grok has not seen, only the asking mode, and
+/// the sandbox.
+pub(super) fn args() -> [&'static str; 5] {
+    [
+        "--trust",
+        "--permission-mode",
+        "default",
+        "--sandbox",
+        SANDBOX,
+    ]
 }
 
 /// The agent's environment: `HOME` moved into `scratch`, and every other place a tool keeps its
@@ -99,6 +112,8 @@ pub(super) fn env(
         ("CARGO_HOME", at("CARGO_HOME", ".cargo")),
         ("RUSTUP_HOME", at("RUSTUP_HOME", ".rustup")),
         ("GH_CONFIG_DIR", gh),
+        // Its own folder under the scratch: the sandbox writes this and not `home` beside it.
+        ("TMPDIR", scratch.join("tmp").display().to_string()),
         ("AGENT_FLEET_HOME", data_dir.display().to_string()),
         ("GROK_DISABLE_AUTOUPDATER", "1".to_string()),
     ]
@@ -121,48 +136,78 @@ fn hook_body() -> String {
     format!("{body:#}\n")
 }
 
-/// Writes the fleet's hook into `tree` and keeps it out of git. A symlink on the way is refused:
-/// a repository could commit one that leads to the person's own `~/.grok`.
-pub(super) async fn write_hook(tree: &Path) -> Result<()> {
-    let mut path = tree.to_path_buf();
-    for part in Path::new(HOOK_FILE) {
-        path.push(part);
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            bail!(
-                "{} is a symlink: the fleet writes no hook through it",
-                path.display()
-            );
+/// Beyond the tree, `/tmp` and Grok's own folders, the agent writes its temp folder, the fleet's
+/// data folder (its tells) and cargo's.
+fn sandbox_body(env: &BTreeMap<String, String>) -> String {
+    let write: Vec<String> = ["TMPDIR", "AGENT_FLEET_HOME", "CARGO_HOME"]
+        .iter()
+        .filter_map(|k| env.get(*k))
+        .map(|p| toml::Value::String(p.clone()).to_string())
+        .collect();
+    format!(
+        "{SANDBOX_MARK}\n[profiles.{SANDBOX}]\nextends = \"workspace\"\nread_write = [{}]\n",
+        write.join(", ")
+    )
+}
+
+/// Writes the fleet's hook and sandbox profile into `tree` and keeps them out of git. A symlink
+/// on the way is refused: a repository could commit one that leads to the person's own `~/.grok`.
+pub(super) async fn write_hook(tree: &Path, env: &BTreeMap<String, String>) -> Result<()> {
+    for file in [HOOK_FILE, SANDBOX_FILE] {
+        let mut path = tree.to_path_buf();
+        for part in Path::new(file) {
+            path.push(part);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                bail!(
+                    "{} is a symlink: the fleet writes nothing through it",
+                    path.display()
+                );
+            }
         }
     }
-    let body = hook_body();
-    match std::fs::read_to_string(&path) {
-        Ok(old) if old == body => {}
-        Ok(_) => bail!("{} exists and is not the fleet's hook", path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path.parent().context("the hook file has no folder")?)?;
-            std::fs::write(&path, body)?;
-        }
-        Err(e) => return Err(e).context(format!("read {}", path.display())),
-    }
+    let hook = hook_body();
+    place(&tree.join(HOOK_FILE), &hook, |old| old == hook)?;
+    // An earlier agent's profile, in a tree handed on, names that agent's folders.
+    place(&tree.join(SANDBOX_FILE), &sandbox_body(env), |old| {
+        old.starts_with(SANDBOX_MARK)
+    })?;
     let common = crate::spawn::git(
         tree,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .await?;
     let exclude = PathBuf::from(common.trim()).join("info/exclude");
-    exclude_hook(&exclude).with_context(|| format!("add the hook to {}", exclude.display()))
+    for file in [HOOK_FILE, SANDBOX_FILE] {
+        exclude_hook(&exclude, file)
+            .with_context(|| format!("add {file} to {}", exclude.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes `body` to `path` unless a file is there that `ours` does not know.
+fn place(path: &Path, body: &str, ours: impl Fn(&str) -> bool) -> Result<()> {
+    match std::fs::read_to_string(path) {
+        Ok(old) if old == body => return Ok(()),
+        Ok(old) if ours(&old) => {}
+        Ok(_) => bail!("{} exists and is not the fleet's", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path.parent().context("the file has no folder")?)?;
+        }
+        Err(e) => return Err(e).context(format!("read {}", path.display())),
+    }
+    std::fs::write(path, body).with_context(|| format!("write {}", path.display()))
 }
 
 /// Appends the hook's line to a person's `info/exclude`. The file is never rewritten, and only
 /// a missing one reads as empty.
-fn exclude_hook(exclude: &Path) -> Result<()> {
+fn exclude_hook(exclude: &Path, file_name: &str) -> Result<()> {
     use std::io::Write as _;
     let said = match std::fs::read(exclude) {
         Ok(said) => said,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    let line = format!("/{HOOK_FILE}");
+    let line = format!("/{file_name}");
     if said.split(|&b| b == b'\n').any(|l| l == line.as_bytes()) {
         return Ok(());
     }
@@ -276,6 +321,7 @@ mod tests {
         assert_eq!(e["CARGO_HOME"], "/c");
         assert_eq!(e["GH_CONFIG_DIR"], "/h/.config/gh");
         assert_eq!(e["AGENT_FLEET_HOME"], "/d");
+        assert_eq!(e["TMPDIR"], "/s/tmp");
         assert!(!e.contains_key("GIT_CONFIG_GLOBAL"));
     }
 
@@ -316,14 +362,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let exclude = t.path().join("exclude");
         std::fs::write(&exclude, b"caf\xe9/\nlast").unwrap();
-        exclude_hook(&exclude).unwrap();
-        exclude_hook(&exclude).unwrap();
+        exclude_hook(&exclude, HOOK_FILE).unwrap();
+        exclude_hook(&exclude, HOOK_FILE).unwrap();
         let want = [b"caf\xe9/\nlast\n/".as_slice(), HOOK_FILE.as_bytes(), b"\n"].concat();
         assert_eq!(std::fs::read(&exclude).unwrap(), want);
         // A file that cannot be read is left alone and fails the spawn: here, a folder.
         let unread = t.path().join("dir");
         std::fs::create_dir(&unread).unwrap();
-        assert!(exclude_hook(&unread).is_err());
+        assert!(exclude_hook(&unread, HOOK_FILE).is_err());
     }
 
     #[tokio::test]
@@ -332,17 +378,26 @@ mod tests {
         let tree = t.path().join("r");
         std::fs::create_dir(&tree).unwrap();
         crate::spawn::git(&tree, &["init", "-q"]).await.unwrap();
-        write_hook(&tree).await.unwrap();
-        write_hook(&tree).await.unwrap();
+        let env = |tmp: &str| BTreeMap::from([("TMPDIR".to_string(), tmp.to_string())]);
+        write_hook(&tree, &env("/a \"b\"")).await.unwrap();
+        // The next agent of the same tree gets its own folders.
+        write_hook(&tree, &env("/c")).await.unwrap();
+        let profile = std::fs::read_to_string(tree.join(SANDBOX_FILE)).unwrap();
+        let read: toml::Value = toml::from_str(&profile).unwrap();
+        let ours = &read["profiles"][SANDBOX];
+        assert_eq!(ours["extends"].as_str(), Some("workspace"));
+        assert_eq!(ours["read_write"], toml::Value::from(vec!["/c"]));
         let said = crate::spawn::git(&tree, &["status", "--porcelain", "-uall"])
             .await
             .unwrap();
         assert_eq!(said.trim(), "");
+        std::fs::write(tree.join(SANDBOX_FILE), "[profiles.x]\n").unwrap();
+        assert!(write_hook(&tree, &env("/c")).await.is_err(), "not ours");
         let outside = t.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::remove_dir_all(tree.join(".grok")).unwrap();
         std::os::unix::fs::symlink(&outside, tree.join(".grok")).unwrap();
-        assert!(write_hook(&tree).await.is_err());
+        assert!(write_hook(&tree, &env("/c")).await.is_err());
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
     }
 }

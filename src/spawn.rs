@@ -2683,9 +2683,11 @@ async fn grok_prepare(
         }
     };
     let env = grok::env(&var, &home, &scratch, &host.cfg.data_dir);
-    std::fs::create_dir_all(scratch.join("home")).context("grok: make the agent's HOME")?;
+    for dir in ["home", "tmp"] {
+        std::fs::create_dir_all(scratch.join(dir)).context("grok: make the agent's folders")?;
+    }
     let tree = Path::new(tree);
-    grok::write_hook(tree).await?;
+    grok::write_hook(tree, &env).await?;
     let mut inspected = prof.env.clone();
     inspected.extend(env.clone());
     grok::check(program, tree, &inspected, &prof.unset_env).await?;
@@ -5805,7 +5807,13 @@ profile = "devin"
         let start = &calls.iter().find(|(m, _)| m == "agent.start").unwrap().1;
         assert_eq!(
             start["args"],
-            json!(["--trust", "--permission-mode", "default"]),
+            json!([
+                "--trust",
+                "--permission-mode",
+                "default",
+                "--sandbox",
+                "agent-fleet"
+            ]),
             "{start}"
         );
         for export in ["GROK_HOME=", "export PATH="] {
