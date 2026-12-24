@@ -196,7 +196,7 @@ pub(crate) struct Host {
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
-    pub(crate) quiet: Mutex<crate::idle::Quiet>,
+    pub(crate) quiet: Mutex<crate::quiet::Quiet>,
     /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
     /// test's says none.
     pub(crate) open_heads: Mutex<OpenHeads>,
@@ -211,7 +211,7 @@ pub(crate) struct Host {
     /// The run mode (serving, draining for a replaced binary, exiting) with the work in flight
     /// behind its one lock, so a mode change and a guard's registration cannot slip apart.
     run: Mutex<crate::run_mode::Run>,
-    /// The `merge::update_lock`s held now (`sync_gate_holds`).
+    /// The `run_mode::update_lock`s held now (`sync_gate_holds`).
     gate_holds: tokio::sync::Mutex<BTreeMap<PathBuf, crate::lock::Held>>,
     /// The commit the due self-update is for (`update_target`).
     pub(crate) update_target: Mutex<Option<String>>,
@@ -655,7 +655,7 @@ impl Host {
         self.sync_gate_holds().await;
     }
 
-    /// Holds each connected checkout's `merge::update_lock` while a due update goes first, and
+    /// Holds each connected checkout's `run_mode::update_lock` while a due update goes first, and
     /// lets all go once it no longer does, its bound included.
     pub(crate) async fn sync_gate_holds(&self) {
         let mut held = self.gate_holds.lock().await;
@@ -664,7 +664,7 @@ impl Host {
             return;
         }
         for checkout in self.cfg.checkouts_now().unwrap_or_default().into_values() {
-            let Ok(lock) = crate::merge::update_lock(&checkout).await else {
+            let Ok(lock) = crate::run_mode::update_lock(&checkout).await else {
                 continue;
             };
             if held.contains_key(&lock) {
@@ -713,7 +713,8 @@ impl Host {
     ) -> bool {
         let parked = self.parked.lock().unwrap().clone();
         let mut run = self.run.lock().unwrap();
-        let merging = |w: &String| w.starts_with(crate::merge::MERGE_WORK) && !parked.contains(w);
+        let merging =
+            |w: &String| w.starts_with(crate::run_mode::MERGE_WORK) && !parked.contains(w);
         if run.busy_work().iter().any(merging) {
             return false;
         }
@@ -1092,7 +1093,7 @@ impl Host {
                 repos: Vec::new(),
                 claude_untrusted: None,
                 stats: None,
-                commit: crate::update::COMMIT.map(str::to_string),
+                commit: crate::cmdline::COMMIT.map(str::to_string),
                 behind_since: None,
                 // Free to read, and the hub replaces the whole record: without it `rename`
                 // is refused until the first full report.
@@ -1215,7 +1216,7 @@ impl Host {
                 repos,
                 claude_untrusted,
                 stats: Some(self.stats()),
-                commit: crate::update::COMMIT.map(str::to_string),
+                commit: crate::cmdline::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(self.cfg.mux.renames()),
                 // This build folds a succession (#1356).
@@ -2987,8 +2988,12 @@ pub(crate) async fn init_path() {
 
 /// Runs until one of its loops stops. They are meant to run forever, so any stop (a panic, a
 /// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
-/// looks healthy and no longer syncs or delivers.
-pub async fn run(cfg: Config, client: Client) -> Result<()> {
+/// looks healthy and no longer syncs or delivers. `above` runs the loops of the modules built on
+/// the host (`host_loops`); it starts with the host's own and ends when one of them stops.
+pub async fn run<F>(cfg: Config, client: Client, above: impl FnOnce(Arc<Host>) -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
     init_path().await;
     let replica = Store::open(&cfg.replica)?;
     eprintln!(
@@ -3015,10 +3020,7 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
         r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),
-        r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
-        r = tokio::spawn(crate::spawn::spawn_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
-        r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
-        r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
+        r = above(host.clone()) => r,
         why = health_watchdog(START_LIMIT, QUIET_LIMIT, &host.health_at, &host.health_step) => {
             // Not `bail!`: returning drops the runtime, which waits for a thread stuck in a
             // blocking call (a `statvfs` that never returns), so the host would not end (#1246).

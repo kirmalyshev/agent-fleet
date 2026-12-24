@@ -2,6 +2,7 @@
 //! work a restart would cut short kept behind the same mutex.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
@@ -213,6 +214,26 @@ impl Run {
     fn mode(&self) -> &Mode {
         &self.mode
     }
+}
+
+/// How the busy label of a merge the host runs starts: the update knows a merge by it.
+pub(crate) const MERGE_WORK: &str = "merge of ";
+
+pub(crate) fn merge_work(repo: &str, pr: u64) -> String {
+    format!("{MERGE_WORK}{repo}#{pr}")
+}
+
+/// The lock a host holds, beside the gate's own, while its due self-update goes first (#1468). It
+/// frees itself when the host restarts or dies.
+pub(crate) const UPDATE_LOCK: &str = "agent-fleet-merge-update.lock";
+
+/// `checkout`'s `UPDATE_LOCK`.
+pub(crate) async fn update_lock(checkout: &Path) -> anyhow::Result<PathBuf> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = crate::git::answer(checkout, &args)
+        .await
+        .map_err(|e| anyhow::anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
+    Ok(PathBuf::from(common).join(UPDATE_LOCK))
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use crate::fleet_config::IdleConfig as Config;
 use crate::fleet_config::load_in;
 use crate::host::Host;
 use crate::idle_state::Ring;
+use crate::quiet::Pane;
 pub(crate) use crate::state::AUTO_RETIRE_RULE;
 use crate::state::State;
 use crate::state::{find_spawn, worktree_of};
@@ -21,73 +22,6 @@ use crate::ui::ago;
 /// The stale bound an `idle.auto_retire` ask still open is judged on (`retire::serve::stale`);
 /// the task.ended rule needs no timer.
 pub const RETIRE_AFTER: Duration = Duration::minutes(10);
-
-/// How long a finished agent's pane must show the same screen and an empty input box before
-/// the `task.ended` retire asks (#1390). Any input restarts it.
-pub const QUIET_BEFORE_RETIRE: Duration = Duration::minutes(5);
-
-/// Per candidate for the `task.ended` retire, what its pane showed and since when. Host memory
-/// only: a restarted host starts the clock again.
-#[derive(Debug, Default)]
-pub(crate) struct Quiet(BTreeMap<String, Seen>);
-
-#[derive(Debug)]
-struct Seen {
-    stretch: DateTime<Utc>,
-    screen: String,
-    since: DateTime<Utc>,
-    /// When this stretch's first screen was seen: a changed screen keeps it.
-    first: DateTime<Utc>,
-}
-
-#[derive(Debug, PartialEq)]
-enum Pane {
-    /// Quiet long enough to ask.
-    Ripe,
-    /// The clock runs.
-    Waiting,
-    /// Watched past `QUIET_BEFORE_RETIRE` and still changing: not about to be retired.
-    Restless,
-}
-
-impl Quiet {
-    /// What `id` showing `screen` in this idle stretch says about retiring it.
-    fn observe(
-        &mut self,
-        id: &str,
-        stretch: DateTime<Utc>,
-        screen: String,
-        now: DateTime<Utc>,
-    ) -> Pane {
-        let seen = self.0.get(id).filter(|q| q.stretch == stretch);
-        let first = seen.map_or(now, |q| q.first);
-        let since = seen.filter(|q| q.screen == screen).map_or(now, |q| q.since);
-        self.0.insert(
-            id.into(),
-            Seen {
-                stretch,
-                screen,
-                since,
-                first,
-            },
-        );
-        if now - since >= QUIET_BEFORE_RETIRE {
-            Pane::Ripe
-        } else if now - first >= QUIET_BEFORE_RETIRE {
-            Pane::Restless
-        } else {
-            Pane::Waiting
-        }
-    }
-
-    #[cfg(test)]
-    fn age(&mut self, by: Duration) {
-        for q in self.0.values_mut() {
-            q.since -= by;
-            q.first -= by;
-        }
-    }
-}
 
 /// Whether `kind`'s input box on `ansi` holds typed, unsent text. `None`: no box found, or a
 /// program whose box the fleet cannot read.
@@ -838,6 +772,7 @@ mod tests {
     use super::*;
     use crate::event::{Actor, ActorKind, AgentUp, Body};
     use crate::idle_state::RingEvent;
+    use crate::quiet::QUIET_BEFORE_RETIRE;
     use crate::spawn::tests::{
         Stub, checkout, fleet_toml, host_cfg, host_of, kinds, live_agent, msgs, pane_read, req, run,
     };

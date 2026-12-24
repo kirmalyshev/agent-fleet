@@ -86,7 +86,7 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
 /// The event id in a doorbell typed as a prompt, or nothing for any other prompt: the prompt
 /// text itself never leaves the machine.
 fn doorbell_id(prompt: &str) -> String {
-    crate::host::doorbell_id(prompt)
+    crate::tell::doorbell_id(prompt)
         .unwrap_or_default()
         .to_string()
 }

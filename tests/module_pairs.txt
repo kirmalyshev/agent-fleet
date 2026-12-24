@@ -6,15 +6,9 @@ fleet_config state
 handoff host
 handoff spawn
 handoff state
-host idle
-host merge
 host retire
-host shown
 host spawn
 host stuck
-host tick
-host update
-host watch
 idle recommend
 idle retire
 idle stuck
