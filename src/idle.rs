@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
 
 use crate::agent_id::{agent_prefix, short};
 use crate::doctor::{escalate, held};
 use crate::event::{AgentState, Envelope, Known, Level, MsgSent};
+use crate::fleet_config::IdleConfig as Config;
 use crate::host::Host;
 use crate::idle_state::Ring;
 use crate::spawn::load_in;
@@ -17,35 +17,6 @@ pub(crate) use crate::state::AUTO_RETIRE_RULE;
 use crate::state::State;
 use crate::state::{find_spawn, worktree_of};
 use crate::ui::ago;
-
-/// `[idle]` in fleet.toml.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields, default)]
-pub struct Config {
-    /// Minutes an agent may sit not working before its lead is rung `IDLE`/`HELD`; rung again
-    /// (`HELD` with unchanged text is never rung again, #456).
-    pub stale_min: u64,
-    /// The `task.ended` retire (#903): the fleet retires a finished agent once its pane sat
-    /// untouched `QUIET_BEFORE_RETIRE` (#1390). On by default; `false` turns it off. A repo
-    /// whose fleet.toml does not load counts as `false`.
-    pub auto_retire: bool,
-    /// Agents never rung or retired: a name, or the basename of the worktree they work in.
-    pub exempt: Vec<String>,
-    /// `[idle.repos]`: `auto_retire` per repository, over both the line above and the
-    /// repository's own fleet.toml. The host reads it from the machine's file only.
-    pub repos: crate::fleet_config::IdleRepos,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            stale_min: 20,
-            auto_retire: true,
-            exempt: Vec::new(),
-            repos: Default::default(),
-        }
-    }
-}
 
 /// The stale bound an `idle.auto_retire` ask still open is judged on (`retire::serve::stale`);
 /// the task.ended rule needs no timer.
@@ -636,7 +607,7 @@ async fn ask_retire(host: &Host, agent: &str, project: &str, rule: Option<&str>,
 /// (#712, #903), one at a time. The reducer marks each ring, so a restart does not ring twice.
 pub(crate) async fn idle(host: &Host, state: &State) {
     let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
-    let cfgs: BTreeMap<String, crate::idle::Config> = host
+    let cfgs: BTreeMap<String, crate::fleet_config::IdleConfig> = host
         .cfg
         .checkouts_now()
         .unwrap_or_default()
@@ -655,7 +626,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
         .cfg
         .config_dir
         .as_deref()
-        .map_or_else(|| Ok(Default::default()), crate::setup::idle_repos);
+        .map_or_else(|| Ok(Default::default()), crate::fleet_config::idle_repos);
     let cfg = |id: &str| {
         let spawned = find_spawn(state, id).and_then(|sp| {
             let repo = &sp.request.repo;
@@ -666,10 +637,10 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                 .is_ok_and(|r| r.auto_retire(repo).unwrap_or(c.auto_retire));
             Some(c)
         });
-        crate::idle::Config {
+        crate::fleet_config::IdleConfig {
             exempt: any_exempt.clone(),
             // Fails closed: a repo whose fleet.toml did not load gets no task.ended retire.
-            ..spawned.unwrap_or_else(|| crate::idle::Config {
+            ..spawned.unwrap_or_else(|| crate::fleet_config::IdleConfig {
                 auto_retire: false,
                 ..Default::default()
             })

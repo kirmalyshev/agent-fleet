@@ -93,7 +93,7 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
             {
                 bail!("coordinator cursor: {why}");
             }
-            if setup::registered(&dir)?.is_empty() {
+            if crate::fleet_config::registered(&dir)?.is_empty() {
                 eprintln!(
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
                 );
@@ -120,7 +120,7 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
             }
         }
         Cmd::Repo { cmd: RepoCmd::Ls } => {
-            for (repo, co) in setup::registered(&dir)? {
+            for (repo, co) in crate::fleet_config::registered(&dir)? {
                 let gone = if co.is_dir() { "" } else { "  (missing)" };
                 println!("{repo:<30} {}{gone}", co.display());
             }
@@ -445,7 +445,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         println!("coordinator tick: already running");
         return Ok(());
     };
-    let cfg = setup::tick_config(&dir)?;
+    let cfg = crate::fleet_config::tick_config(&dir)?;
     let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
@@ -482,8 +482,11 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let mut rings = Vec::new();
     if cfg.prs {
         let gh = crate::gh::bin();
-        let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
-        let watch = setup::watch_prs(&dir);
+        let slugs: Vec<String> = crate::fleet_config::registered(&dir)?
+            .keys()
+            .cloned()
+            .collect();
+        let watch = crate::fleet_config::watch_prs(&dir);
         let listed = tick::list_watched(&gh, &state, slugs, &watch).await;
         let results = &listed.results;
         // An agent whose branch is unknown might own any PR: then none is unowned.
@@ -830,7 +833,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 &file,
                 Some((pane, &name)),
                 rotate::ROTATED_OPENING,
-                setup::coordinator_model(&dir)?.as_deref(),
+                crate::fleet_config::coordinator_model(&dir)?.as_deref(),
                 &setup::lean_args(&dir)?,
             );
             Ok((name, argv))
@@ -1044,7 +1047,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     }
     rotate::read_handover(&dir, std::time::SystemTime::now())?;
     // A bad fleet.toml refuses here, before the old session is told to end its turn.
-    setup::coordinator_model(&dir)?;
+    crate::fleet_config::coordinator_model(&dir)?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

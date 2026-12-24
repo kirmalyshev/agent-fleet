@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::setup::MuxKind;
+use crate::fleet_config::MuxKind;
 
 /// Where disposable space is: the temp roots, and the fleet's per-agent scratch base of this
 /// process's `HOME` and of the user's own (a test run moves `HOME`). `$TMPDIR` is not read.

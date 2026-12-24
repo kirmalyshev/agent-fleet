@@ -224,7 +224,7 @@ impl Ctx {
             std::env::var("HERDR_PANE_ID"),
             std::env::var("HERDR_SOCKET_PATH"),
         ) {
-            let session = mux::session_here(|k| std::env::var(k).ok())
+            let session = agent_id::session_here(|k| std::env::var(k).ok())
                 .context("this pane names no herdr session")?;
             // The pane id stands in only for an agent herdr knows to be unnamed, as `agent-fleet host`
             // does; a failed lookup must not quietly give this agent a second identity.
@@ -513,7 +513,7 @@ pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
     let mut all = Vec::new();
     for name in dirs.iter().map(|(name, _)| name.as_str()).chain([own]) {
         if let Some(dir) = crate::fleet_config::machine_dir(name) {
-            all.extend(crate::setup::registered(&dir)?.into_values());
+            all.extend(crate::fleet_config::registered(&dir)?.into_values());
         }
     }
     Ok(all)

@@ -1506,7 +1506,7 @@ fn glob_match(pat: &str, name: &str) -> bool {
 /// disk, `age` the time since anything in the cache was touched.
 fn keep_target_cache(
     free_gb: f64,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     age: Duration,
     in_use: bool,
 ) -> Option<&'static str> {
@@ -1557,7 +1557,7 @@ fn free_gb(dir: &Path) -> Result<f64, String> {
 /// newer than `target_cache_max_age`, and only when nothing has it open.
 pub async fn sweep_target_caches(
     cache: &Path,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     probe: Prober,
     rep: &mut Report,
 ) {
@@ -1566,7 +1566,7 @@ pub async fn sweep_target_caches(
 
 async fn sweep_target_caches_with(
     cache: &Path,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     probe: Prober,
     rep: &mut Report,
     free: impl Fn(&Path) -> Result<f64, String>,
@@ -1739,7 +1739,7 @@ fn cargo_targets(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
 /// a wrong guess costs a rebuild.
 pub async fn sweep_scratch_targets(
     root: &Path,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     probe: Prober,
     rep: &mut Report,
 ) {
@@ -1748,7 +1748,7 @@ pub async fn sweep_scratch_targets(
 
 async fn sweep_scratch_targets_with(
     root: &Path,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     probe: Prober,
     rep: &mut Report,
     free: impl Fn(&Path) -> Result<f64, String>,
@@ -4952,8 +4952,8 @@ mod tests {
         std::fs::write(sub.join(".git"), "gitdir: ../repo/.git/modules/sub\n").unwrap();
         assert!(!is_linked(&sub));
     }
-    fn cfg28() -> crate::setup::SweepConfig {
-        crate::setup::SweepConfig::default()
+    fn cfg28() -> crate::fleet_config::SweepConfig {
+        crate::fleet_config::SweepConfig::default()
     }
 
     fn ancient(p: &Path) {

@@ -88,7 +88,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/cli/tells.rs` | `tell`, `broadcast`, `read` and `sent`: who a tell may go to (`tell_to`), the text of a report-kind tell and its refusal while you have unread tells (`report_text`), and the `msg.read` acks of `read` (`read_acks`, also used by `coordinator rotate` and `hook unread`). |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
-| `src/agent_id.rs` | Agent ids, `agent:<host>/<session>/<name>`: `short` (the part after the last `/`, or the whole id when it has none), `agent_host` (the part between `agent:` and the first `/`; `None` without the `agent:` prefix) and `agent_prefix` (`agent:<host>/<session>/`, the prefix of one session's ids). A leaf: pure fns that use no crate module. `spawn`, `host`, `cli::ctx` and `state` re-export what each held before. |
+| `src/agent_id.rs` | Agent ids, `agent:<host>/<session>/<name>`: `short` (the part after the last `/`, or the whole id when it has none), `agent_host` (the part between `agent:` and the first `/`; `None` without the `agent:` prefix) and `agent_prefix` (`agent:<host>/<session>/`, the prefix of one session's ids); `session_here`, the herdr session the environment puts us in. A leaf: pure fns that use no crate module. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table (a held answer and its Undo too), its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
@@ -179,7 +179,8 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
 | `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
 | `src/handoff/request.rs` | A handoff's request and tree: what the replacement takes over, the `spawn.requested` the CLI or a host writes for it, and which worktree it may take. |
-| `src/fleet_config.rs` | `fleet.toml`: its shape (`FleetConfig`, `Profile`, `Rule`), its validation, and which file a CLI or a host reads (`load_in`, `find_for`). |
+| `src/fleet_config.rs` | `fleet.toml`: its shape (`FleetConfig`, `Profile`, `Rule`), its validation, and which file a CLI or a host reads (`load_in`, `find_for`). A section's type lives here, not in the module that reads it. |
+| `src/fleet_config/machine.rs` | What only the machine's own `fleet.toml` sets: its sections (`[sweep]`, `[coordinator]`, `[doctor]`, `[repos]`, `mux`, …) and a reader for each. |
 | `src/spawn.rs` | Briefs, the host's spawn executor and `spawn_loop`. |
 | `src/spawn/pane.rs` | Driving a spawn's pane: shell input and ctrl-c, the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`), reading the screen. |
 | `src/spawn/programs.rs` | What spawn knows about each agent program: claude's readiness and folder trust, codex's start arguments, agy's log, the browser MCP filter, the blocking startup screens, a profile's quota account. The executor, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs` still choose per kind. |

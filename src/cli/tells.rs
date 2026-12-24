@@ -166,7 +166,7 @@ pub(crate) async fn broadcast(ctx: &Ctx) -> Result<()> {
     }
     let me = ctx.me().await?;
     let checkouts = match spawn::machine_dir(&ctx.cli.instance) {
-        Some(d) => setup::registered(&d)?,
+        Some(d) => crate::fleet_config::registered(&d)?,
         None => Default::default(),
     };
     let out = broadcast::resolve(&state, &audience, &me.id, &checkouts);

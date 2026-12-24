@@ -873,7 +873,7 @@ Blocked: {} (agent {agent} holds pane {pane})",
 
 /// The herdr half of `hook bash`: the first write in the line into a pane another agent holds,
 /// as herdr answers `agent.get` (`--session <name>` asks that session's socket). The caller's
-/// own session is `mux::session_here`'s. No socket, no answer, or no agent there: the write
+/// own session is `agent_id::session_here`'s. No socket, no answer, or no agent there: the write
 /// passes; every lookup together gets a second.
 pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
     let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
@@ -886,7 +886,7 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
     }
     let env = |k: &str| std::env::var(k).ok();
     let sock = std::path::PathBuf::from(env("HERDR_SOCKET_PATH")?);
-    let session = crate::mux::session_here(env)?;
+    let session = crate::agent_id::session_here(env)?;
     let pane = env("HERDR_PANE_ID");
     let me = pane.as_deref().map(|p| (session.as_str(), p));
     tokio::time::timeout(std::time::Duration::from_secs(1), async {

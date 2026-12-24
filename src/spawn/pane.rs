@@ -633,7 +633,8 @@ mod tests {
         );
         // A tmux pane has no HERDR_* env either.
         let tmux =
-            crate::mux::for_host(crate::setup::MuxKind::Tmux, None, "inst", "s", None).unwrap();
+            crate::mux::for_host(crate::fleet_config::MuxKind::Tmux, None, "inst", "s", None)
+                .unwrap();
         assert_eq!(
             pane_identity(&tmux, "agent:h/s/w-1"),
             pane_identity(&orca, "agent:h/s/w-1")

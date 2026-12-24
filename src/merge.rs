@@ -17,32 +17,12 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent_id::agent_place;
+use crate::fleet_config::MergeConfig as Config;
 
 mod rebuild;
 mod serve;
 
 pub(crate) use serve::serve;
-
-/// fleet.toml's `[merge]`, read from the PR's base branch so a PR cannot change its own gate.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// A script in the repository, run in this machine's checkout with the head sha as $1.
-    /// Absent: the repository's required CI checks decide.
-    #[serde(default)]
-    pub gate: Option<String>,
-    /// The fleet host that runs the merge (and so the gate). Absent: the host the CLI runs on.
-    #[serde(default)]
-    pub host: Option<String>,
-    /// Refuse a PR whose head does not contain the base's tip (#595). Set it only once every
-    /// host runs a binary that knows the key: an older one refuses the whole table.
-    #[serde(default)]
-    pub up_to_date: bool,
-    /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
-    /// in place of the machine-wide keys. A repository's file refuses it.
-    #[serde(default)]
-    pub repos: BTreeMap<String, Config>,
-}
 
 /// The profiles' review routing in fleet.toml, parsed without validating the rest of the file:
 /// a worker profile's `review`, and the reviewer profile's prefix and host pin for naming the
@@ -2383,7 +2363,7 @@ pub async fn wait_result(
 /// in `machine`), else `here` when its `origin` is `repo`.
 pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Result<PathBuf> {
     let registered = machine
-        .map(crate::setup::registered)
+        .map(crate::fleet_config::registered)
         .transpose()?
         .and_then(|mut r| r.remove(repo));
     crate::retire::checkout_for(repo, registered, here)
