@@ -62,7 +62,7 @@ import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
-  panes: {label: 'Panes', icon: SquareTerminal},
+  panes: {label: 'Talk', icon: SquareTerminal},
   kanban: {label: 'Kanban', icon: KanbanSquare},
   tree: {label: 'Tree', icon: ListTree},
   agents: {label: 'Agents', icon: Bot},
@@ -77,9 +77,8 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   more: {label: 'More', icon: Ellipsis},
 };
 
-/** Each tab but Inbox, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
-  panes: {View: PanesTab},
+/** Each tab but Inbox, Talk, Kanban and More, which take other props, with the width of its column. */
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
   tree: {View: TreeTab},
   agents: {View: Agents},
   worktrees: {View: WorktreesTab},
@@ -101,16 +100,19 @@ function useSince(then: number) {
   return Math.max(0, now - then);
 }
 
-function LiveStatus({live: {loadedAt, isHeld, error}}: {live: Live}) {
+function LiveStatus({live: {loadedAt, isHeld, error}, isDotOnly}: {live: Live; isDotOnly?: boolean}) {
   const since = age(useSince(loadedAt));
   const isLive = loadedAt > 0 && !error;
   return (
     <HStack gap={2} vAlign="center" padding={2}>
       <StatusDot variant={isLive ? 'success' : 'warning'} label={isLive ? 'Live' : 'Not live'} />
-      <Text type="supporting" color="secondary" hasTabularNumbers>
-        {/* A kept request has no news to be old: "Live" is all there is to say. */}
-        {!loadedAt ? 'Connecting' : isLive && isHeld ? 'Live' : `${isLive ? 'Live' : 'Last update'} · ${since} ago`}
-      </Text>
+      {/* The folded menu is one icon wide: the text would stand one letter to a line. */}
+      {!isDotOnly && (
+        <Text type="supporting" color="secondary" hasTabularNumbers>
+          {/* A kept request has no news to be old: "Live" is all there is to say. */}
+          {!loadedAt ? 'Connecting' : isLive && isHeld ? 'Live' : `${isLive ? 'Live' : 'Last update'} · ${since} ago`}
+        </Text>
+      )}
     </HStack>
   );
 }
@@ -155,13 +157,14 @@ function View({
     );
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
+  if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
   if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
   const {View: TabView} = TAB_VIEWS[tab];
   return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} />;
 }
 
 /** The column each tab's content is held to. */
-const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' ? undefined : TAB_VIEWS[tab].width);
+const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' || tab === 'panes' ? undefined : TAB_VIEWS[tab].width);
 
 /**
  * The tab under the shell, with Start new above it. A phone has its bar below, and Start new and the
@@ -196,6 +199,36 @@ function Body({
   // Not while a question is up: the tab's place is kept for the way back.
   const scroller = useTabScroll(tab, isReady && !isAlone, card !== null);
   if (isAlone) return question;
+  // Centred on the title's line, over the corner no title reaches.
+  const corner = isMobile && (
+    <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
+      <HStack gap={1} vAlign="center">
+        {startNew}
+        <AppearanceToggle onChoose={onAppearance} size="md" />
+      </HStack>
+    </div>
+  );
+  // Talk fills the window; a phone's agent screen has no bar under it, as a question has none.
+  if (tab === 'panes') {
+    return (
+      <Layout
+        height="fill"
+        content={
+          <LayoutContent ref={scroller} padding={0}>
+            <div style={{display: 'flex', flexDirection: 'column', height: '100%'}}>
+              {alerts}
+              {/* The list has the phone's corner buttons; an agent's screen, like a question's, has not. */}
+              <div style={{flex: 1, minHeight: 0, position: 'relative'}}>
+                {children}
+                {card === null && corner && <div style={{position: 'absolute', top: 'var(--spacing-4)', insetInline: 'var(--spacing-4)'}}>{corner}</div>}
+              </div>
+            </div>
+          </LayoutContent>
+        }
+        footer={isMobile && card === null ? <TabBar tab={tab} waiting={waiting} /> : undefined}
+      />
+    );
+  }
   return (
     <Layout
       height="fill"
@@ -207,15 +240,7 @@ function Body({
             {/* One element at every width, so a turned phone keeps what a tab holds. */}
             <div style={{position: 'relative'}}>
               {children}
-              {isMobile && (
-                // Centred on the title's line, over the corner no title reaches.
-                <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
-                  <HStack gap={1} vAlign="center">
-                    {startNew}
-                    <AppearanceToggle onChoose={onAppearance} size="md" />
-                  </HStack>
-                </div>
-              )}
+              {corner}
             </div>
           </VStack>
         </LayoutContent>
@@ -259,6 +284,10 @@ export function Frame({
   const isPromptPage =
     tab === 'inbox' && !!live.data && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
   const {label} = VIEWS[tab];
+  // On Talk the board's own menu folds to icons, until the person says otherwise.
+  const [folds, setFolds] = useState<{talk?: boolean; other?: boolean}>({});
+  const place = tab === 'panes' ? 'talk' : 'other';
+  const isFolded = folds[place] ?? place === 'talk';
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
   }, [label]);
@@ -270,7 +299,7 @@ export function Frame({
       mobileNav={false}
       sideNav={
         <SideNav
-          collapsible
+          collapsible={{isCollapsed: isFolded, onCollapsedChange: next => setFolds(was => ({...was, [place]: next}))}}
           resizable={{defaultWidth: 240, minWidth: 200, maxWidth: 360}}
           header={<SideNavHeading heading="agent-fleet" headingHref="#inbox" icon={<Icon icon={Ship} size="lg" />} />}
           footerIcons={
@@ -279,7 +308,7 @@ export function Frame({
               <AppearanceToggle onChoose={onAppearance} />
             </>
           }
-          footer={<LiveStatus live={live} />}>
+          footer={<LiveStatus live={live} isDotOnly={isFolded} />}>
           <SideNavSection title="Views" isHeaderHidden>
             {TABS.filter(id => id !== 'more').map(id => {
               const count = counts[id];
@@ -334,7 +363,7 @@ export function Frame({
         {tab === 'more' ? (
           <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} />
         ) : (
-          <VStack gap={6}>
+          <VStack gap={6} height={tab === 'panes' ? '100%' : undefined}>
             {/* A tab draws its own header, once there is a board to draw. */}
             {!live.data && <Heading level={1}>{label}</Heading>}
             <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />

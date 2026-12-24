@@ -14,6 +14,7 @@ import {folded} from './answers.ts';
 import {age, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
 import {GiveTask} from './GiveTask.tsx';
+import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
 import {setCard, useAnswers, useKept} from './inboxStore.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
@@ -63,7 +64,7 @@ function Row({to, mark, state, label, description, since}: {to: string; mark: Ma
     <ListItem
       href={to}
       startContent={<StateMark state={mark} label={state} />}
-      label={<Text display="block" weight="medium" textWrap="wrap" wordBreak="break-word">{label}</Text>}
+      label={<Text display="block" weight="medium" textWrap="wrap" wordBreak="break-word"><PlainWords text={label} /></Text>}
       description={<Text type="supporting" color="secondary" display="block" wordBreak="break-word">{description}</Text>}
       endContent={since ? <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{since}</Text> : undefined}
     />
@@ -149,7 +150,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
         if (answer?.phase === 'failed') {
           return (
             <VStack key={item.id} gap={1}>
-              <Text weight="medium" wordBreak="break-word">{heading(item)}</Text>
+              <Text weight="medium" wordBreak="break-word"><PlainWords text={heading(item)} /></Text>
               <FailedPress item={item} mine={answer} actions={actions} />
             </VStack>
           );
@@ -243,7 +244,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
             <LayoutContent padding={4}>
               <VStack gap={4}>
                 {banner}
-                <Heading level={2} accessibilityLevel={1}>{heading}</Heading>
+                <Heading level={2} accessibilityLevel={1}><PlainWords text={heading} /></Heading>
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
                 {ask.context && <Context text={ask.context} />}
                 {shots.map(name => (

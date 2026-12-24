@@ -13,6 +13,18 @@ import {read, type Does, type Focus, type Waiting} from './keys.ts';
 import {marker} from './mark.ts';
 import {openStartNew} from './StartNew.tsx';
 
+/** What Talk offers the keys while it is on the page: its agents for the command menu. */
+export type Talk = {agents: {key: string; name: string; detail?: string}[]; go: (key: string) => void};
+let talk: Talk | null = null;
+export const offerTalk = (offered: Talk) => {
+  talk = offered;
+  return () => void (talk === offered && (talk = null));
+};
+
+let opener: ((panel: 'menu' | 'help') => void) | undefined;
+/** The command menu or the list of keys, for a chord Talk took before its terminal. */
+export const openPanel = (panel: 'menu' | 'help') => opener?.(panel);
+
 function focusOf(target: EventTarget | null): Focus {
   const element = target instanceof Element ? target : null;
   if (element?.closest('.xterm')) return 'terminal';
@@ -39,6 +51,11 @@ export function BoardKeys({
   const [used, setUsed] = useState({menu: false, help: false});
   if (open && !used[open]) setUsed({...used, [open]: true});
   const nextMode = useTheme().mode === 'dark' ? 'light' : 'dark';
+
+  useEffect(() => {
+    opener = setOpen;
+    return () => void (opener = undefined);
+  }, []);
 
   const [mark] = useState(marker);
   useLayoutEffect(() => mark.keep(), [board, mark]);
@@ -99,7 +116,7 @@ export function BoardKeys({
     };
   }, [mark]);
 
-  const all = useMemo(() => (open === 'menu' ? commands(board, views, nextMode) : []), [open, board, views, nextMode]);
+  const all = useMemo(() => (open === 'menu' ? commands(board, views, nextMode, talk?.agents) : []), [open, board, views, nextMode]);
 
   const run = ({go}: Command) => {
     setOpen(null);
@@ -108,6 +125,7 @@ export function BoardKeys({
       if (go.kind === 'theme') onAppearance(nextMode);
       else if (go.kind === 'sign-out') onSignOut();
       else if (go.kind === 'tab') location.hash = go.tab;
+      else if (go.kind === 'talk') talk?.go(go.key);
       else if (go.kind === 'question') {
         setFilter('');
         location.hash = `inbox/${encodeURIComponent(go.id)}`;

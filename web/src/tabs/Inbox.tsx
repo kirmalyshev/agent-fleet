@@ -4,6 +4,7 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Card} from '@astryxdesign/core/Card';
+import {Code} from '@astryxdesign/core/CodeBlock';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -18,16 +19,21 @@ import {TextArea} from '@astryxdesign/core/TextArea';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {PencilLine} from 'lucide-react';
+import {AnswerCard} from '../AnswerCard.tsx';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
+import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, urlsIn, webUrl,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, splitCommands, urlsIn, webUrl,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
+import {codeParts} from '../findings.ts';
+import {named} from '../keys.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
+import {PlainWords} from '../PlainWords.tsx';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useSendKey} from '../SendKey.tsx';
 import {useGrowing} from '../useGrowing.ts';
@@ -83,15 +89,24 @@ export function QuestionLinks({text}: {text: string}) {
 
 /** An asker's line: text, and a short link for each address or `owner/repo#n` in it. */
 function Linked({children}: {children: string}) {
+  const many = useContext(ManyRepos);
   return (
     <>
-      {linkify(children, useContext(ManyRepos)).map((part, i) =>
-        part.url ? (
-          <ExtLink key={i} href={part.url} tooltip={part.url} type="inherit">
-            {part.text}
-          </ExtLink>
+      {codeParts(children).map((words, at, all) =>
+        at % 2 ? (
+          <Code key={at}>{words}</Code>
         ) : (
-          <Fragment key={i}>{part.text}</Fragment>
+          <Fragment key={at}>
+            {linkify(words, many, all.length === 1).map((part, i) =>
+              part.url ? (
+                <ExtLink key={i} href={part.url} tooltip={part.url} type="inherit">
+                  {part.text}
+                </ExtLink>
+              ) : (
+                <Fragment key={i}>{part.text}</Fragment>
+              ),
+            )}
+          </Fragment>
         ),
       )}
     </>
@@ -129,10 +144,19 @@ function Paragraphs({of}: {of: string[][]}) {
   );
 }
 
-export function Context({text}: {text?: string | null}) {
+export function Context({text, hasKey}: {text: string; hasKey?: boolean}) {
+  const {words, commands} = splitCommands(text);
+  const facts = paragraphs(words);
   return (
-    <VStack gap={2}>
-      <Paragraphs of={paragraphs(text)} />
+    <VStack gap={3}>
+      {facts.length > 0 && (
+        <VStack gap={2}>
+          <Paragraphs of={facts} />
+        </VStack>
+      )}
+      {commands.map((command, i) => (
+        <CommandBlock key={`${i} ${command.command}`} of={command} hasKey={hasKey && i === 0} />
+      ))}
     </VStack>
   );
 }
@@ -406,7 +430,7 @@ function Folded({item, status, dot, action, heading}: {item: Item; status: React
         <StatusDot variant={dot} label={dot === 'accent' ? 'Sending' : 'Answered'} isPulsing={dot === 'accent'} />
         <StackItem size="fill" style={{minWidth: 0}}>
           <VStack gap={0.5}>
-            {heading && <Text display="block" wordBreak="break-word">{heading}</Text>}
+            {heading && <Text display="block" wordBreak="break-word"><PlainWords text={heading} /></Text>}
             <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">
               {status}
             </Text>
@@ -452,6 +476,14 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions) => {
       event.currentTarget.querySelector('textarea')?.focus();
       return;
     }
+    if (named(event) === 'y' && !event.shiftKey) {
+      const block = target.closest('[data-command]') ?? event.currentTarget.querySelector('[data-command]');
+      const copy = block?.querySelector<HTMLButtonElement>('button');
+      if (!copy) return;
+      event.preventDefault();
+      if (!event.repeat) copy.click();
+      return;
+    }
     const option = kept.note === undefined ? ask.options?.[Number(event.key) - 1] : undefined;
     if (option === undefined || settling(Date.now(), movedAt, event.repeat)) return;
     event.preventDefault();
@@ -459,7 +491,7 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions) => {
   };
 };
 
-function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
+export function AskCard({item, board, token, skew, kept, mine, isMarked, actions, isPhone}: {
   item: Item;
   board: Board;
   token: string;
@@ -468,6 +500,8 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   mine?: Answer;
   isMarked: boolean;
   actions: Actions;
+  /** Answer controls a finger can hit, as on the phone's question screen. */
+  isPhone?: boolean;
 }) {
   const {id, ask, answer} = item;
   const task = ask.task ? (board.state.tasks[ask.task] as {url?: string | null} | undefined) : undefined;
@@ -489,7 +523,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
           <VStack gap={2}>
             <Heading level={2}>
               <Link href={`#inbox/${encodeURIComponent(id)}`} type="inherit" weight="semibold" color="primary">
-                {heading}
+                <PlainWords text={heading} />
               </Link>
             </Heading>
             <Who item={item} board={board} heading={heading} />
@@ -497,7 +531,7 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
           {late && <Text wordBreak="break-word">{late}</Text>}
           {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
-          {ask.context && <Context text={ask.context} />}
+          {ask.context && <Context text={ask.context} hasKey />}
           {shots.length > 0 && (
             <VStack gap={3}>
               {shots.map(name => (
@@ -511,7 +545,9 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
               <Button label="Keep it" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
             </HStack>
           )}
-          {kept.note === undefined ? (
+          {isPhone ? (
+            <AnswerCard item={item} kept={kept} actions={actions} />
+          ) : kept.note === undefined ? (
             <>
               <Options item={item} current={answer?.answer} isDisabled={false} onChoose={option => actions.choose(item, option)} />
               <Reply item={item} kept={kept} actions={actions} />
