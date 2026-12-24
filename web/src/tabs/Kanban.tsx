@@ -60,7 +60,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
   if (spawn) {
     const tries = spawn.phase?.tries || spawn.phase?.attempt || 0;
     return (
-      <Card padding={3}>
+      <Card padding={3} data-row="">
         <VStack gap={1}>
           <Head name={spawn.request.target} at={card.since} />
           <Small>{[spawn.request.host, `asked by ${who}`, tries > 1 && `try ${tries}`].filter(Boolean).join(' · ')}</Small>
@@ -75,7 +75,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
   const where = task ? (who ? (agent?.host ?? 'gone') : null) : agent?.host;
   const outcome = card.col === 'done' && task ? taskState(task) : undefined;
   return (
-    <Card padding={3}>
+    <Card padding={3} data-row="">
       <VStack gap={1}>
         <Head name={name} url={task?.url} at={card.since} />
         {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
@@ -118,7 +118,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
   const pictures = board.images?.[id]?.length ?? 0;
   return (
     <ManyRepos value={many}>
-      <Card padding={3}>
+      <Card padding={3} data-row="">
         <Collapsible isOpen={isOpen} onOpenChange={open => setOpen(`ask:${id}`, open)} trigger={
           // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
           <VStack gap={1} style={{contain: 'inline-size'}}>
