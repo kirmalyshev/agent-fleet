@@ -504,6 +504,17 @@ impl Host {
                 }
                 // The screen is clear: a later dialog is held from its own start.
                 (ring.held, ring.alerted) = (None, false);
+                // Nor at a usage or rate limit: herdr's word stands until the next screen pass
+                // (#1605), which records the limit, so no alert from here.
+                if shown
+                    .as_deref()
+                    .is_some_and(|t| crate::stuck::at_limit(&view.state, to, t, now))
+                {
+                    if ring.apply(id, Move::Block) {
+                        eprintln!("agent-fleet host: {id} waits: {} is at its limit", msg.to);
+                    }
+                    continue;
+                }
                 // Already on the screen (a retry after a missed check, or a lost
                 // `msg.delivered`): acknowledge, never type it twice.
                 if queue

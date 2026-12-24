@@ -2804,35 +2804,15 @@ impl Host {
             let Some(reader) = crate::stuck::screen_reader(&kind) else {
                 continue;
             };
-            let worked = s.agents.get(&agent).and_then(|a| a.worked);
             let read = crate::stuck::screen_of(self, &pane)
                 .await
                 .filter(|t| !crate::stuck::dialog_open(t));
             let screen = read.as_deref().and_then(|t| reader(t, now, tz));
-            // This episode's signalled stop and reset, fixed when first seen: a countdown
-            // re-read each pass would move with the clock and never lift.
-            let episode = |signal: &str| {
-                let kind = match signal {
-                    "rate_limit" => StuckCause::RateLimit,
-                    _ => StuckCause::Quota,
-                };
-                s.episodes
-                    .get(&agent)
-                    .and_then(|e| e.program.as_ref())
-                    .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
-            };
-            let Some(crate::stuck::Screen {
-                mut state,
-                until,
-                fixed,
-                signal,
-            }) = screen
-            else {
+            let Some(screen) = screen else {
                 // Unreadable or unclassified: a block this loop set ends at its own reset.
                 let recorded = ["rate_limit", "quota"]
                     .iter()
-                    .find_map(|g| episode(g))
-                    .map(crate::stuck::recorded_reset);
+                    .find_map(|g| crate::stuck::recorded_limit(s, &agent, g));
                 if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
                     eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
                     self.observe_from(&pane, epoch, Some(was), AgentState::Idle)
@@ -2840,17 +2820,15 @@ impl Host {
                 }
                 continue;
             };
-            if state == AgentState::Blocked {
-                let mine = episode(signal);
-                let recorded = mine.map(crate::stuck::recorded_reset);
-                // The same limit as recorded keeps the recorded reset; only a clock time past
-                // it, and not that reset again a day on, proves a new one.
-                let new = mine.is_none()
-                    || (fixed
-                        && until.zip(recorded).is_some_and(|(u, r)| {
-                            u > r + chrono::Duration::minutes(1) && !crate::stuck::same_reset(u, r)
-                        }));
-                if new {
+            let limit = screen.limit(s, &agent, now);
+            let crate::stuck::Screen {
+                mut state,
+                until,
+                signal,
+                ..
+            } = screen;
+            match limit {
+                Some(crate::stuck::Limit::New) => {
                     let what = if signal == "quota" {
                         "usage limit"
                     } else {
@@ -2882,9 +2860,9 @@ impl Host {
                         );
                         continue;
                     }
-                } else if recorded.is_some_and(|r| now >= r) {
-                    state = AgentState::Idle;
                 }
+                Some(crate::stuck::Limit::Over) => state = AgentState::Idle,
+                Some(crate::stuck::Limit::Stands) | None => {}
             }
             if state != was {
                 eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
@@ -4429,6 +4407,23 @@ pub(crate) mod tests {
             fake.prompts.lock().unwrap().is_empty(),
             "not typed at its limit"
         );
+        // #1605: herdr's `done` again (a catch-up read after a lost watch) replaces the block
+        // until the next screen pass. The notice is still on the screen.
+        fake.set("done").await;
+        assert!(until(|| state(&host) == AgentState::Done).await);
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed at its limit on herdr's word"
+        );
+        // The limit is over: rung without waiting for a screen pass.
+        *fake.screen.lock().unwrap() = "› Ask Codex to do anything\n".into();
+        let rung = || {
+            host.wake.notify_one();
+            !fake.prompts.lock().unwrap().is_empty()
+        };
+        assert!(until(rung).await, "rung at its prompt");
     }
 
     #[tokio::test]
@@ -4442,25 +4437,20 @@ pub(crate) mod tests {
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&screen, false)).await;
         caught_up(&host, &fake, ("working", AgentState::Working)).await;
-        let mut s = host.view().unwrap().state.clone();
-        let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
-        s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
-        s.episodes.insert(
-            "agent:h/s/a".into(),
-            crate::state::signalled(
-                "rate_limit",
-                Some("rate limit resets in 10 minutes"),
-                "devin",
-                ago(11),
-            )
-            .unwrap(),
-        );
-        host.program_screens(&s).await;
+        // In the log, not in a copy of the state: the delivery reads the recorded reset too (#1605).
+        let limit = Known::AgentSignal(AgentSignal {
+            agent: "agent:h/s/a".into(),
+            program: "devin".into(),
+            signal: "rate_limit".into(),
+            detail: Some("rate limit resets in 0 minutes".into()),
+        });
+        assert!(host.publish(host.presence(limit)).await);
+        host.program_screens(&host.view().unwrap().state).await;
         let v = host.view().unwrap();
         assert_eq!(v.state.agents["agent:h/s/a"].state, AgentState::Idle);
         assert_eq!(
             types(&host).iter().filter(|t| *t == "agent.signal").count(),
-            0 // the recorded one stands
+            1 // the recorded one stands
         );
         host.wake.notify_one();
         assert!(
