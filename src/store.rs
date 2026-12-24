@@ -79,6 +79,10 @@ impl Standing {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_as(path, cfg!(test))
+    }
+
+    fn open_as(path: &Path, test_build: bool) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -86,8 +90,9 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // An fsync per event is most of the time of a test that writes thousands (#1563), and
         // no test cuts the power. Every other pragma and the WAL stay as shipped.
-        #[cfg(test)]
-        conn.pragma_update(None, "synchronous", "OFF")?;
+        if test_build {
+            conn.pragma_update(None, "synchronous", "OFF")?;
+        }
         let mut s = Self::init(conn)?;
         s.path = Some(path.to_path_buf());
         Ok(s)
@@ -346,6 +351,21 @@ mod tests {
         Standing::Refused {
             status: 409,
             why: "a tightened rule".into(),
+        }
+    }
+
+    /// #1563: only a test build may skip the fsync. The product's log is opened with SQLite's
+    /// full sync, 2.
+    #[test]
+    fn the_products_log_is_opened_with_full_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        for (test_build, want) in [(false, 2), (true, 0)] {
+            let store = Store::open_as(&dir.path().join(format!("{want}.db")), test_build).unwrap();
+            let sync: i64 = store
+                .conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sync, want, "test_build: {test_build}");
         }
     }
 
