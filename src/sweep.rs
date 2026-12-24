@@ -1991,8 +1991,131 @@ async fn scratch_merge(dir: &Path) -> Result<bool, String> {
     Ok(head.trim() == "HEAD" && git(dir, &own).await?.trim() == "0")
 }
 
+/// Whether every submodule of the clone at `dir` goes with it (#1516). Only the standard
+/// layout does: each gitlink, nested ones too, checked out with a `.git` file into the clone's
+/// own `modules/`, clean, pushed, with no stash and no commit only a reflog holds, and no
+/// other module in there. Any other layout keeps the clone: each has a place of its own for
+/// unique work. `Err` names what keeps it.
+async fn judge_submodules(dir: &Path) -> Result<(), String> {
+    let modules = dir.join(".git/modules");
+    let home = std::fs::canonicalize(&modules).ok();
+    let mut checked_out = BTreeSet::new();
+    let mut todo = vec![PathBuf::new()];
+    while let Some(at) = todo.pop() {
+        let index = git(&dir.join(&at), &["ls-files", "-s", "-z"]).await?;
+        for entry in index.split('\0').filter(|e| e.starts_with("160000 ")) {
+            let Some((_, path)) = entry.split_once('\t') else {
+                return Err("unproven: an unreadable index entry".into());
+            };
+            let name = at.join(path);
+            let gitdir = judge_submodule(&dir.join(&name), home.as_deref())
+                .await
+                .map_err(|why| format!("submodule {}: {why}", name.display()))?;
+            checked_out.insert(gitdir);
+            todo.push(name);
+        }
+    }
+    if let Some(home) = &home {
+        for module in module_gitdirs(home)? {
+            let name = module.strip_prefix(home).unwrap_or(&module);
+            let name = name.to_string_lossy().replace("/modules/", "/");
+            if !checked_out.contains(&module) {
+                return Err(format!("module {name} is not checked out"));
+            }
+            let none = match std::fs::read_dir(module.join("worktrees")) {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(list) => list.count() == 0,
+            };
+            if !none {
+                return Err(format!("submodule {name}: has linked worktrees"));
+            }
+        }
+    }
+    if checked_out.is_empty() {
+        return Ok(());
+    }
+    // And what retire asks before it takes a tree's submodules.
+    let clone = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::retire::repos_pushed(&clone, false))
+        .await
+        .map_err(|e| format!("unproven: {e}"))?
+}
+
+/// The git dir of the submodule checked out at `sub`, when it is the standard layout under
+/// `modules` and holds no unique work.
+async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(sub.join(".git")) {
+        Ok(m) if m.is_file() => {}
+        Ok(m) if m.is_dir() => return Err("keeps its git dir in its checkout".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("not checked out".into());
+        }
+        _ => return Err("unproven: its .git is no file".into()),
+    }
+    let gitdir = crate::scan::worktree_gitdir(&sub.to_string_lossy())
+        .and_then(|g| std::fs::canonicalize(g).ok())
+        .filter(|g| modules.is_some_and(|m| g.starts_with(m)))
+        .ok_or("its git dir is not under the clone's modules")?;
+    if scratchpad::in_progress(&gitdir) {
+        return Err(Phrase::Rebase.to_string());
+    }
+    only_build_output_ignored(sub).await.map_err(|why| {
+        if why == Phrase::Dirty.text() {
+            Phrase::Uncommitted.to_string()
+        } else {
+            why
+        }
+    })?;
+    let on = git(sub, &["branch", "-r", "--contains", "HEAD"]).await?;
+    if on.trim().is_empty() {
+        return Err(Phrase::Unpushed.to_string());
+    }
+    if !git(sub, &["stash", "list"]).await?.trim().is_empty() {
+        return Err("has a stash".into());
+    }
+    let ahead = [
+        "rev-list",
+        "--count",
+        "--all",
+        "--reflog",
+        "--not",
+        "--remotes",
+    ];
+    if git(sub, &ahead).await?.trim() != "0" {
+        return Err(Phrase::Reflog.to_string());
+    }
+    Ok(gitdir)
+}
+
+/// Every git dir under `modules`, nested ones too. Anything else in there is unknown.
+fn module_gitdirs(modules: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut dirs = vec![modules.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let unproven = |e: std::io::Error| format!("unproven: {}: {e}", dir.display());
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+            let nested = dir.join("modules");
+            if nested.try_exists().map_err(unproven)? {
+                dirs.push(nested);
+            }
+            out.push(dir);
+            continue;
+        }
+        // A submodule name with `/` nests plain directories.
+        for e in std::fs::read_dir(&dir).map_err(unproven)? {
+            let e = e.map_err(unproven)?;
+            if e.file_type().map_err(unproven)?.is_dir() {
+                dirs.push(e.path());
+            } else if e.file_name() != ".DS_Store" {
+                return Err(format!("unproven: {} is no module", e.path().display()));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
-/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
+/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule that `judge_submodules` keeps it for, and every local
 /// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
 /// With `pad`, an ended session's scratchpad that holds it (#1402): its worktrees may lie in
 /// the pad, a detached scratch merge is no work, and a commit only a reflog holds is.
@@ -2000,9 +2123,8 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
     if scratchpad::in_progress(&dir.join(".git")) {
         return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
     }
-    if dir.join(".gitmodules").exists() {
-        return Err("has submodules".into());
-    }
+    // Before the clone's own status, which would call a submodule's work the clone's.
+    judge_submodules(dir).await?;
     only_build_output_ignored(dir).await?;
     if !git(dir, &["stash", "list"]).await?.trim().is_empty() {
         return Err("has a stash".into());
@@ -2059,27 +2181,52 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
     Ok(head)
 }
 
-/// The clones among `clones` that another of them borrows objects from (`objects/info/alternates`):
-/// deleting one would corrupt the borrower.
-fn lent(clones: &[PathBuf]) -> BTreeSet<PathBuf> {
+/// The object stores the clone at `dir` borrows from: the alternates of its own objects and of
+/// every git dir under its `modules/`, since a submodule borrows on its own. `Err` when that
+/// cannot be read: what it borrows is unknown.
+fn borrowed(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let git = dir.join(".git");
+    let unproven = |p: &Path, e: std::io::Error| format!("unproven: {}: {e}", p.display());
+    let modules = git.join("modules");
+    let mut gitdirs = match modules.try_exists() {
+        Ok(true) => module_gitdirs(&modules)?,
+        Ok(false) => Vec::new(),
+        Err(e) => return Err(unproven(&modules, e)),
+    };
+    gitdirs.push(git);
+    let mut out = Vec::new();
+    for gitdir in gitdirs {
+        let objects = gitdir.join("objects");
+        let list = objects.join("info/alternates");
+        let text = match std::fs::read_to_string(&list) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unproven(&list, e)),
+        };
+        out.extend(
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| std::fs::canonicalize(objects.join(l.trim())).ok()),
+        );
+    }
+    Ok(out)
+}
+
+/// The clones among `clones` that another of them borrows objects from (`borrowed`): deleting
+/// one would corrupt the borrower. `Err` when one of them cannot say what it borrows.
+fn lent(clones: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
     let mut out = BTreeSet::new();
     for c in clones {
-        let objects = c.join(".git/objects");
-        let Ok(t) = std::fs::read_to_string(objects.join("info/alternates")) else {
-            continue;
-        };
-        for l in t.lines().filter(|l| !l.starts_with('#')) {
-            if let Ok(a) = std::fs::canonicalize(objects.join(l.trim())) {
-                out.extend(
-                    clones
-                        .iter()
-                        .filter(|o| a.starts_with(o.join(".git")))
-                        .cloned(),
-                );
-            }
+        for a in borrowed(c)? {
+            out.extend(
+                clones
+                    .iter()
+                    .filter(|o| a.starts_with(o.join(".git")))
+                    .cloned(),
+            );
         }
     }
-    out
+    Ok(out)
 }
 
 /// The newest mtime of a clone's root and its `.git`'s HEAD, index and reflog.
@@ -2118,12 +2265,14 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
     let lent = lent(&clones);
     for c in clones.into_iter().filter(|c| !kept_by_name(c)) {
         let path = c.display().to_string();
-        if lent.contains(&c) {
-            rep.kept.push((
-                path,
-                measured_size(&c).await,
-                "another clone borrows its objects".into(),
-            ));
+        let why = match &lent {
+            Ok(l) => l
+                .contains(&c)
+                .then(|| "another clone borrows its objects".to_string()),
+            Err(why) => Some(why.clone()),
+        };
+        if let Some(why) = why {
+            rep.kept.push((path, measured_size(&c).await, why));
             continue;
         }
         let Some(touched) = clone_touch(&c) else {

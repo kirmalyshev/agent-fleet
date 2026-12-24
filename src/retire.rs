@@ -301,25 +301,6 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
     // Git dir → the checkout it belongs to, when one is found.
     let mut gitdirs: std::collections::BTreeMap<PathBuf, Option<PathBuf>> = Default::default();
     let mut dirs = vec![PathBuf::from(modules.trim())];
-    while let Some(d) = dirs.pop() {
-        let rd = match std::fs::read_dir(&d) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            r => r.map_err(|e| unproven(&d, e))?,
-        };
-        if d.join("HEAD").is_file() && d.join("objects").is_dir() {
-            gitdirs.insert(d.clone(), None);
-            // Its own submodules' git dirs nest under its `modules/`.
-            dirs.push(d.join("modules"));
-            continue;
-        }
-        // A submodule name with `/` nests plain directories.
-        for e in rd {
-            let e = e.map_err(|e| unproven(&d, e))?;
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                dirs.push(e.path());
-            }
-        }
-    }
     // Every checkout below the root: a directory holding a `.git`, file or directory. Symlinks
     // are not followed; a found `.git/` directory is not entered.
     let mut walk = vec![tree.to_path_buf()];
@@ -344,6 +325,8 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
                     continue; // the tree's own pointer: its caller vets its HEAD
                 }
                 let g = if ft.is_dir() {
+                    // Its deinited submodules live only here (#1516).
+                    dirs.push(p.join("modules"));
                     p
                 } else {
                     crate::scan::worktree_gitdir(&d.to_string_lossy())
@@ -364,6 +347,26 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
                 }
             } else if ft.is_dir() {
                 walk.push(p);
+            }
+        }
+    }
+    // The git dirs under each `modules/`, the tree's own and every embedded checkout's.
+    while let Some(d) = dirs.pop() {
+        let rd = match std::fs::read_dir(&d) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            r => r.map_err(|e| unproven(&d, e))?,
+        };
+        if d.join("HEAD").is_file() && d.join("objects").is_dir() {
+            gitdirs.entry(d.clone()).or_insert(None);
+            // Its own submodules' git dirs nest under its `modules/`.
+            dirs.push(d.join("modules"));
+            continue;
+        }
+        // A submodule name with `/` nests plain directories.
+        for e in rd {
+            let e = e.map_err(|e| unproven(&d, e))?;
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(e.path());
             }
         }
     }

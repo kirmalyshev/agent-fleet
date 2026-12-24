@@ -211,8 +211,8 @@ async fn judge(
         Ok(p) if !p.holders.is_empty() => return Some("in use".into()),
         Ok(_) => {}
     }
-    if is_dir && lends(path, clones) {
-        return Some("another clone borrows its objects".into());
+    if is_dir && let Some(why) = lends(path, clones) {
+        return Some(why);
     }
     prove(path, found, pr_head).await.err().map(|(_, why)| why)
 }
@@ -346,6 +346,23 @@ mod tests {
         let roots = [root.to_path_buf()];
         sweep_tmp(&roots, uid, protected, &[], probe, no_pr, &mut rep).await;
         rep
+    }
+
+    #[tokio::test]
+    async fn a_clone_another_clones_submodule_borrows_from_stays() {
+        let (_tmp, root, uid) = root();
+        let remotes = tempfile::tempdir().unwrap();
+        let (lender, borrower) = (root.join("a"), root.join("b"));
+        crate::sweep::scratchpad::tests::borrowing_submodule(remotes.path(), &lender, &borrower);
+        age(&root);
+        let rep = run(&root, uid, &[], idle()).await;
+        assert!(lender.exists(), "{rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|k| k.2 == "another clone borrows its objects"),
+            "{rep:?}"
+        );
     }
 
     #[tokio::test]

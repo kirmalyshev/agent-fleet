@@ -625,7 +625,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
 | `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
 | `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
 | `POST` | `/board/task` | `{text, press}`: the operator gives the fleet work (#1496); shared token only. The hub writes `msg.sent` from `human:board` to `coordinator`, kind `TASK`, `ref` `press:<press>` (1 to 64 characters), `project` the coordinator's session: `200 {id, duplicate, now}`. The same `press` again writes nothing (`duplicate: true`; `id` is empty once the fold has dropped the tell). `400` for an empty text or an event over 64 KiB, `409` when no coordinator is up |
@@ -636,6 +636,16 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
+
+**The work of a board task.** The `TASK`'s event id names it. A `msg.sent` of kind `GO` whose
+`ref` is that id, from the root coordinator or an agent already linked to it, links its recipient
+(never the root). What a linked agent started after the `TASK` spawns is linked without a tell, as
+is a handoff's replacement of a linked one, new only if that one was (a successor that takes the name goes on under it); an agent that was already running passes the work on by
+`GO` only. Once a linked agent's work is finished, a new spawn under its id counts no more here. An agent's tasks are those assigned to it once linked, and for a new one those it holds
+or finished. `done` needs at least one task, every task completed, and no linked agent without one
+unless it passed the work on; a failed or cancelled task makes it `failed`. The fold keeps a
+`TASK`'s entry while its tell is kept or any of its tasks is open or its outcome is `working`, at most 64, oldest finished
+first out. No new event type or field: an older binary reads the same log.
 
 Current hubs answer their own `400`, `413`, `415` and `422` extraction
 rejections with the `{"error"}` body. Older hubs answer those rejections without that body, so
@@ -723,15 +733,15 @@ by the lead after 2 rings and that ring's retransmit wait goes to the root as a 
 The host agent of the recipient's machine types it into the agent as
 
 ```
-[agent-fleet <from>→<to>] <TYPE> <ref>: <text> (event <id>; ack: agent-fleet read)
+[fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)
 ```
 
-A later release writes the shorter `[fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)` (#1562).
-Every reader of the line (the `prompt` signal of `hook signal`, the transcript proof of `hook
-unread`) takes both forms already; `agent-fleet read` still acknowledges, and no command takes
-the id.
+A tell rung again because it was not read ends `(ack <id>; run agent-fleet read)`: an agent that
+never saw a brief learns from it how to acknowledge. No command takes the id. Before #1562 the
+line was `[agent-fleet <from>→<to>] … (event <id>; ack: agent-fleet read)`; every reader of the
+line (the `prompt` signal of `hook signal`, the transcript proof of `hook unread`) takes both.
 
-The `[agent-fleet` or `[fleet` prefix marks the turn as machine-sent, so it is never mistaken for a human
+The `[fleet` prefix marks the turn as machine-sent, so it is never mistaken for a human
 instruction. The host agent rings an `idle` or `done` agent, never a blocked one, and writes `msg.delivered`
 only after it has itself observed and logged the agent turning `working` after the prompt: a prompt
 that was merely submitted proves nothing. A `working` blip can be only the typing's redraw: a wedged
@@ -794,7 +804,7 @@ holders' own agents, as one group. No `notify`, no broadcast.
 ### Read and retransmit
 
 A ring is not proof the agent saw it: Claude Code can drop queued input. So every tell goes
-**sent → delivered → read**. The doorbell ends `(event <id>; ack: agent-fleet read)`, and the
+**sent → delivered → read**. The doorbell ends `(ack <id>)`, and the
 recipient pulls its own mail with `agent-fleet read` at every turn start: it prints each tell sent
 to it (or to a role it holds) that it has not read and that has not expired, delivered or not, oldest first with the
 **original** sender and send time, then writes one `msg.read` per tell (`re` = the send). Only the
@@ -1837,10 +1847,17 @@ the host re-reads it each minute.
   scratchpad stays. A file or directory named `keep` at the top of a scratchpad holds it and its
   trees from every pass of the disk sweep. Nothing may hold a file or cwd in it, and every git repository in it must hold no
   unique work: a clone or linked worktree with a clean tree (ignored files only `target/`,
-  `node_modules/`, `.venv/`), no stash, rebase or submodule, every commit (reflogs included) on
+  `node_modules/`, `.venv/`), no stash or rebase, every commit (reflogs included) on
   a remote ref or the head of a merged or closed PR, or a detached scratch merge (only merge
   commits of its own); a clone's worktrees inside the same scratchpad, and no clone outside
-  borrowing its objects. Repositories go at once. What git cannot judge (logs, builds,
+  borrowing its objects. A clone's submodules go with it (#1516) only in the standard layout:
+  every gitlink, nested ones too, checked out with a `.git` file into the clone's `modules/`,
+  clean under the same ignored-files rule, its HEAD on a ref of its own remote, with no stash,
+  no commit only a reflog holds and no linked worktree, and no other module in `modules/`. Any
+  other layout (a git dir in the checkout or elsewhere, a deinited or removed module, anything
+  unknown) keeps the whole clone with that reason. A submodule checkout whose clone is not
+  around it stays unproven.
+  Repositories go at once. What git cannot judge (logs, builds,
   downloads) keeps the rest of the scratchpad until nothing in it was written for 24 h. Unique
   work, a bare repository or anything unreadable keeps the whole scratchpad at any age, named
   with its reason in the report.

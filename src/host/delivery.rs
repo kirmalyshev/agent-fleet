@@ -394,8 +394,15 @@ impl Host {
                     _ => {}
                 }
                 if let Some(file) = mailbox {
-                    let text =
-                        doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                    let text = doorbell(
+                        &msg.from,
+                        &msg.to,
+                        &msg.kind,
+                        &msg.reference,
+                        &msg.text,
+                        id,
+                        again,
+                    );
                     match post_mail(&file, &text) {
                         Ok(()) => {
                             let at = chrono::Utc::now();
@@ -509,7 +516,15 @@ impl Host {
                 }
                 let devin =
                     view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
-                let text = doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                let text = doorbell(
+                    &msg.from,
+                    &msg.to,
+                    &msg.kind,
+                    &msg.reference,
+                    &msg.text,
+                    id,
+                    again,
+                );
                 // A queued ring is already `working`: there is no new turn to wait for.
                 let params = if queue {
                     json!({ "target": pane, "text": text })
@@ -1149,9 +1164,9 @@ fn typed_taken(queue: bool, observed: AgentState, proven: bool) -> bool {
     !queue && observed == AgentState::Working && proven
 }
 
-/// A tell's line, as (how it opens, how its id opens): the form written today, then the shorter
-/// one a later release writes (#1562). Every reader takes both, so the hub and the hosts may
-/// update and roll back in any order.
+/// A tell's line, as (how it opens, how its id opens): the form written before #1562, then the
+/// one written now. Text on a screen or in a session stays in the old form for days, and a host
+/// may be rolled back, so every reader takes both.
 const TELL_FORMS: [(&str, &str); 2] = [("[agent-fleet ", "(event "), ("[fleet ", "(ack ")];
 
 /// The event id in a tell's line typed as a prompt, `None` for any other prompt.
@@ -1169,10 +1184,21 @@ pub(crate) fn names_tell(text: &str, id: &str) -> bool {
         .any(|(_, mark)| text.contains(&format!("{mark}{id})")))
 }
 
-/// The text typed into the agent. The `[agent-fleet …]` prefix marks it as machine-sent, never a human turn.
-pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, id: &str) -> String {
+/// The text typed into the agent. The `[fleet …]` prefix marks it as machine-sent, never a human
+/// turn. `again`: it rang before and was not read, so it says how to acknowledge, for an agent
+/// that never saw a brief.
+pub fn doorbell(
+    from: &str,
+    to: &str,
+    kind: &str,
+    reference: &str,
+    text: &str,
+    id: &str,
+    again: bool,
+) -> String {
+    let how = if again { "; run agent-fleet read" } else { "" };
     format!(
-        "[agent-fleet {}→{}] {kind} {reference}: {text} (event {id}; ack: agent-fleet read)",
+        "[fleet {}→{}] {kind} {reference}: {text} (ack {id}{how})",
         short(from),
         short(to)
     )
@@ -1196,11 +1222,18 @@ mod tests {
             "task:p/7",
             "please look",
             "01ABC",
+            false,
         );
         assert_eq!(
             d,
-            "[agent-fleet lead→impl] REVIEW task:p/7: please look (event 01ABC; ack: agent-fleet read)"
+            "[fleet lead→impl] REVIEW task:p/7: please look (ack 01ABC)"
         );
+        let again = doorbell("a", "b", "GO", "r#1", "x", "01ABC", true);
+        assert_eq!(
+            again,
+            "[fleet a→b] GO r#1: x (ack 01ABC; run agent-fleet read)"
+        );
+        assert_eq!(doorbell_id(&again), Some("01ABC"));
     }
 
     #[test]
@@ -1790,7 +1823,10 @@ mod tests {
         }
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(prompts[0].contains("agent-fleet read"), "{prompts:?}");
+        assert!(
+            prompts[0].contains("; run agent-fleet read)"),
+            "{prompts:?}"
+        );
         assert_eq!(
             delivered_count(&host),
             2,
@@ -1960,7 +1996,7 @@ mod tests {
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1);
         assert!(
-            prompts[0].starts_with("[agent-fleet lead→a] FYI x: hi"),
+            prompts[0].starts_with("[fleet lead→a] FYI x: hi"),
             "{prompts:?}"
         );
     }
@@ -2621,7 +2657,7 @@ mod tests {
         // `hook mail` at the agent's next tool call takes it: that is the delivery.
         let got = take_mail(&mailbox).unwrap();
         assert!(
-            got.contains("[agent-fleet lead→a] OK x: hi") && got.contains("ack: agent-fleet read"),
+            got.contains("[fleet lead→a] OK x: hi") && got.contains("(ack "),
             "{got}"
         );
         assert!(take_mail(&mailbox).is_none(), "taken once");
