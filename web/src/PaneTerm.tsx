@@ -2,10 +2,10 @@
 import '@xterm/xterm/css/xterm.css';
 import {Terminal} from '@xterm/xterm';
 import {useEffect, useRef, useState, type ReactNode} from 'react';
-import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp} from 'lucide-react';
+import {ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, History as HistoryIcon, Scaling} from 'lucide-react';
 import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {useTheme} from '@astryxdesign/core/theme';
 import {keyFor, spoken} from './keys.ts';
@@ -13,6 +13,8 @@ import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protoc
 import {LIGHT_THEME, LightColours} from './termColors.ts';
 
 const RETRY_MS = 2000;
+const FITS = 'Fitting also changes the pane’s size on the machine.';
+const HELD = 'The pane has this size on the machine too, until you release it.';
 const FONT = "'JetBrains Mono Variable', monospace";
 /** The terminal follows the board's theme: the light one has its own colours, the dark one shows them as sent. */
 const LOOKS = {dark: {fontFamily: FONT, theme: {background: '#16161a'}}, light: {fontFamily: FONT, theme: LIGHT_THEME}};
@@ -55,15 +57,15 @@ function History({text, cols, rows, fontSize, mode}: {text: string; cols: number
 type Props = {
   agent: string;
   token: string;
-  /** A split that is not focused: no hint, and no Fit beside it. */
-  isBrief?: boolean;
+  /** One of several panes: who it is, its buttons and this view's in one row, and the split's frame is the only one. */
+  split?: {name: ReactNode; tools: ReactNode; isFocused: boolean};
   /** Said after the buttons of the first row: who this is, where no heading says it. */
   about?: ReactNode;
   /** Between the terminal and a phone's keys. */
   below?: ReactNode;
 };
 
-export function PaneTerm({agent, token, isBrief = false, about, below}: Props) {
+export function PaneTerm({agent, token, split, about, below}: Props) {
   const box = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input) => void>(() => {});
@@ -89,13 +91,26 @@ export function PaneTerm({agent, token, isBrief = false, about, below}: Props) {
     let isOver = false;
     let now: Link = {state: 'connecting'};
     const move = (next: Link) => setLink((now = next));
+    // A view lower than the terminal keeps the cursor's row, the agent's input line, in sight. It moves
+    // only when the cursor or a size does, so a scroll by hand stays where it was put.
+    let row = -1;
+    const follow = () => {
+      const view = box.current;
+      // Gone: a frame was still to come when the pane closed. No height: History is shown in its place.
+      const line = (host.current?.offsetHeight ?? 0) / term.rows;
+      if (!view || !line) return;
+      row = term.buffer.active.cursorY;
+      // Two rows under it too, where a program draws its status.
+      view.scrollTop = Math.min(row * line, (row + 3) * line + 8 - view.clientHeight);
+    };
+    const moved = () => term.buffer.active.cursorY !== row && follow();
     const fit = () => {
       const {clientWidth: width, clientHeight: height} = box.current!;
       const fontSize = fontFor({width, height}, term.cols, term.rows);
       term.options.fontSize = fontSize;
       setSize({cols: term.cols, rows: term.rows, fontSize});
-      // At the smallest font a pane can be taller than its box: its input line is at the bottom.
-      requestAnimationFrame(() => box.current && (box.current.scrollTop = box.current.scrollHeight));
+      // At the smallest font a pane can be taller than its box.
+      requestAnimationFrame(follow);
     };
     const connect = () => {
       socket = new WebSocket(paneUrl(location, agent), protocols(token));
@@ -112,7 +127,7 @@ export function PaneTerm({agent, token, isBrief = false, about, below}: Props) {
             colours?.reset();
             fit();
           }
-          term.write(colours ? colours.write(message.bytes) : message.bytes);
+          term.write(colours ? colours.write(message.bytes) : message.bytes, moved);
         } else if (message.type === 'reads') setOnlyReads(true);
         else if (message.type === 'history') setHistory(message.text);
         else if (message.type === 'fit') setFitted(message.on);
@@ -172,24 +187,41 @@ export function PaneTerm({agent, token, isBrief = false, about, below}: Props) {
   };
   return (
     <VStack gap={1} height="100%">
-      <HStack gap={2} vAlign="center" wrap="wrap">
-        {/* First: the words change as focus leaves the terminal, and a button after them would move from under the pointer. */}
+      <HStack gap={split ? 1 : 2} vAlign="center" wrap={split ? 'nowrap' : 'wrap'}>
+        {split?.name}
+        {/* Before the words: they change as focus leaves the terminal, and a button after them would move from under the pointer. */}
         {onlyReads ? (
-          <Text type="supporting" color="secondary">Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
+          <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
         ) : history === null ? (
-          <Button size="sm" variant="ghost" label="History" isDisabled={link.state !== 'live'} onClick={() => send.current({type: 'history'})} />
+          <Button size="sm" variant="ghost" label="History" {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => send.current({type: 'history'})} />
         ) : (
-          <Button size="sm" variant="secondary" label="Back to live" onClick={() => setHistory(null)} />
+          <Button size="sm" variant="secondary" label="Back to live" {...(split && {icon: <ArrowDownToLine size={16} />, isIconOnly: true, tooltip: 'Back to live'})} onClick={() => setHistory(null)} />
         )}
-        {/* Offered only beside its warning; a held size keeps its release. */}
-        {!onlyReads && (!isBrief || isFitted) && <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />}
+        {/* In a split it is offered in the focused pane, its warning in the tooltip; a held size keeps its release. */}
+        {!onlyReads && (!split || split.isFocused || isFitted) && (
+          <Button
+            size="sm"
+            variant={isFitted ? 'primary' : 'secondary'}
+            label={isFitted ? 'Release size' : 'Fit to this screen'}
+            {...(split && {icon: <Scaling size={16} />, isIconOnly: true, tooltip: isFitted ? `Release size. ${HELD}` : `Fit to this screen. ${FITS}`})}
+            isDisabled={link.state !== 'live'}
+            onClick={fit}
+          />
+        )}
         {about}
-        {/* A phone has no room for the hint; the socket's state still shows. */}
-        {((!isNarrow && !isBrief) || note) && (
-          <Text type="supporting" color="secondary">
-            {!isNarrow && !isBrief && !onlyReads && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
+        {/* A phone and a split have no room for the hint; the socket's state still shows. */}
+        {((!isNarrow && !split) || note) && (
+          <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>
+            {!isNarrow && !split && !onlyReads && `${isFitted ? HELD : FITS} `}
             {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : 'Watching. Click the terminal to type.')}
           </Text>
+        )}
+        {split && (
+          <StackItem size="fill">
+            <HStack gap={1} hAlign="end">
+              {split.tools}
+            </HStack>
+          </StackItem>
         )}
       </HStack>
       {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
@@ -197,7 +229,7 @@ export function PaneTerm({agent, token, isBrief = false, about, below}: Props) {
         ref={box}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
+        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused && !split ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
         <div ref={host} data-pane={agent} style={{display: history === null ? 'block' : 'none'}} />
         {history !== null && <History text={history} {...size} mode={mode} />}
       </div>

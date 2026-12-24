@@ -263,6 +263,9 @@ visible delay; whether a program takes Enter right after a paste.
   Two or more panes each have their own.
 - There is no composer yet: the focused pane has the accent border and takes the typing.
 - **Fit to this screen** is offered in the focused pane only.
+- A split pane has one row above its terminal: name and state, History and Fit as icons with the
+  resize warning in Fit's tooltip, and the split buttons. Its one frame is the pane's.
+- A view lower than its terminal keeps the cursor's row in sight.
 - A pane is dragged no narrower than 260 px and no lower than 160 px; where three do not fit,
   the row of panes scrolls.
 - The split is kept while the page lives, not over a reload.

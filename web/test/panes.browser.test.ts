@@ -636,3 +636,50 @@ test('a split is kept while another tab is shown, and below 900 px there is none
       await split(page, 'a-lead').waitFor();
     }),
   ));
+
+/** A screen with text in its upper rows and the cursor on row `at`, as an agent early in its work draws one. */
+const upper = (cols: number, rows: number, at: number) => {
+  const screen = `\x1b[2J\x1b[${at};1Hinput line on row ${at}`;
+  return JSON.stringify({type: 'terminal.frame', width: cols, height: rows, bytes: Buffer.from(screen).toString('base64')});
+};
+
+test('a pane lower than its terminal keeps the cursor’s row in sight, and follows it', () =>
+  hub.open('#tab=kanban&token=good', {viewport: {width: 1440, height: 500}}, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    const inView = (text: string) =>
+      page.waitForFunction(text => {
+        const host = document.querySelector('[data-pane]')!;
+        const view = host.parentElement!.getBoundingClientRect();
+        const row = [...host.querySelectorAll('.xterm-rows > div')].find(node => node.textContent!.includes(text))?.getBoundingClientRect();
+        return !!row && row.top >= view.top - 1 && row.bottom <= view.bottom + 1;
+      }, text);
+    for (const at of [4, 55, 2]) {
+      pane.send(upper(80, 60, at));
+      await inView(`input line on row ${at}`);
+    }
+    assert.ok(await page.locator('[data-pane]').evaluate(host => host.parentElement!.scrollHeight > host.parentElement!.clientHeight), 'the terminal is taller than its view');
+  }));
+
+test('a split has one frame and one row above each terminal', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+Shift+D');
+      await typing(page, 'a-lead');
+      const seen = await page.locator('[data-talk] [data-split]').evaluateAll(all =>
+        all.map(split => {
+          const terminal = split.querySelector('[data-pane]')!.parentElement!;
+          return {outline: getComputedStyle(terminal).outlineStyle, above: terminal.getBoundingClientRect().top - split.getBoundingClientRect().top};
+        }),
+      );
+      for (const {outline, above} of seen) {
+        assert.equal(outline, 'none');
+        assert.ok(above <= 48, `${above} px above the terminal`);
+      }
+      await split(page, 'a-lead').getByRole('button', {name: 'Fit to this screen'}).hover();
+      await page.getByText('Fitting also changes the pane’s size on the machine.').waitFor();
+    }),
+  ));

@@ -1,6 +1,6 @@
 // Panes (#1465, #1714): the coordinator and the leads as tabs, one of their panes under them or up to
 // three split, and the focused agent's question as one line. A phone has a list, and each agent a screen.
-import {Fragment, useEffect, useRef, useState, type ReactNode} from 'react';
+import {Fragment, useEffect, useRef, useState, type ComponentProps, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
@@ -136,7 +136,7 @@ function AgentRow({row, isSelected}: {row: Row; isSelected: boolean}) {
 }
 
 /** One agent's terminal, or why there is none. */
-function Shown({slot, token, isBrief, about, below}: {slot: Slot; token: string; isBrief: boolean; about?: ReactNode; below?: ReactNode}) {
+function Shown({slot, token, split, about, below}: {slot: Slot; token: string; split?: ComponentProps<typeof PaneTerm>['split']; about?: ReactNode; below?: ReactNode}) {
   const {seat, isGone, replaced} = slot;
   const why = isGone ? 'It is down or no longer a lead.' : seat.reason;
   return (
@@ -144,13 +144,23 @@ function Shown({slot, token, isBrief, about, below}: {slot: Slot; token: string;
       {replaced && <Text type="supporting">{`Replaced: this was ${shortName(replaced)}.`}</Text>}
       {why ? (
         <>
+          {split && (
+            <HStack gap={1} vAlign="center">
+              {split.name}
+              <StackItem size="fill">
+                <HStack gap={1} hAlign="end">
+                  {split.tools}
+                </HStack>
+              </StackItem>
+            </HStack>
+          )}
           {about}
           <Text color="secondary">{`No terminal: ${why}`}</Text>
           {below}
         </>
       ) : (
         <div style={{flex: 1, minHeight: 0}}>
-          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} isBrief={isBrief} about={about} below={below} />
+          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} split={split} about={about} below={below} />
         </div>
       )}
     </VStack>
@@ -394,26 +404,28 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
         {isSplit && tool(`Close ${r.name}`, 'alt+w', X, () => close(r.key))}
       </>
     );
-  // A phone's screen names its agent beside Back; a split names each of its panes. One pane on a
-  // computer is named by its tab.
+  // A phone's screen names its agent beside Back. One pane on a computer is named by its tab, and a
+  // split by the start of its one row.
   const header = (r: Row) => (
-    <HStack gap={2} vAlign="center" wrap="wrap" padding={isSplit ? 1 : 2}>
-      {isPhone && <IconButton label="Back" variant="secondary" icon={<Icon icon={ChevronLeft} />} onClick={() => (location.hash = 'panes')} />}
+    <HStack gap={2} vAlign="center" wrap="wrap" padding={2}>
+      <IconButton label="Back" variant="secondary" icon={<Icon icon={ChevronLeft} />} onClick={() => (location.hash = 'panes')} />
       <TalkMark row={r} />
-      <Heading level={isSplit ? 4 : 2} accessibilityLevel={2}>
-        {r.name}
-      </Heading>
+      <Heading level={2}>{r.name}</Heading>
       <Text color="secondary">{word(r)}</Text>
-      {isPhone && rows.some(o => o.key !== r.key && o.state === 'asking') && (
+      {rows.some(o => o.key !== r.key && o.state === 'asking') && (
         <Text type="supporting" color="secondary">{`${rows.filter(o => o.key !== r.key && o.state === 'asking').length} more waiting`}</Text>
       )}
-      {isSplit && (
-        <StackItem size="fill">
-          <HStack gap={1} hAlign="end">
-            {tools(r)}
-          </HStack>
-        </StackItem>
-      )}
+    </HStack>
+  );
+  const named = (r: Row) => (
+    <HStack gap={1} vAlign="center" style={{minWidth: 0, flexShrink: 1}}>
+      <TalkMark row={r} />
+      <Heading level={4} accessibilityLevel={2} maxLines={1}>
+        {r.name}
+      </Heading>
+      <Text type="supporting" color="secondary" maxLines={1}>
+        {word(r)}
+      </Text>
     </HStack>
   );
   const about = (r: Row) => (
@@ -455,9 +467,9 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
                   minHeight: split.isStacked && isSplit ? LEAST.height : 0,
                   ...(isSplit && {border: `2px solid ${isFocused ? 'var(--color-accent)' : 'transparent'}`}),
                 }}>
-                {(isPhone || isSplit) && header(r)}
-                <div style={{flex: 1, minHeight: 0, paddingInline: 'var(--spacing-2)', ...(isHidden && {display: 'none'})}}>
-                  <Shown slot={r.slot} token={token} isBrief={isSplit && !isFocused} about={isPhone || isSplit ? undefined : about(r)} below={isSplit ? undefined : line} />
+                {isPhone && header(r)}
+                <div style={{flex: 1, minHeight: 0, paddingInline: isSplit ? 'var(--spacing-1)' : 'var(--spacing-2)', ...(isHidden && {display: 'none'})}}>
+                  <Shown slot={r.slot} token={token} split={isSplit ? {name: named(r), tools: tools(r), isFocused} : undefined} about={isPhone || isSplit ? undefined : about(r)} below={isSplit ? undefined : line} />
                 </div>
               </div>
             </Fragment>

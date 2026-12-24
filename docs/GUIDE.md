@@ -907,7 +907,7 @@ With the focus in the terminal these chords are still the board's; every other o
 `/` included, reaches the pane.
 
 A window at least 900 px wide shows up to three panes, side by side or stacked: the two split
-chords, or their two buttons beside the pane's name or History, add the next agent not on the screen. All
+chords, or their two buttons on the focused pane's row, add the next agent not on the screen. All
 panes go one way; the other chord turns them. The focused pane has a border, takes the typing and
 shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pane that has it. Drag
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
@@ -917,7 +917,8 @@ In the light theme the terminal is light: the colours programs send are rewritte
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 
 It works on herdr and on tmux (`mux = "tmux"`). Opening the view resizes nothing and takes
-nothing over. A wide pane gets a smaller font, down to 12 px; past that the view scrolls.
+nothing over. A wide pane gets a smaller font, down to 12 px; past that the view scrolls, and keeps the
+cursor’s row in sight.
 **Fit to this screen**, off until you press it, gives
 the pane the size that reads well here: **the pane has that size in its own terminal too** until
 you press `Release size`, pick another pane, leave the tab or lose the connection. It never takes
