@@ -84,6 +84,10 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # and domain-leads (once per claude session); default 400000
 # model = "opus"                 # the model every Claude coordinator starts on (--model);
 #                                # claude's own default when absent
+# cwd = "/path/to/repos"         # the folder `coordinator claude` and `coordinator rotate` start
+#                                # it in; absolute; absent = where the pane's shell stands. An
+#                                # older binary refuses the whole file: set it only once every
+#                                # agent-fleet here runs a build that knows it
 
 # [doctor]                       # set only after the hub and every host run a build that knows it
 #                                # (an older binary refuses this table: remove it before a rollback)

@@ -716,6 +716,30 @@ supports `--pane` and `coordinator rotate`.
 Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.
 
+One coordinator serves every repository, so it need not stand in one checkout. `[coordinator] cwd`
+in the machine's `fleet.toml` names its folder, the one above the checkouts say:
+
+```toml
+[coordinator]
+cwd = "/path/to/repos"   # absolute
+```
+
+`coordinator claude` and `coordinator rotate` both use it (so do `coordinator omp` and `cursor`);
+unset, the program starts where the shell stands. With `--pane` and in a rotation the pane's shell
+is moved there first, and the program starts only when the OS says the shell stands there. A folder
+that is missing or no folder, one claude does not trust (run `claude` there once and accept) and a
+pane whose shell cannot be read are refused before anything starts; a rotation refuses before the
+old session is told to exit. If the `cd` still fails after the old session left, the rotation
+starts the new one in the old folder, says so in its prompt and sends one `BLOCKED`.
+
+In a folder above the checkouts the coordinator loads no repository's `CLAUDE.md`, settings or
+permission allow-list by itself (its prompt names each repository's rules to read), `ps` shows no
+repository for it, and Claude keeps transcripts and its auto memory by folder: the old folder's
+stay where they are. Move the memory over by hand if you want it.
+
+A binary from before this key refuses a `fleet.toml` that has it. Set it only once every
+`agent-fleet` on the machine (CLI, hub, host) knows it, and remove it before a rollback.
+
 To have the hub run it for you, spawn it: `agent-fleet spawn owner/repo --title coordinator
 --name coordinator --level root-coordinator`. A root-coordinator spawn gets this prompt as its
 brief in place of `brief.md`, and the level declares its role. Its claude session is named
