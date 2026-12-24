@@ -746,7 +746,7 @@ suite('the tick', {concurrency: availableParallelism()}, () => {
           const show = async (id: string) => {
             if (width < 600) await page.goto(`${hub.url}#inbox/${id}`);
           };
-          const press = async (id: string, name: string) => {
+          const press = async (name: string) => {
             await settle(page);
             const before = hub.posts.length;
             await page.getByRole('button', {name: new RegExp(name)}).first().click();
@@ -754,17 +754,17 @@ suite('the tick', {concurrency: availableParallelism()}, () => {
           };
           await show('first');
           await page.getByText('Why you: product choice. It changes what visitors see.').waitFor({timeout: 10_000});
-          await press('first', 'Yearly first');
+          await press('Yearly first');
           await show('second');
           const tick = width < 600 ? page.getByRole('checkbox', {name: TICK}) : card(page, 'second').getByRole('checkbox', {name: TICK});
           assert.ok(await tick.isChecked());
           await tick.uncheck();
-          await press('second', 'Keep them');
+          await press('Keep them');
           await show('third');
           await page.getByText('Why you: not given').first().waitFor();
           if (width < 600) assert.equal(await page.getByRole('checkbox', {name: TICK}).count(), 0);
           else assert.equal(await card(page, 'third').getByRole('checkbox').count(), 0);
-          await press('third', 'Publish');
+          await press('Publish');
           assert.deepEqual(hub.posts.map(p => p.avoidable), [true, false, undefined]);
         },
         {width},

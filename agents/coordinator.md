@@ -143,7 +143,8 @@ The question is at most 300 characters: the facts go in `--context`, the choices
 `--rule` names the rule that makes this the operator's decision and `--why` says in one sentence
 why it applies here; without both nothing is raised. Use one of these names when it fits: merge
 approval, deploy or shared environment, money, deleting or irreversible, sending or publishing
-outside, access or login, personal or customer data, product choice, fleet settings or guards.
+outside, access or login, personal or customer data, product choice, fleet settings or guards,
+or, for a question your lead cannot decide, my lead cannot decide this.
 A question no rule makes theirs is yours or your lead's to settle.
 A command for the operator goes into `--run "<command>"` (repeatable), never into the question;
 the question says what it does in plain words.

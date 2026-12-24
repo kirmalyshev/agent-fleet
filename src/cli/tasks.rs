@@ -977,7 +977,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
 
 /// The rules by which a question is the operator's, as `ask` names them when it gets none. A
 /// suggestion: any name is taken.
-const RULE_NAMES: [&str; 9] = [
+const RULE_NAMES: [&str; 10] = [
+    "my lead cannot decide this",
     "merge approval",
     "deploy or shared environment",
     "money",
