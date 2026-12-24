@@ -13,6 +13,7 @@ mod doctor;
 mod event;
 mod fleet_config;
 mod flow;
+mod git;
 mod handoff;
 mod heavy;
 mod held;

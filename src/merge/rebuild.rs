@@ -86,18 +86,17 @@ async fn git_merge_tree(
     ours: &str,
     theirs: &str,
 ) -> Result<(String, Vec<String>), String> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(co)
-        .args([
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            "-z",
-        ])
-        .args([ours, theirs])
-        .stdin(std::process::Stdio::null());
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        ours,
+        theirs,
+    ];
+    let mut cmd = crate::git::command_async(co, &args);
+    cmd.stdin(std::process::Stdio::null());
     super::scrub_git_env(&mut cmd);
     let out = cmd
         .kill_on_drop(true)
