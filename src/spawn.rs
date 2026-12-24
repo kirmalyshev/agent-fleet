@@ -5281,6 +5281,15 @@ profile = "devin"
             while !stub.calls().contains(&"pane.close".into()) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // The fold counts a down only of an agent it saw up (#1563).
+            let up = Known::AgentUp(AgentUp {
+                agent: agent.clone(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: Some("w9:p1".into()),
+            });
+            write_replayed(&host, &Envelope::new(host_actor(), "p", up).into_event()).await;
             let down = Known::AgentDown(AgentDown {
                 agent,
                 reason: None,
