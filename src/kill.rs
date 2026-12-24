@@ -446,6 +446,11 @@ fn is_pane(t: &Table, pid: u32) -> bool {
     parent(t, pid).is_some_and(|p| is_mux(t, p))
 }
 
+/// Whether `pid` goes by an agent program's name.
+pub fn is_agent_program(t: &Table, pid: u32) -> bool {
+    AGENTS.contains(&name(t, pid))
+}
+
 /// An agent: a known agent program, or whatever a pane's shell runs.
 fn is_agent(t: &Table, pid: u32) -> bool {
     AGENTS.contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))

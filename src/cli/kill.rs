@@ -10,7 +10,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // judgement below reads a later table, so a pid reused after this read fails the
     // same-attempt check before TERM instead of being judged as the process it replaced.
     let pinned = scan::Procs::read();
-    let t = kill::table()?;
+    let mut t = kill::table()?;
     // The registered instances, under the platform base: it ignores
     // AGENT_FLEET_HOME but on Linux follows the caller's XDG_DATA_HOME, so absence
     // from this list is no proof of anything — only the location evidence is.
@@ -246,6 +246,35 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     };
     let hung_ok =
         |pid: u32| matches!(checked.get(&pid), Some(None)) && kept_by_another(pid).is_none();
+    // A test stand-in proven the caller's own is no agent (`standin`, #1801). The tree it is
+    // in is the caller's, and each signal to one of its processes reads the proof again.
+    let base = tmpdir::base();
+    let owner = state
+        .as_ref()
+        .zip(caller.as_deref())
+        .map(|(s, a)| standin::Owner::of(s, &host, a, base.as_deref()));
+    let agent_named: std::collections::HashSet<u32> = t
+        .keys()
+        .copied()
+        .filter(|&p| kill::is_agent_program(&t, p))
+        .collect();
+    let named = |p: u32| agent_named.contains(&p);
+    let mut standins: std::collections::HashMap<u32, (u32, standin::Member)> = Default::default();
+    if let Some(owner) = &owner {
+        for &pid in pids {
+            if let Some(tree) = standin::holding(&live, pid, owner, &named) {
+                standins.extend(tree.members.iter().map(|&m| (m.pid, (tree.server, m))));
+            }
+        }
+    }
+    for &pid in standins.keys() {
+        homes.marked.insert(pid);
+        if let Some(p) = t.get_mut(&pid)
+            && named(pid)
+        {
+            p.name = "stand-in".into();
+        }
+    }
     // A provable test daemon — an `agent-fleet hub`/`host` whose instance and data
     // dir no registered instance owns, AND whose data dir sits under a temp root or
     // a tree the caller holds — loses the daemon refusal; the judge's worktree and
@@ -404,7 +433,17 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     }
     let mut failed: std::collections::BTreeMap<u32, String> = Default::default();
     let mut signal = |pid: u32, sig| {
-        if let Some(err) = send(pid, sig) {
+        let unproven =
+            owner
+                .as_ref()
+                .zip(standins.get(&pid))
+                .is_some_and(|(owner, &(server, member))| {
+                    !standin::still(server, member, owner, &named)
+                });
+        if let Some(err) = unproven
+            .then(|| "no longer proven a test stand-in; not signalled".to_string())
+            .or_else(|| send(pid, sig))
+        {
             failed.insert(pid, err);
             false
         } else {

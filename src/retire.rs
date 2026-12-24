@@ -1510,6 +1510,21 @@ fn unstoppable_in(
             }
         }
     }
+    // A test stand-in proven the agent's own (#1801): `stop_detached` ends it.
+    if !left.is_empty()
+        && let Ok(names) = crate::kill::names()
+    {
+        let named = |p: u32| crate::kill::is_agent_program(&names, p);
+        for agent in &c.agents {
+            let base = crate::tmpdir::base();
+            let owner = crate::standin::Owner::of(c.state, c.host, agent, base.as_deref());
+            for tree in crate::standin::all(procs, &owner, &named) {
+                for m in tree.members {
+                    left.remove(&m.pid);
+                }
+            }
+        }
+    }
     left
 }
 
@@ -2283,7 +2298,23 @@ pub fn merged_head(repo: &str, sha: &str) -> bool {
 /// (an env marker or a marked ancestor) by identity. For an in-place agent these are its
 /// only stops: marked processes only, never an unmarked main-checkout one.
 async fn stop_detached(state: &crate::state::State, host: &str, agent: &str) -> Vec<String> {
-    stop_detached_in(state, host, agent, &crate::scan::env_mark).await
+    let mut notes = stop_detached_in(state, host, agent, &crate::scan::env_mark).await;
+    notes.extend(end_standins(state, host, agent));
+    notes
+}
+
+/// Ends the test stand-ins proven `agent`'s own (`standin`, #1801), with everything they hold.
+fn end_standins(state: &crate::state::State, host: &str, agent: &str) -> Vec<String> {
+    let Ok(names) = crate::kill::names() else {
+        return Vec::new();
+    };
+    let named = |p: u32| crate::kill::is_agent_program(&names, p);
+    let base = crate::tmpdir::base();
+    let owner = crate::standin::Owner::of(state, host, agent, base.as_deref());
+    crate::standin::all(&crate::scan::Procs::read(), &owner, &named)
+        .iter()
+        .flat_map(|t| crate::standin::end(t, &owner, &named, Duration::from_secs(5)))
+        .collect()
 }
 
 async fn stop_detached_in(
@@ -9171,6 +9202,41 @@ profile = "p"
             script: None,
             ..f.plan()
         }
+    }
+
+    /// #1801: a test stand-in proven the retiring agent's own holds no retire back, and the
+    /// retire ends it; another agent's retire is still refused by it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_retire_takes_the_agents_own_test_stand_in() {
+        use crate::standin::stage::{ME, has_tmux, stage};
+        if !has_tmux() {
+            return;
+        }
+        let f = fx();
+        let base = crate::tmpdir::base().unwrap();
+        let scratch = crate::tmpdir::dir_in(&base, ME).unwrap();
+        let s = stage(Some(scratch), false, false);
+        let wt = s.tree.to_str().unwrap();
+        let state = crate::state::State::default();
+        let closing = |agent| Closing {
+            state: &state,
+            host: "h",
+            agents: vec![agent],
+            panes: Vec::new(),
+            sock: None,
+            rule: false,
+        };
+        let why = clear_to_close(&no_hook(&f), wt, &closing("agent:h/s/other")).await;
+        assert!(why.unwrap_err().contains("does not end"));
+        let cleared = clear_to_close(&no_hook(&f), wt, &closing(ME)).await;
+        assert_eq!(cleared, Ok(Vec::new()));
+        // The thread that made `base` must be the one that asks for it.
+        let notes = end_standins(&state, "h", ME);
+        assert!(notes[0].starts_with("ended"), "{notes:?}");
+        crate::standin::stage::until(|| (!crate::scan::alive(s.stand_in)).then_some(()));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #1544: the fleet's own lock is no refusal of its retire, by hook or by git.
