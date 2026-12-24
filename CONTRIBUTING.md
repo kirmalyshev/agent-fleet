@@ -271,9 +271,11 @@ build, not a failed job. The macOS leg has no separate build step because `cargo
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
 beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
 which also downloads the pinned toolchain meanwhile); a pull request restores it. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
-touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops processes or updates
-the binary, code only macOS compiles, and that CI itself) or a `.rs` file whose code outside tests
-it finds deleting or signalling, and a push to `main` always runs it.
+touches what `scripts/ci-macos-needed.sh` lists by name (on any change: files that delete data, stop
+processes or update the binary, and that CI itself), or, in another `.rs` file, adds or removes a
+line in a function that deletes or signals, or in code only macOS compiles. Test modules and `//`
+lines do not count. A deleted or renamed file, one the script cannot read and an empty diff count.
+A push to `main` always runs it.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
 macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a

@@ -288,17 +288,64 @@ fn macos_needed_in(root: &Path, paths: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
+/// A checkout with two commits, so that the script has a diff to read.
+struct Checkout(tempfile::TempDir);
+
+impl Checkout {
+    /// `None` is a file that is not there on that side.
+    fn new(files: &[(&str, Option<&str>, Option<&str>)]) -> Self {
+        let checkout = Checkout(tempfile::tempdir().unwrap());
+        checkout.git(&["init", "-q"]);
+        checkout.commit(files.iter().map(|(path, old, _)| (*path, *old)));
+        checkout.commit(files.iter().map(|(path, _, new)| (*path, *new)));
+        checkout
+    }
+
+    fn commit<'a>(&self, files: impl Iterator<Item = (&'a str, Option<&'a str>)>) {
+        for (path, text) in files {
+            let path = self.0.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match text {
+                Some(text) => std::fs::write(path, text).unwrap(),
+                None => drop(std::fs::remove_file(path)),
+            }
+        }
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "--allow-empty", "-m", "c"]);
+    }
+
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(self.0.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+
+    fn needed(&self, paths: &[&str]) -> String {
+        macos_needed_in(self.0.path(), paths)
+    }
+}
+
+/// What the script says of a PR that turns `src/new.rs` from `old` into `new`.
+fn changed(old: &str, new: &str) -> String {
+    Checkout::new(&[("src/new.rs", Some(old), Some(new))]).needed(&["src/new.rs"])
+}
+
 #[test]
 fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
     let after_merge = [
         "README.md",
         "Cargo.lock",
         "web/src/findings.ts",
-        "src/state.rs",
-        "src/event.rs",
-        "src/state/mail.rs",
-        "src/host.rs",
-        "tests/ci_workflow.rs",
         "a/new/thing",
     ];
     assert_eq!(macos_needed(&after_merge), "false");
@@ -312,10 +359,9 @@ fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
         "src/merge.rs",
         "src/host/disk.rs",
         "src/cli/teardown.rs",
-        // Code under a macOS `cfg`, outside the list.
-        "src/stats.rs",
         ".github/workflows/rust.yml",
         "scripts/ci-macos-needed.sh",
+        "scripts/ci-macos-lines.py",
     ] {
         assert_eq!(macos_needed(&["README.md", path]), "true", "{path}");
     }
@@ -363,34 +409,76 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Whatever file of src/ deletes or signals takes the macOS build: listed by name, or found by
-/// the script's own read of it.
+/// Whatever file of src/ deletes or signals takes the macOS build when such a line is new:
+/// listed by name, or found by the script's own read of it. The reader also reads every file.
 #[test]
 fn every_file_that_deletes_or_signals_takes_the_macos_build() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);
-    let mut read = 0;
-    for file in files {
-        if deletes_or_signals(&std::fs::read_to_string(&file).unwrap()) > 0 {
+    let parse = "import runpy, sys
+source = runpy.run_path(sys.argv[1])['Source']
+for path in sys.argv[2:]:
+    try: source(open(path, encoding='utf-8').read())
+    except Exception as error: sys.exit(f'{path}: {error}')";
+    let status = Command::new("python3")
+        .args(["-I", "-c", parse])
+        .arg(root.join("scripts/ci-macos-lines.py"))
+        .args(&files)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let texts: Vec<(String, String)> = files
+        .iter()
+        .map(|file| {
             let path = file.strip_prefix(root).unwrap().to_str().unwrap();
-            assert_eq!(macos_needed(&[path]), "true", "{path}");
-            read += 1;
-        }
+            (path.to_string(), std::fs::read_to_string(file).unwrap())
+        })
+        .filter(|(_, text)| deletes_or_signals(text) > 0)
+        .collect();
+    assert!(texts.len() > 10, "found only {} such files", texts.len());
+    let added: Vec<_> = texts
+        .iter()
+        .map(|(path, text)| (path.as_str(), None, Some(text.as_str())))
+        .collect();
+    let checkout = Checkout::new(&added);
+    for (path, _) in &texts {
+        assert_eq!(checkout.needed(&[path]), "true", "{path}");
     }
-    assert!(read > 10, "found only {read} such files");
 }
 
-/// The script reads the changed file itself, from the checkout's root: a call in the product code
-/// counts, one in a comment or in the test module does not.
+/// A file that deletes, with a function that does not.
+const MIXED: &str = r#"fn drop_tree(p: &Path, clean: bool) {
+    if !clean {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(p);
+}
+
+fn label() -> &'static str {
+    "idle }"
+}
+"#;
+
 #[test]
-fn a_changed_file_is_read_for_a_delete_or_a_signal() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("src")).unwrap();
-    let needed = |text: &str| {
-        std::fs::write(dir.path().join("src/new.rs"), text).unwrap();
-        macos_needed_in(dir.path(), &["src/new.rs"])
-    };
+fn a_change_beside_a_delete_skips_the_macos_build() {
+    assert_eq!(changed(MIXED, &MIXED.replace("idle", "busy")), "false");
+    let braces = MIXED.replace("\"idle }\"", "['{', '\\'', r#\"}\"#].len() // {\n");
+    assert_eq!(changed(MIXED, &braces), "false");
+}
+
+#[test]
+fn a_change_in_a_function_that_deletes_or_signals_takes_the_macos_build() {
+    // The condition before the call decides, and the call itself is not in the diff.
+    assert_eq!(changed(MIXED, &MIXED.replace("!clean", "clean")), "true");
+    // A delete commented out leaves no removed line.
+    let off = MIXED
+        .replace("    let _ =", "    /*\n    let _ =")
+        .replace("(p);\n", "(p);\n    */\n");
+    assert_eq!(changed(MIXED, &off), "true");
+    // A guard that goes is a change too.
+    let unguarded = MIXED.replace("    if !clean {\n        return;\n    }\n", "");
+    assert_eq!(changed(MIXED, &unguarded), "true");
     for call in [
         "std::fs::remove_dir_all(p)",
         "std::fs::remove_file(p)",
@@ -399,36 +487,98 @@ fn a_changed_file_is_read_for_a_delete_or_a_signal() {
         "child.kill()",
         "child.start_kill()",
         "git(&[\"worktree\", \"remove\", p])",
+        "git(&[\n        \"worktree\",\n        \"remove\",\n    ])",
     ] {
-        assert_eq!(
-            needed(&format!("fn f() {{\n    {call};\n}}\n")),
-            "true",
-            "{call}"
-        );
+        let with = |n: u8| format!("fn f() {{\n    let n = {n};\n    {call};\n}}\n");
+        assert_eq!(changed(&with(1), &with(2)), "true", "{call}");
+        // The call that goes, and the whole function that goes.
+        let without = "fn f() {\n    let n = 1;\n}\n";
+        assert_eq!(changed(&with(1), without), "true", "{call}");
+        assert_eq!(changed(&with(1), "fn g() {}\n"), "true", "{call}");
     }
-    assert_eq!(
-        needed("#[cfg(test)]\nfn helper() {}\nfn f() {\n    std::fs::remove_file(p);\n}\n"),
-        "true"
-    );
-    assert_eq!(
-        needed(
-            "// remove_file\n#[cfg(test)]\nmod tests {\n    fn f() {\n        child.kill();\n    }\n}\n"
-        ),
-        "false"
-    );
+}
+
+#[test]
+fn a_change_in_code_only_macos_compiles_takes_the_macos_build() {
+    for cfg in [
+        "#[cfg(target_os = \"macos\")]",
+        "#[cfg(not(target_os = \"linux\"))]",
+        "#[cfg(any(target_vendor = \"apple\", test))]",
+    ] {
+        // A function, a block in one, a module, a field, a match arm and one statement.
+        for text in [
+            format!("{cfg}\nfn f<A, B>(a: A, b: B) -> u8 {{\n    1\n}}\n"),
+            format!("fn f() {{\n    {cfg}\n    {{\n        g(1);\n    }}\n}}\n"),
+            format!("{cfg}\nmod imp {{\n    pub fn f() -> u8 {{\n        1\n    }}\n}}\n"),
+            "mod imp {\n    #![cfg(target_os = \"macos\")]\n    const N: u8 = 1;\n}\n".to_string(),
+            format!("struct S {{\n    {cfg}\n    n: [u8; 1],\n}}\n"),
+            format!(
+                "fn f(n: u8) -> u8 {{\n    match n {{\n        {cfg}\n        0 => 1,\n        _ => 2,\n    }}\n}}\n"
+            ),
+            format!("fn f() {{\n    {cfg}\n    let n: HashMap<u8, u8> =\n        g(1);\n}}\n"),
+        ] {
+            let new = text.replace('1', "3");
+            assert_ne!(new, text);
+            assert_eq!(changed(&text, &new), "true", "{text}");
+        }
+        // The `cfg` itself, added or dropped.
+        let plain = "fn f() {}\n";
+        let gated = format!("{cfg}\n{plain}");
+        assert_eq!(changed(plain, &gated), "true", "{cfg}");
+        assert_eq!(changed(&gated, plain), "true", "{cfg}");
+    }
+    // The `cfg` covers its own item and no more, and a `cfg!` branch compiles everywhere.
+    let text = "#[cfg(target_os = \"macos\")]\nfn a() {}\nfn b() -> bool {\n    cfg!(target_os = \"macos\")\n}\n";
+    assert_eq!(changed(text, &text.replace("bool {", "bool  {")), "false");
+}
+
+#[test]
+fn comments_and_test_modules_do_not_count() {
+    let old = "#[cfg(test)]\nmod tests {\n    fn f() {\n        child.kill();\n    }\n}\n";
+    let new = old.replace("child.kill();", "child.start_kill();");
+    assert_eq!(changed(old, &format!("// remove_file\n{new}")), "false");
+    // Another platform's code in a test module runs on a PR's Linux job or on main.
+    let test_file = |n: u8| format!("fn f() {{\n    child.kill();\n    g({n});\n}}\n");
+    let checkout = Checkout::new(&[("tests/new.rs", Some(&test_file(1)), Some(&test_file(2)))]);
+    assert_eq!(checkout.needed(&["tests/new.rs"]), "false");
     // What follows a test module is product code again, whichever way the module is written.
     for module in ["mod tests;\n", "mod tests {\n    fn f() {}\n}\n"] {
-        let text = format!("#[cfg(test)]\n{module}fn f() {{\n    child.kill();\n}}\n");
-        assert_eq!(needed(&text), "true", "{module}");
-        assert_eq!(deletes_or_signals(&text), 1, "{module}");
+        let with = |n: u8| {
+            format!("#[cfg(test)]\n{module}fn f() {{\n    child.kill();\n    g({n});\n}}\n")
+        };
+        assert_eq!(changed(&with(1), &with(2)), "true", "{module}");
+        assert_eq!(deletes_or_signals(&with(1)), 1, "{module}");
     }
-    // A file that cannot be read proves nothing. (Root reads it anyway.)
-    use std::os::unix::fs::PermissionsExt;
-    let new = dir.path().join("src/new.rs");
-    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o0)).unwrap();
-    if std::fs::read(&new).is_err() {
-        assert_eq!(macos_needed_in(dir.path(), &["src/new.rs"]), "true");
+}
+
+#[test]
+fn what_the_script_cannot_read_takes_the_macos_build() {
+    let harmless = "fn f() {}\n";
+    for broken in [
+        "fn f() {\n",
+        "fn f() {}}\n",
+        "fn f() { \"\n }\n",
+        "/* fn f() {}\n",
+    ] {
+        assert_eq!(changed(harmless, broken), "true", "{broken:?}");
+        assert_eq!(changed(broken, harmless), "true", "{broken:?}");
     }
+    let deleted = Checkout::new(&[("src/new.rs", Some(harmless), None)]);
+    assert_eq!(deleted.needed(&["src/new.rs"]), "true");
+    let renamed = Checkout::new(&[
+        ("src/old.rs", Some(harmless), None),
+        ("src/new.rs", None, Some(harmless)),
+    ]);
+    assert_eq!(renamed.needed(&["src/old.rs", "src/new.rs"]), "true");
+    let same = Checkout::new(&[("src/new.rs", Some(harmless), Some(harmless))]);
+    assert_eq!(same.needed(&["src/new.rs"]), "true", "an empty diff");
+    assert_eq!(same.needed(&["src/gone.rs"]), "true", "no such file");
+    let bare = tempfile::tempdir().unwrap();
+    assert_eq!(
+        macos_needed_in(bare.path(), &["src/new.rs"]),
+        "true",
+        "no diff"
+    );
 }
 
 /// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).

@@ -4,22 +4,11 @@
 # processes, updates the binary, holds code only macOS compiles, or is the CI that decides this;
 # else `false`. An empty diff prints `true`. A push to main always runs the macOS build.
 #
-# A changed .rs file not listed here counts too when its code outside the test module deletes or
-# signals; tests/ci_workflow.rs holds this to every file of src/.
+# A file listed by name takes the build on any change. Of another .rs file only the changed lines
+# count (#1563): ci-macos-lines.py reads them in the diff from $1 (default HEAD^1) to $2 (HEAD).
 set -eu
-calls='remove_dir|remove_file|libc::kill|killpg|\.kill\(\)|start_kill|"worktree", "remove"'
-
-# The lines of $1 outside its test modules and its comment lines. A test module is one line
-# (`mod x;`) or ends at the `}` in column 0.
-product() {
-  awk 'inside { if (/^}/) inside = 0; next }
-       held != "" {
-         if (/^(pub\(crate\) )?mod /) { held = ""; inside = /\{$/; next }
-         print held; held = ""
-       }
-       /#\[cfg\(test\)\]$/ { held = $0; next }
-       !/^[[:space:]]*\/\// { print }' "$1"
-}
+base=${1:-HEAD^1}
+head=${2:-HEAD}
 
 needed=false
 seen=false
@@ -34,27 +23,12 @@ while IFS= read -r path || [ -n "$path" ]; do
     src/host/retire.rs | src/host/disk.rs | src/host/delivery.rs) needed=true ;;
     src/host/presence.rs | src/host/restart.rs | src/host/quota.rs) needed=true ;;
     src/cli/kill.rs | src/cli/teardown.rs | src/tui.rs | src/job.rs) needed=true ;;
-    .github/workflows/rust.yml | .github/actions/* | scripts/ci-macos-needed.sh) needed=true ;;
+    .github/workflows/rust.yml | .github/actions/* | scripts/ci-macos-needed.sh | scripts/ci-macos-lines.py) needed=true ;;
     *.rs)
-      # A `cfg` attribute Linux does not compile; a `cfg!` branch compiles everywhere.
-      if [ -f "$path" ] && grep -qE \
-        '^[^/!]*(target_os *= *"macos"|not\(target_os *= *"linux"\)|target_vendor *= *"apple")' \
-        "$path"; then
-        needed=true
-      fi
-      case $path in
-        tests/* | */tests/* | */tests.rs) ;;
-        *)
-          # A file that cannot be read proves nothing.
-          if [ -f "$path" ]; then
-            if ! code=$(product "$path"); then
-              needed=true
-            elif printf '%s\n' "$code" | grep -qE "$calls"; then
-              needed=true
-            fi
-          fi
-          ;;
-      esac
+      # Only an explicit `false` skips: a reader that fails proves nothing.
+      lines=$(python3 -I "$(dirname "$0")/ci-macos-lines.py" "$base" "$head" "$path" </dev/null) ||
+        lines=true
+      [ "$lines" = false ] || needed=true
       ;;
   esac
 done
