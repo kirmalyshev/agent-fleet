@@ -1141,8 +1141,10 @@ kept under (`<name>-prev`, then `-prev-2`; cut to herdr's 32 characters). One fo
 
 - To `prev` go the earlier incarnation's own records: its presence (still up or not), its spawns,
   retires and restarts, and what its session said or did (idle, stuck and stall episodes, reports,
-  context size, killed processes). Its later reports, still under the name, are read as `prev`'s by
-  session or pane.
+  context size, killed processes), and the aliases of the name that are working ids
+  (`<name>-next`, `-next-N`): it was spawned under one, whose scratch dir is its own (#1634). An
+  alias given by hand stays on the name. Its later reports, still under the
+  name, are read as `prev`'s by session or pane.
 - On the name stay the role, the agents led, tasks, tells, asks, keeps and the standing-lead slot.
 - `from`'s records take the name, as `rename` moves them, and `from` becomes an alias of it.
 - An unread tell the earlier session was rung for counts as not rung; a read one stays read.
@@ -1168,8 +1170,10 @@ host that reported in the last week, has not sent `succeeds: true` in `host.heal
 names the host to update.
 
 Two writers use it. A handoff of a domain lead sends `takes_name: true` and starts the successor as
-`<name>-next`, at the level the lead's role declares; while a host does not follow successions it names the successor as any other
-handoff does. `agent-fleet rename` writes the rule instead of `rename` when the new name has only
+`<name>-next` (else `<name>-next-2` and on: the first that no agent has, and that is no running
+agent's scratch dir, #1634), at the level the lead's role declares; while a host does not follow
+successions it names the successor as any other handoff does. A handoff's own names skip such a
+dir too. `agent-fleet rename` writes the rule instead of `rename` when the new name has only
 the records of earlier incarnations of the same job. A binary older than the readers (the release
 before) refuses all three fields, `prev` with them, so the readers run on the hub and on every
 host first.
@@ -1183,7 +1187,8 @@ and session), `from` the live agent, `pane` its pane. `agent-fleet rename <agent
 writes it. The hub refuses (`409`) an agent that is not up, a name herdr refuses
 (`[a-z][a-z0-9_-]{0,31}`), a name already up, a name any record still names (an earlier agent's
 role, tells or keeps would merge into the renamed one; the renamed session's own are taken
-over, see below), a pane that is not the agent's, a rename
+over, see below), a pane that is not the agent's, the old name of another renamed agent that runs or
+is due back (its scratch dir, #1634; the same refusal meets a `spawn.requested` under it), a rename
 while the agent's host, or any host that reported in the week before the event, has not said
 `renames: true` in `host.health` (an older host would fold it the old way: neither rename the herdr
 pane nor ring the new id, and keep two ids), and a writer that is not the agent, its lead chain, its own
