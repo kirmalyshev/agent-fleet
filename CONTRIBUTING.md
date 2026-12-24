@@ -79,6 +79,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/cli.rs` | The command line's clap definitions (`Cli`, `Cmd` and every subcommand enum) and the parsers of argument values (`--expect`, `--until`, `--repo`, …). |
 | `src/cli/coordinator.rs` | The coordinator's commands: the machine config that `init`, the bare `coordinator`, `repo add` and `repo ls` read or write (`machine_config`); `coordinator rotate`, which hands the role to a fresh session, with its start, recovery and failure reports; `coordinator tick`. |
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
+| `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |
 | `src/cli/kill.rs` | `agent-fleet kill`: TERM, then KILL after `--grace`, only to your own processes, orphans `doctor` proved and processes the watch reported hung; a refusal kills nothing and is written as `kill.refused` (spooled when the hub is unreachable); when that write fails for any reason (for example, no writer identity, no token, or the hub refuses it), `kill` prints `refusal not logged` and why. |
 | `src/cli/merges.rs` | `reviewer`, `review-posted`, `verdict` and `merge`: `reviewer` names a PR's reviewer, the next two write the evidence `merge` reads. Why a review or verdict does not count at a sha, naming the fleet.toml cause when the file proves it (the profile has no `review`, or a reviewer is owed but not yet spawned). |
 | `src/cli/spawns.rs` | `spawn`, `unqueue` and `handoff`: the `spawn.requested` event, what `unqueue` reports, whether the spawn CLI may still assign a task for a host older than #376, and a handoff's tree and the other shells in the agent's pane. |
@@ -280,8 +281,10 @@ time, the running one is not cancelled, and GitHub replaces a waiting one with a
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did. One of the three builds the page from `web/` and fails if the committed file differs.
-On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (`npx playwright
-install --with-deps webkit`; without WebKit those tests are skipped), and `test` runs
+The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
+download two tries of 90 s each.
+On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same
+script, two tries of 150 s, not cached; without WebKit those tests are skipped), and `test` runs
 `tests/two_hosts.rs`.
 CI must be green before a PR merges.
 

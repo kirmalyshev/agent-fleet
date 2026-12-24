@@ -6,20 +6,17 @@ use crate::*;
 
 /// The end of `init`: what an agent that installs for somebody tells them (#1419). Printed to
 /// everyone; who runs `init` is not detected.
-fn for_the_person(token: &std::path::Path) -> String {
+fn for_the_person() -> String {
     format!(
         "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
          1. The board: <the address `agent-fleet ui --url` prints>. `agent-fleet ui` opens it signed in.\n  \
          2. Inbox: agents ask you their questions there.\n  \
-         3. Panes: you talk to the coordinator and the leads there.\n  \
+         3. Talk: you talk to the coordinator and the leads there.\n  \
          4. An agent on an issue, from a herdr pane in the repository's checkout: \
          agent-fleet spawn owner/repo#123 --as agent:<machine>/<session>/me (the machine's hostname, the herdr session)\n  \
          5. The guide: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md\n\
-         Board on another machine than theirs? They run these two on their own computer (<port> is the \
-         one in that address). Do not print the token yourself.\n  \
-         ssh -L <port>:127.0.0.1:<port> <this machine>    # leave it open; browse to http://127.0.0.1:<port>/\n  \
-         ssh <this machine> \"cat '{}'\"    # paste it into the sign-in page\n",
-        token.display()
+         Board on another machine than theirs? The hub on your own server:\n{}\n",
+        crate::cli::remote_board::STEPS
     )
 }
 
@@ -54,11 +51,7 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
                  5. Start the coordinator: agent-fleet coordinator claude --pane <a herdr pane at a shell prompt>\n  \
                  6. Open the web board: agent-fleet ui (agent-fleet ui --url prints its address)"
             );
-            let token = match &cli.token_file {
-                Some(f) => f.clone(),
-                None => Paths::resolve(instance)?.token(),
-            };
-            print!("{}", for_the_person(&token));
+            print!("{}", for_the_person());
             let found = setup::terminal_skills(&setup::user_skill_dirs());
             print!("{}", setup::skills_report(&found));
         }

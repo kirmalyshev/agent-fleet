@@ -617,6 +617,65 @@ pub(crate) struct Screen {
     pub signal: &'static str,
 }
 
+/// What a limit notice on a screen says beside the limit already recorded for its agent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Limit {
+    /// Not recorded yet.
+    New,
+    /// The recorded one, before its reset.
+    Stands,
+    /// The recorded one, past its reset: the notice is only left on the screen.
+    Over,
+}
+
+impl Screen {
+    /// The limit this screen of `agent` shows; `None` when it shows none.
+    pub(crate) fn limit(&self, s: &State, agent: &str, now: DateTime<Utc>) -> Option<Limit> {
+        if self.state != AgentState::Blocked {
+            return None;
+        }
+        let Some(recorded) = recorded_limit(s, agent, self.signal) else {
+            return Some(Limit::New);
+        };
+        // The same limit as recorded keeps the recorded reset; only a clock time past it, and
+        // not that reset again a day on, proves a new one.
+        let later = |u| u > recorded + chrono::Duration::minutes(1) && !same_reset(u, recorded);
+        Some(if self.fixed && self.until.is_some_and(later) {
+            Limit::New
+        } else if now >= recorded {
+            Limit::Over
+        } else {
+            Limit::Stands
+        })
+    }
+}
+
+/// The reset of the `signal` stop `agent`'s current episode recorded, fixed when first seen: a
+/// countdown re-read each pass would move with the clock and never lift.
+pub(crate) fn recorded_limit(s: &State, agent: &str, signal: &str) -> Option<DateTime<Utc>> {
+    let kind = match signal {
+        "rate_limit" => StuckCause::RateLimit,
+        _ => StuckCause::Quota,
+    };
+    let worked = s.agents.get(agent).and_then(|a| a.worked);
+    s.episodes
+        .get(agent)
+        .and_then(|e| e.program.as_ref())
+        .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
+        .map(recorded_reset)
+}
+
+/// Whether `screen` shows `agent` at a usage or rate limit that still stands: nothing typed
+/// there is answered.
+pub(crate) fn at_limit(s: &State, agent: &str, screen: &str, now: DateTime<Utc>) -> bool {
+    s.agents
+        .get(agent)
+        .and_then(|a| screen_reader(a.kind.as_deref()?))
+        .and_then(|read| read(screen, now, *chrono::Local::now().offset()))
+        .and_then(|screen| screen.limit(s, agent, now))
+        .is_some_and(|l| l != Limit::Over)
+}
+
 /// A program's screen classifier, for the programs herdr calls `done`/`working` while their own
 /// notice holds them: Devin at a rate limit, Codex at its usage limit. `tz` is the host's
 /// local offset, the zone a screen's wall-clock times are in.
@@ -1106,7 +1165,8 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved. codex's
                 // model-switch picker (#385) holds the agent until someone answers it: handed off too.
                 let picker = cause.detail == crate::spawn::SWITCH_PICKER_CAUSE;
-                let far = picker || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
+                let broke = cause.detail == NO_CREDIT;
+                let far = picker || broke || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
                 let until = cause
                     .until
                     .map(|u| crate::ui::at(now, u))
@@ -1114,13 +1174,22 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 if far && c.handoff.is_some() {
                     Some(Act::Handoff {
                         to: c.handoff?.to_string(),
-                        extra: format!(
-                            "out of {} quota until {until}",
-                            a.kind.as_deref().unwrap_or("its program's")
-                        ),
+                        extra: if broke {
+                            NO_CREDIT.to_string()
+                        } else {
+                            format!(
+                                "out of {} quota until {until}",
+                                a.kind.as_deref().unwrap_or("its program's")
+                            )
+                        },
                     })
                 } else {
-                    let text = if picker {
+                    let text = if broke {
+                        format!(
+                            "{}: {NO_CREDIT} (no on_quota fallback took it)",
+                            crate::host::short(id)
+                        )
+                    } else if picker {
                         // A usage-limit notice above the picker names the reset (#393); the picker alone
                         // shows before the limit.
                         let reset = cause
@@ -1653,14 +1722,11 @@ fn minute(t: Option<DateTime<Utc>>) -> Option<i64> {
     t.map(|t| t.timestamp() / 60)
 }
 
-/// The quota-account key an agent is read under. Only claude splits accounts today, and only a
-/// spawned agent's profile says which one; anything else is its program's stock account. A
+/// The quota-account key an agent is read under. Only a spawned agent's profile says which one
+/// (`quota_kind`); anything else is its program's stock account. A
 /// fleet.toml that changed under the agent cannot rewrite history, so a missing or mismatched
 /// profile falls back.
 fn agent_quota_kind(host: &Host, s: &State, id: &str, program: &str) -> String {
-    if program != "claude" {
-        return program.to_string();
-    }
     let account = (|| {
         let sp = s.spawn_of(id)?;
         let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
@@ -1669,6 +1735,22 @@ fn agent_quota_kind(host: &Host, s: &State, id: &str, program: &str) -> String {
         (prof.kind == program).then(|| crate::spawn::quota_kind(prof))
     })();
     account.unwrap_or_else(|| program.to_string())
+}
+
+/// The cause of an agent whose API key has nothing left: no reset is known.
+const NO_CREDIT: &str = "the API key is out of credit";
+
+/// How long after it stopped an agent's account may still be read as out: the balance is asked
+/// for every few minutes, not at the stop.
+const BALANCE_LAG: Duration = Duration::minutes(6);
+
+/// Whether `id`'s last turn was refused for payment. Claude Code names OpenRouter's 402 no kind
+/// of its own (`error: "unknown"`), so its message is what tells.
+fn refused_payment(s: &State, id: &str) -> bool {
+    s.episodes
+        .get(id)
+        .and_then(|e| e.program.as_ref())
+        .is_some_and(|p| p.detail.contains("API Error: 402"))
 }
 
 /// The `on_quota` profile `id` may be handed to, when this host can use it: never a profile
@@ -1744,7 +1826,15 @@ pub async fn check(
     // too, and stopped only on a blocking startup screen (#368) or that quota notice.
     let reader = a.kind.as_deref().and_then(screen_reader);
     let done_read = a.state == AgentState::Done && reader.is_some();
-    if !eligible && !done_read {
+    // A claude done at a refused payment, and any agent done while a key here is out, is read
+    // too: `no_credit` below says whether it is this one's.
+    let key_rows = format!("{}:{}", host.cfg.host, crate::spawn::KEY_ACCOUNT);
+    let may_be_broke = a.state == AgentState::Done
+        && (refused_payment(s, id)
+            || s.quotas
+                .iter()
+                .any(|(k, q)| k.starts_with(&key_rows) && q.exhausted_at(now)));
+    if !eligible && !done_read && !may_be_broke {
         not_stuck(host, s, eps, id).await;
         return None;
     }
@@ -1765,14 +1855,26 @@ pub async fn check(
     let on_screen = crate::spawn::blocking_screen(a.kind.as_deref(), &screen);
     let picker = on_screen == Some(crate::spawn::SWITCH_PICKER_CAUSE);
     let startup = on_screen.filter(|_| !picker);
-    if !eligible && notice.is_none() && !picker && (a.worked.is_some() || startup.is_none()) {
-        not_stuck(host, s, eps, id).await;
-        return None;
-    }
     let quota_key = a.kind.as_deref().map(|k| agent_quota_kind(host, s, id, k));
     let quota = quota_key
         .as_deref()
         .and_then(|k| s.quotas.get(&format!("{}:{k}", host.cfg.host)));
+    let pays_by_key = quota_key
+        .as_deref()
+        .is_some_and(|k| k.starts_with(crate::spawn::KEY_ACCOUNT));
+    // As devin's rule: only an agent that stopped inside the outage stopped for it.
+    let broke = pays_by_key
+        && (refused_payment(s, id)
+            || quota.is_some_and(|q| q.stopped_by_outage(a.since + BALANCE_LAG, now)));
+    if !eligible
+        && notice.is_none()
+        && !picker
+        && !broke
+        && (a.worked.is_some() || startup.is_none())
+    {
+        not_stuck(host, s, eps, id).await;
+        return None;
+    }
     // The screen read is a hint only: it may ride along in the message to the lead, never
     // decide the cause or drive an action.
     let hint = stuck_cause(a.kind.as_deref(), &screen, quota, now);
@@ -1826,6 +1928,18 @@ pub async fn check(
             detail: crate::spawn::SWITCH_PICKER_CAUSE.into(),
             until: until.filter(|u| now < *u),
         };
+    }
+    if broke
+        && matches!(
+            cause.kind,
+            StuckCause::Waiting
+                | StuckCause::Unknown
+                | StuckCause::Error
+                | StuckCause::Account
+                | StuckCause::Quota
+        )
+    {
+        cause = Cause::simple(StuckCause::Quota, NO_CREDIT);
     }
     if let Some((_, d)) = &deaf
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
@@ -2492,7 +2606,10 @@ pub(crate) async fn handoffs(
             continue;
         };
         let name = crate::host::short(id);
+        let broke = cause == StuckCause::Quota
+            && crate::spawn::quota_kind(prof).starts_with(crate::spawn::KEY_ACCOUNT);
         let mut text = match cause {
+            _ if broke => format!("{name}: {NO_CREDIT}"),
             StuckCause::Quota => format!(
                 "{name} is out of quota until {}",
                 until
@@ -2503,7 +2620,7 @@ pub(crate) async fn handoffs(
         };
         if cause == StuckCause::Quota {
             // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved.
-            let far = until.is_some_and(|u| u - now > crate::stuck::QUOTA_WAIT);
+            let far = broke || until.is_some_and(|u| u - now > crate::stuck::QUOTA_WAIT);
             if far && let Some(to) = crate::stuck::on_quota(host, state, id, now) {
                 if host.cfg.stuck_act {
                     match hand_off(
@@ -2959,6 +3076,7 @@ profile = "work"
             checkouts: [("o/r".to_string(), checkout)].into_iter().collect(),
             config_dir: Some(machine),
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5949,6 +6067,83 @@ profile = "work"
             stub.calls()
         );
         assert!(msgs(&host).is_empty(), "no tell inside the grace stretch");
+    }
+
+    /// #1694: an agent on an API key with nothing left moves to `on_quota`, whether Claude Code
+    /// said 402 or the key's balance did; another failure of its account does not.
+    #[tokio::test]
+    async fn an_agent_out_of_credit_is_handed_to_on_quota() {
+        let cfg = "session = \"s\"\nbrief = \"b.md\"\n[profiles.or]\nkind = \"claude\"\non_quota = \"sub\"\nenv_file = { ANTHROPIC_AUTH_TOKEN = \"~/k\" }\nprefix = \"or-\"\n[profiles.sub]\nkind = \"claude\"\n[[rules]]\nprofile = \"or\"\n";
+        for (why, signal_name, detail, balance_out, moved) in [
+            (
+                "Claude Code's 402",
+                Some("error"),
+                Some("API Error: 402 Insufficient credits"),
+                false,
+                true,
+            ),
+            ("an empty balance", None, None, true, true),
+            (
+                "a refused key",
+                Some("account"),
+                Some("API Error: 401 No auth credentials found"),
+                false,
+                false,
+            ),
+            (
+                "another error",
+                Some("error"),
+                Some("API Error: 529"),
+                false,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), cfg).unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("claude".into());
+            if balance_out {
+                s.quotas.insert(
+                    "h:key@~/k".into(),
+                    crate::state::Quota {
+                        windows: Vec::new(),
+                        plan: Some("no credit".into()),
+                        exhausted: true,
+                        read_at: Utc::now(),
+                        ts: Utc::now(),
+                        exhausted_since: Some(Utc::now() - chrono::Duration::hours(1)),
+                    },
+                );
+            }
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.profile = "or".into();
+            r.issue = None;
+            r.worktree = Some(co.to_string_lossy().into_owned());
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            if let Some(name) = signal_name {
+                signal(&mut s, "agent:h/s/a", name, detail);
+            }
+            stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+            let asked: Vec<_> = host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Known(Known::SpawnRequested(r)) => Some(r.profile),
+                    _ => None,
+                })
+                .collect();
+            let want: &[&str] = if moved { &["sub"] } else { &[] };
+            assert_eq!(asked, want, "{why}: {:?}", msgs(&host));
+        }
     }
 
     #[tokio::test]

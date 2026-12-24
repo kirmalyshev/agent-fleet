@@ -897,6 +897,23 @@ async fn run_spawn(
         agy_log_arg(host, &r.name, &mut prof)?;
     }
     check_wire_fields(&checkout, r).await?;
+    if !prof.env_file.is_empty() {
+        // Without the key the program would run on whatever account it is signed in to.
+        if !host.cfg.mux.has_shell() {
+            bail!(
+                "profile {:?} sets env_file, and this host's multiplexer has no shell to read it",
+                r.profile
+            );
+        }
+        let home = if cfg!(test) {
+            crate::tmpdir::base()
+        } else {
+            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        };
+        let home = home.context("env_file: no home directory")?;
+        check_env_files(&prof.env_file, &home)
+            .with_context(|| format!("profile {:?}", r.profile))?;
+    }
     check_mcp_kind(&r.profile, &prof.kind, &r.mcp)?;
     if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
@@ -1272,6 +1289,24 @@ async fn run_spawn(
         )
         .await
         .context("env export")?;
+    }
+    if !prof.env_file.is_empty() {
+        let home = if cfg!(test) {
+            crate::tmpdir::base()
+        } else {
+            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        };
+        let home = home.context("env_file: no home directory")?;
+        pane_run_confirmed(
+            &host.cfg.mux,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+            "key file export",
+            &env_file_line(&prof.env_file, &home),
+            &env_file_guard(&prof.env_file, &home),
+        )
+        .await
+        .context("key file export")?;
     }
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
@@ -3613,6 +3648,7 @@ pub(crate) mod tests {
             }),
             disk: None,
             repos: vec!["o/r".into()],
+            mux_down: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -3884,6 +3920,7 @@ pub(crate) mod tests {
             checkouts: [("o/r".to_string(), dir.join("co"))].into_iter().collect(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act,
@@ -10727,6 +10764,54 @@ profile = "devin"
     }
 
     #[tokio::test]
+    async fn a_spawn_reads_a_key_file_in_the_pane_and_refuses_one_that_is_not_there() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for there in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let key = dir.path().join("key");
+            if there {
+                std::fs::write(&key, "invented-key\n").unwrap();
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let fleet = HOST_CFG.replace(
+                "unset_env = [\"SCRUB_ME\"]",
+                &format!(
+                    "unset_env = [\"SCRUB_ME\"]\nenv_file = {{ API_KEY = {:?} }}",
+                    key.to_str().unwrap()
+                ),
+            );
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let (host, stub) = run(
+                dir.path(),
+                &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+            )
+            .await;
+            let mut r = req(None);
+            r.profile = "sonnet".into();
+            r.name = "s-7".into();
+            r.agent = "agent:h/s/s-7".into();
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let calls = format!("{:?}", stub.calls.lock().unwrap());
+            assert!(!calls.contains("invented-key"), "{calls}");
+            let got = result(&host).unwrap();
+            if there {
+                assert!(got.ok, "{:?}", got.error);
+                let read = calls
+                    .find("API_KEY=\\\"$(/bin/cat ")
+                    .expect("the key file line");
+                assert!(read < calls.find("agent.start").unwrap(), "{calls}");
+            } else {
+                let error = got.error.unwrap_or_default();
+                assert!(error.contains("env_file API_KEY"), "{error}");
+                assert!(!stub.calls().contains(&"worktree.create".to_string()));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_spawn_exports_the_profiles_env_before_the_agent_starts() {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
@@ -12733,6 +12818,52 @@ profile = "devin"
             .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
             .collect();
         assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
+    }
+
+    /// #1644: a retry whose target cannot start an agent stays queued, and holds up no
+    /// younger one.
+    #[tokio::test]
+    async fn a_queue_retry_waits_for_a_host_that_cannot_start_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        crate::write_script(&exe, "#!/bin/sh\necho no agent can start >&2\nexit 69\n");
+        let mut s = State::default();
+        for (id, n) in [("Q1", 1), ("Q2", 2)] {
+            s.queued.insert(
+                id.into(),
+                crate::queued::Queued {
+                    request: crate::event::SpawnQueued {
+                        target: format!("o/r#{n}"),
+                        args: vec!["spawn".into(), format!("o/r#{n}")],
+                        host: host.cfg.host.clone(),
+                        dir: dir.path().display().to_string(),
+                        reason: "load".into(),
+                    },
+                    by: "agent:h/s/me".into(),
+                    project: "p".into(),
+                    since: Utc::now(),
+                    phase: crate::queued::Phase::default(),
+                    tell_sent: false,
+                },
+            );
+        }
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        let written: Vec<&str> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(k) => Some(k.type_name()),
+                _ => None,
+            })
+            .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
+            .collect();
+        assert_eq!(written, ["spawn.retry", "spawn.retry"]);
     }
 
     /// #716: the host service has no pane environment; its retry still runs in the host's

@@ -86,7 +86,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::json;
 
 use cli::coordinator::machine_config;
-use cli::ctx::{Ctx, host_name, open_board, read_token, short};
+use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
     ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
@@ -406,11 +406,13 @@ async fn main() -> Result<()> {
             // from the root config dir — the one machine-wide place every instance shares,
             // as `run --heavy` reads it.
             let mut lock_dirs = locks.clone();
+            let mut heavy_root = None;
             if let Some(d) = spawn::machine_dir(crate::client::DEFAULT_INSTANCE)
                 && setup::heavy_config(&d)?.is_some()
             {
-                let dir =
-                    crate::heavy::dir(&crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance));
+                let root = crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance);
+                let dir = crate::heavy::dir(&root);
+                heavy_root = Some(root);
                 if !lock_dirs
                     .iter()
                     .any(|(n, l)| n == crate::heavy::HEAVY || l == &dir)
@@ -479,6 +481,7 @@ async fn main() -> Result<()> {
                     .collect(),
                 config_dir,
                 locks: lock_dirs,
+                heavy_root,
                 stall_min: *stall_min,
                 waiting_min: *waiting_min,
                 stuck_act: *stuck_act,
@@ -1104,7 +1107,7 @@ async fn main() -> Result<()> {
             if *url {
                 println!("{hub}/");
             } else {
-                open_board(&hub, &read_token(&ctx)?)?;
+                cli::remote_board::show(&ctx, &hub)?;
             }
         }
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,

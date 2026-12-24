@@ -8,7 +8,6 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::event::Level;
-use crate::spawn::slug_of;
 
 /// `brief` is required; `session` defaults to the caller's herdr session, `base` to `origin/main`.
 #[derive(Debug, Clone, Deserialize)]
@@ -395,6 +394,11 @@ pub struct Profile {
     /// in a value expands to the host user's home directory.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Variables whose value the pane's shell reads from a file, after `env`: variable name to an
+    /// absolute or `~/` path on the host. For a key: only the path is ever in this file or typed
+    /// (#1694). The host checks each file before it makes anything (`spawn::check_env_files`).
+    #[serde(default)]
+    pub env_file: BTreeMap<String, String>,
     /// The default agent name is prefix + issue number.
     #[serde(default)]
     pub prefix: String,
@@ -750,6 +754,25 @@ impl FleetConfig {
                     );
                 }
             }
+            for (v, path) in &p.env_file {
+                let at = line_of(src, v);
+                if !is_env_name(v) {
+                    bail!("fleet.toml: profile {name:?} env_file {v:?} is not a valid name{at}");
+                }
+                if p.env.contains_key(v) || p.unset_env.iter().any(|u| u == v) {
+                    bail!(
+                        "fleet.toml: profile {name:?} names {v:?} in env_file and in env or unset_env{at}"
+                    );
+                }
+                // The pane's shell would read a relative path inside the agent's worktree.
+                if !(path.starts_with('/') || path.starts_with("~/"))
+                    || path.chars().any(char::is_control)
+                {
+                    bail!(
+                        "fleet.toml: profile {name:?} env_file {v:?} must be a path that starts with / or ~/{at}"
+                    );
+                }
+            }
             if !p.browser
                 && let Some(a) = browser_arg_conflict(&p.kind, &p.args)
             {
@@ -1044,6 +1067,34 @@ pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option
             _ => false,
         })
         .map(String::as_str)
+}
+
+/// `owner/repo` from a git remote URL, or `None` when it isn't a GitHub remote.
+pub(crate) fn slug_from_url(url: &str) -> Option<String> {
+    let rest = url.trim().strip_suffix(".git").unwrap_or(url.trim());
+    let rest = rest
+        .strip_prefix("git@github.com:")
+        .or_else(|| rest.strip_prefix("https://github.com/"))
+        .or_else(|| rest.strip_prefix("http://github.com/"))
+        .or_else(|| rest.strip_prefix("ssh://git@github.com/"))?;
+    let mut parts = rest.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// The `owner/repo` slug of a checkout's `origin` remote, for `--repo <dir>` without `slug=`.
+pub fn slug_of(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| slug_from_url(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
 }
 
 #[cfg(test)]
@@ -1482,6 +1533,54 @@ digest_sec = 0
     }
 
     #[test]
+    fn an_env_file_names_an_absolute_or_home_path_for_a_variable_set_nowhere_else() {
+        let with = |lines: &str| {
+            cfg(&CFG.replacen("[profiles.devin]", &format!("[profiles.devin]\n{lines}"), 1))
+        };
+        for ok in ["~/k", "/etc/k"] {
+            with(&format!("env_file = {{ KEY = \"{ok}\" }}")).unwrap();
+        }
+        for (bad, why) in [
+            ("env_file = { \"A B\" = \"/k\" }", "valid name"),
+            ("env_file = { KEY = \"k\" }", "starts with / or ~/"),
+            ("env_file = { KEY = \"~other/k\" }", "starts with / or ~/"),
+            (
+                "env_file = { KEY = \"/k\" }\nenv = { KEY = \"v\" }",
+                "in env_file and in env",
+            ),
+            (
+                "env_file = { KEY = \"/k\" }\nunset_env = [\"KEY\"]",
+                "in env_file and in env",
+            ),
+        ] {
+            let e = format!("{:#}", with(bad).unwrap_err());
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    /// The commented API-key profiles of the example are meant to be uncommented as they are.
+    #[test]
+    fn the_examples_api_key_profiles_parse_uncommented() {
+        let example = include_str!("../docs/fleet.example.toml");
+        let (_, rest) = example.split_once("# [profiles.openrouter]\n").unwrap();
+        let (block, _) = rest.split_once("\n# The chain below").unwrap();
+        let profiles: String = block
+            .lines()
+            .map(|l| l.strip_prefix('#').unwrap_or(l).trim_start().to_string() + "\n")
+            .collect();
+        let src = example.replace(
+            "# The chain below",
+            &format!("[profiles.openrouter]\n{profiles}\n# The chain below"),
+        );
+        let c = cfg(&src).unwrap();
+        let claude = &c.profiles["openrouter"];
+        assert_eq!(claude.env["ANTHROPIC_API_KEY"], "");
+        assert!(claude.env_file.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        let codex = &c.profiles["openrouter-codex"];
+        assert!(codex.env_file.contains_key("OPENROUTER_API_KEY"));
+    }
+
+    #[test]
     fn a_profile_env_value_expands_only_a_leading_tilde() {
         assert_eq!(expand_tilde("~", Path::new("/h")), "/h");
         assert_eq!(expand_tilde("~/x y", Path::new("/h")), "/h/x y");
@@ -1597,5 +1696,19 @@ profile = "devin"
         let keep = cfg(&format!("{base}release = \"keep\"\n")).unwrap();
         assert_eq!(keep.review.release, Release::Keep);
         assert!(cfg(&format!("{base}release = \"always\"\n")).is_err());
+    }
+
+    #[test]
+    fn slug_from_remote_urls() {
+        for url in [
+            "git@github.com:acme/thing.git",
+            "https://github.com/acme/thing.git",
+            "https://github.com/acme/thing",
+            "ssh://git@github.com/acme/thing",
+        ] {
+            assert_eq!(slug_from_url(url).as_deref(), Some("acme/thing"), "{url}");
+        }
+        assert_eq!(slug_from_url("git@example.org:acme/thing"), None);
+        assert_eq!(slug_from_url("/local/path"), None);
     }
 }

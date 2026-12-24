@@ -188,10 +188,13 @@ jobs:
       if: matrix.shard == 3
       timeout-minutes: 1
       run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md
+    - uses: ./.github/actions/playwright-cache
+      timeout-minutes: 3
+      continue-on-error: true
     # No `--with-deps`: the runner has the browser's libraries; it would add only fonts.
     - name: Install the test browser
       timeout-minutes: 5
-      run: npx playwright install --only-shell chromium
+      run: ../scripts/playwright-install.sh
     - name: Tests
       timeout-minutes: 5
       run: npm run test:shard -- ${{ matrix.shard }}
@@ -223,10 +226,14 @@ jobs:
       if: steps.modules.outputs.cache-hit != 'true'
       timeout-minutes: 5
       run: npm ci
-    # `--with-deps`: the runner lacks libraries WebKit needs.
+    # `--with-deps`: the runner lacks libraries WebKit needs. Two bounded tries, as the other
+    # browser (#1488), longer for those libraries. Not cached: an entry under the shards' key would
+    # lack their browser for good.
     - name: Install WebKit
       timeout-minutes: 6
-      run: npx playwright install --with-deps webkit
+      env:
+        PLAYWRIGHT_TRY_SECONDS: "150"
+      run: ../scripts/playwright-install.sh --with-deps webkit
     - name: Tests
       timeout-minutes: 3
       env:
@@ -270,6 +277,9 @@ jobs:
       with:
         path: web/node_modules
         key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - uses: ./.github/actions/playwright-cache
+      timeout-minutes: 3
+      continue-on-error: true
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
@@ -283,7 +293,7 @@ jobs:
         (
           cd web
           if [ "$MODULES_CACHED" != true ]; then npm ci; fi
-          npx playwright install --only-shell chromium
+          ../scripts/playwright-install.sh
         ) >"$RUNNER_TEMP/web-setup.log" 2>&1 &
         cargo build
         wait "$!" || { cat "$RUNNER_TEMP/web-setup.log"; exit 1; }

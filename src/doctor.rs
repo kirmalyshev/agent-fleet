@@ -2399,6 +2399,12 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             _ => {}
         }
     }
+    // A fact, not a fault: a host may be one that never runs agents (#1644).
+    for (name, h) in s.hosts.iter().filter(|(_, h)| now - h.ts < HOST_LIVE) {
+        if let Some(why) = &h.mux_down {
+            out.push(finding("host", name, why.clone()));
+        }
+    }
     // Hosts that reported lately but run different builds: one of them missed an update.
     let hosts: Vec<_> = s
         .hosts
@@ -3440,6 +3446,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -3495,6 +3502,7 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -3570,6 +3578,7 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
@@ -3630,6 +3639,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -3707,6 +3717,7 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
@@ -3765,6 +3776,7 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4376,6 +4388,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
@@ -4420,6 +4433,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
@@ -6033,6 +6047,7 @@ mod tests {
                     }],
                 }),
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

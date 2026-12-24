@@ -125,7 +125,7 @@
               "type": "string"
             },
             "kind": {
-              "description": "The quota account key: usually the agent program (`claude`); a claude profile with its own\n`CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`. A plain string, so a new program needs no schema change.",
+              "description": "The quota account key: usually the agent program (`claude`); a claude profile with its own\n`CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`, and a profile that pays with its own key (`env_file`) as `key@<the key files, encoded so>`. A plain string, so a new program needs no schema change.",
               "type": "string"
             },
             "plan": {
@@ -1135,7 +1135,7 @@
               "type": "integer"
             },
             "heavy_running": {
-              "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count. No writer sends it yet (wire\nphase 1).",
+              "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -6478,6 +6478,13 @@
                 }
               ],
               "description": "Machine load and memory from its last `host.health`; absent before host-load heartbeats."
+            },
+            "mux_down": {
+              "description": "Why no agent can start there: its last report lists the multiplexer as not reached\n(#1644). Only where a spawn goes reads it; the host is otherwise up.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",

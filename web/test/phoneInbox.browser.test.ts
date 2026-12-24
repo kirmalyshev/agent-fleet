@@ -271,14 +271,19 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       },
       [height, top],
     );
-  /** `l` is whole inside what is seen, and nothing lies over it or cuts it off. */
+  /**
+   * `l` is whole inside what is seen, and nothing lies over it or cuts it off. Waited for: the page
+   * scrolls to it a frame or more after it is told (#1706).
+   */
   const inSight = async (l: Locator, height: number, top = 0) => {
-    const b = await box(l);
-    assert.ok(b.y >= top && b.y + b.height <= top + height, `at ${b.y}, ${b.height} high, seen ${top} to ${top + height}`);
-    assert.ok(await l.evaluate(node => {
+    const look = () => l.evaluate((node, [top, height]) => {
       const r = node.getBoundingClientRect();
-      return [r.top + 2, r.bottom - 2].every(y => node.contains(document.elementFromPoint(r.left + r.width / 2, y)));
-    }), 'covered');
+      if (r.top < top || r.bottom > top + height) return `at ${r.top}, ${r.height} high, seen ${top} to ${top + height}`;
+      return [r.top + 2, r.bottom - 2].every(y => node.contains(document.elementFromPoint(r.left + r.width / 2, y))) ? '' : 'covered';
+    }, [top, height]);
+    let wrong = await look();
+    for (const until = Date.now() + 5000; wrong && Date.now() < until; wrong = await look()) await l.page().waitForTimeout(50);
+    assert.equal(wrong, '');
   };
   const lines = (n: number) => Array.from({length: n}, (_, i) => `Step ${i + 1} of the plan`).join('\n');
 
@@ -309,14 +314,17 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
           await field.fill(n ? lines(n) : '');
           await inSight(send, KEYBOARD_UP);
           await inSight(dialog.getByRole('button', {name: 'Close'}), KEYBOARD_UP);
-          assert.ok((await box(send)).height >= 44);
+          // The layout's height: the window's entrance scales what a box measures.
+          assert.ok(await send.evaluate(node => (node as HTMLElement).offsetHeight) >= 44);
         }
         assert.equal(await send.count(), 1);
         if (down) await dialog.getByText('No coordinator is up.', {exact: false}).waitFor();
         // The keyboard is put away: the window is as it was.
         await keyboard(page, 844);
         await soon(page, send.waitFor());
-        assert.equal(Math.round((await box(dialog)).y), 8);
+        const y = async () => Math.round((await box(dialog)).y);
+        for (const until = Date.now() + 5000; (await y()) !== 8 && Date.now() < until; ) await page.waitForTimeout(50);
+        assert.equal(await y(), 8);
       }));
   }
 
@@ -339,6 +347,26 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await soon(page, said.waitFor());
       assert.ok((await box(said)).height < 30, `${(await box(said)).height} px high`);
       await noOverflow(page);
+    }));
+
+
+  test('the toast after Send comes once the window has gone, and a moment later (#1683)', () =>
+    open(async page => {
+      await page.getByRole('button', {name: 'Start new'}).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('textbox').fill('tidy the release notes');
+      // When the window left the page and when the toast's words came, by the page's own clock.
+      await page.evaluate(() => {
+        const at = ((window as unknown as {at: {gone?: number; said?: number}}).at = {} as {gone?: number; said?: number});
+        new MutationObserver(() => {
+          if (!document.querySelector('[role=dialog] textarea, dialog textarea')) at.gone ??= performance.now();
+          if (document.body.textContent!.includes('The Inbox follows it.')) at.said ??= performance.now();
+        }).observe(document.body, {childList: true, subtree: true, characterData: true});
+      });
+      await dialog.getByRole('button', {name: 'Send'}).click();
+      await soon(page, page.getByText('The Inbox follows it.').first().waitFor());
+      const {gone, said} = await page.evaluate(() => (window as unknown as {at: {gone: number; said: number}}).at);
+      assert.ok(said - gone >= 300, `${said - gone} ms after the window went`);
     }));
 
 });

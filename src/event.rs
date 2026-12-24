@@ -895,8 +895,7 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_at: Option<DateTime<Utc>>,
     /// How many jobs of the machine's heavy queue run now (#1646); absent from an older host,
-    /// one with no `[heavy]` section, or one that could not count. No writer sends it yet (wire
-    /// phase 1).
+    /// one with no `[heavy]` section, or one that could not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
 }
@@ -1045,7 +1044,7 @@ pub struct AgentRole {
 pub struct AgentQuota {
     pub host: String,
     /// The quota account key: usually the agent program (`claude`); a claude profile with its own
-    /// `CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`. A plain string, so a new program needs no schema change.
+    /// `CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`, and a profile that pays with its own key (`env_file`) as `key@<the key files, encoded so>`. A plain string, so a new program needs no schema change.
     pub kind: String,
     pub windows: Vec<QuotaWindow>,
     /// The account's plan, when the program reports it, e.g. `plus`, `Pro`.

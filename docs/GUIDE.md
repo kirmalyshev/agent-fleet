@@ -186,6 +186,37 @@ agent-fleet hub --listen 127.0.0.1:7799 &       # later commands find this hub t
 An agent's CLI reads its pane shell's environment, not yours: export the same two variables in
 that shell before you start the agent, or its commands go to your other fleet.
 
+### The hub on your own server
+
+The hub and its agents run on a server you reach over ssh, and you look at the board on your own
+computer. Nothing is installed there, and no port is opened on the server.
+
+- With Cursor or VS Code: open the server over its Remote SSH and run `agent-fleet ui` in the
+  editor's terminal. The board opens in your computer's browser.
+- With plain ssh: run `agent-fleet ui` on the server. Run the `ssh -N` line it prints on your own
+  computer, leave it open, and open the address it prints in that computer's browser.
+
+Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `agent-fleet ui` still
+runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
+computer and forwards the port. That helper takes the signed-in address on its command line, which
+other users of the server can see while it runs. Without `$BROWSER`, or when it fails, `ui` opens no
+browser and prints a line such as this and the board's address. It does the same on a Linux server
+with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
+herdr run as a service, and leaves the address to you:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710 you@203.0.113.7
+```
+
+- The signed-in address is printed only to a person's terminal. Run by an agent, or with a pipe,
+  `ui` prints the address without the token. It stays in your terminal's scrollback.
+- The address behind NAT is not known, so you fill it in. Through a jump host, or with a name in
+  `~/.ssh/config`, use what you type to ssh.
+- If the port is taken on your computer, the line fails. Change the first port number and the one
+  in the address.
+- herdr keeps the `SSH_CONNECTION` it was started with. At the server's own screen,
+  `env -u SSH_CONNECTION -u TMUX agent-fleet ui` opens the browser there.
+
 ## Sessions you started yourself
 
 An agent you already run in your own terminal, your own tmux server included, is not a fleet
@@ -979,6 +1010,123 @@ every address in the list, so list only addresses of your own hub.
 From another machine the commands fetch the fleet's state compressed, through a tunnel too. On the
 hub's own machine they fetch it plain, which is faster there.
 
+### Pay with an API key
+
+A profile can run its program on a provider's API key in place of your subscription. An API key
+is not an agent: the profile names the program (`claude` or `codex`), the provider's address and
+model, and the file that holds the key. `docs/fleet.example.toml` has ready OpenRouter profiles
+for both programs, commented out.
+
+1. At [OpenRouter](https://openrouter.ai), make a key for the fleet alone and give it a spending
+   cap.
+2. On each host that runs such an agent, put the key in a file only you can read, without it
+   passing through your shell's history:
+
+   ```sh
+   mkdir -p ~/.config/agent-fleet
+   (umask 077; cat > ~/.config/agent-fleet/openrouter.key)   # paste, Enter, ctrl-d
+   ```
+
+3. Upgrade every host and CLI, then uncomment a profile in `fleet.toml`.
+4. For the claude profile, run it once by hand in a checkout of each repository, to get through
+   claude's first-run screens and to trust the folder:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter ANTHROPIC_BASE_URL=https://openrouter.ai/api \
+     ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$(cat ~/.config/agent-fleet/openrouter.key)" claude
+   ```
+
+5. `agent-fleet spawn <issue> --profile openrouter`.
+
+`env_file` is read by the pane's shell, so the key is not in `fleet.toml`, on the screen, in the
+shell's history, in an event or in a process's arguments. It does not protect the key from the
+agent: see [Security](#security). A pane herdr restores after a restart of herdr is a fresh shell
+without the profile's variables, and a T3 Code agent has no shell, so a spawn with `env_file` is
+refused there.
+
+OpenRouter guarantees Claude Code only with Anthropic's own models. Codex says at its start that
+it has no metadata for an OpenRouter model name; it runs with defaults.
+
+The fleet does not yet read what a key may still spend. A claude profile with its own
+`CLAUDE_CONFIG_DIR` has its own quota account; the codex one is counted with your other codex
+profiles, so a usage limit of one holds back the other.
+
+### Pay with an API key
+
+A profile can run its program on a provider's API key in place of your subscription. An API key
+is not an agent: the profile names the program (`claude` or `codex`), the provider's address and
+model, and the file that holds the key. `docs/fleet.example.toml` has ready OpenRouter profiles
+for both programs, commented out.
+
+1. At [OpenRouter](https://openrouter.ai), make a key for the fleet alone and give it a spending
+   cap.
+2. On each host that runs such an agent, put the key in a file only you can read, without it
+   passing through your shell's history:
+
+   ```sh
+   mkdir -p ~/.config/agent-fleet
+   (umask 077; cat > ~/.config/agent-fleet/openrouter.key)   # paste, Enter, ctrl-d
+   ```
+
+3. Upgrade every host and CLI, then uncomment a profile in `fleet.toml`.
+4. Give the profile's own config directory what yours has, then run the program in it once.
+   For the claude profile, on each host:
+
+   ```sh
+   mkdir -p ~/.claude-openrouter
+   # your settings, without the three keys that would replace the profile's address, key or model
+   jq 'del(.env, .apiKeyHelper, .model)' ~/.claude/settings.json > ~/.claude-openrouter/settings.json
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter herdr integration install claude
+   ```
+
+   The fleet's own hooks (the kill guard, signals, unread tells) and status line need no step: a
+   spawned claude gets them from the fleet, whatever its config directory. herdr's hook and your
+   `permissions` and `autoMode` rules are read from that directory, so without these lines a
+   restart cannot resume the agent and your deny rules do not apply to it. Run these lines again
+   after you change those rules. A `claude` you start by hand reads the whole file, and an `env`
+   or `apiKeyHelper` in it wins over your shell's variables; a spawned one reads only the parts
+   named here. Then, in a checkout of each repository, get through claude's
+   first-run screens and trust the folder:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter ANTHROPIC_BASE_URL=https://openrouter.ai/api \
+     ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$(cat ~/.config/agent-fleet/openrouter.key)" claude
+   ```
+
+   For the codex profile, whose directory must exist:
+
+   ```sh
+   mkdir -p ~/.codex-openrouter
+   CODEX_HOME=~/.codex-openrouter herdr integration install codex
+   CODEX_HOME=~/.codex-openrouter OPENROUTER_API_KEY="$(cat ~/.config/agent-fleet/openrouter.key)" \
+     codex -c model_provider=openrouter -c model_providers.openrouter.name=openrouter \
+     -c model_providers.openrouter.base_url=https://openrouter.ai/api/v1 \
+     -c model_providers.openrouter.env_key=OPENROUTER_API_KEY
+   ```
+
+   Trust herdr's hook when codex asks.
+
+5. `agent-fleet spawn <issue> --profile openrouter`.
+
+`env_file` is read by the pane's shell, so the key is not in `fleet.toml`, on the screen, in the
+shell's history, in an event or in a process's arguments. It does not protect the key from the
+agent: see [Security](#security). A pane herdr restores after a restart of herdr is a fresh shell
+without the profile's variables, and a T3 Code agent has no shell, so a spawn with `env_file` is
+refused there.
+
+OpenRouter guarantees Claude Code only with Anthropic's own models. Codex says at its start that
+it has no metadata for an OpenRouter model name; it runs with defaults.
+
+**Money.** A profile with `env_file` is not counted with your subscription: its quota account is
+the key file, `key@<path>`, shared by every profile that names it. For an OpenRouter profile each
+host that has the file asks OpenRouter every 5 minutes what the key may still spend; the quota
+list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
+left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
+moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. The
+balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
+an empty account shows money left until a request is refused. For another provider the account
+is separate, and no balance is read.
+
 ### Run on Orca
 
 A host runs its agents in herdr by default. To run them in Orca instead, set `mux` at the top of
@@ -1381,13 +1529,15 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
 | `state` | The folded state |
-| `ui` | The board in the browser (live, every status), or with --text here |
+| `ui` | The board in the browser (live, every status), or with --text here. Over ssh: the line that opens it on your own computer |
 
 ## Security
 
 The hub needs a bearer token for every request, binds a specific address, and has no TLS.
 Agents run as the same Unix user as their host and can read its token. `agent-fleet kill` refuses
 other agents' processes and checks every hung report against the live process before it signals.
+An agent can also read an `env_file` key, and print it: protect yourself with a key made for the
+fleet, with a spending cap at the provider, never your main key.
 [SECURITY.md](../SECURITY.md) has the trust model and how to report a vulnerability.
 
 ## More

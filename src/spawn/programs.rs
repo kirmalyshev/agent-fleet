@@ -30,10 +30,20 @@ fn quota_account_label(raw: &str) -> String {
     out
 }
 
-/// The quota key a profile uses. Most profiles share their program's one account; a claude
+/// The start of the quota key of a profile that pays with its own key (`env_file`, #1694).
+pub(crate) const KEY_ACCOUNT: &str = "key@";
+
+/// The quota key a profile uses. A profile with an `env_file` pays with that key, not with its
+/// program's account: it is keyed by the files, so profiles of two programs on one key share it.
+/// Most other profiles share their program's one account; a claude
 /// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
 /// configured value, so the key needs no knowledge of the target host's home directory.
 pub(crate) fn quota_kind(profile: &Profile) -> String {
+    if !profile.env_file.is_empty() {
+        let files: BTreeSet<&String> = profile.env_file.values().collect();
+        let labels: Vec<String> = files.iter().map(|f| quota_account_label(f)).collect();
+        return format!("{KEY_ACCOUNT}{}", labels.join("+"));
+    }
     if profile.kind == "claude"
         && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
         && !dir.is_empty()
@@ -1543,6 +1553,19 @@ mod tests {
         assert_eq!(v["trustedWorkspaces"].as_array().unwrap().len(), 8);
     }
 
+    /// #1694: a profile that pays with a key is not counted with the subscription.
+    #[test]
+    fn an_env_file_profile_is_counted_by_its_key() {
+        let of = |toml: &str| quota_kind(&toml::from_str::<Profile>(toml).unwrap());
+        let claude = of(
+            "kind = \"claude\"\nenv_file = { ANTHROPIC_AUTH_TOKEN = \"~/k\" }\nenv = { CLAUDE_CONFIG_DIR = \"~/c\" }",
+        );
+        let codex = of("kind = \"codex\"\nenv_file = { OPENROUTER_API_KEY = \"~/k\" }");
+        assert_eq!(claude, "key@~/k");
+        assert_eq!(codex, claude, "one key is one account");
+        assert_eq!(of("kind = \"codex\""), "codex");
+    }
+
     #[test]
     fn agy_gets_a_host_owned_per_agent_log_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1552,6 +1575,7 @@ mod tests {
             args: Vec::new(),
             unset_env: Vec::new(),
             env: BTreeMap::new(),
+            env_file: BTreeMap::new(),
             prefix: String::new(),
             cap: None,
             fallback: None,
@@ -1574,6 +1598,7 @@ mod tests {
             args: Vec::new(),
             unset_env: Vec::new(),
             env: BTreeMap::new(),
+            env_file: BTreeMap::new(),
             prefix: String::new(),
             cap: None,
             fallback: None,
