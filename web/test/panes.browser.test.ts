@@ -683,3 +683,50 @@ test('a split has one frame and one row above each terminal', () =>
       await page.getByText('Fitting also changes the pane’s size on the machine.').waitFor();
     }),
   ));
+
+test('two and three panes share the room evenly, after a turn and in a window made wider', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      const even = async (count: number, side: 'width' | 'height', when: string) => {
+        let sizes: number[] = [];
+        for (const until = Date.now() + 3000; Date.now() < until; await page.waitForTimeout(50)) {
+          sizes = await page.locator('[data-talk] [data-split]').evaluateAll((all, side) => all.map(node => Math.round(node.getBoundingClientRect()[side as 'width'])), side);
+          if (sizes.length === count && Math.max(...sizes) - Math.min(...sizes) <= 4) return;
+        }
+        assert.fail(`${when}: ${sizes.join(', ')} px`);
+      };
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      await even(2, 'width', 'two side by side');
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'b-lead');
+      await even(3, 'width', 'three side by side');
+      await page.keyboard.press('Alt+w');
+      await page.keyboard.press('Alt+Shift+D');
+      await even(3, 'height', 'three stacked');
+      await page.keyboard.press('Alt+w');
+      await even(2, 'height', 'two stacked');
+      // Turned from stacked: the height the panes had says nothing about the width.
+      await page.keyboard.press('Alt+d');
+      await even(3, 'width', 'three turned from stacked');
+      await page.setViewportSize({width: 1900, height: 900});
+      await even(3, 'width', 'three in a wider window');
+      await page.setViewportSize({width: 1200, height: 900});
+      await even(3, 'width', 'three in a narrower window');
+      // A dragged pane keeps its part of a window that changes.
+      await page.getByRole('separator', {name: 'Resize the split'}).first().focus();
+      for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowRight');
+      const parts = () => page.locator('[data-talk] [data-split]').evaluateAll(all => all.map(node => node.getBoundingClientRect().width / node.parentElement!.getBoundingClientRect().width));
+      const dragged = await parts();
+      assert.ok(dragged[0] > dragged[1] + 0.02, `dragged: ${dragged}`);
+      for (const width of [1900, 1440]) {
+        await page.setViewportSize({width, height: 900});
+        await page.waitForTimeout(300);
+        const now = await parts();
+        assert.ok(Math.abs(now[0] - dragged[0]) < 0.02, `at ${width} px: ${now} and ${dragged}`);
+      }
+    }),
+  ));

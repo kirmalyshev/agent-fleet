@@ -210,21 +210,37 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
     setSeen(next);
   }, [slots, board, onScreen.join(' ')]);
 
+  // The room the panes are in, and how many they are which way: a change of either moves them.
   const area = useRef<HTMLDivElement>(null);
-  const [extent, setExtent] = useState(0);
+  const shape = `${onScreen.length} ${split.isStacked}`;
+  const [space, setSpace] = useState<{px: number; shape: string} | null>(null);
+  const shared = useRef<typeof space>(null);
+  useEffect(() => {
+    if (!isSplit || !area.current) return void (shared.current = null);
+    const watch = new ResizeObserver(([{contentRect}]) => setSpace({px: split.isStacked ? contentRect.height : contentRect.width, shape}));
+    watch.observe(area.current);
+    return () => watch.disconnect();
+  }, [isSplit, shape]);
   const least = split.isStacked ? LEAST.height : LEAST.width;
-  const bounds = {defaultSize: 400, minSize: least, ...(extent > 0 && {maxSize: Math.max(least, extent - (onScreen.length - 1) * least)}), direction: split.isStacked ? 'vertical' : 'horizontal'} as const;
+  const most = space?.shape === shape ? Math.max(least, space.px - (onScreen.length - 1) * least) : undefined;
+  const bounds = {defaultSize: 400, minSize: least, ...(most !== undefined && {maxSize: most}), direction: split.isStacked ? 'vertical' : 'horizontal'} as const;
   // The last pane takes what these two leave.
   const first = useResizable(bounds);
   const second = useResizable(bounds);
   const sizes = [first, second];
-  // A new number of panes, or a new direction, shares the room out evenly.
+  // Each one's part of the space, noted while the two agree: a smaller space cuts a size before it is scaled.
+  const parts = useRef<number[]>([]);
   useEffect(() => {
-    if (!isSplit || !area.current) return;
-    const room = split.isStacked ? area.current.clientHeight : area.current.clientWidth;
-    setExtent(room);
-    for (const region of sizes) region.resize(room / onScreen.length);
-  }, [onScreen.length, split.isStacked]);
+    if (space && shared.current === space) parts.current = sizes.map(region => region.size / space.px);
+  });
+  // Only now do the two take this space's limit: asked before, they would be cut to the last one's. A new
+  // shape shares it out evenly; a new width or height keeps what was dragged.
+  useEffect(() => {
+    if (!space || space.shape !== shape) return;
+    const was = shared.current;
+    sizes.forEach((region, i) => region.resize(space.px * (was?.shape === shape ? parts.current[i] : 1 / onScreen.length)));
+    shared.current = space;
+  }, [space]);
 
   const [held, setHeld] = useState<string[] | null>(null);
   const rows = ordered(slots.map(slot => rowOf(slot, open, seen)), held);
