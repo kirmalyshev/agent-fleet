@@ -904,6 +904,10 @@ pub struct HostHealth {
     /// one with no `[heavy]` section, or one that could not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
+    /// `true`: the host's binary was installed with Homebrew, which alone updates it (#1834).
+    /// Absent from every other host; no writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homebrew: Option<bool>,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;

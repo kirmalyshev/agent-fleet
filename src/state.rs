@@ -398,6 +398,9 @@ pub struct Host {
     /// Running heavy jobs, as its last `host.health` said (#1646); a report without it clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
+    /// Its last `host.health` said its binary was installed with Homebrew (#1834).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub homebrew: bool,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2284,6 +2287,7 @@ impl State {
                         succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
                         heavy_running: d.heavy_running,
+                        homebrew: d.homebrew == Some(true),
                         ts,
                         started: d
                             .stats
@@ -6502,6 +6506,7 @@ mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    homebrew: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -6674,6 +6679,24 @@ mod tests {
     }
 
     #[test]
+    fn host_health_says_a_homebrew_install_and_an_older_report_does_not() {
+        // The shape every host writes now: no `homebrew`.
+        let old = serde_json::json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 0});
+        let mut new = old.clone();
+        new["homebrew"] = true.into();
+        let mut s = State::default();
+        for (body, said) in [(&old, false), (&new, true), (&old, false)] {
+            let health: HostHealth = serde_json::from_value(body.clone()).unwrap();
+            s.apply(&by("host:h", Known::HostHealth(Box::new(health))).into_event());
+            assert_eq!(s.hosts["h"].homebrew, said, "{body}");
+        }
+        assert_eq!(
+            serde_json::to_value(&s.hosts["h"]).unwrap().get("homebrew"),
+            None
+        );
+    }
+
+    #[test]
     fn an_older_host_health_does_not_rewind_the_record() {
         let mut s = State::default();
         let health = |commit: &str, plus: i64| {
@@ -6694,6 +6717,7 @@ mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    homebrew: None,
                     stats: None,
                 })),
             );
@@ -6996,6 +7020,7 @@ mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    homebrew: None,
                     stats: None,
                 })),
             );
@@ -7048,6 +7073,7 @@ mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    homebrew: None,
                     stats: None,
                 })),
             );
@@ -7105,6 +7131,7 @@ mod tests {
                 succeeds: None,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: None,
                 stats: None,
             })),
         )
@@ -7125,6 +7152,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            homebrew: false,
             ts: now,
             started: None,
         };
@@ -7202,6 +7230,7 @@ mod tests {
                 succeeds: None,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: None,
                 stats: None,
             })),
         )
@@ -7279,6 +7308,7 @@ mod tests {
             succeeds: None,
             scanned_at: None,
             heavy_running: None,
+            homebrew: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());

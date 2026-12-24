@@ -1254,6 +1254,13 @@
                 "null"
               ]
             },
+            "homebrew": {
+              "description": "`true`: the host's binary was installed with Homebrew, which alone updates it (#1834).\nAbsent from every other host; no writer sends it yet (wire phase 1).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "host": {
               "type": "string"
             },
@@ -6765,6 +6772,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "homebrew": {
+              "description": "Its last `host.health` said its binary was installed with Homebrew (#1834).",
+              "type": "boolean"
             },
             "machine": {
               "anyOf": [

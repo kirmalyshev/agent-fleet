@@ -2411,6 +2411,12 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         };
         let runs = short(h.commit.as_deref());
         let detail = match h.behind_since.filter(|t| now - *t >= BEHIND) {
+            // It has no clone, so it is never behind and `self-update` cannot help it.
+            _ if h.homebrew && differ => format!(
+                "runs {runs}; {} (installed with Homebrew: `brew upgrade agent-fleet`)",
+                others()
+            ),
+            _ if h.homebrew => continue,
             Some(since) => format!(
                 "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build)",
                 ago(now, since),
@@ -3434,6 +3440,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
             },
@@ -3490,6 +3497,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            homebrew: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
         };
@@ -3566,6 +3574,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            homebrew: false,
             ts: now,
             started: None,
         };
@@ -3627,6 +3636,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
             },
@@ -3705,6 +3715,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            homebrew: false,
             ts: now - reported_ago,
             started: None,
         };
@@ -3764,6 +3775,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            homebrew: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
         };
@@ -4378,6 +4390,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
             };
@@ -4423,6 +4436,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: false,
                 ts: now - Duration::minutes(age),
                 started: None,
             };
@@ -4455,6 +4469,37 @@ mod tests {
     }
 
     #[test]
+    fn a_homebrew_host_on_another_build_is_told_brew_upgrade_and_not_self_update() {
+        let now = Utc::now();
+        let host = |commit: &str, homebrew: bool| {
+            let body = serde_json::json!({
+                "disk_free": 50_000_000_000u64, "disk_total": 100_000_000_000u64,
+                "agents": 0, "commit": commit, "homebrew": homebrew, "ts": now,
+            });
+            serde_json::from_value::<crate::state::Host>(body).unwrap()
+        };
+        let detail = |brew: &str| {
+            let mut s = State::default();
+            s.hosts.insert("a".into(), host("1111111aaaa", false));
+            s.hosts.insert("b".into(), host(brew, true));
+            findings(&s, now)
+                .iter()
+                .filter(|f| f.kind == "build")
+                .map(|f| format!("{}: {}", f.subject, f.detail))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            detail("2222222bbbb"),
+            ["b: runs 2222222; a 1111111 (installed with Homebrew: `brew upgrade agent-fleet`)"]
+        );
+        assert_eq!(
+            detail("1111111aaaa"),
+            [""; 0],
+            "the same build: nothing to say"
+        );
+    }
+
+    #[test]
     fn a_fleet_on_one_commit_behind_origin_main_is_a_finding_and_one_on_main_is_not() {
         let now = Utc::now();
         let mut s = State::default();
@@ -4474,6 +4519,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
             };
@@ -6088,6 +6134,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
             },
