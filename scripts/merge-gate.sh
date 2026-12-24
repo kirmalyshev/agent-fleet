@@ -96,6 +96,18 @@ run_tests() {
     rm -f "$beside"
 }
 
+# The gate's trees are its own, one gate at a time holds the lock, and all in their target/ can be
+# built again: over the limit it is removed whole and this run builds from nothing (#1805). Never a
+# link, which could name another tree's.
+max_kb=${AGENT_FLEET_GATE_TARGET_MAX_KB:-20971520}
+trim() {
+    [ -d "$1/target" ] && [ ! -L "$1/target" ] || return 0
+    kb=$(du -sk "$1/target" 2>/dev/null | cut -f1)
+    [ -n "$kb" ] && [ "$kb" -gt "$max_kb" ] || return 0
+    step "$1/target is $((kb / 1048576)) GB, over $((max_kb / 1048576)): removing it"
+    (cd "$1" && cargo clean -q --target-dir "$1/target") || step "could not remove $1/target"
+}
+
 # Build the merge here, not from GitHub's refs/pull/N/merge: that ref goes stale after a base push
 # and stays so until something touches the PR (#1084). The result is the fetched base tip plus this
 # head, which is what the squash merge will hold.
@@ -112,6 +124,7 @@ fi
 cd "$tree"
 git checkout -q -f --detach "$base_tip"
 git clean -qfd
+trim "$tree"
 step "merging $head into $base_tip"
 git -c user.name=merge-gate -c user.email=merge-gate@localhost \
     merge -q --no-ff --no-edit "$head" >/dev/null ||
@@ -146,6 +159,7 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
         git worktree prune
         git worktree add -q --detach "$old" "$base_tip"
     fi
+    trim "$old"
     (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd &&
         cargo build -q) || fail "cannot build the base tip for the replay"
     # It exits 1 on a difference and on any error: only its "places differ" line is a difference.
