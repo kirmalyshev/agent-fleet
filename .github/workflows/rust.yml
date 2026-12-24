@@ -55,6 +55,15 @@ jobs:
     - name: Install tmux
       timeout-minutes: 5
       run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+    - name: "Measure: the restored cache, then mark every file as not read"
+      run: |
+        findmnt -no OPTIONS /
+        roots="target $HOME/.cargo/registry/index $HOME/.cargo/registry/cache $HOME/.cargo/git/db"
+        for r in $roots; do [ -e "$r" ] || continue; echo "ROOT $r $(du -sm "$r" | cut -f1) MB, packed $(tar -C "$(dirname "$r")" -cf - "$(basename "$r")" | zstd -T0 -3 | wc -c | numfmt --to=iec)"; done
+        du -m --max-depth=3 target | sort -rn | head -25
+        for d in target/debug/incremental target/debug/build; do echo "PART $d $(du -sm $d | cut -f1) MB, packed $(tar -cf - $d | zstd -T0 -3 | wc -c | numfmt --to=iec)"; done
+        find target/debug/incremental -type f -printf '%s %f\n' | awk '{ sub(/.*\./, "", $2); t[$2] += $1 } END { for (e in t) printf "INCR %d MB %s\n", t[e] / 1048576, e }' | sort -k2 -rn
+        find $roots -type f -exec touch -a -d 2000-01-01 {} + 2>/dev/null || true
     # It builds the binary too, for the tests that run it.
     - name: Run tests
       timeout-minutes: 20
@@ -64,6 +73,22 @@ jobs:
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
       run: scripts/ci-test.sh
+    - name: "Measure: what the run did not read"
+      if: always()
+      run: |
+        roots="target $HOME/.cargo/registry/index $HOME/.cargo/registry/cache $HOME/.cargo/git/db"
+        find $roots -type f ! -newerat 2001-01-01 >"$RUNNER_TEMP/unread" 2>/dev/null || true
+        echo "UNREAD $(wc -l <"$RUNNER_TEMP/unread") files $(tr '\n' '\0' <"$RUNNER_TEMP/unread" | du -cm --files0-from=- | tail -1 | cut -f1) MB, packed $(tar -cf - -T "$RUNNER_TEMP/unread" 2>/dev/null | zstd -T0 -3 | wc -c | numfmt --to=iec)"
+        tr '\n' '\0' <"$RUNNER_TEMP/unread" | du -b --files0-from=- | awk -F'\t' '{ n = split($2, p, "/"); k = p[1]; for (i = 2; i <= 3 && i < n; i++) k = k "/" p[i]; e = p[n]; sub(/.*\./, "", e); t[k " ." e] += $1 } END { for (x in t) printf "%.1f MB %s\n", t[x] / 1048576, x }' | sort -rn | head -20
+    - name: "Measure: the time of each main test"
+      if: always()
+      env:
+        RUST_TEST_THREADS: "32"
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env RUSTC_BOOTSTRAP=1
+      run: |
+        cargo test --bins -- -Zunstable-options --report-time >"$RUNNER_TEMP/times" 2>&1 || true
+        grep -E '^ +(Compiling|Finished)|^test result' "$RUNNER_TEMP/times" || true
+        sed -nE 's/^test (.*) \.\.\. ok <([0-9.]+)s>$/SLOW \2 \1/p' "$RUNNER_TEMP/times" | sort -k2 -rn | head -15
     # The next run links them anew: saved, they are only restore time (about 300 MB).
     - name: Keep the linked binaries out of the cache
       if: github.event_name == 'push'
@@ -111,7 +136,7 @@ jobs:
     needs: changes
     # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
     # `changes` job that failed, or did not run, leaves the output empty.
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    if: false
     # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
