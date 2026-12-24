@@ -13,6 +13,7 @@ const board: Board = {
   ...TABLES,
   state: {
     ...BOARD.state,
+    agents: {[amy]: {state: 'working', host: 'studio', since: ago(1)}},
     tasks: {
       'task:shop/1': {phase: {kind: 'owned', owner: zoe, sub: 'working'}, since: ago(3), title: 'beta'},
       'task:shop/2': {phase: {kind: 'queued'}, since: ago(1), title: 'gamma'},
@@ -112,6 +113,7 @@ test('a link opens filtered and ordered, and a text filter typed elsewhere joins
     await tab.keyboard.press('Enter');
     await reads(tab, 'beta gamma');
     await tab.getByRole('link', {name: /^Agents\b/}).click();
+    await tab.getByRole('heading', {level: 1, name: 'Agents'}).waitFor();
     await tab.getByRole('textbox', {name: 'Filter'}).fill('bet');
     await tab.getByRole('link', {name: /^Tasks\b/}).click();
     await reads(tab, 'beta');
@@ -131,5 +133,18 @@ test('nothing matching says so and can be cleared; a phone sorts by the title un
     await tab.getByText('0 of 3 shown').waitFor();
     await tab.getByRole('button', {name: 'Clear', exact: true}).click();
     await tab.getByRole('table').waitFor();
+  });
+});
+
+test('going elsewhere with a new filter is not undone by the Tasks address', async () => {
+  await open('#tab=tasks&token=good', wide, async tab => {
+    await tab.getByRole('table').waitFor();
+    // The command menu sets the filter and goes, both at once.
+    await tab.keyboard.press('Control+k');
+    await tab.getByPlaceholder('Go to a tab, an agent, a task or a question…').fill('amy');
+    await tab.getByRole('option', {name: /amy/}).waitFor();
+    await tab.keyboard.press('Enter');
+    await tab.getByRole('heading', {level: 1, name: 'Agents'}).waitFor();
+    await addressed(tab, '#agents');
   });
 });

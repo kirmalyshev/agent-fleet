@@ -86,6 +86,8 @@ function useFilterInAddress(card: string | null, filter: string, onFilter: (filt
   useEffect(() => {
     // From the address bar: a draw's `card` can be a keystroke behind what `show` last wrote there.
     const query = () => readAddress(location.hash, null).card;
+    // Already gone elsewhere, this tab still drawn: the command menu sets the filter and goes at once.
+    if (readAddress(location.hash, null).tab !== 'tasks') return;
     const view = readView(query());
     const isNew = taken.current !== query();
     if (view.q !== filter) {
