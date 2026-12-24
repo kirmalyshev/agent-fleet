@@ -740,6 +740,10 @@ pub(crate) enum Cmd {
         /// idle seat-hours today.
         #[arg(long, conflicts_with_all = ["log", "wakes"])]
         flow: bool,
+        /// The disk space the fleet cleared: total, since when, by day and by kind, how many
+        /// cleanups and the averages. All of the log, not a window.
+        #[arg(long, conflicts_with_all = ["log", "flow", "wakes", "since"])]
+        disk: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -1149,6 +1153,7 @@ mod tests {
     use super::*;
 
     const START: &str = include_str!("../docs/START.md");
+    const USE: &str = include_str!("../docs/USE.md");
 
     /// The cells of START.md's table of programs, a row each, without the head.
     fn program_rows() -> Vec<Vec<&'static str>> {
@@ -1198,11 +1203,11 @@ mod tests {
         }
     }
 
-    /// Every `agent-fleet ...` on the start page, with a word for each `<placeholder>`.
-    fn commands_on_the_start_page() -> Vec<Vec<String>> {
+    /// Every `agent-fleet ...` on a page, with a word for each `<placeholder>`.
+    fn commands_on(page: &str) -> Vec<Vec<String>> {
         let mut found = Vec::new();
         let mut in_code = false;
-        for line in START.lines() {
+        for line in page.lines() {
             if line.starts_with("```") {
                 in_code = !in_code;
                 continue;
@@ -1210,7 +1215,8 @@ mod tests {
             let spans: Vec<&str> = if !in_code {
                 line.split('`').skip(1).step_by(2).collect()
             } else if line.starts_with("agent-fleet ") {
-                vec![line]
+                // What it is piped into is not ours to parse.
+                line.split(" | ").take(1).collect()
             } else {
                 line.split('"').skip(1).step_by(2).collect()
             };
@@ -1244,11 +1250,12 @@ mod tests {
     }
 
     #[test]
-    fn each_command_on_the_start_page_exists() {
+    fn each_command_on_the_start_and_use_pages_exists() {
         use clap::error::ErrorKind;
-        let commands = commands_on_the_start_page();
-        assert!(commands.len() > 15, "{commands:?}");
-        for words in commands {
+        let (start, used) = (commands_on(START), commands_on(USE));
+        assert!(start.len() > 15, "{start:?}");
+        assert!(used.len() > 12, "{used:?}");
+        for words in start.into_iter().chain(used) {
             let Err(e) = <Cli as CommandFactory>::command().try_get_matches_from(&words) else {
                 continue;
             };
@@ -1515,6 +1522,8 @@ mod tests {
             scorecard::By::Kind
         );
         assert!(Cli::try_parse_from(["agent-fleet", "stats", "--by", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--disk", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--disk", "--since", "7d"]).is_err());
     }
 
     #[test]

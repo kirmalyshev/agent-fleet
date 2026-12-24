@@ -1,18 +1,23 @@
 // One pane as a terminal: xterm.js over the hub's WebSocket (#1397).
 import '@xterm/xterm/css/xterm.css';
 import {Terminal} from '@xterm/xterm';
-import {useEffect, useRef, useState} from 'react';
-import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp} from 'lucide-react';
+import {useEffect, useRef, useState, type ReactNode} from 'react';
+import {ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, History as HistoryIcon, Scaling} from 'lucide-react';
 import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {useTheme} from '@astryxdesign/core/theme';
+import {PlusMenu, Tiles, useDropTarget, useFailedFiles} from './Attach.tsx';
+import {moved, type Attached, type Move} from './attach.ts';
 import {keyFor, spoken} from './keys.ts';
 import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
+import {attached, forgetFile, upload} from './upload.ts';
 
 const RETRY_MS = 2000;
+const FITS = 'Fitting also changes the pane’s size on the machine.';
+const HELD = 'The pane has this size on the machine too, until you release it.';
 const FONT = "'JetBrains Mono Variable', monospace";
 /** The terminal follows the board's theme: the light one has its own colours, the dark one shows them as sent. */
 const LOOKS = {dark: {fontFamily: FONT, theme: {background: '#16161a'}}, light: {fontFamily: FONT, theme: LIGHT_THEME}};
@@ -52,10 +57,20 @@ function History({text, cols, rows, fontSize, mode}: {text: string; cols: number
   return <div ref={host} />;
 }
 
-export function PaneTerm({agent, token}: {agent: string; token: string}) {
-  const box = useRef<HTMLDivElement>(null);
+type Props = {
+  agent: string;
+  token: string;
+  /** One of several panes: who it is, its buttons and this view's in one row, and the split's frame is the only one. */
+  split?: {name: ReactNode; tools: ReactNode; isFocused: boolean};
+  /** Said after the buttons of the first row: who this is, where no heading says it. */
+  about?: ReactNode;
+  /** Between the terminal and a phone's keys. */
+  below?: ReactNode;
+};
+
+export function PaneTerm({agent, token, split, about, below}: Props) {
   const host = useRef<HTMLDivElement>(null);
-  const send = useRef<(input: Input) => void>(() => {});
+  const send = useRef<(input: Input) => boolean>(() => false);
   const [link, setLink] = useState<Link>({state: 'connecting'});
   const [refused, setRefused] = useState<string | null>(null);
   const [history, setHistory] = useState<string | null>(null);
@@ -64,9 +79,50 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
   const [isFitted, setFitted] = useState(false);
   // The hub can only read this pane's screen (Orca): no history and no resize.
   const [onlyReads, setOnlyReads] = useState(false);
+  // This pane's own files on their way: up to three terminals are drawn at once.
+  const [files, setFiles] = useState<Attached[]>([]);
+  const waiting = useRef<Attached[]>([]);
+  const isDrawn = useRef(true);
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const isTouch = useMediaQuery('(any-pointer: coarse)');
   const mode: Mode = useTheme().mode === 'light' ? 'light' : 'dark';
+
+  const show = (next: Attached[]) => {
+    waiting.current = next;
+    if (isDrawn.current) setFiles(next);
+  };
+  const remove = (file: Attached) => {
+    forgetFile(file.key);
+    show(waiting.current.filter(f => f.key !== file.key));
+  };
+  // Uploaded, its path is pasted and its chip goes; a removed one, or one of a pane left, is not.
+  const move = (key: string) => (change: Move) => {
+    const file = waiting.current.find(f => f.key === key);
+    if (!file || !isDrawn.current) return;
+    const next = moved(file, change);
+    if (next.phase === 'done' && send.current({type: 'file', file: next.file!})) return remove(next);
+    const failed = next.phase === 'done' ? moved(file, {do: 'fail', error: 'the terminal is not connected'}) : next;
+    show(waiting.current.map(f => (f.key === key ? failed : f)));
+  };
+  const add = (some: File[]) => {
+    for (const file of some) {
+      const entry = attached(file, []);
+      show([...waiting.current, entry]);
+      upload(entry, move(entry.key));
+    }
+  };
+  const addNow = useRef(add);
+  addNow.current = add;
+  const box = useRef<HTMLDivElement>(null);
+  useDropTarget(box, add);
+  useFailedFiles(files, remove);
+  useEffect(() => {
+    isDrawn.current = true;
+    return () => {
+      isDrawn.current = false;
+      waiting.current.forEach(file => forgetFile(file.key));
+    };
+  }, []);
 
   useEffect(() => {
     const term = new Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
@@ -78,13 +134,26 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
     let isOver = false;
     let now: Link = {state: 'connecting'};
     const move = (next: Link) => setLink((now = next));
+    // A view lower than the terminal keeps the cursor's row, the agent's input line, in sight. It moves
+    // only when the cursor or a size does, so a scroll by hand stays where it was put.
+    let row = -1;
+    const follow = () => {
+      const view = box.current;
+      // Gone: a frame was still to come when the pane closed. No height: History is shown in its place.
+      const line = (host.current?.offsetHeight ?? 0) / term.rows;
+      if (!view || !line) return;
+      row = term.buffer.active.cursorY;
+      // Two rows under it too, where a program draws its status.
+      view.scrollTop = Math.min(row * line, (row + 3) * line + 8 - view.clientHeight);
+    };
+    const moved = () => term.buffer.active.cursorY !== row && follow();
     const fit = () => {
       const {clientWidth: width, clientHeight: height} = box.current!;
       const fontSize = fontFor({width, height}, term.cols, term.rows);
       term.options.fontSize = fontSize;
       setSize({cols: term.cols, rows: term.rows, fontSize});
-      // At the smallest font a pane can be taller than its box: its input line is at the bottom.
-      requestAnimationFrame(() => box.current && (box.current.scrollTop = box.current.scrollHeight));
+      // At the smallest font a pane can be taller than its box.
+      requestAnimationFrame(follow);
     };
     const connect = () => {
       socket = new WebSocket(paneUrl(location, agent), protocols(token));
@@ -101,7 +170,7 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
             colours?.reset();
             fit();
           }
-          term.write(colours ? colours.write(message.bytes) : message.bytes);
+          term.write(colours ? colours.write(message.bytes) : message.bytes, moved);
         } else if (message.type === 'reads') setOnlyReads(true);
         else if (message.type === 'history') setHistory(message.text);
         else if (message.type === 'fit') setFitted(message.on);
@@ -121,9 +190,10 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
     };
     // Nothing is kept to send later: what is typed at a pane that is not live goes nowhere.
     send.current = input => {
-      if (now.state !== 'live') return;
+      if (now.state !== 'live') return false;
       setRefused(null);
       socket.send(JSON.stringify(input));
+      return true;
     };
     term.onData(data => send.current(typed(data)));
     term.attachCustomKeyEventHandler(event => {
@@ -135,6 +205,9 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
     const paste = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      // A copied file or screenshot; a copied text has none.
+      const copied = [...(event.clipboardData?.files ?? [])];
+      if (copied.length) return addNow.current(copied);
       const text = event.clipboardData?.getData('text/plain');
       if (text) send.current(pasted(text));
     };
@@ -161,33 +234,55 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
   };
   return (
     <VStack gap={1} height="100%">
-      <HStack gap={2} vAlign="center" wrap="wrap">
-        {/* First: the words change as focus leaves the terminal, and a button after them would move from under the pointer. */}
+      <HStack gap={split ? 1 : 2} vAlign="center" wrap={split ? 'nowrap' : 'wrap'}>
+        {split?.name}
+        {/* Before the words: they change as focus leaves the terminal, and a button after them would move from under the pointer. */}
         {onlyReads ? (
-          <Text type="supporting" color="secondary">Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
+          <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
         ) : history === null ? (
-          <Button size="sm" variant="ghost" label="History" isDisabled={link.state !== 'live'} onClick={() => send.current({type: 'history'})} />
+          <Button size="sm" variant="ghost" label="History" {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => send.current({type: 'history'})} />
         ) : (
-          <Button size="sm" variant="secondary" label="Back to live" onClick={() => setHistory(null)} />
+          <Button size="sm" variant="secondary" label="Back to live" {...(split && {icon: <ArrowDownToLine size={16} />, isIconOnly: true, tooltip: 'Back to live'})} onClick={() => setHistory(null)} />
         )}
-        {!onlyReads && <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />}
-        {/* A phone has no room for the hint; the socket's state still shows. */}
-        {(!isNarrow || note) && (
-          <Text type="supporting" color="secondary">
-            {!isNarrow && !onlyReads && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
+        {/* In a split it is offered in the focused pane, its warning in the tooltip; a held size keeps its release. */}
+        {!onlyReads && (!split || split.isFocused || isFitted) && (
+          <Button
+            size="sm"
+            variant={isFitted ? 'primary' : 'secondary'}
+            label={isFitted ? 'Release size' : 'Fit to this screen'}
+            {...(split && {icon: <Scaling size={16} />, isIconOnly: true, tooltip: isFitted ? `Release size. ${HELD}` : `Fit to this screen. ${FITS}`})}
+            isDisabled={link.state !== 'live'}
+            onClick={fit}
+          />
+        )}
+        {!onlyReads && <PlusMenu add={add} isDisabled={link.state !== 'live'} />}
+        {about}
+        {/* A phone and a split have no room for the hint; the socket's state still shows. */}
+        {((!isNarrow && !split) || note) && (
+          <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>
+            {!isNarrow && !split && !onlyReads && `${isFitted ? HELD : FITS} `}
             {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : 'Watching. Click the terminal to type.')}
           </Text>
         )}
+        {split && (
+          <StackItem size="fill">
+            <HStack gap={1} hAlign="end">
+              {split.tools}
+            </HStack>
+          </StackItem>
+        )}
       </HStack>
       {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
+      {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={remove} />}
       <div
         ref={box}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
+        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused && !split ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
         <div ref={host} data-pane={agent} style={{display: history === null ? 'block' : 'none'}} />
         {history !== null && <History text={history} {...size} mode={mode} />}
       </div>
+      {below}
       {isTouch && history === null && (
         // No press takes the focus from the terminal, so the on-screen keyboard stays open.
         <HStack gap={1} wrap="wrap" onMouseDown={event => event.preventDefault()}>

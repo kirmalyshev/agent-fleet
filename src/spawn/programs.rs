@@ -311,7 +311,7 @@ fn status_line(theirs: &Value) -> Value {
     let own = theirs["command"]
         .as_str()
         .filter(|c| theirs["type"] == "command" && !c.trim().is_empty() && !c.contains('\0'));
-    let wrapped = own.map(|c| format!(" -- /bin/sh -c {}", crate::rotate::sh_quote(c)));
+    let wrapped = own.map(|c| format!(" -- /bin/sh -c {}", crate::cmdline::sh_quote(c)));
     let command = format!(
         "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook statusline --line{}",
         wrapped.unwrap_or_default()

@@ -11,8 +11,8 @@ use serde::Deserialize;
 
 use crate::event::{Event, Known, MsgSent};
 use crate::host::Host;
-use crate::spawn::{load_in, task_project};
-use crate::state::State;
+use crate::spawn::load_in;
+use crate::state::{State, task_project};
 
 /// `[slow]` in fleet.toml.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -134,7 +134,7 @@ fn text(
         crate::ui::ago(now, assigned_at),
         expected,
         source(expect.source),
-        crate::spawn::short(owner),
+        crate::agent_id::short(owner),
     )
 }
 
@@ -503,7 +503,7 @@ fn ask_line(s: &State, id: &str, a: &crate::state::Ask, now: DateTime<Utc>) -> S
         "open {}: {} (asked by {}){holds}{action}",
         crate::ui::ago(now, a.since),
         a.question,
-        crate::spawn::short(&a.by)
+        crate::agent_id::short(&a.by)
     )
 }
 
@@ -519,7 +519,7 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
         return Some(format!("{} is {state}", task_name(id)));
     }
     let context = a.context.as_deref().unwrap_or_default();
-    if let Some((slug, n)) = crate::review::pr_of(&a.question, context)
+    if let Some((slug, n)) = crate::state::pr_of(&a.question, context)
         && s.pr_ended(&State::verdict_key(&slug, n))
     {
         return Some(format!("{slug}#{n} is merged or closed"));
@@ -626,7 +626,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
                 waits.push(format!(
                     "{} ({}): {} — {reason}",
                     task_name(id),
-                    crate::spawn::short(owner),
+                    crate::agent_id::short(owner),
                     t.title
                 ));
             }
@@ -648,7 +648,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
             continue;
         }
         let lead = lead_of(s, owner, t).map_or("(no lead)".to_string(), |l| {
-            crate::spawn::short(l).to_string()
+            crate::agent_id::short(l).to_string()
         });
         per.entry(lead).or_default().push((
             ratio,
@@ -657,7 +657,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
                 task_name(id),
                 crate::ui::ago(now, at),
                 crate::ui::ago(now, now - Duration::seconds(expect as i64)),
-                crate::spawn::short(owner),
+                crate::agent_id::short(owner),
                 t.title
             ),
         ));
@@ -822,7 +822,7 @@ fn prs_of(s: &State, agent: &str, why: Option<&str>) -> Vec<String> {
     ]
     .into_iter()
     .flatten()
-    .filter_map(|(a, b)| crate::review::pr_of(a, b))
+    .filter_map(|(a, b)| crate::state::pr_of(a, b))
     .map(|(slug, n)| format!("{slug}#{n}"))
     .collect()
 }
@@ -973,7 +973,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
         let agents: Vec<&str> = card
             .held
             .iter()
-            .map(|h| crate::spawn::short(h.agent))
+            .map(|h| crate::agent_id::short(h.agent))
             .collect();
         let agents = agents.join(", ");
         let program = kind.split_once(':').map_or("", |(_, p)| p);
@@ -1073,7 +1073,7 @@ pub fn wide_reviews(
                 "{pr} is in review round {}, {ABOUT}: its CHANGES has stood for {}. Split the PR or respawn its implementer {}, or let it go on; nobody else is asked",
                 o.rounds,
                 crate::ui::ago(now, since),
-                crate::spawn::short(who),
+                crate::agent_id::short(who),
             ),
         });
     }
@@ -1116,7 +1116,7 @@ fn question(key: &str, card: &Card, now: DateTime<Utc>) -> String {
     let agents: Vec<&str> = card
         .held
         .iter()
-        .map(|h| crate::spawn::short(h.agent))
+        .map(|h| crate::agent_id::short(h.agent))
         .collect();
     format!(
         "{} on {host}: {n} agent{} blocked ({}), {hours:.1} h in all; PRs waiting: {}",
@@ -1269,6 +1269,8 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
                     note_options: vec![],
                     not_urgent: false,
+                    rule: None,
+                    why: None,
                     lead: None,
                     reference: None,
                     question,
@@ -1281,8 +1283,11 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
             }
             crate::slow::Step::Withdraw { ask, reason } => {
                 host.publish(
-                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn { reason }))
-                        .re(ask),
+                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn {
+                        answer: None,
+                        reason,
+                    }))
+                    .re(ask),
                 )
                 .await;
             }
@@ -2164,6 +2169,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "ship it?".into(),
@@ -2759,6 +2766,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: question.clone(),
@@ -3242,6 +3251,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),
@@ -3351,6 +3362,7 @@ mod tests {
             20,
             "s",
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "on it".into(),
                 approve: false,
                 approves: None,
@@ -3367,6 +3379,7 @@ mod tests {
             71,
             "s",
             Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
                 reason: "cleared".into(),
             }),
         );

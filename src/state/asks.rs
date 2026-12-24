@@ -27,6 +27,12 @@ pub struct Ask {
     /// `ask.raised`'s `reference` (#1252).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+    /// `ask.raised`'s `rule` (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// `ask.raised`'s `why` (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     pub since: DateTime<Utc>,
 }
 
@@ -46,6 +52,9 @@ pub struct Answered {
     /// The hold it was sent from (#1269); `None` for an answer sent at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<AnswerHold>,
+    /// `ask.answered`'s `avoidable` (#1741); `None`: not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
 }
 
 /// The identity of a held answer (#1269).
@@ -74,6 +83,9 @@ pub struct Pending {
     pub at: DateTime<Utc>,
     /// The answer in force until this one is sent: an Undo goes back to it.
     pub prior: Option<Box<Answered>>,
+    /// `answer.held`'s `avoidable` (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
 }
 
 /// An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the
@@ -82,6 +94,9 @@ pub struct Pending {
 pub struct Withdrawn {
     pub ask: Ask,
     pub reason: String,
+    /// `ask.withdrawn`'s `answer`: what the operator said in chat (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
     /// The actor that wrote the `ask.withdrawn`.
     pub by: String,
     pub at: DateTime<Utc>,
@@ -122,6 +137,7 @@ pub enum AskMove<'a> {
     },
     Withdrawn {
         reason: &'a str,
+        answer: Option<&'a str>,
         by: &'a str,
         at: DateTime<Utc>,
     },
@@ -152,6 +168,7 @@ impl AskState {
                 by: (*by).into(),
                 at: *at,
                 prior: prior.cloned().map(Box::new),
+                avoidable: d.avoidable,
             })),
             _ => None,
         };
@@ -183,6 +200,7 @@ impl AskState {
                     at: *at,
                     acked: None,
                     hold: Some(p.hold.clone()),
+                    avoidable: d.avoidable,
                 }))
             }
             // The tell of the answer in force may still be acked meanwhile.
@@ -209,13 +227,20 @@ impl AskState {
                 at: *at,
                 acked: None,
                 hold: None,
+                avoidable: d.avoidable,
             })),
             (
                 AskState::Open(ask) | AskState::Pending(Pending { ask, .. }),
-                AskMove::Withdrawn { reason, by, at },
+                AskMove::Withdrawn {
+                    reason,
+                    answer,
+                    by,
+                    at,
+                },
             ) => Some(AskState::Withdrawn(Withdrawn {
                 ask: ask.clone(),
                 reason: (*reason).into(),
+                answer: answer.map(Into::into),
                 by: (*by).into(),
                 at: *at,
             })),
@@ -420,6 +445,9 @@ pub struct PendingAnswer {
     pub until: DateTime<Utc>,
     pub by: String,
     pub at: DateTime<Utc>,
+    /// The held tick (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
 }
 
 impl From<&Pending> for PendingAnswer {
@@ -431,6 +459,7 @@ impl From<&Pending> for PendingAnswer {
             until: p.hold.until,
             by: p.by.clone(),
             at: p.at,
+            avoidable: p.avoidable,
         }
     }
 }
@@ -568,7 +597,7 @@ impl State {
             let (repo, n) = r.split_once('#')?;
             Some((repo, n.parse::<u64>().ok()?))
         });
-        let task = work.and_then(|(repo, n)| self.tasks.get(&crate::spawn::task_id(repo, n)));
+        let task = work.and_then(|(repo, n)| self.tasks.get(&crate::state::task_id(repo, n)));
         let named = ask
             .lead
             .clone()
@@ -647,7 +676,7 @@ impl State {
     /// The [`State::task_lead`] of the task `reference` names.
     fn reference_lead(&self, reference: Option<&str>) -> Option<String> {
         let (repo, n) = reference?.split_once('#')?;
-        let id = crate::spawn::task_id(repo, n.parse().ok()?);
+        let id = crate::state::task_id(repo, n.parse().ok()?);
         self.task_lead(self.tasks.get(&id)?)
     }
 
@@ -764,6 +793,8 @@ impl State {
                         not_urgent: d.not_urgent,
                         lead: d.lead.clone(),
                         reference: d.reference.clone(),
+                        rule: d.rule.clone(),
+                        why: d.why.clone(),
                         since: ts,
                     }),
                 );
@@ -781,6 +812,7 @@ impl State {
                     && let Some(ask) = self.asks.get_mut(re)
                     && let Some(next) = ask.next(&AskMove::Withdrawn {
                         reason: &d.reason,
+                        answer: d.answer.as_deref(),
                         by: &e.actor.id,
                         at: ts,
                     })
@@ -883,6 +915,8 @@ mod tests {
         AskRaised {
             note_options: vec![],
             not_urgent: false,
+            rule: None,
+            why: None,
             lead: None,
             reference: None,
             question: question.into(),
@@ -1016,7 +1050,7 @@ mod tests {
             crate::state::task_for_test("r", "Fix the login", TaskState::Working, None, t0);
         work.lead = Some("agent:h/s/lead-1".into());
         work.url = Some("https://github.com/o/r/issues/7".into());
-        s.tasks.insert(crate::spawn::task_id("o/r", 7), work);
+        s.tasks.insert(crate::state::task_id("o/r", 7), work);
         let raise = |s: &mut State, r: AskRaised| {
             let e = agent_ev(Known::AskRaised(r));
             let id = e.id.clone();
@@ -1260,6 +1294,8 @@ mod tests {
         let ask = agent_ev(Known::AskRaised(AskRaised {
             note_options: vec![],
             not_urgent: false,
+            rule: None,
+            why: None,
             lead: None,
             reference: None,
             question: "a or b?".into(),
@@ -1317,6 +1353,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: q.into(),
@@ -1367,6 +1405,7 @@ mod tests {
         let mut w = ev(
             ActorKind::Agent,
             Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
                 reason: "merged already".into(),
             }),
         )
@@ -1434,6 +1473,7 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "b".into(),
                 approve: false,
                 approves: None,
@@ -1497,6 +1537,7 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "b".into(),
                 approve: false,
                 approves: None,
@@ -1528,6 +1569,7 @@ mod tests {
             ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    avoidable: None,
                     answer: answer.into(),
                     approve: false,
                     approves: None,
@@ -1566,7 +1608,10 @@ mod tests {
         s.apply(
             &ev(
                 ActorKind::Agent,
-                Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }),
+                Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
+                    reason: "x".into(),
+                }),
             )
             .re(&aid)
             .into_event(),
@@ -1586,7 +1631,10 @@ mod tests {
         s.apply(
             &ev(
                 ActorKind::Agent,
-                Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }),
+                Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
+                    reason: "x".into(),
+                }),
             )
             .re(&ask2.id)
             .into_event(),
@@ -1636,6 +1684,7 @@ mod tests {
         let open = s.asks[&raised.id].clone();
         let ask = open.ask().clone();
         let given = |answer: &str, msg: &str, hold: Option<AnswerHold>| Answered {
+            avoidable: None,
             ask: ask.clone(),
             answer: answer.into(),
             approve: false,
@@ -1652,6 +1701,7 @@ mod tests {
         };
         let pend = |held: &str, answer: &str, prior: Option<Answered>| {
             AskState::Pending(Pending {
+                avoidable: None,
                 ask: ask.clone(),
                 hold: hold(held),
                 answer: answer.into(),
@@ -1668,6 +1718,7 @@ mod tests {
         };
         let old = given("old", "m-old", None);
         let withdrawn = AskState::Withdrawn(Withdrawn {
+            answer: None,
             ask: ask.clone(),
             reason: "r".into(),
             by: "agent:h/s/dl".into(),
@@ -1682,6 +1733,7 @@ mod tests {
         ];
 
         let held = |replaces: Option<&str>| AnswerHeld {
+            avoidable: None,
             answer: "c".into(),
             approve: false,
             replaces: replaces.map(str::to_string),
@@ -1689,6 +1741,7 @@ mod tests {
             until,
         };
         let answered = |answer: &str| AskAnswered {
+            avoidable: None,
             answer: answer.into(),
             approve: false,
             approves: None,
@@ -1715,6 +1768,7 @@ mod tests {
             (
                 "withdraw",
                 AskMove::Withdrawn {
+                    answer: None,
                     reason: "r",
                     by: "agent:h/s/dl",
                     at: t0,
@@ -1794,6 +1848,7 @@ mod tests {
             ev(
                 ActorKind::Human,
                 Known::AnswerHeld(AnswerHeld {
+                    avoidable: None,
                     answer: "b".into(),
                     approve: false,
                     replaces: replaces.map(str::to_string),
@@ -1810,6 +1865,7 @@ mod tests {
             &ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    avoidable: None,
                     answer: "a".into(),
                     approve: false,
                     approves: None,
@@ -1830,5 +1886,109 @@ mod tests {
         assert!(back.asks.values().all(|a| a.pending().is_some()));
         assert!(back.asks[&first.id].open().is_some(), "the asker waits on");
         assert!(back.asks[&change.id].open().is_none());
+    }
+
+    /// #1741, wire rule step 1: the events and the snapshot of before read, and nothing new is
+    /// written for what they do not say: a missing tick stays missing.
+    #[test]
+    fn the_old_shapes_of_an_ask_read_and_write_no_new_field() {
+        fn same<T: serde::de::DeserializeOwned + Serialize>(json: &str) {
+            let old: T = serde_json::from_str(json).unwrap();
+            let want: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_value(&old).unwrap(), want);
+        }
+        same::<AskRaised>(r#"{"question":"q"}"#);
+        same::<AskAnswered>(r#"{"answer":"a","msg":"m"}"#);
+        same::<AnswerHeld>(r#"{"answer":"a","press":"p","until":"2026-01-01T00:00:00Z"}"#);
+        same::<AskWithdrawn>(r#"{"reason":"r"}"#);
+
+        let mut s = State::default();
+        let e = ask_by("agent:h/s/dl", "q");
+        s.apply(&e);
+        let v = serde_json::to_value(&s).unwrap();
+        for field in ["rule", "why", "avoidable"] {
+            assert!(v["asks"][&e.id].get(field).is_none(), "{field}");
+        }
+        let back: State = serde_json::from_value(v).unwrap();
+        assert_eq!(back.asks, s.asks);
+    }
+
+    /// #1741: the rule and the reason stay on the ask, the tick on its answer, held or sent, and
+    /// the chat answer on a withdrawal; all of it comes back from a snapshot.
+    #[test]
+    fn the_rule_the_tick_and_the_chat_answer_reach_the_state() {
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/dl", Level::DomainLead));
+        let mut ask = ask_by("agent:h/s/dl", "q");
+        let chat = ask_by("agent:h/s/dl", "chat");
+        if let crate::event::Body::Known(Known::AskRaised(d)) = &mut ask.body {
+            d.rule = Some("merge approval".into());
+            d.why = Some("A merge needs the operator.".into());
+        }
+        s.apply(&ask);
+        s.apply(&chat);
+        let human = |body: Known, re: &str| ev(ActorKind::Human, body).re(re).into_event();
+        let held = |replaces: Option<&str>, answer: &str, avoidable: bool| {
+            human(
+                Known::AnswerHeld(AnswerHeld {
+                    answer: answer.into(),
+                    approve: false,
+                    replaces: replaces.map(str::to_string),
+                    press: answer.into(),
+                    until: chrono::Utc::now() + chrono::Duration::seconds(60),
+                    avoidable: Some(avoidable),
+                }),
+                &ask.id,
+            )
+        };
+        let sent = |answer: &str, avoidable: bool| {
+            human(
+                Known::AskAnswered(AskAnswered {
+                    answer: answer.into(),
+                    approve: false,
+                    approves: None,
+                    msg: "m".into(),
+                    avoidable: Some(avoidable),
+                }),
+                &ask.id,
+            )
+        };
+        let card = |s: &State| s.inbox().into_iter().find(|i| i.id == ask.id).unwrap();
+
+        s.apply(&held(None, "a", false));
+        assert_eq!(card(&s).pending.unwrap().avoidable, Some(false));
+        s.apply(&sent("a", false));
+        let a = card(&s).answer.unwrap();
+        assert_eq!(a.avoidable, Some(false));
+        assert_eq!(a.ask.rule.as_deref(), Some("merge approval"));
+        assert_eq!(a.ask.why.as_deref(), Some("A merge needs the operator."));
+
+        // An Undo of a change goes back to the tick of the answer in force.
+        let change = held(Some("a"), "b", true);
+        s.apply(&change);
+        s.apply(&human(
+            Known::AnswerUndone(AnswerUndone {
+                held: change.id.clone(),
+            }),
+            &ask.id,
+        ));
+        assert_eq!(card(&s).answer.unwrap().avoidable, Some(false));
+
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AskWithdrawn(AskWithdrawn {
+                    reason: "answered in chat".into(),
+                    answer: Some("yes, merge".into()),
+                }),
+            )
+            .re(&chat.id)
+            .into_event(),
+        );
+        let w = s.asks[&chat.id].withdrawal().unwrap();
+        assert_eq!(w.answer.as_deref(), Some("yes, merge"));
+
+        let back: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back.asks, s.asks);
     }
 }

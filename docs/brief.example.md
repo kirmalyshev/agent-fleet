@@ -43,4 +43,6 @@ Rules:
   in your worktree, on your own ports, and stop them with `agent-fleet dev down` when done.
   To write or change that file, follow
   https://github.com/kirmalyshev/agent-fleet/blob/main/docs/DEV.md.
+- Start a test hub or host of agent-fleet with `./dev up hub host` in its checkout and end it with
+  `./dev down --release`, never by hand: `agent-fleet kill` may refuse one started by hand.
 - Commit on `@@BRANCH@@`, push it, and open a pull request. Never push to the default branch.

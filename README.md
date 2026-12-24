@@ -32,10 +32,11 @@ its Inbox.
 
 <img width="900" alt="The web board's Inbox in a browser: a question about a pricing page with two options, one marked recommended, and a second question about release notes" src="docs/images/board-inbox.png">
 
-The Talk tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
-into it.
+The Panes tab shows the terminals of the coordinator and the leads, on the hub's machine, and you
+can type into them. A window at least 900 px wide shows up to three at once, split side by side or
+stacked.
 
-<img width="900" alt="The web board's Talk tab in a browser: the agents in a list, one lead's terminal and its question below it" src="docs/images/board-panes-wide.png">
+<img width="900" alt="The web board's Panes tab in a browser: the agents as tabs, the terminals of the coordinator and a lead side by side, and the coordinator's question in one line below them" src="docs/images/board-panes-wide.png">
 
 The same board works on a phone.
 
@@ -49,6 +50,8 @@ The terminal version is `agent-fleet tui`
 Paste the text from [Start with the fleet](docs/START.md) into Claude Code, Codex or another agent
 program. The same page has a table of what works with which program, and
 [the steps](docs/START.md#steps-for-the-agent) one by one, if you want to do them yourself.
+
+Does a fleet already run, here or on a server? [Use it from Cursor or any other program](docs/USE.md).
 
 It needs Linux or macOS, Rust, [herdr](https://herdr.dev), git, a signed-in
 [gh](https://cli.github.com) and lsof. The **hub** keeps the fleet's log, and a **host** on each

@@ -18,7 +18,10 @@ fn report_text(
         return Ok(text);
     }
     if !force {
-        let lines: Vec<String> = mail.iter().map(|(id, m)| ui::mail_line(id, m)).collect();
+        let lines: Vec<String> = mail
+            .iter()
+            .map(|(id, m)| crate::tell::mail_line(id, m))
+            .collect();
         return Err(lines.join("\n"));
     }
     let tells: Vec<String> = mail
@@ -105,7 +108,7 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
         println!("no unread tells");
     }
     for (id, m) in &mail {
-        println!("{}", ui::mail_line(id, m));
+        println!("{}", crate::tell::mail_line(id, m));
     }
     // One whose file is still to come stays unread: its ring brings the path.
     for ack in read_acks(&state, &me, &ctx.cli.project, now) {
@@ -457,6 +460,8 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
+                        rule: None,
+                        why: None,
                         lead,
                         reference,
                         question: said.clone(),

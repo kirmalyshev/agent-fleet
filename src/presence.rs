@@ -57,7 +57,7 @@ impl State {
             });
             return if asked { Life::Retiring } else { Life::Up };
         }
-        let spawn = crate::spawn::find_spawn(self, agent);
+        let spawn = crate::state::find_spawn(self, agent);
         let tree = crate::tree::tree_of(self, &[agent.to_string()], now);
         if let (Tree::Claimed { .. }, Some(sp)) = (&tree, spawn) {
             return Life::Requested { at: sp.since };

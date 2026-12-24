@@ -343,12 +343,12 @@ async fn migrate_tasks(
                 }
             }
             None => {
-                if let Some((p, _)) = spawn::issue_of(id) {
+                if let Some((p, _)) = state::issue_of(id) {
                     // A record no connected repository resolves: gone, or ambiguous between
                     // two of the same name — which stays, as it does for the hosts' check.
                     match connected
                         .keys()
-                        .filter(|r| spawn::task_project(r) == p)
+                        .filter(|r| state::task_project(r) == p)
                         .count()
                     {
                         0 if owner_gone => repo_gone.push(id.clone()),
@@ -358,7 +358,7 @@ async fn migrate_tasks(
                     stay += 1;
                 } else if !connected
                     .keys()
-                    .any(|r| spawn::task_project(r) == t.project)
+                    .any(|r| state::task_project(r) == t.project)
                 {
                     repo_gone.push(id.clone());
                 } else {
@@ -854,6 +854,7 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
                     reason: reason.clone(),
                 }),
             );
@@ -917,6 +918,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let body = Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead,
                 reference,
                 question: question.clone(),

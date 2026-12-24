@@ -22,8 +22,8 @@ export function commands(board: Board | null, views: Views, nextMode: 'light' | 
     {id: 'do:theme', label: `Switch to ${nextMode} mode`, group: 'Actions', go: {kind: 'theme'}},
     {id: 'do:sign-out', label: 'Sign out', group: 'Actions', go: {kind: 'sign-out'}},
   ];
-  // Ahead of the Agents group, so a name and Enter on Talk opens its pane.
-  const talks = talk.map(({key, name, detail}): Command => ({id: `talk:${key}`, label: name, detail, group: 'Talk with', go: {kind: 'talk', key}}));
+  // Ahead of the Agents group, so a name and Enter on Panes opens its pane.
+  const talks = talk.map(({key, name, detail}): Command => ({id: `talk:${key}`, label: name, detail, group: 'Panes', go: {kind: 'talk', key}}));
   if (!board) return [...tabs, ...actions, ...talks];
   const tasks = board.state.tasks as Record<string, {title?: string; phase?: {kind: string}; state?: string}>;
   const questions = (board.inbox ?? [])

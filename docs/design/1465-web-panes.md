@@ -1,8 +1,8 @@
 # Design: talking with agents in the web UI, in Orca's language (#1465, step 1)
 
 Status: **approved by the operator on 2026-12-23, with one change: in the light theme the
-terminal is light.** Built in the order below, one PR per step. Step 1 is built (#1546); the
-rest is not.
+terminal is light.** Built in the order below, one PR per step. Steps 1 (#1546) and 2 (splits) are
+built; the rest is not.
 
 How it was looked at: Orca's source at commit `446c7c3f` (MIT) and the pictures its repository
 publishes. **Orca itself was not run yet**: computer-use access to the app was not approved. So
@@ -79,24 +79,33 @@ stays the real herdr terminal (#1397).
 
 ## The frame
 
-The Panes tab becomes **Talk**: the coordinator and the leads on the left, one large pane on the
-right. The board's own navigation folds to icons on this tab.
+The tab is **Panes** (#1714; step 1 called it Talk and put the agents in a list on the left). On a
+computer the coordinator and the leads are **tabs above the terminal**, one large pane under them.
+The board's own menu stays as the person left it: opening this tab folds nothing, and folding is
+one choice for all tabs, kept over a reload. A phone keeps its list.
 
 ```
-┌──┬────────────────┬───────────────────────────────────────────┐
-│▢ │ Agents      ⌘K │ pricing-lead · storefront · blocked   ⋯   │
-│▢ │ ◌ Coordinator  │ ┌───────────────────────────────────────┐ │
-│▢ │ ● pricing-lead │ │ real terminal                         │ │
-│▢ │   Which plan…  │ │                                       │ │
-│▢ │ ○ storage-lead │ └───────────────────────────────────────┘ │
-│▢ │ ✓ release-lead │ ┌ question card (when it asks) ─────────┐ │
-│▢ │ – search-lead  │ └───────────────────────────────────────┘ │
-│  │                │ ┌ composer ─────────────────────── Send ┐ │
-└──┴────────────────┴─└───────────────────────────────────────┘─┘
+┌──────┬────────────────────────────────────────────────────────────────┐
+│ menu │ Panes  ◌ Coordinator  ● pricing-lead 4m  ○ storage-lead     ⓘ │
+│      │ ● blocked  History  Fit to this screen             split split │
+│      │ ┌────────────────────────────────────────────────────────────┐ │
+│      │ │ real terminal                                              │ │
+│      │ └────────────────────────────────────────────────────────────┘ │
+│      │ ● Which plan should the page show…      Answer  Open in Inbox  │
+└──────┴────────────────────────────────────────────────────────────────┘
 ```
 
-**Row.** State mark, name, time in this state. Second line: the open question's text, else
-`domain · host`. There is no "last message" line: the hub does not send one.
+**Tab.** State mark, unread mark, name; the time only when the agent waits for you; the host only
+when it is not the hub's own. One row: too many for the width scroll sideways, the open one in
+view. The limits note is behind the ⓘ at its end.
+
+**The question** of the shown agent is one line under the terminal (above a phone's key row): its
+mark, its text cut to one line, **Answer** and **Open in Inbox**. Answer opens the Inbox's own card
+in place; it closes after the answer or with Escape. The terminal keeps its height until then. An
+answer on its way is a small card with its Undo; a given one is the line, with **Change**.
+
+**Row** (the phone's list). State mark, name, time in this state. Second line: the open question's
+text, else `domain · host`. There is no "last message" line: the hub does not send one.
 
 **States** are the hub's: `working`, `blocked`, `done`, `idle`, `unknown`, plus `no terminal` and
 `gone`. An open question by that agent shows the question mark whatever the state is.
@@ -104,19 +113,20 @@ right. The board's own navigation folds to icons on this tab.
 **Unread** is kept per browser: the pane changed state or asked something since you last showed
 it. Another device has its own marks.
 
-**Order.** The coordinator first, always. Then leads: asking or blocked, unread done, working,
+**Order.** Of the tabs, the list and the number keys. The coordinator first, always. Then leads: asking or blocked, unread done, working,
 the rest. A row does not move while the pointer or keyboard focus is in the list.
 
-**Splits.** Up to three panes, stacked or side by side, with a draggable divider. Splitting
-watches, it never resizes a herdr pane. A split pane does not shrink its text below 11 px: it
-crops at the right and scrolls. The focused pane has the accent border and the composer.
+**Splits.** At 900 px of width and more, up to three panes, side by side or stacked, with a
+draggable divider. Splitting watches, it never resizes a herdr pane. Each pane has one row above
+its terminal. A split pane stops shrinking its text at 12 px: past that it scrolls. The focused
+pane has the accent border, takes the typing and shows its question.
 
 **Keys.** `Mod` is ⌘ on a Mac, Ctrl elsewhere. A browser keeps ⌘1–9, ⌘T and ⌘W, so switching
 uses `Alt` (Option), read by physical key. The board's keys are one table, `web/src/keys.ts`
 (#1560); `?` lists them. A chord below that the board takes no longer reaches the program in the
 pane, and does nothing while a dialog is open.
 
-Built, in Talk:
+Built, in Panes:
 
 | Keys | Does |
 |---|---|
@@ -125,9 +135,12 @@ Built, in Talk:
 | Alt+Backquote | Back to the previous agent |
 | Alt+T | Focus the terminal |
 | Alt+/ | All keys, the `?` list |
-| Mod+K | The command menu; on Talk it also lists the agents, so a name and Enter open one. Taken from the terminal too |
+| Alt+D / Alt+Shift+D | Split right / down, at 900 px and wider |
+| Alt+[ / Alt+] | Previous / next split |
+| Alt+W | Close split |
+| Mod+K | The command menu; on Panes it also lists the agents, so a name and Enter open one. Taken from the terminal too |
 
-The board's other keys work on Talk while the focus is not in a field or the terminal: `?`, `C`
+The board's other keys work on Panes while the focus is not in a field or the terminal: `?`, `C`
 (Start new), `G` then a letter, `J` `K` and Enter over the rows, and on a question's card `1`…`9`,
 Enter, Mod+Enter and `Y`. `Ctrl+Shift+.` leaves the terminal.
 
@@ -135,9 +148,6 @@ Not built; each step adds its own rows to `keys.ts`:
 
 | Keys | Does | Step |
 |---|---|---|
-| Alt+D / Alt+Shift+D | Split right / down | 2 |
-| Alt+[ / Alt+] | Previous / next split | 2 |
-| Alt+W | Close split | 2 |
 | Alt+I | Focus composer | 3 |
 | Alt+U | Read back (history) / return to live | 3 |
 | Mod+F | Find, while reading back | 3 |
@@ -197,12 +207,12 @@ only after a tap on "Write a note".
 
 ## One set of parts
 
-| Part | Talk | Inbox | Kanban and elsewhere |
+| Part | Panes | Inbox | Kanban and elsewhere |
 |---|---|---|---|
 | `StateMark` | row, header | card's asker | agent cells |
 | `AskCard` (today's card) | above composer | the list | |
 | `Composer` | under terminal | the note field, without terminal keys | the note field |
-| `PaneView` | main area, splits | "Open pane" (Alt+O) goes to Talk | link to Talk |
+| `PaneView` | main area, splits | "Open pane" (Alt+O) goes to Panes | link to Panes |
 
 The Inbox keeps its cards, number keys and Undo. It gains "Open pane" for an asker that has a
 seat.
@@ -246,6 +256,21 @@ visible delay; whether a program takes Enter right after a paste.
 - Loading shows no skeleton rows, and "Nobody to show" has the command as plain text.
 - The tab title and favicon do not count who waits; there are no notifications.
 - Nothing is taken from Orca yet, so there is no Orca licence file in `web/`.
+
+**Step 2 as built** differs from the text above:
+
+- All splits go one way, side by side or stacked; the other split key turns them.
+- One pane has no heading of its own, since its tab names it: the state sits on the History row.
+  Two or more panes each have their own.
+- There is no composer yet: the focused pane has the accent border and takes the typing.
+- **Fit to this screen** is offered in the focused pane only.
+- A split pane has one row above its terminal: name and state, History and Fit as icons with the
+  resize warning in Fit's tooltip, and the split buttons. Its one frame is the pane's.
+- A view lower than its terminal keeps the cursor's row in sight.
+- A pane is dragged no narrower than 260 px and no lower than 160 px; where three do not fit,
+  the row of panes scrolls.
+- The split is kept while the page lives, not over a reload.
+- The divider is Astryx's own, so Orca's resize arithmetic is not taken.
 
 ## Decided
 

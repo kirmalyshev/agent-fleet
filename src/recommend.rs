@@ -10,8 +10,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::event::{AgentState, Level, PrPhase};
-use crate::state::State;
-use crate::state::worktree_of;
+use crate::state::{State, worktree_of};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -100,8 +99,8 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
     // (#1444). A reviewer's tree sits at the head of the PR it reviews, which is not its own.
     if pr.is_none()
         && let Some(t) = tree
-        && let Some(sp) = crate::spawn::find_spawn(s, id)
-        && !crate::review::made(sp)
+        && let Some(sp) = crate::state::find_spawn(s, id)
+        && !crate::state::made(sp)
         && let Some((k, _)) = s.pr_states.iter().find(|(_, o)| {
             matches!(o.state.state, PrPhase::Open | PrPhase::Draft)
                 && o.state.repo.eq_ignore_ascii_case(&sp.request.repo)

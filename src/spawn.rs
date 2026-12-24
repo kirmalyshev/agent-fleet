@@ -15,11 +15,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-pub(crate) use crate::agent_id::{agent_prefix, short};
+use crate::agent_id::short;
 use crate::client::Refused;
 use crate::event::*;
-use crate::host::{Busy, Host, herdr_call};
+use crate::host::{Busy, Host};
 use crate::idle::{idle, still_waiting};
+use crate::mux::herdr_call;
 use crate::slow::slow;
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
 use crate::stuck::{handoffs, stuck};
@@ -111,19 +112,12 @@ pub fn render(template: &str, vals: &BTreeMap<String, String>) -> Result<String>
     Ok(out)
 }
 
-pub(crate) use crate::state::task_project;
-/// `task:<repo name>/<issue>`: the one id an issue has, whether a spawn assigns it or the agent
-/// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
-pub fn task_id(repo: &str, issue: u64) -> String {
-    format!("task:{}/{issue}", task_project(repo))
-}
-
+use crate::state::task_project;
 /// `task:<repo name>/<name>`: the task of a `--title` spawn, which has no issue.
 pub fn title_task_id(repo: &str, name: &str) -> String {
     format!("task:{}/{name}", task_project(repo))
 }
 
-pub(crate) use crate::state::issue_of;
 /// Whether the task names the repository: its project is the repository's name, or its url
 /// points into it. The match `repo rm`'s sweep uses (#785).
 pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
@@ -135,13 +129,13 @@ pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
 /// with no issue has none; the replaced agent's task stays where it is.
 pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
     match (r.issue, &r.replaces) {
-        (Some(i), _) => Some(task_id(&r.repo, i)),
+        (Some(i), _) => Some(crate::state::task_id(&r.repo, i)),
         (None, None) => Some(title_task_id(&r.repo, &r.name)),
         (None, Some(_)) => None,
     }
 }
 
-pub(crate) use crate::state::lead_of;
+use crate::state::lead_of;
 /// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
 /// (#743), else the spawn's (`lead_of`).
 pub fn lead_now(state: &State, sp: &Spawn) -> String {
@@ -153,8 +147,7 @@ pub fn lead_now(state: &State, sp: &Spawn) -> String {
         .unwrap_or_else(|| lead_of(sp))
 }
 
-pub(crate) use crate::state::find_spawn;
-pub(crate) use crate::state::find_spawn_entry;
+use crate::state::find_spawn;
 
 /// The worktree `agent`'s latest spawn answered ok put it in (`find_spawn`'s "latest"
 /// rule): where its branch lives while it is down or being spawned again.
@@ -241,7 +234,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
 
 // ---------- the host executes ----------
 
-pub(crate) use crate::state::REQUEST_MAX_AGE;
+use crate::state::REQUEST_MAX_AGE;
 /// Default `host --stall-min`; doctor's `stalled` finding uses the same.
 pub const STALL_MIN: u64 = 15;
 /// What a spawn took, so a failure hands back exactly that.
@@ -602,7 +595,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                         worktree,
                         agent,
                     ),
-                    find_spawn(&v.state, agent).is_some_and(crate::review::made),
+                    find_spawn(&v.state, agent).is_some_and(crate::state::made),
                 ),
                 None => (Vec::new(), Default::default(), false),
             };
@@ -1875,7 +1868,7 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
         },
         // Gone, or not an agent's pane: nothing of the replaced agent is left to close.
         Err(e)
-            if crate::host::mux_gone(
+            if crate::mux::mux_gone(
                 &e,
                 &["pane_not_found", "terminal_not_found", "agent_not_found"],
             ) =>
@@ -1895,7 +1888,7 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
     // own gone codes count: another refusal is a real failure.
     let mut closed = match herdr_call(sock, "pane.close", json!({ "pane_id": pane })).await {
         Ok(_) => true,
-        Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => true,
+        Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => true,
         Err(e) => {
             eprintln!("agent-fleet host: close replaced pane {pane} of {agent}: {e:#}");
             false
@@ -1909,7 +1902,7 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
             // error leaves an empty tab at worst: the pane is what `old_closed` tracks.
             Ok(_) if sock.workspace_close_closes_panes() => closed = true,
             Ok(_) => {}
-            Err(e) if crate::host::mux_gone(&e, &["workspace_not_found"]) => closed = true,
+            Err(e) if crate::mux::mux_gone(&e, &["workspace_not_found"]) => closed = true,
             Err(e) => {
                 eprintln!("agent-fleet host: close replaced workspace {ws} of {agent}: {e:#}")
             }
@@ -2110,7 +2103,7 @@ async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
     let got = herdr_call(&host.cfg.mux, "agent.get", json!({ "target": r.name }))
         .await
         .ok()?;
-    let agent = crate::host::running_agent(&got)?;
+    let agent = crate::mux::running_agent(&got)?;
     if agent["name"].as_str().is_some_and(|n| n != r.name) {
         return None;
     }
@@ -2790,11 +2783,11 @@ pub fn background_shells(procs: &crate::scan::Procs, shell: u32) -> Vec<String> 
             continue;
         }
         let Some(p) = procs.0.get(&pid) else { continue };
-        if crate::watch::is_mcp(p) {
+        if crate::scan::is_mcp(p) {
             continue;
         }
         if p.ppid != shell && SHELLS.contains(&p.name.rsplit('/').next().unwrap_or(&p.name)) {
-            let args = p.args.as_deref().map(crate::watch::short_cmd);
+            let args = p.args.as_deref().map(crate::cmdline::short_cmd);
             let line = format!("{}({pid}) {}", p.name, args.unwrap_or_default());
             out.push((pid, line.trim_end().to_string()));
             continue;
@@ -4492,7 +4485,7 @@ profile = "devin"
             "agent:h/s/dv READY o/r#12 at 01234567; profile devin has review = \"sonnet\"".into();
         let mut sp = answered(r, "agent:h/s/s-rv12-01234567", "/w", secs);
         sp.by = "host:h".into();
-        assert!(crate::review::borrowed(&State::default(), &sp));
+        assert!(crate::state::borrowed(&State::default(), &sp));
         sp
     }
     #[test]
@@ -4712,7 +4705,7 @@ profile = "devin"
             .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(15));
         let h = crate::spawn::find_spawn(&s, "agent:h/s/x-rv12").unwrap();
         assert!(
-            crate::review::borrowed(&s, h),
+            crate::state::borrowed(&s, h),
             "follows replaces to the reviewer"
         );
         assert_eq!(s.retire_target("agent:h/s/x-rv12", "h"), None);
@@ -10486,7 +10479,7 @@ profile = "devin"
 
     #[test]
     fn an_issue_has_one_task_id() {
-        assert_eq!(task_id("owner/repo", 7), "task:repo/7");
+        assert_eq!(crate::state::task_id("owner/repo", 7), "task:repo/7");
         assert_eq!(task_project("owner/repo"), "repo");
     }
 
@@ -10572,9 +10565,9 @@ profile = "devin"
 
     #[test]
     fn handoffs_match_this_host_and_session() {
-        assert!("agent:h/s/a".starts_with(&agent_prefix("h", "s")));
-        assert!(!"agent:h/other/a".starts_with(&agent_prefix("h", "s")));
-        assert!(!"agent:g/s/a".starts_with(&agent_prefix("h", "s")));
+        assert!("agent:h/s/a".starts_with(&crate::agent_id::agent_prefix("h", "s")));
+        assert!(!"agent:h/other/a".starts_with(&crate::agent_id::agent_prefix("h", "s")));
+        assert!(!"agent:g/s/a".starts_with(&crate::agent_id::agent_prefix("h", "s")));
     }
 
     #[test]
@@ -11053,7 +11046,7 @@ profile = "devin"
         assert!(
             export.contains(&format!(
                 "CLAUDE_CONFIG_DIR={}",
-                crate::rotate::sh_quote(&home.join("claude-work").to_string_lossy())
+                crate::cmdline::sh_quote(&home.join("claude-work").to_string_lossy())
             )),
             "{export}"
         );

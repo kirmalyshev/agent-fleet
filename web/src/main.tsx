@@ -4,10 +4,20 @@ import './theme/fleet.css';
 import './theme/fleet.fonts.css';
 import {useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import {LayerProvider} from '@astryxdesign/core/Layer';
 import {Theme, type ThemeMode} from '@astryxdesign/core/theme';
 import {App} from './App.tsx';
+import {PageDrop} from './Attach.tsx';
 import {APPEARANCE, load, save} from './storage.ts';
 import {fleetTheme} from './theme/fleet.js';
+
+/**
+ * Toasts at the top centre, as ChatGPT has them, where they cover no composer. The library has no
+ * centre place: the region starts half a toast's width left of the middle and ends as far right. Its
+ * type says numbers; the value goes into a style as it is.
+ */
+const SIDE = 'max(0px, calc(50vw - 216px))' as unknown as number;
+const TOASTS = {position: 'topStart', inset: {start: SIDE, end: SIDE}} as const;
 
 function Page() {
   const [mode, setMode] = useState<ThemeMode>(() => {
@@ -20,7 +30,10 @@ function Page() {
   };
   return (
     <Theme theme={fleetTheme} mode={mode}>
-      <App onAppearance={choose} />
+      <LayerProvider toast={TOASTS}>
+        <App onAppearance={choose} />
+        <PageDrop />
+      </LayerProvider>
     </Theme>
   );
 }

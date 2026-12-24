@@ -532,7 +532,7 @@ impl Orca {
                     .collect();
                 let line = argv
                     .iter()
-                    .map(|a| crate::rotate::sh_quote(a))
+                    .map(|a| crate::cmdline::sh_quote(a))
                     .collect::<Vec<_>>()
                     .join(" ");
                 self.send(&pane, &line, true).await?;
