@@ -8,7 +8,7 @@ import {KEYS} from './keys.ts';
 import {PANEL, useEntrance} from './overlay.ts';
 
 /** Two columns of about one height: the tabs' long group alone, the short ones beside it. */
-const COLUMNS = [['Go to'], ['Anywhere', 'In a list', 'On a question', 'In a terminal', 'In Talk']];
+const COLUMNS = [['Go to'], ['Anywhere', 'In a list', 'On a question', 'In a terminal', 'In Panes']];
 
 /** The title in the face of the text, not of the board's headings. */
 const FACE = {'--font-family-heading': 'var(--font-family-body)'} as CSSProperties;
