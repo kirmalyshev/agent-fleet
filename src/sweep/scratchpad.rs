@@ -713,6 +713,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pushed_clone_with_a_pushed_nested_submodule_goes() {
+        let r = rig();
+        let remotes = r.root.parent().unwrap();
+        let [leaf, lib, app] = ["leaf", "lib", "app"].map(|n| remotes.join(n));
+        for dir in [&leaf, &lib, &app] {
+            clone_at(dir);
+        }
+        let allow = "protocol.file.allow=always";
+        for (dir, sub, name) in [(&lib, &leaf, "n"), (&app, &lib, "s")] {
+            let add = ["submodule", "add", "-q", sub.to_str().unwrap(), name];
+            sh(dir, &[&["-c", allow][..], &add].concat());
+            sh(dir, &["commit", "-qm", "sub"]);
+        }
+        let (from, clone) = (app.to_str().unwrap(), r.pad.join("super"));
+        let into = ["clone", "-q", "--recurse-submodules", from, "super"];
+        sh(&r.pad, &[&["-c", allow][..], &into].concat());
+        assert!(clone.join("s/n/.git").is_file());
+        age(&r.pad);
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(!clone.exists(), "{rep:?}");
+    }
+
+    #[tokio::test]
     async fn a_submodules_work_keeps_its_clone_and_is_named() {
         for dirty in [true, false] {
             let r = rig();
