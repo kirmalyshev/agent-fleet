@@ -675,6 +675,8 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           hub.change(() => void Object.assign(hub.item('first')!.ask, WALL));
           // A phone reads it on the question's own screen (#1504).
           if (width < 768) await page.locator('a[href="#inbox/first"]').click();
+          // The pointer stays where the row was, maybe on a link: its tooltip would read as text.
+          await page.mouse.move(0, 0);
           const first = card(page, 'first');
           const link = (name: string) => first.getByRole('link', {name: new RegExp(`^${name} ?\\(opens`)});
           // One repository on the card: its number is enough.
@@ -683,6 +685,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           assert.equal(await link('acme/storefront-and-checkout#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/101');
           assert.equal(await link('Open build log').count(), 1);
           assert.equal(await link('#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/101');
+          await page.getByRole('tooltip').waitFor({state: 'hidden'});
           assert.doesNotMatch(await first.innerText(), /https:/);
           await link('#102').hover();
           await page.getByRole('tooltip').getByText('https://github.com/acme/storefront-and-checkout/pull/102').waitFor();
