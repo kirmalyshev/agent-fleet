@@ -17,6 +17,11 @@ import {PANEL, useEntrance} from './overlay.ts';
 import {useSeen} from './seen.ts';
 
 const ASKS = 'What should the fleet do?';
+/**
+ * How long after the window a phone's toast comes (#1683). One that comes while the dimming still
+ * lies over the page leaves Safari's status bar and bottom area dimmed until a reload.
+ */
+const TOAST_AFTER_MS = 400;
 
 let opener: (() => void) | undefined;
 /** Start new, for a click or a key press; nothing before the board is there. */
@@ -61,7 +66,10 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
   // The window does not list what was sent: it goes, and says where the task went.
   const onSent = () => {
     setOpen(false);
-    toast({body: 'Sent to the coordinator. The Inbox follows it.'});
+    const say = () => void toast({body: 'Sent to the coordinator. The Inbox follows it.'});
+    // Not dropped when this goes with its tab: the task was sent all the same.
+    if (isMobile) setTimeout(say, TOAST_AFTER_MS);
+    else say();
   };
   if (!isOpen) return null;
   return (
