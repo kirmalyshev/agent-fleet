@@ -4,7 +4,6 @@ event handoff
 event state
 fleet_config state
 handoff host
-handoff spawn
 handoff state
 host retire
 host spawn
@@ -28,8 +27,6 @@ retire sweep
 retire worktree
 rotate stuck
 setup spawn
-spawn sweep
-spawn transcripts
 state tell
 sweep treelock
 sweep worktree

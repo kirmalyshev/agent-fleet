@@ -134,7 +134,7 @@ fn default_name(
     title: &str,
 ) -> String {
     if level == Level::DomainLead {
-        return spawn::title_slug(title, 32);
+        return crate::brief::title_slug(title, 32);
     }
     match (issue, reviews) {
         (Some(n), _) => format!("{prefix}{n}"),
@@ -142,7 +142,7 @@ fn default_name(
         // herdr caps an agent name at 32 characters.
         (None, None) => format!(
             "{prefix}{}",
-            spawn::title_slug(title, 32usize.saturating_sub(prefix.len()))
+            crate::brief::title_slug(title, 32usize.saturating_sub(prefix.len()))
         ),
     }
 }
@@ -211,8 +211,8 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     });
     let issue = match (issue_n, title) {
         (Some(_), Some(_)) => bail!("--title is for a target with no issue"),
-        (Some(n), None) => spawn::gh_issue(&repo, n).await?,
-        (None, Some(t)) => spawn::Issue {
+        (Some(n), None) => crate::brief::gh_issue(&repo, n).await?,
+        (None, Some(t)) => crate::brief::Issue {
             repo: repo.clone(),
             title: t.clone(),
             labels: Vec::new(),
@@ -363,7 +363,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             &issue.title,
         )
     });
-    if let Some(why) = spawn::name_problem(&name) {
+    if let Some(why) = crate::state::name_problem(&name) {
         bail!("{why}");
     }
     // A reviewer that --reviews names counts, so the warning is not for it.
@@ -392,7 +392,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     };
     let task = match issue_n {
         Some(n) => crate::state::task_id(&repo, n),
-        None => spawn::title_task_id(&repo, &name),
+        None => crate::brief::title_task_id(&repo, &name),
     };
     let target_ref = match issue_n {
         Some(n) => format!("{repo}#{n}"),
@@ -422,7 +422,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
-    let brief = spawn::render(spawn::brief_body(&src), &vals)?;
+    let brief = crate::brief::render(crate::brief::brief_body(&src), &vals)?;
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let brief = match &reviews {
@@ -724,7 +724,7 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
             sp.request.name
         )),
     }
-    let title = spawn::task_title(&state, &sp).await;
+    let title = crate::brief::task_title(&state, &sp).await;
     let mut req = crate::handoff::handoff_request(
         &state,
         &cfg,

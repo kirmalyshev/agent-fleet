@@ -6,7 +6,7 @@
 //! `spawn/pane.rs`; what it knows about each agent program is in `spawn/programs.rs`; fleet.toml
 //! itself is in `fleet_config.rs`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +53,7 @@ pub(crate) use pane::*;
 pub(crate) use programs::*;
 pub(crate) use routing::*;
 
+use crate::brief::*;
 use crate::fleet_config::*;
 
 use crate::handoff::{
@@ -60,76 +61,7 @@ use crate::handoff::{
     name_pending_tell, scanned_tree,
 };
 
-// ---------- the brief ----------
-
-/// The text after a `--- brief ---` line, or the whole file.
-pub fn brief_body(src: &str) -> &str {
-    src.split_once("--- brief ---")
-        .map_or(src, |(_, t)| t.trim_start_matches('\n'))
-}
-
-/// Replace every `@@KEY@@` (A-Z, 0-9, _) in one pass over the template: a value holding `@@X@@`
-/// is never re-expanded. A placeholder with no value refuses the render and names it.
-pub fn render(template: &str, vals: &BTreeMap<String, String>) -> Result<String> {
-    let mut out = String::with_capacity(template.len());
-    let mut missing = BTreeSet::new();
-    let mut rest = template;
-    while let Some(i) = rest.find("@@") {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 2..];
-        let len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
-            .count();
-        if len > 0 && after[len..].starts_with("@@") {
-            let key = &after[..len];
-            match vals.get(key) {
-                Some(v) => out.push_str(v),
-                None => {
-                    missing.insert(key.to_string());
-                    out.push_str(&rest[i..i + len + 4]);
-                }
-            }
-            rest = &after[len + 2..];
-        } else {
-            out.push_str("@@");
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    if !missing.is_empty() {
-        bail!(
-            "brief template: no value for {}",
-            missing.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
-    Ok(out)
-}
-
-use crate::state::task_project;
-/// `task:<repo name>/<name>`: the task of a `--title` spawn, which has no issue.
-pub fn title_task_id(repo: &str, name: &str) -> String {
-    format!("task:{}/{name}", task_project(repo))
-}
-
-/// Whether the task names the repository: its project is the repository's name, or its url
-/// points into it. The match `repo rm`'s sweep uses (#785).
-pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
-    task_project(repo) == project
-        || url.is_some_and(|u| u.starts_with(&format!("https://github.com/{repo}/")))
-}
-
-/// The task an ok spawn assigns to its agent: the issue's, or a `--title` spawn's own. A handoff
-/// with no issue has none; the replaced agent's task stays where it is.
-pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
-    match (r.issue, &r.replaces) {
-        (Some(i), _) => Some(crate::state::task_id(&r.repo, i)),
-        (None, None) => Some(title_task_id(&r.repo, &r.name)),
-        (None, Some(_)) => None,
-    }
-}
-
-use crate::state::lead_of;
+use crate::state::{lead_of, name_problem, task_project};
 /// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
 /// (#743), else the spawn's (`lead_of`).
 pub fn lead_now(state: &State, sp: &Spawn) -> String {
@@ -743,11 +675,6 @@ pub(crate) fn restart_mcp(
         .context("mcp: no claude config")?;
     let servers = mcp_with(&file, &config, wt, &checkout, &names)?;
     Ok(Some((file, servers)))
-}
-
-/// No checkout of `repo` on this host: how to connect one.
-pub fn no_checkout(repo: &str) -> anyhow::Error {
-    anyhow!("no checkout for {repo} on this host: run `agent-fleet repo add {repo} <dir>` there")
 }
 
 /// A handoff gives the replacement another tree only once the replaced agent's own is gone:
@@ -2723,30 +2650,6 @@ pub fn replacement_open(state: &State, agent: &str) -> bool {
     })
 }
 
-/// The tasks `sp`'s agent works on, the one its brief names first: its spawn's own task while
-/// it still owns it open, then every other open task it owns in id order (#743: the operator
-/// may have given a `--title` agent other work), else its spawn's task. A replacement has no
-/// spawn task of its own (#722): it owns the ones it took over. So an issue agent whose issue
-/// task is done but which owns another open task hands off with REF the issue and TASK that
-/// other task.
-pub fn current_tasks(state: &State, sp: &Spawn) -> Vec<String> {
-    let mut owned: Vec<String> = state
-        .tasks
-        .iter()
-        .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(&sp.request.agent))
-        .map(|(id, _)| id.clone())
-        .collect();
-    match spawn_task(&sp.request) {
-        Some(own) if owned.contains(&own) => {
-            owned.retain(|t| t != &own);
-            owned.insert(0, own);
-        }
-        Some(own) if owned.is_empty() => owned.push(own),
-        _ => {}
-    }
-    owned
-}
-
 /// What closing a pane stops besides its agent (#743): the shells running anywhere under the
 /// agent program (a child of the pane's `shell`; codex's tool shells sit under a node
 /// wrapper), a tool call or a background job, as `name(pid) argv`. A shell counts once, not
@@ -2794,25 +2697,6 @@ pub fn live_sub_agents<'a>(state: &'a State, agent: &str) -> Vec<&'a str> {
         })
         .map(|(id, _)| id.as_str())
         .collect()
-}
-
-/// The agent's task's title, read from the state or the issue itself.
-pub(crate) async fn task_title(state: &State, sp: &Spawn) -> String {
-    let issue = sp.request.issue;
-    let task = current_tasks(state, sp).into_iter().next();
-    let title = task
-        .as_ref()
-        .and_then(|t| state.tasks.get(t))
-        .map(|t| t.title.clone())
-        .filter(|t| Some(t) != task.as_ref());
-    match (title, issue) {
-        (Some(t), _) => t,
-        (None, Some(i)) => gh_issue(&sp.request.repo, i)
-            .await
-            .map(|x| x.title)
-            .unwrap_or_else(|_| format!("#{i}")),
-        _ => String::new(),
-    }
 }
 
 /// How long after a failed reject answer attempt `attempt` the next one is due: 1 min,

@@ -474,6 +474,9 @@ pub const DEFAULT_MAX_LOAD_PER_CORE: f64 = 2.0;
 pub const DEFAULT_MIN_DISK_FREE_GB: f64 = 5.0;
 pub const DEFAULT_MIN_MEMORY_FREE_GB: f64 = 2.0;
 
+/// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
+pub const SPAWN_DISK: u64 = 5_000_000_000;
+
 fn default_max_load_per_core() -> f64 {
     DEFAULT_MAX_LOAD_PER_CORE
 }
@@ -707,6 +710,28 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
                 .into_owned()
         })
         .unwrap_or_else(|| value.to_string())
+}
+
+/// The effective value `var` has in the pane: the profile's own `env` first, else the inherited
+/// environment unless the profile unsets it. Empty values name no directory or account override.
+pub(crate) fn profile_env_value(
+    profile_env: &BTreeMap<String, String>,
+    unset_env: &[String],
+    home: &Path,
+    var: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    if let Some(value) = profile_env.get(var) {
+        return (!value.is_empty()).then(|| expand_tilde(value, home).into());
+    }
+    env(var).filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
+}
+
+/// No checkout of `repo` on this host: how to connect one.
+pub fn no_checkout(repo: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no checkout for {repo} on this host: run `agent-fleet repo add {repo} <dir>` there"
+    )
 }
 
 /// A `ready` path is relative and made only of normal components — no `..`, no root.

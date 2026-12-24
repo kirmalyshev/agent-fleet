@@ -137,21 +137,6 @@ pub(super) fn env_file_guard(env_file: &BTreeMap<String, String>, home: &Path) -
         .collect()
 }
 
-/// The effective value `var` has in the pane: the profile's own `env` first, else the inherited
-/// environment unless the profile unsets it. Empty values name no directory or account override.
-pub(crate) fn profile_env_value(
-    profile_env: &BTreeMap<String, String>,
-    unset_env: &[String],
-    home: &Path,
-    var: &str,
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Option<std::ffi::OsString> {
-    if let Some(value) = profile_env.get(var) {
-        return (!value.is_empty()).then(|| expand_tilde(value, home).into());
-    }
-    env(var).filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
-}
-
 /// `agent.start` retries on `agent_pane_busy`: a fresh pane's shell needs a moment first.
 const BUSY_TRIES: u32 = 10;
 const BUSY_WAIT: Duration = Duration::from_secs(2);
