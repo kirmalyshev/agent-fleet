@@ -2257,7 +2257,19 @@ refuses, killing nothing, when any pid is:
   anything else, except neither a lead's anywhere-orphan rule nor a `doctor` orphan proof
   applies to it: killable when
   the ownership rules make it the caller's (rooted in a
-  worktree the caller owns or leads), and the `killed` line says so (#840);
+  worktree the caller owns or leads), and the `killed` line says so (#840).
+  A host hides its environment on Linux, so its database proves it instead (#1589): one that
+  hides, run as `agent-fleet host` with no registered instance's name, is a scratch host of the
+  caller's when `/proc/locks` shows it holding the lock on a `replica.db` in the caller's own
+  worktree or fleet scratch dir, or that of an agent it leads. The file is compared by device and
+  inode, with no link on the way, one hard link, and outside every registered data dir and every
+  tree recorded for another agent inside that ground. A lock on a registered instance's database,
+  such a database that cannot be examined, a lock table that does not read, and a lock without a
+  named holder refuse. So does a host whose data dir is directly in `/tmp`: nothing says whose it
+  is. A real instance that somebody put into an agent's worktree or scratch dir without
+  registering it is taken for a scratch one. The question here is whose the host is, so `/tmp`
+  does not count and the caller's worktree does; whether a data dir is disposable is another
+  question, with other grounds;
 - the caller's own ancestor (its shell, its script's parent, its agent);
 - an ssh ControlMaster (`ssh: <ControlPath> [mux]`, or an `ssh` started with `-M` or a
   ControlMaster option other than `no`) or what runs under one (its ProxyCommand): they serve
@@ -2330,7 +2342,8 @@ One whose environment is unreadable (Linux `PR_SET_DUMPABLE=0`) is the caller's 
 its `/proc/<pid>/stat` session is one a `run --detach` job of the caller started
 (`State.job_sessions`; each job has its own, so the session is the job's subtree and never a
 pane's or a person's terminal), it started no earlier than that job, the session is no login shell's,
-and no live process holds the session's pid as a newer leader (#470).
+and no live process holds the session's pid as a newer leader (#470). Any other hidden orphan
+stays refused, and the refusal names `run --detach`.
 A pane mark alone never signals a daemon or an app the pane's tenant merely started
 elsewhere (#224, #143, #449). A worktree recorded for another agent at the same depth or deeper still wins (paths
 compared resolved), and a person's session is never held ground: a process that is, or runs

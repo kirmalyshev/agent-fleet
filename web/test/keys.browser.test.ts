@@ -65,6 +65,38 @@ test('G then a letter opens each tab, and / goes to its filter', () =>
     await heading(page, 'Hosts');
   }));
 
+test('C is Start new with the focus in its field; where the page is the prompt, C goes to its field (#1535)', () =>
+  open(async (page, hub) => {
+    const field = page.getByRole('textbox', {name: 'What should the fleet do?'});
+    const window = page.getByRole('dialog', {name: 'What should the fleet do?'});
+    await page.keyboard.press('g');
+    await page.keyboard.press('a');
+    await heading(page, 'Agents');
+    await page.keyboard.press('c');
+    await window.waitFor();
+    await page.waitForFunction(() => document.activeElement?.tagName === 'TEXTAREA');
+    await page.keyboard.type('gc?');
+    assert.equal(await field.inputValue(), 'gc?', 'in the field a key is a letter');
+    await page.keyboard.press('Escape');
+    await window.waitFor({state: 'detached'});
+    await field.waitFor({state: 'detached'});
+    await page.keyboard.press('g');
+    await page.keyboard.press('i');
+    await heading(page, 'Inbox');
+    // The last question goes while the window is open: the window stays.
+    await page.keyboard.press('c');
+    await window.waitFor();
+    hub.change(() => []);
+    await page.getByText('No questions for you right now.').waitFor();
+    assert.equal(await window.count(), 1);
+    await page.keyboard.press('Escape');
+    await window.waitFor({state: 'detached'});
+    await page.locator('body').click({position: {x: 5, y: 500}});
+    await page.keyboard.press('c');
+    await page.waitForFunction(() => document.activeElement?.tagName === 'TEXTAREA');
+    assert.equal(await window.count(), 0);
+  }));
+
 test('? lists every key, Esc closes it, and no key moves the board under it', () =>
   open(async page => {
     await page.keyboard.press('?');

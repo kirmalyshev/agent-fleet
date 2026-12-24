@@ -33,7 +33,19 @@ export type Board = {
 };
 
 /** `late`: not rung for as long as `doctor` waits before it says so. `dead`: handed back unread. */
-export type Given = {id: string; press: string; text: string; since: string; state: 'sent' | 'late' | 'delivered' | 'read' | 'dead'};
+export type Given = {
+  id: string;
+  press: string;
+  text: string;
+  since: string;
+  state: 'sent' | 'late' | 'delivered' | 'read' | 'dead';
+  /** What came of it (#1535); absent from an older hub, null for a task it did not follow. */
+  outcome?: 'unlinked' | 'working' | 'done' | 'failed' | null;
+  agents?: Started[];
+};
+
+/** An agent started for a task sent from the board; `state` is null for one that is not up. */
+export type Started = {id: string; by: string; host: string | null; state: string | null; tasks: {id: string; title: string; state: string}[]};
 
 export const TERMINAL = ['completed', 'failed', 'canceled'];
 

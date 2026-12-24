@@ -3,6 +3,7 @@ import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Filter} from './Filter.tsx';
+import {TitleStart} from './StartNew.tsx';
 
 /**
  * A tab's header, one line of plain words with the filter on the right, and what it shows. On a
@@ -24,14 +25,15 @@ export function Page({
   const {isMobile} = useAppShellMobile();
   return (
     <VStack gap={6}>
-      <HStack gap={3} vAlign="center" wrap="wrap">
-        <StackItem size="fill">
+      <HStack gap={3} vAlign="start" wrap="wrap">
+        <StackItem size="fill" style={{flexBasis: 0, minWidth: 180}}>
           <VStack gap={1}>
             <Heading level={1}>{title}</Heading>
             <Text color="secondary">{summary}</Text>
           </VStack>
         </StackItem>
         <Filter width={isMobile ? '100%' : 220} value={filter} onChange={onFilter} />
+        <TitleStart />
       </HStack>
       {children}
     </VStack>

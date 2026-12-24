@@ -3,7 +3,8 @@ import {useEffect, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {HStack, VStack, StackItem} from '@astryxdesign/core/Layout';
+import {TitleStart} from '../StartNew.tsx';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {PaneTerm} from '../PaneTerm.tsx';
 import {fill, heading, shortName, shownOf, stateOf, type Seat, type Slot} from '../panes.ts';
@@ -44,21 +45,26 @@ export function PanesTab({title, token}: TabProps) {
   const isNarrow = useMediaQuery('(max-width: 640px)');
   return (
     <VStack gap={3}>
-      <VStack gap={1}>
-        <Heading level={1}>{title}</Heading>
-        {!isNarrow && (
-          <HStack gap={2} vAlign="center" wrap="wrap">
-            <Text color="secondary">Only panes on the hub’s machine.</Text>
-            <Button size="sm" variant="ghost" label="Limits" aria-expanded={isLimitsOpen} onClick={() => setLimitsOpen(!isLimitsOpen)} />
-          </HStack>
-        )}
-        {!isNarrow && isLimitsOpen && (
-          <Text color="secondary">
-            herdr, tmux and Orca panes; an Orca pane is only its screen, read about once a second. No mouse. History is the recent output, read when you ask. The browser keeps some
-            shortcuts, such as Ctrl+W.
-          </Text>
-        )}
-      </VStack>
+      <HStack gap={3} vAlign="start">
+        <StackItem size="fill">
+          <VStack gap={1}>
+            <Heading level={1}>{title}</Heading>
+            {!isNarrow && (
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                <Text color="secondary">Only panes on the hub’s machine.</Text>
+                <Button size="sm" variant="ghost" label="Limits" aria-expanded={isLimitsOpen} onClick={() => setLimitsOpen(!isLimitsOpen)} />
+              </HStack>
+            )}
+            {!isNarrow && isLimitsOpen && (
+              <Text color="secondary">
+                herdr, tmux and Orca panes; an Orca pane is only its screen, read about once a second. No mouse. History is the recent output, read when you ask. The browser keeps some
+                shortcuts, such as Ctrl+W.
+              </Text>
+            )}
+          </VStack>
+        </StackItem>
+        <TitleStart />
+      </HStack>
       {answer && !slots.length && <EmptyState headingLevel={2} title="Nobody to show" description="No root coordinator or domain lead is up." />}
       {shown && (
         <>

@@ -11,6 +11,7 @@ import {setFilter} from './inboxStore.ts';
 import {KeyList} from './KeyList.tsx';
 import {read, type Does, type Focus, type Waiting} from './keys.ts';
 import {marker} from './mark.ts';
+import {openStartNew} from './StartNew.tsx';
 
 function focusOf(target: EventTarget | null): Focus {
   const element = target instanceof Element ? target : null;
@@ -45,6 +46,7 @@ export function BoardKeys({
   /** `false`: nothing to do it to, so the key is left alone. */
   const act = (does: Does): boolean => {
     if (does.kind === 'menu' || does.kind === 'help') setOpen(was => (was === does.kind ? null : does.kind));
+    else if (does.kind === 'start') openStartNew();
     else if (does.kind === 'go') location.hash = does.tab;
     else if (does.kind === 'filter') {
       const field = document.querySelector<HTMLInputElement>(FILTER);
