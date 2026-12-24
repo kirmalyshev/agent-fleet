@@ -116,7 +116,7 @@ fn both_systems_install_tmux_and_require_it_for_the_live_tmux_tests() {
     );
     // #1528: macOS has another `sh`, `ps` and tmux build, and a skipped test passes.
     let macos = macos_job(&text);
-    assert!(step(macos, "Install tmux").contains("brew install tmux\n"));
+    assert!(step(macos, "Install tmux").contains("brew install tmux"));
     assert!(step(macos, "Run tests").contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""));
 }
 
