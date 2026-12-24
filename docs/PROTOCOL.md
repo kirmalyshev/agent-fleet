@@ -114,7 +114,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, wake_at? (#183: when the hold ends, an instant; `block --wake-at` sets it; the host tells the agent `WAKE` then, rings its lead `HELD` only if it is still idle after, and rings nothing before), pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started). `agent-fleet tell <x> BLOCKED` to the root coordinator or a lead writes one too, before its tell: what = the text, owner = the recipient (#456). A question the agent put to its lead (raised by it, owned by the lead) is answered once the lead told it something since: it holds no ring, whatever its `wake_at` (#1225). | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
-| question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work), note_options[]? (the options sent only with the operator's note: the board opens a text field and never sends one bare), not_urgent? (the card sits under "Not urgent"), lead? (the agent id of the lead who runs the work the question is about) and reference? (`owner/repo#n`, the work; its task names the lead when `lead` does not). Each `/board` inbox item names who runs that work now, after renames and handoffs, as `lead: {agent, title?, url?, reference?}`, and has no `lead` when the ask names none. No writer sets the first two until every host reads them (#1239). An item whose asker is down, with no agent that is up in its place by a rename or a handoff, has `gone: {to?, finished?}`: who the hub hands the answer on to, and whether the ask's task has ended. `agent-fleet ask` refuses a question over 300 characters; the hub takes any length. It writes `lead` and `reference` (`--lead`, `--ref`); by default the task's issue and the caller's own lead (the caller, when it is a lead; the task's lead, when it is the root), and only `--ref` leaves `lead` to that issue's task. When none of these names a lead, it names the caller and prints a line saying so; an ask is never refused for a missing lead (#1252). `agent-fleet tell <x> ASK` to the root coordinator or a lead writes one too, before its tell: question = the text, context = the tell's recipient and ref (#456), and the tell's text ends with `` [ask <id>: answer, then `agent-fleet ask withdraw <id> --reason answered`] ``, so whoever answers by tell closes the card and the root gets no `DECISION` for it. Both take the open task the tell's ref names when the sender owns it or leads its owner, else the sender's one open task, and write nothing when that is not exactly one task, nor when an earlier tell of that kind from the sender raised the same text on that task and it is still open (the tell then names that one's id). An ask raised any other way (`agent-fleet ask`, another question) is never reused or named. A tell to a plain worker raises nothing. A failed raise sends no tell; the tell stays the doorbell | task (none on a host's escalation) | agent, host |
+| question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work), note_options[]? (the options sent only with the operator's note: the board opens a text field and never sends one bare), not_urgent? (the card sits under "Not urgent"), lead? (the agent id of the lead who runs the work the question is about) and reference? (`owner/repo#n`, the work; its task names the lead when `lead` does not). Each `/board` inbox item names who runs that work now, after renames and handoffs, as `lead: {agent, title?, url?, reference?}`, and has no `lead` when the ask names none. No writer sets the first two until every host reads them (#1239). An item whose asker is down, with no agent that is up in its place by a rename or a handoff, has `gone: {to?, finished?}`: who the hub hands the answer on to, and whether the ask's task has ended. `agent-fleet ask` refuses a question over 300 characters; the hub takes any length. A command the operator is to run is a line of `context` that starts with `$ `: `$ <machine>: <command>`, written by `ask --run <command>` (repeatable; `--run-on` names another machine), or `$ <command>` by hand (#1641). The board and the tui show it apart; the board gives it a Copy button. `ask` refuses a command over 1000 characters (a line of facts holds 280) or with a control, format, default-ignorable or non-plain-space character; the board shows such a character if an event has one, and offers no Copy. It writes `lead` and `reference` (`--lead`, `--ref`); by default the task's issue and the caller's own lead (the caller, when it is a lead; the task's lead, when it is the root), and only `--ref` leaves `lead` to that issue's task. When none of these names a lead, it names the caller and prints a line saying so; an ask is never refused for a missing lead (#1252). `agent-fleet tell <x> ASK` to the root coordinator or a lead writes one too, before its tell: question = the text, context = the tell's recipient and ref (#456), and the tell's text ends with `` [ask <id>: answer, then `agent-fleet ask withdraw <id> --reason answered`] ``, so whoever answers by tell closes the card and the root gets no `DECISION` for it. Both take the open task the tell's ref names when the sender owns it or leads its owner, else the sender's one open task, and write nothing when that is not exactly one task, nor when an earlier tell of that kind from the sender raised the same text on that task and it is still open (the tell then names that one's id). An ask raised any other way (`agent-fleet ask`, another question) is never reused or named. A tell to a plain worker raises nothing. A failed raise sends no tell; the tell stays the doorbell | task (none on a host's escalation) | agent, host |
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, TICK, the tick's CHECKS, the hub's APPROVED, `orphan-pr`) only the fleet writes. STOP and HOLD, the merge brake, and the tick's CHECKS of a red branch (the only CHECKS the root is sent) bypass the root's digest like BLOCKED and ASK, and `agent-fleet merge` refuses a PR while one to the caller (or a role it holds) whose ref is `<repo>#<pr>` is unread (#855). The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before. The hub refuses (409) a host's `IDLE`, `HELD` or `UNMANAGED` ring, and a rule-made `retire.requested` (`auto`, `task_ended`, `review.recorded`), for an agent that is not up, or (not `UNMANAGED`) that works or is past the stretch the event's `re` names — the fold's own guards, run before the append (#742) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`), when the post names the held one in `replaces` — a repeat of the held answer and `approve` is a duplicate (the held tell's id back, nothing appended) and a different `replaces` is `409` | re = the ask | human |
 | | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
@@ -137,6 +137,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
+| | `merge.waiting` | why (`kind`: `self_update` {target}, `gate` {pr}, `other` {text}; a new reason is `other` until every reader has its own kind) — what holds the asked merge back, said when it appears or changes. Kept on the request while its gate has not started (`merge.started`, or `job.started`, with `re` = the request) and it has no result; after either it changes nothing. The waiting `merge` and `ps` print it. Read by every reader; no host writes it yet | re = the request | host |
+| | `merge.started` | — the gate of the asked merge started, so it waits no more. For a gate that is the host's child, which has no `job.started`. Read by every reader; no host writes it yet | re = the request | host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. One with no `commit` is of a PR found closed: its end is a close, not a merge, and `flow` counts no lead time for it (#1223). The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change. A merge is for good: a READY after it changes nothing | | agent, host |
 | | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`), at_head? — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment (it names the writer and, when the verdict rests on another agent's review logged at that sha, that reviewer, #1268); `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included) while the PR's author is known, the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule, or the reviewer a lead or root named before it (`review.named`); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work. While no implementer is bound, each lead or root that sent a READY tell on the PR is its author (`lead_authors`; not an agent spawned as its reviewer), so is whoever a successful handoff put in its place, and their verdicts are refused; once a worker's READY binds it as the implementer, a lead's READY tell only passes it on. A PR nobody sent a READY tell on has no known author: a lead's or root's rank does not count there, only the reviewer spawned or named for it, and the refusal says how to get one (#1265). Known limit: tells are the only evidence, so when another lead or a worker sends the READY tell, an author that sent none is not seen. A refused verdict is kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. The newest accepted verdict at the PR's live head decides. The hub reads that head with `gh` as it takes the event and writes `at_head` (true or false) itself, dropping any value the writer sent. When the lookup fails the hub refuses the verdict (409, `hub could not read the PR head: <cause>`); it is absent only on events logged before the field. A verdict at the live head replaces a kept one at another sha, and a verdict the hub saw was not at the live head never does. An unobserved one does not erase a kept verdict at the live head or at the newest READY's sha unless it names the sha of a newer READY. A `changes` at a sha is replaced by a `ready` at that sha only from the same writer, the root, or a reviewer spawned or named for the PR. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
@@ -515,6 +517,17 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   replaced. A replacement's `READY` that folded before the successful handoff is kept as durable
   evidence and replayed through the same transition when the handoff lands, with the handoff's
   profile, repository and lead filling what the early fold could not yet know.
+- **A READY takes a gone implementer's PR over (#1586).** Without a handoff, the implementer binding
+  moves from O to N when N tells `READY` on the PR and all of this holds: N owns a task that O owned
+  directly before it, a release in between or not (`Task.before`); a person, a lead or the root gave
+  it to N, by its own `task.assigned` or by asking for the spawn the host's assignment answers (a
+  task N took itself is no proof); N wrote the READY after that assignment; O was gone when N wrote
+  it, retired or down for 10 minutes (`GONE_AFTER`); and N may be an implementer of the PR (no lead,
+  not its reviewer). Every time is the events' own, never a clock's, and the evidence may fold in any
+  order. The move is the handoff's: O stays an implementer of the same work, so its later `READY`
+  moves nothing and neither O nor N may approve. An O the log forgot (a day after its down) counts as
+  gone for a READY of that day; one the log never saw up does not. No event ties a task to a PR: an N
+  that was given one of O's tasks can take another of O's PRs by naming it in its own READY.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
@@ -844,11 +857,19 @@ note) when the hub is unreachable. `--force` goes before the text.
 
 `tell` refuses a `READY` that names no `<owner/repo>#<pr>` in its ref or text (`repo#12` lacks the
 owner): it would start no review and nobody would be told (#1268). The refusal gives the right form.
+So does it for a task of the sender's repository in place of the repository (`<project>/<issue>#<pr>`),
+and it refuses a repository GitHub does not know (#1611). The fold reads such a task in an older
+`READY` as the worker's own repository, from its spawn, so the record is the PR's and ends with it.
 It also refuses one that names an issue (#1215), and one whose text does not name the PR's head on
 GitHub, in full or by its first 7 or more digits; the refusal gives the head. The review starts at the
 text's last full sha, so `tell` adds the head at the end when the text names it short or names another
 commit after it (#1316). When `gh` cannot read the head, a text with a full sha goes out and one without
 is refused. `--force` lifts none of these.
+
+A worker's `READY` that does not move the PR, because another agent is its implementer, is sent all
+the same and exits 0; `tell` says so on stderr, with each proof that is missing for it to take the PR
+over and what brings it (#1586). A lead, the root, the PR's reviewer and the implementer itself get no
+such note, nor does anyone while the hub does not answer: the replica may lag.
 
 The host starts a review only at a commit the PR holds, read from GitHub just before the spawn or the
 handoff. At any other sha it starts none and tells the worker (its lead when the worker is not up)
@@ -1189,10 +1210,12 @@ reported in the last week runs the hub's own commit (`host.health.commit`).
 The agent's host moves its own record of the pane, its saved session, its incarnation counters
 and the tells it is ringing to the new id in place, then renames the herdr pane (on Orca the
 terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the pane id kept). On
-herdr its own workspace follows (#795): a workspace with only this pane, still labelled with the old
-name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
-keeping that suffix; a shared or hand-relabelled workspace keeps its label,
-and a missing one is skipped. A herdr rename, of the pane or of that workspace, that fails is tried
+herdr its own workspace follows (#795): a workspace with no other agent in it, still labelled with the
+old name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
+keeping that suffix. A pane at a shell does not make it shared (#1503). A shared or hand-relabelled
+workspace keeps its label, and a missing one is skipped. `agent-fleet rename` says when a label stays
+and why, read from herdr just before the write; from another host, or outside herdr, it gives the
+rule instead, as it cannot read that workspace. A herdr rename, of the pane or of that workspace, that fails is tried
 again 5 minutes later. A re-listing of a pane the hub holds under the new id
 keeps it (and its counters), even while herdr still says the old name. An inventory that read the
 hub before a rename does not take the old id down while the pane holds its session under the new
@@ -2263,7 +2286,10 @@ refuses, killing nothing, when any pid is:
   caller's when `/proc/locks` shows it holding the lock on a `replica.db` in the caller's own
   worktree or fleet scratch dir, or that of an agent it leads. The file is compared by device and
   inode, with no link on the way, one hard link, and outside every registered data dir and every
-  tree recorded for another agent inside that ground. A lock on a registered instance's database,
+  tree recorded for another agent inside that ground. The kernel hands `/proc/locks` out a page
+  at a time, so one read of it can miss a held lock (#1636): `kill` reads it five times, takes the
+  lock that proves the host only when two reads have it, and refuses on a line that any one of
+  them has. A lock on a registered instance's database,
   such a database that cannot be examined, a lock table that does not read, and a lock without a
   named holder refuse. So does a host whose data dir is directly in `/tmp`: nothing says whose it
   is. A real instance that somebody put into an agent's worktree or scratch dir without
@@ -3235,13 +3261,15 @@ which closes the pane, removes it too; and when its spawn fails.
 A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
 `.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
 disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The hold is
-renamed into place; when it cannot be written the retire refuses before any pane closes (#1482).
-An empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty
-hold only once every tree the agent's spawns name is gone. The retire
-that removes the tree stops what runs from the dir (#1440), then removes it; until then those
-processes are left with it; a new spawn under the name removes the hold first, so an
-older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
-the dir of an agent gone for good. Best effort — a pane that
+renamed into place; when it cannot be written the retire refuses before any pane closes (#1482). An
+empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty hold
+only once every tree the agent's spawns name is gone. The retire that removes the tree stops what runs
+from the dir (#1440), then removes it; until then those processes are left with it; a new spawn under
+the name removes the hold first, so an older retire no longer touches it. A renamed agent's dir keeps
+the name of its spawn (#711), so the hold, this removal and the floor's pass each look at the agent's
+name and at the free names it was renamed from, while the alias lasts (#1627). The host reads those
+names again directly before the hold, and refuses the retire when it cannot. Once the tree is gone by
+another way, the floor's pass takes the dir of an agent gone for good. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
 host, in a worktree with a `Cargo.toml`, when no config cargo reads sets `split-debuginfo` (the
 worktree's `Cargo.toml`, each `.cargo/config(.toml)` from the worktree up to `/`, and
@@ -3603,6 +3631,33 @@ hub's state cannot report itself: run `doctor` by the installed binary's full pa
 the CLI writes it as `host:<this machine>`, but that is a schema rule, **not access control**:
 the hub has one shared token and an actor names itself, so anyone holding the token can still
 write it, as any other event. Treat the token as the right to restart the fleet.
+
+### Scratch hosts
+
+A **scratch host** is an `agent-fleet host` whose data dir is disposable (#1559): canonical,
+it lies inside `/tmp`, `/var/tmp`, `/var/folders` or the fleet's per-agent scratch base (of the
+process's `HOME` or of the user's own). `$TMPDIR` is not read, and a path that does not resolve
+is not disposable. No flag declares it. A data dir inside a worktree is not detected. This is
+not the rule `kill` uses for a test daemon, which asks whose a process is (#1589): there a
+bare temp root does not count and a worktree does.
+
+It says so in one line at start, and then:
+
+- **Multiplexer.** It does not start on one it was not given: herdr only with `--herdr-socket`
+  (not `HERDR_SOCKET_PATH`), tmux only with a `TMUX_TMPDIR` that is a disposable directory of
+  its own, T3Code only with a disposable config dir, Orca never.
+- **Repositories.** It connects only checkouts that are disposable too, so spawn, retire,
+  merge, review, chores and tree locks reach no other.
+- **Does not run:** the disk sweep (timed, on low disk, or asked: `sweep` is answered
+  `scratch host: nothing swept`), with its low-disk pass, `[sweep] clean` and stopping of
+  leaked processes; self-update (`update` is answered as failed); the stopping of orphans and
+  of what a retired agent left; the release of a dead `[[locks]]` holder; quota probes;
+  coordinator rotation; the close of orphan PRs.
+- **Agents' scratch folders** are inside its data dir, so a spawn or retire reaches no live
+  agent's folder.
+
+Its other loops write to its own hub and data dir or act on its own panes. A spawn in one of
+its repositories also writes what the agent program keeps in `HOME` (folder trust).
 
 **Automatic trigger.** Every 5 minutes a host fetches `origin/main` of its clone. When the commit
 its binary was built from is an ancestor of `origin/main`, not equal to it, and the difference

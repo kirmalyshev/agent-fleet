@@ -15,6 +15,8 @@ const CAPS: Record<string, [string, string]> = {
   escape: ['Esc', 'Escape'],
   up: ['↑', 'Up'],
   down: ['↓', 'Down'],
+  alt: isMac ? ['⌥', 'Option'] : ['Alt', 'Alt'],
+  backquote: ['`', 'Backquote'],
 };
 const capOf = (key: string): [string, string] => CAPS[key] ?? [key.toUpperCase(), key.toUpperCase()];
 

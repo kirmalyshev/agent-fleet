@@ -326,6 +326,16 @@ impl State {
         self.renamed.get(id)
     }
 
+    /// The names `agent`'s scratch dir can be under: its own, then each one a rename replaced
+    /// with it, since the dir keeps the name of the spawn (#711, #1627). A name something holds
+    /// again lost its alias: that dir is the new holder's.
+    pub fn scratch_names<'a>(&'a self, agent: &'a str) -> impl Iterator<Item = &'a str> {
+        let olds = self.renamed.iter().filter(move |(old, now)| {
+            now.as_str() == agent && !self.agents.contains_key(old.as_str())
+        });
+        std::iter::once(agent).chain(olds.map(|(old, _)| old.as_str()))
+    }
+
     /// Why a rename `e` would split the replicas: a host that reported in the week before it
     /// has not said it follows renames, so it would fold the rename the old way (`must`: a host
     /// that has to have said so, whenever it last reported), or no host has said so at all. The
@@ -1455,6 +1465,19 @@ mod tests {
             "task:p/x",
             "no alias, no rewrite"
         );
+    }
+
+    /// #1627: an agent's scratch can be under a name it was renamed from, unless that name is
+    /// held again.
+    #[test]
+    fn scratch_names_are_the_agents_own_and_its_free_old_ones() {
+        let mut s = State::default();
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        s.renamed.insert(old.into(), new.into());
+        s.renamed.insert("agent:h/s/x".into(), "agent:h/s/y".into());
+        assert_eq!(s.scratch_names(new).collect::<Vec<_>>(), [new, old]);
+        s.agents.insert_away(old.into(), Utc::now());
+        assert_eq!(s.scratch_names(new).count(), 2, "away holds no name");
     }
 
     #[test]

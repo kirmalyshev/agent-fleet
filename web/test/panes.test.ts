@@ -50,8 +50,8 @@ test('a frame is read, and a gone pane stays said after its socket closes', () =
 });
 
 test('the font shrinks to fit a wide pane, between the smallest and the largest', () => {
-  assert.equal(fontFor({width: 610, height: 2000}, 100, 40), 10);
-  assert.equal(fontFor({width: 100, height: 100}, 200, 50), 6);
+  assert.equal(fontFor({width: 793, height: 2000}, 100, 40), 13);
+  assert.equal(fontFor({width: 100, height: 100}, 200, 50), 12);
   assert.equal(fontFor({width: 4000, height: 4000}, 80, 24), 15);
 });
 

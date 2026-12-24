@@ -385,7 +385,9 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
-A host started by hand stays down after an update. The hub follows a replaced binary by itself
+A host started by hand stays down after an update.
+(A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
+[scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
 (same pid), so it needs a supervisor only to start at login and to recover from a crash. The new hub
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.
@@ -812,15 +814,37 @@ task or a question by name, switches light and dark, and signs out. `G` then a l
 `C` is Start new, `/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
 question, card or row, and `Enter` opens it. No key answers or approves on its own, and
 while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
-terminal.
+terminal. **Talk** has a few chords of its own, below.
 
-The board's **Panes** tab (#1397) shows the root coordinator's and the domain leads' panes as
-real terminals: give the coordinator a task there and it spreads it across the leads. One pane at
-a time has the whole width; the others are a row to pick from, with each agent's name and state.
-Click the terminal to type into it.
+The board's **Talk** tab (#1397, #1465) shows the root coordinator's and the domain leads' panes
+as real terminals: give the coordinator a task there and it spreads it across the leads. The
+agents are a list on the left, one large pane on the right, and the board's own menu folds to
+icons. Click the terminal to type into it.
+
+A row has a state mark, the name, how long ago this browser saw it change, and its open question,
+or its domain and host. Unread (bold, a blue dot) is a change since this browser last showed that
+agent. The coordinator is first, then who needs you, unread done, working and the rest; rows keep
+their places while the pointer or focus is in the list. A question that agent asked is under its
+terminal, the Inbox's own card with its Undo.
+
+| Keys | Does |
+|---|---|
+| Alt+1…9 | Agent by row |
+| Alt+J | Next agent that waits for you |
+| Alt+Backquote | Back to the previous agent |
+| ⌘+K (Ctrl+K off a Mac) | The command menu: an agent's name and Enter open it here |
+| Alt+T | Focus the terminal |
+| Alt+/ | Show every key |
+
+With the focus in the terminal these chords are still the board's; every other one, `?`, `J` and
+`/` included, reaches the pane.
+
+In the light theme the terminal is light: the colours programs send are rewritten for a light
+background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 
 It works on herdr and on tmux (`mux = "tmux"`). Opening the view resizes nothing and takes
-nothing over. A wide pane gets a small font. **Fit to this screen**, off until you press it, gives
+nothing over. A wide pane gets a smaller font, down to 12 px; past that the view scrolls.
+**Fit to this screen**, off until you press it, gives
 the pane the size that reads well here: **the pane has that size in its own terminal too** until
 you press `Release size`, pick another pane, leave the tab or lose the connection. It never takes
 over a pane another page or client holds.
@@ -837,8 +861,6 @@ To start the coordinator or a lead on tmux, spawn it: `agent-fleet spawn <owner/
 herdr pane only, and a claude you start in a tmux window by hand carries no fleet mark, so it is
 not shown.
 
-![The Panes tab: the coordinator's terminal over the whole width, the leads in a row above it](images/board-panes.png)
-
 What differs from the terminal:
 
 - Only panes on the hub's own machine. A lead on another host is listed with the reason and no
@@ -852,8 +874,9 @@ What differs from the terminal:
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
 
 On a touch screen a row of keys under the terminal sends what a phone keyboard lacks: Esc,
-Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
-buttons; a refusal and a lost connection still show.
+Ctrl+C, Tab and the arrows. On a phone the tab opens on the list, with what needs you and its
+answer buttons first; a row opens that agent on a screen of its own, and the hint beside the
+buttons is left out, though a refusal and a lost connection still show.
 
 The hub runs `herdr`, `tmux` or `orca` (`orca-ide` on Linux), so it must be on the hub's PATH
 (`AGENT_FLEET_HERDR` and `AGENT_FLEET_ORCA` name another) and run as the user who holds the
@@ -870,6 +893,9 @@ the label, the recommended one highlighted), and any pictures the asker attached
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
+A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
+own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
+from another machine the browser gives no clipboard, and the press selects the command instead.
 `Approve…` signs off on the exact question text, never an option. A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
@@ -894,7 +920,7 @@ Tree; with all their tasks done it says so. A day after it was read, with no wor
 it leaves the list. One not delivered in 10 minutes says so. With
 no coordinator up the prompt says so and keeps your text.
 
-On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Talk, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
 dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
 greys, the system font and larger controls.
@@ -1337,7 +1363,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
 | `merge` | Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub |
-| `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused |
+| `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused. One that does not move the PR, because another agent is its implementer, is sent with a note on stderr of what is missing |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |

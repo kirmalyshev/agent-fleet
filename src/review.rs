@@ -1408,7 +1408,8 @@ async fn held(
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
 /// problem to one log line.
 /// Whether GitHub calls `<repo>#<pr>` open now, through `check`; one answer is kept (open
-/// 1 min, not open 1 h) in `open_checks`. Not open or not known: false, logged once (#610).
+/// 1 min, not open 1 h) in `open_checks`. Not open or not known: false, logged once (#610). A
+/// repository GitHub does not know is asked for again after an hour, not each tick (#1611).
 // ponytail: one gh call an hour per stale lifecycle PR per host; end such lifecycles if it adds up.
 async fn still_open<F, Fut>(
     (repo, pr): &(String, u64),
@@ -1430,29 +1431,33 @@ where
         };
         (now - *at < keep).then_some(*open)
     });
-    let open = match cached {
+    match cached {
         Some(open) => open,
         None => match check().await {
             Ok(open) => {
                 open_checks.insert(key, (open, now));
+                if !open {
+                    warn_once(
+                        warned,
+                        format!(
+                            "{repo}#{pr} is no longer open: no reviewer is owed for its durable READY"
+                        ),
+                    );
+                }
                 open
             }
             Err(e) => {
+                if crate::tick::no_such_repo(&format!("{e:#}")) {
+                    open_checks.insert(key, (false, now));
+                }
                 warn_once(
                     warned,
                     format!("{repo}#{pr} could not be checked open ({e:#}): no reviewer this tick"),
                 );
-                return false;
+                false
             }
         },
-    };
-    if !open {
-        warn_once(
-            warned,
-            format!("{repo}#{pr} is no longer open: no reviewer is owed for its durable READY"),
-        );
     }
-    open
 }
 
 /// Logs `msg` once per host process; true the first time.
@@ -2599,6 +2604,18 @@ mod tests {
             "an unknown answer tells nobody this tick"
         );
         assert!(!checks.contains_key(&other), "a failed check is not cached");
+        // #1611: no such repository is an answer. It is kept for the hour, then asked again.
+        let gone = ("r/1541".to_string(), 12);
+        let unknown = "gh pr view 12 -R r/1541: GraphQL: Could not resolve to a Repository with the name 'r/1541'. (repository)";
+        calls.set(0);
+        for (hours, asked) in [(0, 1), (0, 1), (2, 2)] {
+            let at = now + Duration::hours(hours);
+            let answer = || ask(Err(anyhow::anyhow!(unknown)));
+            assert!(!still_open(&gone, &mut checks, &mut warned, at, answer).await);
+            assert_eq!(calls.get(), asked);
+        }
+        let said: Vec<_> = warned.iter().filter(|m| m.contains("r/1541")).collect();
+        assert_eq!(said.len(), 1, "said once, and not that it closed: {said:?}");
     }
 
     /// #713: no recorded tree to borrow (unanswered, failed, or in place in the host's own

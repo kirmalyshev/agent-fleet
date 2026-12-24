@@ -367,6 +367,15 @@ pub(crate) enum Cmd {
         // The example is as `ask` takes it: its last line stands right under the list.
         #[allow(clippy::doc_lazy_continuation)]
         context: Option<String>,
+        /// A command for the operator to run goes here, never into the question, which says what
+        /// it does in plain words; repeatable. The card shows each in its own block with a Copy
+        /// button. One line, at most 1000 characters, no invisible characters. It is written
+        /// into the context as `$ <machine>: <command>`.
+        #[arg(long = "run", value_name = "COMMAND", allow_hyphen_values = true)]
+        run: Vec<String>,
+        /// The machine the `--run` commands are for [default: this one].
+        #[arg(long, value_name = "MACHINE", requires = "run")]
+        run_on: Option<String>,
         /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask
         /// is then sent, never spooled: its pictures go up right after it.
         #[arg(long = "image", value_name = "FILE")]
@@ -654,6 +663,8 @@ pub(crate) enum Cmd {
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
     /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text,
     /// and the PR's head sha in the text.
+    /// One that does not move the PR, as another agent is its implementer, is sent with a note
+    /// on stderr of what is missing.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.

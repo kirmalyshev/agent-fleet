@@ -135,6 +135,8 @@ at once. A repeated question whose card is still open needs no second card.
 
 Use one decisions surface: `agent-fleet ask <task> "<question>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
+A command for the operator goes into `--run "<command>"` (repeatable), never into the question;
+the question says what it does in plain words.
 In `--context`, write one item per line with `- `, the link inside its item, and the consequence on
 a last line of its own; a line over 280 characters (links not counted) or with two links is refused:
 

@@ -1296,7 +1296,6 @@ impl Host {
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, claim.decide) {
             crate::retire::Ready::Refused(why) => {
-                let why = Keep::refused(why);
                 self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
                 return;
@@ -1408,13 +1407,12 @@ impl Host {
                 );
             }
             Ok((crate::retire::Outcome::Refused(why), _)) => {
-                let why = Keep::refused(why);
                 self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
             }
             Ok((crate::retire::Outcome::Kept | crate::retire::Outcome::Gone, _)) => {}
             Err(e) => {
-                let why = Keep::refused(format!("{e:#}"));
+                let why = Keep::of_error(&e);
                 self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
             }
@@ -3102,7 +3100,7 @@ mod tests {
                 (
                     "/w/db".into(),
                     0,
-                    Keep::refused(
+                    Keep::hook_said(
                         "unproven: unreadable /w/db/data (owner uid 999): Permission denied",
                     ),
                 ),
@@ -3163,7 +3161,7 @@ mod tests {
                     crate::sweep::KEPT_TELL_FLOOR + 1,
                     Keep::work("dirty"),
                 ),
-                ("/w/db".into(), 0, Keep::refused(unreadable)),
+                ("/w/db".into(), 0, Keep::hook_said(unreadable)),
             ],
             ..Default::default()
         };
@@ -3307,7 +3305,7 @@ mod tests {
             .map(|(wt, ws, _)| json!({ "path": wt, "label": "repo", "open_workspace_id": ws }))
             .into();
         *fake.workspaces.lock().unwrap() = windows
-            .map(|(_, ws, label)| (ws.to_string(), (label.to_string(), 1)))
+            .map(|(_, ws, label)| (ws.to_string(), label.to_string()))
             .into();
         let made: Vec<(PathBuf, String)> = [
             (&wt1, co1),

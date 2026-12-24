@@ -51,7 +51,7 @@ export function CommandMenu({
   const {isMobile} = useAppShellMobile();
   const source = useMemo(() => ({search: (query: string) => search(all, query).map(item), bootstrap: () => first(all).map(item)}), [all]);
   const iconOf = ({go}: Command) =>
-    go.kind === 'tab' ? icons[go.tab].icon : go.kind === 'agent' ? Bot : go.kind === 'task' ? ListChecks : go.kind === 'question' ? MessageCircleQuestion : go.kind === 'theme' ? Moon : LogOut;
+    go.kind === 'tab' ? icons[go.tab].icon : go.kind === 'agent' || go.kind === 'talk' ? Bot : go.kind === 'task' ? ListChecks : go.kind === 'question' ? MessageCircleQuestion : go.kind === 'theme' ? Moon : LogOut;
   const render = ({auxiliaryData: {command}}: Item) => (
     <HStack gap={3} vAlign="center" width="100%">
       <Icon icon={iconOf(command)} size="sm" color="secondary" />

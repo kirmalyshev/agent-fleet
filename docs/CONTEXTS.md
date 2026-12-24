@@ -13,7 +13,7 @@ the others ask it and do not write it again. The file list is the
 | Spawns and handoffs | a request and its one answer, the trees it names | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next` |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
 | Processes | what may be stopped | `proof.rs` |
-| Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only what a retire refused is classed by its text (`Keep::refused`) | `sweep::Keep`, `sweep::select_told` |
+| Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only the words of a repository's own `retire` script are classed by their text (`Keep::hook_said`) | `sweep::Keep`, `sweep::select_told` |
 
 ## One word, several meanings
 
@@ -25,7 +25,7 @@ Name the meaning when the context does not.
 | session | the multiplexer's session, in an agent id; one `agent.up` (`Agent.session`); the program's own conversation (`context_session`) |
 | claim | a spawn that holds a tree until its agent is up; a `tree.claim` event, which proves nothing; a retire's hold on the tree it removes; taking a task |
 | keep | a tree or file the sweep leaves, and why (`sweep::Keep`); a person's `keep` file or directory; `agent-fleet keep`, which spares a process |
-| scratch host | for `kill`, a host whose database is in the caller's own worktree or fleet scratch dir (`kill::own_hidden_host`): it says whose the host is, so `/tmp` does not count. Not the same as a host whose data dir is disposable space, where `/tmp` counts and a worktree does not (#1559) |
+| scratch host | for `kill`, a host whose database is in the caller's own worktree or fleet scratch dir (`kill::own_hidden_host`): it says whose the host is, so `/tmp` does not count. Not the same as a host whose data dir is disposable space, where `/tmp` counts and a worktree does not (`scratch_host::disposable`, #1559) |
 | hold, holder | a lead's CHANGES; who has a lock; an agent, or a process, in a tree |
 | knows an agent | `State::knows_agent` is false while the agent boots; `worktree::knows` is true |
 | implementer, author | the implementer is the worker whose READY bound the PR; a PR a lead wrote has an author and no implementer |

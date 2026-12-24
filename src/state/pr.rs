@@ -13,6 +13,46 @@ pub struct PrObserved {
     pub at: DateTime<Utc>,
 }
 
+/// What keeps a worker's READY from taking a PR over from its implementer.
+#[derive(Debug, Clone, PartialEq)]
+enum TakeoverGap {
+    /// It owns no task the implementer had directly before it.
+    NoTask,
+    /// It took that task itself.
+    NotGiven(String),
+    /// It told READY before it was given that task.
+    BeforeAssignment(String),
+    Up,
+    DownSince(DateTime<Utc>),
+    /// The log never saw it up, so nothing shows that it ended.
+    Unseen,
+}
+
+impl TakeoverGap {
+    fn say(&self, old: &str, new: &str, at: DateTime<Utc>) -> String {
+        const WHO: &str = "a lead, the coordinator or the operator";
+        let add = |task: &str| format!("`agent-fleet task add {task} --to {new}`");
+        match self {
+            Self::NoTask => format!(
+                "you own no task that {old} had directly before you; {WHO} gives it to you ({})",
+                add("<task>")
+            ),
+            Self::NotGiven(task) => format!(
+                "you took {task} yourself; you release it (`agent-fleet task rm {task} --release`) and {WHO} gives it to you ({})",
+                add(task)
+            ),
+            Self::BeforeAssignment(task) => format!("a READY written after you were given {task}"),
+            Self::Up => format!("{old} is not gone: it is up or starting"),
+            Self::Unseen => format!("nothing in the log shows that {old} ended"),
+            Self::DownSince(since) => format!(
+                "{old} is down for {} min only, and counts as gone after {}",
+                (at - *since).num_minutes().max(0),
+                GONE_AFTER.num_minutes()
+            ),
+        }
+    }
+}
+
 impl State {
     /// The agent that reported `READY` for `<repo>#<pr>`: its implementer — a plain worker,
     /// never a lead, a root or the PR's reviewer. The PR lifecycle binds the first candidate's
@@ -210,6 +250,160 @@ impl State {
             }
         });
         !self.lead_or_root(id) && !lifecycle_reviewer && self.reviewer_of(repo, pr, id).is_none()
+    }
+
+    /// Whether `id`'s READY on `<repo>#<pr>` can only mean that it did the work: it may bind as
+    /// the implementer, and nobody named it the reviewer.
+    fn tells_own_ready(&self, repo: &str, pr: u64, id: &str) -> bool {
+        self.implementer_candidate(repo, pr, id)
+            && !self.open_pr(repo, pr).is_some_and(|open| {
+                let named = open.named_reviewer.as_ref();
+                named.is_some_and(|n| n.reviewer == id)
+            })
+    }
+
+    /// The move of `key` to a worker whose READY took it over, when there is one.
+    fn takeover(&self, key: &str, now: DateTime<Utc>) -> Option<crate::pr_lifecycle::PrEvent> {
+        let (repo, pr) = key.rsplit_once('#')?;
+        let pr = pr.parse().ok()?;
+        let open = self.open_pr(repo, pr)?;
+        let old = open.implementer.as_deref()?;
+        let evidence = open
+            .ready_evidence
+            .iter()
+            .filter(|e| {
+                e.worker != old
+                    && e.sha.is_some()
+                    && e.implementer_candidate
+                    && !open.implementer_predecessors.contains(&e.worker)
+            })
+            .filter(|e| {
+                self.task_gap(old, &e.worker, e.at).is_none()
+                    && self.still_here(open, old, e.at, now).is_none()
+                    && self.tells_own_ready(repo, pr, &e.worker)
+            })
+            .max_by_key(|e| e.at)?;
+        let (profile, slug, lead) = self.ready_context(&evidence.worker);
+        Some(crate::pr_lifecycle::PrEvent::ImplementerReplaced {
+            old: old.to_string(),
+            new: evidence.worker.clone(),
+            profile,
+            repo: slug,
+            lead,
+            gone: self.gone_reviewers(repo, pr),
+        })
+    }
+
+    /// What is missing for a READY `new` wrote at `at` to carry on `old`'s work: it must have been
+    /// given a task `old` had directly before. Every time is an event's, here and in
+    /// `still_here`, so each replica answers the same.
+    fn task_gap(&self, old: &str, new: &str, at: DateTime<Utc>) -> Option<TakeoverGap> {
+        let mut nearest = Some(TakeoverGap::NoTask);
+        for (id, t) in &self.tasks {
+            let Some(before) = t.before.as_ref().filter(|b| b.agent == old) else {
+                continue;
+            };
+            if t.owner() != Some(new) {
+                continue;
+            }
+            if !before.given {
+                if nearest == Some(TakeoverGap::NoTask) {
+                    nearest = Some(TakeoverGap::NotGiven(id.clone()));
+                }
+            } else if t.assigned_at().is_none_or(|given| at < given) {
+                nearest = Some(TakeoverGap::BeforeAssignment(id.clone()));
+            } else {
+                return None;
+            }
+        }
+        nearest
+    }
+
+    /// Why `old` does not count as gone at `at`: retired by then, or down for `GONE_AFTER`. `now`
+    /// is the time of the newest event. The down itself is read, not `life`'s end: that one may
+    /// be counted from the spawn once the log forgot the down.
+    fn still_here(
+        &self,
+        open: &crate::pr_lifecycle::OpenPr,
+        old: &str,
+        at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<TakeoverGap> {
+        use crate::presence::Life;
+        let life = self.life(old, now);
+        if let Life::Up | Life::Retiring | Life::Requested { .. } = life {
+            return Some(TakeoverGap::Up);
+        }
+        let away = self.agents.away_since(old);
+        if life == Life::Retired
+            && away.is_none_or(|since| since <= at)
+            && self
+                .retires
+                .values()
+                .any(|r| r.request.agent == old && r.removed() && r.since <= at)
+        {
+            return None;
+        }
+        // Started again after its READY, and not up yet.
+        let told = open.ready.as_ref().map(|r| r.at);
+        if life == Life::Unknown
+            && crate::state::find_spawn(self, old)
+                .is_some_and(|sp| told.is_none_or(|told| sp.since > told))
+        {
+            return Some(TakeoverGap::Up);
+        }
+        match away {
+            Some(since) => (at - since < GONE_AFTER).then_some(TakeoverGap::DownSince(since)),
+            // It was up once and its down is forgotten, so it went over `AWAY_KEPT` ago. That
+            // says something of a READY of today only, not of an older one kept as evidence.
+            None => (!self.up_in.contains_key(old)
+                || now - at > crate::presence::AWAY_KEPT - GONE_AFTER)
+                .then_some(TakeoverGap::Unseen),
+        }
+    }
+
+    /// What to tell `sender`, whose READY on `<repo>#<pr>` at `at` will not move it (#1586):
+    /// which proof is missing, and what brings it. `None` when it counts, and for whoever only
+    /// passes a READY on or reviews: a lead, the root, the PR's reviewer.
+    pub fn ready_note(
+        &self,
+        repo: &str,
+        pr: u64,
+        sender: &str,
+        at: DateTime<Utc>,
+    ) -> Option<String> {
+        let open = self.open_pr(repo, pr)?;
+        let old = open.implementer.as_deref().filter(|old| *old != sender)?;
+        if self.lead_or_root(sender) || !self.tells_own_ready(repo, pr, sender) {
+            return None;
+        }
+        // Its handoff may still fold, and then its READY counts.
+        let handed = crate::state::find_spawn(self, sender)
+            .is_some_and(|sp| sp.request.replaces.as_deref() == Some(old));
+        if handed {
+            return None;
+        }
+        let key = Self::verdict_key(repo, pr);
+        let head =
+            format!("the READY went out, but it does not move {key}: its implementer is {old}");
+        if open.implementer_predecessors.iter().any(|p| p == sender) {
+            return Some(format!("{head}, which took the PR over from you"));
+        }
+        let gaps: Vec<String> = [
+            self.task_gap(old, sender, at),
+            self.still_here(open, old, at, at),
+        ]
+        .iter()
+        .flatten()
+        .map(|gap| gap.say(old, sender, at))
+        .collect();
+        if gaps.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{head}. For you to take it over, this is missing: {}. Then tell READY again",
+            gaps.join("; ")
+        ))
     }
 
     /// The lifecycle's exact reviewer fact at `sha`, for a refusal: the reviewer it names,
@@ -493,6 +687,10 @@ impl State {
                 if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY") =>
             {
                 if let Some((slug, pr)) = crate::state::pr_of(&d.reference, &d.text) {
+                    // #1611: a task in place of the repository is the writer's own repository. A
+                    // record under the task's name could never be found on GitHub, nor closed.
+                    let own = self.ready_context(&e.actor.id).1;
+                    let slug = own.filter(|own| names_a_task(&slug, own)).unwrap_or(slug);
                     let key = Self::verdict_key(&slug, pr);
                     // A replaced worker's READY may fold after its successful handoff. It is
                     // evidence for the replacement now accountable for the same work only when
@@ -895,6 +1093,25 @@ impl State {
                 }
             }
         }
+        // A READY of the agent that was given a gone implementer's task takes the PR over (#1586).
+        // Its proof is several events too, in any order, so each of them asks again.
+        if matches!(
+            k,
+            Known::TaskAssigned(_) | Known::AgentDown(_) | Known::RetireResult(_)
+        ) || matches!(k, Known::MsgSent(d) if d.kind.eq_ignore_ascii_case("READY"))
+        {
+            for key in self.open_pr_keys() {
+                // Each move leaves one more predecessor, and none of them comes back.
+                while let Some(event) = self.takeover(&key, e.ts) {
+                    let before = &self.prs[&key];
+                    let after = crate::pr_lifecycle::next(&key, before, &event);
+                    if after == *before {
+                        break;
+                    }
+                    self.prs.insert(key.clone(), after);
+                }
+            }
+        }
         // A handoff's evidence is several events (spawn, result, sometimes the replaced worker's
         // READY) whose log order need not be causal. Once enough of it is present, move each
         // implementer through the same transition table, repeating for a handoff chain. The table
@@ -952,8 +1169,8 @@ impl State {
                         continue;
                     };
                     let (profile, repo, lead) = (
-                        spawn.request.profile.clone(),
-                        spawn.request.repo.clone(),
+                        Some(spawn.request.profile.clone()),
+                        Some(spawn.request.repo.clone()),
                         self.roles
                             .get(new)
                             .and_then(|r| r.lead.clone())
@@ -1216,6 +1433,13 @@ pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
             (part(owner) && part(repo)).then_some(())?;
             Some((slug.to_string(), n.parse().ok()?))
         })
+}
+
+/// Whether `slug`, read as `<owner>/<repo>`, is a task of `repo` with its `task:` left out:
+/// `<project>/<issue>` (#1611).
+pub(crate) fn names_a_task(slug: &str, repo: &str) -> bool {
+    crate::state::issue_of(&format!("task:{slug}"))
+        .is_some_and(|(project, _)| project.eq_ignore_ascii_case(crate::state::task_project(repo)))
 }
 
 /// The last word of `text` that is a full commit sha (40 hex digits), lowercased. A short sha
@@ -4977,5 +5201,363 @@ mod tests {
             "a late verdict resurrected the lifecycle"
         );
         assert_eq!(s.implementer_of("o/r", 7), None);
+    }
+
+    const OLD: &str = "agent:h/s/old";
+    const NEW: &str = "agent:h/s/new";
+    const LEAD: &str = "agent:h/s/lead";
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const T: &str = "task:r/1";
+
+    fn min(m: i64) -> DateTime<Utc> {
+        "2026-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + chrono::Duration::minutes(m)
+    }
+
+    /// `body` by `actor` at minute `m`, about the task `T`.
+    fn on(m: i64, actor: &str, body: Known) -> Event {
+        let mut e = from(actor, body).task(T);
+        if actor.starts_with("human:") {
+            e.actor.kind = ActorKind::Human;
+        }
+        e.ts = min(m);
+        e.into_event()
+    }
+
+    fn told(m: i64, who: &str, sha: &str) -> Event {
+        let mut e = ready_by(who, "o/r", 7, sha);
+        e.ts = min(m);
+        e
+    }
+
+    fn up(m: i64, who: &str) -> Event {
+        on(
+            m,
+            "host:h",
+            Known::AgentUp(AgentUp {
+                agent: who.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Working,
+                pane: Some(format!("w:{who}")),
+            }),
+        )
+    }
+
+    fn down(m: i64, who: &str) -> Event {
+        on(
+            m,
+            "host:h",
+            Known::AgentDown(AgentDown {
+                agent: who.into(),
+                reason: None,
+                session: None,
+            }),
+        )
+    }
+
+    fn assign(m: i64, by: &str, to: &str) -> Event {
+        let given = TaskAssigned {
+            agent: to.into(),
+            lead: None,
+            expect: None,
+        };
+        on(m, by, Known::TaskAssigned(given))
+    }
+
+    fn release(m: i64, by: &str) -> Event {
+        on(
+            m,
+            by,
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+    }
+
+    /// `old` owned the task, told READY and went down at minute 10; the lead released the task.
+    fn left_behind() -> Vec<Event> {
+        let mut lead = role(LEAD, Level::DomainLead);
+        lead.ts = min(0);
+        vec![
+            lead,
+            up(0, LEAD),
+            up(0, OLD),
+            assign(1, LEAD, OLD),
+            told(5, OLD, SHA_A),
+            down(10, OLD),
+            release(12, LEAD),
+            up(13, NEW),
+        ]
+    }
+
+    fn folded(more: &[Event]) -> State {
+        let mut all = left_behind();
+        all.extend_from_slice(more);
+        in_order(all)
+    }
+
+    /// Folds `events` with ids in their order: a presence refuses an older session's id.
+    fn in_order(mut events: Vec<Event>) -> State {
+        for (i, e) in events.iter_mut().enumerate() {
+            e.id = format!("{i:026}");
+        }
+        State::fold(&events)
+    }
+
+    fn lifecycle(s: &State) -> (&str, &str) {
+        let open = s.open_pr("o/r", 7).unwrap();
+        let ready = open.ready.as_ref().unwrap();
+        (open.implementer.as_deref().unwrap(), &ready.sha)
+    }
+
+    /// #1586, the steps of the issue: the first READY comes before the assignment and does not
+    /// move the PR, the second one does.
+    #[test]
+    fn a_ready_takes_a_gone_implementers_pr_over_once_its_task_was_given() {
+        let first = told(30, NEW, SHA_B);
+        let s = folded(std::slice::from_ref(&first));
+        assert_eq!(lifecycle(&s), (OLD, SHA_A));
+        let s = folded(&[first.clone(), assign(31, LEAD, NEW)]);
+        assert_eq!(lifecycle(&s), (OLD, SHA_A), "it was written before");
+        let s = folded(&[first, assign(31, LEAD, NEW), told(32, NEW, SHA_B)]);
+        assert_eq!(lifecycle(&s), (NEW, SHA_B));
+        let open = s.open_pr("o/r", 7).unwrap();
+        assert_eq!(open.implementer_predecessors, [OLD]);
+        assert!(
+            matches!(&open.review, crate::pr_lifecycle::ReviewState::Due { sha, worker, .. }
+                if sha == SHA_B && worker == NEW),
+            "{:?}",
+            open.review
+        );
+        for writer in [NEW, OLD] {
+            let mut v = ready_verdict(SHA_B);
+            (v.repo, v.pr) = ("o/r".into(), 7);
+            assert!(s.verdict_refused(writer, &v, min(40)).is_some(), "{writer}");
+        }
+    }
+
+    #[test]
+    fn a_takeover_folds_the_same_in_every_order() {
+        let (given, ready) = (assign(31, LEAD, NEW), told(32, NEW, SHA_B));
+        let moved = folded(&[given.clone(), ready.clone()]);
+        assert_eq!(lifecycle(&moved), (NEW, SHA_B));
+        let swapped = folded(&[ready.clone(), given.clone()]);
+        assert_eq!(swapped.prs, moved.prs);
+        // The down reaches the log last.
+        let mut late = left_behind();
+        let gone = late.remove(5);
+        late.extend([given, ready, gone]);
+        assert_eq!(lifecycle(&in_order(late)), (NEW, SHA_B));
+    }
+
+    #[test]
+    fn a_person_the_root_or_a_spawn_a_lead_asked_for_gives_the_task_too() {
+        let ready = || told(32, NEW, SHA_B);
+        let s = folded(&[assign(31, "human:board", NEW), ready()]);
+        assert_eq!(lifecycle(&s), (NEW, SHA_B), "a person");
+        for (by, moves) in [(LEAD, true), ("human:board", true), ("agent:h/s/dv", false)] {
+            let mut asked = spawn_req_ev(NEW, None);
+            asked.actor.id = by.into();
+            asked.ts = min(14);
+            let s = folded(&[asked, assign(31, "host:h", NEW), ready()]);
+            assert_eq!(lifecycle(&s).0, if moves { NEW } else { OLD }, "{by}");
+        }
+    }
+
+    /// The PR in the log that has a READY of two workers: both are up, and the second only
+    /// passes the first one's on.
+    #[test]
+    fn a_ready_passed_on_does_not_take_the_pr() {
+        let s = in_order(vec![
+            up(0, OLD),
+            up(0, NEW),
+            assign(1, OLD, OLD),
+            told(5, OLD, SHA_A),
+            told(6, NEW, SHA_A),
+        ]);
+        assert_eq!(lifecycle(&s), (OLD, SHA_A));
+        let note = s.ready_note("o/r", 7, NEW, min(6)).unwrap();
+        assert!(
+            note.contains("is not gone") && note.contains("you own no task"),
+            "{note}"
+        );
+    }
+
+    /// Each condition alone keeps the PR where it is, and the note names that one only.
+    #[test]
+    fn a_ready_without_the_whole_proof_moves_nothing_and_is_told_what_is_missing() {
+        let gaps = [
+            "you own no task",
+            "yourself",
+            "after you were given",
+            "is not gone",
+            "min only",
+        ];
+        let judge = |more: &[Event], at: i64, gap: &str| {
+            let mut all = more.to_vec();
+            all.push(told(at, NEW, SHA_B));
+            let s = folded(&all);
+            assert_eq!(lifecycle(&s), (OLD, SHA_A), "{gap}");
+            let note = s.ready_note("o/r", 7, NEW, min(at)).expect(gap);
+            for g in gaps {
+                assert_eq!(note.contains(g), g == gap, "{g}: {note}");
+            }
+        };
+        judge(&[], 30, "you own no task");
+        judge(&[assign(31, NEW, NEW)], 32, "yourself");
+        judge(&[assign(31, LEAD, NEW)], 30, "after you were given");
+        judge(&[assign(14, LEAD, NEW)], 19, "min only");
+        judge(&[assign(14, LEAD, NEW), up(25, OLD)], 32, "is not gone");
+        // The boundary: gone after ten minutes, not before.
+        let s = folded(&[assign(14, LEAD, NEW), told(20, NEW, SHA_B)]);
+        assert_eq!(lifecycle(&s), (NEW, SHA_B));
+        assert_eq!(
+            s.ready_note("o/r", 7, NEW, min(21)),
+            None,
+            "it is its own now"
+        );
+    }
+
+    /// A day after its down the log forgets an agent. A READY written then still counts; one
+    /// written while it was up does not become proof by that.
+    #[test]
+    fn a_forgotten_down_counts_for_a_ready_of_today_only() {
+        const DAY: i64 = 24 * 60;
+        let s = folded(&[assign(DAY + 60, LEAD, NEW), told(DAY + 61, NEW, SHA_B)]);
+        assert_eq!(s.agents.away_since(OLD), None);
+        assert_eq!(lifecycle(&s), (NEW, SHA_B));
+
+        let stale = |last: Event| {
+            folded(&[
+                up(13, OLD),
+                assign(14, LEAD, NEW),
+                told(20, NEW, SHA_B),
+                down(60, OLD),
+                last,
+            ])
+        };
+        let s = stale(down(60 + DAY + 1, "agent:h/s/other"));
+        assert_eq!(lifecycle(&s), (OLD, SHA_A), "it was up at that READY");
+        let s = stale(told(60 + DAY + 1, NEW, SHA_B));
+        assert_eq!(lifecycle(&s), (NEW, SHA_B));
+
+        // An implementer this hub never saw up: nothing shows that it ended.
+        let mut unseen = left_behind();
+        unseen.retain(|e| !matches!(&e.body, Body::Known(Known::AgentUp(d)) if d.agent == OLD));
+        unseen.extend([assign(31, LEAD, NEW), told(32, NEW, SHA_B)]);
+        let s = in_order(unseen);
+        assert_eq!(lifecycle(&s), (OLD, SHA_A));
+        let note = s.ready_note("o/r", 7, NEW, min(33)).unwrap();
+        assert!(note.contains("nothing in the log shows"), "{note}");
+    }
+
+    #[test]
+    fn a_retired_implementer_is_gone_at_once() {
+        let asked: RetireRequested =
+            serde_json::from_value(serde_json::json!({"agent": OLD, "host": "h"})).unwrap();
+        let ask = on(13, LEAD, Known::RetireRequested(asked));
+        let result = RetireResult::new(OLD.into(), RetireOutcome::Retired, "gone".into());
+        let mut s = in_order(left_behind());
+        s.apply(&ask);
+        let mut answer = on(14, "host:h", Known::RetireResult(result));
+        answer.re = Some(ask.id.clone());
+        s.apply(&answer);
+        s.apply(&assign(15, LEAD, NEW));
+        // Four minutes after its down.
+        s.apply(&told(16, NEW, SHA_B));
+        assert_eq!(lifecycle(&s), (NEW, SHA_B));
+    }
+
+    /// What the note says to do about a task the agent took itself works.
+    #[test]
+    fn a_task_taken_and_then_given_counts() {
+        let own = [assign(20, NEW, NEW), told(30, NEW, SHA_B)];
+        assert_eq!(lifecycle(&folded(&own)), (OLD, SHA_A));
+        let mut fixed = own.to_vec();
+        fixed.extend([
+            release(31, NEW),
+            assign(32, LEAD, NEW),
+            told(33, NEW, SHA_B),
+        ]);
+        assert_eq!(lifecycle(&folded(&fixed)), (NEW, SHA_B));
+    }
+
+    #[test]
+    fn a_late_ready_of_the_old_implementer_moves_nothing() {
+        let moved = [assign(31, LEAD, NEW), told(32, NEW, SHA_B)];
+        for (m, what) in [(9, "written before it went"), (50, "after it came back")] {
+            let mut all = moved.to_vec();
+            if m == 50 {
+                all.push(up(49, OLD));
+            }
+            all.push(told(m, OLD, SHA_C));
+            let s = folded(&all);
+            assert_eq!(lifecycle(&s), (NEW, SHA_B), "{what}");
+            let note = s.ready_note("o/r", 7, OLD, min(51)).unwrap();
+            assert!(note.contains("took the PR over from you"), "{note}");
+        }
+    }
+
+    #[test]
+    fn who_only_passes_on_or_reviews_gets_no_note_and_takes_nothing() {
+        let s = folded(&[]);
+        assert_eq!(s.ready_note("o/r", 7, LEAD, min(30)), None, "a lead");
+        assert_eq!(s.ready_note("o/r", 7, OLD, min(30)), None, "its own");
+        assert_eq!(
+            s.ready_note("o/r", 8, NEW, min(30)),
+            None,
+            "nobody's PR yet"
+        );
+        let named = Known::ReviewerNamed(ReviewerNamed {
+            repo: "o/r".into(),
+            pr: 7,
+            reviewer: NEW.into(),
+        });
+        let s = folded(&[
+            on(20, LEAD, named),
+            assign(31, LEAD, NEW),
+            told(32, NEW, SHA_B),
+        ]);
+        assert_eq!(
+            lifecycle(&s),
+            (OLD, SHA_A),
+            "the named reviewer's READY is its word on it"
+        );
+        assert_eq!(s.ready_note("o/r", 7, NEW, min(33)), None);
+    }
+
+    /// A state written before `Task.before` loads, and what it folds next is right.
+    #[test]
+    fn a_state_from_before_the_field_loads_and_folds_on() {
+        let mut v = serde_json::to_value(folded(&[])).unwrap();
+        v["tasks"][T].as_object_mut().unwrap().remove("before");
+        let mut s: State = serde_json::from_value(v).unwrap();
+        assert_eq!(s.tasks[T].before, None);
+        s.apply(&assign(31, LEAD, NEW));
+        s.apply(&told(32, NEW, SHA_B));
+        assert_eq!(lifecycle(&s), (NEW, SHA_B));
+        let again: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(again.tasks[T].before, s.tasks[T].before);
+    }
+
+    /// #1611: an old READY named `<project>/<issue>#<pr>`. Its record is the PR's own, so the
+    /// observation that the PR ended closes it.
+    #[test]
+    fn a_ready_that_names_a_task_for_the_repository_opens_the_workers_own_pr() {
+        const DV: &str = "agent:h/s/dv-7";
+        let told = |slug: &str| ready_by(DV, slug, 7, SHA_A);
+        let mut s = State::fold(&[prior_spawn_req_ev(DV), told("r/1541")]);
+        assert_eq!(s.prs.keys().collect::<Vec<_>>(), ["o/r#7"]);
+        assert_eq!(s.implementer_of("o/r", 7), Some(DV));
+        let mut merged = pr_state_at(7, PrPhase::Merged, 60);
+        merged.ts += chrono::Duration::minutes(1);
+        s.apply(&merged);
+        assert!(s.open_pr("o/r", 7).is_none(), "{:?}", s.prs);
+        // Another repository stays what the READY says, and so does a task of an unknown worker.
+        for (slug, spawned) in [("other/1541", true), ("r/lib", true), ("r/1541", false)] {
+            let log = [prior_spawn_req_ev(DV), told(slug)];
+            let s = State::fold(&log[usize::from(!spawned)..]);
+            assert_eq!(s.prs.keys().collect::<Vec<_>>(), [&format!("{slug}#7")]);
+        }
     }
 }
