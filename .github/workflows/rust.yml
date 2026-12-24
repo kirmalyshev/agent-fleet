@@ -1,6 +1,6 @@
 name: Rust
 
-# Measurement only (#1563), never merged: the test job as it is, against its two halves.
+# Measurement only (#1563), never merged: the parallel front end, and two machines with half the tests each.
 
 on:
   pull_request:
@@ -28,19 +28,36 @@ permissions:
 
 jobs:
   measure:
-    name: measure (${{ matrix.part }}, ${{ matrix.change }}, ${{ matrix.run }})
+    name: m (${{ matrix.part }}, f${{ matrix.front }}, ${{ matrix.change }}, ${{ matrix.run }})
     strategy:
       fail-fast: false
-      max-parallel: 9
+      # Leaves runners for the pull requests of others.
+      max-parallel: 8
       matrix:
-        part: [both, crate, outside]
-        change: [none, state, leaf]
+        part: [today, halfA, halfB]
+        front: [1, 4]
+        change: [none, leaf, wide]
         run: [1, 2, 3]
+        include:
+        - { part: today, front: 1, change: real, run: 1 }
+        - { part: today, front: 1, change: real, run: 2 }
+        - { part: today, front: 1, change: real, run: 3 }
+        - { part: today, front: 2, change: real, run: 1 }
+        - { part: today, front: 2, change: real, run: 2 }
+        - { part: today, front: 2, change: real, run: 3 }
+        - { part: today, front: 4, change: real, run: 1 }
+        - { part: today, front: 4, change: real, run: 2 }
+        - { part: today, front: 4, change: real, run: 3 }
+        - { part: today, front: 2, change: wide, run: 1 }
+        - { part: today, front: 2, change: wide, run: 2 }
+        - { part: today, front: 2, change: wide, run: 3 }
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+      with:
+        fetch-depth: 0
     - name: Rust toolchain
       timeout-minutes: 3
       run: rustup toolchain install
@@ -59,20 +76,48 @@ jobs:
       timeout-minutes: 1
       run: |
         case ${{ matrix.change }} in
-          state)
+          wide)
             sed -i 's|^    /// Id of the last event folded in.|    #[serde(default)]\n    pub ci_measure: u32,\n&|' src/state.rs
             sed -i 's|^            hosts: self.hosts.clone(),|            ci_measure: self.ci_measure,\n&|' src/state.rs ;;
           leaf) printf '\n#[allow(dead_code)]\nfn ci_measure() -> u32 {\n    1563\n}\n' >>src/top.rs ;;
+          # The source change of #1586 (625 lines), taken back out.
+          real) git diff 664dba5d^ 664dba5d -- src | git apply -R ;;
         esac
-        git diff --stat
+        git diff --stat | tail -1
+    - name: The front end's threads
+      if: matrix.front != 1
+      timeout-minutes: 1
+      run: |
+        # A wrapper, so that only our crate gets the flag: cargo's fingerprints stay, and with
+        # them the restored dependencies and incremental results.
+        cat >"$RUNNER_TEMP/wrap.sh" <<'W'
+        #!/bin/sh
+        rustc=$1; shift
+        case " $* " in *" --crate-name agent_fleet "*) echo "wrapped" >>"$RUNNER_TEMP/wrapped"; RUSTC_BOOTSTRAP=1 exec "$rustc" "$@" -Zthreads="$FRONT" ;; esac
+        exec "$rustc" "$@"
+        W
+        chmod +x "$RUNNER_TEMP/wrap.sh"
+        echo "RUSTC_WRAPPER=$RUNNER_TEMP/wrap.sh" >>"$GITHUB_ENV"
+        echo "FRONT=${{ matrix.front }}" >>"$GITHUB_ENV"
     - name: Run tests
       timeout-minutes: 20
       env:
         AGENT_FLEET_REQUIRE_TMUX: "1"
         RUST_TEST_THREADS: "32"
       run: |
+        half() {
+          cargo test -q --bins -- --list | sed -n 's/: test$//p' | awk -v h="$1" 'NR % 2 == h' >"$RUNNER_TEMP/half"
+          wc -l <"$RUNNER_TEMP/half"
+          cargo test --no-fail-fast --bins -- --exact $(cat "$RUNNER_TEMP/half")
+        }
         case ${{ matrix.part }} in
-          both) scripts/ci-test.sh ;;
-          crate) cargo test --no-fail-fast --bins ;;
-          outside) cargo test --no-fail-fast --test '*' ;;
+          today) scripts/ci-test.sh ;;
+          halfA)
+            cargo test --no-run
+            cargo test --no-fail-fast --test '*' >"$RUNNER_TEMP/others" 2>&1 &
+            others=$!
+            failed=0; half 1 || failed=1; wait "$others" || failed=1
+            cat "$RUNNER_TEMP/others"; exit $failed ;;
+          halfB) cargo test --bins --no-run; half 0 ;;
         esac
+        if [ -n "${RUSTC_WRAPPER:-}" ]; then echo "crate compiles with the flag: $(wc -l <"$RUNNER_TEMP/wrapped")"; fi
