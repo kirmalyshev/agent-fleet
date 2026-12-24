@@ -116,7 +116,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
-| `src/host_loops.rs` | What `agent-fleet host` runs: the host's own loops, and beside them those of `watch`, `spawn`, `update` and `tick`, which are built on the host. |
+| `src/host_loops.rs` | What `agent-fleet host` runs: the host's own loops, and beside them those built on the host: `watch`, `update`, `tick`, and `requests_loop`, which every 5 s lets each context serve what was asked of this host. |
 | `src/quiet.rs` | How long a finished agent's pane has stood still: the clock the `task.ended` retire asks. |
 | `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
 | `src/host/delivery.rs` | The host's tell delivery: the delivery loop and each tell's ring, the rings kept across a restart (`unseen-rings.json`), the pane mailbox and `hook mail`, retransmits (`MAX_RINGS`, `retransmit_after`), dead-letter ids, the doorbell text. |
@@ -185,7 +185,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/fleet_config.rs` | `fleet.toml`: its shape (`FleetConfig`, `Profile`, `Rule`), its validation, and which file a CLI or a host reads (`load_in`, `find_for`). A section's type lives here, not in the module that reads it. |
 | `src/fleet_config/machine.rs` | What only the machine's own `fleet.toml` sets: its sections (`[sweep]`, `[coordinator]`, `[doctor]`, `[repos]`, `mux`, …) and a reader for each. |
 | `src/fleet_config/project.rs` | What a project's `fleet.toml` sets for the work in it: `[slow]` and `[chores]`. |
-| `src/spawn.rs` | Briefs, the host's spawn executor and `spawn_loop`. |
+| `src/spawn.rs` | Briefs, and the host's spawn executor (`serve`, one pass over the requests). |
 | `src/spawn/pane.rs` | Driving a spawn's pane: shell input and ctrl-c, the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`), reading the screen. |
 | `src/spawn/programs.rs` | What spawn knows about each agent program: claude's readiness and folder trust, codex's start arguments, agy's log, the browser MCP filter, the blocking startup screens, a profile's quota account. The executor, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs` still choose per kind. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |

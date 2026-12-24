@@ -16,7 +16,6 @@ job merge
 kill mux
 kill scan
 merge red_main
-merge spawn
 merge update
 mux spawn
 mux stuck
@@ -27,12 +26,8 @@ queued state
 retire spawn
 retire sweep
 retire worktree
-review spawn
 rotate stuck
 setup spawn
-slow spawn
-spawn standing
-spawn stuck
 spawn sweep
 spawn transcripts
 state tell

@@ -19,11 +19,8 @@ use crate::agent_id::short;
 use crate::client::Refused;
 use crate::event::*;
 use crate::host::{Busy, Host};
-use crate::idle::{idle, still_waiting};
 use crate::mux::herdr_call;
-use crate::slow::slow;
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
-use crate::stuck::{handoffs, stuck};
 
 mod grok;
 mod pane;
@@ -3213,131 +3210,95 @@ fn select(
     (expired, todo, lost, retry)
 }
 
-/// Executes this host's `spawn.requested` events and hands off its stalling or out-of-quota
-/// agents. Polls the replica; `host.wake` stays for the doorbell loop alone.
-pub async fn spawn_loop(host: Arc<Host>) {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut warned: HashSet<String> = HashSet::new();
-    let mut stuck_seen = crate::stuck::Seen::default();
-    let mut agy_logs = crate::stuck::AgyLogs::default();
-    let mut devin_logs = crate::stuck::DevinLogs::default();
-    let mut retire_served = crate::retire::Served::load(&host.cfg.data_dir);
-    let mut sweep_seen: HashSet<String> = HashSet::new();
-    let mut adopt_seen: HashSet<String> = HashSet::new();
-    let mut rename_failed = std::collections::HashMap::new();
-    let mut successions_failed = std::collections::HashMap::new();
-    let mut merge_seen: HashSet<String> = HashSet::new();
-    let mut merge_terminal_seen: HashSet<String> = HashSet::new();
-    let mut review_warned: HashSet<String> = HashSet::new();
-    let mut review_open_checks = std::collections::BTreeMap::new();
-    let mut chores_seen = crate::chores::Seen::default();
-    let mut leads_seen = crate::standing::Seen::default();
-    let mut queued_seen = crate::queued::Seen::default();
-    // Names this process in every `spawn.started` it writes, so a restart can tell them apart.
-    let run = ulid::Ulid::new().to_string();
-    let booted = Utc::now();
-    let mut finished_lost = false;
-    loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        // A self-update restart is waiting for the work in flight: start none.
-        if host.is_draining() {
-            continue;
+/// What the host remembers between two passes of `serve`.
+pub(crate) struct Seen {
+    ids: HashSet<String>,
+    /// Names this process in every `spawn.started` it writes, so a restart can tell them apart.
+    run: String,
+    booted: DateTime<Utc>,
+    finished_lost: bool,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            ids: HashSet::new(),
+            run: ulid::Ulid::new().to_string(),
+            booted: Utc::now(),
+            finished_lost: false,
         }
-        let view = match host.view() {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("agent-fleet host: replica: {err}");
-                continue;
-            }
-        };
-        let (state, events) = (&view.state, &view.events);
-        if !finished_lost {
-            finished_lost = finish_lost(&host, booted).await;
-        }
-        seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
-        host.reject_rings
-            .lock()
-            .unwrap()
-            .retain(|id| state.spawns.contains_key(id));
-        let (expired, todo, lost, retry) = {
-            let mut rejects = host.rejects.lock().unwrap();
-            rejects.retain_spawns(state);
-            if let Ok(verdicts) = host.client.verdicts() {
-                for (id, why) in rejects.apply_verdicts(&verdicts) {
-                    eprintln!(
-                        "agent-fleet host: spawn {id}: the hub refused its spooled reject answer permanently: {why}"
-                    );
-                }
-            }
-            select(
-                state,
-                &host.cfg.host,
-                &host.cfg.session,
-                &run,
-                &mut seen,
-                &rejects,
-                Utc::now(),
-            )
-        };
-        for id in expired {
-            if let Some(sp) = state.spawns.get(&id) {
-                reject(&host, &id, sp, SPAWN_EXPIRED, state).await;
+    }
+}
+
+/// One pass over the `spawn.requested` events for this host: answers the ones that are over and
+/// starts the ones that are due.
+pub(crate) async fn serve(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut Seen) {
+    if !seen.finished_lost {
+        seen.finished_lost = finish_lost(host, seen.booted).await;
+    }
+    seen.ids
+        .retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
+    host.reject_rings
+        .lock()
+        .unwrap()
+        .retain(|id| state.spawns.contains_key(id));
+    let (expired, todo, lost, retry) = {
+        let mut rejects = host.rejects.lock().unwrap();
+        rejects.retain_spawns(state);
+        if let Ok(verdicts) = host.client.verdicts() {
+            for (id, why) in rejects.apply_verdicts(&verdicts) {
+                eprintln!(
+                    "agent-fleet host: spawn {id}: the hub refused its spooled reject answer permanently: {why}"
+                );
             }
         }
-        for id in adoptable(state, &host.cfg.host, &host.cfg.session, &run) {
-            if let Some(sp) = state.spawns.get(&id) {
-                adopt_started(&host, &id, sp, state, events).await;
-            }
+        select(
+            state,
+            &host.cfg.host,
+            &host.cfg.session,
+            &seen.run,
+            &mut seen.ids,
+            &rejects,
+            Utc::now(),
+        )
+    };
+    for id in expired {
+        if let Some(sp) = state.spawns.get(&id) {
+            reject(host, &id, sp, SPAWN_EXPIRED, state).await;
         }
-        for id in lost {
-            if let Some(sp) = state.spawns.get(&id) {
-                // First hand back what the cut-off attempt took, then answer for it: once the
-                // result stands nothing follows the spawn, and undo's proofs — not the
-                // answer — decide what is safe to remove. What was left is the answer's text.
-                let since = sp.start().map(|x| x.at);
-                let note = undo_cutoff(&host, &id, &sp.request, since, state).await;
-                let error = format!("host restarted{}", note.unwrap_or_default());
-                reject(&host, &id, sp, &error, state).await;
-            }
+    }
+    for id in adoptable(state, &host.cfg.host, &host.cfg.session, &seen.run) {
+        if let Some(sp) = state.spawns.get(&id) {
+            adopt_started(host, &id, sp, state, events).await;
         }
-        for id in retry {
-            let error = host.rejects.lock().unwrap().error(&id);
-            if let (Some(sp), Some(error)) = (state.spawns.get(&id), error) {
-                reject(&host, &id, sp, &error, state).await;
-            }
+    }
+    for id in lost {
+        if let Some(sp) = state.spawns.get(&id) {
+            // First hand back what the cut-off attempt took, then answer for it: once the
+            // result stands nothing follows the spawn, and undo's proofs — not the
+            // answer — decide what is safe to remove. What was left is the answer's text.
+            let since = sp.start().map(|x| x.at);
+            let note = undo_cutoff(host, &id, &sp.request, since, state).await;
+            let error = format!("host restarted{}", note.unwrap_or_default());
+            reject(host, &id, sp, &error, state).await;
         }
-        for (id, error) in silent_host_requests(state, &host.cfg.host, Utc::now()) {
-            let known = host.rejects.lock().unwrap().contains(&id);
-            if let (false, Some(sp)) = (known, state.spawns.get(&id)) {
-                reject(&host, &id, sp, &error, state).await;
-            }
+    }
+    for id in retry {
+        let error = host.rejects.lock().unwrap().error(&id);
+        if let (Some(sp), Some(error)) = (state.spawns.get(&id), error) {
+            reject(host, &id, sp, &error, state).await;
         }
-        for id in todo {
-            if let Some(sp) = state.spawns.get(&id) {
-                start_and_run(&host, &id, sp, state, &run, &mut seen).await;
-            }
+    }
+    for (id, error) in silent_host_requests(state, &host.cfg.host, Utc::now()) {
+        let known = host.rejects.lock().unwrap().contains(&id);
+        if let (false, Some(sp)) = (known, state.spawns.get(&id)) {
+            reject(host, &id, sp, &error, state).await;
         }
-        crate::retire::serve(&host, &mut retire_served).await;
-        host.restarts_serve().await;
-        crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
-        crate::adopt::serve(&host, events, &mut adopt_seen).await;
-        host.successions(state, &mut successions_failed).await;
-        host.renamed(state, &mut rename_failed).await;
-        crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
-        crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
-        crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
-        host.program_screens(state).await;
-        host.background_jobs(state).await;
-        handoffs(&host, state, events, &mut warned).await;
-        stuck(&host, state, events, &mut stuck_seen).await;
-        still_waiting(&host, state).await;
-        idle(&host, state).await;
-        slow(&host, state, events).await;
-        // A missing standing lead goes ahead of reviewers and the queue (#1265).
-        crate::standing::serve(&host, state, &mut leads_seen).await;
-        crate::review::serve(&host, state, &mut review_warned, &mut review_open_checks).await;
-        crate::chores::serve(&host, state, &mut chores_seen).await;
-        crate::queued::serve(&host, state, &mut queued_seen).await;
+    }
+    for id in todo {
+        if let Some(sp) = state.spawns.get(&id) {
+            start_and_run(host, &id, sp, state, &seen.run, &mut seen.ids).await;
+        }
     }
 }
 
