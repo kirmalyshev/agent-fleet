@@ -28,6 +28,8 @@ export type Board = {
   given?: {coordinator: string | null; sent: Given[]};
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
+  /** The coordinator or domain lead each other agent stands under (#1718). */
+  under?: Record<string, string>;
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
   task_window?: {total: number; shipped: number};
 };
@@ -57,13 +59,13 @@ export function taskState({phase, state}: Task): string | undefined {
 }
 
 /** The number beside each tab. A tab without one has nothing to count. */
-export function tabCounts({state: s, findings, inbox}: Board): Partial<Record<Tab, number>> {
+export function tabCounts({state: s, findings, inbox, under = {}}: Board): Partial<Record<Tab, number>> {
   const count = <T>(of: Record<string, T>, keep: (item: T) => unknown) => Object.values(of).filter(keep).length;
   return {
     inbox: (inbox ?? []).filter(item => !item.answer).length,
     kanban: kanbanCards(s as unknown as Fleet, Date.now()).filter(card => card.col !== 'done' && card.col !== 'owner').length,
     tree: new Set(Object.values(s.worktrees).map(w => `${w.state.host}:${w.state.repo}`)).size,
-    agents: Object.keys(s.agents).length,
+    agents: Object.keys(s.agents).filter(id => !under[id]).length,
     worktrees: Object.keys(s.worktrees).length,
     tasks: count(s.tasks, task => !TERMINAL.includes(taskState(task) ?? '')),
     resources: count(s.resources, resource => resource.holder),

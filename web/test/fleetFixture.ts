@@ -1,3 +1,4 @@
+import type {Disk} from '../src/freed.ts';
 import type {Fleet} from '../src/fleet.ts';
 import type {Flow, Rest, Stats} from '../src/rest.ts';
 
@@ -80,4 +81,23 @@ export const FLOW: Flow = {
     lead_min: {n: 12, p50: 34, p90: 180}, lead_kept_min: {n: 3, p50: 50}, fix_rounds: 5, idle_seat_s: 9000,
     waiting: [{pr: 431, state: 'ready', age_s: 4000, why: 'every reviewer seat of the plan is taken until the quota window resets'}],
   },
+};
+
+// Invented: a day's gigabytes by repository, and by what its record does not say.
+const FREED = [9, 0, 0, 0, 4, 0, 21, 38, 17, 92, 6, 29, 11, 24, 33, 12, 16].flatMap((gb, i) => {
+  const day = new Date(Date.now() - (16 - i) * 86_400_000).toISOString().slice(0, 10);
+  const cut = (repo: string | null, host: string, bytes: number, swept = false) =>
+    ({day, host, repo, swept, bytes, cleanups: Math.ceil(bytes / 3e9), largest: Math.min(bytes, 4e9)});
+  if (!gb) return [];
+  if (i === 14) return [cut('storefront', 'studio', 12e9), cut(null, 'studio', 21e9, true)];
+  return [
+    cut('storefront', 'studio', gb * 0.6e9), cut('payments', 'studio', gb * 0.3e9), cut('docs-site', 'mini', gb * 0.1e9),
+    ...(i % 5 === 1 ? [cut(null, 'mini', 4e9, true)] : []),
+  ];
+});
+const total = FREED.reduce((n, c) => n + c.bytes, 0);
+const cleanups = FREED.reduce((n, c) => n + c.cleanups, 0);
+export const DISK: Disk = {
+  since: new Date(Date.now() - 16 * 86_400_000).toISOString(),
+  total, high: 61e9, cleanups, per_cleanup: total / cleanups, days: 17, per_day: total / 17, cuts: FREED,
 };

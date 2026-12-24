@@ -10,7 +10,8 @@ import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ExtLink} from '../ExtLink.tsx';
-import {findingPlain, home} from '../findings.ts';
+import {findingPlain, home, matches} from '../findings.ts';
+import {setOpen, useKept} from '../inboxStore.ts';
 import type {Flag, TaskRef} from '../fleet.ts';
 import {webUrl} from '../inbox.ts';
 import {StateMark} from '../StateMark.tsx';
@@ -97,6 +98,18 @@ function Task({task}: {task: TaskRef}) {
       </Text>
       {(isTouch || !hasLink) && <Text type="supporting" color="secondary" wordBreak="break-word">{about}</Text>}
     </VStack>
+  );
+}
+
+/** The agents behind the lead a row names (#1718). A filter that finds one opens this while it holds. */
+export function Members({id, names, where}: {id: string; names: string[]; where?: string | null}) {
+  const {open, filter} = useKept();
+  if (!names.length) return null;
+  const key = `members:${id}`;
+  return (
+    <Collapsible isOpen={open[key] ?? (!!filter.trim() && matches(filter, ...names))} onOpenChange={next => setOpen(key, next)} trigger={<Text type="supporting" color="secondary">Details</Text>}>
+      <Text type="supporting" color="secondary" wordBreak="break-word">{[`${names.length > 1 ? 'agents' : 'agent'} ${names.join(', ')}`, where].filter(Boolean).join(' · ')}</Text>
+    </Collapsible>
   );
 }
 

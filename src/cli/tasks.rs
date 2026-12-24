@@ -916,6 +916,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
             };
             let body = Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

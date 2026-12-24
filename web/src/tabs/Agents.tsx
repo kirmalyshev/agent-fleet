@@ -1,26 +1,47 @@
-import {useMemo} from 'react';
+import {useMemo, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
+import {pixel, proportional, Table, useTableTreeData, useTableTreeState, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age} from '../board.ts';
 import {Cell, State, Tag} from '../Cells.tsx';
 import {shortId} from '../findings.ts';
 import {Page} from '../Page.tsx';
-import {agentRows, megabytes, outsideRows, type AgentRow, type OutsideRow} from '../tables.ts';
+import {agentRows, megabytes, outsideRows, type OutsideRow} from '../tables.ts';
+import {load, save, TEAMS} from '../storage.ts';
+import {teams, type TeamRow} from '../team.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {TaskList} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 
-type Row = AgentRow & Record<string, unknown>;
+type Row = TeamRow & Record<string, unknown>;
+
+/** A lead's team in one line, and what is wrong in it in another. */
+const Team = ({a}: {a: Row}) =>
+  a.team ? (
+    <VStack gap={0}>
+      <Text type="supporting" color="secondary">{a.team.words}</Text>
+      {a.team.wrong && <Text type="supporting" maxLines={2} style={{color: 'var(--color-text-orange)'}}>{a.team.wrong}</Text>}
+    </VStack>
+  ) : null;
 
 const tasks = (a: Row) => <TaskList tasks={a.tasks} />;
 
 // Numbers and the state have fixed widths; the names share the rest by weight. The table is at least
 // the fixed widths plus max(minWidth / weight) x the sum of weights: 1440 px beside the menu holds it.
 const COLUMNS: TableColumn<Row>[] = [
-  {key: 'id', header: 'Agent', width: proportional(1.5, {minWidth: 120}), renderCell: a => <Cell isCode>{shortId(a.id)}</Cell>},
+  {
+    key: 'id',
+    header: 'Agent',
+    width: proportional(2.4, {minWidth: 224}),
+    renderCell: a => (
+      <VStack gap={0}>
+        <Cell isCode>{shortId(a.id)}</Cell>
+        <Team a={a} />
+      </VStack>
+    ),
+  },
   {
     key: 'state',
     header: 'State',
@@ -37,7 +58,6 @@ const COLUMNS: TableColumn<Row>[] = [
   {key: 'memory', header: 'Memory', align: 'end', width: pixel(84), renderCell: a => (a.usage?.rss_kb != null ? megabytes(a.usage.rss_kb) : '–')},
   {key: 'task', header: 'Task', width: proportional(1.5, {minWidth: 120}), renderCell: tasks},
   {key: 'role', header: 'Role', width: proportional(1.3, {minWidth: 104}), renderCell: a => <Cell>{a.role}</Cell>},
-  {key: 'lead', header: 'Lead', width: proportional(1.3, {minWidth: 104}), renderCell: a => <Cell>{shortId(a.lead)}</Cell>},
   {key: 'branch', header: 'Branch', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell isCode>{a.branch}</Cell>},
   {key: 'host', header: 'Host', width: pixel(96), renderCell: a => <Cell>{a.host}</Cell>},
   {
@@ -63,6 +83,7 @@ const PHONE_COLUMNS: TableColumn<Row>[] = [
     renderCell: a => (
       <VStack gap={1}>
         <Cell isCode>{shortId(a.id)}</Cell>
+        <Team a={a} />
         {tasks(a)}
       </VStack>
     ),
@@ -80,11 +101,45 @@ const OUTSIDE_COLUMNS: TableColumn<Outside>[] = [
   {key: 'since', header: 'For', align: 'end', width: pixel(88), renderCell: u => age(Date.now() - Date.parse(u.since))},
 ];
 
+/**
+ * Which teams are open. What a person opened is kept over a reload; a team the filter opened is
+ * closed again with the filter, unless the person opened it themself.
+ */
+function useOpenTeams(filter: string, found: string[]) {
+  const [kept, setKept] = useState<ReadonlySet<string>>(() => new Set((load(TEAMS) ?? '').split('\n').filter(Boolean)));
+  const [shut, setShut] = useState<{filter: string; ids: ReadonlySet<string>}>({filter, ids: new Set()});
+  const closed = shut.filter === filter ? shut.ids : new Set<string>();
+  const open = new Set([...kept, ...found].filter(id => !closed.has(id)));
+  const change = (next: ReadonlySet<string>) => {
+    const keep = new Set(kept);
+    const close = new Set(closed);
+    for (const id of new Set([...open, ...next])) {
+      if (next.has(id) === open.has(id)) continue;
+      if (next.has(id)) {
+        close.delete(id);
+        // Opening again what the filter had opened keeps nothing.
+        if (!found.includes(id)) keep.add(id);
+      } else {
+        keep.delete(id);
+        if (found.includes(id)) close.add(id);
+      }
+    }
+    save(TEAMS, keep.size ? [...keep].join('\n') : null);
+    setKept(keep);
+    setShut({filter, ids: close});
+  };
+  return {open, change};
+}
+
 export function Agents({title, board, filter, onFilter}: TabProps) {
   const {isMobile} = useAppShellMobile();
-  const rows = useMemo(() => agentRows(board, filter) as Row[], [board, filter]);
-  const shown = useGrowing(rows.length, 8);
-  const drawn = useMemo(() => rows.slice(0, shown), [rows, shown]);
+  const all = useMemo(() => agentRows(board, ''), [board]);
+  const {rows, found} = useMemo(() => teams(all, agentRows(board, filter), board.under, board.state.asks as Record<string, {by: string}>), [all, board, filter]);
+  const {open, change} = useOpenTeams(filter, found);
+  const {visibleData, treeConfig} = useTableTreeState({data: rows as Row[], idKey: 'id', expandedIds: open, onExpandedIdsChange: change});
+  const tree = useTableTreeData({...treeConfig, hasRowClickExpansion: true});
+  const shown = useGrowing(visibleData.length, 8);
+  const drawn = useMemo(() => visibleData.slice(0, shown), [visibleData, shown]);
   const agents = Object.values(board.state.agents) as {state?: string}[];
   const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
   const summary = `${agents.length} up: ${count('working')} working, ${count('idle', 'done')} idle, ${count('blocked')} blocked.`;
@@ -96,7 +151,7 @@ export function Agents({title, board, filter, onFilter}: TabProps) {
       ) : !rows.length ? (
         !outside.length && <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see everything." />
       ) : (
-        <Table density="compact" hasHover idKey="id" data={drawn} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+        <Table density="compact" hasHover idKey="id" data={drawn} plugins={{tree}} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
       )}
       {!!outside.length && (
         <VStack gap={2}>

@@ -395,7 +395,7 @@ impl Hub {
             .asks
             .iter()
             .filter(|(_, a)| match a {
-                AskState::Open(_) | AskState::Pending(_) => false,
+                AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => false,
                 AskState::Answered(a) => a.at < cutoff,
                 AskState::Withdrawn(w) => w.at < cutoff,
             })
@@ -602,6 +602,43 @@ impl Hub {
         if let Some(why) = self.state.refuses_handoff_request(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
+        // An agent never answers for the operator (#1750): only a question that is for an agent,
+        // by that agent or the root coordinator, and only the first answer.
+        if let (Known::AskAnswered(d), Some(ask)) = (&e.body, &e.re)
+            && e.actor.kind == ActorKind::Agent
+        {
+            match self.state.asks.get(ask) {
+                Some(crate::state::AskState::Open(a))
+                    if !d.approve && self.state.may_answer(&e.actor.id, a) => {}
+                Some(crate::state::AskState::Open(_)) => {
+                    return Err(Reject::Forbidden(format!(
+                        "{} may not answer {ask}: an agent answers a question for it (or as the root coordinator), never its own, and approves nothing",
+                        e.actor.id
+                    )));
+                }
+                Some(_) => {
+                    return Err(Reject::Conflict(format!(
+                        "{ask} is answered, passed on to the operator or withdrawn"
+                    )));
+                }
+                None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
+            }
+        }
+        // A card passes on open questions its writer may answer, one card for each (#1750).
+        if let Known::AskRaised(d) = &e.body {
+            for id in &d.passes {
+                let may = matches!(
+                    self.state.asks.get(id),
+                    Some(crate::state::AskState::Open(a)) if self.state.may_answer(&e.actor.id, a)
+                );
+                if !may {
+                    return Err(Reject::Conflict(format!(
+                        "{id} is not an open question {} may pass on",
+                        e.actor.id
+                    )));
+                }
+            }
+        }
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
@@ -616,6 +653,7 @@ impl Hub {
                 None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
                 Some(
                     crate::state::AskState::Open(a)
+                    | crate::state::AskState::Passed(crate::state::Passed { ask: a, .. })
                     | crate::state::AskState::Pending(crate::state::Pending { ask: a, .. }),
                 ) if !self.state.may_withdraw(&e.actor.id, a) => {
                     return Err(Reject::Forbidden(format!(
@@ -840,6 +878,12 @@ impl Hub {
         let (open, prior) = match self.state.asks.get(ask) {
             Some(AskState::Answered(a)) => (&a.ask, Some(a)),
             Some(AskState::Open(a)) => (a, None),
+            Some(AskState::Passed(p)) => {
+                return Err(Reject::Conflict(format!(
+                    "{ask} is passed on; answer the card {}",
+                    p.card
+                )));
+            }
             // The first press wins, whichever device it came from (#1269).
             Some(AskState::Pending(p)) => {
                 return Err(Reject::Conflict(format!(
@@ -849,7 +893,8 @@ impl Hub {
             }
             _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
-        if !self.state.inbox().iter().any(|i| i.id == ask) {
+        // A person may answer a question for an agent at any time (#1750), on the board or not.
+        if open.addressee.is_none() && !self.state.inbox().iter().any(|i| i.id == ask) {
             return Err(Reject::Forbidden(format!(
                 "{} has no declared role; its lead answers for it",
                 open.by
@@ -887,10 +932,13 @@ impl Hub {
                     .and_then(|r| r.lead.as_deref())
             })
             .flatten();
-        let to: Vec<&str> = [Some(open.by.as_str()), lead]
-            .into_iter()
-            .flatten()
-            .collect();
+        // A host's escalation goes to whoever is the coordinator then; with none up there is
+        // no machine to ask about files.
+        let asker = match host_of(open) {
+            Some(_) => self.state.recipient(event::COORDINATOR),
+            None => Some(open.by.as_str()),
+        };
+        let to: Vec<&str> = [asker, lead].into_iter().flatten().collect();
         self.check_files(answer, &to)?;
         Ok(Answerable::New {
             open: Box::new(open.clone()),
@@ -938,7 +986,19 @@ impl Hub {
         if let Some(old) = prior {
             text = format!("{text} (replaces: {old})");
         }
-        let msg = tell(&open.by, if approve { "APPROVED" } else { "ANSWER" }, text);
+        // A host has no inbox and acts on no free text: the coordinator hears the answer to its
+        // escalation, with the question, which says nothing of who asked (#1758).
+        let to = match host_of(open) {
+            Some(host) => {
+                text = format!(
+                    "{text} [the operator's answer to the escalation of host {host}; see to it. Question: \"{}\"]",
+                    open.question
+                );
+                event::COORDINATOR
+            }
+            None => open.by.as_str(),
+        };
+        let msg = tell(to, if approve { "APPROVED" } else { "ANSWER" }, text);
         // The implementer's lead hears what the operator told it.
         let lead_msg = self
             .is_implementer(&open.by)
@@ -1080,7 +1140,7 @@ impl Hub {
                     "that is not the answer waiting to be sent, or its time is up: \"{}\"",
                     p.answer
                 ),
-                AskState::Open(_) => "there is no answer to undo".into(),
+                AskState::Open(_) | AskState::Passed(_) => "there is no answer to undo".into(),
                 AskState::Withdrawn(_) => {
                     "there is no answer to undo: the ask was withdrawn".into()
                 }
@@ -1139,7 +1199,10 @@ impl Hub {
             .asks
             .iter()
             .filter_map(|(ask, state)| match state {
-                AskState::Answered(a) if a.acked.is_none() => Some((ask, a)),
+                // A host's escalation is answered to the coordinator: nobody stands above.
+                AskState::Answered(a) if a.acked.is_none() && host_of(&a.ask).is_none() => {
+                    Some((ask, a))
+                }
                 _ => None,
             })
             .filter_map(|(ask, a)| {
@@ -1150,6 +1213,10 @@ impl Hub {
                     return None;
                 }
                 let by = a.ask.by.as_str();
+                let whose = a
+                    .by
+                    .as_ref()
+                    .map_or_else(|| "the operator's".into(), |l| format!("{l}'s"));
                 let next = s.next_up(by, |to| tells.iter().any(|(_, m)| m.to == to))?;
                 let e = board_event(
                     &a.ask,
@@ -1159,7 +1226,7 @@ impl Hub {
                         kind: first.kind.clone(),
                         reference: ask.clone(),
                         text: format!(
-                            "[the operator's answer, relayed from {by}, who did not take it; see to it. Question: \"{}\"] {}",
+                            "[{whose} answer, relayed from {by}, who did not take it; see to it. Question: \"{}\"] {}",
                             a.ask.question, first.text
                         ),
                         closes: Vec::new(),
@@ -1177,6 +1244,11 @@ impl Hub {
             }
         }
     }
+}
+
+/// The host that raised `ask` as its escalation.
+fn host_of(ask: &crate::state::Ask) -> Option<&str> {
+    ask.by.strip_prefix("host:")
 }
 
 /// How long a held answer waits for an Undo before the hub sends it (#1269). The page keeps an
@@ -2375,8 +2447,8 @@ fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject>
         .map_err(|e| Reject::Internal(e.to_string()))
 }
 
-/// `/board` without its pictures and its `now`. `findings`, `worktree_of` and the Inbox are computed from
-/// the full state; `state` itself is only what the browser's views read.
+/// `/board` without its pictures and its `now`. `findings`, `worktree_of`, `under` and the Inbox are
+/// computed from the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
     all_tasks: bool,
@@ -2399,6 +2471,7 @@ fn board_json(
         &crate::doctor::findings(s, now),
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
+    put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(
@@ -2859,7 +2932,6 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     }
 }
 
-/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
 /// that can carry a size, off the runtime; each later one only what was appended since.
 async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
@@ -2888,6 +2960,7 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
     }
 }
 
+/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
 async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
     let gate = hub.lock().unwrap().flow_gate.clone();
@@ -4600,7 +4673,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                assert!(body.len() < 560_000, "{} bytes on the wire", body.len());
+                // 560 000 until the Tasks tab got the library's multi-select filters (#1749). The next
+                // time this is reached, load the terminal code separately instead of raising it.
+                assert!(body.len() < 600_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),
@@ -5616,6 +5691,8 @@ console.log("ok");
         h.state.asks.insert(
             "ask".into(),
             crate::state::AskState::Open(crate::state::Ask {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -5806,6 +5883,8 @@ console.log("ok");
             agent(who),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -5823,6 +5902,125 @@ console.log("ok");
         let id = ask.id.clone();
         h.submit(&serde_json::to_value(ask).unwrap()).unwrap();
         id
+    }
+
+    /// A host's escalation of a stall, as the host writes it.
+    fn host_escalates(h: &mut Hub) -> String {
+        let actor = event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let ask = Envelope::new(
+            actor,
+            "p",
+            Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
+                rule: None,
+                why: None,
+                lead: None,
+                reference: None,
+                addressee: None,
+                passes: vec![],
+                question: "who signs in?".into(),
+                options: vec!["done".into()],
+                recommendation: None,
+                context: None,
+                cause: Some("quota:x@h".into()),
+            }),
+        );
+        let id = ask.id.clone();
+        h.submit(&serde_json::to_value(ask).unwrap()).unwrap();
+        id
+    }
+
+    /// (to, kind, text) of the tells about `ask`, oldest first.
+    fn told(h: &Hub, ask: &str) -> Vec<(String, String, String)> {
+        let msgs = h.state.msgs();
+        let mut m: Vec<_> = msgs.iter().filter(|(_, m)| m.reference == ask).collect();
+        m.sort_by_key(|(id, _)| (*id).clone());
+        m.into_iter()
+            .map(|(_, m)| (m.to.clone(), m.kind.clone(), m.text.clone()))
+            .collect()
+    }
+
+    /// #1758: an answer to a host's escalation posted on the board goes to the coordinator,
+    /// with the host and the question; with none up it is kept, shown and not refused.
+    #[tokio::test]
+    async fn a_hosts_escalation_is_answered_to_the_coordinator() {
+        let shared: Shared = Arc::new(Mutex::new(hub()));
+        let ask = host_escalates(&mut shared.lock().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router_shared(shared.clone(), Tokens::new("shared".into()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let to = |path: &str, body: Value| {
+            reqwest::Client::new()
+                .post(format!("{base}/board/{path}"))
+                .bearer_auth("shared")
+                .json(&body)
+                .send()
+        };
+        let post = |body: Value| to("answer", body);
+        // Held, taken back: nothing is told.
+        let body = json!({ "ask": ask, "answer": "done", "hold": true, "press": "p1" });
+        let res = post(body).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let kept: Value = res.json().await.unwrap();
+        let body = json!({ "ask": ask, "held": kept["held"] });
+        assert_eq!(to("undo", body).await.unwrap().status(), 200);
+        assert!(told(&shared.lock().unwrap(), &ask).is_empty());
+        let res = post(json!({ "ask": ask, "answer": "done" })).await.unwrap();
+        assert_eq!(res.status(), 200, "{:?}", res.text().await);
+        let res = post(json!({ "ask": ask, "answer": "no, wait", "replaces": "done" }))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "a change");
+
+        let mut h = shared.lock().unwrap();
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 2);
+        for (to, kind, text) in &tells {
+            assert_eq!((to.as_str(), kind.as_str()), ("coordinator", "ANSWER"));
+            assert!(
+                text.contains("host h;") && text.contains("who signs in?"),
+                "{text}"
+            );
+        }
+        assert!(
+            tells[1].2.starts_with("no, wait (replaces: done)"),
+            "{tells:?}"
+        );
+        let card = h.state.inbox().into_iter().find(|i| i.id == ask).unwrap();
+        assert_eq!(
+            card.answer.unwrap().acked,
+            None,
+            "no coordinator is up: shown"
+        );
+        assert_eq!(card.holder.as_deref(), Some("coordinator"));
+        // Nobody stands above the coordinator, so it is not handed on, up or not.
+        let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
+        h.hand_on(chrono::Utc::now() + chrono::Duration::minutes(10));
+        assert_eq!(told(&h, &ask).len(), 2);
+    }
+
+    /// #1758: a held answer to a host's escalation can be taken back, and is sent otherwise.
+    #[test]
+    fn a_held_answer_to_a_hosts_escalation_is_undone_or_sent() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = host_escalates(&mut h);
+        let id = held(&h.hold(&ask, "done", false, None, "p1", t0).unwrap());
+        h.undo(&ask, &id, t0).unwrap();
+        assert!(h.state.asks[&ask].open().is_some());
+        assert!(told(&h, &ask).is_empty());
+        h.hold(&ask, "done", true, None, "p2", t0).unwrap();
+        assert!(h.send_due(t0 + secs(5)));
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 1);
+        assert_eq!(
+            (tells[0].0.as_str(), tells[0].1.as_str()),
+            ("coordinator", "APPROVED")
+        );
     }
 
     #[test]
@@ -6016,6 +6214,8 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -6054,6 +6254,68 @@ console.log("ok");
         // A second answer is a re-answer, not a conflict — when it names the held one.
         h.answer(&ask, "b", false, Some("a")).unwrap();
         assert_eq!(h.state.asks[&ask].answered().unwrap().answer, "b");
+    }
+
+    /// #1750: the hub takes an agent's `ask.answered` only for a question that is for it: never
+    /// one for the operator, and never a card that passes a question on.
+    #[test]
+    fn an_agent_never_answers_for_the_operator() {
+        let mut h = hub();
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let post = |h: &mut Hub, who: &str, body: Known, re: Option<&str>| {
+            let mut e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            e.re = re.map(Into::into);
+            let id = e.id.clone();
+            h.submit(&serde_json::to_value(e).unwrap()).map(|_| id)
+        };
+        let ask = |to: Option<&str>, passes: Vec<String>| {
+            Known::AskRaised(AskRaised {
+                passes,
+                addressee: to.map(Into::into),
+                ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
+            })
+        };
+        let answer = || {
+            Known::AskAnswered(event::AskAnswered {
+                avoidable: None,
+                answer: "a".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            })
+        };
+        let for_operator = post(&mut h, worker, ask(None, vec![]), None).unwrap();
+        let for_lead = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        for who in [lead, worker] {
+            assert!(matches!(
+                post(&mut h, who, answer(), Some(&for_operator)),
+                Err(Reject::Forbidden(_))
+            ));
+        }
+        assert!(matches!(
+            post(&mut h, worker, answer(), Some(&for_lead)),
+            Err(Reject::Forbidden(_))
+        ));
+        let card = post(&mut h, lead, ask(None, vec![for_lead.clone()]), None).unwrap();
+        assert!(matches!(
+            post(&mut h, lead, answer(), Some(&card)),
+            Err(Reject::Forbidden(_))
+        ));
+        assert!(matches!(
+            post(&mut h, lead, answer(), Some(&for_lead)),
+            Err(Reject::Conflict(_))
+        ));
+        // One card for each question.
+        assert!(matches!(
+            post(&mut h, lead, ask(None, vec![for_lead.clone()]), None),
+            Err(Reject::Conflict(_))
+        ));
+        let other = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        post(&mut h, lead, answer(), Some(&other)).unwrap();
+        assert_eq!(
+            h.state.asks[&other].answered().unwrap().by.as_deref(),
+            Some(lead)
+        );
     }
 
     /// An `ask.withdrawn` of `ask` written by `actor`.
@@ -6108,6 +6370,8 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -6147,6 +6411,8 @@ console.log("ok");
                     agent(worker),
                     "p",
                     Known::AskRaised(AskRaised {
+                        addressee: None,
+                        passes: vec![],
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -6221,6 +6487,8 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -7323,6 +7591,8 @@ console.log("ok");
             },
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -7350,6 +7620,8 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

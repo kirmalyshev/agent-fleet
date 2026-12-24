@@ -12,6 +12,7 @@ import {KeyList} from './KeyList.tsx';
 import {read, type Does, type Focus, type Waiting} from './keys.ts';
 import {marker} from './mark.ts';
 import {openStartNew} from './StartNew.tsx';
+import {tabAddress} from './taskView.ts';
 
 /** What Talk offers the keys while it is on the page: its agents for the command menu. */
 export type Talk = {agents: {key: string; name: string; detail?: string}[]; go: (key: string) => void};
@@ -64,7 +65,7 @@ export function BoardKeys({
   const act = (does: Does): boolean => {
     if (does.kind === 'menu' || does.kind === 'help') setOpen(was => (was === does.kind ? null : does.kind));
     else if (does.kind === 'start') openStartNew();
-    else if (does.kind === 'go') location.hash = does.tab;
+    else if (does.kind === 'go') location.hash = tabAddress(does.tab);
     else if (does.kind === 'filter') {
       const field = document.querySelector<HTMLInputElement>(FILTER);
       field?.focus();
@@ -124,7 +125,7 @@ export function BoardKeys({
     setTimeout(() => {
       if (go.kind === 'theme') onAppearance(nextMode);
       else if (go.kind === 'sign-out') onSignOut();
-      else if (go.kind === 'tab') location.hash = go.tab;
+      else if (go.kind === 'tab') location.hash = tabAddress(go.tab);
       else if (go.kind === 'talk') talk?.go(go.key);
       else if (go.kind === 'question') {
         setFilter('');
