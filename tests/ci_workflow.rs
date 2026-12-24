@@ -195,7 +195,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 4, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
@@ -439,18 +439,17 @@ fn only_a_push_to_main_saves_the_rust_cache() {
     assert!(!workflow().contains("Swatinem"));
 }
 
-/// #1563: `web` is a sum as `build` is, and `web-hub` adds no cache of its own.
+/// #1563: `web` is a sum as `build` is, of the shards and the job that tests against the hub.
 #[test]
 fn web_passes_only_when_every_part_succeeded() {
     let text = workflow();
     let web = job(&text, "web");
     for line in [
-        "    needs: [web-shard, web-hub]\n",
+        "    needs: [web-shard, host-install]\n",
         "    if: always()\n",
         "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
         "        [ \"$RESULTS\" = \"success success\" ]\n",
     ] {
         assert!(web.contains(line), "{line}");
     }
-    assert!(job(&text, "web-hub").contains("        key: host-install\n"));
 }

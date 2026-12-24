@@ -264,9 +264,9 @@ While `main` is red, in a repository with a `[merge] gate` whose branch requires
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
 macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
 newer push. The web tests
-run on two machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to the
-first), the one that needs the built hub in `web-hub`, and `web` passes only when all did. One of the
-two builds the page from `web/` and fails if the committed file differs.
+run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
+the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
+did. One of the three builds the page from `web/` and fails if the committed file differs.
 CI must be green before a PR merges.
 
 On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
