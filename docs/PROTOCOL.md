@@ -2759,8 +2759,9 @@ established TCP connection anywhere under its shell, now or at a tick within the
 (a network wait such as `gh pr checks --watch --interval 60 | tail`: a poller and its pipe
 readers sit at 0% CPU between polls, and holds a connection only around each poll). For
 `gh pr checks --watch` and `gh run watch` the 5 minutes grow by two of its own intervals
-(`--interval`, else `gh`'s default; at most 30 minutes) and run from its start while no
-connection was seen, and until they are over the host also looks for its connection every 20
+(`--interval`, else `gh`'s default; at most 30 minutes) and run from its start, or from the
+host's own start if that is later, while no connection was seen; that holds in a `proc.detached`
+group too; and until they are over the host also looks for its connection every 20
 seconds between ticks: the tick alone meets a 60 s poller at the same point of its cycle each
 time (#1380). Past that it is judged as any other. Each gets one state:
 
