@@ -4,7 +4,7 @@ import type {Tab} from './address.ts';
 
 /** Where a key counts. `question` is a focused Inbox card, `terminal` a pane's terminal. */
 export type Place = 'anywhere' | 'question' | 'terminal';
-export type Does = {kind: 'menu'} | {kind: 'help'} | {kind: 'filter'} | {kind: 'escape'} | {kind: 'leave'} | {kind: 'go'; tab: Tab};
+export type Does = {kind: 'menu'} | {kind: 'help'} | {kind: 'start'} | {kind: 'filter'} | {kind: 'escape'} | {kind: 'leave'} | {kind: 'go'; tab: Tab};
 export type Key = {
   place: Place;
   /** What is pressed, one after the other, in the words of the library's `Kbd`. */
@@ -35,6 +35,7 @@ const GO: [string, Tab, string][] = [
 export const KEYS: Key[] = [
   {place: 'anywhere', press: ['mod+k'], label: 'Command menu', group: 'Anywhere', does: {kind: 'menu'}},
   {place: 'anywhere', press: ['?'], label: 'All keys', group: 'Anywhere', does: {kind: 'help'}},
+  {place: 'anywhere', press: ['c'], label: 'Start new', group: 'Anywhere', does: {kind: 'start'}},
   {place: 'anywhere', press: ['/'], label: 'Filter this tab', group: 'Anywhere', does: {kind: 'filter'}},
   {place: 'anywhere', press: ['escape'], label: 'Close, or leave the field', group: 'Anywhere', does: {kind: 'escape'}},
   ...GO.map(([letter, tab, name]): Key => ({place: 'anywhere', press: ['g', letter], label: name, group: 'Go to', does: {kind: 'go', tab}})),

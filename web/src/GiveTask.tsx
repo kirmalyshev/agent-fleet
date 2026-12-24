@@ -2,6 +2,7 @@
 // tasks sent from it. A press is one of the Inbox's presses (`answers.ts`): its id, the retry and
 // the kept text are theirs.
 import {useEffect, useRef, useState, type CSSProperties, type FocusEvent} from 'react';
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {ChatComposer} from '@astryxdesign/core/Chat';
@@ -11,7 +12,7 @@ import {pressId} from './answers.ts';
 import {age, type Board, type Given} from './board.ts';
 import type {Item} from './inbox.ts';
 import {NEW_TASK, answers, setCard, taskArrived, useAnswers, useKept} from './inboxStore.ts';
-import {useSendKey} from './SendKey.tsx';
+import {Caps, Quiet} from './KeyHint.tsx';
 import {sendFromField} from './tabs/Inbox.tsx';
 
 const ASKS = 'What should the fleet do?';
@@ -120,7 +121,8 @@ export function GiveTask({given, skew, isPrompt, isDialog}: {given: NonNullable<
   const isSending = mine?.phase === 'saving';
   const isUp = given.coordinator !== null;
   const canSend = text !== '' && isUp && !isSending;
-  const sendKey = useSendKey();
+  // A phone has no such key (#1504).
+  const {isMobile} = useAppShellMobile();
   const field = useRef<HTMLTextAreaElement>(null);
   const hasField = isPrompt || isFocused;
 
@@ -179,7 +181,13 @@ export function GiveTask({given, skew, isPrompt, isDialog}: {given: NonNullable<
                 The coordinator splits it up and starts the agents.
               </Text>
             }
-            sendActions={sendKey}
+            sendActions={
+              isMobile ? undefined : (
+                <Quiet>
+                  <Caps keys="mod+enter" />
+                </Quiet>
+              )
+            }
             sendButton={<Button label="Send" variant={canSend ? 'primary' : 'ghost'} isDisabled={!canSend} onClick={send} />}
           />
           {!draft && (

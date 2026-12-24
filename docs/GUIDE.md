@@ -796,7 +796,7 @@ the command line from the selected row, for you to finish and run.
 
 The board has keys (#1560). `Cmd/Ctrl+K` opens a command menu that goes to a tab, an agent, a
 task or a question by name, switches light and dark, and signs out. `G` then a letter opens a tab,
-`/` goes to the tab's filter and `?` lists every key. No key answers or approves on its own, and
+`C` is Start new, `/` goes to the tab's filter and `?` lists every key. No key answers or approves on its own, and
 while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
 terminal.
 

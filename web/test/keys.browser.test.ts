@@ -12,7 +12,7 @@ before(async () => {
 after(() => browser.close());
 
 /** A signed-in board; fails on a script error or a policy violation. */
-async function open(run: (page: Page) => Promise<void>, width = 1440) {
+async function open(run: (page: Page, hub: Awaited<ReturnType<typeof fakeHub>>) => Promise<void>, width = 1440) {
   const hub = await fakeHub(600_000, fleet());
   const context = await browser.newContext({viewport: {width, height: 900}, colorScheme: 'dark'});
   const problems: string[] = [];
@@ -24,7 +24,7 @@ async function open(run: (page: Page) => Promise<void>, width = 1440) {
     const page = await context.newPage();
     await page.goto(`${hub.url}#tab=inbox&token=good`);
     await page.locator('[data-card], a[href^="#inbox/"]').first().waitFor();
-    await run(page);
+    await run(page, hub);
     assert.deepEqual(problems, []);
     assert.deepEqual(hub.posts, [], 'no key here answers');
   } finally {
@@ -63,6 +63,38 @@ test('G then a letter opens each tab, and / goes to its filter', () =>
     await page.keyboard.press('g');
     await page.keyboard.press('h');
     await heading(page, 'Hosts');
+  }));
+
+test('C is Start new with the focus in its field; where the page is the prompt, C goes to its field (#1535)', () =>
+  open(async (page, hub) => {
+    const field = page.getByRole('textbox', {name: 'What should the fleet do?'});
+    const window = page.getByRole('dialog', {name: 'What should the fleet do?'});
+    await page.keyboard.press('g');
+    await page.keyboard.press('a');
+    await heading(page, 'Agents');
+    await page.keyboard.press('c');
+    await window.waitFor();
+    await page.waitForFunction(() => document.activeElement?.tagName === 'TEXTAREA');
+    await page.keyboard.type('gc?');
+    assert.equal(await field.inputValue(), 'gc?', 'in the field a key is a letter');
+    await page.keyboard.press('Escape');
+    await window.waitFor({state: 'detached'});
+    await field.waitFor({state: 'detached'});
+    await page.keyboard.press('g');
+    await page.keyboard.press('i');
+    await heading(page, 'Inbox');
+    // The last question goes while the window is open: the window stays.
+    await page.keyboard.press('c');
+    await window.waitFor();
+    hub.change(() => []);
+    await page.getByText('No questions for you right now.').waitFor();
+    assert.equal(await window.count(), 1);
+    await page.keyboard.press('Escape');
+    await window.waitFor({state: 'detached'});
+    await page.locator('body').click({position: {x: 5, y: 500}});
+    await page.keyboard.press('c');
+    await page.waitForFunction(() => document.activeElement?.tagName === 'TEXTAREA');
+    assert.equal(await window.count(), 0);
   }));
 
 test('? lists every key, Esc closes it, and no key moves the board under it', () =>

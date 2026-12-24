@@ -202,8 +202,9 @@ function Body({
       height="fill"
       contentWidth={widthOf(tab)}
       header={
-        isMobile || !startNew || !hasBar ? undefined : (
-          <LayoutHeader padding={2}>
+        isMobile || !startNew ? undefined : (
+          // Without a button it takes no room, and stays: an open window and the `C` key are Start new's.
+          <LayoutHeader padding={hasBar ? 2 : 0}>
             <HStack hAlign="end">{startNew}</HStack>
           </LayoutHeader>
         )
