@@ -334,9 +334,6 @@ export const fleetTheme = {
       "variant:destructive": {
         "backgroundColor": "var(--color-background-red)",
         "color": "var(--color-text-red)"
-      },
-      "variant:primary": {
-        "--color-text-primary": "var(--color-on-accent)"
       }
     },
     "badge": {
@@ -598,6 +595,11 @@ export const fleetTheme = {
     "section": {
       "base": {
         "padding": "var(--spacing-3)"
+      }
+    },
+    "command-palette-item": {
+      "base": {
+        "borderRadius": "6px"
       }
     },
     "side-nav-heading": {

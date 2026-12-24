@@ -2,13 +2,15 @@
 // hints are all drawn from it. No DOM here.
 import type {Tab} from './address.ts';
 
-/** Where a key counts. `question` is a focused Inbox card, `terminal` a pane's terminal. */
-export type Place = 'anywhere' | 'question' | 'terminal';
-export type Does = {kind: 'menu'} | {kind: 'help'} | {kind: 'start'} | {kind: 'filter'} | {kind: 'escape'} | {kind: 'leave'} | {kind: 'go'; tab: Tab};
+/** Where a key counts. `list` is any tab that lists things, `question` a focused Inbox card, `terminal` a pane's terminal. */
+export type Place = 'anywhere' | 'list' | 'question' | 'terminal';
+export type Does = {kind: 'menu'} | {kind: 'help'} | {kind: 'start'} | {kind: 'filter'} | {kind: 'escape'} | {kind: 'move'; step: 1 | -1} | {kind: 'open'} | {kind: 'leave'} | {kind: 'go'; tab: Tab};
 export type Key = {
   place: Place;
-  /** What is pressed, one after the other, in the words of the library's `Kbd`. */
+  /** What is pressed, one after the other, as `Caps` reads it: `mod+k`. */
   press: string[];
+  /** Another key that does the same. */
+  or?: string;
   /** The last key of a row of keys that do the same, such as the digits. */
   to?: string;
   label: string;
@@ -39,6 +41,9 @@ export const KEYS: Key[] = [
   {place: 'anywhere', press: ['/'], label: 'Filter this tab', group: 'Anywhere', does: {kind: 'filter'}},
   {place: 'anywhere', press: ['escape'], label: 'Close, or leave the field', group: 'Anywhere', does: {kind: 'escape'}},
   ...GO.map(([letter, tab, name]): Key => ({place: 'anywhere', press: ['g', letter], label: name, group: 'Go to', does: {kind: 'go', tab}})),
+  {place: 'list', press: ['j'], or: 'down', label: 'Next item', group: 'In a list', does: {kind: 'move', step: 1}},
+  {place: 'list', press: ['k'], or: 'up', label: 'Item before', group: 'In a list', does: {kind: 'move', step: -1}},
+  {place: 'list', press: ['enter'], label: 'Open the marked one', group: 'In a list', does: {kind: 'open'}},
   {place: 'question', press: ['1'], to: '9', label: 'Choose an option', group: 'On a question'},
   {place: 'question', press: ['enter'], label: 'Write a note or an answer', group: 'On a question'},
   {place: 'question', press: ['mod+enter'], label: 'Send', group: 'On a question'},
@@ -62,6 +67,9 @@ export type Focus = 'page' | 'field' | 'terminal' | 'dialog';
  */
 export function named({key, code}: Pick<Press, 'key' | 'code'>): string {
   if (key === 'Escape') return 'escape';
+  if (key === 'Enter') return 'enter';
+  if (key === 'ArrowDown') return 'down';
+  if (key === 'ArrowUp') return 'up';
   if (/^[a-z]$/i.test(key)) return key.toLowerCase();
   if (/^\p{L}$/u.test(key)) return /^Key([A-Z])$/.exec(code)?.[1].toLowerCase() ?? key;
   // Such a layout types a full stop or a comma where `/` and `?` sit.
@@ -99,10 +107,10 @@ export function read(press: Press, focus: Focus, waiting: Waiting, now: number, 
   // Shift makes another key of a letter; `?` is typed with it.
   if (press.shiftKey && /^[a-z]$/.test(name)) return nothing;
   const sequence = waiting && now < waiting.until ? [waiting.first, name] : [name];
-  const anywhere = KEYS.filter(k => k.place === 'anywhere');
-  const hit = anywhere.find(k => k.press.join(' ') === sequence.join(' '));
+  const here = KEYS.filter(k => k.place === 'anywhere' || k.place === 'list');
+  const hit = here.find(k => k.press.join(' ') === sequence.join(' ') || (sequence.length === 1 && k.or === name));
   if (hit) return done(hit.does!);
-  if (sequence.length === 1 && anywhere.some(k => k.press.length > 1 && k.press[0] === name)) {
+  if (sequence.length === 1 && here.some(k => k.press.length > 1 && k.press[0] === name)) {
     return {does: null, waiting: {first: name, until: now + WAIT_MS}, isTaken: true};
   }
   return nothing;

@@ -108,6 +108,12 @@ test('? lists every key, Esc closes it, and no key moves the board under it', ()
     await heading(page, 'Inbox');
     await page.keyboard.press('Escape');
     await list(page).waitFor({state: 'hidden'});
+    // At once after a dialog closes, before it has given the focus back.
+    await page.keyboard.press('Control+k');
+    await menu(page).waitFor();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('?');
+    await list(page).waitFor();
   }));
 
 test('the menu opens from anywhere, takes the first result and finds things by name', () =>
@@ -161,4 +167,72 @@ test('a terminal keeps every key but the one that leaves it', () =>
     for (const key of ['k', 'g', 'Escape']) assert.ok(heard.includes(key), key);
     assert.ok(!heard.includes('>'), 'the way out does not reach the program');
     assert.equal(await menu(page).isVisible(), false);
+  }));
+
+/** What the mark is on: the card's id, or the item's first words. */
+const marked = (page: Page) =>
+  page.evaluate(() => {
+    const item = document.activeElement as HTMLElement;
+    return item.dataset.card ?? (item.style.outline ? item.innerText.split('\n')[0].trim() : null);
+  });
+
+test('J, K and the arrows move over the questions, Enter goes to the field, Esc leaves it then the mark', () =>
+  open(async (page, hub) => {
+    await page.keyboard.press('j');
+    assert.equal(await marked(page), 'first');
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await marked(page), 'second');
+    await page.keyboard.press('k');
+    await page.keyboard.press('j');
+    // A digit right after the move answers nothing: `hub.posts` stays empty.
+    await page.keyboard.press('1');
+    hub.change(items => void (items[1].ask.context = 'Changed meanwhile.'));
+    await page.getByText('Changed meanwhile.').waitFor();
+    assert.equal(await marked(page), 'second');
+    await page.keyboard.press('Enter');
+    assert.equal(await inField(page), 'TEXTAREA');
+    await page.keyboard.press('j');
+    assert.equal(await inField(page), 'TEXTAREA');
+    await page.keyboard.press('Escape');
+    assert.equal(await inField(page), 'BODY');
+    await page.keyboard.press('j');
+    await page.keyboard.press('Escape');
+    assert.equal(await marked(page), null);
+  }));
+
+test('rows and cards of the other lists are marked, and a changed board keeps the mark on its item', () =>
+  open(async (page, hub) => {
+    for (const [letter, name] of [['a', 'Agents'], ['t', 'Tasks'], ['k', 'Kanban'], ['r', 'Tree'], ['h', 'Hosts']]) {
+      await page.keyboard.press('g');
+      await page.keyboard.press(letter);
+      await heading(page, name);
+      await page.keyboard.press('j');
+      const first = await marked(page);
+      assert.ok(first, `${name} has a mark`);
+      await page.keyboard.press('j');
+      assert.notEqual(await marked(page), first, `${name} moves on`);
+      await page.keyboard.press('k');
+      assert.equal(await marked(page), first, `${name} moves back`);
+    }
+    await page.keyboard.press('g');
+    await page.keyboard.press('a');
+    await heading(page, 'Agents');
+    await page.keyboard.press('j');
+    await page.keyboard.press('j');
+    const agent = await marked(page);
+    hub.change(items => void (items[0].ask.context = 'Another board.'));
+    await page.waitForResponse(response => new URL(response.url()).pathname === '/board' && response.status() === 200);
+    await page.waitForTimeout(200);
+    assert.equal(await marked(page), agent);
+  }));
+
+test('Enter opens what the marked row links to', () =>
+  open(async page => {
+    await page.keyboard.press('g');
+    await page.keyboard.press('t');
+    await heading(page, 'Tasks');
+    await page.context().route('https://github.com/**', route => route.fulfill({body: 'opened'}));
+    for (let i = 0; i < 6 && !(await page.evaluate(() => !!document.activeElement?.closest('tbody tr')?.querySelector('a[href]'))); i++) await page.keyboard.press('j');
+    const [tab] = await Promise.all([page.context().waitForEvent('page'), page.keyboard.press('Enter')]);
+    assert.match(tab.url(), /^https:\/\/github\.com\/acme\//);
   }));

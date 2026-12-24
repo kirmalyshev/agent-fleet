@@ -50,7 +50,7 @@ export function Caps({keys}: {keys: string}) {
 }
 
 /** `G` then `I`, or `1` to `9`. */
-export function Keys({of: {press, to}}: {of: Pick<Key, 'press' | 'to'>}) {
+export function Keys({of: {press, or, to}}: {of: Pick<Key, 'press' | 'or' | 'to'>}) {
   const word = (said: string) => <span style={{fontSize: 11, opacity: 0.75}}>{said}</span>;
   return (
     <span style={{display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0}}>
@@ -60,6 +60,12 @@ export function Keys({of: {press, to}}: {of: Pick<Key, 'press' | 'to'>}) {
           <Caps keys={key} />
         </span>
       ))}
+      {or && (
+        <>
+          {word('or')}
+          <Caps keys={or} />
+        </>
+      )}
       {to && (
         <>
           {word('to')}

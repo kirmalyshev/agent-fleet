@@ -1,5 +1,5 @@
 // The board's keys (#1560): one handler over the table in `keys.ts`, the command menu and the list.
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {useTheme} from '@astryxdesign/core/theme';
 import type {LucideIcon} from 'lucide-react';
 import type {Tab} from './address.ts';
@@ -10,6 +10,7 @@ import {FILTER} from './Filter.tsx';
 import {setFilter} from './inboxStore.ts';
 import {KeyList} from './KeyList.tsx';
 import {read, type Does, type Focus, type Waiting} from './keys.ts';
+import {marker} from './mark.ts';
 import {openStartNew} from './StartNew.tsx';
 
 function focusOf(target: EventTarget | null): Focus {
@@ -17,7 +18,9 @@ function focusOf(target: EventTarget | null): Focus {
   if (element?.closest('.xterm')) return 'terminal';
   // A dialog's own keys, Esc among them, come before anything under it.
   if (document.querySelector('dialog[open]')) return 'dialog';
-  return element?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="combobox"], [role="listbox"], [role="menu"]') ? 'field' : 'page';
+  // A dialog on its way out still holds the focus: the key is the page's already.
+  if (element?.closest('dialog:not([open])')) return 'page';
+  return element?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="combobox"], [role="listbox"], [role="menu"], [role="slider"], [role="separator"], [role="radiogroup"], [role="tablist"]') ? 'field' : 'page';
 }
 
 export function BoardKeys({
@@ -37,7 +40,11 @@ export function BoardKeys({
   if (open && !used[open]) setUsed({...used, [open]: true});
   const nextMode = useTheme().mode === 'dark' ? 'light' : 'dark';
 
-  const act = (does: Does) => {
+  const [mark] = useState(marker);
+  useLayoutEffect(() => mark.keep(), [board, mark]);
+
+  /** `false`: nothing to do it to, so the key is left alone. */
+  const act = (does: Does): boolean => {
     if (does.kind === 'menu' || does.kind === 'help') setOpen(was => (was === does.kind ? null : does.kind));
     else if (does.kind === 'start') openStartNew();
     else if (does.kind === 'go') location.hash = does.tab;
@@ -45,7 +52,13 @@ export function BoardKeys({
       const field = document.querySelector<HTMLInputElement>(FILTER);
       field?.focus();
       field?.select();
-    } else (document.activeElement as HTMLElement | null)?.blur();
+    } else if (does.kind === 'move') mark.move(does.step);
+    else if (does.kind === 'open') return mark.open();
+    else {
+      mark.drop();
+      (document.activeElement as HTMLElement | null)?.blur();
+    }
+    return true;
   };
 
   // One listener for the page's life: a waiting `G` survives a poll that redraws the board.
@@ -61,24 +74,30 @@ export function BoardKeys({
       const said = read(event, focus, waiting, Date.now(), isMac);
       waiting = said.waiting;
       if (!said.isTaken) return;
+      if (said.does && !latest.current(said.does)) return;
       event.preventDefault();
       // The terminal would send it to the program.
       if (focus === 'terminal') event.stopPropagation();
-      if (said.does) latest.current(said.does);
     };
     // A terminal takes its keys before they bubble, so its way out is read on the way in.
     const onTerminalKey = (event: KeyboardEvent) => focusOf(event.target) === 'terminal' && onKey(event);
     const onPageKey = (event: KeyboardEvent) => focusOf(event.target) !== 'terminal' && onKey(event);
-    const forget = () => (waiting = null);
+    // The pointer and another tab end a waiting `G` and the mark.
+    const forget = () => {
+      waiting = null;
+      mark.drop();
+    };
     document.addEventListener('keydown', onTerminalKey, true);
     document.addEventListener('keydown', onPageKey);
     document.addEventListener('pointerdown', forget, true);
+    window.addEventListener('hashchange', mark.drop);
     return () => {
       document.removeEventListener('keydown', onTerminalKey, true);
       document.removeEventListener('keydown', onPageKey);
       document.removeEventListener('pointerdown', forget, true);
+      window.removeEventListener('hashchange', mark.drop);
     };
-  }, []);
+  }, [mark]);
 
   const all = useMemo(() => (open === 'menu' ? commands(board, views, nextMode) : []), [open, board, views, nextMode]);
 
