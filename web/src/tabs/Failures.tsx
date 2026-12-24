@@ -62,7 +62,7 @@ export function Failures({host, of, labels}: {host: Row; of: 'rings' | 'errors';
                       <PlainWords text="This host reports only the counts, not what failed. Its log has each one: look for lines that start `agent-fleet host:`." />
                     </Text>
                   )}
-                  {!!list.length && failed! > list.length && <Text type="supporting" color="secondary" display="block">Only the last ones are listed.</Text>}
+                  {!!list.length && failed! > list.length && <Text type="supporting" color="secondary" display="block">An agent or command is listed once, at its latest failure; the list holds the last 10.</Text>}
                 </VStack>
               </LayoutContent>
             }

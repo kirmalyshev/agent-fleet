@@ -29,6 +29,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod delivery;
 mod disk;
+mod failures;
 mod presence;
 mod quota;
 mod restart;
@@ -37,6 +38,7 @@ mod succession;
 
 pub(crate) use delivery::*;
 use disk::*;
+pub(crate) use failures::Counted;
 pub(crate) use presence::*;
 use quota::*;
 use retire::*;
@@ -250,11 +252,16 @@ struct Counters {
     herdr_errors: AtomicU64,
     write_failures: AtomicU64,
     spooled: AtomicU64,
+    /// What the three failure counts stand for (`failures`).
+    recent: Mutex<Vec<HostError>>,
 }
 
 fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
+
+/// What `HostStats.recent` says of a failed `pane.process_info`.
+const PROCESSES_UNREAD: &str = "herdr did not list the processes of this pane.";
 
 /// How often the host reads the locks it watches.
 /// How long one `agent.list` answers the readers of the fleet's panes (`agent_list`): the
@@ -618,11 +625,6 @@ impl Host {
         work
     }
 
-    /// Counts a failed herdr call, reported in `host.health`.
-    pub(crate) fn herdr_error(&self) {
-        bump(&self.n.herdr_errors);
-    }
-
     /// Moves who goes first, a due update or a new merge gate (`run_mode::MergeOrder`), and the
     /// gate locks with it.
     pub(crate) async fn order(&self, event: crate::run_mode::OrderEvent) {
@@ -826,7 +828,7 @@ impl Host {
             herdr_errors: get(&self.n.herdr_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
-            recent: Vec::new(),
+            recent: self.n.recent.lock().unwrap().clone(),
         }
     }
 
@@ -890,8 +892,14 @@ impl Host {
             }
             Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
-                bump(&self.n.write_failures);
                 let refused = err.downcast_ref::<Refused>().is_some();
+                // Never `recovered`: a later event of this type is not this one sent again.
+                let what = if refused {
+                    "The hub refused this event, so it is not in the record."
+                } else {
+                    "This event could neither be sent to the hub nor kept to send later."
+                };
+                self.failed(Counted::Write, ty, what);
                 let text = format!("{err:#}");
                 eprintln!("agent-fleet host: {ty} NOT written: {text}");
                 return if refused {
@@ -949,10 +957,14 @@ impl Host {
                 self.born_again(pane, a).await;
             }
             let target = json!({ "pane_id": pane });
+            let command = format!("pane.process_info {pane}");
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
-                Ok(info) => info,
+                Ok(info) => {
+                    self.recovered(Counted::Herdr, &command);
+                    info
+                }
                 Err(err) => {
-                    bump(&self.n.herdr_errors);
+                    self.failed(Counted::Herdr, command, PROCESSES_UNREAD);
                     eprintln!("agent-fleet host: watch: processes of {pane}: {err:#}");
                     continue;
                 }
@@ -1201,9 +1213,13 @@ impl Host {
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
                     }
-                    if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps, &mut vanished).await {
-                        bump(&self.n.herdr_errors);
-                        eprintln!("agent-fleet host: scan: {err:#}");
+                    match self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps, &mut vanished).await {
+                        Ok(()) => self.recovered(Counted::Herdr, "scan"),
+                        Err(err) => {
+                            let what = "The scan of the panes and worktrees failed. It runs again.";
+                            self.failed(Counted::Herdr, "scan", what);
+                            eprintln!("agent-fleet host: scan: {err:#}");
+                        }
                     }
                 }
                 _ = qt.tick() => {
@@ -1577,10 +1593,14 @@ impl Host {
                 .or(a["cwd"].as_str())
                 .map(str::to_string);
             let target = json!({ "pane_id": pane });
+            let command = format!("pane.process_info {pane}");
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
-                Ok(info) => info,
+                Ok(info) => {
+                    self.recovered(Counted::Herdr, &command);
+                    info
+                }
                 Err(err) => {
-                    bump(&self.n.herdr_errors);
+                    self.failed(Counted::Herdr, command, PROCESSES_UNREAD);
                     eprintln!("agent-fleet host: processes of {pane}: {err:#}");
                     listed = false;
                     continue;
@@ -3780,7 +3800,7 @@ pub(crate) mod tests {
                             let answer = if *fake.unreadable.lock().unwrap() {
                                 format!(
                                     "{}\n",
-                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
+                                    json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
                                 )
                             } else {
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
@@ -3799,7 +3819,7 @@ pub(crate) mod tests {
                             let answer = if *fake.refuse.lock().unwrap() {
                                 format!(
                                     "{}\n",
-                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
+                                    json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
                                 )
                             } else {
                                 reply(json!({ "agent": { "agent_status": "working" } }))
@@ -3888,7 +3908,7 @@ pub(crate) mod tests {
                         }
                         "pane.process_info" => {
                             if *fake.info_fails.lock().unwrap() {
-                                let e = json!({ "id": "fleet", "error": { "code": "x", "message": "no" } });
+                                let e = json!({ "id": "fleet", "error": { "code": "x", "message": ERROR_WORDS } });
                                 wr.write_all(format!("{e}\n").as_bytes()).await.unwrap();
                                 return;
                             }
@@ -3943,6 +3963,9 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// What the fake's refusals say: an error's words, which no report may quote.
+    pub(super) const ERROR_WORDS: &str = "MARKER-from-the-error";
 
     /// A host on a fake herdr, with a hub that is down: its writes go to the spool and replica.
     pub(super) async fn host_on_fake(dir: &Path, status: &str) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
@@ -4843,7 +4866,7 @@ pub(crate) mod tests {
     }
 
     /// A hub that is down (503) until `verdict` is set, then refuses every event with a 409.
-    async fn refusing_hub(verdict: Arc<std::sync::atomic::AtomicBool>) -> String {
+    pub(super) async fn refusing_hub(verdict: Arc<std::sync::atomic::AtomicBool>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().route(
