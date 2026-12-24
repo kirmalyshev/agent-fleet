@@ -22,16 +22,27 @@ url = "http://127.0.0.1:{port.hub}"
 # A scratch host (docs/DEV.md): its data in a folder of its own directly in /tmp, for the `{state}`
 # dir does not count as disposable and the host would act as a real one; its tmux server its own,
 # never the herdr or tmux you run agents in. The trap ends that server, which leaves this group,
-# and deletes the folder. `up` waits for the line that says SCRATCH.
+# and deletes the folder; it gives a hung host 4 s, less than the grace `down` gives the trap. `up` waits for the line that says SCRATCH.
 [services.host]
 before = """cargo build -q && : >"{state}/host.log" """
 run = """
 t=$(mktemp -d /tmp/af.XXXXXX) || exit 1
 export AGENT_FLEET_HOME="$t" AGENT_FLEET_CONFIG_DIR="$t" TMUX_TMPDIR="$t"
-trap 'kill $! 2>/dev/null; wait; tmux -L "agent-fleet-$AGENT_FLEET_INSTANCE" kill-server 2>/dev/null; rm -rf "$t"' EXIT
+end() {
+  tmux -L "agent-fleet-$AGENT_FLEET_INSTANCE" kill-server 2>/dev/null
+  kill $h 2>/dev/null
+  for i in 1 2 3 4; do kill -0 $h 2>/dev/null && sleep 1; done
+  kill -9 $h 2>/dev/null
+  wait
+  tmux -L "agent-fleet-$AGENT_FLEET_INSTANCE" kill-server 2>/dev/null
+  rm -rf "$t"
+}
+trap end EXIT
 trap 'exit 0' TERM INT HUP
 printf 'mux = "tmux"\n' >"$t/fleet.toml"
+: >"$t/agent-fleet"  # the mark by which the host's /tmp sweep knows a folder left behind
 "{root}/target/debug/agent-fleet" host --session dev --repo "kirmalyshev/agent-fleet={root}" &
+h=$!
 wait
 """
 health = """grep -q "SCRATCH host" "{state}/host.log" """

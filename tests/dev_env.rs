@@ -404,6 +404,16 @@ drop = "rm {root}/.db"
 /// is a scratch host on a tmux server of its own, and `down --release` leaves none of it.
 #[test]
 fn this_repositorys_hub_and_host_come_up_and_leave_nothing() {
+    up_and_down_leave_nothing(false);
+}
+
+/// A host that does not answer TERM must not use up the grace: the folder and the tmux server go.
+#[test]
+fn a_hung_host_of_this_repository_leaves_nothing_either() {
+    up_and_down_leave_nothing(true);
+}
+
+fn up_and_down_leave_nothing(hung: bool) {
     if Command::new("tmux").arg("-V").output().is_err() {
         assert!(
             std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
@@ -458,8 +468,21 @@ fn this_repositorys_hub_and_host_come_up_and_leave_nothing() {
             .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     });
+    // The host is the one child of the service's shell. Stopped, it takes no TERM.
+    let host = pids.last().and_then(|sh| {
+        let out = Command::new("pgrep")
+            .args(["-P", &sh.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    });
+    if let (true, Some(host)) = (hung, host) {
+        // SAFETY: kill only sends a signal, to the host this test started.
+        unsafe { libc::kill(host, libc::SIGSTOP) };
+    }
     let down = r.ok(&r.main, &["down", "--release"]);
 
+    assert!(host.is_some());
     assert!(up.status.success(), "{said}\n{log}");
     let dir = dir.unwrap();
     assert!(!dir.exists(), "{down}\n{log}");
@@ -471,7 +494,7 @@ fn this_repositorys_hub_and_host_come_up_and_leave_nothing() {
         .collect();
     assert_eq!(panes.len(), 2);
     let until = Instant::now() + Duration::from_secs(10);
-    for pid in pids.into_iter().chain(panes) {
+    for pid in pids.into_iter().chain(panes).chain(host.map(i64::from)) {
         while alive(pid) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
