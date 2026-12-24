@@ -7595,3 +7595,8 @@ mod tests {
         }
     }
 }
+
+/// Measurement only.
+pub(crate) fn zz_measure_1() -> usize {
+    1
+}
