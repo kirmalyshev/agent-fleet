@@ -259,6 +259,78 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByRole('heading', {name: 'Delete the 2024 import files?'}).waitFor();
     }));
 
+  // Playwright has no on-screen keyboard: what iOS tells the page about one is told by hand (#1659).
+  const KEYBOARD_UP = 420;
+  const keyboard = (page: Page, height: number, top = 0) =>
+    page.evaluate(
+      ([height, top]) => {
+        const view = window.visualViewport!;
+        Object.defineProperty(view, 'height', {configurable: true, get: () => height});
+        Object.defineProperty(view, 'offsetTop', {configurable: true, get: () => top});
+        view.dispatchEvent(new Event('resize'));
+      },
+      [height, top],
+    );
+  /** `l` is whole inside what is seen, and nothing lies over it or cuts it off. */
+  const inSight = async (l: Locator, height: number, top = 0) => {
+    const b = await box(l);
+    assert.ok(b.y >= top && b.y + b.height <= top + height, `at ${b.y}, ${b.height} high, seen ${top} to ${top + height}`);
+    assert.ok(await l.evaluate(node => {
+      const r = node.getBoundingClientRect();
+      return [r.top + 2, r.bottom - 2].every(y => node.contains(document.elementFromPoint(r.left + r.width / 2, y)));
+    }), 'covered');
+  };
+  const lines = (n: number) => Array.from({length: n}, (_, i) => `Step ${i + 1} of the plan`).join('\n');
+
+  for (const down of [false, true]) {
+    test(`Start new with the keyboard up: Send is seen with 1, 12 and 40 lines${down ? ', and with no coordinator up' : ''}`, () =>
+      open(async (page, hub) => {
+        if (down) {
+          hub.given(g => void (g.coordinator = null));
+          await polled(page);
+        }
+        await page.getByRole('button', {name: 'Start new'}).click();
+        const dialog = page.getByRole('dialog');
+        const send = dialog.getByRole('button', {name: 'Send'});
+        const field = dialog.getByRole('textbox');
+        await field.waitFor();
+        for (const top of [0, 60]) {
+          await keyboard(page, KEYBOARD_UP, top);
+          for (const n of [0, 1, 12, 40]) {
+            await field.fill(n ? lines(n) : '');
+            await soon(page, send.waitFor());
+            await inSight(send, KEYBOARD_UP, top);
+            await inSight(dialog.getByRole('button', {name: 'Close'}), KEYBOARD_UP, top);
+          }
+        }
+        // Safari has reported 100 px more than its keyboard leaves, and stayed there: Send is above that too.
+        for (const n of [0, 40]) {
+          await keyboard(page, KEYBOARD_UP + 100);
+          await field.fill(n ? lines(n) : '');
+          await inSight(send, KEYBOARD_UP);
+          await inSight(dialog.getByRole('button', {name: 'Close'}), KEYBOARD_UP);
+          assert.ok((await box(send)).height >= 44);
+        }
+        assert.equal(await send.count(), 1);
+        if (down) await dialog.getByText('No coordinator is up.', {exact: false}).waitFor();
+        // The keyboard is put away: the window is as it was.
+        await keyboard(page, 844);
+        await soon(page, send.waitFor());
+        assert.equal(Math.round((await box(dialog)).y), 8);
+      }));
+  }
+
+  test('a question with the keyboard up: what is typed and its Send are seen', () =>
+    open(async page => {
+      await openRow(page, 'first');
+      const field = screen(page).getByRole('textbox');
+      await field.fill(lines(12));
+      await field.focus();
+      await keyboard(page, KEYBOARD_UP, 60);
+      await inSight(screen(page).getByRole('button', {name: 'Send', exact: true}), KEYBOARD_UP, 60);
+      await inSight(button(page, 'Back'), KEYBOARD_UP, 60);
+    }));
+
   test('a sent task with a long text keeps when it was sent on one line (#1683)', () =>
     open(async (page, hub) => {
       hub.given(g => void g.sent.push({id: 't1', press: 'p', text: 'Fix the failing tests in my-repo and then open a pull request for review', since, state: 'sent'}));

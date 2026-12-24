@@ -580,7 +580,9 @@ show each tell twice.
   `hook mail`; Codex and Antigravity (`agy`) have no tool-call hook that adds context for the
   agent, so theirs arrive as before.
 - `hook signal` reports rate limits, permission prompts, questions and turn ends as
-  `agent.signal`, so `ps` and `doctor` can say why an agent is stuck.
+  `agent.signal`, so `ps` and `doctor` can say why an agent is stuck. On `Stop` it also keeps a
+  coordinator's or a lead's turn going, once, when its last message asks a question and the turn
+  raised or named no open ask of its own (see `docs/PROTOCOL.md`).
 - Devin CLI's compactions are counted only when they complete: add
   `"PostCompaction": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ]`
   to the `hooks` of `~/.config/devin/config.json`. Without it a Devin agent is never handed off
@@ -598,6 +600,8 @@ show each tell twice.
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
 as `coordinator.md` in the config dir; edit that copy to change it for the machine.
+The rule that a question to the operator is a card is added to the coordinator prompt and to a
+spawned lead's brief when the file behind it does not state it.
 `agent-fleet coordinator` prints it followed by a "Connected repositories" section: for each
 repository, the project rules to read first (`.agent-fleet/coordinator.md`
 and `AGENTS.md`, whichever exist; a repository with none is listed as
@@ -971,6 +975,11 @@ If the hub machine's address can change, give every address it may have, comma-s
 (`AGENT_FLEET_HUB=http://<address>:7710,http://<other address>:7710`): the host and the commands
 use the first that answers with their token, and look again when it fails. The token is sent to
 every address in the list, so list only addresses of your own hub.
+
+From another machine the commands fetch the fleet's state compressed. An address written as
+loopback (`localhost`, `127.0.0.1`) counts as this machine and gets it plain. At the near end of
+a tunnel, give the address a name of its own: a line `127.0.0.1 fleet-hub` in `/etc/hosts` and
+`AGENT_FLEET_HUB=http://fleet-hub:7710`.
 
 ### Run on Orca
 

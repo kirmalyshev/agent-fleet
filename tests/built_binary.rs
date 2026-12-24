@@ -1,5 +1,8 @@
 //! The built `agent-fleet` binary, run as the hub's follow check runs it.
 
+mod common;
+
+use common::{HubSocket, write_script};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -41,69 +44,6 @@ fn log(path: &Path, rows: &[(&str, &str, &str)]) {
         )
         .unwrap();
     }
-}
-
-/// The listening socket of a hub a test starts, bound here and handed over as a restarting hub
-/// hands its own to its successor (#789). A port chosen and released before the hub binds it can
-/// be taken meanwhile, by a test running beside this one (scripts/ci-test.sh).
-struct HubSocket {
-    addr: String,
-    socket: std::net::TcpListener,
-}
-
-impl HubSocket {
-    fn new() -> Self {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = socket.local_addr().unwrap().to_string();
-        Self { addr, socket }
-    }
-
-    /// Starts `hub` (`agent-fleet hub`, with `--listen` this address) on the socket, and lets go
-    /// of it here: a hub that dies leaves its port refusing, not queueing.
-    fn spawn(self, hub: &mut Command) -> std::process::Child {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::process::CommandExt;
-        let fd = self.socket.as_raw_fd();
-        hub.env("AGENT_FLEET_HUB_FDS", format!("{}={fd}", self.addr));
-        // SAFETY: fcntl alone between fork and exec, clearing close-on-exec in this child only.
-        unsafe {
-            hub.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = hub.spawn().unwrap();
-        drop(self.socket);
-        // Connecting succeeds before the hub is up: wait for an answer.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !answers(&self.addr) {
-            let gone = child.try_wait().unwrap();
-            assert!(
-                gone.is_none() && std::time::Instant::now() < until,
-                "the hub did not start: {gone:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        child
-    }
-}
-
-/// Whether something answers an HTTP request at `addr`.
-fn answers(addr: &str) -> bool {
-    use std::io::{Read as _, Write as _};
-    let Ok(mut c) = std::net::TcpStream::connect(addr) else {
-        return false;
-    };
-    let second = Some(std::time::Duration::from_secs(1));
-    c.set_read_timeout(second).unwrap();
-    write!(
-        c,
-        "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )
-    .is_ok()
-        && c.read(&mut [0; 1]).is_ok_and(|n| n == 1)
 }
 
 #[test]
@@ -1371,24 +1311,6 @@ fn a_tell_is_read_only_once_the_transcript_shows_it_whatever_command_looks() {
     }
 }
 
-/// Writes an executable script from a child process: a write descriptor held here would be
-/// inherited by a child another test thread forks, and running the script then fails with
-/// "Text file busy".
-fn write_script(path: &std::path::Path, body: &str) {
-    let ok = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"",
-            "sh",
-            body,
-        ])
-        .arg(path)
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "write {}", path.display());
-}
-
 /// #1415: `ask` refuses a long question before anything is raised, and says where the rest goes.
 #[test]
 fn ask_refuses_a_question_over_300_characters() {
@@ -2069,6 +1991,93 @@ fn an_offline_dep_add_is_refused_for_a_task_neither_replica_nor_spool_has() {
     assert!(err.contains("no task task:p/new"), "{err}");
     assert!(err.contains("retry when the hub is back"), "{err}");
     assert!(!fleet.join("spool.jsonl").exists());
+}
+
+/// #1538 through the real command: `hook signal` refuses a lead's `Stop` on a question with no
+/// card and writes no `turn_end`; the retry of that turn passes and writes it.
+#[test]
+fn hook_signal_refuses_a_leads_turn_on_a_question_with_no_card() {
+    use std::io::{BufRead, Write};
+    let fleet = ReviewHub::start(&[]);
+    let h = fleet.home.path();
+    // A herdr whose every pane holds `lead`, a claude.
+    let sock = h.join("herdr.sock");
+    let herdr = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for s in herdr.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let _ = s.write_all(
+                b"{\"id\":\"fleet\",\"result\":{\"agent\":{\"name\":\"lead\",\"agent\":\"claude\"}}}\n",
+            );
+        }
+    });
+    let text = include_str!("../src/signal/card/fixtures/missed-limit.jsonl");
+    let transcript = h.join("session.jsonl");
+    std::fs::write(&transcript, text).unwrap();
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let mut input = serde_json::json!({
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "transcript_path": &transcript,
+        "last_assistant_message": last["message"]["content"][0]["text"],
+    });
+    let stop = |input: &serde_json::Value| {
+        let mut c = fleet
+            .cli()
+            .args(["hook", "signal"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SESSION", "s")
+            .env("HERDR_SOCKET_PATH", &sock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let turn_ends = || -> i64 {
+        rusqlite::Connection::open(h.join("hub.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM events WHERE type = 'agent.signal' AND json LIKE '%turn_end%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // A check that runs out of time on a loaded machine lets the turn end: run it again.
+    let mut tries = 0;
+    loop {
+        let before = turn_ends();
+        let out = stop(&input);
+        if !out.is_empty() {
+            let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(out["decision"], "block", "{out}");
+            assert_eq!(turn_ends(), before, "a refused end is no turn_end");
+            break;
+        }
+        tries += 1;
+        assert!(tries < 10, "never refused");
+    }
+
+    input["stop_hook_active"] = true.into();
+    let before = turn_ends();
+    let mut tries = 0;
+    while turn_ends() == before {
+        assert_eq!(stop(&input), "", "once a turn");
+        tries += 1;
+        assert!(tries < 10, "no turn_end");
+    }
 }
 
 /// #1559: a host whose data dir is disposable does not take a multiplexer it was not given.

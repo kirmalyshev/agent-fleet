@@ -1,7 +1,7 @@
 // The prompt for a new task (#1496), in Start new's dialog and in an empty Inbox (#1535), and the
 // tasks sent from it. A press is one of the Inbox's presses (`answers.ts`): its id, the retry and
 // the kept text are theirs.
-import {useEffect, useRef, useState, type CSSProperties, type FocusEvent} from 'react';
+import {useEffect, useRef, useState, type CSSProperties, type FocusEvent, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -17,6 +17,7 @@ import {age, type Board, type Given, type Started} from './board.ts';
 import type {Item} from './inbox.ts';
 import {NEW_TASK, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {ArrowRight} from 'lucide-react';
+import {useKeptInSight, useSeen} from './seen.ts';
 import {useSendKey} from './SendKey.tsx';
 import {agentSays, startedTree, taskSays, type Says} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
@@ -183,6 +184,7 @@ export function GiveTask({
   isPrompt,
   isDialog,
   onSent,
+  titleRow,
 }: {
   given: NonNullable<Board['given']>;
   skew: number;
@@ -190,6 +192,8 @@ export function GiveTask({
   isDialog?: boolean;
   /** The hub took a press made here. */
   onSent?: () => void;
+  /** The window's title row, drawn with what belongs in it: a phone's Send. */
+  titleRow?: (send: ReactNode) => ReactNode;
 }) {
   const draft = useKept().cards[NEW_TASK]?.draft ?? '';
   const mine = useAnswers()[NEW_TASK];
@@ -201,6 +205,9 @@ export function GiveTask({
   const {isMobile} = useAppShellMobile();
   const sendKey = useSendKey();
   const field = useRef<HTMLTextAreaElement>(null);
+  const scrolls = useRef<HTMLDivElement>(null);
+  const seen = useSeen();
+  useKeptInSight(scrolls, isDialog && isMobile ? seen : null);
   const hasField = isPrompt || isFocused;
   const pressed = useRef<string>(undefined);
   const isTaken = (mine?.phase === 'sent' && mine.press === pressed.current) || given.sent.some(g => g.press === pressed.current);
@@ -254,7 +261,9 @@ export function GiveTask({
       The coordinator splits it up and starts the agents.
     </Text>
   );
-  const sendButton = <Button label="Send" variant={canSend ? 'primary' : 'secondary'} isDisabled={!canSend} endContent={sendKey} onClick={send} />;
+  const sendButton = (
+    <Button label="Send" variant={canSend ? 'primary' : 'secondary'} isDisabled={!canSend} endContent={sendKey} style={isDialog && isMobile ? {minHeight: 44} : undefined} onClick={send} />
+  );
   const examples = !draft && (
     <div ref={appear}>
       {isMobile ? (
@@ -285,17 +294,19 @@ export function GiveTask({
 
   if (isDialog) {
     return (
-      <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)}>
-        <VStack gap={3} style={{padding: '8px 20px 16px'}}>
+      <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)} style={isMobile ? {minHeight: 0} : undefined}>
+        {titleRow?.(isMobile ? sendButton : null)}
+        <VStack ref={scrolls} gap={3} style={{padding: '8px 20px 16px', ...(isMobile && {minHeight: 0, overflowY: 'auto'})}}>
           {input}
           {examples}
           {notes}
         </VStack>
-        <HStack gap={3} hAlign="between" vAlign="center" style={{padding: '12px 12px 12px 20px', borderTop: '1px solid var(--color-border)'}}>
+        <HStack gap={3} hAlign="between" vAlign="center" style={{padding: '12px 12px 12px 20px', borderTop: '1px solid var(--color-border)', flexShrink: 0}}>
           <StackItem size="fill" style={{minWidth: 0}}>
             {helper}
           </StackItem>
-          <div style={{flexShrink: 0}}>{sendButton}</div>
+          {/* A phone has it at the top (#1659): Safari can report more room than its keyboard leaves. */}
+          {!isMobile && <div style={{flexShrink: 0}}>{sendButton}</div>}
         </HStack>
       </VStack>
     );
