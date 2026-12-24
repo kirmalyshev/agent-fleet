@@ -896,9 +896,19 @@ answer closes it; **Open in Inbox** goes to it.
 | ⌘+K (Ctrl+K off a Mac) | The command menu: an agent's name and Enter open it here |
 | Alt+T | Focus the terminal |
 | Alt+/ | Show every key |
+| Alt+D / Alt+Shift+D | Split right / down |
+| Alt+[ / Alt+] | Previous / next split |
+| Alt+W | Close the split |
 
 With the focus in the terminal these chords are still the board's; every other one, `?`, `J` and
 `/` included, reaches the pane.
+
+A window at least 900 px wide shows up to three panes, side by side or stacked: the two split
+chords, or their two buttons beside the pane's name or History, add the next agent not on the screen. All
+panes go one way; the other chord turns them. The focused pane has a border, takes the typing and
+shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pane that has it. Drag
+a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
+machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.

@@ -40,7 +40,7 @@ async function until(what: string, done: () => boolean | Promise<boolean>) {
   assert.fail(`never: ${what}`);
 }
 
-test('on tmux the coordinator’s pane is shown, typed into, read back and fitted', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, async () => {
+test('on tmux the coordinator’s pane is shown, typed into, read back and fitted, and a split resizes nothing', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'panes-tmux-'));
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -56,11 +56,19 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     const pane = tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=s:', `${dir}/claude ${dir}/agent.sh ${got} ${dir}/go`);
     tmux('set-option', '-w', '-t', pane, '@fleet', '1');
     tmux('set-option', '-p', '-t', pane, '@fleet_name', 'coordinator');
+    // A lead in a window of its own, of another size, for the split.
+    const leadGot = join(dir, 'lead-got');
+    const leadPane = tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=s:', `${dir}/claude ${dir}/agent.sh ${leadGot} ${dir}/lead-go`);
+    tmux('set-option', '-w', '-t', leadPane, '@fleet', '1');
+    tmux('set-option', '-p', '-t', leadPane, '@fleet_name', 'lead');
     const read = () => (existsSync(got) ? readFileSync(got, 'utf8') : '');
+    const leadRead = () => (existsSync(leadGot) ? readFileSync(leadGot, 'utf8') : '');
     // What tmux itself answers, with no browser there.
     await until('tmux answered', () => read().includes('$y'));
     const answers = read();
-    const size = () => tmux('display-message', '-p', '-t', pane, '#{window_width}x#{window_height}');
+    const size = (of = pane) => tmux('display-message', '-p', '-t', of, '#{window_width}x#{window_height}');
+    await until('tmux answered the lead', () => leadRead().includes('$y'));
+    const leadAnswers = leadRead();
 
     hub = spawn(bin!, ['--instance', instance, '--token-file', join(dir, 'token'), 'hub', '--listen', `127.0.0.1:${port}`], {
       env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet')},
@@ -76,6 +84,9 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     };
     await post(0, 'host', `host:${host}`, 'agent.up', {agent, host, kind: 'claude', state: 'idle', pane});
     await post(1, 'agent', agent, 'agent.role', {agent, level: 'root-coordinator'});
+    const lead = `agent:${host}/s/lead`;
+    await post(2, 'host', `host:${host}`, 'agent.up', {agent: lead, host, kind: 'claude', state: 'idle', pane: leadPane});
+    await post(3, 'agent', lead, 'agent.role', {agent: lead, level: 'domain-lead'});
 
     const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
     const problems: string[] = [];
@@ -110,6 +121,24 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     await page.getByRole('button', {name: 'Back to live'}).click();
 
     assert.equal(size(), '100x30', 'watching resized nothing');
+    // Two panes at once: each takes its own typing, and neither window changes size.
+    const before = read();
+    await page.locator('[data-pane]').click();
+    await page.keyboard.press('Alt+d');
+    await page.locator('[data-focused] [data-pane] .xterm-rows').getByText('ready').waitFor();
+    await page.locator('[data-focused] [data-pane] textarea').focus();
+    await page.keyboard.type('two');
+    await until('the lead was typed into', () => leadRead().endsWith('two'));
+    await page.keyboard.press('Alt+[');
+    await page.keyboard.type('one');
+    await until('the coordinator was typed into', () => read().endsWith('one'));
+    assert.equal(read(), `${before}one`);
+    assert.equal(leadRead(), `${leadAnswers}two`);
+    await new Promise(next => setTimeout(next, 500));
+    assert.deepEqual([size(), size(leadPane)], ['100x30', '100x30'], 'a split resized nothing');
+    await page.keyboard.press('Alt+]');
+    await page.keyboard.press('Alt+w');
+    await page.locator('[data-split]').nth(1).waitFor({state: 'detached'});
     await page.getByRole('button', {name: 'Fit to this screen'}).click();
     await until('fitted', () => size() !== '100x30');
     await page.getByRole('button', {name: 'Release size'}).click();

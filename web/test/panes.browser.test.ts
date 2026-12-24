@@ -303,7 +303,7 @@ test('after a jump by name the list again puts who needs you first', async () =>
         return !!at && document.getElementById(at)?.textContent?.includes('a-lead');
       });
       await page.keyboard.press('Enter');
-      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+      await page.locator('[data-talk] [data-split$="a-lead"]').waitFor();
       panes = [seat, lead('a-lead'), {...lead('b-lead'), state: 'blocked'}];
       await page.waitForFunction(() => document.querySelectorAll('[data-talk] nav a')[1]?.textContent?.includes('b-lead'), null, {timeout: 8000});
       assert.deepEqual(await names(page), ['Coordinator', 'b-lead', 'a-lead']);
@@ -356,7 +356,7 @@ test('Panes keeps Start new, and J, K and Enter open a tab', async () => {
       await page.keyboard.press('j');
       await page.keyboard.press('j');
       await page.keyboard.press('Enter');
-      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+      await page.locator('[data-talk] [data-split$="a-lead"]').waitFor();
     });
     await hub.open('#tab=panes&token=good', PHONE, async page => {
       await page.getByRole('link', {name: /a-lead/}).waitFor();
@@ -513,3 +513,126 @@ for (const [where, view] of [['1440', DESK], ['390', PHONE]] as const) {
       assert.ok((await menu()) < 60, 'kept over a reload');
     }));
 }
+
+/** Panes with three agents, each with a socket of its own that keeps what it was sent. */
+async function three(page: Page) {
+  const panes = new Map<string, {said: unknown[]; isOpen: boolean}>();
+  await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
+    const name = new URL(socket.url()).searchParams.get('agent')!.split('/').at(-1)!;
+    const pane = {said: [] as unknown[], isOpen: true};
+    panes.set(name, pane);
+    socket.onMessage(said => void pane.said.push(JSON.parse(String(said))));
+    socket.onClose(() => void (pane.isOpen = false));
+    socket.send(frame(80, 24));
+  });
+  await page.reload();
+  await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+  return panes;
+}
+
+const split = (page: Page, name: string) => page.locator('[data-talk]').getByRole('group', {name});
+const focusedSplit = (page: Page) => page.locator('[data-talk] [data-focused]').getAttribute('aria-label');
+/** The terminal of `name` has the focus and takes typing. */
+const typing = (page: Page, name: string) =>
+  page.waitForFunction(name => {
+    const at = document.activeElement?.closest('[data-split]');
+    return document.activeElement?.tagName === 'TEXTAREA' && at?.getAttribute('aria-label') === name && at.hasAttribute('data-focused') && !at.textContent!.includes('Connecting');
+  }, name);
+
+async function withThree(run: () => Promise<void>) {
+  const lead = (name: string) => ({...seat, agent: `agent:studio/acme/${name}`, role: 'domain-lead'});
+  panes = [seat, lead('a-lead'), lead('b-lead')];
+  try {
+    await run();
+  } finally {
+    panes = [seat];
+  }
+}
+
+test('each split types only into its own pane, and no split resizes one', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      const sockets = await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      await page.keyboard.type('a');
+      await page.keyboard.press('Alt+Shift+D');
+      await typing(page, 'b-lead');
+      await page.keyboard.type('b');
+      await page.keyboard.press('Alt+]');
+      await typing(page, 'Coordinator');
+      await page.keyboard.type('c');
+      await page.keyboard.press('Alt+[');
+      await typing(page, 'b-lead');
+      await page.keyboard.type('d');
+      // A click moves the address with the typing.
+      await split(page, 'a-lead').locator('[data-pane]').click();
+      await typing(page, 'a-lead');
+      await page.keyboard.type('e');
+      // A tab already on the screen takes no second pane.
+      await page.getByRole('navigation', {name: 'Agents'}).getByRole('link', {name: /Coordinator/}).click();
+      await page.waitForFunction(() => document.querySelector('[data-talk] [data-focused]')?.getAttribute('aria-label') === 'Coordinator');
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 3);
+      // The address moves with no click, as Back or a link does: the typing goes with it.
+      await split(page, 'a-lead').locator('[data-pane]').click();
+      await typing(page, 'a-lead');
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await typing(page, 'Coordinator');
+      await page.keyboard.type('f');
+
+      const text = (name: string) => sockets.get(name)!.said;
+      const typed = (letters: string) => [...letters].map(letter => ({type: 'text', text: letter}));
+      await arrived(text('coordinator'), 2);
+      assert.deepEqual(text('coordinator'), typed('cf'));
+      assert.deepEqual(text('a-lead'), typed('ae'));
+      assert.deepEqual(text('b-lead'), typed('bd'));
+
+      // The divider takes the arrows, and tells no pane anything.
+      const width = async () => (await split(page, 'Coordinator').boundingBox())!.height;
+      const before = await width();
+      await page.getByRole('separator', {name: 'Resize the split'}).first().focus();
+      for (let i = 0; i < 5; i++) await page.keyboard.press('ArrowDown');
+      assert.ok((await width()) > before, 'the pane grew');
+      assert.equal([...sockets.values()].flatMap(s => s.said).length, 6);
+
+      // Closing an unfocused one leaves the focus where it is.
+      await split(page, 'b-lead').getByRole('button', {name: 'Close b-lead'}).click();
+      await typing(page, 'Coordinator');
+      await split(page, 'b-lead').waitFor({state: 'detached'});
+      assert.equal(sockets.get('b-lead')!.isOpen, false);
+      await page.keyboard.press('Alt+w');
+      await split(page, 'Coordinator').waitFor({state: 'detached'});
+      await page.locator('[data-talk] [data-split$="a-lead"][data-focused]').waitFor();
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 1);
+      // One pane has no heading of its own: its tab names it.
+      assert.equal(await page.locator('[data-talk] [data-split] h2').count(), 0);
+      // The last pane stays.
+      await page.keyboard.press('Alt+w');
+      await page.waitForTimeout(200);
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 1);
+    }),
+  ));
+
+test('a split is kept while another tab is shown, and below 900 px there is none', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.getByRole('button', {name: 'Split right'}).click();
+      await typing(page, 'a-lead');
+      const tops = await page.locator('[data-talk] [data-split]').evaluateAll(all => all.map(node => node.getBoundingClientRect().top));
+      assert.equal(tops[0], tops[1], 'side by side');
+      await page.evaluate(() => void (location.hash = 'kanban'));
+      await page.locator('[data-talk]').waitFor({state: 'detached'});
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await split(page, 'a-lead').waitFor();
+      assert.equal(await focusedSplit(page), 'Coordinator');
+      await page.setViewportSize({width: 899, height: 900});
+      await page.waitForFunction(() => document.querySelectorAll('[data-talk] [data-split]').length === 1);
+      for (const name of ['Split right', 'Split down']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
+      await page.setViewportSize({width: 1440, height: 900});
+      await split(page, 'a-lead').waitFor();
+    }),
+  ));

@@ -52,7 +52,18 @@ function History({text, cols, rows, fontSize, mode}: {text: string; cols: number
   return <div ref={host} />;
 }
 
-export function PaneTerm({agent, token, below}: {agent: string; token: string; /** Between the terminal and a phone's keys. */ below?: ReactNode}) {
+type Props = {
+  agent: string;
+  token: string;
+  /** A split that is not focused: no hint, and no Fit beside it. */
+  isBrief?: boolean;
+  /** Said after the buttons of the first row: who this is, where no heading says it. */
+  about?: ReactNode;
+  /** Between the terminal and a phone's keys. */
+  below?: ReactNode;
+};
+
+export function PaneTerm({agent, token, isBrief = false, about, below}: Props) {
   const box = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input) => void>(() => {});
@@ -170,11 +181,13 @@ export function PaneTerm({agent, token, below}: {agent: string; token: string; /
         ) : (
           <Button size="sm" variant="secondary" label="Back to live" onClick={() => setHistory(null)} />
         )}
-        {!onlyReads && <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />}
+        {/* Offered only beside its warning; a held size keeps its release. */}
+        {!onlyReads && (!isBrief || isFitted) && <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />}
+        {about}
         {/* A phone has no room for the hint; the socket's state still shows. */}
-        {(!isNarrow || note) && (
+        {((!isNarrow && !isBrief) || note) && (
           <Text type="supporting" color="secondary">
-            {!isNarrow && !onlyReads && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
+            {!isNarrow && !isBrief && !onlyReads && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
             {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : 'Watching. Click the terminal to type.')}
           </Text>
         )}
