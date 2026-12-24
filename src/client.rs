@@ -282,6 +282,20 @@ const COOLDOWN: Duration = Duration::from_secs(60);
 /// answers costs a command this, not a connect timeout.
 const NEXT_HUB_AFTER: Duration = Duration::from_millis(250);
 
+/// How long a post waits for the hub's answer before the event goes to the spool.
+const POST_TIMEOUT: Duration = Duration::from_secs(10);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_POST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn post_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_POST.get() {
+        return short;
+    }
+    POST_TIMEOUT
+}
+
 /// How long a URL of a list has to answer a probe, which costs a hub next to nothing. One that
 /// connects and stays silent is a hub that hangs, or one still reading its log.
 ///
@@ -443,7 +457,7 @@ impl Client {
             http,
             spool,
             cooling_until: Default::default(),
-            post_timeout: Duration::from_secs(10),
+            post_timeout: post_timeout(),
             #[cfg(test)]
             before_spool_append: None,
         }
@@ -1498,6 +1512,12 @@ mod tests {
             }
         }
         panic!("the queue of {at} never filled");
+    }
+
+    /// #1563: the shipped wait for a post.
+    #[test]
+    fn a_post_waits_ten_seconds_for_the_hubs_answer() {
+        assert_eq!(POST_TIMEOUT, Duration::from_secs(10));
     }
 
     /// #1480: an address that drops packets is a dead one, not a hub that hangs: with nothing
