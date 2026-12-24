@@ -159,7 +159,7 @@ pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
 /// The programs whose state the screen tells.
 pub(crate) fn readable() -> impl Iterator<Item = &'static str> {
     let read = |p: &&Program| !matches!(p.screen.state, StateReader::Unread);
-    super::PROGRAMS.into_iter().filter(read).map(|p| p.kind)
+    super::PROGRAMS.iter().copied().filter(read).map(|p| p.kind)
 }
 
 /// Whether the composer of a `kind` agent shows on `screen`: the only place a brief can land. It

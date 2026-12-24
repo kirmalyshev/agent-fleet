@@ -6248,7 +6248,7 @@ profile = "devin"
     }
 
     /// A spawn of profile `kind` (prefix `cx-`) against the stub, `script` after the worktree.
-    async fn program_spawn(
+    pub(crate) async fn program_spawn(
         kind: &str,
         script: &[(&str, Vec<Value>)],
     ) -> (Vec<(String, Value)>, SpawnResult) {

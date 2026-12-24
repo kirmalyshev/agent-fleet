@@ -72,7 +72,7 @@ impl Compaction {
 }
 
 /// In the order `init` lists them.
-pub(crate) const PROGRAMS: [&Program; 7] = [
+pub(crate) const PROGRAMS: &[&Program] = &[
     &claude::CLAUDE,
     &codex::CODEX,
     &devin::DEVIN,
@@ -95,19 +95,19 @@ pub(crate) const PROCESSES: [&str; PROGRAMS.len()] = {
 
 /// The kinds `init` looks for.
 pub(crate) fn offered() -> Vec<&'static str> {
-    let offered = PROGRAMS.into_iter().filter(|p| p.offered != Offer::No);
+    let offered = PROGRAMS.iter().copied().filter(|p| p.offered != Offer::No);
     offered.map(|p| p.kind).collect()
 }
 
 impl Program {
     pub fn of(kind: &str) -> Option<&'static Program> {
-        PROGRAMS.into_iter().find(|p| p.kind == kind)
+        PROGRAMS.iter().copied().find(|p| p.kind == kind)
     }
 
     /// The program a process of this name runs. Cursor's and Grok's processes get their name
     /// from `kill::name_program` first.
     pub fn of_process(name: &str) -> Option<&'static Program> {
-        PROGRAMS.into_iter().find(|p| p.process == name)
+        PROGRAMS.iter().copied().find(|p| p.process == name)
     }
 }
 
