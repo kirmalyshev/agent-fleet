@@ -62,7 +62,7 @@ impl Drop for Fleet {
 impl Fleet {
     fn start() -> Fleet {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["bin", "tmux", "hub"] {
+        for sub in ["bin", "t", "hub"] {
             std::fs::create_dir(dir.path().join(sub)).unwrap();
         }
         write_script(&dir.path().join("bin/claude"), CLAUDE);
@@ -98,10 +98,11 @@ impl Fleet {
         std::fs::File::create(self.path(&format!("{name}.log"))).unwrap()
     }
 
-    /// Unique to this run, so no tmux server or instance is another's.
+    /// Unique to this run, so no tmux server or instance is another's. Short, as the folder `t`:
+    /// a unix socket's path has at most 107 characters, and an agent's temp dir takes over half.
     fn instance(&self, host: &str) -> String {
         let run = self.dir.path().file_name().unwrap().to_string_lossy();
-        format!("two{host}{}", run.trim_start_matches(".tmp"))
+        format!("{}{}", &host[..1], run.trim_start_matches(".tmp"))
     }
 
     /// `agent-fleet` as `host` runs it: nothing of the caller's environment reaches it.
@@ -125,7 +126,7 @@ impl Fleet {
             ("LANG", "C.UTF-8".into()),
             ("HOME", at(host)),
             ("AGENT_FLEET_CONFIG_DIR", at(&format!("{host}/cfg"))),
-            ("TMUX_TMPDIR", at("tmux")),
+            ("TMUX_TMPDIR", at("t")),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
         ]
     }
