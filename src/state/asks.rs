@@ -945,6 +945,8 @@ impl State {
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_asks(&mut self, e: &Event, k: &Known) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("fold_asks");
         let ts = e.ts;
         match k {
             Known::AskRaised(d) => {

@@ -455,6 +455,8 @@ impl State {
     /// delivered. The copy waits for the handoff proof; it never comes from a bare `replaces`
     /// claim, and an answer that lands after `agent.up` completes the same inheritance then.
     pub(super) fn inherit_delivered(&mut self, agent: &str) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("inherit_delivered");
         if !self.agents.contains_key(agent) || self.delivered.contains_key(agent) {
             return;
         }
@@ -477,6 +479,8 @@ impl State {
     /// the replaced incarnation's own handoff state is the proof: an ok answer to a request
     /// that never opened that handoff moves no implementer.
     pub(super) fn successful_replacement_spawn_of(&self, agent: &str) -> Option<&Spawn> {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("successful_replacement_spawn_of");
         self.spawns
             .values()
             .filter(|sp| {
@@ -507,6 +511,8 @@ impl State {
 
     /// The latest `spawn.requested` for `agent`, with its request id, if the fleet spawned it.
     pub fn spawn_entry_of(&self, agent: &str) -> Option<(&String, &Spawn)> {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("spawn_entry_of");
         self.spawns
             .iter()
             .filter(|(_, s)| s.request.agent == agent)
@@ -592,6 +598,8 @@ impl State {
         &'a self,
         replacement: &Spawn,
     ) -> Option<(&'a String, &'a Spawn)> {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("handoff_target");
         if !replacement.result().is_some_and(|r| r.ok) {
             return None;
         }
@@ -626,6 +634,8 @@ impl State {
         &'a self,
         replacement: &Spawn,
     ) -> Option<(&'a String, &'a Spawn)> {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("current_handoff_target");
         let (id, target) = self.handoff_target(replacement)?;
         let (current, _) = self.spawn_entry_of(&target.request.agent)?;
         (current == id).then_some((id, target))
@@ -636,6 +646,8 @@ impl State {
         &'a self,
         r: &SpawnRequested,
     ) -> Option<(&'a String, &'a Spawn)> {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("current_handoff_target_of_request");
         let replacement = self
             .spawns
             .values()
@@ -1388,6 +1400,8 @@ impl State {
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_spawns(&mut self, e: &Event, k: &Known) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("fold_spawns");
         let ts = e.ts;
         match k {
             Known::SpawnRequested(d) => {
@@ -1535,6 +1549,8 @@ pub(crate) const HOST_DOWN_AFTER: chrono::Duration = chrono::Duration::minutes(3
 /// Who hears about an agent's retire: its spawn's `lead`, else the agent that spawned it, else
 /// the root coordinator.
 pub fn lead_of(sp: &Spawn) -> String {
+    #[cfg(test)]
+    let _p = crate::state::prof::Span::new("lead_of");
     sp.request
         .lead
         .clone()
@@ -1574,6 +1590,8 @@ pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String
 
 /// The latest fleet spawn of an agent: by full id or by its name in the session.
 pub fn find_spawn<'a>(state: &'a State, agent: &str) -> Option<&'a Spawn> {
+    #[cfg(test)]
+    let _p = crate::state::prof::Span::new("find_spawn");
     find_spawn_entry(state, agent).map(|(_, s)| s)
 }
 

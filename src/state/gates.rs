@@ -101,6 +101,8 @@ impl State {
     /// The fold of `gate.started`, `gate.lane` and `gate.finished`. A lane or a finish folds
     /// only into a run of its own project that the same actor started: `re` names it.
     pub(super) fn fold_gates(&mut self, e: &Event, k: &Known) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("fold_gates");
         match k {
             Known::GateStarted(d) => {
                 self.gates.insert(

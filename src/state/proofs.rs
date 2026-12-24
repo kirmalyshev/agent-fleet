@@ -367,6 +367,8 @@ impl State {
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
     pub(super) fn fold_proofs(&mut self, e: &Event, k: &Known) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("fold_proofs");
         let ts = e.ts;
         match k {
             // Only its own host may report or clear a service's ownership.

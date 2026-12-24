@@ -1474,6 +1474,8 @@ impl State {
     /// Drops what `agent`'s life that just ended left behind: what it was asked, told and
     /// seen doing. Its tasks, PRs and spawn record are the id's, and stay.
     fn end_life(&mut self, agent: &str) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("end_life");
         self.waiting.remove(agent);
         self.idle.remove(agent);
         self.reports.remove(agent);
@@ -1488,6 +1490,8 @@ impl State {
 
     /// #458: forget `agent`'s size, remembering its program session against a late re-send.
     fn drop_context(&mut self, agent: &str, at: DateTime<Utc>) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("drop_context");
         if let Some(c) = self.context.remove(agent)
             && c.session.is_some()
         {
@@ -1629,11 +1633,15 @@ impl State {
 
     /// What was rung to `agent` reached a conversation that is over.
     fn forget_rings(&mut self, agent: &str) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("forget_rings");
         self.move_rung(agent, MailEvent::Left);
     }
 
     /// Moves every tell rung to `agent` by `event`.
     fn move_rung(&mut self, agent: &str, event: MailEvent) {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("move_rung");
         let rung: Vec<String> = self
             .mail
             .iter()
@@ -3196,8 +3204,110 @@ impl State {
     }
 }
 
+/// Test-only timers for the fold profile (#1235): each `Span` adds its life to its name's
+/// total, inclusive of what it calls.
+#[cfg(test)]
+pub(crate) mod prof {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        pub static TOTALS: RefCell<HashMap<&'static str, (u64, Duration)>> = RefCell::new(HashMap::new());
+    }
+    pub struct Span(&'static str, Instant);
+    impl Span {
+        pub fn new(name: &'static str) -> Self {
+            Span(name, Instant::now())
+        }
+    }
+    impl Drop for Span {
+        fn drop(&mut self) {
+            let d = self.1.elapsed();
+            TOTALS.with(|t| {
+                let mut t = t.borrow_mut();
+                let x = t.entry(self.0).or_default();
+                x.0 += 1;
+                x.1 += d;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// #1235: profiles the fold of a real replica (`AF_PROFILE_REPLICA=<replica.db>`): the time
+    /// per event over each 50k slice, and the event types that cost the most. Run with
+    /// `cargo test --release -- --ignored fold_profile --nocapture --test-threads 1`.
+    #[test]
+    #[ignore]
+    fn fold_profile() {
+        use std::time::{Duration, Instant};
+        let Ok(path) = std::env::var("AF_PROFILE_REPLICA") else {
+            return;
+        };
+        let store = crate::store::Store::open_readonly(std::path::Path::new(&path)).unwrap();
+        let mut s = State::default();
+        let mut by_type: std::collections::HashMap<String, (u64, Duration)> = Default::default();
+        let (mut n, mut last, mut read) = (0u64, None::<String>, Duration::ZERO);
+        let (t0, mut slice) = (Instant::now(), Instant::now());
+        loop {
+            let r = Instant::now();
+            let page = store.after(last.as_deref(), 10_000).unwrap();
+            read += r.elapsed();
+            if page.is_empty() {
+                break;
+            }
+            for e in page {
+                let ty = match &e.body {
+                    Body::Known(k) => k.type_name().to_string(),
+                    _ => "unknown".to_string(),
+                };
+                let t = Instant::now();
+                s.apply(&e);
+                let d = t.elapsed();
+                let x = by_type.entry(ty).or_default();
+                x.0 += 1;
+                x.1 += d;
+                n += 1;
+                if n % 50_000 == 0 {
+                    eprintln!(
+                        "{n:>7} events: {:.3} ms/event over the last 50k; {:?} so far",
+                        slice.elapsed().as_secs_f64() * 1000.0 / 50_000.0,
+                        t0.elapsed()
+                    );
+                    slice = Instant::now();
+                }
+                last = Some(e.id.clone());
+            }
+        }
+        eprintln!(
+            "{n} events in {:?}, of which reading {:?}",
+            t0.elapsed(),
+            read
+        );
+        let mut v: Vec<_> = by_type.into_iter().collect();
+        v.sort_by_key(|(_, (_, d))| std::cmp::Reverse(*d));
+        let mut spans: Vec<_> = prof::TOTALS
+            .with(|t| t.borrow().clone())
+            .into_iter()
+            .collect();
+        spans.sort_by_key(|(_, (_, d))| std::cmp::Reverse(*d));
+        for (name, (c, d)) in &spans {
+            eprintln!(
+                "span {name:<36} {c:>8} calls {:>9.1} s total {:>8.3} ms/call",
+                d.as_secs_f64(),
+                d.as_secs_f64() * 1000.0 / *c as f64
+            );
+        }
+        for (ty, (c, d)) in v.iter().take(12) {
+            eprintln!(
+                "{ty:<22} {c:>7} events {:>9.1} s total {:>8.3} ms/event",
+                d.as_secs_f64(),
+                d.as_secs_f64() * 1000.0 / *c as f64
+            );
+        }
+    }
+
     use super::*;
     use crate::event::*;
 

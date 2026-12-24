@@ -495,6 +495,8 @@ impl State {
 
     /// The tells the digest `digest` stands for.
     pub(super) fn batched(&self, digest: &str) -> Vec<String> {
+        #[cfg(test)]
+        let _p = crate::state::prof::Span::new("batched");
         self.mail
             .iter()
             .filter(|(_, m)| matches!(m.state(), MailState::Digested { digest: d } if d == digest))
