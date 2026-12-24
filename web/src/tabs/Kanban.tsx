@@ -14,6 +14,7 @@ import {folded} from '../answers.ts';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbox.ts';
+import {PlainWords} from '../PlainWords.tsx';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {useGrowing} from '../useGrowing.ts';
@@ -124,7 +125,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
         <Collapsible isOpen={isOpen} onOpenChange={open => setOpen(`ask:${id}`, open)} trigger={
           // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
           <VStack gap={1} style={{contain: 'inline-size'}}>
-            <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word">{headingOf(id, ask, board.state.tasks, many)}</Text>
+            <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word"><PlainWords text={headingOf(id, ask, board.state.tasks, many)} /></Text>
             <Name>{short(item?.lead?.agent ?? ask.by)}</Name>
             <Small>{[reference, since(ask.since)].filter(Boolean).join(' · ')}</Small>
             {!item && <Small>Its lead answers this one.</Small>}

@@ -795,9 +795,65 @@ impl State {
     }
 }
 
+/// A command the operator is to run travels as a line of the ask's `context` (#1641), so it
+/// needs no event field: `$ <machine>: <command>`, or `$ <command>` written by hand. The board
+/// reads it the same way (`web/src/inbox.ts`).
+const COMMAND_MARK: &str = "$ ";
+
+/// The context line `agent-fleet ask --run` writes.
+pub fn command_line(machine: &str, command: &str) -> String {
+    format!("{COMMAND_MARK}{machine}: {command}")
+}
+
+/// The machine, when the line names one, and the command of a command line.
+pub fn parse_command_line(line: &str) -> Option<(Option<&str>, &str)> {
+    let rest = line
+        .strip_prefix(COMMAND_MARK)?
+        .trim_end_matches([' ', '\r']);
+    let (machine, command) = match rest.split_once(": ") {
+        Some((m, c)) if !m.is_empty() && !m.contains(char::is_whitespace) => (Some(m), c),
+        _ => (None, rest),
+    };
+    let command = command.trim_start_matches(' ');
+    (!command.is_empty()).then_some((machine, command))
+}
+
+/// A character a reader does not see, or that reorders what is around it: a control character,
+/// any space but the plain one, a format or default-ignorable character. In a command the
+/// operator copies, what is read would not be what runs.
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(u32::from(c),
+            0xad | 0x34f | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2
+            | 0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x200b..=0x200f
+            | 0x202a..=0x202e | 0x2060..=0x206f | 0x2800 | 0x3164 | 0xfe00..=0xfe0f | 0xfeff
+            | 0xffa0 | 0xfff0..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1641: what `ask --run` writes is what the readers take back, and a hand-written line
+    /// names no machine.
+    #[test]
+    fn a_command_line_reads_back_and_other_lines_are_text() {
+        let line = command_line("laptop", "git commit -m 'a: b'");
+        assert_eq!(
+            parse_command_line(&line),
+            Some((Some("laptop"), "git commit -m 'a: b'"))
+        );
+        assert_eq!(parse_command_line("$ kill 1 2\r"), Some((None, "kill 1 2")));
+        assert_eq!(parse_command_line("$ echo a: b"), Some((None, "echo a: b")));
+        for text in ["kill 1 2", "$5 a seat", " $ ls", "$ ", "$ laptop:  "] {
+            assert!(
+                parse_command_line(text).is_none_or(|(_, c)| c == "laptop:"),
+                "{text}"
+            );
+        }
+    }
     use crate::event::*;
     use crate::state::tests::{agent_ev, ev, role, role_led};
 

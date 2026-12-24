@@ -173,22 +173,29 @@ export function namesManyRepos(texts: (string | null | undefined)[]): boolean {
   return repos.size > 1;
 }
 
+const CODE = /(`[^`]+`)/;
+/** `change` on what stands outside backticks: code stays as written. */
+const outsideCode = (text: string, change: (words: string) => string) => text.split(CODE).map((part, i) => (i % 2 ? part : change(part))).join('');
+
 /** Text that holds no link of its own, its addresses short. */
 export const shortText = (text: string, many = false) =>
-  text.replace(URLS, found => {
-    const url = found.replace(TRAIL, '');
-    return shortUrl(url, many) + found.slice(url.length);
-  });
+  outsideCode(text, words =>
+    words.replace(URLS, found => {
+      const url = found.replace(TRAIL, '');
+      return shortUrl(url, many) + found.slice(url.length);
+    }),
+  );
 
 /** The links of a text, each address once. */
 export function linksIn(text: string, many = false): {text: string; url: string}[] {
-  const links = text.split('\n').flatMap(line => linkify(line, many)).filter((part): part is Required<Part> => part.url !== undefined);
+  // An address inside backticks is code, and no link.
+  const links = text.split(CODE).filter((_, i) => !(i % 2)).join(' ').split('\n').flatMap(line => linkify(line, many)).filter((part): part is Required<Part> => part.url !== undefined);
   return [...new Map(links.map(link => [link.url, link])).values()];
 }
 
 /** One line of an asker's text as text and links; a `Label: <url>` line is one "Open label" link. */
-export function linkify(line: string, many = false): Part[] {
-  const labelled = LABELLED.exec(line.trim());
+export function linkify(line: string, many = false, isWholeLine = true): Part[] {
+  const labelled = isWholeLine ? LABELLED.exec(line.trim()) : null;
   if (labelled) {
     const url = labelled[2].replace(TRAIL, '');
     const rest = labelled[2].slice(url.length);
@@ -339,11 +346,36 @@ export function layout(question: string): {body: string[][]; asks: string | null
     const ends = [...text.matchAll(SENTENCE_END)].map(m => m.index + m[0].length).filter(at => at < text.length);
     const at = ends.at(-1) ?? 0;
     const last = text.slice(at).trim();
-    // Nothing to stand out from, or the last item of a list: it stays where it is.
-    if (at && !listItem(last)) {
+    // Nothing to stand out from, or the last item of a list: it stays where it is. Nor is code cut in two.
+    if (at && !listItem(last) && last.split('`').length % 2) {
       asks = last;
       rest = text.slice(0, at);
     }
   }
   return {body: paragraphs(rest).flatMap(spaced), asks};
 }
+
+/** A command the operator is to run (#1641), and the machine it is for when the line names one. */
+export type Command = {machine?: string; command: string};
+// The line `agent-fleet ask --run` writes, `$ <machine>: <command>`, or `$ <command>` by hand (`src/state/asks.rs`).
+const COMMAND = /^\$ (?:([^\s]+): )?(.*)$/s;
+
+/** The asker's context as its words and, apart from them, the commands its `$ ` lines hold. */
+export function splitCommands(text: string): {words: string; commands: Command[]} {
+  const words: string[] = [];
+  const commands: Command[] = [];
+  for (const line of text.split('\n')) {
+    const found = COMMAND.exec(line.replace(/[ \r]+$/, ''));
+    const command = found?.[2].replace(/^ +/, '');
+    if (command) commands.push({machine: found![1], command});
+    else words.push(line);
+  }
+  return {words: words.join('\n'), commands};
+}
+
+// What a reader does not see, or what reorders the text: every control, format and
+// default-ignorable character, and every space but the plain one.
+const HIDDEN = /(?! )[\p{Z}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+
+/** The command with each character a reader would not see written out as `⟨U+202E⟩`. */
+export const revealed = (command: string) => command.replace(HIDDEN, c => `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`);
