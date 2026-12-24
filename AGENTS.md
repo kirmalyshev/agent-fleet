@@ -2,6 +2,8 @@
 
 - One crate, one binary. `src/` holds the code, `docs/PROTOCOL.md` the spec, `schema/` the
   generated JSON Schema.
+- Who owns which rule, and words with several meanings: [docs/CONTEXTS.md](docs/CONTEXTS.md).
+  A rule of a context lives in one place there; the others ask it.
 - A new event type = a variant in `src/event.rs` (`Known`, `type_name`, `writers`) + a case in
   `State::apply` (`src/state.rs`) + a row in `docs/PROTOCOL.md` + `agent-fleet api schema >
   schema/agent-fleet.schema.json`. The schema test fails until the last step is done.

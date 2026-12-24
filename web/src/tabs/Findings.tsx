@@ -82,12 +82,9 @@ export function Findings({title, board, filter, onFilter}: TabProps) {
       ) : (
         <VStack gap={6}>
           {you.map((finding, index) => (
-            <Banner
-              key={`${finding.kind} ${finding.subject} ${index}`}
-              status="error"
-              title={finding.detail}
-              description={<FindingWords finding={finding} />}
-            />
+            <div key={`${finding.kind} ${finding.subject} ${index}`} data-row="">
+              <Banner status="error" title={finding.detail} description={<FindingWords finding={finding} />} />
+            </div>
           ))}
           <VStack gap={5}>
             {kinds.map(([kind, rows]) => (

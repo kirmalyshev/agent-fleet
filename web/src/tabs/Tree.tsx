@@ -9,6 +9,7 @@ import {Name} from '../Name.tsx';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import {treeRows, type AgentRow, type RepoRow, type TaskRow, type WorktreeRow} from '../tree.ts';
+import {useGrowing} from '../useGrowing.ts';
 import {Flags, Hint, Path, State} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -107,6 +108,25 @@ function repoItem(make: Make, repo: RepoRow): TreeListItemData {
   ]);
 }
 
+/** The rows on the page: each item, and what is under an open one. */
+const rowCount = (items: TreeListItemData[]): number =>
+  items.reduce((n, item) => n + 1 + (item.isExpanded ? rowCount(item.children ?? []) : 0), 0);
+
+/** The first `count` rows. An open branch keeps one at least: it stays a branch while the rest comes. */
+function firstRows(items: TreeListItemData[], count: number): TreeListItemData[] {
+  let left = count;
+  const take = (list: TreeListItemData[]) => {
+    const out: TreeListItemData[] = [];
+    for (const item of list) {
+      if (left <= 0 && out.length) break;
+      left -= 1;
+      out.push(item.isExpanded && item.children ? {...item, children: take(item.children)} : item);
+    }
+    return out;
+  };
+  return take(items);
+}
+
 /**
  * The library's tree keeps what is open to itself and forgets it when it goes. This reads each
  * click back from the rows: a row whose `aria-expanded` differs from what it was given is a
@@ -160,11 +180,12 @@ export function TreeTab({title, board, filter, onFilter}: TabProps) {
       : []),
   ];
   const root = useKeepOpened(given);
+  const shown = useGrowing(rowCount(items));
   return (
     <Page title={title} summary="Each repository, its worktrees, who works in them and on what." filter={filter} onFilter={onFilter}>
       <VStack ref={root}>
         {items.length ? (
-          <TreeList density="compact" items={items} />
+          <TreeList density="compact" items={firstRows(items, shown)} />
         ) : filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see the whole fleet." />
         ) : (

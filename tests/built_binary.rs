@@ -43,6 +43,69 @@ fn log(path: &Path, rows: &[(&str, &str, &str)]) {
     }
 }
 
+/// The listening socket of a hub a test starts, bound here and handed over as a restarting hub
+/// hands its own to its successor (#789). A port chosen and released before the hub binds it can
+/// be taken meanwhile, by a test running beside this one (scripts/ci-test.sh).
+struct HubSocket {
+    addr: String,
+    socket: std::net::TcpListener,
+}
+
+impl HubSocket {
+    fn new() -> Self {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        Self { addr, socket }
+    }
+
+    /// Starts `hub` (`agent-fleet hub`, with `--listen` this address) on the socket, and lets go
+    /// of it here: a hub that dies leaves its port refusing, not queueing.
+    fn spawn(self, hub: &mut Command) -> std::process::Child {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let fd = self.socket.as_raw_fd();
+        hub.env("AGENT_FLEET_HUB_FDS", format!("{}={fd}", self.addr));
+        // SAFETY: fcntl alone between fork and exec, clearing close-on-exec in this child only.
+        unsafe {
+            hub.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = hub.spawn().unwrap();
+        drop(self.socket);
+        // Connecting succeeds before the hub is up: wait for an answer.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !answers(&self.addr) {
+            let gone = child.try_wait().unwrap();
+            assert!(
+                gone.is_none() && std::time::Instant::now() < until,
+                "the hub did not start: {gone:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child
+    }
+}
+
+/// Whether something answers an HTTP request at `addr`.
+fn answers(addr: &str) -> bool {
+    use std::io::{Read as _, Write as _};
+    let Ok(mut c) = std::net::TcpStream::connect(addr) else {
+        return false;
+    };
+    let second = Some(std::time::Duration::from_secs(1));
+    c.set_read_timeout(second).unwrap();
+    write!(
+        c,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .is_ok()
+        && c.read(&mut [0; 1]).is_ok_and(|n| n == 1)
+}
+
 #[test]
 fn version_names_the_commit_the_binary_was_built_from() {
     let home = tempfile::tempdir().unwrap();
@@ -435,26 +498,23 @@ fn local_retire(case: Case) {
         &["mint-token", "agent:h", "--out", token.to_str().unwrap()],
     );
     assert!(minted.status.success(), "{minted:?}");
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
-    let spawn_bin = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
-            .args(args)
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
+    let command = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(args)
             .env("HOME", h)
             .env("XDG_DATA_HOME", h.join("data"))
             .env("XDG_CONFIG_HOME", h.join("config"))
             .env_remove("AGENT_FLEET_INSTANCE")
             .env_remove("AGENT_FLEET_HOME")
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(std::process::Stdio::piped());
+        c
     };
+    let spawn_bin = |args: &[&str]| command(args).spawn().unwrap();
     let host_token = h.join("host-token");
-    let _hub = Kill(spawn_bin(&[
+    let _hub = Kill(sock.spawn(&mut command(&[
         "--token-file",
         host_token.to_str().unwrap(),
         "hub",
@@ -462,7 +522,7 @@ fn local_retire(case: Case) {
         &addr,
         "--db",
         db.to_str().unwrap(),
-    ]));
+    ])));
     let until = Instant::now() + Duration::from_secs(30);
     while std::net::TcpStream::connect(&addr).is_err() {
         assert!(Instant::now() < until, "the hub did not start");
@@ -628,30 +688,27 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
         &["mint-token", "agent:h", "--out", token.to_str().unwrap()],
     );
     assert!(minted.status.success(), "{minted:?}");
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
     let host_token = h.join("host-token");
     let _hub = Kill(
-        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
-            .args([
-                "--token-file",
-                host_token.to_str().unwrap(),
-                "hub",
-                "--listen",
-                &addr,
-                "--db",
-                db.to_str().unwrap(),
-            ])
-            .env("HOME", h)
-            .env("XDG_DATA_HOME", h.join("data"))
-            .env("XDG_CONFIG_HOME", h.join("config"))
-            .env_remove("AGENT_FLEET_INSTANCE")
-            .env_remove("AGENT_FLEET_HOME")
-            .spawn()
-            .unwrap(),
+        sock.spawn(
+            Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+                .args([
+                    "--token-file",
+                    host_token.to_str().unwrap(),
+                    "hub",
+                    "--listen",
+                    &addr,
+                    "--db",
+                    db.to_str().unwrap(),
+                ])
+                .env("HOME", h)
+                .env("XDG_DATA_HOME", h.join("data"))
+                .env("XDG_CONFIG_HOME", h.join("config"))
+                .env_remove("AGENT_FLEET_INSTANCE")
+                .env_remove("AGENT_FLEET_HOME"),
+        ),
     );
     let until = Instant::now() + Duration::from_secs(30);
     while std::net::TcpStream::connect(&addr).is_err() {
@@ -870,17 +927,14 @@ impl ReviewHub {
             .collect();
         let db = h.join("hub.db");
         log(&db, &rows);
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
-        let hub = Self::bin(h, &addr)
-            .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let sock = HubSocket::new();
+        let addr = sock.addr.clone();
+        let hub = sock.spawn(
+            Self::bin(h, &addr)
+                .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        );
         let fleet = Self { home, addr, hub };
         let until = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(&fleet.addr).is_err() || !fleet.token().exists() {
@@ -1662,17 +1716,12 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     let h = home.path();
     let wt = h.join("wt");
     std::fs::create_dir(&wt).unwrap();
-    let listen = || {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-    };
     // The caller's fleet home is the platform data dir its env spells (`h/data` on Linux,
     // `h/Library/…` on macOS — XDG_DATA_HOME is a Linux spell only, so the test hub gets its
     // own HOME too). A daemon's data dir under this tempdir is provably disposable.
     let hub = |home: &Path, xdg: &Path, instance: Option<&str>, db: &Path| {
-        let addr = listen().to_string();
+        let sock = HubSocket::new();
+        let addr = sock.addr.clone();
         let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         c.args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
             .current_dir(&wt)
@@ -1684,7 +1733,7 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         if let Some(i) = instance {
             c.env("AGENT_FLEET_INSTANCE", i);
         }
-        let mut daemon = Kill(c.spawn().unwrap());
+        let mut daemon = Kill(sock.spawn(&mut c));
         let until = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(&addr).is_err() {
             assert!(Instant::now() < until, "the hub did not start");
@@ -1772,11 +1821,8 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
             ("01J0000000000000000000000D", "agent.role", &role2),
         ],
     );
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
     let token = h.join("token");
     let bin = |args: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
@@ -1791,11 +1837,11 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
         c
     };
     let _hub = Kill(
-        bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
+        sock.spawn(
+            bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        ),
     );
     let until = Instant::now() + Duration::from_secs(30);
     while std::net::TcpStream::connect(&addr).is_err() || !token.exists() {
@@ -1907,11 +1953,8 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
             "#!/bin/sh\ncase \"$*\" in\n*headRefOid*) echo {head} ;;\n*) echo '{{\"state\":\"OPEN\"}}' ;;\nesac\n"
         ),
     );
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
     let token = h.join("token");
     let bin = |args: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
@@ -1927,11 +1970,11 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
         c
     };
     let _hub = Kill(
-        bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
+        sock.spawn(
+            bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        ),
     );
     let until = Instant::now() + Duration::from_secs(30);
     while std::net::TcpStream::connect(&addr).is_err() || !token.exists() {
@@ -1983,6 +2026,18 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     assert!(state.contains(r#""kind":"READY""#), "{state}");
     assert!(state.contains(r#""o/r#7""#), "its PR is open: {state}");
     assert!(state.contains(&format!("{both} (head: {head})")), "{state}");
+    // #1586: another worker's READY goes out too, and it hears why the PR does not move. The
+    // implementer hears nothing.
+    for (who, noted) in [("agent:h/s/me", false), ("agent:h/s/other", true)] {
+        let text = format!("again {full}");
+        let args = ["--hub", &hub, "--host-name", "h", "--as", who];
+        let tell = ["tell", "t-1", "READY", "o/r#7", &text];
+        let out = bin(&[&args[..], &tell[..]].concat()).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{who}: {err}");
+        assert_eq!(err.contains("does not move o/r#7"), noted, "{who}: {err}");
+        assert_eq!(err.contains("you own no task"), noted, "{who}: {err}");
+    }
 }
 
 /// #608: offline, `dep add` on a task the replica and the spool both lack is refused up front
@@ -2101,4 +2156,55 @@ fn hook_signal_refuses_a_leads_turn_on_a_question_with_no_card() {
         tries += 1;
         assert!(tries < 10, "no turn_end");
     }
+}
+
+/// #1559: a host whose data dir is disposable does not take a multiplexer it was not given.
+/// Every start here is refused or ended at once, and its paths are all inside the temp dir.
+#[test]
+fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
+    use std::io::{BufRead as _, BufReader};
+    let t = tempfile::tempdir().unwrap();
+    let config = t.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    let sock = t.path().join("no-herdr.sock");
+    let host = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["host", "--session", "s"])
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", t.path())
+            .env("AGENT_FLEET_HOME", t.path().join("data"))
+            .env("AGENT_FLEET_CONFIG_DIR", &config)
+            .env("HERDR_SOCKET_PATH", &sock);
+        c
+    };
+    let refused = |mux: &str, names: &[&str]| {
+        std::fs::write(config.join("fleet.toml"), format!("mux = \"{mux}\"\n")).unwrap();
+        let out = host(&[]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("a scratch host"), "{err}");
+        for n in names {
+            assert!(err.contains(n), "{n}: {err}");
+        }
+    };
+    refused("herdr", &["HERDR_SOCKET_PATH", "--herdr-socket"]);
+    refused("tmux", &["TMUX_TMPDIR"]);
+    refused("orca", &["Orca"]);
+
+    std::fs::write(config.join("fleet.toml"), "mux = \"herdr\"\n").unwrap();
+    let mut child = host(&["--herdr-socket", sock.to_str().unwrap()])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Among its first lines, before it connects to anything.
+    let said = BufReader::new(child.stderr.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .take(3)
+        .any(|l| l.contains("SCRATCH host"));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(said);
 }

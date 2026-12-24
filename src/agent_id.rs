@@ -10,6 +10,13 @@ pub(crate) fn agent_host(id: &str) -> Option<&str> {
     id.strip_prefix("agent:")?.split('/').next()
 }
 
+/// The host and session of `agent:<host>/<session>/<name>`, neither empty.
+pub(crate) fn agent_place(id: &str) -> Option<(&str, &str)> {
+    let mut parts = id.strip_prefix("agent:")?.split('/');
+    let (host, session) = (parts.next()?, parts.next()?);
+    (!host.is_empty() && !session.is_empty()).then_some((host, session))
+}
+
 /// The id prefix for this host agent's agents: `agent:<host>/<session>/`. Two `agent-fleet
 /// host` processes on one machine serve different sessions; only mine are mine.
 pub(crate) fn agent_prefix(host: &str, session: &str) -> String {
@@ -57,6 +64,22 @@ mod tests {
         assert_eq!(agent_host("h/s/n"), None, "no agent: prefix");
         assert_eq!(agent_host("coordinator"), None);
         assert_eq!(agent_host(""), None);
+    }
+
+    #[test]
+    fn agent_place_needs_a_host_and_a_session() {
+        assert_eq!(agent_place("agent:h/s/n"), Some(("h", "s")));
+        assert_eq!(agent_place("agent:h/s"), Some(("h", "s")), "no name");
+        for id in [
+            "agent:h",
+            "agent:/s/n",
+            "agent:h//n",
+            "h/s/n",
+            "coordinator",
+            "",
+        ] {
+            assert_eq!(agent_place(id), None, "{id}");
+        }
     }
 
     #[test]

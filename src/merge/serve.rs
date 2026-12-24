@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use super::UpdateFirst;
 use super::{
     Ask, Config, Detach, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config,
     merged_line, pr_view, run_detaching, terminal_done,
 };
+use super::{UpdateFirst, merge_work};
 use crate::event::Envelope;
 
 /// The `merge.requested` ids this host should act on, each once: (to run, to answer
@@ -310,7 +310,7 @@ pub fn serve(
             let r = &m.request;
             // A self-update drain waits for this: a restart mid-gate would kill it half done.
             // Draining: the restarted host runs it (or answers it expired).
-            let work = || format!("merge of {}#{}", r.repo, r.pr);
+            let work = || merge_work(&r.repo, r.pr);
             let Some(mut busy) = host.busy_guard(work()) else {
                 return;
             };

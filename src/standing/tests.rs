@@ -1397,3 +1397,30 @@ fn a_lead_down_for_less_than_the_wait_is_not_replaced() {
     up(&mut s, ME, t + EVERY);
     assert_eq!(starts(&pass(&mut s, &mut seen, t + DOWN_WAIT * 2)), 0);
 }
+
+/// #1456: a machine file that only sets machine things names no leads and is no error; one that
+/// declares a lead and does not parse says why, once naming the file.
+#[test]
+fn a_machine_file_without_leads_is_not_read_as_a_project_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |src: &str| {
+        std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
+        leads_config(dir.path())
+    };
+    assert!(leads_config(dir.path()).unwrap().is_none(), "no file");
+    for src in ["", "mux = \"tmux\"\n", "[repos]\n\"o/r\" = \"/co\"\n"] {
+        assert!(read(src).unwrap().is_none(), "{src:?}");
+    }
+    let lead = "[leads.\"o/r\"]\nname = \"l\"\nhost = \"h\"\nprofile = \"p\"\nbrief = \"b.md\"\n";
+    let why = format!("{:#}", read(lead).unwrap_err());
+    assert!(why.contains("missing field `brief`"), "{why}");
+    assert_eq!(why.matches("fleet.toml:").count(), 1, "{why}");
+    let whole = format!(
+        "brief = \"b.md\"\n{lead}[profiles.p]\nkind = \"devin\"\nprefix = \"p-\"\n[[rules]]\nprofile = \"p\"\n"
+    );
+    assert_eq!(read(&whole).unwrap().unwrap().leads.len(), 1);
+    assert!(
+        read("mux = ").is_err(),
+        "unreadable: nothing is known of its leads"
+    );
+}

@@ -3,6 +3,7 @@
 //! and `step` picks the single action a cause gets per episode — a `continue`, a key, a
 //! handoff or a word to the lead — logged as events.
 
+use crate::host::Counted;
 use crate::mux::Mux;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -1237,6 +1238,9 @@ pub(crate) async fn screen(host: &Host, s: &State, id: &str) -> Option<String> {
     screen_of(host, &pane).await
 }
 
+/// What `HostStats.recent` says of a failed `agent.read`.
+const SCREEN_UNREAD: &str = "The screen of this pane could not be read.";
+
 /// As `screen`, for a herdr target: a pane id names one agent, a short name may be missing or
 /// shared. herdr answers `{type, read: {text, …}}`, as `pane.read` does (#393).
 /// A failed read counts as a herdr error; a reply without `read.text` is logged once, since
@@ -1248,8 +1252,10 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
         .ok()
         .and_then(|v| v["read"]["text"].as_str())
         .map(str::to_string);
-    if text.is_none() {
-        host.herdr_error();
+    if text.is_some() {
+        host.answered(&host.subject_of(target), SCREEN_UNREAD);
+    } else {
+        host.failed(Counted::Herdr, host.subject_of(target), SCREEN_UNREAD);
         if let Ok(v) = &got {
             static SHAPE: std::sync::Once = std::sync::Once::new();
             SHAPE.call_once(|| {
@@ -2956,6 +2962,7 @@ profile = "work"
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = Host::new(
             cfg,

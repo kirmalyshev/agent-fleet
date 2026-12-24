@@ -39,6 +39,8 @@ export function fakeHub(answers: (path: string) => unknown) {
     const problems: string[] = [];
     try {
       const tab = await context.newPage();
+      // Time runs as it does, and a test moves it on to what it would wait for.
+      await tab.clock.install();
       tab.on('pageerror', error => problems.push(error.message));
       tab.on('console', said => {
         if (said.type() === 'error' || /Content Security Policy/.test(said.text())) problems.push(said.text());

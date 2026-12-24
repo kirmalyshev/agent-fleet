@@ -21,6 +21,7 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+pub use given::{BOARD_TASK, GivenWork};
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -30,6 +31,7 @@ pub use restarts::Restart;
 mod asks;
 mod episodes;
 mod gates;
+mod given;
 mod jobs;
 mod leads;
 mod mail;
@@ -224,6 +226,10 @@ pub struct State {
     /// `MAX_KILLED`, oldest first out.
     #[serde(default)]
     pub killed: BTreeMap<String, KilledProc>,
+    /// What came of each task given on the board (#1535), keyed by the `TASK`'s event id; at
+    /// most `MAX_GIVEN_WORK`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub given_work: BTreeMap<String, GivenWork>,
     /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
     #[serde(default)]
     pub hogs: BTreeMap<String, Hog>,
@@ -242,7 +248,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, GateRun>,
     /// Work a host detached from itself (#1412), keyed by the `job.started` event id;
-    /// `JobPhase::next` is the only transition table. At most `jobs::MAX_JOBS`, oldest first out.
+    /// `JobPhase::next` is the only transition table. Over `jobs::MAX_JOBS` the oldest finished
+    /// one goes; a running one is never dropped.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub jobs: BTreeMap<String, Job>,
     /// `restart.requested` and its answer, keyed by the request's event id.
@@ -2865,6 +2872,7 @@ impl State {
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
         self.apply_leads(e, k, agent_down_counted, retire_was);
+        self.follow_given(e, k);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -2887,8 +2895,8 @@ impl State {
             });
             !trusted && !done
         });
-        // A failure is kept while its host still runs the commit it failed on: nothing will ask
-        // that host again until `origin/main` moves, and `doctor` reports it until then. That is
+        // A failure is kept while its host still runs the commit it failed on: its host asks
+        // again only a few times (`update::settled`), and `doctor` reports it until then. That is
         // the newest update the host answered, and only if that answer failed: a later success
         // (even "already current") clears it, as in `doctor`.
         let mut newest: BTreeMap<&str, (DateTime<Utc>, &str, &HostUpdate)> = BTreeMap::new();
@@ -2921,6 +2929,7 @@ impl State {
         });
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
+        self.prune_given();
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));

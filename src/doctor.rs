@@ -124,8 +124,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead` and `tick` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick` and `shipped` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -138,6 +138,14 @@ fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Fi
         subject: subject.into(),
         detail,
     }
+}
+
+/// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
+pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
+    crate::shipped::stale(dir)
+        .into_iter()
+        .map(|s| finding("shipped", s.path.display().to_string(), s.detail(instance)))
+        .collect()
 }
 
 /// Agents herdr lists in the fleet's session that the hub has no record of (`panes`: pane id and

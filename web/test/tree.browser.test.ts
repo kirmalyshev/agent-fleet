@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {fleet} from './fleetFixture.ts';
+import {soon} from './clock.ts';
 import {cutTables, fakeHub, overflow} from './harness.ts';
 
 let data = fleet();
@@ -33,7 +34,7 @@ test('what a person opened or closed stays so across a refresh and a tab change'
     data.state.agents['agent:studio/storefront/payments-reviewer'].state = 'blocked';
     data.state.tasks['task:acme/storefront#421'].title = 'A new title after the refresh';
     await tab.getByText('1 open task needs an owner').click();
-    await tab.getByText('A new title after the refresh').waitFor({timeout: 10_000});
+    await soon(tab, tab.getByText('A new title after the refresh').waitFor());
     await tab.getByRole('link', row(/^Worktrees\b/)).click();
     await tab.getByRole('link', row(/^Tree\b/)).click();
     await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
