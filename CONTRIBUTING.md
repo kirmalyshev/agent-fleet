@@ -262,8 +262,8 @@ touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops p
 the binary, code only macOS compiles, and that CI itself), and a push to `main` always runs it.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
-newer push. The `web`
+macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
+time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The `web`
 job builds the page from `web/`, fails if the committed file differs, and runs its tests.
 CI must be green before a PR merges.
 
