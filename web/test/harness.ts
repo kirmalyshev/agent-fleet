@@ -71,13 +71,17 @@ export const overflow = (page: Page) =>
       let parent = node.parentElement;
       let clip: DOMRect | null = null;
       let scrolls = false;
+      // Inside a box of 1 px that hides the rest: for a screen reader only.
+      let unseen = false;
       for (; parent; parent = parent.parentElement) {
         const {overflowX} = getComputedStyle(parent);
+        unseen ||= overflowX === 'hidden' && parent.getBoundingClientRect().width <= 1;
         if (overflowX === 'auto' || overflowX === 'scroll') scrolls = parent.scrollWidth > parent.clientWidth && parent.tagName !== 'MAIN' && !!parent.querySelector('table');
         if (scrolls) break;
         // The first box that cuts, such as a table's cell. Go on: the table around it may scroll.
         if (overflowX === 'hidden' && !clip && parent.getBoundingClientRect().width > 1) clip = parent.getBoundingClientRect();
       }
+      if (unseen) continue;
       const isText = [...node.childNodes].some(c => c.nodeType === 3 && c.textContent?.trim());
       const isControl = /^(BUTTON|INPUT|svg)$/.test(node.tagName);
       // Past the window's side is fine inside a scrolling table; cut off by its own box never is.

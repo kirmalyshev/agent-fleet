@@ -71,7 +71,7 @@ suite('addresses', {concurrency: availableParallelism()}, () => {
       const bar = page.getByRole('navigation', {name: 'Views'});
       const box = (await bar.boundingBox())!;
       assert.equal(Math.round(box.y + box.height), 900);
-      for (const name of [/^Inbox/, /^Talk/, /^Agents/, /^More/]) assert.ok((await bar.getByRole('link', {name}).boundingBox())!.height >= 44, `${name}`);
+      for (const name of [/^Inbox/, /^Panes/, /^Agents/, /^More/]) assert.ok((await bar.getByRole('link', {name}).boundingBox())!.height >= 44, `${name}`);
       // The content ends where the bar begins.
       const main = (await page.locator('.astryx-layout-content .astryx-layout-content').boundingBox())!;
       assert.ok(main.y + main.height <= box.y + 1, `the content ends at ${main.y + main.height}, the bar begins at ${box.y}`);
