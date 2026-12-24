@@ -254,7 +254,7 @@ async fn fast_typing_with_pastes_and_control_keys_arrives_in_order() {
     let mut want = String::new();
     // Sent without waiting, as keys held down are. Few rounds: each key is two `tmux` processes,
     // and a CI runner busy with the whole suite types only some 30 keys a second.
-    for i in 0..12 {
+    for i in 0..20 {
         for (input, bytes) in [
             (
                 json!({"type": "text", "text": format!("{i};")}),
