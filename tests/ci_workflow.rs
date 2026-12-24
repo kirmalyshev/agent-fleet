@@ -567,4 +567,9 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     let webkit = r#"[ "$*" = "playwright install --with-deps webkit" ]"#;
     let args = ["--with-deps", "webkit"];
     assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
+    // #1859: `apt-get` runs as root, out of the try's reach, and holds a lock the next try needs.
+    // The first try leaves such a child; the second passes only once it is gone.
+    let left = r#"d=${0%/*}; [ $n = 2 ] && { test -e "$d/done"; exit; }
+setsid sh -c "sleep 4; : >'$d/done'" & exec sleep 60"#;
+    assert_eq!(browser_install(left), (0, "2".into()));
 }
