@@ -617,6 +617,65 @@ pub(crate) struct Screen {
     pub signal: &'static str,
 }
 
+/// What a limit notice on a screen says beside the limit already recorded for its agent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Limit {
+    /// Not recorded yet.
+    New,
+    /// The recorded one, before its reset.
+    Stands,
+    /// The recorded one, past its reset: the notice is only left on the screen.
+    Over,
+}
+
+impl Screen {
+    /// The limit this screen of `agent` shows; `None` when it shows none.
+    pub(crate) fn limit(&self, s: &State, agent: &str, now: DateTime<Utc>) -> Option<Limit> {
+        if self.state != AgentState::Blocked {
+            return None;
+        }
+        let Some(recorded) = recorded_limit(s, agent, self.signal) else {
+            return Some(Limit::New);
+        };
+        // The same limit as recorded keeps the recorded reset; only a clock time past it, and
+        // not that reset again a day on, proves a new one.
+        let later = |u| u > recorded + chrono::Duration::minutes(1) && !same_reset(u, recorded);
+        Some(if self.fixed && self.until.is_some_and(later) {
+            Limit::New
+        } else if now >= recorded {
+            Limit::Over
+        } else {
+            Limit::Stands
+        })
+    }
+}
+
+/// The reset of the `signal` stop `agent`'s current episode recorded, fixed when first seen: a
+/// countdown re-read each pass would move with the clock and never lift.
+pub(crate) fn recorded_limit(s: &State, agent: &str, signal: &str) -> Option<DateTime<Utc>> {
+    let kind = match signal {
+        "rate_limit" => StuckCause::RateLimit,
+        _ => StuckCause::Quota,
+    };
+    let worked = s.agents.get(agent).and_then(|a| a.worked);
+    s.episodes
+        .get(agent)
+        .and_then(|e| e.program.as_ref())
+        .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
+        .map(recorded_reset)
+}
+
+/// Whether `screen` shows `agent` at a usage or rate limit that still stands: nothing typed
+/// there is answered.
+pub(crate) fn at_limit(s: &State, agent: &str, screen: &str, now: DateTime<Utc>) -> bool {
+    s.agents
+        .get(agent)
+        .and_then(|a| screen_reader(a.kind.as_deref()?))
+        .and_then(|read| read(screen, now, *chrono::Local::now().offset()))
+        .and_then(|screen| screen.limit(s, agent, now))
+        .is_some_and(|l| l != Limit::Over)
+}
+
 /// A program's screen classifier, for the programs herdr calls `done`/`working` while their own
 /// notice holds them: Devin at a rate limit, Codex at its usage limit. `tz` is the host's
 /// local offset, the zone a screen's wall-clock times are in.

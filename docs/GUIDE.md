@@ -976,10 +976,49 @@ If the hub machine's address can change, give every address it may have, comma-s
 use the first that answers with their token, and look again when it fails. The token is sent to
 every address in the list, so list only addresses of your own hub.
 
-From another machine the commands fetch the fleet's state compressed. An address written as
-loopback (`localhost`, `127.0.0.1`) counts as this machine and gets it plain. At the near end of
-a tunnel, give the address a name of its own: a line `127.0.0.1 fleet-hub` in `/etc/hosts` and
-`AGENT_FLEET_HUB=http://fleet-hub:7710`.
+From another machine the commands fetch the fleet's state compressed, through a tunnel too. On the
+hub's own machine they fetch it plain, which is faster there.
+
+### Pay with an API key
+
+A profile can run its program on a provider's API key in place of your subscription. An API key
+is not an agent: the profile names the program (`claude` or `codex`), the provider's address and
+model, and the file that holds the key. `docs/fleet.example.toml` has ready OpenRouter profiles
+for both programs, commented out.
+
+1. At [OpenRouter](https://openrouter.ai), make a key for the fleet alone and give it a spending
+   cap.
+2. On each host that runs such an agent, put the key in a file only you can read, without it
+   passing through your shell's history:
+
+   ```sh
+   mkdir -p ~/.config/agent-fleet
+   (umask 077; cat > ~/.config/agent-fleet/openrouter.key)   # paste, Enter, ctrl-d
+   ```
+
+3. Upgrade every host and CLI, then uncomment a profile in `fleet.toml`.
+4. For the claude profile, run it once by hand in a checkout of each repository, to get through
+   claude's first-run screens and to trust the folder:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter ANTHROPIC_BASE_URL=https://openrouter.ai/api \
+     ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$(cat ~/.config/agent-fleet/openrouter.key)" claude
+   ```
+
+5. `agent-fleet spawn <issue> --profile openrouter`.
+
+`env_file` is read by the pane's shell, so the key is not in `fleet.toml`, on the screen, in the
+shell's history, in an event or in a process's arguments. It does not protect the key from the
+agent: see [Security](#security). A pane herdr restores after a restart of herdr is a fresh shell
+without the profile's variables, and a T3 Code agent has no shell, so a spawn with `env_file` is
+refused there.
+
+OpenRouter guarantees Claude Code only with Anthropic's own models. Codex says at its start that
+it has no metadata for an OpenRouter model name; it runs with defaults.
+
+The fleet does not yet read what a key may still spend. A claude profile with its own
+`CLAUDE_CONFIG_DIR` has its own quota account; the codex one is counted with your other codex
+profiles, so a usage limit of one holds back the other.
 
 ### Pay with an API key
 
