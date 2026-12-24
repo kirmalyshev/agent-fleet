@@ -2091,6 +2091,17 @@ Devin CLI and Codex match where their hook payloads share the shape.
 `prompt` and `turn_end` mark a new episode: they clear the stored signal instead of storing
 one. `compacted` stores nothing and clears only a stored `compacting`. An unknown hook event writes nothing.
 
+**The card check (#1538).** On `Stop`, `hook signal` also refuses the turn's end, with
+`{"decision":"block","reason":…}` on stdout, when all of these hold: the program is `claude`; the
+agent's role is a coordinator or a lead (an implementer and an agent with no role pass);
+`last_assistant_message` holds a `?` outside code, quoted text, quote blocks and links; no ask of
+this agent was raised since the turn's last prompt in `transcript_path`; and no open ask of it is
+named, by id, in the message or in what the agent wrote in the turn. It refuses once
+(`stop_hook_active` passes) and writes no `turn_end` for a refused end. Without the transcript or
+the hub, or past 3 s, the turn ends. It is on wherever this hook is wired, so an update of the
+binary reaches running agents. A question without a `?` passes. Whether a chat message answered an
+open ask cannot be known from the log, so nothing names such an ask.
+
 Install all of them in the project's `.claude/settings.json` (Devin CLI reads the same file).
 Every command ends in `|| true`: a Stop or UserPromptSubmit hook exiting 2 blocks Claude
 Code, and an older `agent-fleet` without `hook signal` exits 2 on the unknown subcommand —

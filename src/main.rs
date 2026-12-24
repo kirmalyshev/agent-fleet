@@ -205,15 +205,24 @@ async fn main() -> Result<()> {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
                 if let Some(paths) = &paths {
-                    signal::hook(
-                        paths,
+                    let (hub, token, host) = (
                         cli.hub.as_deref(),
                         cli.token_file.as_deref(),
-                        &cli.project,
-                        &host_name(&cli),
-                        &input,
-                    )
-                    .await;
+                        host_name(&cli),
+                    );
+                    let var = |k: &str| std::env::var(k).ok();
+                    // A `Stop` with a question and no card is refused: the turn goes on, so no
+                    // `turn_end` is written for it.
+                    if let Some(out) =
+                        signal::card_hook(paths, hub, token, &host, &input, var).await
+                    {
+                        let _ = std::io::Write::write_all(
+                            &mut std::io::stdout().lock(),
+                            format!("{out}\n").as_bytes(),
+                        );
+                    } else {
+                        signal::hook(paths, hub, token, &cli.project, &host, &input).await;
+                    }
                 }
                 std::process::exit(0);
             }
