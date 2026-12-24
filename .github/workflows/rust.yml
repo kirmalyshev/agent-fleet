@@ -67,10 +67,13 @@ jobs:
     - name: What the cache holds (measurement only)
       timeout-minutes: 3
       run: |
-        du -sm ~/.cargo/registry/* ~/.cargo/git target target/debug/* 2>/dev/null
-        du -sm target/debug/incremental/* target/debug/build/* target/debug/deps/* 2>/dev/null | sort -rn | head -40
-        find target -name '*.rlib' -o -name '*.rmeta' | wc -l
-        find target -type f -executable -size +20M -exec ls -l {} +
+        set +e
+        cd target/debug
+        echo "== debug"; du -sm ./* 
+        echo "== incremental"; du -sm incremental/* | sort -rn | head -30
+        echo "== build"; du -sm build/* | sort -rn | head -20
+        echo "== big files"; find . -type f -size +15M -printf '%s %p\n' | sort -rn | head -30
+        true
 
   # The check the merge gate reads. It runs whatever became of its parts and passes only when each
   # succeeded: a skipped job would count as success.
