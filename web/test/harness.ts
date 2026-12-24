@@ -17,7 +17,8 @@ export function fakeHub(answers: (path: string) => unknown) {
     const {pathname} = new URL(request.url!, 'http://hub');
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
     asked.push(pathname);
-    const body = answers(pathname);
+    // A tab asks for it beside `/board`; a test that does not care gets an empty list.
+    const body = answers(pathname) ?? (pathname === '/kept' ? [] : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });
