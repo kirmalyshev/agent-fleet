@@ -1132,6 +1132,15 @@
               "minimum": 0,
               "type": "integer"
             },
+            "heavy_running": {
+              "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count. No writer sends it yet (wire\nphase 1).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "host": {
               "type": "string"
             },
@@ -6445,6 +6454,15 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "heavy_running": {
+              "description": "Running heavy jobs, as its last `host.health` said (#1646); a report without it clears it.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "machine": {
               "anyOf": [
