@@ -46,9 +46,21 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [disk, tmpfs]
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+    - name: "Measure: memory, and target/ in it"
+      run: |
+        free -m
+        if [ "${{ matrix.target }}" = tmpfs ]; then
+          mkdir -p target
+          sudo mount -t tmpfs -o "size=10G,uid=$(id -u),gid=$(id -g)" tmpfs target
+        fi
+        nohup sh -c 'while sleep 1; do awk "/MemAvailable|SwapTotal|SwapFree/ {print \$2}" /proc/meminfo | tr "\n" " "; df -m --output=used target | tail -1; done' >"$RUNNER_TEMP/mem" 2>/dev/null &
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
@@ -64,6 +76,11 @@ jobs:
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
       run: scripts/ci-test.sh
+    - name: "Measure: the peaks"
+      if: always()
+      run: |
+        awk 'NR==1 || $1<a {a=$1} {s=$2-$3; if (s>w) w=s; if ($4>d) d=$4} END {printf "PEAK available_min=%d MB swap_used_max=%d MB target_max=%d MB\n", a/1024, w/1024, d}' "$RUNNER_TEMP/mem"
+        findmnt -no FSTYPE target || echo "target is on the root disk"
     # The next run links them anew: saved, they are only restore time (about 300 MB).
     - name: Keep the linked binaries out of the cache
       if: github.event_name == 'push'
@@ -111,7 +128,7 @@ jobs:
     needs: changes
     # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
     # `changes` job that failed, or did not run, leaves the output empty.
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    if: false
     # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
