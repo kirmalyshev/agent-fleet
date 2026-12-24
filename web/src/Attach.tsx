@@ -61,7 +61,7 @@ const saidOf = (file: Attached) =>
 export function Chips({files, onRemove, onRetry}: {files: Attached[]; onRemove: (file: Attached) => void; onRetry: (file: Attached) => void}) {
   if (!files.length) return null;
   return (
-    <HStack gap={2} wrap="wrap" vAlign="center" role="list" aria-label="Attached files" style={{flex: '1 1 200px', minWidth: 0}}>
+    <HStack gap={2} wrap="wrap" vAlign="center" role="list" aria-label="Attached files" style={{minWidth: 0}}>
       {files.map(file => {
         const src = pictureOf(file.key);
         const name = `${file.label}, ${sizeSaid(file.size)}`;
@@ -95,7 +95,10 @@ export function Attaching({field, children}: {field: string; children: ReactNode
         {children}
         <HStack gap={2} vAlign="center" wrap="wrap">
           <AttachButton add={add} />
-          <Chips files={heldIn(draft, files)} onRemove={file => detachFile(field, file.key)} onRetry={file => retryFile(field, file.key)} />
+          {/* Beside the button while there is room for a chip, else below it. */}
+          <div style={{flex: '1 1 200px', minWidth: 0}}>
+            <Chips files={heldIn(draft, files)} onRemove={file => detachFile(field, file.key)} onRetry={file => retryFile(field, file.key)} />
+          </div>
         </HStack>
         {/* One element, so a screen reader hears it change. */}
         <div aria-live="polite">{why && <Text type="supporting" color="secondary">{why}</Text>}</div>
