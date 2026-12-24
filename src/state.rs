@@ -112,6 +112,12 @@ pub struct State {
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
+    /// The tasks the coordinator was last woken for (`coordinator_work`, #1779).
+    #[serde(default)]
+    pub woken_for: BTreeSet<String>,
+    /// The tasks the last `root-idle` card was raised for (#1779).
+    #[serde(default)]
+    pub carded_for: BTreeSet<String>,
     /// Agents' tells of the last `broadcast::LOOP_WINDOW`, for the same-text loop guard.
     #[serde(default)]
     pub recent_tells: Vec<RecentTell>,
@@ -1507,6 +1513,9 @@ impl State {
             }),
             _ => Some(RingEvent::HostIdle { at: ts }),
         };
+        if d.kind == "WAKE" && d.text.starts_with(IDLE_WITH) {
+            self.woken_for = self.coordinator_work_ids();
+        }
         let lead = self
             .roles
             .get(&d.reference)

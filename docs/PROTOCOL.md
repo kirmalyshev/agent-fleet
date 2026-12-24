@@ -1787,8 +1787,12 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
   while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
   `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
-  `quota:<program>`, and `root-idle`: the root coordinator not working while a task is open and no
-  open task's owner is working, #212, the one stall nobody above it can ring). Once a card has held for `escalate_min` (default 15) the host writes one
+  `quota:<program>`, and `root-idle`: the root coordinator not working while there is a task it
+  can act on and no owner of one is working, #212, the one stall nobody above it can ring). What it
+  can act on (#1779), for this card and for the `WAKE` it gets: every open task but one with an
+  open question to a person by it or the owner; one of a domain lead that is up, or of an agent
+  under one; one whose owner declared `wait`; and one with an open blocker or an unfinished dep.
+  Both name only those, and neither says the same set twice (`State.woken_for`, `carded_for`). Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
   agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
   clears it. It shows in the board's Inbox, and the root gets `DECISION` at once, not after

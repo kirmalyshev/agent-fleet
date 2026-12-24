@@ -798,6 +798,13 @@ impl State {
                         since: ts,
                     }),
                 );
+                if e.actor.kind == ActorKind::Host
+                    && d.cause
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("root-idle@"))
+                {
+                    self.carded_for = self.coordinator_work_ids();
+                }
             }
             Known::AskAnswered(d) => {
                 if let Some(re) = &e.re

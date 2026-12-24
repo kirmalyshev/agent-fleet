@@ -12073,6 +12073,15 @@
           "description": "Open blockers by the id of their `blocker.raised`.",
           "type": "object"
         },
+        "carded_for": {
+          "default": [],
+          "description": "The tasks the last `root-idle` card was raised for (#1779).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "compactions": {
           "additionalProperties": {
             "$ref": "#/$defs/Compactions"
@@ -12680,6 +12689,15 @@
           "default": {},
           "description": "Asks withdrawn; kept for 24 h.",
           "type": "object"
+        },
+        "woken_for": {
+          "default": [],
+          "description": "The tasks the coordinator was last woken for (`coordinator_work`, #1779).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "worktree_procs": {
           "additionalProperties": {

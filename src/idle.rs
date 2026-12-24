@@ -201,7 +201,7 @@ fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
                 .filter(move |b| b.task.as_deref() == Some(tid))
         })
         // An answered question holds nothing, whatever its wake time (#1225).
-        .filter(|b| !crate::doctor::answered(s, id, b))
+        .filter(|b| !s.blocker_answered(id, b))
         .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
         .min()
 }
@@ -446,14 +446,11 @@ pub fn due(
         // #212: the root has nobody above to ring. Idle past `stale_min` with open tasks, it is
         // woken itself with a turn naming them, once per idle stretch (the ring memory).
         if lead.is_none() && level == Some(Level::RootCoordinator) {
-            let mut open: Vec<_> = s
-                .tasks
-                .values()
-                .filter(|t| !t.state().is_terminal())
-                .collect();
-            open.sort_by_key(|t| t.since);
+            // Only the tasks it can act on now (#1779), and not the set it was last woken for.
+            let open = s.coordinator_work();
             if idle >= stale
                 && !open.is_empty()
+                && s.woken_for != s.coordinator_work_ids()
                 && s.idle.get(id).is_none_or(|e| e.ring().at().is_none())
             {
                 out.push((
@@ -461,22 +458,13 @@ pub fn due(
                     Act::Ring {
                         to: id.clone(),
                         kind: "WAKE",
-                        text: {
-                            // The text is typed into the pane as one line: name the 3 oldest.
-                            let shown: Vec<_> =
-                                open.iter().take(3).map(|t| t.title.as_str()).collect();
-                            let more = open.len().saturating_sub(3);
-                            format!(
-                                "idle with {} open task(s): {}{}",
-                                open.len(),
-                                shown.join("; "),
-                                if more > 0 {
-                                    format!(" and {more} more")
-                                } else {
-                                    String::new()
-                                }
-                            )
-                        },
+                        // The text is typed into the pane as one line.
+                        text: format!(
+                            "{}{} open task(s): {}",
+                            crate::state::IDLE_WITH,
+                            open.len(),
+                            crate::state::named_tasks(&open)
+                        ),
                     },
                 ));
             }
@@ -3065,6 +3053,12 @@ mod tests {
         assert_eq!(text, "idle with 6 open task(s): t; n0; n1 and 3 more");
         rung(&mut s, root, t0() + Duration::minutes(30));
         assert!(wake(&s, 90).is_empty(), "once per idle stretch");
+        // A new stretch with the same tasks says nothing again; another set does (#1779).
+        s.idle.clear();
+        s.woken_for = s.coordinator_work_ids();
+        assert!(wake(&s, 90).is_empty(), "the same set");
+        s.tasks.remove("task:p/n0");
+        assert_eq!(wake(&s, 90).len(), 1);
     }
 
     #[test]
