@@ -37,6 +37,9 @@ const BEFORE_DELETE: Duration = Duration::from_secs(20);
 /// own limit for the whole folder.
 const BUSY: Duration = Duration::from_secs(10);
 const BUSY_BEFORE_DELETE: Duration = Duration::from_secs(1);
+/// How much of a delete's count is one commit, and the pause before the next.
+const BATCH: Duration = Duration::from_secs(1);
+const BETWEEN_BATCHES: Duration = Duration::from_millis(100);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, offset INTEGER NOT NULL);
@@ -400,7 +403,11 @@ impl Ledger {
         file.seek(SeekFrom::Start(at)).map_err(Unread::File)?;
         let mut lines = BufReader::new(file);
         let oldest = now - chrono::Duration::days(KEEP_DAYS);
-        let tx = self.db.unchecked_transaction()?;
+        // Inside a transaction of the caller's (`before_delete`) the caller commits.
+        let tx = match self.db.is_autocommit() {
+            true => Some(self.db.unchecked_transaction()?),
+            false => None,
+        };
         self.db.execute(
             "INSERT OR IGNORE INTO folders VALUES (?1, ?2)",
             [&t.session, &t.folder],
@@ -424,7 +431,9 @@ impl Ledger {
             "INSERT OR REPLACE INTO files VALUES (?1, ?2)",
             params![t.path.to_string_lossy(), (at + read) as i64],
         )?;
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok((read, whole))
     }
 
@@ -502,18 +511,53 @@ impl Ledger {
     /// Counts the transcripts of a projects folder that is about to be removed, until
     /// `deadline` for the whole of it. What was not counted by then is marked unread; nothing
     /// here stops the removal.
-    fn before_delete(&mut self, files: &[Transcript], now: DateTime<Utc>, deadline: Instant) {
+    ///
+    /// It commits each `batch`, not each transcript: a commit waits for the disk several times,
+    /// which on a slow one spends the limit (#1760). Between two the ledger is free for others.
+    fn before_delete(
+        &mut self,
+        files: &[Transcript],
+        now: DateTime<Utc>,
+        deadline: Instant,
+        batch: Duration,
+    ) {
         let mut missed = Vec::new();
+        // What the open transaction read, and since when it is open.
+        let (mut pending, mut since) = (Vec::new(), None::<Instant>);
         for t in files {
             loop {
                 if Instant::now() >= deadline {
                     missed.push(t);
                     break;
                 }
-                match self.read_file(t, now, u64::MAX, Some(deadline)) {
-                    Ok((_, true)) => break,
+                // Each batch reads something before it may end.
+                let full = since.is_some_and(|s| s.elapsed() >= batch) && !pending.is_empty();
+                // Autocommit here: sqlite rolled the transaction back itself (a full disk).
+                if full || (since.is_some() && self.db.is_autocommit()) {
+                    if !self.commit_by(deadline) {
+                        missed.append(&mut pending);
+                    }
+                    pending.clear();
+                    since = None;
+                    // Longer than sqlite sleeps between two tries of a waiting writer.
+                    std::thread::sleep(BETWEEN_BATCHES);
+                }
+                let Some(from) = since else {
+                    match self.db.execute_batch("BEGIN IMMEDIATE") {
+                        Ok(()) => since = Some(Instant::now()),
+                        Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                    }
+                    continue;
+                };
+                let until = deadline.min(from + batch);
+                let read = self.read_file(t, now, u64::MAX, Some(until));
+                pending.push(t);
+                match read {
+                    Ok((_, true)) => {}
+                    // The batch is full, not the time: the same file goes on in the next one.
+                    Ok((_, false)) if Instant::now() < deadline => continue,
                     Ok((_, false)) => missed.push(t),
-                    Err(Unread::File(e)) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(Unread::File(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(Unread::File(_)) => missed.push(t),
                     // Busy: the file is still there to read a moment later.
                     Err(Unread::Ledger(_)) => {
@@ -524,11 +568,34 @@ impl Ledger {
                 break;
             }
         }
+        // What was read is written also when the time is up.
+        if since.is_some() && !self.commit_by(deadline.max(Instant::now() + BUSY_BEFORE_DELETE)) {
+            missed.append(&mut pending);
+        }
         if !missed.is_empty()
             && let Err(e) = self.unread(&missed, now)
         {
             eprintln!("agent-fleet: tokens: a delete's uncounted transcripts: {e:#}");
         }
+    }
+
+    /// Commits the open transaction, waiting for a reader until `deadline`. False: its writes
+    /// are lost, also when sqlite rolled it back itself.
+    fn commit_by(&self, deadline: Instant) -> bool {
+        while !self.db.is_autocommit() {
+            match self.db.execute_batch("COMMIT") {
+                Ok(()) => return true,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    eprintln!("agent-fleet: tokens: a delete's counts not written: {e:#}");
+                    let _ = self.db.execute_batch("ROLLBACK");
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     /// Gives each answer whose agent is known to that agent and a task: the latest assigned of the
@@ -777,7 +844,7 @@ fn count_within(data_dir: &Path, folder: &Path, now: DateTime<Utc>, limit: Durat
     let busy = BUSY_BEFORE_DELETE.min(limit.max(Duration::from_millis(10)));
     loop {
         match Ledger::open_waiting(data_dir, busy) {
-            Ok(mut l) => return l.before_delete(&files, now, deadline),
+            Ok(mut l) => return l.before_delete(&files, now, deadline, BATCH),
             Err(e) if Instant::now() >= deadline => {
                 eprintln!("agent-fleet: tokens: not counted before the delete: {e:#}");
                 return;
