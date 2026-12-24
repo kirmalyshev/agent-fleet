@@ -1040,6 +1040,43 @@
             }
           ]
         },
+        "HostError": {
+          "additionalProperties": false,
+          "description": "One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's\nanswer goes in it.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "kind": {
+              "description": "The counter it is of: `ring`, `herdr` or `write`.",
+              "type": "string"
+            },
+            "recovered_at": {
+              "description": "When a later try of it ended well; absent while none has.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subject": {
+              "description": "The agent or the command that failed.",
+              "type": "string"
+            },
+            "text": {
+              "description": "What happened, in plain words.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "at",
+            "kind",
+            "subject",
+            "text"
+          ],
+          "type": "object"
+        },
         "HostHealth": {
           "additionalProperties": false,
           "properties": {
@@ -1178,6 +1215,13 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "recent": {
+              "description": "The last things that failed, newest last, at most 10. Empty from a host that sends\nonly the counts.",
+              "items": {
+                "$ref": "#/$defs/HostError"
+              },
+              "type": "array"
             },
             "ring_failures": {
               "description": "Rings that failed or were not followed by `working`.",
@@ -10804,7 +10848,7 @@
           "type": "object"
         },
         "Unmanaged": {
-          "description": "An agent program the host's scan saw outside every herdr pane tree.",
+          "description": "An agent program the host's scan saw outside every pane tree of the fleet's multiplexer.",
           "properties": {
             "cwd": {
               "type": [
@@ -11942,7 +11986,17 @@
             "$ref": "#/$defs/Unmanaged"
           },
           "default": {},
-          "description": "Agent programs outside herdr on each host, keyed `<host>:<pid>`.",
+          "description": "Agent programs outside the fleet on each host, keyed `<host>:<pid>`.",
+          "type": "object"
+        },
+        "up_in": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": "The one pane each agent id was ever up in; `null` once it was up in two, or in none herdr\nnamed. Kept for good: it proves whose the records under a name are (#1533).",
           "type": "object"
         },
         "updates": {

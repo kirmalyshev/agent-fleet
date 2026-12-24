@@ -60,6 +60,56 @@ pub fn remove_logged(dir: &Path) {
     }
 }
 
+/// In a scratch dir: the tree a retire that closed the agent's pane still has to remove.
+const HOLD: &str = ".retire-hold";
+
+/// Written before a retire closes `agent`'s pane: the scratch outlives the close until that
+/// retire removes `tree` (#1444).
+pub fn hold(agent: &str, tree: &str) {
+    if let Some(d) = dir(agent).filter(|d| d.is_dir())
+        && let Err(e) = std::fs::write(d.join(HOLD), tree)
+    {
+        eprintln!("agent-fleet: scratch dir {}: not held: {e}", d.display());
+    }
+}
+
+/// Whether a retire that did not finish keeps `dir`: its hold names a tree still on disk. A
+/// hold that cannot be read keeps it too.
+pub fn held(dir: &Path) -> bool {
+    match std::fs::read_to_string(dir.join(HOLD)) {
+        Ok(tree) => Path::new(&tree).try_exists().unwrap_or(true),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// A new agent under the name takes the dir: an older retire has no more say over it.
+pub fn release(agent: &str) {
+    if let Some(d) = dir(agent)
+        && let Err(e) = std::fs::remove_file(d.join(HOLD))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "agent-fleet: scratch dir {}: hold not released: {e}",
+            d.display()
+        );
+    }
+}
+
+/// Whether `agent`'s scratch is held for the removal of `tree`.
+pub fn holds(agent: &str, tree: &str) -> bool {
+    dir(agent).is_some_and(|d| std::fs::read_to_string(d.join(HOLD)).is_ok_and(|t| t == tree))
+}
+
+/// The retire that held `agent`'s scratch removed `tree`: the scratch goes now. Without that
+/// hold (none written, or a newer spawn released it) nothing is touched.
+pub fn retired_tree(agent: &str, tree: &str) {
+    if holds(agent, tree)
+        && let Some(d) = dir(agent)
+    {
+        remove_logged(&d);
+    }
+}
+
 /// Bytes under `d` (files only, symlinks not followed); 0 when it is missing or unreadable.
 pub fn size(d: &Path) -> u64 {
     size_known(d).0
@@ -88,6 +138,30 @@ pub fn size_known(d: &Path) -> (u64, bool) {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// #1444: a held scratch is kept while its tree is there; a respawn under the name releases
+    /// it, so the older retire's success leaves the new agent's scratch alone.
+    #[test]
+    fn a_hold_lasts_as_long_as_its_tree_and_a_respawn_releases_it() {
+        let id = "agent:h/s/held";
+        let scratch = dir(id).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let wt = tree.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let wt = wt.to_str().unwrap();
+        assert!(!held(&scratch), "no retire: the close removes it");
+        hold(id, wt);
+        assert!(held(&scratch));
+        release(id);
+        retired_tree(id, wt);
+        assert!(scratch.exists(), "the new agent's scratch");
+        hold(id, wt);
+        std::fs::remove_dir(wt).unwrap();
+        assert!(!held(&scratch), "the tree is gone");
+        retired_tree(id, wt);
+        assert!(!scratch.exists());
+    }
 
     fn git(d: &Path, a: &[&str]) -> bool {
         Command::new("git")

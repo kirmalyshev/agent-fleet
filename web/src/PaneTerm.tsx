@@ -2,24 +2,46 @@
 import '@xterm/xterm/css/xterm.css';
 import {Terminal} from '@xterm/xterm';
 import {useEffect, useRef, useState} from 'react';
+import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp} from 'lucide-react';
 import {Button} from '@astryxdesign/core/Button';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
-import {closed, fontFor, heard, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
+import {keyFor, spoken} from './keys.ts';
+import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 
 const RETRY_MS = 2000;
 const LOOK = {fontFamily: "'JetBrains Mono Variable', monospace", theme: {background: '#16161a'}};
 
+const ARROW_ICONS: Record<string, typeof ArrowUp> = {Up: ArrowUp, Down: ArrowDown, Left: ArrowLeft, Right: ArrowRight};
+
 const said = (link: Link) =>
   link.state === 'gone' ? `${link.why[0]?.toUpperCase()}${link.why.slice(1)}. Reconnecting.` : link.state === 'lost' ? 'Connection lost. Reconnecting.' : link.state === 'connecting' ? 'Connecting.' : null;
 
-/** herdr's recent output, read once and scrolled here; the live screen has no scrollback of its own. */
+/**
+ * A frame may be the program's own bytes. What it asks of its terminal is answered where it runs; an
+ * answer from here, and a mouse or focus report, would be typed into the pane.
+ */
+function answerNothing({parser}: Terminal) {
+  const swallow = () => true;
+  for (const id of [{final: 'c'}, {prefix: '>', final: 'c'}, {prefix: '=', final: 'c'}, {final: 'n'}, {prefix: '?', final: 'n'}, {intermediates: '$', final: 'p'}, {prefix: '?', intermediates: '$', final: 'p'}, {prefix: '>', final: 'q'}]) parser.registerCsiHandler(id, swallow);
+  for (const id of [{intermediates: '$', final: 'q'}, {intermediates: '+', final: 'q'}]) parser.registerDcsHandler(id, swallow);
+  for (const code of [4, 10, 11, 12]) parser.registerOscHandler(code, data => data.includes('?'));
+  parser.registerCsiHandler({prefix: '?', final: 'h'}, onlyReports);
+}
+
+/** The recent output, read once and scrolled here; the live screen has no scrollback of its own. */
 function History({text, cols, rows, fontSize}: {text: string; cols: number; rows: number; fontSize: number}) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const term = new Terminal({...LOOK, cols, rows, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
     term.open(host.current!);
-    term.write(text);
+    term.write(text, () => {
+      // As tall as what it holds, so the box around it scrolls it: xterm 6 does not scroll by finger.
+      term.resize(cols, term.buffer.active.length);
+      const box = host.current!.parentElement!;
+      box.scrollTop = box.scrollHeight;
+    });
     return () => term.dispose();
   }, [text, cols, rows, fontSize]);
   return <div ref={host} />;
@@ -35,10 +57,13 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
   const [size, setSize] = useState({cols: 80, rows: 24, fontSize: 12});
   const [isFocused, setFocused] = useState(false);
   const [isFitted, setFitted] = useState(false);
+  const isNarrow = useMediaQuery('(max-width: 640px)');
+  const isTouch = useMediaQuery('(any-pointer: coarse)');
 
   useEffect(() => {
     const term = new Terminal({...LOOK, cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
     term.open(host.current!);
+    answerNothing(term);
     let socket: WebSocket;
     let retry: ReturnType<typeof setTimeout>;
     let isOver = false;
@@ -59,6 +84,9 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
           if (now.state !== 'live') move({state: 'live'});
           if (message.cols !== term.cols || message.rows !== term.rows) {
             term.resize(message.cols, message.rows);
+            // xterm 6 without scrollback can keep the screen scrolled by one row over a resize. The
+            // reset is queued like a write, so it follows what is still unwritten; the frame redraws.
+            term.write('\x1bc');
             fit();
           }
           term.write(message.bytes);
@@ -128,10 +156,13 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
           <Button size="sm" variant="secondary" label="Back to live" onClick={() => setHistory(null)} />
         )}
         <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />
-        <Text type="supporting" color="secondary">
-          {isFitted ? 'The pane has this size in herdr too, until you release it. ' : 'Fitting also changes the pane’s size in herdr. '}
-          {note ?? (isFocused ? 'Typing goes to this pane.' : 'Watching. Click the terminal to type.')}
-        </Text>
+        {/* A phone has no room for the hint; the socket's state still shows. */}
+        {(!isNarrow || note) && (
+          <Text type="supporting" color="secondary">
+            {!isNarrow && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
+            {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : 'Watching. Click the terminal to type.')}
+          </Text>
+        )}
       </HStack>
       {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
       <div
@@ -142,6 +173,26 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
         <div ref={host} data-pane={agent} style={{display: history === null ? 'block' : 'none'}} />
         {history !== null && <History text={history} {...size} />}
       </div>
+      {isTouch && history === null && (
+        // No press takes the focus from the terminal, so the on-screen keyboard stays open.
+        <HStack gap={1} wrap="wrap" onMouseDown={event => event.preventDefault()}>
+          {PHONE_KEYS.map(([name, input]) => {
+            const Icon = ARROW_ICONS[name];
+            return (
+              <Button
+                key={name}
+                size="sm"
+                label={name}
+                icon={Icon && <Icon size={16} />}
+                isIconOnly={!!Icon}
+                isDisabled={link.state !== 'live'}
+                style={{height: 44, minWidth: 44, paddingInline: 6}}
+                onClick={() => send.current(input)}
+              />
+            );
+          })}
+        </HStack>
+      )}
     </VStack>
   );
 }

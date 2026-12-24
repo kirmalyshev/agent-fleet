@@ -2,6 +2,7 @@
 import {useEffect, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {PaneTerm} from '../PaneTerm.tsx';
@@ -35,18 +36,28 @@ export function PanesTab({title, token}: TabProps) {
   const answer = useAsked<{panes: Seat[]}>('/board/panes', token, 3000);
   const [slots, setSlots] = useState<Slot[]>([]);
   const [asked, setAsked] = useState<string | null>(null);
+  const [isLimitsOpen, setLimitsOpen] = useState(false);
   useEffect(() => {
     if (answer) setSlots(before => fill(before, answer.panes));
   }, [answer]);
   const shown = shownOf(slots, asked);
+  const isNarrow = useMediaQuery('(max-width: 640px)');
   return (
     <VStack gap={3}>
       <VStack gap={1}>
         <Heading level={1}>{title}</Heading>
-        <Text color="secondary">
-          Only herdr panes on the hub’s machine. No mouse. History is herdr’s recent output, read when you ask. The browser keeps some shortcuts,
-          such as Ctrl+W.
-        </Text>
+        {!isNarrow && (
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <Text color="secondary">Only panes on the hub’s machine.</Text>
+            <Button size="sm" variant="ghost" label="Limits" aria-expanded={isLimitsOpen} onClick={() => setLimitsOpen(!isLimitsOpen)} />
+          </HStack>
+        )}
+        {!isNarrow && isLimitsOpen && (
+          <Text color="secondary">
+            herdr and tmux panes; an Orca pane has no terminal yet. No mouse. History is the recent output, read when you ask. The browser keeps some
+            shortcuts, such as Ctrl+W.
+          </Text>
+        )}
       </VStack>
       {answer && !slots.length && <EmptyState headingLevel={2} title="Nobody to show" description="No root coordinator or domain lead is up." />}
       {shown && (

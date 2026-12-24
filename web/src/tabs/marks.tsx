@@ -1,6 +1,8 @@
-// The small marks rows share: a state with its word, findings, and a path cut to `~/`.
+// The small marks rows share: a state with its word, findings, a path cut to `~/`
+// and a long text folded.
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {useState} from 'react';
+import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
@@ -11,6 +13,7 @@ import {ExtLink} from '../ExtLink.tsx';
 import {findingPlain, home} from '../findings.ts';
 import type {Flag, TaskRef} from '../fleet.ts';
 import {webUrl} from '../inbox.ts';
+import {StateMark} from '../StateMark.tsx';
 
 const DOTS: Record<string, 'success' | 'warning' | 'neutral'> = {
   working: 'success',
@@ -21,9 +24,11 @@ const DOTS: Record<string, 'success' | 'warning' | 'neutral'> = {
 };
 
 export function State({state}: {state: string}) {
+  // Working is amber on a phone (#1504).
+  const isAmber = useAppShellMobile().isMobile && state === 'working';
   return (
     <HStack gap={1.5} vAlign="center">
-      <StatusDot variant={DOTS[state] ?? 'neutral'} label={state} />
+      {isAmber ? <StateMark state="working" label={state} /> : <StatusDot variant={DOTS[state] ?? 'neutral'} label={state} />}
       <Text type="supporting" color="secondary">{state}</Text>
     </HStack>
   );
@@ -99,4 +104,32 @@ export function Path({path}: {path: string}) {
   const cut = home(path);
   const text = <Text type="code" color="secondary" wordBreak="break-all">{cut}</Text>;
   return cut === path ? text : <Tooltip content={path}>{text}</Tooltip>;
+}
+
+/** A text folded after three lines; a tap or Enter opens it. A short one is just text. */
+export function Fold({children, type, color}: {children: string; type?: 'supporting'; color?: 'secondary'}) {
+  const [isOpen, setOpen] = useState(false);
+  const [isCut, setCut] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node || isOpen) return;
+    const measure = () => setCut(node.scrollHeight > node.clientHeight + 1);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(node);
+    return () => watch.disconnect();
+  }, [children, isOpen]);
+  const toggle = () => setOpen(!isOpen);
+  const press = (event: KeyboardEvent) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    toggle();
+  };
+  const opens = isCut || isOpen ? {role: 'button', tabIndex: 0, 'aria-expanded': isOpen, onClick: toggle, onKeyDown: press} : {};
+  return (
+    <Text ref={ref} type={type} color={color} display="block" maxLines={isOpen ? 0 : 3} hasTruncateTooltip={false} {...opens}>
+      {children}
+    </Text>
+  );
 }

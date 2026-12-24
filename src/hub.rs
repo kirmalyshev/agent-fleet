@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -69,6 +69,8 @@ pub struct Hub {
     stats_folds: u64,
     /// What this machine can show of the leads' panes (#1397).
     local: panes::Local,
+    /// The fleet instance this hub serves: its tmux server holds the panes it may show.
+    instance: Option<String>,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -85,6 +87,18 @@ const STATS_FRESH: Duration = Duration::from_secs(25);
 /// The longest question `agent-fleet ask` raises (#1415): facts go in `--context`, choices in
 /// `--option`. Only the CLI refuses; the hub and the reducer take what an older host sends.
 pub const MAX_ASK_QUESTION: usize = 300;
+
+/// The longest line of `--context` `agent-fleet ask` raises, a link's own length not counted, and
+/// the most links one line holds (#1498). Only the CLI refuses, as with the question.
+pub const MAX_ASK_CONTEXT_LINE: usize = 280;
+pub const MAX_ASK_LINE_LINKS: usize = 1;
+
+/// The shape a `--context` takes, shown when one is refused. The help of `--context`, the brief
+/// and the coordinator text carry the same lines (a test holds them to it).
+pub const ASK_CONTEXT_EXAMPLE: &str = "\
+- owner/repo#101 developer tool: also deletes old test databases
+- owner/repo#102 two-way sync: users edit fields, the other side gets the change
+All are green and need one approval. This only asks for reviews; nothing merges.";
 
 /// The most pictures one ask carries, and the largest picture the hub keeps (#761).
 pub const MAX_ASK_IMAGES: usize = 8;
@@ -289,26 +303,13 @@ pub struct Accepted {
     pub duplicate: bool,
 }
 
-/// Folds the whole log. The hub only ever appends events it validated: one it cannot fold now
-/// means the binary and the log drifted apart, and a skipped `task.assigned` would let a task be
-/// granted twice.
-fn fold_log(store: &Store) -> Result<State> {
-    let state = State::fold(&store.all()?);
-    if state.unknown > 0 {
-        bail!(
-            "the log holds {} events this hub cannot read; run the build that wrote them",
-            state.unknown
-        );
-    }
-    Ok(state)
-}
-
 /// `agent-fleet hub --check`: whether this binary can start a hub on the log at `db` and the
-/// token table at `tokens`, reading both and writing neither: the checks `serve` makes before it
-/// listens. Returns how many events the log holds.
+/// token table at `tokens`, writing neither: the checks `serve` makes before it listens. The state
+/// it folded is saved beside the log, so that start need not fold it again (`checkpoint`).
+/// Returns how many events the log holds.
 pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
     let store = Store::open_readonly(db)?;
-    fold_log(&store)?;
+    crate::checkpoint::state_of(&store)?;
     // The shared token is read (or made) by the real start; its table is parsed by this binary.
     Tokens::load(String::new(), tokens)?;
     store.len()
@@ -316,7 +317,7 @@ pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
 
 impl Hub {
     pub fn new(store: Store) -> Result<Self> {
-        let state = fold_log(&store)?;
+        let state = crate::checkpoint::state_of(&store)?;
         let events = store.len()?;
         let db = store.path().map(Path::to_path_buf);
         Ok(Self {
@@ -336,6 +337,7 @@ impl Hub {
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
             stats_folds: 0,
             local: panes::Local::default(),
+            instance: None,
         })
     }
 
@@ -534,6 +536,10 @@ impl Hub {
         if let Some(why) = self
             .state
             .refuses_rename(&raw_event)
+            .or_else(|| {
+                self.state
+                    .takeover_unfollowed(&raw_event, crate::update::COMMIT)
+            })
             .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
             .or_else(|| self.state.refuses_adoption(&raw_event))
@@ -650,6 +656,101 @@ impl Hub {
                 self.append_answer(events)
             }
         }
+    }
+
+    /// The board's other human write (#1496): a `TASK` tell to whoever holds the
+    /// root-coordinator role. Its `ref` names the press, so the same press is one message: a
+    /// retry is found in the log, also after a restart or once the fold pruned the tell.
+    pub fn give(
+        &mut self,
+        text: &str,
+        press: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Accepted, Reject> {
+        check_press(press)?;
+        let reference = format!("{PRESS_REF}{press}");
+        let known = self
+            .state
+            .mail
+            .iter()
+            .find(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.reference == reference);
+        if let Some((id, _)) = known {
+            return Ok(Accepted {
+                id: id.clone(),
+                duplicate: true,
+            });
+        }
+        let internal = |e: anyhow::Error| Reject::Internal(format!("{e:#}"));
+        if self.store.mentions(&reference).map_err(internal)? {
+            return Ok(Accepted {
+                id: String::new(),
+                duplicate: true,
+            });
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Reject::BadRequest("the task is empty".into()));
+        }
+        // The event's `project` is the coordinator's session, as on a host's own events.
+        let project = self
+            .state
+            .coordinator()
+            .and_then(|c| c.split('/').nth(1))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Reject::Conflict(
+                    "no coordinator is up; start one with `agent-fleet coordinator claude`".into(),
+                )
+            })?;
+        let mut e = event::Envelope::new(
+            board_operator(),
+            project,
+            Known::MsgSent(event::MsgSent {
+                to: event::COORDINATOR.into(),
+                kind: BOARD_TASK.into(),
+                reference,
+                text: text.into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        e.ts = now;
+        self.append(checked(e)?)
+    }
+
+    /// What the board's task field shows: who would get a task now, and what became of the
+    /// newest ones sent from the board (the fold keeps an ended tell for a day).
+    fn given(&self, now: chrono::DateTime<chrono::Utc>) -> Value {
+        use crate::tell::MailState as S;
+        let mut sent: Vec<_> = self
+            .state
+            .mail
+            .iter()
+            .filter(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.kind == BOARD_TASK)
+            .collect();
+        sent.sort_by(|a, b| (b.1.msg.since, b.0).cmp(&(a.1.msg.since, a.0)));
+        let sent: Vec<Value> = sent
+            .into_iter()
+            .take(GIVEN_SHOWN)
+            .map(|(id, m)| {
+                let state = match m.state() {
+                    S::Sent if now - m.msg.since >= crate::doctor::UNDELIVERED => "late",
+                    S::Sent => "sent",
+                    // `Dropped`: rung by a host that asks for no `msg.read`.
+                    S::Delivered { .. } | S::Digested { .. } | S::Dropped { .. } => "delivered",
+                    S::Read { .. } => "read",
+                    S::DeadLettered { .. } => "dead",
+                };
+                json!({
+                    "id": id,
+                    "press": m.msg.reference.strip_prefix(PRESS_REF),
+                    "text": m.msg.text,
+                    "since": m.msg.since,
+                    "state": state,
+                })
+            })
+            .collect();
+        json!({ "coordinator": self.state.coordinator(), "sent": sent })
     }
 
     /// Whether the operator may answer `ask` with `answer` now; writes nothing.
@@ -806,11 +907,7 @@ impl Hub {
         press: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Held, Reject> {
-        if press.is_empty() || press.chars().count() > MAX_PRESS {
-            return Err(Reject::BadRequest(format!(
-                "a held answer needs `press`: 1 to {MAX_PRESS} characters"
-            )));
-        }
+        check_press(press)?;
         self.send_due(now);
         let known = match self.state.asks.get(ask) {
             Some(AskState::Pending(p)) => Some(&p.hold),
@@ -991,6 +1088,21 @@ const HAND_ON: chrono::Duration = chrono::Duration::minutes(3);
 /// The longest press id a page may send.
 const MAX_PRESS: usize = 64;
 
+fn check_press(press: &str) -> Result<(), Reject> {
+    if press.is_empty() || press.chars().count() > MAX_PRESS {
+        return Err(Reject::BadRequest(format!(
+            "this needs `press`: 1 to {MAX_PRESS} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// The kind of the tell the board's task field sends, and the start of its `ref` (#1496).
+const BOARD_TASK: &str = "TASK";
+const PRESS_REF: &str = "press:";
+/// How many sent tasks the board lists.
+const GIVEN_SHOWN: usize = 3;
+
 /// How often the hub looks for held answers whose time is up, and how soon it tries again after
 /// one could not be written. Polled by the wall clock: a sleep to the deadline would stand still
 /// while the machine does.
@@ -1027,17 +1139,20 @@ enum Answerable {
     },
 }
 
+fn board_operator() -> event::Actor {
+    event::Actor {
+        kind: ActorKind::Human,
+        id: event::BOARD_ACTOR.into(),
+    }
+}
+
 /// An event the board's operator writes about the ask `open`.
 fn board_event(
     open: &crate::state::Ask,
     now: chrono::DateTime<chrono::Utc>,
     body: Known,
 ) -> event::Envelope<Known> {
-    let operator = event::Actor {
-        kind: ActorKind::Human,
-        id: event::BOARD_ACTOR.into(),
-    };
-    let mut e = event::Envelope::new(operator, open.project.clone(), body);
+    let mut e = event::Envelope::new(board_operator(), open.project.clone(), body);
     e.ts = now;
     e
 }
@@ -1565,6 +1680,7 @@ pub async fn serve(
     tokens: Tokens,
     open_asks: bool,
     host: String,
+    instance: String,
 ) -> Result<()> {
     if let Some(a) = listen.iter().find(|a| a.ip().is_unspecified()) {
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
@@ -1606,6 +1722,7 @@ pub async fn serve(
     let images = db.with_file_name("ask-images");
     let mut hub = Hub::new(Store::open(db)?)?.with_images(images);
     hub.local.host = host;
+    hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
     {
@@ -1776,6 +1893,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
+        .route("/board/task", post(post_task))
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
@@ -1796,18 +1914,64 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .with_state(hub)
 }
 
+/// The board page as `/` sends it, gzipped once. Each encoding has its own strong `ETag` from
+/// the page's bytes, so a binary with another page never answers 304 for the old one.
+struct Page {
+    zipped: Bytes,
+    tag: String,
+    zipped_tag: String,
+}
+
+static PAGE: LazyLock<Page> = LazyLock::new(|| {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let zipped = encoder
+        .write_all(BOARD.as_bytes())
+        .and_then(|()| encoder.finish())
+        .expect("gzip into memory cannot fail");
+    let hash = fnv1a(FNV_START, BOARD.as_bytes());
+    Page {
+        zipped: zipped.into(),
+        tag: format!("\"{hash:016x}\""),
+        zipped_tag: format!("\"{hash:016x}-gz\""),
+    }
+});
+
 /// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
-/// design, still open it (#1253).
-async fn board_page() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_SECURITY_POLICY, BOARD_CSP),
-        ],
-        BOARD,
-    )
-        .into_response()
+/// design, still open it (#1253). The browser keeps the page and asks each time whether it is
+/// still this one (#1534).
+async fn board_page(headers: HeaderMap) -> Response {
+    let gzip = accepts_gzip(&headers);
+    let etag = if gzip { &PAGE.zipped_tag } else { &PAGE.tag };
+    let mut response = if if_none_match(&headers, etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let mut response = if gzip {
+            PAGE.zipped.clone().into_response()
+        } else {
+            BOARD.into_response()
+        };
+        let h = response.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        if gzip {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        response
+    };
+    let h = response.headers_mut();
+    h.insert(
+        header::ETAG,
+        HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(BOARD_CSP),
+    );
+    response
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
@@ -1922,6 +2086,14 @@ struct BoardQuery {
     all: Option<String>,
 }
 
+const FNV_START: u64 = 0xcbf29ce484222325;
+
+fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
+}
+
 fn board_etag(
     events: u64,
     all: bool,
@@ -1930,13 +2102,8 @@ fn board_etag(
     images_version: u64,
     images: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut mix = |bytes: &[u8]| {
-        for b in bytes {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    };
+    let mut hash = FNV_START;
+    let mut mix = |bytes: &[u8]| hash = fnv1a(hash, bytes);
     for (ask, names) in images {
         mix(ask.as_bytes());
         mix(&[0]);
@@ -2035,6 +2202,7 @@ fn board_json(
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"inbox\":", &inbox)?;
+    put(&mut body, b",\"given\":", &hub.given(now))?;
     put(
         &mut body,
         b",\"task_window\":",
@@ -2138,6 +2306,13 @@ struct UndoBody {
     held: String,
 }
 
+#[derive(Deserialize)]
+struct TaskBody {
+    text: String,
+    /// The page's id of this press.
+    press: String,
+}
+
 /// Refuses a scoped token on the board's human channel: it is a host's or an agent's, never the
 /// operator's.
 fn operator_only(scope: &Scope) -> Result<(), Reject> {
@@ -2217,6 +2392,20 @@ async fn post_undo(
             let extra = json!({ "answer": answer, "at": at });
             board_reject(r, now, extra)
         }
+    }
+}
+
+/// The operator gives the fleet work from the board (#1496).
+async fn post_task(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Json(b): Json<TaskBody>,
+) -> Response {
+    let mut hub = hub.lock().unwrap();
+    let now = chrono::Utc::now();
+    match operator_only(&scope).and_then(|()| hub.give(&b.text, &b.press, now)) {
+        Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
+        Err(r) => board_reject(r, now, json!({})),
     }
 }
 
@@ -4095,6 +4284,64 @@ mod tests {
         assert!(err.to_string().contains("cannot read"), "{err}");
     }
 
+    /// #1534: the page is small on the wire, and a browser that has it downloads it once.
+    #[tokio::test]
+    async fn the_board_page_is_compressed_and_downloaded_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let mut tags = Vec::new();
+        for encoding in ["gzip", "identity"] {
+            let get = || http.get(&base).header(header::ACCEPT_ENCODING, encoding);
+            let first = get().send().await.unwrap();
+            assert_eq!(first.status(), 200);
+            let headers = first.headers().clone();
+            let etag = headers[header::ETAG].to_str().unwrap().to_string();
+            assert!(etag.starts_with('"'), "strong: {etag}");
+            let body = first.bytes().await.unwrap();
+            if encoding == "gzip" {
+                assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
+                assert!(body.len() < 560_000, "{} bytes on the wire", body.len());
+                let mut plain = String::new();
+                std::io::Read::read_to_string(
+                    &mut flate2::read::GzDecoder::new(&body[..]),
+                    &mut plain,
+                )
+                .unwrap();
+                assert_eq!(plain, super::BOARD);
+            } else {
+                assert!(!headers.contains_key(header::CONTENT_ENCODING));
+                assert_eq!(body, super::BOARD.as_bytes());
+            }
+            let again = get()
+                .header(header::IF_NONE_MATCH, &etag)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(again.status(), 304);
+            for name in [
+                header::ETAG,
+                header::CACHE_CONTROL,
+                header::VARY,
+                header::CONTENT_SECURITY_POLICY,
+            ] {
+                assert_eq!(again.headers()[&name], headers[&name], "{encoding} {name}");
+            }
+            assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+            assert!(again.bytes().await.unwrap().is_empty());
+            let other = get()
+                .header(header::IF_NONE_MATCH, "\"another-page\"")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(other.status(), 200);
+            tags.push(etag);
+        }
+        assert_ne!(tags[0], tags[1], "one strong tag per encoding");
+    }
+
     #[tokio::test]
     async fn the_board_page_is_open_and_its_data_is_not() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5912,6 +6159,141 @@ console.log("ok");
         assert!(late["at"].is_string() && late["now"].is_string());
     }
 
+    /// #1496: the board's task field over HTTP: who gets it, one press once, what it refuses,
+    /// and what the board says became of it.
+    #[tokio::test]
+    async fn a_task_from_the_board_reaches_the_coordinator_once() {
+        let root = "agent:h/s/root";
+        let shared: Shared = Arc::new(Mutex::new(hub()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("tokens");
+        std::fs::write(&table, "host:h hosttok\nagent:h agenttok\n").unwrap();
+        let app = router_shared(shared.clone(), Tokens::load("tok".into(), &table).unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let post = async |token: &str, text: &str, press: &str| {
+            let r = http
+                .post(format!("{base}/board/task"))
+                .bearer_auth(token)
+                .json(&json!({ "text": text, "press": press }))
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap())
+        };
+        let given = async || {
+            let r = http.get(format!("{base}/board")).bearer_auth("tok").send();
+            r.await.unwrap().json::<Value>().await.unwrap()["given"].clone()
+        };
+        let events = || shared.lock().unwrap().events;
+
+        assert_eq!(post("wrong", "do it", "p0").await.0, 401);
+        for t in ["hosttok", "agenttok"] {
+            assert_eq!(post(t, "do it", "p0").await.0, 403);
+        }
+        // No coordinator, also when one holds the role but is not up.
+        let (status, no) = post("tok", "do it", "p0").await;
+        assert_eq!(status, 409);
+        assert!(
+            no["error"]
+                .as_str()
+                .unwrap()
+                .contains("agent-fleet coordinator")
+        );
+        {
+            let mut h = shared.lock().unwrap();
+            let role = declares(root, Level::RootCoordinator, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
+        assert_eq!(post("tok", "do it", "p0").await.0, 409);
+        assert!(given().await["coordinator"].is_null());
+        presence(&mut shared.lock().unwrap(), root, Some(AgentState::Idle));
+        assert_eq!(given().await["coordinator"], root);
+
+        let before = events();
+        for (text, why) in [("  \n ", "empty"), (&"x".repeat(MAX_EVENT_BYTES), "limit")] {
+            let (status, no) = post("tok", text, "p1").await;
+            assert_eq!(status, 400);
+            assert!(no["error"].as_str().unwrap().contains(why), "{no}");
+        }
+        assert_eq!(post("tok", "do it", "").await.0, 400);
+        assert_eq!(events(), before);
+
+        let (status, first) = post("tok", " fix the login\nand test it ", "p1").await;
+        assert_eq!((status, &first["duplicate"]), (200, &json!(false)));
+        let (status, again) = post("tok", "fix the login\nand test it", "p1").await;
+        assert_eq!(
+            (status, &again["id"], &again["duplicate"]),
+            (200, &first["id"], &json!(true))
+        );
+        assert_eq!(events(), before + 1);
+        let id = first["id"].as_str().unwrap();
+        {
+            let h = shared.lock().unwrap();
+            let msg = &h.state.mail[id].msg;
+            assert_eq!(
+                (msg.from.as_str(), msg.kind.as_str(), msg.text.as_str()),
+                (event::BOARD_ACTOR, "TASK", "fix the login\nand test it")
+            );
+            assert_eq!(h.state.recipient(&msg.to), Some(root));
+        }
+        let sent = given().await["sent"][0].clone();
+        assert_eq!(
+            (&sent["id"], &sent["press"], &sent["state"]),
+            (&first["id"], &json!("p1"), &json!("sent"))
+        );
+        let move_to = |body: Known, actor: Actor| {
+            let e = Envelope::new(actor, "p", body).re(id);
+            let mut h = shared.lock().unwrap();
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        move_to(
+            Known::MsgDelivered(MsgDelivered {
+                to: root.into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: None,
+                ack: true,
+                session: None,
+                taken: false,
+            }),
+            host,
+        );
+        assert_eq!(given().await["sent"][0]["state"], "delivered");
+        move_to(Known::MsgRead(event::MsgRead {}), agent(root));
+        assert_eq!(given().await["sent"][0]["state"], "read");
+
+        // The fold drops an ended tell after a day: the log still refuses a second one.
+        shared.lock().unwrap().state.mail.clear();
+        let before = events();
+        let (status, late) = post("tok", "fix the login", "p1").await;
+        assert_eq!((status, &late["duplicate"]), (200, &json!(true)));
+        assert_eq!(events(), before);
+    }
+
+    /// A task nothing rang for as long as `doctor` waits is said to be late.
+    #[test]
+    fn an_old_undelivered_task_is_late_on_the_board() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let t0 = chrono::Utc::now();
+        h.give("do it", "p1", t0).unwrap();
+        let at = |h: &Hub, after| h.given(t0 + after)["sent"][0]["state"].clone();
+        let line = crate::doctor::UNDELIVERED;
+        assert_eq!(at(&h, line - secs(1)), "sent");
+        assert_eq!(at(&h, line), "late");
+    }
+
     /// #1252: each `/board` inbox item carries `lead: {agent, title, url, reference}`; an old
     /// ask's item has no `lead`.
     #[test]
@@ -6149,6 +6531,7 @@ console.log("ok");
                 Tokens::new("t".into()),
                 false,
                 "h".into(),
+                "i".into(),
             )
             .await
         });
@@ -6209,6 +6592,7 @@ console.log("ok");
                 Tokens::new("t".into()),
                 false,
                 "h".into(),
+                "i".into(),
             )
             .await
             .unwrap_err();

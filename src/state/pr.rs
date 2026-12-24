@@ -97,11 +97,9 @@ impl State {
         let text = self.spawn_text(sp);
         if crate::state::made(sp) {
             return sp.result().is_some_and(|r| r.ok)
-                && text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
+                && names_pr(&text, &Self::verdict_key(repo, pr));
         }
-        let names = text
-            .match_indices(&format!("#{pr}"))
-            .any(|(i, m)| !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
+        let names = names_pr(&text, &format!("#{pr}"));
         sp.request.profile == "reviewer"
             && sp.result().is_some_and(|r| r.ok)
             && sp.request.repo.eq_ignore_ascii_case(repo)
@@ -134,11 +132,9 @@ impl State {
         }
         let text = self.spawn_text(sp);
         if crate::state::made(sp) {
-            return text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
+            return names_pr(&text, &Self::verdict_key(repo, pr));
         }
-        let names = text
-            .match_indices(&format!("#{pr}"))
-            .any(|(i, m)| !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
+        let names = names_pr(&text, &format!("#{pr}"));
         sp.request.profile == "reviewer"
             && sp.request.repo.eq_ignore_ascii_case(repo)
             && self.lead_or_root_before(&sp.by, at)
@@ -189,7 +185,7 @@ impl State {
             let text = self.spawn_text(sp);
             sp.request.agent == writer
                 && made(sp)
-                && text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()))
+                && names_pr(&text, &Self::verdict_key(repo, pr))
                 && text.contains(&sha8)
         })?;
         match (sp.result(), sp.answered()) {
@@ -1167,6 +1163,16 @@ impl State {
             }
         }
     }
+}
+
+/// Whether `text` names the PR `key` (`<owner>/<repo>#<n>`, or `#<n>` of any repository) as a
+/// whole: `o/r#12` is named neither by `o/r#123` nor by `foo/r#12`'s tail.
+fn names_pr(text: &str, key: &str) -> bool {
+    let slug = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
+    text.match_indices(key).any(|(i, m)| {
+        !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit())
+            && (key.starts_with('#') || !text[..i].ends_with(slug))
+    })
 }
 
 /// What a reviewer spawn's `why` says before the review profile; `made` reads it back.
@@ -2771,6 +2777,136 @@ mod tests {
         ));
     }
 
+    /// #1493, step by step: A's review and CHANGES, the author's READY again at that sha, B
+    /// named, B's review and READY. A is not up. A naming or a post in another order, or by
+    /// another, leaves A's review standing.
+    #[test]
+    fn a_reviewer_named_after_a_changes_replaces_it_at_that_sha() {
+        use crate::event::Verdict::{Changes, Ready};
+        use crate::pr_lifecycle::ReviewState;
+        const ROOT: &str = "agent:h/s/root";
+        const A: &str = "agent:h/s/a";
+        const B: &str = "agent:h/s/b";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let t0 = Utc::now();
+        let at = |mut e: Event, secs: i64| {
+            e.ts = t0 + chrono::Duration::seconds(secs);
+            e
+        };
+        let naming = |reviewer: &str| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: reviewer.into(),
+                }),
+            );
+            e.actor.id = ROOT.into();
+            e.into_event()
+        };
+        let post = |by: &str, findings: u64| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings,
+                }),
+            );
+            e.actor.id = by.into();
+            e.into_event()
+        };
+        // A as the host started it for the READY, under the name its spawn gives it.
+        let why = format!(
+            "agent:h/s/x READY o/r#7 at {}; profile p has review = \"r\"",
+            &sha[..8]
+        );
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": A, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "a", "profile": "r", "brief": "", "why": why
+        }))
+        .unwrap();
+        let mut spawn = ev(ActorKind::Host, Known::SpawnRequested(Box::new(request)));
+        spawn.actor.id = "host:h".into();
+        let spawn = spawn.into_event();
+        let spawned = from(
+            "host:h",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: A.into(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+        )
+        .re(&spawn.id)
+        .into_event();
+        // A is host-spawned or named. B is named (at 20 after A's review, at 3 before it), and
+        // someone posts.
+        let after = |hosted: bool, named: &str, named_at: i64, poster: &str, posted_at: i64| {
+            let mut s = State::default();
+            s.apply(&at(role(ROOT, Level::RootCoordinator), 0));
+            s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 1));
+            if hosted {
+                s.apply(&at(spawn.clone(), 2));
+                s.apply(&at(spawned.clone(), 3));
+            } else {
+                s.apply(&at(naming(A), 2));
+            }
+            s.apply(&at(post(A, 1), 4));
+            s.apply(&at(verdict_by(A, Changes, sha), 5));
+            s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 10));
+            s.apply(&at(naming(named), named_at));
+            s.apply(&at(post(poster, 0), posted_at));
+            s
+        };
+        let reviewed_by = |s: &State| match &s.open_pr("o/r", 7).expect("open").review {
+            ReviewState::Reviewed { by, .. } => by.clone(),
+            other => panic!("{other:?}"),
+        };
+        for hosted in [false, true] {
+            let mut s = after(hosted, B, 20, B, 25);
+            assert_eq!(reviewed_by(&s), B);
+            s.apply(&at(verdict_by(B, Ready, sha), 30));
+            let kept = s.verdict_of("o/r", 7);
+            assert!(
+                matches!(
+                    kept,
+                    Some(crate::pr_lifecycle::VerdictState::Ready { by, .. }) if by == B
+                ),
+                "{kept:?}"
+            );
+            // The author's next READY at that sha keeps B's review.
+            s.apply(&at(ready_by("agent:h/s/x", "o/r", 7, sha), 40));
+            assert_eq!(reviewed_by(&s), B);
+            assert_eq!(
+                reviewed_by(&after(hosted, B, 20, B, 15)),
+                A,
+                "posted before the naming"
+            );
+            assert_eq!(
+                reviewed_by(&after(hosted, B, 3, B, 25)),
+                A,
+                "named before A's review"
+            );
+            assert_eq!(
+                reviewed_by(&after(hosted, B, 20, "agent:h/s/c", 25)),
+                A,
+                "unnamed"
+            );
+            // By findings: A's first post found 1, its second 0 replaces nothing.
+            let again = after(hosted, A, 20, A, 25);
+            let kept = &again.open_pr("o/r", 7).expect("open").review;
+            assert!(
+                matches!(kept, ReviewState::Reviewed { by, findings: 1, .. } if by == A),
+                "the same reviewer: {kept:?}"
+            );
+        }
+    }
+
     /// #1268: a naming counts for a verdict written after it, in whichever order the two fold; a
     /// naming made after the verdict does not make that verdict count.
     #[test]
@@ -3093,6 +3229,61 @@ mod tests {
         assert!(why.contains("the sha moved"), "{why}");
         assert!(why.contains(&sha[..8]), "{why}");
         assert!(!why.contains("not the reviewer"), "{why}");
+    }
+
+    /// The reviewer a host made for `o/r#123` is none for `o/r#12`, whose number starts the
+    /// same, nor for a repository whose name ends the same, even at the same sha: its READY
+    /// lifts no CHANGES there, and it may still write that PR.
+    #[test]
+    fn a_reviewer_of_another_pr_whose_name_contains_this_one_counts_for_nothing() {
+        use crate::event::Verdict::{Changes, Ready};
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let v = "agent:h/s/v";
+        let reviewed = |target: &str| {
+            let mut s = State::default();
+            let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "v", "agent": v, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "v", "profile": "rv", "brief": "x",
+                "why": format!("agent:h/s/w READY {target} at {sha}; profile p has review = \"rv\"")
+            }))
+            .unwrap();
+            let req = from("host:h", Known::SpawnRequested(Box::new(request))).into_event();
+            s.apply(&req);
+            s.apply(&crate::state::tests::spawn_result_ev(&req, v, true, None));
+            s.apply(&ready_by("agent:h/s/x", "o/r", 12, sha));
+            s
+        };
+        let verdict = |by: &str, verdict| {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewVerdict(ReviewVerdict {
+                    repo: "o/r".into(),
+                    pr: 12,
+                    sha: sha.into(),
+                    verdict,
+                    at_head: None,
+                }),
+            );
+            e.actor.id = by.into();
+            e.into_event()
+        };
+        let lifted = |target: &str| {
+            let mut s = reviewed(target);
+            s.apply(&verdict("agent:h/s/other", Changes));
+            s.apply(&verdict(v, Ready));
+            matches!(
+                s.verdict_of("o/r", 12),
+                Some(crate::pr_lifecycle::VerdictState::Ready { .. })
+            )
+        };
+        assert!(lifted("o/r#12"), "its own PR's reviewer lifts it");
+        assert!(lifted("O/R#12"), "in any case");
+        for other in ["o/r#123", "foo/r#12", "zo/r#12"] {
+            assert!(!lifted(other), "{other}");
+            let s = reviewed(other);
+            assert!(s.reviewer_of("o/r", 12, v).is_none(), "{other}");
+            assert!(s.implementer_candidate("o/r", 12, v), "{other}");
+        }
     }
 
     /// #860: Due is evidence that no reviewer exists yet, not evidence that one is reviewing

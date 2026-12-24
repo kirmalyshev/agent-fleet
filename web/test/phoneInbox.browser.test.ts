@@ -1,0 +1,250 @@
+// The Inbox on a phone (#1504): the list, and one question a screen. Invented data.
+import assert from 'node:assert/strict';
+import {availableParallelism} from 'node:os';
+import {after, before, suite, test} from 'node:test';
+import {chromium, type Browser, type Locator, type Page} from 'playwright';
+import {polled, soon} from './clock.ts';
+import {fakeHub, LEAD} from './fakeHub.ts';
+
+let browser: Browser;
+before(async () => {
+  browser = await chromium.launch();
+});
+after(() => browser.close());
+
+type Hub = Awaited<ReturnType<typeof fakeHub>>;
+
+const since = new Date(Date.now() - 5 * 60_000).toISOString();
+const agent = (state: string) => ({state, since, host: 'studio'});
+/** Five at work, one stuck, one the fleet pauses itself. */
+const FLEET = {
+  agents: Object.fromEntries([...['a', 'b', 'c', 'd', 'e'].map(n => [`agent:studio/acme/${n}`, agent('working')]), ['agent:studio/acme/search-index', agent('blocked')], ['agent:studio/acme/paused', agent('idle')]]),
+  episodes: {'agent:studio/acme/search-index': {cause: 'silent', detail: 'nothing for 50 minutes', since}, 'agent:studio/acme/paused': {cause: 'waiting', since}},
+};
+
+async function open(run: (page: Page, hub: Hub) => Promise<void>, {hash = '#inbox', height = 844, holdMs = 10_000} = {}) {
+  const hub = await fakeHub(holdMs, FLEET);
+  const context = await browser.newContext({viewport: {width: 390, height}, hasTouch: true, isMobile: true});
+  const problems: string[] = [];
+  context.on('weberror', error => problems.push(error.error().message));
+  context.on('console', said => {
+    if (/Content Security Policy/.test(said.text())) problems.push(said.text());
+  });
+  try {
+    const page = await context.newPage();
+    await page.clock.install();
+    await page.goto(`${hub.url}#token=good`);
+    await row(page, 'first').waitFor();
+    if (hash !== '#inbox') await page.goto(hub.url + hash);
+    await run(page, hub);
+    assert.deepEqual(problems, []);
+  } finally {
+    await context.close();
+    hub.close();
+  }
+}
+
+const row = (page: Page, id: string) => page.locator(`a[href="#inbox/${id}"]`);
+const screen = (page: Page) => page.locator('[data-question]');
+/** The list's line about an answer. */
+const said = (page: Page, id: string) => page.locator(`[data-card="${id}"]:not([data-question])`).first();
+/** Waits out the half second in which no answer is taken after the screen opened. */
+const settle = (page: Page) => page.clock.runFor(600);
+const openRow = async (page: Page, id: string) => {
+  await row(page, id).click();
+  await screen(page).waitFor();
+  await settle(page);
+};
+const button = (page: Page, name: RegExp | string) => screen(page).getByRole('button', {name});
+const box = async (l: Locator) => (await l.boundingBox())!;
+const onScreen = async (page: Page, l: Locator) => {
+  const b = await box(l);
+  assert.ok(b.y >= 0 && b.y + b.height <= page.viewportSize()!.height, `at ${b.y}, ${b.height} high`);
+};
+const noOverflow = async (page: Page) => assert.equal(await page.evaluate(() => [...document.querySelectorAll('body *')].filter(n => !n.closest('dialog, [popover]') && n.getBoundingClientRect().width > 1 && n.getBoundingClientRect().right > innerWidth + 1).length), 0);
+
+// Side by side: each test has its own hub and browser context.
+suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
+  test('the list: the task field, what needs you, three at work and the rest behind a link, then the stuck', () =>
+    open(async page => {
+      for (const name of ['Needs you 3', 'Working 5', 'Stuck 1']) await page.getByRole('heading', {name}).waitFor();
+      const top = async (l: Locator) => (await box(l)).y;
+      assert.ok((await top(page.locator('[data-give-task]'))) < (await top(row(page, 'first'))));
+      assert.match((await row(page, 'first').locator('xpath=ancestor::li').innerText()), /pricing-page-and-plan-comparison-lead · blocks work/);
+      assert.equal(await page.locator('a[href="#agents"]').count(), 3 + 1 + 1 + 1, 'three working, "2 more", the stuck one, the bar');
+      await page.getByRole('link', {name: '2 more'}).waitFor();
+      await page.getByText('silent: nothing for 50 minutes').waitFor();
+      // Amber is working, orange needs you, red is stuck: and each is said in a word.
+      const hue = (name: string) => page.getByRole('img', {name}).first().evaluate(dot => getComputedStyle(dot).backgroundColor);
+      assert.equal(new Set([await hue('working'), await hue('needs you'), await hue('stuck')]).size, 3);
+      assert.equal(await page.locator('[data-card]').count(), 0);
+      assert.equal(await page.locator('[data-give-task] kbd').count(), 0, 'no Ctrl key on Send');
+      await noOverflow(page);
+    }));
+
+  test('a row opens its question at its own address; Back returns, and a reload stays', () =>
+    open(async page => {
+      await openRow(page, 'first');
+      assert.equal(new URL(page.url()).hash, '#inbox/first');
+      assert.equal(await page.getByRole('navigation', {name: 'Views'}).count(), 0, 'no bar under a question');
+      await screen(page).getByRole('heading', {name: 'Which plan should the pricing page show first?'}).waitFor();
+      await screen(page).getByText('Both versions are built.', {exact: false}).waitFor();
+      await screen(page).getByRole('img', {name: /pricing-pages/}).waitFor();
+      assert.equal(await screen(page).getByRole('link', {name: /#88/}).getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/88');
+      await screen(page).getByText('Blocks work ·', {exact: false}).waitFor();
+      // The recommended option first and filled, each a finger high, all on the screen.
+      const options = await screen(page).getByRole('button', {name: /first|Something/}).all();
+      assert.match((await options[0].innerText()), /Yearly first · recommended/);
+      for (const o of options) {
+        assert.ok((await box(o)).height >= 44);
+        await onScreen(page, o);
+      }
+      assert.notEqual(await options[0].evaluate(b => getComputedStyle(b).backgroundColor), await options[1].evaluate(b => getComputedStyle(b).backgroundColor));
+      for (const name of ['Back', 'Send']) assert.ok((await box(button(page, name))).height >= 44, name);
+      await noOverflow(page);
+      const name = await box(screen(page).getByText('pricing-page-and-plan-comparison-lead').first());
+      const back = await box(button(page, 'Back'));
+      assert.ok(name.x >= back.x + back.width, `the name starts at ${name.x}, over Back`);
+      await page.reload();
+      await screen(page).waitFor();
+      await button(page, 'Back').click();
+      await row(page, 'first').waitFor();
+      assert.equal(new URL(page.url()).hash, '#inbox');
+    }));
+
+  test('after an answer the list is back, saying what was chosen, with Undo', () =>
+    open(async (page, hub) => {
+      await openRow(page, 'first');
+      await button(page, /^Yearly first/).click();
+      await page.getByRole('heading', {name: 'Needs you 2'}).waitFor();
+      assert.equal(new URL(page.url()).hash, '#inbox');
+      const line = said(page, 'first');
+      await line.getByText('You chose “Yearly first — the saving is shown next to the price”.', {exact: false}).waitFor();
+      assert.ok((await box(line)).y < (await box(row(page, 'second'))).y);
+      assert.ok((await box(line.getByRole('button', {name: 'Undo'}))).height >= 44);
+      await line.getByRole('button', {name: 'Undo'}).click();
+      await row(page, 'first').waitFor();
+      assert.equal(hub.posts.length, 1);
+      // The system's Back does not return to the answered screen.
+      await page.goBack();
+      assert.equal(await screen(page).count(), 0);
+    }));
+
+  test('once sent the list still says it, and Change opens the question again', () =>
+    open(
+      async (page, hub) => {
+        await openRow(page, 'second');
+        await button(page, /^Yes, delete them/).click();
+        const line = said(page, 'second');
+        await soon(page, line.getByRole('button', {name: 'Change', exact: true}).click());
+        await screen(page).getByText('Changing your answer', {exact: false}).waitFor();
+        assert.match(await button(page, /^Yes, delete/).innerText(), /current/);
+        await settle(page);
+        await button(page, /^Keep them/).click();
+        await line.waitFor();
+        await polled(page);
+        assert.equal(hub.posts[1].replaces, 'Yes, delete them — the archive copy stays');
+      },
+      {holdMs: 100},
+    ));
+
+  test('an option that needs a note asks for it; a note kept over a reload', () =>
+    open(async (page, hub) => {
+      await openRow(page, 'first');
+      await button(page, /^Something else/).click();
+      const note = screen(page).getByLabel('What should change?');
+      await note.fill('show both side by side');
+      assert.equal(hub.posts.length, 0);
+      await page.reload();
+      await screen(page).waitFor();
+      assert.equal(await note.inputValue(), 'show both side by side');
+      assert.equal(await screen(page).locator('kbd').count(), 0);
+      await settle(page);
+      await button(page, 'Send with this note').click();
+      await said(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+      assert.equal(hub.posts[0].answer, 'Something else — say what to change — show both side by side');
+    }));
+
+  test('an answer of one’s own, and Approve as written', () =>
+    open(async (page, hub) => {
+      await openRow(page, 'third');
+      await screen(page).getByRole('textbox').fill('publish on Tuesday');
+      await button(page, 'Send').click();
+      await said(page, 'third').waitFor();
+      await openRow(page, 'second');
+      await button(page, 'Approve as written…').click();
+      await screen(page).getByText('Approve exactly: “Delete the 2024 import files?”').waitFor();
+      await button(page, 'Confirm approval').click();
+      await said(page, 'second').waitFor();
+      assert.deepEqual(hub.posts.map(p => [p.answer, p.approve]), [['publish on Tuesday', false], ['approved', true]]);
+    }));
+
+  test('the keys of a card: a digit chooses the option of that number', () =>
+    open(async (page, hub) => {
+      await openRow(page, 'first');
+      await page.keyboard.press('2');
+      await said(page, 'first').waitFor();
+      assert.equal(hub.posts[0].answer, 'Monthly first — keep it as it is today');
+    }));
+
+  test('a failed send says so on the list and retries as itself, over a reload', () =>
+    open(async (page, hub) => {
+      await openRow(page, 'first');
+      hub.unreachable = true;
+      await button(page, /^Yearly first/).click();
+      await page.getByText('Not saved: The hub is unreachable.').waitFor();
+      await page.reload();
+      await page.getByText('Not saved:', {exact: false}).waitFor();
+      hub.unreachable = false;
+      await page.getByRole('button', {name: 'Try again'}).click();
+      await said(page, 'first').getByRole('button', {name: 'Undo'}).waitFor();
+      assert.equal(hub.posts.at(-1)!.answer, 'Yearly first — the saving is shown next to the price');
+    }));
+
+  test('many long options scroll below the question; the question stays on the screen', () =>
+    open(
+      async (page, hub) => {
+        hub.change(items => {
+          items[0].ask.options = Array.from({length: 9}, (_, i) => `Plan ${i + 1} — ${'a long detail of what it does. '.repeat(4)}`);
+        });
+        await openRow(page, 'first');
+        await onScreen(page, screen(page).getByRole('heading').first());
+        const last = button(page, /^Plan 9/);
+        await last.scrollIntoViewIfNeeded();
+        await onScreen(page, last);
+        await onScreen(page, screen(page).getByRole('heading').first());
+        await noOverflow(page);
+      },
+      {height: 667},
+    ));
+
+  test('a long question is read in full, and a gone asker is said', () =>
+    open(async (page, hub) => {
+      hub.change(items => {
+        items[2].ask = {...items[2].ask, question: `${'The import job keeps every old file. '.repeat(30)}Keep them?`, task: 'task:acme/shop#9'};
+        items[2].gone = {to: LEAD, finished: true};
+      });
+      await soon(page, page.getByRole('heading', {name: 'The agent that asked is gone 1'}).waitFor());
+      await openRow(page, 'third');
+      await screen(page).getByRole('heading', {name: 'acme/shop#9'}).waitFor();
+      await screen(page).getByText('Keep them?', {exact: true}).waitFor();
+      await screen(page).getByText('gets your answer', {exact: false}).waitFor();
+      await onScreen(page, button(page, /^Publish/));
+    }));
+
+  test('an address of no question shows the list', () =>
+    open(
+      async page => {
+        await row(page, 'first').waitFor();
+        assert.equal(await screen(page).count(), 0);
+      },
+      {hash: '#inbox/nothing'},
+    ));
+
+  test('a tap on a row while the empty task field has the focus opens that row', () =>
+    open(async page => {
+      await page.getByRole('textbox', {name: 'What should the fleet do?'}).click();
+      await row(page, 'second').click();
+      await screen(page).getByRole('heading', {name: 'Delete the 2024 import files?'}).waitFor();
+    }));
+});

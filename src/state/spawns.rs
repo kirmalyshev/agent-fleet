@@ -86,6 +86,34 @@ impl Spawn {
             })
     }
 
+    /// The trees this spawn names: the one it was asked into, then the one its answer names. A
+    /// failed answer's tree counts: it is one the undo could not remove (#196).
+    pub fn trees(&self) -> impl Iterator<Item = &str> {
+        let answered = self.result().and_then(|r| r.worktree.as_deref());
+        [self.request.worktree.as_deref(), answered]
+            .into_iter()
+            .flatten()
+    }
+
+    /// The tree it landed in: an ok answer's.
+    pub fn landed(&self) -> Option<&str> {
+        self.result().filter(|r| r.ok)?.worktree.as_deref()
+    }
+
+    /// The tree the fleet made for it: the answer's, of a spawn given no path. A spawn into an
+    /// existing directory, or in place, names a tree somebody else made.
+    pub fn fleet_made(&self) -> Option<&str> {
+        if self.request.worktree.is_some() || self.request.in_place {
+            return None;
+        }
+        self.result()?.worktree.as_deref()
+    }
+
+    /// Whether it may hold a tree: not answered yet, or answered ok. A failed spawn holds none.
+    pub fn stands(&self) -> bool {
+        self.result().is_none_or(|r| r.ok)
+    }
+
     /// The answer's result, once a terminal phase carries one.
     pub fn result(&self) -> Option<&SpawnResult> {
         match &self.phase {
@@ -970,8 +998,6 @@ impl State {
         }
     }
 
-    /// The `spawn.requested` half of the fold arm, shared by the live path and the replay of
-    /// one that folded before its `spawn.queued` did.
     /// Whether `agent` is one somebody started by hand and the fleet adopted (#1382).
     pub fn adopted(&self, agent: &str) -> bool {
         self.spawn_of(agent).is_some_and(|sp| sp.adopted)
@@ -1042,7 +1068,7 @@ impl State {
         let may = self.may_restart(e.actor.kind, by, &d.agent) || d.lead.as_deref() == Some(by);
         (!may).then(|| {
             format!(
-                "{by} may not adopt {name}: only itself, its lead, the root coordinator or a person"
+                "{by} may not adopt {name}: only itself, its lead, the root coordinator or a host (a shell outside any agent writes as one)"
             )
         })
     }
@@ -1118,6 +1144,8 @@ impl State {
         }
     }
 
+    /// The `spawn.requested` half of the fold arm, shared by the live path and the replay of
+    /// one that folded before its `spawn.queued` did.
     pub(super) fn insert_spawn(
         &mut self,
         id: &str,
@@ -1318,7 +1346,10 @@ impl State {
                 continue;
             }
             let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
-                out.entry(agent).or_insert((s.since, None, false, false));
+                // An adoption that names no worktree says nothing of one: `first_cwd` stands.
+                if !s.adopted {
+                    out.entry(agent).or_insert((s.since, None, false, false));
+                }
                 continue;
             };
             let slot = out.entry(agent).or_insert((s.since, None, false, false));
@@ -1465,10 +1496,10 @@ impl State {
                     }
                 }
             }
+            Known::AgentAdopted(d) => self.adopt(e, d),
             // Only the host it names may answer, for the agent it asked for, and only where the
             // spawn table lists the move (#503). When the answer folds first, keep it: the
             // request's own fold applies the valid ones in order.
-            Known::AgentAdopted(d) => self.adopt(e, d),
             Known::SpawnResult(d) => {
                 if let Some(re) = &e.re {
                     if self.spawns.contains_key(re) {
@@ -1594,6 +1625,18 @@ mod tests {
         assert!(s.board_projection(Utc::now(), false).adopted(HAND));
         let kept: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert!(kept.adopted(HAND));
+    }
+
+    /// #1430: adopted without a worktree, it keeps the root its first cwd gave it.
+    #[test]
+    fn an_adoption_without_a_worktree_keeps_the_agents_first_cwd() {
+        let mut s = started_by_hand();
+        s.first_cwd.insert(HAND.into(), "/w/dv-7".into());
+        let want = vec![(HAND.to_string(), Some("/w/dv-7".to_string()))];
+        assert_eq!(s.assigned_worktrees("h"), want);
+        s.apply(&adoption(LEAD, |d| d.worktree = None));
+        assert!(s.adopted(HAND));
+        assert_eq!(s.assigned_worktrees("h"), want);
     }
 
     #[test]
@@ -3312,5 +3355,73 @@ mod tests {
             ..old
         }));
         assert_eq!(sp.branch(), "b-2");
+    }
+
+    #[test]
+    fn a_spawn_names_its_trees_and_whether_the_fleet_made_one() {
+        let read = |asked: Option<&str>, in_place: bool, answer: Option<(bool, &str)>| {
+            let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+                "branch": "a", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            req.worktree = asked.map(Into::into);
+            req.in_place = in_place;
+            let result = answer.map(|(ok, tree)| SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok,
+                pane: None,
+                worktree: Some(tree.into()),
+                error: None,
+            });
+            let at = result.is_some().then(Utc::now);
+            let sp = Spawn::requested(req, "x".into(), "p".into(), Utc::now())
+                .with_answer_for_test(result, at);
+            let own = |t: Option<&str>| t.map(str::to_string);
+            let trees: Vec<String> = sp.trees().map(Into::into).collect();
+            (
+                trees.join(" "),
+                own(sp.landed()),
+                own(sp.fleet_made()),
+                sp.stands(),
+            )
+        };
+        let w = |t: &str| Some(t.to_string());
+        for (what, got, want) in [
+            (
+                "unanswered",
+                read(None, false, None),
+                ("", None, None, true),
+            ),
+            (
+                "given a tree",
+                read(Some("/a"), false, None),
+                ("/a", None, None, true),
+            ),
+            (
+                "new tree",
+                read(None, false, Some((true, "/b"))),
+                ("/b", w("/b"), w("/b"), true),
+            ),
+            (
+                "its undo left it",
+                read(None, false, Some((false, "/b"))),
+                ("/b", None, w("/b"), false),
+            ),
+            (
+                "landed in one",
+                read(Some("/a"), false, Some((true, "/b"))),
+                ("/a /b", w("/b"), None, true),
+            ),
+            (
+                "in place",
+                read(None, true, Some((true, "/b"))),
+                ("/b", w("/b"), None, true),
+            ),
+        ] {
+            let (trees, landed, made, stands) = want;
+            assert_eq!(got, (trees.to_string(), landed, made, stands), "{what}");
+        }
     }
 }

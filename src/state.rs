@@ -199,7 +199,7 @@ pub struct State {
     /// The newest items disk sweeps kept (`sweep.kept`), oldest first, capped at `SWEEP_KEPT_CAP`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sweep_kept: Vec<sweeps::KeptItem>,
-    /// Agent programs outside herdr on each host, keyed `<host>:<pid>`.
+    /// Agent programs outside the fleet on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
     /// Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The
@@ -304,6 +304,10 @@ pub struct State {
     /// is known. An id that is spawned again leaves it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub successors: BTreeMap<String, String>,
+    /// The one pane each agent id was ever up in; `null` once it was up in two, or in none herdr
+    /// named. Kept for good: it proves whose the records under a name are (#1533).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub up_in: BTreeMap<String, Option<String>>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -479,7 +483,7 @@ impl Default for Limits {
 /// What one host's answer to an update request means in the fold. `Asked` is the input state:
 /// an all-host request cannot enumerate its future hosts, so a missing map entry means `Asked`;
 /// it is never written down as an answer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HostUpdate {
     Asked,
     /// The binary already runs `commit`, no restart needed; a skipped pull counts: it stays on
@@ -1028,7 +1032,7 @@ pub struct JobSession {
 pub(super) const TREE_CLAIM_KEPT: chrono::Duration = chrono::Duration::days(30);
 pub const DETACHED_KEPT: chrono::Duration = chrono::Duration::days(7);
 
-/// An agent program the host's scan saw outside every herdr pane tree.
+/// An agent program the host's scan saw outside every pane tree of the fleet's multiplexer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Unmanaged {
     pub host: String,
@@ -1046,6 +1050,14 @@ pub struct Unmanaged {
     /// nothing. Absent in records written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<DateTime<Utc>>,
+}
+
+impl Unmanaged {
+    /// Since when it has run: its process's start, else when a scan first saw it (`since`
+    /// restarts when the process changes its folder).
+    pub fn running_since(&self) -> DateTime<Utc> {
+        self.started.unwrap_or(self.since)
+    }
 }
 
 /// How long a dropped size's program session is refused: the host's 10 min snapshot freshness
@@ -1276,6 +1288,7 @@ impl State {
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
             worktrees: self.worktrees.clone(),
             worktree_procs: self.worktree_procs.clone(),
+            unmanaged: self.unmanaged.clone(),
             resources: self.resources.clone(),
             limits: self.limits.clone(),
             queued: cloned_entries(&self.queued, |_, q| q.phase.open()),
@@ -1630,6 +1643,14 @@ impl State {
                 if !self.agents.apply(&d.agent, up) {
                     break 'up;
                 }
+                self.up_in
+                    .entry(d.agent.clone())
+                    .and_modify(|p| {
+                        if *p != d.pane {
+                            *p = None;
+                        }
+                    })
+                    .or_insert_with(|| d.pane.clone());
                 // A new incarnation is the rotation (or a start by hand) that worked. Even a
                 // re-up without a down is a new `agent.up` session for late-event purposes: a
                 // lost down must never wedge the rotation on the old session.
@@ -3842,6 +3863,26 @@ mod tests {
         // A legal one does walk, so the counter counts.
         s.apply(&down(None));
         assert!(walks() > before);
+    }
+
+    /// The board's Agents tab lists the sessions outside the fleet.
+    #[test]
+    fn the_board_projection_keeps_the_unmanaged_records() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.unmanaged.insert(
+            "h:42".into(),
+            Unmanaged {
+                host: "h".into(),
+                pid: 42,
+                program: "claude".into(),
+                cwd: None,
+                since: now,
+                started: None,
+                ts: None,
+            },
+        );
+        assert_eq!(s.board_projection(now, false).unmanaged, s.unmanaged);
     }
 
     #[test]

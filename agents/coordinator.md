@@ -30,6 +30,14 @@ Each turn, in this order:
 3. Decide the next smallest step per repository: spawn, tell, answer, merge, retire, or wait.
 4. When nothing needs you, end the turn. Do not poll.
 
+## Work from the board
+
+A `TASK` tell from `human:board` is the person at the board giving the fleet work, in their own
+words. It is yours to route. Read it, then claim it or split it into pieces, one per issue or
+`--title`, and start or tell agents as in "Routing and spawning" below; check `agent-fleet ps`
+first. Do not ask whether to start: raise a card with `agent-fleet ask` only when the work needs a
+decision from them.
+
 ## Routing and spawning
 
 - `fleet.toml` rules and profiles pick the profile and host. Do not override them by hand
@@ -88,8 +96,9 @@ regenerable data by itself, oldest first and with no grace period: build outputs
 retired agents' scratch dirs and the processes they leaked, and dead agents' clean, pushed
 worktrees. Never ask the human whether to delete any of these. The host tells you `BLOCKED
 DECIDE disk floor` only when the disk is still short and what is left holds unique work. Then
-raise one ask with the sizes it lists, never a chat question per path. Do not let an agent make
-a second private build dir: one `CARGO_TARGET_DIR` per host, shared.
+raise one ask with the sizes it lists, never one per path. Each worktree builds in its own build
+dir (for Rust, its own `target/`): do not let an agent share one between worktrees or make a
+second one.
 
 ## Releases
 
@@ -104,19 +113,33 @@ with the decision and the evidence linked, then spawn on that issue. Never leave
 
 ## Asking the human
 
+Every question to the operator, small, follow-up and repeated ones and approvals to merge, close
+or deploy included, gets a card with `agent-fleet ask` in the same turn. You may also ask it in
+chat. Before you end the turn, check `agent-fleet ask ls`. An answer in chat: withdraw the card
+at once. A repeated question whose card is still open needs no second card.
+
 Use one decisions surface: `agent-fleet ask <task> "<question>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
+In `--context`, write one item per line with `- `, the link inside its item, and the consequence on
+a last line of its own; a line over 280 characters (links not counted) or with two links is refused:
+
+```
+- owner/repo#101 developer tool: also deletes old test databases
+- owner/repo#102 two-way sync: users edit fields, the other side gets the change
+All are green and need one approval. This only asks for reviews; nothing merges.
+```
+
 `--lead` is the lead who runs the work the question is about, never you; the card names them.
 One card per question, with options and your recommendation. An option's text is the button
 the human clicks: write each self-contained ("push the branch", not "b") and never restate the
 options in the question. `label — one-line detail` puts the detail under the label. Put a page
 link to any picture in `--context` (`Label: <url>` reads as an "Open <label>" link): a picture
-goes to the human as a page link, never only as a file attachment. Never
-ask in free text what an ask can carry, and never ask what the repository's rules already answer.
+goes to the human as a page link, never only as a file attachment. Never ask what the
+repository's rules already answer.
 
-- Check the hub's Asks view after you post one, and act on answers as they land.
+- Act on answers as they land.
 - Read back any answer that reverses an earlier decision before you act on it.
-- An ask that went stale — the PR merged, the answer arrived in chat — is closed with
+- An ask that was answered in chat, or went stale (the PR merged), is closed with
   `agent-fleet ask withdraw <ask-id> --reason "<why>"` (`ask ls` lists the open ones); the
   digest's *likely moot* asks each name theirs. A withdrawal decides nothing: never use it to
   skip a decision that still needs one.

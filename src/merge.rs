@@ -7,7 +7,7 @@
 //!
 //! The host's side of `merge.requested` is in `merge/serve.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use serde_json::Value;
 
+mod rebuild;
 mod serve;
 
 pub(crate) use serve::serve;
@@ -229,9 +230,22 @@ pub fn job_of(link: &str) -> Option<&str> {
     Some(job).filter(|j| !j.is_empty() && j.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) was cancelled before any step of its
-/// own finished: in the runner queue, or while the runner set up (#320). It proved nothing.
+/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) never ran, so it proved nothing:
+/// cancelled before any step of its own finished, in the runner queue or while the runner set
+/// up (#320), or refused (`refused`).
 pub fn never_ran(job: &Value) -> bool {
+    refused(job) || cancelled_unrun(job)
+}
+
+/// A job GitHub failed without giving it a runner or a step: what it does when the account's
+/// Actions billing refuses the job (#1433). A re-run is refused the same way.
+fn refused(job: &Value) -> bool {
+    job["conclusion"] == "failure"
+        && job["runner_name"] == ""
+        && job["steps"].as_array().is_some_and(Vec::is_empty)
+}
+
+pub(crate) fn cancelled_unrun(job: &Value) -> bool {
     job["conclusion"] == "cancelled"
         && job["steps"].as_array().into_iter().flatten().all(|st| {
             st["name"] == "Set up job"
@@ -500,6 +514,7 @@ async fn approved(
     state: Option<&crate::state::State>,
     base: &str,
     head: &str,
+    proven: &mut HashSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String> {
     let (x, by) = verdict(a.repo, a.pr, state).map_err(|e| anyhow!("#{}: {e}", a.pr))?;
@@ -508,7 +523,7 @@ async fn approved(
         head.to_string()
     } else {
         let x = x.to_string();
-        carried(a, base, head, &x, say).await?;
+        carried(a, base, head, &x, proven, say).await?;
         x
     };
     say(format!("#{}: READY at {} by {}", a.pr, sha8(&at), by));
@@ -906,14 +921,16 @@ async fn review_gate(
 }
 
 /// A READY at `x` still counts at `head` when every commit on head's first-parent chain down
-/// to `x` is a clean two-parent merge: the other parent an ancestor of `origin/<base>` and the
-/// merge's tree equal to `git merge-tree --write-tree`'s own answer, so nothing hand-edited
-/// rides in on an approval. Up to 50 merges; Err says why the carry refuses.
+/// to `x` is a two-parent merge nothing was hand-edited into: the other parent an ancestor of
+/// `origin/<base>` and the merge's tree equal to [`rebuild::merge_tree`]'s answer (git's own
+/// clean merge, or one that only rebuilds the built files, #1459). Up to 50 merges; Err says
+/// why the carry refuses. `proven` keeps the merges this run has proved, so none builds twice.
 async fn carried(
     a: &Ask<'_>,
     base: &str,
     head: &str,
     x: &str,
+    proven: &mut HashSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let n = a.pr;
@@ -972,28 +989,28 @@ async fn carried(
                 short(&p2)
             )));
         }
-        let t = git(&co, &["merge-tree", "--write-tree", &p1, &p2])
-            .await
-            .map_err(|e| {
-                no(format!(
-                    "{} does not merge clean: {}",
-                    short(&c),
-                    if e.is_empty() { "conflicts" } else { &e }
-                ))
-            })?;
-        let ct = git(&co, &["rev-parse", &format!("{c}^{{tree}}")])
-            .await
-            .map_err(|e| no(format!("rev-parse {c}: {e}")))?;
-        if t.lines().next().unwrap_or_default() != ct {
-            return Err(no(format!(
-                "{} is not the clean auto-merge (its tree is not merge-tree's answer)",
-                short(&c)
-            )));
+        if !proven.contains(&c) {
+            let t = rebuild::merge_tree(a, &co, base, &p1, &p2, say)
+                .await
+                .map_err(|e| {
+                    let e = if e.is_empty() { "conflicts" } else { &e };
+                    no(format!("{} does not merge clean: {e}", short(&c)))
+                })?;
+            let ct = git(&co, &["rev-parse", &format!("{c}^{{tree}}")])
+                .await
+                .map_err(|e| no(format!("rev-parse {c}: {e}")))?;
+            if t != ct {
+                return Err(no(format!(
+                    "{} is not the clean auto-merge (its tree is not merge-tree's answer)",
+                    short(&c)
+                )));
+            }
+            proven.insert(c.clone());
         }
         c = p1;
     }
     say(format!(
-        "#{n} READY at {} carried to {} ({count} clean merge(s) of {base}, each the auto-merge)",
+        "#{n} READY at {} carried to {} ({count} clean merge(s) of {base}, each the auto-merge or its rebuild)",
         short(x),
         short(head)
     ));
@@ -1321,43 +1338,156 @@ async fn gate_output(
     merge_pr: &str,
     allow_pin_rewind: Option<&str>,
     pr: u64,
+    say: &(dyn Fn(String) + Sync),
 ) -> Result<std::process::Output> {
     let mut cmd = tokio::process::Command::new(script);
     cmd.arg(head)
         .current_dir(cwd)
         .env("AGENT_FLEET_MERGE_PR", merge_pr)
-        .env("AGENT_FLEET_MERGE_BASE", base_sha)
+        .env("AGENT_FLEET_MERGE_BASE", base_sha);
+    if let Some(r) = allow_pin_rewind {
+        cmd.env("AGENT_FLEET_ALLOW_PIN_REWIND", r);
+    }
+    scrub_git_env(&mut cmd);
+    grouped(cmd, &format!("the merge gate {gate}"), pr, say).await
+}
+
+/// `cmd` in a process group of its own, which is killed after `GATE_MAX`. Its end is the answer:
+/// a process it left with its output is waited on for `DRAIN`, not for as long as it lives
+/// (#1487), then named to `say`. The group is killed only when one of them is still in it: the
+/// reaped leader's pid is free, so the number alone proves no group of ours (#902).
+async fn grouped(
+    mut cmd: tokio::process::Command,
+    what: &str,
+    pr: u64,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         // Its own group, so a timeout stops what it started (a test run) too.
         .process_group(0)
-        .kill_on_drop(true);
-    if let Some(r) = allow_pin_rewind {
-        cmd.env("AGENT_FLEET_ALLOW_PIN_REWIND", r);
-    }
-    scrub_git_env(&mut cmd);
-    let child = cmd
+        .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("the merge gate {gate} did not start"))?;
+        .with_context(|| format!("{what} did not start"))?;
     let pgid = child.id();
-    match tokio::time::timeout(GATE_MAX, child.wait_with_output()).await {
-        Ok(out) => out.context("the merge gate"),
-        Err(_) => {
-            // kill(-g, 0) probes first: a leader that died cleanly — with its whole group —
-            // does not lend its pgid a SIGKILL a reuser could catch.
-            if let Some(g) = pgid
-                && unsafe { libc::kill(-(g as i32), 0) } == 0
-            {
-                // SAFETY: killpg only sends a signal.
-                unsafe { libc::killpg(g as libc::pid_t, libc::SIGKILL) };
+    let (mut out, mut err) = (
+        child.stdout.take().context("stdout")?,
+        child.stderr.take().context("stderr")?,
+    );
+    let pipes = [pipe_name(&out), pipe_name(&err)];
+    let (mut o, mut e) = (Vec::new(), Vec::new());
+    let ran = {
+        let mut read = std::pin::pin!(async {
+            tokio::join!(out.read_to_end(&mut o), err.read_to_end(&mut e))
+        });
+        tokio::time::timeout(GATE_MAX, async {
+            tokio::select! {
+                _ = &mut read => Ok::<_, std::io::Error>((child.wait().await?, true)),
+                status = child.wait() => {
+                    let status = status?;
+                    Ok((status, tokio::time::timeout(drain(), &mut read).await.is_ok()))
+                }
             }
-            bail!(
-                "#{}: the merge gate timed out (60 min); its process group was killed",
-                pr
-            );
+        })
+        .await
+    };
+    // kill(-g, 0) probes first: a leader that died cleanly — with its whole group — does not
+    // lend its pgid a SIGKILL a reuser could catch.
+    let kill_group = || {
+        if let Some(g) = pgid
+            // lint-allow(proof): signal 0, to the group of the child started here
+            && unsafe { libc::kill(-(g as i32), 0) } == 0
+        {
+            // SAFETY: killpg only sends a signal.
+            // lint-allow(proof): the group of the child started here, still with a member
+            unsafe { libc::killpg(g as libc::pid_t, libc::SIGKILL) };
         }
+    };
+    let Ok(ran) = ran else {
+        kill_group();
+        bail!("#{pr}: {what} timed out (60 min); its process group was killed");
+    };
+    let (status, drained) = ran.with_context(|| what.to_string())?;
+    if !drained {
+        // Named before the kill, while they are still there.
+        let holders = pipe_holders(&pipes);
+        let ours = holders.iter().any(|&(pid, _)| {
+            // SAFETY: getpgid only reads.
+            pgid.is_some_and(|g| unsafe { libc::getpgid(pid as libc::pid_t) } == g as i32)
+        });
+        if ours {
+            kill_group();
+        }
+        let who = if holders.is_empty() {
+            "a process".to_string()
+        } else {
+            let named: Vec<String> = holders
+                .iter()
+                .map(|(pid, args)| format!("{pid} ({args})"))
+                .collect();
+            named.join(", ")
+        };
+        say(format!(
+            "#{pr}: {what} ended, but {who} still held its output after {} s; {}",
+            drain().as_secs(),
+            if ours {
+                "its process group was killed"
+            } else {
+                "nothing was killed"
+            }
+        ));
     }
+    Ok(std::process::Output {
+        status,
+        stdout: o,
+        stderr: e,
+    })
+}
+
+/// How long a command's output is read once the command itself has ended.
+const DRAIN: Duration = Duration::from_secs(5);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_DRAIN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn drain() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_DRAIN.get() {
+        return short;
+    }
+    DRAIN
+}
+
+/// The `pipe:[inode]` `/proc` calls the pipe behind `end`; `None` where there is no `/proc`.
+fn pipe_name(end: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", end.as_raw_fd())).ok()
+}
+
+/// Every other process that holds one of `pipes`, with its command line.
+fn pipe_holders(pipes: &[Option<PathBuf>]) -> Vec<(u32, String)> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|p| p.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != std::process::id())
+        .filter(|pid| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .any(|to| pipes.iter().any(|p| p.as_ref() == Some(&to)))
+        })
+        .map(|pid| {
+            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let args = String::from_utf8_lossy(&args).replace('\0', " ");
+            (pid, args.trim().to_string())
+        })
+        .collect()
 }
 
 /// The repository's gate, `<base tree>/<gate> <head>`. A checkout already on the base branch is
@@ -1383,8 +1513,14 @@ async fn run_gate(
     )
     .await
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
-    let lock = PathBuf::from(common).join(GATE_LOCK);
+    let lock = PathBuf::from(&common).join(GATE_LOCK);
     let _held = crate::retire::lock_file(&lock, GATE_MAX, "another merge gate").await?;
+    // Looked at only once `GATE_LOCK` is held: a host that takes it after this look sees this
+    // gate running. Returning gives `GATE_LOCK` back.
+    let update = PathBuf::from(common).join(UPDATE_LOCK);
+    if update_held(&update) {
+        return Err(UpdateFirst(update).into());
+    }
     let (tree, at) = gate_tree(&checkout, base, gate)
         .await
         .map_err(|e| e.context(format!("#{}: refused", a.pr)))?;
@@ -1424,6 +1560,7 @@ async fn run_gate(
                 &merge_pr,
                 a.allow_pin_rewind,
                 a.pr,
+                say,
             )
             .await
         }
@@ -1513,7 +1650,14 @@ impl Detach<'_> {
         };
         // The same label `serve` guards this merge with.
         let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
-        let start = |dir: &Path| crate::job::start(dir, survives);
+        let update = update_lock(&spec.checkout).await?;
+        // Asked only for a new job: a running one is followed over a due update.
+        let start = |dir: &Path| {
+            if update_held(&update) {
+                return Err(UpdateFirst(update.clone()).into());
+            }
+            crate::job::start(dir, survives)
+        };
         crate::job::run(
             &self.host.cfg.data_dir,
             &spec,
@@ -1535,6 +1679,49 @@ pub(crate) fn merge_work(repo: &str, pr: u64) -> String {
 /// The lock a gate run holds, in its checkout's git common dir.
 const GATE_LOCK: &str = "agent-fleet-merge.lock";
 
+/// The lock a host holds, beside `GATE_LOCK`, while its due self-update goes first (#1468). It
+/// frees itself when the host restarts or dies.
+const UPDATE_LOCK: &str = "agent-fleet-merge-update.lock";
+
+/// `checkout`'s `UPDATE_LOCK`.
+pub(crate) async fn update_lock(checkout: &Path) -> Result<PathBuf> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = git(checkout, &args)
+        .await
+        .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
+    Ok(PathBuf::from(common).join(UPDATE_LOCK))
+}
+
+/// A gate not started because a host holds `UPDATE_LOCK` at this path.
+#[derive(Debug)]
+pub struct UpdateFirst(pub(crate) PathBuf);
+
+impl std::fmt::Display for UpdateFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a self-update of this host goes before the next merge gate; waiting for it")
+    }
+}
+
+impl std::error::Error for UpdateFirst {}
+
+impl UpdateFirst {
+    /// Returns once no host holds the lock; the caller runs its merge again.
+    pub(crate) async fn wait(&self) {
+        while update_held(&self.0) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+/// Whether a host holds the `UPDATE_LOCK` at `lock`. A shared probe, dropped at once: waiting
+/// gates do not see each other. A lock that cannot be read holds nothing.
+fn update_held(lock: &Path) -> bool {
+    use rustix::fs::{FlockOperation, flock};
+    std::fs::File::open(lock).is_ok_and(|f| {
+        flock(&f, FlockOperation::NonBlockingLockShared) == Err(rustix::io::Errno::WOULDBLOCK)
+    })
+}
+
 /// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
 pub(crate) async fn gate_running(checkout: &Path) -> bool {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -1550,11 +1737,51 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
 /// How long a gate may run, and wait for another gate on this machine.
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
+/// While `base` is red only its fix merges (#1433); CI that cannot be read proves nothing.
+/// Asked only for a repository with a `[merge] gate`: there a merge goes ahead on the gate and
+/// CI it did not wait for runs on the base after.
+async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let n = a.pr;
+    let reds = crate::red_main::read(a.gh, a.repo, base)
+        .await
+        .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?
+        .red;
+    let Some(red) = reds.first() else {
+        return Ok(());
+    };
+    let pr = n.to_string();
+    let args = [
+        "pr", "view", &pr, "-R", a.repo, "--json", "body", "--jq", ".body",
+    ];
+    let body = gh(a.gh, &args, &[])
+        .await
+        .with_context(|| format!("#{n}: {base} is red and the PR body is unreadable"))?;
+    if crate::red_main::fix_named(&body, &reds) {
+        say(format!("#{n}: {base} is red; merging as its fix"));
+        return Ok(());
+    }
+    bail!(
+        "#{n}: {base} is red: {}; only its fix merges: add a line `Fixes-main: {}` to that PR's body, or, for a flake, `gh run rerun {} --failed -R {}`",
+        red.says(),
+        short(&red.failed[0]),
+        red.run,
+        a.repo
+    )
+}
+
 /// The required checks, waited on while they run.
 ///
 /// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
 /// checks merges on the gate alone; without a gate, none refuses.
-async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+///
+/// `pushed`: this run just pushed the head (#1459). Its checks take a moment to appear and run
+/// from the start, so none yet is waited on and they get longer.
+async fn required_checks(
+    a: &Ask<'_>,
+    gated: bool,
+    pushed: bool,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<()> {
     let n = a.pr.to_string();
     let args = [
         "pr",
@@ -1569,7 +1796,8 @@ async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)
     // Checks re-run because they were cancelled before any step ran (once each per merge), and
     // the jobs re-run: a poll still showing one of those jobs is the old attempt, not news.
     let mut rerun = Rerun::default();
-    for _ in 0..27 {
+    let polls = if pushed { PUSHED_POLLS } else { 27 };
+    for poll in 0..polls {
         let out = match gh(a.gh, &args, &[1, 8]).await {
             Ok(out) => out,
             // A repository with no checks at all: gh exits 1, empty stdout, and says so on stderr.
@@ -1590,6 +1818,7 @@ async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)
         match checks(&v) {
             Ok(None) => return Ok(()),
             Ok(Some(_)) => {}
+            Err(f) if f.is_empty() && pushed && poll < 9 => {}
             Err(f) if f.is_empty() && gated => return Ok(()),
             Err(f) if f.is_empty() => bail!(
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
@@ -1607,8 +1836,15 @@ async fn required_checks(a: &Ask<'_>, gated: bool, say: &(dyn Fn(String) + Sync)
         }
         tokio::time::sleep(a.tick * 20).await;
     }
-    bail!("#{}: required checks still running after 9 min", a.pr)
+    bail!(
+        "#{}: required checks still running after {} min",
+        a.pr,
+        polls / 3
+    )
 }
+
+/// The 20 s polls of the checks of a head this run pushed: 30 min.
+const PUSHED_POLLS: u32 = 90;
 
 /// What `required_checks` re-ran, per merge (#320).
 #[derive(Default)]
@@ -1842,7 +2078,7 @@ pub(crate) async fn run_detaching(
             m.from
         );
     }
-    let head = pr.head;
+    let mut head = pr.head;
     let mut cfg = base_config(a.gh, a.repo, &pr.base, a.machine).await?;
     // The worker's repository defines the worker and reviewer profiles `review::want` reads;
     // one that cannot be read counts as not loaded, so the gate refuses it as misplaced.
@@ -1870,9 +2106,14 @@ pub(crate) async fn run_detaching(
             }
         }
     }
-    let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
+    let mut proven = HashSet::new();
+    let approved_sha = approved(a, a.hub, &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
+    let gated = cfg.merge.gate.is_some();
+    if gated {
+        main_gate(a, &pr.base, say).await?;
+    }
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
         if mergeable != "UNKNOWN" {
@@ -1881,17 +2122,22 @@ pub(crate) async fn run_detaching(
         tokio::time::sleep(a.tick * 6).await;
         mergeable = pr_view(a).await?.mergeable;
     }
-    if mergeable == "CONFLICTING" {
-        bail!("#{n} CONFLICTS with {}", pr.base);
+    let pushed = mergeable == "CONFLICTING";
+    if pushed {
+        head = rebuild_head(a, &pr.base, &head, say).await?;
+        proven.insert(head.clone());
     }
     // The gate adds to the head's required checks and does not replace them (#1051).
     if let Some(g) = &cfg.merge.gate {
         match detach {
-            Some(d) => d.run_gate(a, g, &pr.base, &head, say).await?,
-            None => run_gate(a, g, &pr.base, &head, say).await?,
+            Some(d) => d.run_gate(a, g, &pr.base, &head, say).await,
+            None => run_gate(a, g, &pr.base, &head, say).await,
         }
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
-    required_checks(a, cfg.merge.gate.is_some(), say).await?;
+    required_checks(a, cfg.merge.gate.is_some(), pushed, say)
+        .await
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
     // The head's CI proved the head, not its merge with the base as it is now: two PRs green on
     // their own can break each other (#595). So the base must not have moved past the head.
     // The base can still move between this read and `gh pr merge`; the check narrows the window.
@@ -1930,8 +2176,11 @@ pub(crate) async fn run_detaching(
         Some(f) => f().await,
         None => a.hub.cloned(),
     };
-    let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, say).await?;
+    let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
+    if gated {
+        main_gate(a, &pr.base, say).await?;
+    }
     let nn = n.to_string();
     gh(
         a.gh,
@@ -1985,6 +2234,45 @@ pub(crate) async fn run_detaching(
         commit: None,
         already: false,
     })
+}
+
+/// The head a conflicting PR merges at: its built files rebuilt and pushed (#1459), once GitHub
+/// shows it. Any other conflict refuses.
+async fn rebuild_head(
+    a: &Ask<'_>,
+    base: &str,
+    head: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<String> {
+    let new = rebuild::push(a, base, head, say)
+        .await
+        // One line: the last line of a refusal is what reaches the implementer.
+        .map_err(|e| anyhow!("#{} CONFLICTS with {base}: {}", a.pr, e.replace('\n', " ")))?;
+    for _ in 0..10 {
+        let at = pr_view(a).await?.head;
+        if at == new {
+            return Ok(new);
+        }
+        if at != head {
+            bail!("#{}: head moved after the rebuild: {at}", a.pr);
+        }
+        tokio::time::sleep(a.tick * 6).await;
+    }
+    let e = anyhow!("#{}: GitHub does not show the pushed head yet", a.pr);
+    Err(with_retry(e, a, true, &new))
+}
+
+/// A refusal after this run moved the head also says which sha to ask with again, on its own
+/// last line's end.
+fn with_retry(e: anyhow::Error, a: &Ask<'_>, pushed: bool, head: &str) -> anyhow::Error {
+    if !pushed {
+        return e;
+    }
+    anyhow!(
+        "{e:#} (the built files were rebuilt and pushed: retry `agent-fleet merge {}#{} {head}`)",
+        a.repo,
+        a.pr
+    )
 }
 
 /// What `agent-fleet merge` prints for a merged PR.
@@ -2117,13 +2405,13 @@ mod tests {
     pub(super) const H: &str = "0123456789abcdef0123456789abcdef01234567";
 
     /// A fake `gh` answering from files in its own directory, logging every call to `calls`.
-    struct Fake {
-        dir: tempfile::TempDir,
+    pub(super) struct Fake {
+        pub(super) dir: tempfile::TempDir,
         machine: Config,
     }
 
     impl Fake {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let d = dir.path().display();
             let script = format!(
@@ -2155,6 +2443,11 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
+  "api repos/o/r/branches/main") cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
+  "api repos/o/r/rules/branches/main") echo '[]' ;;
+  "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
+  "run list -R o/r --limit 50 --event pull_request "*) echo '[{{"workflowName":"ci"}}]' ;;
+  "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
   "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
   "api -X POST repos/o/r/issues/7/comments"*) echo "$*" >> $d/comment_posts; echo '{{}}' ;;
   "pr merge 7"*) touch $d/merged; echo merged ;;
@@ -2188,10 +2481,13 @@ esac
         fn comment(&self, body: &str, who: &str) {
             self.comments(&[(body, who)]);
         }
-        fn put(&self, name: &str, body: &str) {
+        pub(super) fn put(&self, name: &str, body: &str) {
             std::fs::write(self.dir.path().join(name), body).unwrap();
         }
-        fn calls(&self) -> String {
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(name)).unwrap()
+        }
+        pub(super) fn calls(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
         }
         fn head(&self) -> String {
@@ -2202,7 +2498,7 @@ esac
             self.run_review(sha, allow, None, Some(&state)).await
         }
 
-        async fn run_review(
+        pub(super) async fn run_review(
             &self,
             sha: &str,
             allow: Option<&str>,
@@ -2315,7 +2611,7 @@ esac
     }
 
     /// A hub state whose kept verdict for o/r#7 is a lead's READY at `sha`.
-    fn verdict_state(sha: &str) -> crate::state::State {
+    pub(super) fn verdict_state(sha: &str) -> crate::state::State {
         verdict_state_at(crate::event::Verdict::Ready, sha)
     }
 
@@ -2532,6 +2828,172 @@ esac
         state.apply(&read.into_event());
         let (r, _) = f.run_review(&H[..9], None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// Stops the process a test's gate left, however the test ends.
+    struct Left(i32);
+
+    impl Left {
+        fn runs(&self) -> bool {
+            // SAFETY: signal 0 only probes.
+            let probe = unsafe { libc::kill(self.0, 0) };
+            // A zombie has ended and only waits for init to reap it.
+            probe == 0
+                && !std::fs::read_to_string(format!("/proc/{}/stat", self.0))
+                    .is_ok_and(|s| s.contains(") Z "))
+        }
+    }
+
+    impl Drop for Left {
+        fn drop(&mut self) {
+            if self.runs() {
+                // SAFETY: kill only sends a signal; the pid is the sleep this test's gate left.
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// Merges with a gate that leaves `start` running with its output and exits `exit`; returns
+    /// that process, the merge's result and the line that names it.
+    async fn merge_past_a_leftover(start: &str, exit: u8) -> (Left, Result<Merged>, String) {
+        // What the gate leaves never lets go of its output: the merge waits the whole bound.
+        SHORT_DRAIN.set(Some(Duration::from_secs(2)));
+        let mut f = Fake::new();
+        f.machine = config_of("[merge]\ngate = \"gate.sh\"\n").unwrap();
+        let co = f.dir.path().join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        let left = f.dir.path().join("left");
+        crate::write_script(
+            &co.join("gate.sh"),
+            &format!(
+                "#!/bin/sh\necho said\n{start} &\necho $! > {}\nexit {exit}\n",
+                left.display()
+            ),
+        );
+        // No repository file: the machine's gate runs.
+        std::fs::remove_file(f.dir.path().join("fleet.toml")).unwrap();
+        git_checkout(&co);
+        let t = std::time::Instant::now();
+        let (r, said) = f.run(H, None).await;
+        assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
+        assert!(t.elapsed() >= drain(), "the output was not read out");
+        let pid = std::fs::read_to_string(&left).unwrap();
+        let left = Left(pid.trim().parse().unwrap());
+        assert!(said.iter().any(|l| l == "said"), "{said:?}");
+        let named = said.iter().find(|l| l.contains("still held its output"));
+        let named = named.unwrap_or_else(|| panic!("{said:?}")).clone();
+        (left, r, named)
+    }
+
+    /// #1563: the shipped wait for an ended command's output.
+    #[test]
+    fn a_gates_output_is_read_for_five_seconds_after_it_ended() {
+        assert_eq!(DRAIN, Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_process_a_gate_leaves_with_its_output_holds_no_merge_and_no_verdict() {
+        for exit in [0, 1] {
+            let (left, r, named) = merge_past_a_leftover("sleep 600", exit).await;
+            assert_eq!(r.is_ok(), exit == 0, "{r:?}");
+            // Only where holders are found is the group proven, and killed.
+            if cfg!(target_os = "linux") {
+                assert!(
+                    named.contains(&format!("{} (sleep 600)", left.0)),
+                    "{named}"
+                );
+                assert!(named.ends_with("its process group was killed"), "{named}");
+                for _ in 0..100 {
+                    if !left.runs() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(!left.runs(), "{} still runs", left.0);
+            } else {
+                assert!(named.ends_with("nothing was killed"), "{named}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_holder_that_left_the_gates_group_is_named_and_not_killed() {
+        let away = "perl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\", \"600\"'";
+        let (left, r, named) = merge_past_a_leftover(away, 0).await;
+        r.unwrap();
+        assert!(named.ends_with("nothing was killed"), "{named}");
+        if cfg!(target_os = "linux") {
+            assert!(
+                named.contains(&format!("{} (sleep 600)", left.0)),
+                "{named}"
+            );
+        }
+        assert!(left.runs(), "{} was stopped", left.0);
+    }
+
+    /// `co` as a checkout on `main` whose origin is itself, its `gate.sh` committed.
+    fn git_checkout(co: &Path) {
+        sh(co, &["init", "-q", "-b", "main"]);
+        sh(co, &["add", "gate.sh"]);
+        sh(co, &["commit", "-qm", "gate"]);
+        sh(co, &["remote", "add", "origin", co.to_str().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn a_red_base_stops_every_merge_but_its_fix_where_a_gate_is_set() {
+        let run = |c: &str, sha: &str| {
+            format!(
+                r#"{{"workflowName":"ci","conclusion":"{c}","headSha":"{sha}","databaseId":9}}"#
+            )
+        };
+        let red = format!(
+            "[{},{}]",
+            run("failure", "cccccccccc"),
+            run("success", "aaaaaaaaaa")
+        );
+        // No gate: the merge waited for its checks, so the base's runs are not even read.
+        let f = Fake::new();
+        f.put("push_runs", &red);
+        let (out, _) = f.run(H, None).await;
+        out.unwrap();
+        assert!(!f.calls().contains("run list"), "{}", f.calls());
+
+        let f = Fake::new();
+        f.put(
+            "fleet.toml",
+            &format!("[merge]\ngate = \"gate.sh\"\n{}", f.read("fleet.toml")),
+        );
+        f.put("push_runs", &red);
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(
+            e.contains("main is red: ci failed at cccccccc, green last at aaaaaaaa"),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        // A branch that requires no check is judged by the gate alone, whatever its runs say.
+        f.put(
+            "branch",
+            r#"{"protection":{"required_status_checks":{"enforcement_level":"off","contexts":[]}}}"#,
+        );
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        std::fs::remove_file(f.dir.path().join("branch")).unwrap();
+        f.put("push_runs", "not json");
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(e.contains("cannot tell whether main is red"), "{e}");
+        // The fix gets past to the gate, which has no checkout here.
+        f.put("push_runs", &red);
+        f.put("body", "Fixes-main: cccccccc\n");
+        let (out, said) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        assert!(
+            said.iter().any(|l| l.contains("merging as its fix")),
+            "{said:?}"
+        );
     }
 
     #[tokio::test]
@@ -3924,7 +4386,28 @@ prefix = \"s-\"
             r#"[{"name":"test","conclusion":"failure"}]"#
         )));
         let failed: Value = serde_json::from_str(r#"{"conclusion":"failure","steps":[]}"#).unwrap();
-        assert!(!never_ran(&failed), "only a cancelled job");
+        assert!(
+            !never_ran(&failed),
+            "a failed job with no word on its runner ran"
+        );
+        // As the API gives a job that billing refused (#1433).
+        let billing = r#"{"status":"completed","conclusion":"failure",
+            "started_at":"2026-01-01T21:13:31Z","completed_at":"2026-01-01T21:13:39Z",
+            "steps":[],"runner_id":0,"runner_name":"","runner_group_name":""}"#;
+        let billing: Value = serde_json::from_str(billing).unwrap();
+        assert!(never_ran(&billing));
+        for (key, value) in [
+            ("runner_name", serde_json::json!("ubuntu-1")),
+            (
+                "steps",
+                serde_json::json!([{"name":"test","conclusion":"failure"}]),
+            ),
+            ("conclusion", serde_json::json!("timed_out")),
+        ] {
+            let mut ran = billing.clone();
+            ran[key] = value;
+            assert!(!never_ran(&ran), "{key}");
+        }
         assert_eq!(
             job_of("https://github.com/o/r/actions/runs/8/job/9"),
             Some("9")
@@ -4656,6 +5139,37 @@ prefix = \"s-\"
         let ((r, _), ()) = tokio::join!(f.run(H, None), other);
         assert!(r.is_ok(), "{r:?}");
         assert!(f.calls().contains("pr merge"));
+    }
+
+    /// #1468: the order holds across processes, as a second file description of the lock does.
+    #[tokio::test]
+    async fn a_gate_does_not_start_while_an_update_goes_first() {
+        let f = Fake::new();
+        f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
+        let co = f.dir.path().join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        crate::write_script(&co.join("gate.sh"), "#!/bin/sh\ntouch ../ran\n");
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["add", "gate.sh"]);
+        sh(&co, &["commit", "-qm", "gate"]);
+        sh(&co, &["remote", "add", "origin", "."]);
+        let lock = update_lock(&co).await.unwrap();
+        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+            .await
+            .unwrap();
+        let (r, _) = f.run(H, None).await;
+        let err = r.unwrap_err();
+        let first = err.downcast_ref::<UpdateFirst>().expect("waits its turn");
+        assert!(!f.dir.path().join("ran").exists(), "no gate");
+        assert!(!gate_running(&co).await, "the gate lock was given back");
+        let wait = Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, first.wait()).await.is_err());
+        // Let go: the update is through, its bound passed, or the host is gone.
+        drop(held);
+        first.wait().await;
+        let (r, _) = f.run(H, None).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(f.dir.path().join("ran").exists());
     }
 
     #[test]

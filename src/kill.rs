@@ -15,7 +15,7 @@ mod hook;
 mod limited;
 
 pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal};
-pub(crate) use limited::{limited, limited_cap, limited_in_group, limited_sync};
+pub(crate) use limited::{limited, limited_cap, limited_filed, limited_in_group, limited_sync};
 
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -111,6 +111,16 @@ pub fn scratch_grounds<'a>(
         .filter_map(|a| crate::tmpdir::dir_in(base, a))
         .map(|d| crate::scan::real(&d.to_string_lossy()))
         .collect()
+}
+
+/// The scratch dir of `agent` alone, on positive proof (#1440): `base/<session>/<name>` with
+/// `base` resolved. `None` when anything below `base` is a link, which would make another
+/// folder's processes the agent's.
+pub fn scratch_ground(base: &Path, agent: &str) -> Option<String> {
+    let base = crate::scan::real(&base.to_string_lossy());
+    let dir = crate::tmpdir::dir_in(Path::new(&base), agent)?;
+    let dir = dir.to_str()?;
+    (crate::scan::real(dir) == dir).then(|| dir.to_string())
 }
 
 /// `temp_roots` for a given `$TMPDIR` and scratch root.
@@ -973,6 +983,40 @@ mod tests {
     use super::hook::agent_start;
     use super::*;
     use crate::event::Level;
+
+    /// #1440: the caller's own fleet scratch is its ground for a process no mark names; a
+    /// link in its place, another agent's, a shared temp root and an unread cwd are not.
+    #[test]
+    fn a_process_in_the_callers_own_scratch_is_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().join("tmp");
+        std::fs::create_dir_all(base.join("s/me")).unwrap();
+        std::fs::create_dir_all(base.join("s/other")).unwrap();
+        std::os::unix::fs::symlink(t.path(), base.join("s/linked")).unwrap();
+        assert_eq!(scratch_ground(&base, "agent:h/s/linked"), None);
+        let mine = scratch_ground(&base, "agent:h/s/me").unwrap();
+        let other = scratch_ground(&base, "agent:h/s/other").unwrap();
+        let proc = |ppid| Proc {
+            ppid,
+            name: "server".into(),
+            args: None,
+            service: None,
+        };
+        let table: Table = [(10, proc(1))].into();
+        let homes = Homes {
+            held: vec![mine.clone()],
+            ..Homes::default()
+        };
+        let judged = |cwd: Option<String>| {
+            judge_in(&table, 99, 10, |_| false, &homes, &|_| cwd.clone(), &|_| {
+                false
+            })
+        };
+        assert_eq!(judged(Some(format!("{mine}/data"))), Ok(()));
+        for refused in [Some(other), Some(base.display().to_string()), None] {
+            assert!(judged(refused.clone()).is_err(), "{refused:?}");
+        }
+    }
 
     /// #1241: what the caller's pane started after its agent is the caller's, wherever its cwd;
     /// another pane's, an earlier incarnation's and an unreadable one are not.

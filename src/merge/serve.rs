@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use super::merge_work;
 use super::{
     Ask, Config, Detach, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config,
     merged_line, pr_view, run_detaching, terminal_done,
 };
+use super::{UpdateFirst, merge_work};
 use crate::event::Envelope;
 
 /// The `merge.requested` ids this host should act on, each once: (to run, to answer
@@ -310,7 +310,8 @@ pub fn serve(
             let r = &m.request;
             // A self-update drain waits for this: a restart mid-gate would kill it half done.
             // Draining: the restarted host runs it (or answers it expired).
-            let Some(_busy) = host.busy_guard(merge_work(&r.repo, r.pr)) else {
+            let work = || merge_work(&r.repo, r.pr);
+            let Some(mut busy) = host.busy_guard(work()) else {
                 return;
             };
             let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
@@ -357,7 +358,27 @@ pub fn serve(
                 host: &host,
                 request: &id,
             };
-            let out = run_detaching(&ask, Some(&detach), &|l| said.lock().unwrap().push(l)).await;
+            let out = loop {
+                let say = |l| said.lock().unwrap().push(l);
+                let out = run_detaching(&ask, Some(&detach), &say).await;
+                match out {
+                    // A due update goes before this gate (#1468): wait with no guard, so
+                    // nothing waits for a merge that is not running.
+                    Err(e) => match e.downcast::<UpdateFirst>() {
+                        Ok(first) => {
+                            eprintln!("agent-fleet host: {}: {first}", work());
+                            drop(busy);
+                            first.wait().await;
+                            match host.busy_guard(work()) {
+                                Some(again) => busy = again,
+                                None => return,
+                            }
+                        }
+                        Err(e) => break Err(e),
+                    },
+                    out => break out,
+                }
+            };
             let mut text = said.into_inner().unwrap();
             let ok = match out {
                 // A check of a repeated run fails while the first run's merge is queued.
@@ -407,6 +428,7 @@ pub fn serve(
             let text = crate::spawn::tail(&text.join("\n"));
             eprintln!("agent-fleet host: merge of {}#{}: {text}", r.repo, r.pr);
             answer(&host, &id, ok, text).await;
+            drop(busy);
         });
     }
 }

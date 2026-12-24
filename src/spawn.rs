@@ -545,6 +545,7 @@ pub(crate) async fn run_retire<'a>(
     unproven: &[String],
     reviewer: bool,
     transcripts: &[PathBuf],
+    devin: &[String],
     protect: Option<Box<crate::scan::Protect<'a>>>,
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
@@ -561,6 +562,7 @@ pub(crate) async fn run_retire<'a>(
         merged: &crate::retire::none_merged,
         reviewer,
         transcripts,
+        devin,
         protect,
         agent: Some(agent),
     };
@@ -610,6 +612,9 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                     worktree,
                 )
             });
+            let devin = view.as_ref().map_or_else(Vec::new, |v| {
+                crate::devin::sessions_of(&cfg, find_spawn(&v.state, agent), worktree)
+            });
             let protect = view
                 .as_ref()
                 .map(|v| crate::retire::protect_for(&v.state, &host.cfg.host, None));
@@ -624,6 +629,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                 &extra.kept,
                 reviewer,
                 &transcripts,
+                &devin,
                 protect,
             )
             .await
@@ -687,6 +693,23 @@ fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
     agent_config(&prof.kind, &prof.unset_env, &prof.env, home, |v| {
         std::env::var_os(v).filter(|_| !cfg!(test))
     })
+}
+
+/// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
+pub(crate) fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
+    let own = [
+        crate::tmpdir::dir(agent),
+        host.cfg.config_dir.as_ref().map(|d| d.join("lean")),
+    ];
+    let own: Vec<PathBuf> = own
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("fleet-settings.json"))
+        .collect();
+    args.windows(2)
+        .filter(|w| w[0] == "--settings")
+        .map(|w| PathBuf::from(&w[1]))
+        .find(|f| own.contains(f))
 }
 
 /// What a restart gives an agent that runs with `args` so that it has the MCP servers its
@@ -1246,6 +1269,7 @@ async fn run_spawn(
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
+    crate::tmpdir::release(&r.agent);
     match crate::tmpdir::dir(&r.agent) {
         _ if !shell => {}
         Some(d) => {
@@ -2510,14 +2534,29 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     }
 }
 
+/// How often and how many times a handoff asks whether the old agent's down folded.
+const DOWN_POLLS: u32 = 20;
+const DOWN_POLL: Duration = Duration::from_millis(500);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_DOWN_POLL: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn down_poll() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_DOWN_POLL.get() {
+        return short;
+    }
+    DOWN_POLL
+}
+
 /// #710: work the replaced agent acquired after the close-time read is released as its orphan
 /// when its `agent.down` folds. Wait (bounded) until the hub shows that fold, then move what it
 /// released. Returns the tasks whose assignment was refused, or `None` when the down never
 /// folded in time, so that what it released could not be checked.
 async fn move_after_down(host: &Host, sp: &Spawn) -> Option<Vec<String>> {
     let r = &sp.request;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..DOWN_POLLS {
+        tokio::time::sleep(down_poll()).await;
         let Ok(fresh) = host.client.state().await else {
             continue;
         };
@@ -4141,6 +4180,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            &[],
             None,
         )
         .await
@@ -4167,6 +4207,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            &[],
             None,
         )
         .await
@@ -4183,6 +4224,7 @@ profile = "devin"
             &[],
             &[],
             false,
+            &[],
             &[],
             None,
         )
@@ -5229,6 +5271,23 @@ profile = "devin"
             _ => host.client.write(&e).await.map(|_| ()),
         }
         .unwrap();
+    }
+
+    /// What the host's presence loop does once the multiplexer closed the pane: the old
+    /// agent's `agent.down`. Without it a handoff waits out its whole bound for it.
+    fn down_once_closed(host: &Arc<Host>, stub: &Arc<Stub>, agent: &str) {
+        let (host, stub, agent) = (host.clone(), stub.clone(), agent.to_string());
+        tokio::spawn(async move {
+            while !stub.calls().contains(&"pane.close".into()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let down = Known::AgentDown(AgentDown {
+                agent,
+                reason: None,
+                session: None,
+            });
+            write_replayed(&host, &Envelope::new(host_actor(), "p", down).into_event()).await;
+        });
     }
 
     /// The replacement request and its successful answer, folded as the host's replica has
@@ -7158,6 +7217,7 @@ profile = "devin"
         write_replayed(&host, &asked).await;
         state.apply(&asked);
         host.replica.lock().unwrap().append(&asked).unwrap();
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         execute(&host, &asked.id, &spawn_of(r), &state, busy(&host)).await;
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
@@ -7277,6 +7337,7 @@ profile = "devin"
         .task(task);
         host.client.write_exclusive(&owned).await.unwrap();
 
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         finish_up(&host, &spawn_of(r), true).await;
 
         let fresh = host.client.state().await.unwrap();
@@ -7325,11 +7386,19 @@ profile = "devin"
             write_replayed(&host, &e).await;
             host.replica.lock().unwrap().append(&e).unwrap();
         }
+        // No down is ever written here: the handoff waits out its whole bound.
+        SHORT_DOWN_POLL.set(Some(Duration::from_millis(100)));
         finish_up(&host, &spawn_of(r.clone()), true).await;
         let fresh = host.client.state().await.unwrap();
         assert_eq!(fresh.roles[&r.agent].domain.as_deref(), Some("payments"));
         // No `agent.down` was ever written, though the pane closed.
         assert_eq!(move_after_down(&host, &spawn_of(r)).await, None);
+    }
+
+    /// #1563: the shipped bound for a down.
+    #[test]
+    fn a_handoff_waits_ten_seconds_for_the_old_agents_down() {
+        assert_eq!(DOWN_POLL * DOWN_POLLS, Duration::from_secs(10));
     }
 
     /// #1225: an ok answer whose role and task were never written is finished by the next
@@ -7377,6 +7446,47 @@ profile = "devin"
         assert_eq!(fresh.owner_of(&task), Some(r.agent.as_str()));
     }
 
+    /// #1430: an adoption has no start to finish: no task is made up for the agent.
+    #[tokio::test]
+    async fn a_new_host_process_gives_an_adopted_agent_no_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_hubbed(dir.path(), &[]).await;
+        let (lead, hand) = ("agent:h/s/lead", "agent:h/s/dv-7");
+        let up = |agent: &str| {
+            Known::AgentUp(crate::event::AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Working,
+            })
+        };
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        let adopted = Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: hand.into(),
+            repo: "o/r".into(),
+            profile: "devin".into(),
+            worktree: Some("/w/dv-7".into()),
+            branch: None,
+            lead: Some(lead.into()),
+        });
+        for body in [up(lead), up(hand), role, adopted] {
+            let e = Envelope::new(host_actor(), "p", body).into_event();
+            write_replayed(&host, &e).await;
+        }
+        let before = host.client.state().await.unwrap();
+        assert!(before.adopted(hand));
+        let task = spawn_task(&before.spawn_of(hand).unwrap().request).unwrap();
+        assert!(finish_lost(&host, Utc::now()).await);
+        let after = host.client.state().await.unwrap();
+        assert_eq!(after.owner_of(&task), None);
+    }
+
     /// #743: once the handoff lands, the replaced agent's sub-agents report to the new agent.
     #[tokio::test]
     async fn a_handoff_repoints_the_old_agents_sub_agents_to_the_new_one() {
@@ -7412,6 +7522,7 @@ profile = "devin"
             host.replica.lock().unwrap().append(&e).unwrap();
         }
 
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         finish_up(&host, &spawn_of(r), true).await;
 
         assert!(
@@ -7774,6 +7885,7 @@ profile = "devin"
             host.replica.lock().unwrap().append(&e).unwrap();
         }
 
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         finish_up(&host, &spawn_of(r), true).await;
 
         let fresh = host.client.state().await.unwrap();
@@ -8324,6 +8436,7 @@ profile = "devin"
             state.apply(e);
         }
         state.apply(&asked);
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
         execute(&host, &asked.id, &spawn_of(r), &state, busy(&host)).await;
 
         let events = host.client.all_events().await.unwrap();

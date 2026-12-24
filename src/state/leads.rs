@@ -535,7 +535,7 @@ impl State {
 
     /// Whether `agent` works for `repo`, as far as the hub knows: by its spawn (kept 24 h), the
     /// domain it declared, or the directory it runs in. `None`: nothing says.
-    fn leads_repo(&self, agent: &str, repo: &str) -> Option<bool> {
+    pub(crate) fn leads_repo(&self, agent: &str, repo: &str) -> Option<bool> {
         if let Some(sp) = self.spawn_of(agent) {
             return Some(sp.request.repo.eq_ignore_ascii_case(repo));
         }

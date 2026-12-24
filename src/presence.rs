@@ -76,7 +76,7 @@ impl State {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 // One per agent in a map, moved rarely: boxing `Up` would cost more reading than it saves.
 #[allow(clippy::large_enum_variant)]
 pub enum Presence {
@@ -442,6 +442,16 @@ impl Agents {
             Presence::Away { last_session, .. } => Some(last_session),
             Presence::LeftUnseen { .. } => None,
         }
+    }
+
+    /// Every presence whole: `Wire` leaves an away agent's last session out.
+    pub(crate) fn whole(&self) -> &BTreeMap<String, Presence> {
+        &self.0
+    }
+
+    /// What `whole` gave, read back from the hub's saved state.
+    pub(crate) fn from_whole(map: BTreeMap<String, Presence>) -> Self {
+        Agents(map)
     }
 
     /// Nothing of `agent`, which is not up, is remembered.

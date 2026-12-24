@@ -291,10 +291,7 @@ impl State {
         }
         // A path string is only unique on one host: other hosts' spawns prove nothing here.
         let made = self.spawns.values().any(|s| {
-            s.request.host == host
-                && s.request.worktree.is_none()
-                && !s.request.in_place
-                && ok(s).as_deref().is_some_and(|w| spellings.contains(w))
+            s.request.host == host && s.fleet_made().is_some_and(|w| spellings.contains(w))
         });
         // A borrowed submodule checkout is inside its author's tree (#617): retiring that
         // tree would remove the reviewer's cwd with it, so containment holds it too. The rule is
@@ -355,13 +352,9 @@ impl State {
         if s.request.agent == agent {
             return None;
         }
-        let in_tree = s.result().is_some_and(|r| r.ok)
-            && (s
-                .result()
-                .and_then(|r| r.worktree.as_deref())
-                .is_some_and(names)
-                || s.request.worktree.as_deref().is_some_and(names));
-        let pending = s.result().is_none() && s.request.worktree.as_deref().is_some_and(names);
+        let holds = s.stands() && s.trees().any(names);
+        let pending = holds && s.result().is_none();
+        let in_tree = holds && !pending;
         // A replaced incarnation still up is a leftover a handoff failed to close
         // (#652), not a holder: the chain's last agent owns the tree and retires it.
         let up = self.agents.contains_key(&s.request.agent)
