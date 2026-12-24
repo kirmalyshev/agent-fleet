@@ -158,7 +158,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     const until = new Date(now() + holdMs).toISOString();
     item.pending = {answer: body.answer, approve: body.approve, held, until};
     version += 1;
-    if (frozen === null) timers.add(setTimeout(deliver, holdMs, item.id, held));
+    // Unref: a press that lands after `close` (a test failed with it on its way) must not keep the run alive for the hold.
+    if (frozen === null) timers.add(setTimeout(deliver, holdMs, item.id, held).unref());
     return json(200, {held, until});
   });
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
