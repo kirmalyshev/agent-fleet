@@ -123,22 +123,10 @@ pub(crate) fn tree_at(
             owners: agents.iter().cloned().collect(),
         };
     }
-    let mut owners: Vec<String> = Vec::new();
-    // A new-tree spawn names no path until it answers; the marker it wrote in the tree names it.
-    let marked = marked_agent(path);
-    // The marker's agent owns the tree even with no spawn record left: one the state does not
-    // know makes it `Foreign`.
-    owners.extend(marked.clone());
-    for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
-        let named = |w: Option<&str>| w.is_some_and(|w| crate::scan::real(w) == path);
-        if (named(sp.request.worktree.as_deref())
-            || named(sp.result().and_then(|r| r.worktree.as_deref()))
-            || marked.as_deref() == Some(sp.request.agent.as_str()))
-            && !owners.contains(&sp.request.agent)
-        {
-            owners.push(sp.request.agent.clone());
-        }
-    }
+    let mark = marked_agent(path).map(|agent| (path.to_string(), agent));
+    let owners = crate::tree::owners(s, host, &crate::scan::real, mark)
+        .remove(path)
+        .unwrap_or_default();
     let derived = if owners.is_empty() {
         Tree::Dead { since: now }
     } else {
@@ -184,6 +172,22 @@ fn blocked(
         ))
     } else {
         None
+    }
+}
+
+/// The agent the marker of the tree at `path` names, and why that marker keeps the tree when
+/// this fleet's state does not know the agent. An agent proven gone (`marker_holds`) is named no
+/// more: `(None, None)`, as for a tree with no marker.
+fn marker_of(own: &Ownership, path: &str) -> (Option<String>, Option<String>) {
+    let Some(agent) = crate::scan::marked_agent(path) else {
+        return (None, None);
+    };
+    if knows(&own.state, &agent) {
+        return (Some(agent), None);
+    }
+    match marker_holds(own, path, &agent) {
+        Some(why) => (Some(agent), Some(why)),
+        None => (None, None),
     }
 }
 
@@ -587,12 +591,9 @@ fn unowned(
             .map_err(|e| unproven(format!("instance {instance} cannot be read: {e:#}")))?;
         states.push((Some(instance), state));
     }
-    let mut marked = crate::scan::marked_agent(path);
-    if let Some(a) = marked.as_deref().filter(|a| !knows(&own.state, a)) {
-        match marker_holds(own, path, a) {
-            Some(why) => return Err(Idle::Keep(why)),
-            None => marked = None,
-        }
+    let (marked, unknown) = marker_of(own, path);
+    if let Some(why) = unknown {
+        return Err(Idle::Keep(why));
     }
     for (instance, s) in &states {
         let of = instance.map_or(String::new(), |i| format!(" (instance {i})"));
@@ -693,15 +694,7 @@ fn judge(
             let agents = crate::doctor::workers(s)
                 .remove(&worktree_key(host, path))
                 .unwrap_or_default();
-            let mut marked = crate::scan::marked_agent(path);
-            let mut unknown = None;
-            if let Some(a) = marked.as_deref().filter(|a| !knows(s, a)) {
-                unknown = marker_holds(own, path, a);
-                // Proven gone: the marker names nobody any more.
-                if unknown.is_none() {
-                    marked = None;
-                }
-            }
+            let (marked, unknown) = marker_of(own, path);
             let tree = tree_at(s, host, path, &agents, chrono::Utc::now(), &|_| {
                 marked.clone()
             });

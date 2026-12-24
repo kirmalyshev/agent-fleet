@@ -344,32 +344,9 @@ svg .tn{font-family:var(--f-mono);font-size:12px;font-weight:500}
 </svg>
 </div></figure>
 
-<figure id="one-task" data-cycle="18" class="narrow"><div class="fig">
-<svg viewBox="0 0 476 550" role="img" aria-label="One task, from your sentence to the cleaned-up folder.">
-  <rect x="8" y="8" width="460" height="72" rx="12" class="host"/>
-  <circle cx="42" cy="44" r="18" class="dot-a"/><text x="42" y="50" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#fff">1</text>
-  <text x="74" y="39" style="font-size:19px;font-weight:600">You say what you want</text><text x="74" y="64" style="font-size:16px;fill:var(--muted)">“Add a dark mode”</text>
-  <g data-at="2.5"><line x1="36" y1="80" x2="36" y2="100" class="edge"/></g>
-  <g data-at="2.5"><rect x="8" y="100" width="460" height="72" rx="12" class="box"/></g>
-  <g data-at="2.5"><circle cx="42" cy="136" r="18" class="dot-a"/><text x="42" y="142" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#fff">2</text></g>
-  <g data-at="2.5"><text x="74" y="131" style="font-size:19px;font-weight:600">The coordinator hands it out</text><text x="74" y="156" style="font-size:16px;fill:var(--muted)">as a task, to an agent on a machine</text></g>
-  <g data-at="5"><line x1="36" y1="172" x2="36" y2="192" class="edge"/></g>
-  <g data-at="5"><rect x="8" y="192" width="460" height="72" rx="12" class="box"/></g>
-  <g data-at="5"><circle cx="42" cy="228" r="18" class="dot-a"/><text x="42" y="234" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#fff">3</text></g>
-  <g data-at="5"><text x="74" y="223" style="font-size:19px;font-weight:600">The agent works</text><text x="74" y="248" style="font-size:16px;fill:var(--muted)">in its own folder and branch</text></g>
-  <g data-at="7.5"><line x1="36" y1="264" x2="36" y2="284" class="edge"/></g>
-  <g data-at="7.5"><rect x="8" y="284" width="460" height="72" rx="12" class="box"/></g>
-  <g data-at="7.5"><circle cx="42" cy="320" r="18" class="dot-a"/><text x="42" y="326" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#fff">4</text></g>
-  <g data-at="7.5"><text x="74" y="315" style="font-size:19px;font-weight:600">Someone else approves it</text><text x="74" y="340" style="font-size:16px;fill:var(--muted)">a reviewer or lead, not the author</text></g>
-  <g data-at="10"><line x1="36" y1="356" x2="36" y2="376" class="edge"/></g>
-  <g data-at="10"><rect x="8" y="376" width="460" height="72" rx="12" class="box"/></g>
-  <g data-at="10"><circle cx="42" cy="412" r="18" class="dot-a"/><text x="42" y="418" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#fff">5</text></g>
-  <g data-at="10"><text x="74" y="407" style="font-size:19px;font-weight:600">Checks pass, then merge</text><text x="74" y="432" style="font-size:16px;fill:var(--muted)">only the approved commit</text></g>
-  <g data-at="12.5"><line x1="36" y1="448" x2="36" y2="468" class="edge"/></g>
-  <g data-at="12.5"><rect x="8" y="468" width="460" height="72" rx="12" class="okbox"/></g>
-  <g data-at="12.5"><circle cx="42" cy="504" r="18" class="dot-a"/><text x="42" y="510" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#fff">6</text></g>
-  <g data-at="12.5"><text x="74" y="499" style="font-size:19px;font-weight:600">Cleaned up</text><text x="74" y="524" style="font-size:16px;fill:var(--muted)">pane closed, folder removed</text></g>
-</svg>
+<!-- One request down the team and back. Cycle 24 s; the last 2 s hold the result. Drawn by team(). -->
+<figure id="team" data-cycle="24" class="narrow"><div class="fig">
+<svg viewBox="0 0 476 524" role="img" aria-label="One request goes down from you to the coordinator, the leads and the agents, and comes back done."><g class="fx"></g></svg>
 </div></figure>
 
 <script>
@@ -490,14 +467,141 @@ function bottleneck(fig, t) {
   });
 }
 
+/* One request down the team and back. Like bottleneck(), every mark is a function of t. Moving
+   chips are drawn under the boxes, so none of them ever covers a word. */
+var LEADS = [{x: 94, name: 'App'}, {x: 238, name: 'Release'}, {x: 382, name: 'Server'}];
+// x: the agent's column; area: its lead; go: its review starts, by `by`; ok: merged.
+var TASKS = [
+  {x: 46, area: 0, name: ['Recipe', 'list'], go: 10, ok: 11.8, by: 'lead', mac: true},
+  {x: 142, area: 0, name: ['Offline', 'mode'], go: 10.6, fix: 12.2, again: 13.2, ok: 14, by: 'lead'},
+  {x: 238, area: 1, name: ['Store', 'page text'], ask: 15, told: 18.2, go: 18.3, ok: 19.4, by: 'lead'},
+  {x: 334, area: 2, name: ['Sign-in'], go: 9.4, ok: 11.6, by: 'other agent'},
+  {x: 430, area: 2, name: ['Sync'], go: 10.8, ok: 12, by: 'lead'}
+];
+var SAY = [[0, 'You ask for one thing'], [2, 'The coordinator splits it into areas'],
+  [5.6, 'Each lead splits its area into tasks'], [7.8, 'Agents work at once, one on a Mac'],
+  [9.6, 'Its lead or another agent reviews it'], [12.2, 'One goes back, is fixed, and returns'],
+  [15, 'One question only you can answer'], [17.2, 'You answer, and the work goes on'],
+  [19.4, 'Finished work joins on the way up'], [22, 'The agents are closed and cleaned up']];
+function team(fig, t) {
+  var out = '', under = '';
+  // An area is done when its tasks are; their chips then rise together for a second.
+  var DONE = LEADS.map(function (l, i) {
+    return Math.max.apply(null, TASKS.filter(function (k) { return k.area === i; }).map(function (k) { return k.ok; }));
+  });
+  function text(x, y, s, size, extra) {
+    return '<text x="' + x + '" y="' + y + '" text-anchor="middle" style="font-size:' + size + 'px;' + (extra || '') + '">' + s + '</text>';
+  }
+  function txt(x, y, s, size, extra) { out += text(x, y, s, size, extra); }
+  function box(x, y, w, h, cls, more) {
+    out += '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="10" class="' + cls + '"' + (more || '') + '/>';
+  }
+  function line(x1, y1, x2, y2) { under += '<path d="M' + x1 + ' ' + y1 + ' L' + x2 + ' ' + y2 + '" style="stroke:var(--line);stroke-width:2"/>'; }
+  // A chip that travels along pts from time a to time b.
+  function send(a, b, pts, lines, colour, w) {
+    if (t < a || t >= b) return;
+    var p = (t - a) / (b - a), at, h = lines.length > 1 ? 40 : 30;
+    if (pts.length < 3) at = along(pts, ease(p));
+    else if (p < 0.35) at = along(pts.slice(0, 2), ease(p / 0.35));
+    else at = along(pts.slice(1), ease(Math.max(0, p - 0.65) / 0.35));
+    under += '<g transform="translate(' + at[0].toFixed(1) + ',' + at[1].toFixed(1) + ')">' +
+      '<rect x="' + (-w / 2) + '" y="' + (-h / 2) + '" width="' + w + '" height="' + h + '" rx="12" style="fill:var(--' + colour + ')"/>' +
+      lines.map(function (s, i) {
+        return text(0, lines.length > 1 ? -3 + 16 * i : 6, s, 16, 'font-weight:600;fill:#fff');
+      }).join('') + '</g>';
+  }
+  var bold = 'font-weight:600', muted = 'fill:var(--muted)';
+  var asking = t >= 15 && t < 16.6, answering = t >= 17.2 && t < 18.2;
+
+  line(238, 118, 238, 164);
+  LEADS.forEach(function (l) { line(238, 208, l.x, 256); });
+  TASKS.forEach(function (k) { line(LEADS[k.area].x, 300, k.x, 350); });
+
+  // Down: the request breaks into areas, each area into tasks.
+  send(2, 3.6, [[238, 96], [238, 141], [238, 186]], ['iOS app'], 'accent', 100);
+  LEADS.forEach(function (l, i) {
+    send(4.2, 5.8, [[238 + (i - 1) * 104, 184], [l.x, 232], [l.x, 280]], [l.name], 'accent', 96);
+  });
+  TASKS.forEach(function (k) { send(6.4, 7.9, [[k.x, 278], [k.x, 325], [k.x, 392]], k.name, 'accent', 90); });
+  // Up: an area's finished tasks join at its lead, then the areas join into the result.
+  TASKS.forEach(function (k) {
+    var a = DONE[k.area];
+    var lead = LEADS[k.area].x;
+    send(a, a + 1.2, [[k.x, 392], [k.x, 325], [lead + (k.x - lead) * 0.85, 278]], k.name, 'ok', 90);
+  });
+  LEADS.forEach(function (l, i) {
+    send(20.4, 21.4, [[l.x, 278], [l.x, 232], [238 + (i - 1) * 40, 182]], ['✓ ' + l.name], 'ok', 96);
+  });
+  send(21.4, 22, [[238, 184], [238, 141], [238, 96]], ['✓ App ready'], 'ok', 124);
+  // The one question, up to you, and its answer back down.
+  send(15.2, 16.6, [[238, 392], [238, 96]], ['?'], 'signal', 40);
+  send(17.2, 18.2, [[238, 96], [238, 392]], ['Free'], 'signal', 70);
+
+  var asked = ' style="stroke:var(--signal);stroke-width:3"';
+  // You: the request stays; under it, the question, your answer, the result.
+  box(103, 4, 270, 114, t >= 22 ? 'okbox' : 'host');
+  txt(238, 24, 'You', 16, bold + ';' + muted);
+  txt(238, 48, '“Build an iOS app', 20, bold);
+  txt(238, 71, 'for my recipes”', 20, bold);
+  if (t >= 22) txt(238, 104, '✓ The app is ready to try', 19, bold + ';fill:var(--ok)');
+  else if (t >= 17.2 && t < 19.4) txt(238, 103, 'Free or paid? → “Free”', 17, bold);
+  else if (t >= 16.6 && t < 17.2) {
+    box(148, 83, 180, 29, 'box', asked);
+    txt(238, 103, 'Free or paid?', 19, bold);
+  }
+
+  box(148, 164, 180, 44, t >= 3 && t < 4.6 ? 'hub' : t >= 21.4 ? 'okbox' : 'box', asking || answering ? asked : '');
+  txt(238, 192, (t >= 21.4 ? '✓ ' : '') + 'Coordinator', 19, bold);
+
+  LEADS.forEach(function (l, i) {
+    var done = t >= DONE[i] + 1;
+    var reviewing = TASKS.some(function (k) {
+      return k.area === i && k.by === 'lead' && t >= k.go && t < k.ok && !(k.fix && t >= k.fix && t < k.again);
+    });
+    box(l.x - 68, 256, 136, 44, done ? 'okbox' : reviewing || (t >= 5.6 && t < 6.8) ? 'hub' : 'box',
+      i === 1 && (asking || answering) ? asked : '');
+    txt(l.x, 283, (done ? '✓ ' : '') + (t >= 5.6 ? l.name + ' lead' : 'Lead'), 17, bold);
+  });
+
+  TASKS.forEach(function (k) {
+    var x = k.x - 45;
+    if (t < 7.8 || t >= 20.8) {
+      box(x, 350, 90, 112, 'box-soft', ' style="stroke-dasharray:5 4"');
+      if (t >= 20.8) txt(k.x, 411, 'closed', 16, muted);
+      return;
+    }
+    var fixing = k.fix && t >= k.fix && t < k.again, status = null, cls = 'box', colour = '';
+    if (k.ask && t >= k.ask && t < k.told) { status = ['asks', 'you']; cls = 'host'; colour = 'fill:var(--signal)'; }
+    else if (t >= k.ok) { status = ['✓ merged']; cls = 'okbox'; colour = 'fill:var(--ok)'; }
+    else if (fixing) { status = ['fixing']; cls = 'badbox'; colour = 'fill:var(--bad)'; }
+    else if (t >= k.go) { status = ['review by', k.by]; cls = 'hub'; colour = 'fill:var(--accent)'; }
+    box(x, 350, 90, 112, cls);
+    k.name.forEach(function (s, i) { txt(k.x, 372 + 19 * i, s, 17, bold); });
+    if (status) status.forEach(function (s, i) { txt(k.x, 415 + 17 * i, s, s.length > 9 ? 14 : 15.5, bold + ';' + colour); });
+    else {
+      // The bar fills until the work goes to review.
+      var p = Math.min(1, (t - 7.8) / (k.go - 7.8));
+      out += '<rect x="' + (x + 12) + '" y="414" width="66" height="9" rx="4.5" style="fill:var(--line)"/>' +
+        '<rect x="' + (x + 12) + '" y="414" width="' + Math.max(9, 66 * p).toFixed(1) + '" height="9" rx="4.5" style="fill:var(--accent)"/>';
+    }
+    if (k.mac) {
+      out += '<rect x="' + (x + 21) + '" y="438" width="48" height="19" rx="5" style="fill:var(--ink)"/>';
+      txt(k.x, 452, 'Mac', 14, bold + ';fill:#fff');
+    }
+  });
+
+  var say = SAY.filter(function (s) { return t >= s[0]; }).pop()[1];
+  box(8, 474, 460, 46, 'hub', ' style="stroke:none"');
+  txt(238, 504, say, 20, bold);
+  fig.querySelector('.fx').innerHTML = under + out;
+}
+
 function seek(id, t) {
   var fig = document.getElementById(id), svg = fig.querySelector('svg');
   svg.pauseAnimations();
   svg.setCurrentTime(t);
-  fig.querySelectorAll('[data-at]').forEach(function (e) {
-    e.style.visibility = t >= +e.dataset.at ? '' : 'hidden';
-  });
   if (id === 'bottleneck') bottleneck(fig, t);
+  if (id === 'team') team(fig, t);
   var st = STEPPERS[id];
   if (!st) return;
   var n = st.steps.length, i = Math.floor(t * 1000 / st.ms) % n;
