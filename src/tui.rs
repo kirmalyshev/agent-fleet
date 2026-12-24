@@ -2314,6 +2314,26 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
+/// A command line of an ask (#1641) stands out under the machine it is for, and shows what a
+/// reader would not see; any other line is as the asker wrote it.
+fn context_line(line: &str) -> Line<'static> {
+    let Some((machine, command)) = crate::state::parse_command_line(line) else {
+        return Line::raw(line.to_string());
+    };
+    let shown: String = command
+        .chars()
+        .map(|c| match crate::state::is_hidden_char(c) {
+            true => format!("⟨U+{:04X}⟩", u32::from(c)),
+            false => c.to_string(),
+        })
+        .collect();
+    let on = machine.map_or("run:".into(), |m| format!("run on {m}:"));
+    Line::from(vec![
+        Span::styled(format!("{on}  "), Style::new().fg(DIM)),
+        Span::styled(shown, Style::new().bold()),
+    ])
+}
+
 /// The board's Inbox in its order (#1239): what blocks work, then oldest; not urgent last.
 fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
     let inbox = app.state.inbox_ordered();
@@ -2355,7 +2375,7 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
         }
         // The context keeps the asker's lines and paragraphs.
         if let Some(c) = &i.ask.context {
-            l.extend(c.lines().map(|x| Line::raw(x.to_string())));
+            l.extend(c.lines().map(context_line));
         }
         for (n, o) in i.ask.options.iter().enumerate() {
             let rec = i.ask.recommendation.as_deref().is_some_and(|r| {

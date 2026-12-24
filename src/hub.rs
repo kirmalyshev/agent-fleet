@@ -96,6 +96,10 @@ pub const MAX_ASK_QUESTION: usize = 300;
 pub const MAX_ASK_CONTEXT_LINE: usize = 280;
 pub const MAX_ASK_LINE_LINKS: usize = 1;
 
+/// The longest command `agent-fleet ask --run` takes, and the longest `$ ` line of `--context`:
+/// a command is one line that is copied whole, so it may be longer than a line of facts (#1641).
+pub const MAX_ASK_COMMAND: usize = 1000;
+
 /// The shape a `--context` takes, shown when one is refused. The help of `--context`, the brief
 /// and the coordinator text carry the same lines (a test holds them to it).
 pub const ASK_CONTEXT_EXAMPLE: &str = "\
