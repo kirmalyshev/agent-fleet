@@ -193,34 +193,19 @@ never tests against the fleet they run:
 ./dev up hub                          # builds, starts a hub on 17710 + 10 * slot, data in {state}/fleet
 set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet now talks to it
 agent-fleet ps
-./dev up host                         # optional, from a herdr pane: a host reporting to it
+./dev up host                         # optional: a scratch host reporting to it, on tmux
 ./dev down --release                  # stops both and deletes the hub's data
 ```
 
 `./dev env` sets `AGENT_FLEET_HUB`, `AGENT_FLEET_TOKEN_FILE` and `AGENT_FLEET_INSTANCE=dev-<id>`;
 the instance keeps the shell's spool and replica in `<data dir>/instances/dev-<id>`, away from
-your real fleet's. `down` never leaves the hub or host running, which `agent-fleet kill` refuses
-to stop.
+your real fleet's. `down` stops both; `agent-fleet kill` may refuse them.
 
-## A scratch fleet (a hub and host to try a change on)
+An agent starts a test hub or host this way and no other, in its worktree or in a clone: `down`
+knows what it started, by pid and start time, and `kill` would have to guess.
 
-A **scratch host** is one whose data dir is disposable. It takes no multiplexer it was not
-given and does nothing that reaches the live fleet ([PROTOCOL.md](PROTOCOL.md#scratch-hosts)).
-Build first (`cargo build`), then from the repository:
-
-```sh
-(t=$(mktemp -d "${TMPDIR:-/tmp}/af.XXXXXX") &&
-  printf 'mux = "tmux"\nbrief = "brief.md"\n' >"$t/fleet.toml" &&
-  export HOME="$t" AGENT_FLEET_HOME="$t" AGENT_FLEET_CONFIG_DIR="$t" TMUX_TMPDIR="$t" &&
-  unset HERDR_SOCKET_PATH HERDR_SESSION HERDR_PANE_ID HERDR_ENV AGENT_FLEET_HUB \
-    AGENT_FLEET_AGENT AGENT_FLEET_INSTANCE AGENT_FLEET_TOKEN_FILE &&
-  b="$PWD/target/debug/agent-fleet" && echo "scratch fleet in $t" &&
-  { timeout 20m "$b" hub --listen 127.0.0.1:0 >"$t/hub.log" 2>&1 & } && sleep 2 &&
-  timeout --foreground 20m "$b" host --session scratch)
-```
-
-Both end by themselves after 20 minutes: keep the `timeout`, since `agent-fleet kill` cannot
-stop a scratch host (#1589). The data is in your own scratch folder (an agent's `TMPDIR`). The
-host's first lines must say `SCRATCH host`; if they do not, your `TMPDIR` is not disposable
-space, so stop it and use `TMPDIR=/tmp`. If tmux answers `File name too long`, set
-`TMUX_TMPDIR=$(mktemp -d /tmp/af.XXXXXX)`. macOS has `timeout` in `coreutils`.
+`host` is a **scratch host**: its data dir is a folder of its own directly in `/tmp`, so it takes
+no multiplexer it was not given and does nothing that reaches the live fleet
+([PROTOCOL.md](PROTOCOL.md#scratch-hosts)). It runs its own tmux server (tmux must be installed),
+and connects this checkout only when that is in disposable space too: to try a spawn, clone into
+`/tmp` and run `./dev up hub host` there. `down` ends its agents with it and deletes the folder.

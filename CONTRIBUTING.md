@@ -42,7 +42,7 @@ worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DE
 ```sh
 ./dev up hub                          # builds this checkout, starts a hub on this worktree's port
 set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet talks to it
-./dev up host                         # optional, from a herdr pane
+./dev up host                         # optional: a scratch host with a tmux server of its own
 ./dev down --release                  # stops them and deletes the throwaway data
 ```
 
