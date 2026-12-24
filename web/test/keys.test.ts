@@ -17,11 +17,13 @@ const press = (key: string, more: Partial<Press> = {}): Press => ({
 const does = (p: Press, focus: Focus = 'page', waiting: Waiting = null, isMac = false) => read(p, focus, waiting, 0, isMac).does;
 
 test('no two entries of one place share a key, and none begins another', () => {
+  const ways = (k: (typeof KEYS)[number]) => [k.press, ...(k.or ? [[k.or]] : [])];
   for (const one of KEYS) {
     for (const other of KEYS) {
       if (one === other || (one.place !== other.place && one.place !== 'anywhere' && other.place !== 'anywhere')) continue;
-      const [a, b] = [one.press, other.press];
-      assert.ok(!a.every((key, i) => b[i] === key), `${one.label} (${a}) and ${other.label} (${b})`);
+      for (const a of ways(one)) {
+        for (const b of ways(other)) assert.ok(!a.every((key, i) => b[i] === key), `${one.label} (${a}) and ${other.label} (${b})`);
+      }
     }
   }
 });
@@ -72,4 +74,17 @@ test('a held key does nothing twice, and Escape ends a waiting G first', () => {
   assert.equal(does(press('Escape'), 'page', waiting), null);
   assert.deepEqual(does(press('Escape'), 'field'), {kind: 'escape'});
   assert.equal(does(press('Escape'), 'dialog'), null);
+});
+
+test('J and K, or the arrows, move; Enter opens', () => {
+  for (const key of ['j', 'ArrowDown']) assert.deepEqual(does(press(key)), {kind: 'move', step: 1}, key);
+  for (const key of ['k', 'ArrowUp']) assert.deepEqual(does(press(key)), {kind: 'move', step: -1}, key);
+  assert.deepEqual(does(press('Enter')), {kind: 'open'});
+  for (const key of ['j', 'ArrowDown', 'Enter']) assert.equal(read(press(key), 'field', null, 0, false).isTaken, false, key);
+});
+
+test('held, J, K and the arrows go on moving; nothing else repeats', () => {
+  for (const key of ['j', 'k', 'ArrowDown', 'ArrowUp']) assert.equal(does(press(key, {repeat: true}))?.kind, 'move', key);
+  for (const key of ['g', '/', '?', 'Enter']) assert.equal(does(press(key, {repeat: true})), null, key);
+  assert.equal(read(press('g', {repeat: true}), 'page', null, 0, false).waiting, null);
 });

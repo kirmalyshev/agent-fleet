@@ -271,7 +271,8 @@ These cover the connected repositories, the checkouts the host reports, and the 
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
 is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
-Neither takes the main checkout, the one you are in, a locked one, one an agent works in (by the fleet's log, the same rule as `doctor`'s
+Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
+an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
 first (TERM, then KILL after 5 s); `ls` lists them, pid and command. A process an
 agent program runs, a herdr pane and your own shell are never stopped: one of those in a worktree
@@ -283,6 +284,13 @@ retired as the TUI's `x` does it:
 `.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
 
+While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
+put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
+tool. The fleet touches only a lock with that reason. Its own removals (retire, the sweeps,
+`clean`) lift it once their proofs pass; on a tree the fleet did not make, or one gone from disk,
+the scan lifts it once the agent is proven gone. When the tree of an up agent vanishes anyway
+(`rm -rf`), its lead is told at once.
+
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
 its branch: the disk sweep and `dev clean` share this one rule. All of these must hold, and one
 that fails or cannot be read keeps the tree:
@@ -290,7 +298,7 @@ that fails or cannot be read keeps the tree:
 - no instance on this machine knows an owner: no agent in it, no spawn or retire naming it, no
   attributed or marked agent that is not proven gone (a dead owner still on record is one);
 - no process has its cwd, an open file or a mapped one in it, or names it on its command line;
-- it is not locked, and is not the main checkout, a connected repository's checkout or the clone
+- it is not locked (the fleet's own lock of an agent that is gone does not count), and is not the main checkout, a connected repository's checkout or the clone
   `agent-fleet` updates itself from, even when that is a linked worktree;
 - no other worktree of the repository lies below it (the inner one goes first, by this rule);
 - it is clean, every commit is on a remote (or heads a closed PR), and so is every commit of a
@@ -796,7 +804,8 @@ the command line from the selected row, for you to finish and run.
 
 The board has keys (#1560). `Cmd/Ctrl+K` opens a command menu that goes to a tab, an agent, a
 task or a question by name, switches light and dark, and signs out. `G` then a letter opens a tab,
-`/` goes to the tab's filter and `?` lists every key. No key answers or approves on its own, and
+`/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
+question, card or row, and `Enter` opens it. No key answers or approves on its own, and
 while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
 terminal.
 

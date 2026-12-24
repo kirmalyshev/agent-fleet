@@ -357,6 +357,7 @@ impl Host {
                             // The mailbox file was read at a tool call: the text is in context.
                             taken: true,
                         };
+                        self.recovered(Counted::Ring, crate::host::short(to));
                         let how = format!("{} to {} at a tool call", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
                         continue;
@@ -574,7 +575,8 @@ impl Host {
                             && !again
                             && self.queued_visible(&pane, id).await != Some(true) =>
                     {
-                        bump(&self.n.ring_failures);
+                        let what = "The doorbell was typed into a busy pane and did not show there. It is not typed again.";
+                        self.failed(Counted::Ring, crate::host::short(to), what);
                         eprintln!(
                             "agent-fleet host: ALERT {id} to {}: typed into a busy pane, not seen in its input after {}s (or its screen was unreadable); left pending, not typed again",
                             msg.to,
@@ -598,7 +600,8 @@ impl Host {
                             AgentState::Working
                         } else {
                             no_turn.insert(to.to_string());
-                            bump(&self.n.ring_failures);
+                            let what = "The doorbell was typed, but the agent's program started no turn on it.";
+                            self.failed(Counted::Ring, crate::host::short(to), what);
                             eprintln!(
                                 "agent-fleet host: {id} to {}: `working` seen but no `prompt` from its program in {}s; recorded as done",
                                 msg.to,
@@ -625,19 +628,30 @@ impl Host {
                             session: None,
                             taken,
                         };
+                        // A queued retransmit is only counted as rung: nothing shows it arrived.
+                        if observed == AgentState::Working && !(queue && again) {
+                            self.recovered(Counted::Ring, crate::host::short(to));
+                        }
                         let how = format!("{} to {}", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
                         self.save_unseen(&rings, &mut saved);
                     }
                     Ok(_) => {
-                        bump(&self.n.ring_failures);
+                        let what = "The doorbell was typed, but the agent was not seen to start on it. It is tried again.";
+                        self.failed(Counted::Ring, crate::host::short(to), what);
                         eprintln!(
                             "agent-fleet host: {id}: prompted, but no `working` seen; will retry"
                         )
                     }
                     Err(err) => {
-                        bump(&self.n.ring_failures);
-                        if queue && err.downcast_ref::<NotTaken>().is_none() {
+                        let unsure = queue && err.downcast_ref::<NotTaken>().is_none();
+                        let what = if unsure {
+                            "The typing into the pane ended in an error. The doorbell may be there, so it is not typed again."
+                        } else {
+                            "The doorbell could not be typed into the pane. It is tried again."
+                        };
+                        self.failed(Counted::Ring, crate::host::short(to), what);
+                        if unsure {
                             eprintln!(
                                 "agent-fleet host: {id}: {err}; herdr may have it, not typed again"
                             );
@@ -831,6 +845,7 @@ impl Host {
             session: None,
             taken: false,
         };
+        self.recovered(Counted::Ring, crate::host::short(&key.to));
         let how = format!("delivered to {to} (seen queued)");
         self.deliver(ring, id, key, cycle, delivered, &how).await;
     }
@@ -1134,6 +1149,26 @@ fn typed_taken(queue: bool, observed: AgentState, proven: bool) -> bool {
     !queue && observed == AgentState::Working && proven
 }
 
+/// A tell's line, as (how it opens, how its id opens): the form written today, then the shorter
+/// one a later release writes (#1562). Every reader takes both, so the hub and the hosts may
+/// update and roll back in any order.
+const TELL_FORMS: [(&str, &str); 2] = [("[agent-fleet ", "(event "), ("[fleet ", "(ack ")];
+
+/// The event id in a tell's line typed as a prompt, `None` for any other prompt.
+pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
+    let line = prompt.trim_start();
+    let (_, mark) = TELL_FORMS.iter().find(|(open, _)| line.starts_with(open))?;
+    let (_, tail) = line.rsplit_once(mark)?;
+    tail.split([';', ')']).next().map(str::trim)
+}
+
+/// Whether `text` names the tell `id` as a printed tell (`ui::mail_line`) ends.
+pub(crate) fn names_tell(text: &str, id: &str) -> bool {
+    TELL_FORMS
+        .iter()
+        .any(|(_, mark)| text.contains(&format!("{mark}{id})")))
+}
+
 /// The text typed into the agent. The `[agent-fleet …]` prefix marks it as machine-sent, never a human turn.
 pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, id: &str) -> String {
     format!(
@@ -1166,6 +1201,23 @@ mod tests {
             d,
             "[agent-fleet lead→impl] REVIEW task:p/7: please look (event 01ABC; ack: agent-fleet read)"
         );
+    }
+
+    #[test]
+    fn a_tells_line_is_read_in_the_old_and_the_new_form() {
+        for line in [
+            "[agent-fleet a→b] GO r#1: do (ack 9) (event 01ABC; ack: agent-fleet read)",
+            "[fleet a→b] GO r#1: do (event 9) (ack 01ABC)",
+        ] {
+            assert_eq!(doorbell_id(line), Some("01ABC"), "{line}");
+        }
+        // As `agent-fleet read` and `hook unread` print it: the id closes the line.
+        for line in ["x (event 01ABC)", "x (ack 01ABC)"] {
+            assert!(names_tell(line, "01ABC"), "{line}");
+            assert!(!names_tell(line, "01AB"), "{line}");
+        }
+        assert_eq!(doorbell_id("[fleet a→b] quoted (event 01ABC)"), None);
+        assert_eq!(doorbell_id("my own prompt (ack 01ABC)"), None);
     }
 
     /// A relayed tell to `coordinator`, as another agent writes it, timestamped `at`.

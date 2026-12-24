@@ -92,26 +92,31 @@ impl State {
     /// Whether `sp` is a reviewer spawn for `<repo>#<pr>`: one a host made (`review::serve`),
     /// its text naming `<repo>#<pr>`; or one a lead or root (by level) asked for with the
     /// `reviewer` profile in the PR's repo and its host answered ok, its text naming `#<pr>`
-    /// (#516).
-    fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64) -> bool {
+    /// (#516). With `at`, whether that was already proved then: its ok answer is timestamped no
+    /// later, and the lead or root that asked already held the role.
+    fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64, at: Option<DateTime<Utc>>) -> bool {
+        let answered = |at| sp.answered().is_some_and(|answered| answered <= at);
+        if !sp.result().is_some_and(|r| r.ok) || !at.is_none_or(answered) {
+            return false;
+        }
         let text = self.spawn_text(sp);
         if crate::state::made(sp) {
-            return sp.result().is_some_and(|r| r.ok)
-                && names_pr(&text, &Self::verdict_key(repo, pr));
+            return names_pr(&text, &Self::verdict_key(repo, pr));
         }
-        let names = names_pr(&text, &format!("#{pr}"));
         sp.request.profile == "reviewer"
-            && sp.result().is_some_and(|r| r.ok)
             && sp.request.repo.eq_ignore_ascii_case(repo)
-            && self.lead_or_root(&sp.by)
-            && names
+            && at.map_or_else(
+                || self.lead_or_root(&sp.by),
+                |at| self.lead_or_root_before(&sp.by, at),
+            )
+            && names_pr(&text, &format!("#{pr}"))
     }
 
     /// The newest reviewer spawn for `<repo>#<pr>` that made `agent` (`reviews_pr`).
     pub fn reviewer_of(&self, repo: &str, pr: u64, agent: &str) -> Option<&Spawn> {
         self.spawns
             .values()
-            .filter(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr))
+            .filter(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr, None))
             .max_by_key(|sp| sp.since)
     }
 
@@ -119,26 +124,6 @@ impl State {
     /// case-insensitive, so one written as `O/R#7` is the one `o/r#7` reads.
     pub fn verdict_key(repo: &str, pr: u64) -> String {
         format!("{}#{pr}", repo.to_ascii_lowercase())
-    }
-
-    /// Whether `sp` was already proved a reviewer spawn for `<repo>#<pr>` at `at`: its ok
-    /// answer is timestamped no later than that, and a legacy lead/root spawn's writer already
-    /// held the authorizing role then.
-    fn reviews_pr_before(&self, sp: &Spawn, repo: &str, pr: u64, at: DateTime<Utc>) -> bool {
-        let proved = sp.result().is_some_and(|r| r.ok)
-            && sp.answered().is_some_and(|answered| answered <= at);
-        if !proved {
-            return false;
-        }
-        let text = self.spawn_text(sp);
-        if crate::state::made(sp) {
-            return names_pr(&text, &Self::verdict_key(repo, pr));
-        }
-        let names = names_pr(&text, &format!("#{pr}"));
-        sp.request.profile == "reviewer"
-            && sp.request.repo.eq_ignore_ascii_case(repo)
-            && self.lead_or_root_before(&sp.by, at)
-            && names
     }
 
     /// The newest reviewer spawn for `<repo>#<pr>` at `sha` already proved at `at`.
@@ -153,7 +138,7 @@ impl State {
         self.spawns
             .values()
             .filter(|sp| {
-                self.reviews_pr_before(sp, repo, pr, at)
+                self.reviews_pr(sp, repo, pr, Some(at))
                     && self.spawn_text(sp).contains(sha8.as_str())
             })
             .max_by_key(|sp| sp.since)
@@ -167,7 +152,7 @@ impl State {
     fn made_reviewer_before(&self, repo: &str, pr: u64, agent: &str, at: DateTime<Utc>) -> bool {
         self.spawns
             .values()
-            .any(|sp| sp.request.agent == agent && self.reviews_pr_before(sp, repo, pr, at))
+            .any(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr, Some(at)))
     }
 
     /// What is missing from the proof that `writer`'s host-made reviewer spawn for
@@ -356,28 +341,27 @@ impl State {
         if d.verdict == crate::event::Verdict::Changes {
             return None;
         }
-        let implementer = self.implementer_of(&d.repo, d.pr);
-        let predecessor = self
-            .open_pr(&d.repo, d.pr)
-            .is_some_and(|open| open.implementer_predecessors.iter().any(|i| i == writer));
-        // The implementer check decides before rank or a reviewer spawn does: a lead who took
-        // the work over is not independent of it, and a spawn that names the implementer its own
-        // reviewer is a degenerate self-review. A handoff predecessor is still an implementer of
-        // the same work, never newly independent of it.
-        if implementer == Some(writer) || predecessor {
-            return Some(format!(
-                "{writer} is {}#{}'s implementer; the lead or the root may give the verdict",
-                d.repo, d.pr
-            ));
-        }
-        // #1265: a lead or root that sent the READY tell of a PR with no implementer wrote it, and
-        // whoever replaced it carries that work on. With no author known at all, rank proves no
-        // independence either: only the PR's reviewer, spawned or named, counts.
+        use crate::pr_lifecycle::Author;
         let open = self.open_pr(&d.repo, d.pr);
-        if open.is_some_and(|o| crate::pr_lifecycle::lead_author(o, writer)) {
-            let key = format!("{}#{}", d.repo, d.pr);
-            return Some(crate::pr_lifecycle::lead_author_refusal(&key, writer));
+        // An author is refused before rank or a reviewer spawn counts: a lead who took the work
+        // over is not independent of it, and a spawn that names the implementer its own reviewer
+        // is a degenerate self-review.
+        match open.and_then(|o| crate::pr_lifecycle::author(o, writer)) {
+            Some(Author::Implementer) => {
+                return Some(format!(
+                    "{writer} is {}#{}'s implementer; the lead or the root may give the verdict",
+                    d.repo, d.pr
+                ));
+            }
+            Some(Author::Lead) => {
+                let key = format!("{}#{}", d.repo, d.pr);
+                return Some(crate::pr_lifecycle::lead_author_refusal(&key, writer));
+            }
+            Some(Author::Ready) | None => {}
         }
+        let implementer = self.implementer_of(&d.repo, d.pr);
+        // With no author known at all, rank proves no independence either (#1265): only the PR's
+        // reviewer, spawned or named, counts.
         let author_known =
             implementer.is_some() || open.is_some_and(|o| !o.lead_authors.is_empty());
         if author_known && self.lead_or_root_before(writer, at) {

@@ -66,7 +66,6 @@ fn tail(transcript: &Path, offset: u64) -> String {
 
 /// What `tail`, the transcript after the hook printed tell `id`, says of it.
 fn fate_in(tail: &str, id: &str) -> Fate {
-    let mark = format!("(event {id})");
     let mut went_on = false;
     for line in tail.lines() {
         // Tool results can be long: parse only the two kinds that count.
@@ -78,7 +77,7 @@ fn fate_in(tail: &str, id: &str) -> Fate {
         };
         let added = &v["attachment"];
         if added["type"] == "hook_additional_context" {
-            let has = |c: &Value| c.as_str().is_some_and(|t| t.contains(&mark));
+            let has = |c: &Value| c.as_str().is_some_and(|t| crate::host::names_tell(t, id));
             let content = &added["content"];
             if has(content) || content.as_array().is_some_and(|a| a.iter().any(has)) {
                 return Fate::Shown;
@@ -198,6 +197,11 @@ pub(crate) mod tests {
             ("the hook ran", ran(tell), Fate::Waiting),
             ("a tool result that names it", result.into(), Fate::Waiting),
             ("shown", ran(tell) + &context(tell), Fate::Shown),
+            (
+                "shown in the shorter form",
+                context("2026 [fleet a→b] GO r#1: do it (ack 01A)"),
+                Fate::Shown,
+            ),
             (
                 "shown, then a turn",
                 context(tell) + &assistant("ok"),

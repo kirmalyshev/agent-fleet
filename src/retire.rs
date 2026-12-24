@@ -917,6 +917,8 @@ pub async fn run_hook(
             (cmd, "`git worktree remove` (no `retire` hook)".to_string())
         }
     };
+    // The retire's proofs have run: the fleet's own lock is no refusal (#1544).
+    let _lock = crate::treelock::lift(Path::new(wt));
     let fd = held.0.as_raw_fd();
     cmd.current_dir(checkout).env(LOCK_FD_ENV, fd.to_string());
     // SAFETY: only fcntl runs between fork and exec, which is async-signal-safe.
@@ -1272,6 +1274,7 @@ async fn take_extra(
     let p = x.to_string_lossy();
     // Its own repository's: the tree may be a second clone's.
     let main = main_of(x).unwrap_or_else(|| plan.checkout.to_path_buf());
+    let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
     let _ = git(&main, &["worktree", "prune"]);
@@ -1510,7 +1513,7 @@ fn removal_refuses(wt: &str, reviewer: bool) -> Option<String> {
             "locked",
         ],
     );
-    if locked.is_some_and(|l| Path::new(l.trim()).exists()) {
+    if locked.is_some_and(|l| Path::new(l.trim()).exists()) && !crate::treelock::ours(tree) {
         return Some(format!("{wt} is a locked worktree (`git worktree unlock`)"));
     }
     if let Err(why) = repos_pushed(tree, reviewer) {
@@ -3812,13 +3815,11 @@ async fn try_path(
     // pane can start anywhere, while the rule is that the fleet cannot remove a tree it
     // cannot prove it made. On a worktree nobody spawned — the user's own — a retire would
     // still stop his reparented dev servers: refuse before any check that could clear the way.
-    let spawned = h.state.spawns.values().any(|s| {
-        s.request.worktree.is_none()
-            && !s.request.in_place
-            && s.result()
-                .and_then(|r| r.worktree.as_deref())
-                .is_some_and(|w| crate::scan::real(w) == wt)
-    });
+    let spawned = h
+        .state
+        .spawns
+        .values()
+        .any(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt));
     if !spawned
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
         && att.record.is_none()
@@ -6203,8 +6204,9 @@ profile = "p"
             std::thread::sleep(Duration::from_millis(300));
             c
         };
-        // Nothing here leaves the tree: the retire waits the whole bound.
-        SHORT_LINGER.set(Some(Duration::from_secs(2)));
+        // Nothing here leaves the tree: the retire waits the whole bound, and no machine is too
+        // slow for a shorter one.
+        SHORT_LINGER.set(Some(Duration::from_millis(200)));
         for (d, closed, pid) in [
             over_a_second_pane(standing_in, "$ git push", true).await,
             over_a_second_pane(standing_in, "$ ", false).await,
@@ -8852,6 +8854,20 @@ profile = "p"
         Plan {
             script: None,
             ..f.plan()
+        }
+    }
+
+    /// #1544: the fleet's own lock is no refusal of its retire, by hook or by git.
+    #[tokio::test]
+    async fn a_retire_lifts_the_fleets_own_lock() {
+        for hook in [true, false] {
+            let f = fx();
+            let reason = crate::treelock::reason("agent:h/s/a");
+            sh(&f.co, &["worktree", "lock", "--reason", &reason, f.wt()]);
+            assert_eq!(removal_refuses(f.wt(), false), None);
+            let plan = if hook { f.plan() } else { no_hook(&f) };
+            let (out, _) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+            assert!(!f.wt.exists(), "{hook}: {out:?}");
         }
     }
 

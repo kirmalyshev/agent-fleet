@@ -20,11 +20,7 @@ fn claims_on(state: &State, host: &str, t: &str, marked: Option<&str>) -> Vec<(S
         .iter()
         .filter(|(_, s)| s.result().is_none() && s.request.host == host)
         .filter(|(_, s)| {
-            s.request
-                .worktree
-                .as_deref()
-                .is_some_and(|w| inside_tree(w, &real_t))
-                || marked == Some(s.request.agent.as_str())
+            s.trees().any(|w| inside_tree(w, &real_t)) || marked == Some(s.request.agent.as_str())
         })
         .map(|(id, s)| (id.clone(), s.request.agent.clone()))
         .collect()
@@ -99,15 +95,7 @@ fn came_alive(
             .spawns
             .values()
             .filter(|s| s.request.host == host)
-            .filter(|s| {
-                [
-                    s.request.worktree.as_deref(),
-                    s.result().and_then(|r| r.worktree.as_deref()),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|w| inside_tree(w, &real_t))
-            })
+            .filter(|s| s.trees().any(|w| inside_tree(w, &real_t)))
             .any(|s| up(&s.request.agent) || live_claim(state, &s.request.agent, now))
 }
 
@@ -196,55 +184,30 @@ pub(super) fn spawn_claims(
 ) -> (HashMap<String, Vec<String>>, HashSet<String>) {
     let mut owners: HashMap<String, Vec<String>> = HashMap::new();
     let mut claimed: HashSet<String> = HashSet::new();
-    for s in state.spawns.values() {
-        if s.request.host != host {
-            continue; // another host's spawn claims trees on its own machine
-        }
-        match s.result() {
+    // The agents of the spawns that hold a tree. A fresh spawn's tree is not in its request:
+    // the marker it leaves there names the agent before the answer lands.
+    let mut pending: HashSet<&str> = HashSet::new();
+    // Another host's spawn claims trees on its own machine.
+    for s in state.spawns.values().filter(|s| s.request.host == host) {
+        let agent = s.request.agent.as_str();
+        let up = up.contains(agent);
+        // An adopted agent's tree is a person's (#1382): the fleet did not make it, so once
+        // the agent is gone the record proves nothing about what runs there.
+        let landed = s.landed().filter(|_| !s.adopted || up).map(scan::real);
+        // Unanswered, or answered while its agent still boots: claimed, never a grave. A failed
+        // spawn keeps no claim: its tree's uncommitted work is for a retire's --decide, not for
+        // holding the ground hostage.
+        let waits = s.result().is_none();
+        if s.stands() && (waits || !up) && live_claim(state, agent, now) {
+            pending.insert(agent);
             // Unanswered: a handoff's request names the tree it lands in.
-            None => {
-                if let Some(w) = s.request.worktree.as_deref()
-                    && live_claim(state, &s.request.agent, now)
-                {
-                    claimed.insert(crate::scan::real(w));
-                }
-            }
-            // An adopted agent's tree is a person's (#1382): the fleet did not make it, so once
-            // the agent is gone the record proves nothing about what runs there.
-            Some(r) if r.ok && (!s.adopted || up.contains(&s.request.agent)) => {
-                if let Some(w) = r.worktree.as_deref() {
-                    owners
-                        .entry(crate::scan::real(w))
-                        .or_default()
-                        .push(s.request.agent.clone());
-                    // The result landed but the agent is not up yet — a tree its agent
-                    // is still booting into is claimed, never a grave.
-                    if !up.contains(&s.request.agent) && live_claim(state, &s.request.agent, now) {
-                        claimed.insert(crate::scan::real(w));
-                    }
-                }
-            }
-            // Nor does a failed spawn keep a claim — its tree's uncommitted work is for a
-            // retire's --decide, not for holding the ground hostage.
-            Some(_) => {}
+            let asked = s.request.worktree.as_deref().map(scan::real);
+            claimed.extend(if waits { asked } else { landed.clone() });
+        }
+        if let Some(w) = landed {
+            owners.entry(w).or_default().push(agent.to_string());
         }
     }
-    // A fresh spawn's worktree is not in its request — the spawn marks the tree before
-    // the answer lands and the marker names the agent, so a marked tree a landing spawn
-    // owns is claimed the same: unanswered, or answered while the agent is not up.
-    let pending: HashSet<&str> = state
-        .spawns
-        .values()
-        .filter(|s| {
-            s.request.host == host
-                && match s.result() {
-                    None => true,
-                    Some(r) => r.ok && !up.contains(&s.request.agent),
-                }
-                && live_claim(state, &s.request.agent, now)
-        })
-        .map(|s| s.request.agent.as_str())
-        .collect();
     if !pending.is_empty() {
         for (path, linked) in all {
             if *linked
@@ -256,6 +219,28 @@ pub(super) fn spawn_claims(
         }
     }
     (owners, claimed)
+}
+
+/// The trees a sweep may remove by `host`'s spawn records: each with whether the fleet made it,
+/// and the agents whose death must be proved, one still in flight too. Narrower than
+/// `tree::owners`: an in-place spawn's checkout is a person's, and a failed answer's tree is
+/// left to its marker.
+fn spawned_trees(state: &State, host: &str) -> BTreeMap<String, (bool, Vec<String>)> {
+    let mut trees: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+    for s in state.spawns.values() {
+        if s.request.host != host || s.request.in_place {
+            continue;
+        }
+        for w in s.request.worktree.as_deref().into_iter().chain(s.landed()) {
+            let (made, agents) = trees.entry(scan::real(w)).or_default();
+            // `retire_target`'s rule: only a spawn that pinned no path made the tree.
+            *made |= s.fleet_made().is_some();
+            if !agents.contains(&s.request.agent) {
+                agents.push(s.request.agent.clone());
+            }
+        }
+    }
+    trees
 }
 
 /// The ownership state of each tree the fleet's spawn records or markers name on `host`: what
@@ -1535,34 +1520,7 @@ impl Host {
                 .clone()
         });
         let state = Arc::new(state);
-        // The agents a spawn record ties to each tree on this host: `true` marks an answered
-        // spawn's tree (the fleet made it); an in-flight request still claims the path and
-        // its agent's death must be proved too.
-        let mut owned: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
-        for s in state.spawns.values() {
-            if s.request.host != self.cfg.host || s.request.in_place {
-                continue;
-            }
-            for (w, made_it) in [
-                (s.request.worktree.as_deref(), false),
-                (
-                    s.result()
-                        .filter(|r| r.ok)
-                        .and_then(|r| r.worktree.as_deref()),
-                    // `retire_target`'s rule: only a spawn that pinned no path made the tree.
-                    s.request.worktree.is_none(),
-                ),
-            ]
-            .into_iter()
-            .filter_map(|(w, m)| w.map(|w| (w, m)))
-            {
-                let e = owned.entry(scan::real(w)).or_default();
-                e.0 |= made_it;
-                if !e.1.contains(&s.request.agent) {
-                    e.1.push(s.request.agent.clone());
-                }
-            }
-        }
+        let owned = spawned_trees(&state, &self.cfg.host);
         let mut cx = self.dead_scan(&state).await;
         let now = cx.now;
         let lost: Vec<&crate::state::Spawn> = state
@@ -1690,15 +1648,7 @@ impl Host {
                 .values()
                 .filter(|s| {
                     os.contains(&s.request.agent)
-                        && (s
-                            .request
-                            .worktree
-                            .as_deref()
-                            .is_some_and(|w| scan::real(w) == t)
-                            || s.result()
-                                .and_then(|r| r.worktree.as_deref())
-                                .is_some_and(|w| scan::real(w) == t)
-                            || s.lost_tree(&branch))
+                        && (s.trees().any(|w| scan::real(w) == t) || s.lost_tree(&branch))
                 })
                 // A failed spawn's tree may have landed any time after the request.
                 .map(|s| {

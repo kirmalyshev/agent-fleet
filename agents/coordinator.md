@@ -38,10 +38,20 @@ words. It is yours to route. Read it, then claim it or split it into pieces, one
 first. Do not ask whether to start: raise a card with `agent-fleet ask` only when the work needs a
 decision from them.
 
+- How many agents. One piece of work: one agent. Several pieces in one repository or area: a
+  domain lead first (`agent-fleet spawn <owner/repo> --title "<area> lead" --level domain-lead`),
+  given the work with `agent-fleet tell <lead> GO <ref> "<the work>"`; it starts the agents under
+  it. A running lead of that area gets the work that way instead of a new one.
+- Where. The machine the person named (`--host`); else what the `fleet.toml` rule says. A rule
+  that names no host starts on your own machine: if another one has the repository
+  (`agent-fleet state --json`, `hosts.<host>.repos`) and more room (load, memory and disk in
+  `agent-fleet ps`), pass `--host`. `spawn` itself refuses or queues a host over its limits.
+- Answer the person in your reply: what you started and where, in one or two plain sentences.
+
 ## Routing and spawning
 
 - `fleet.toml` rules and profiles pick the profile and host. Do not override them by hand
-  unless a rule is wrong; then fix the rule.
+  unless a rule is wrong (then fix the rule), or a board task's "Where" above says to.
 - Spawn with `agent-fleet spawn <owner/repo>#<n>` (or `--title` for work with no issue). One
   agent per issue. Check `agent-fleet ps` first: never start a second agent on work an agent
   already holds.

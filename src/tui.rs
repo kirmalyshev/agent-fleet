@@ -1331,6 +1331,7 @@ pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
     else {
         return Ok(());
     };
+    let _lock = crate::treelock::lift(Path::new(path));
     let out = match hook {
         Some(h) => {
             tokio::process::Command::new(h)

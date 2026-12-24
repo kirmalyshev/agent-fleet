@@ -75,6 +75,10 @@ fn session_of(info: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// What `HostStats.recent` says of a failed `agent.get` and a failed `agent.rename`.
+const PANE_UNREAD: &str = "herdr did not describe this pane.";
+const NOT_RENAMED: &str = "herdr did not rename the agent in this pane.";
+
 impl Host {
     /// Records the agent in `pane` and publishes `agent.up`. Returns the generation to watch.
     pub(crate) async fn agent_up(&self, pane: &str, info: &Value) -> u64 {
@@ -155,9 +159,13 @@ impl Host {
             // Timed: this runs under the one pane write permit.
             let call = herdr_call(&self.cfg.mux, "agent.rename", params);
             let renamed = tokio::time::timeout(Duration::from_secs(10), call).await;
-            if let Err(e) = renamed.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer"))) {
-                bump(&self.n.herdr_errors);
-                eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
+            let command = format!("agent.rename {pane}");
+            match renamed.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer"))) {
+                Ok(_) => self.recovered(Counted::Herdr, &command),
+                Err(e) => {
+                    self.failed(Counted::Herdr, command, NOT_RENAMED);
+                    eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
+                }
             }
         }
         self.note_session(&agent, pane, info, asked);
@@ -527,10 +535,14 @@ impl Host {
 
     /// `agent-fleet adopt` renamed `pane` in herdr: register its agent under the new name.
     pub(crate) async fn adopt(self: &Arc<Self>, pane: &str) {
+        let command = format!("agent.get {pane}");
         match herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await {
-            Ok(info) => self.adopted(pane, &info["agent"]).await,
+            Ok(info) => {
+                self.recovered(Counted::Herdr, &command);
+                self.adopted(pane, &info["agent"]).await
+            }
             Err(e) => {
-                bump(&self.n.herdr_errors);
+                self.failed(Counted::Herdr, command, PANE_UNREAD);
                 eprintln!("agent-fleet host: adopt {pane}: {e:#}");
             }
         }
@@ -663,9 +675,12 @@ impl Host {
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
                 {
-                    Ok(_) => l.name = Some(name.to_string()),
+                    Ok(_) => {
+                        self.recovered(Counted::Herdr, &format!("agent.rename {pane}"));
+                        l.name = Some(name.to_string());
+                    }
                     Err(e) => {
-                        bump(&self.n.herdr_errors);
+                        self.failed(Counted::Herdr, format!("agent.rename {pane}"), NOT_RENAMED);
                         eprintln!("agent-fleet host: rename {pane} to {name} (retried): {e:#}");
                         failed.insert(pane.clone(), Instant::now());
                     }
@@ -992,7 +1007,8 @@ impl Host {
                 match host.watch(&pane, epoch).await {
                     Ok(()) => return,
                     Err(why) => {
-                        bump(&host.n.herdr_errors);
+                        let what = "The watch on this pane's status was lost. It is started again.";
+                        host.failed(Counted::Herdr, format!("events.subscribe {pane}"), what);
                         eprintln!("agent-fleet host: watch {pane}: {why:#}; again in {wait:?}");
                         tokio::time::sleep(wait).await;
                         wait = backoff(wait);
@@ -1008,6 +1024,7 @@ impl Host {
         let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
         let info = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await?;
+        self.recovered(Counted::Herdr, &format!("events.subscribe {pane}"));
         if running_agent(&info).is_none() && !self.restart_holds(pane) {
             self.agent_down_of(pane, Some(epoch), "agent left the pane")
                 .await;
@@ -1144,7 +1161,8 @@ impl Host {
         loop {
             let started = Instant::now();
             if let Err(err) = self.presence_once().await {
-                bump(&self.n.herdr_errors);
+                let what = "The watch on herdr's panes stopped. It is started again.";
+                self.failed(Counted::Herdr, "presence", what);
                 eprintln!("agent-fleet host: presence: {err:#}; again in {wait:?}");
             }
             if started.elapsed() > Duration::from_secs(60) {
@@ -1171,6 +1189,7 @@ impl Host {
         for (pane, epoch) in self.inventory().await? {
             self.watch_pane(pane, epoch);
         }
+        self.recovered(Counted::Herdr, "presence");
         // Pushed events wake the loop; the slow re-read below reconciles what none announced
         // (a rename, an agent leaving its pane), as Orca's and tmux's polls always did.
         let mut slow = tokio::time::interval_at(tokio::time::Instant::now() + SLOW, SLOW);
@@ -1187,10 +1206,14 @@ impl Host {
                             .collect()
                     };
                     let read = match self.inventory_keeping(true).await {
-                        Ok(r) => r,
+                        Ok(r) => {
+                            self.recovered(Counted::Herdr, "pane re-read");
+                            r
+                        }
                         // One failed re-read skips a tick; the subscription stays.
                         Err(e) => {
-                            bump(&self.n.herdr_errors);
+                            let what = "The regular re-read of herdr's panes failed. It is tried again.";
+                            self.failed(Counted::Herdr, "pane re-read", what);
                             eprintln!("agent-fleet host: slow re-read: {e:#}; next tick");
                             continue;
                         }
@@ -1213,7 +1236,12 @@ impl Host {
             match ev["event"].as_str().unwrap_or_default() {
                 "pane_agent_detected" => {
                     let target = json!({ "target": pane });
-                    match herdr_call(&self.cfg.mux, "agent.get", target).await {
+                    let command = format!("agent.get {pane}");
+                    let got = herdr_call(&self.cfg.mux, "agent.get", target).await;
+                    if got.is_ok() {
+                        self.recovered(Counted::Herdr, &command);
+                    }
+                    match got {
                         // Gone again before the read: nothing to bring up.
                         Ok(info) if running_agent(&info).is_none() => {}
                         Ok(info) => {
@@ -1221,7 +1249,7 @@ impl Host {
                             self.watch_pane(pane, epoch);
                         }
                         Err(err) => {
-                            bump(&self.n.herdr_errors);
+                            self.failed(Counted::Herdr, command, PANE_UNREAD);
                             eprintln!("agent-fleet host: agent in {pane}: {err}");
                         }
                     }
