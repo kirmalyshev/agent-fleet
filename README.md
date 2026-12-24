@@ -51,6 +51,8 @@ Paste the text from [Start with the fleet](docs/START.md) into Claude Code, Code
 program. The same page has a table of what works with which program, and
 [the steps](docs/START.md#steps-for-the-agent) one by one, if you want to do them yourself.
 
+Does a fleet already run, here or on a server? [Use it from Cursor or any other program](docs/USE.md).
+
 It needs Linux or macOS, Rust, [herdr](https://herdr.dev), git, a signed-in
 [gh](https://cli.github.com) and lsof. The **hub** keeps the fleet's log, and a **host** on each
 machine watches that machine's agents.

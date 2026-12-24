@@ -1205,7 +1205,7 @@ pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
     tail.split([';', ')']).next().map(str::trim)
 }
 
-/// Whether `text` names the tell `id` as a printed tell (`ui::mail_line`) ends.
+/// Whether `text` names the tell `id` as a printed tell (`tell::mail_line`) ends.
 pub(crate) fn names_tell(text: &str, id: &str) -> bool {
     TELL_FORMS
         .iter()

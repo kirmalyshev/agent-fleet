@@ -87,6 +87,12 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
                 prompt,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
             )?;
+            if program == "cursor"
+                && let Some(why) =
+                    std::env::var_os("PATH").and_then(|p| setup::cursor_is_grok_now(&p))
+            {
+                bail!("coordinator cursor: {why}");
+            }
             if setup::registered(&dir)?.is_empty() {
                 eprintln!(
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"

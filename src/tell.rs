@@ -402,6 +402,19 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
     })
 }
 
+/// One tell as `agent-fleet read` prints it: its original sender and time, never the reader's.
+pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
+    format!(
+        "{}  [fleet {}→{}] {} {}: {} (ack {id})",
+        m.since.format("%Y-%m-%d %H:%M:%SZ"),
+        crate::agent_id::short(&m.from),
+        crate::agent_id::short(&m.to),
+        m.kind,
+        m.reference,
+        m.text
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

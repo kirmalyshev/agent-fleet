@@ -1463,7 +1463,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             });
             // One spawn per pass: a hung `spawn` must not hold the host's loop for long.
             let seats = free.min(1);
-            match crate::update::this_exe() {
+            match crate::cmdline::this_exe() {
                 Ok(exe) => {
                     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
                     queue(s, q, seats, &dir, seen, &Bins { exe, gh }, now).await;
