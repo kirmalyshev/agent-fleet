@@ -192,10 +192,6 @@ fn marker_of(own: &Ownership, path: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-/// Past `SPAWN_KEPT`, how much older a marker must be before the state's silence about its agent
-/// means anything.
-pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
-
 /// Why the marker of `agent`, which this fleet's state does not know, still keeps the tree at
 /// `path`; `None` once the agent is proven gone: the marker is older than the state remembers a
 /// spawn, and no instance on this machine knows the agent (an up agent is never forgotten).
@@ -205,7 +201,7 @@ fn marker_holds(own: &Ownership, path: &str, agent: &str) -> Option<String> {
         .and_then(|d| std::fs::metadata(d.join(crate::scan::SPAWN_MARK)).ok())
         .and_then(|m| m.modified().ok());
     let age = written.map(|t| chrono::Utc::now() - chrono::DateTime::<chrono::Utc>::from(t));
-    if age.is_none_or(|age| age <= crate::state::SPAWN_KEPT + MARK_MARGIN) {
+    if age.is_none_or(|age| age <= crate::state::SPAWN_KEPT + crate::state::MARK_MARGIN) {
         return Some(format!(
             "marked for {name}, which the fleet state does not know, too recently to be gone"
         ));

@@ -3,7 +3,6 @@ chores spawn
 devin spawn
 doctor setup
 doctor ui
-doctor watch
 event handoff
 event state
 fleet_config idle
@@ -28,13 +27,11 @@ idle setup
 idle spawn
 idle stuck
 job merge
-job update
 kill mux
 kill scan
 merge red_main
 merge spawn
 merge update
-mux rotate
 mux spawn
 mux stuck
 orphanpr watch
@@ -47,19 +44,15 @@ retire worktree
 review spawn
 rotate stuck
 setup spawn
-signal ui
 slow spawn
 spawn standing
-spawn state
 spawn stuck
 spawn sweep
 spawn transcripts
-spawn watch
 spawn worktree
 state tell
 sweep treelock
 sweep worktree
-treelock worktree
 tui worktree
 update watch
 
