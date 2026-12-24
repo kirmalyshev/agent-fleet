@@ -46,6 +46,21 @@ work, and change the `args` if you do not want that.
 
 You need a Mac or a Linux machine that stays on while the agents work, and a GitHub account.
 
+**A second machine?** When the fleet runs and you want agents on one more machine, paste this
+into a program on the **new** machine. Put in your repository, and how you reach the machine where
+the hub runs:
+
+```text
+Add this machine to my fleet, for my GitHub repository OWNER/NAME.
+The hub runs on another machine, which I reach with ssh as USER@HOST.
+Read https://raw.githubusercontent.com/kirmalyshev/agent-fleet/main/docs/START.md
+and do the part "Steps for the agent: a second machine", in order. Ask me first where it says to ask.
+At the end, tell me what still waits for me.
+```
+
+It needs your yes to install, to restart the hub once and to make services, and you sign in to the
+agent program there yourself.
+
 ## 2. What works with your program
 
 "Not tried" means that nobody has tried it yet, not that it fails. The name in brackets is the one
@@ -58,11 +73,11 @@ You need a Mac or a Linux machine that stays on while the agents work, and a Git
 | Devin (`devin`) | not tried | yes | by `spawn`, not tried | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
 | Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | no | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
-| Cursor (`cursor`) | not tried | open, see below | open, see below | not seen to work | no |
+| Cursor (`cursor`) | not tried | yes by the code, no full live run | yes by the code, no full live run | not seen to work | no |
 | Gemini CLI | not tried | no | no | no | no |
 | Copilot | not tried | no | no | no | no |
 | OpenCode | not tried | no | no | no | no |
-| Grok | not tried | open, see Cursor | open, see Cursor | no | no |
+| Grok Build | not tried | no, refused for now | no | not proven | no |
 | Amp | not tried | no | no | no | no |
 | Any other | not tried | no | no | no | no |
 
@@ -74,9 +89,11 @@ You need a Mac or a Linux machine that stays on while the agents work, and a Git
 - **Kill guard**: a hook that stops an agent from killing processes that are not its own. Without
   it, only the agent's instructions say so.
 - **Usage limits**: the fleet sees that the program's account is used up and can move the work.
-- **Cursor**: its terminal program is now called Grok Build, and an update replaces `cursor-agent`
-  with `grok`. The fleet looks for `cursor-agent`. Whether it will take the old one, the new one
-  or both is not decided. See [Cursor agents](GUIDE.md#cursor-agents).
+- **Cursor and Grok Build**: the `cursor` profile starts `cursor-agent`. Cursor renamed that
+  program to Grok Build, and an update puts Grok Build in its place. A `cursor` spawn then
+  refuses. A `grok` profile is refused until a live run has proven its guard
+  ([#1693](https://github.com/kirmalyshev/agent-fleet/issues/1693)). See
+  [Cursor agents](GUIDE.md#cursor-agents).
 
 Your program has a "no" under worker? Read [Any other program](#any-other-program).
 
@@ -86,6 +103,7 @@ Your program has a "no" under worker? Read [Any other program](#any-other-progra
 - **A server, and an editor on your laptop.** Paste the text into a program that runs on the
   server: in a terminal over ssh, or in the editor's Remote SSH window. Then open the board as in
   [The hub on your own server](../README.md#the-hub-on-your-own-server).
+- **One more machine for agents.** The second text in [part 1](#1-copy-this).
 - **Your program does not run in herdr or tmux.** That is fine for the setup. The fleet starts its
   own agents in herdr. It lists your own session as running outside the fleet and cannot message it.
 - **Two programs side by side.** `agent-fleet init` writes a profile for each one it finds, and the
@@ -260,6 +278,221 @@ This prints the address without the token. Tell the person:
 If this machine is a server they reach over ssh, give them the steps in
 [The hub on your own server](../README.md#the-hub-on-your-own-server). They run them, not you.
 
+## Steps for the agent: a second machine
+
+A fleet runs: its hub is on the **first machine**. You are on the **new machine**, and you add a
+host here. There is still one hub. Do the steps in order and do each check.
+[When a check fails](#when-a-check-fails) has the common cases.
+
+The rules of [Steps for the agent](#steps-for-the-agent) hold here too: what to ask first, what to
+leave to the person and what never to do. Also:
+
+- ask before you restart the hub;
+- the token goes from machine to machine only as a file. Never print it, never put it in a chat or
+  in a command line.
+
+In the commands, `USER@HOST` is the first machine, `NAME` is what `hostname` prints **here**, and
+`SESSION` is the herdr session of the first machine's host.
+
+### A. Look at both machines
+
+Here, run the commands of [step 1](#step-1-look-at-what-is-there) and `hostname`. On the first
+machine:
+
+```sh
+ssh -o BatchMode=yes USER@HOST '~/.cargo/bin/agent-fleet --version; ~/.cargo/bin/agent-fleet ps; ~/.local/bin/herdr session list || herdr session list'
+```
+
+- `ssh` asks for a password or fails: ask the person to set up a key login. Can this machine not
+  reach the first one at all (it sits behind a home router)? Then the first machine must reach
+  this one: see **the other way round** in step C. The person then runs on the first machine what
+  this page runs there with `ssh`.
+- `agent-fleet ps` **here** already answers, or there is a `token` or `hub` file in the data
+  directory: this machine is in a fleet already, or runs its own. Stop and ask.
+- `NAME` is already under `HOSTS` on the first machine: stop and ask. Two hosts must not share a
+  name.
+- `SESSION` is the `--session` of the first host's command or service; without one, the session
+  that `herdr session list` shows as running, usually `default`. A spawn carries this name, and a
+  host that serves another one never answers it.
+
+The data directory is `~/.local/share/agent-fleet`, and on a Mac
+`~/Library/Application Support/agent-fleet`. This page writes the Linux one: on a Mac, put the
+other in its place, in quotes. All of this is for the default instance.
+
+### B. Install
+
+Do [step 2](#step-2-install) here. `init` writes this machine's own `fleet.toml`, with the
+programs found here. If `agent-fleet --version` differs much from the first machine's, tell the
+person. Do not start a hub here.
+
+### C. Reach the hub
+
+The hub listens on loopback and speaks plain HTTP. Keep it so, and take an SSH tunnel. If
+`SESSION` is not `default`, start herdr here as `nohup herdr --session SESSION server > /dev/null
+2>&1 &`, and give every `herdr` command `--session SESSION`. If it is `default`, start it as in
+[step 3](#step-3-start-the-hub-and-the-host).
+
+```sh
+herdr workspace create --label fleet --no-focus
+herdr pane run <pane> "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:7710:127.0.0.1:7710 USER@HOST"
+```
+
+The last `7710` is the hub's port on the first machine. If port 7710 is taken **here**, use
+another first number, such as 7711, and tell the commands here where the hub is:
+
+```sh
+mkdir -p ~/.local/share/agent-fleet
+echo http://127.0.0.1:7711 > ~/.local/share/agent-fleet/hub
+```
+
+**The other way round**, when only the first machine can reach this one. The person runs on the
+first machine, and leaves it running:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R 127.0.0.1:7710:127.0.0.1:7710 you@NEW-MACHINE
+```
+
+**A private network** instead of a tunnel, only if the person has one that encrypts (such as
+WireGuard) and wants it. The hub then gets a second address, and here the `hub` file holds that
+address as `http://192.0.2.10:7710` (`192.0.2.10` stands for the first machine's private address).
+On the first machine the hub runs like this; it refuses `0.0.0.0`:
+
+```sh
+agent-fleet hub --listen 127.0.0.1:7710 --listen 192.0.2.10:7710
+```
+
+### D. Give this host a token of its own
+
+A `host:NAME` token may post only as this host and its agents. Tell the person that this needs a
+short restart of the hub, and wait for their yes. Then, from here:
+
+```sh
+mkdir -p ~/.local/share/agent-fleet
+ssh USER@HOST "~/.cargo/bin/agent-fleet mint-token host:NAME --out agent-fleet-NAME.token"
+(umask 077; scp USER@HOST:agent-fleet-NAME.token ~/.local/share/agent-fleet/token)
+ssh USER@HOST "rm agent-fleet-NAME.token"
+ls -l ~/.local/share/agent-fleet/token
+```
+
+The last line must show `-rw-------`. **The other way round**, the person runs on the first machine:
+
+```sh
+agent-fleet mint-token host:NAME --out NAME.token
+ssh you@NEW-MACHINE 'umask 077; mkdir -p ~/.local/share/agent-fleet'
+scp NAME.token you@NEW-MACHINE:.local/share/agent-fleet/token && rm NAME.token
+```
+
+The hub reads new tokens only when it starts. Restart it the way it runs on the first machine:
+
+- as a service: `ssh USER@HOST 'systemctl --user restart agent-fleet-hub'`, or on a Mac
+  `launchctl kickstart -k gui/$(id -u)/agent-fleet.hub` in a shell there;
+- in a pane: ask the person to press Ctrl-C in the hub's pane and to run the same command again.
+
+Agents keep working meanwhile. Check, here: `agent-fleet ps` lists the fleet's `HOSTS`.
+
+### E. Start the host
+
+```sh
+herdr pane split <pane> --direction right --no-focus
+herdr pane run <second pane> "agent-fleet host"
+agent-fleet ps
+```
+
+`<pane>` is the tunnel's pane; if the tunnel runs on the first machine, make a workspace here as in
+step C. `agent-fleet ps` must list `NAME` under `HOSTS`; give it a minute. If `SESSION` is not `default`,
+the command is `agent-fleet host --session SESSION`.
+
+**As services**, only after the person's yes. Stop the two panes first (Ctrl-C in them: you started
+them). Take the host's file from [Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services),
+with `SESSION` and its socket from `herdr session list`, and leave the hub's file out, with the
+`After=` line. The tunnel needs one too, on the machine that opens it (the other way round: with
+its `-R` part and `you@NEW-MACHINE`). On a Mac, use the launchd file from the same part of the
+guide, with `/usr/bin/ssh` and these arguments. On Linux,
+`~/.config/systemd/user/agent-fleet-tunnel.service`:
+
+```ini
+[Unit]
+Description=agent-fleet tunnel to the hub
+
+[Service]
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:7710:127.0.0.1:7710 USER@HOST
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now agent-fleet-tunnel agent-fleet-host
+loginctl enable-linger "$USER"     # keeps them running when logged out; may ask for sudo: ask first
+```
+
+A service has no password to type: the key login must work without a prompt. herdr's server must
+run too after a restart of this machine.
+
+### F. Connect the repository
+
+Do [step 4](#step-4-connect-the-repository) here. A host runs spawns only in the checkouts
+connected on its own machine.
+
+### G. The person signs in
+
+Ask them to do this themselves, on this machine:
+
+1. `gh auth login`, if `gh auth status` fails. Their agents must be able to push.
+2. In the checkout, start the agent program once (`claude`, `codex`, `devin` or `agy`), sign in,
+   and answer its first questions. In Claude Code, that includes **Yes, I trust this folder and its
+   repository**. Then leave the program.
+
+The fleet never signs in and never answers these questions.
+
+### H. One spawn as the check
+
+From the checkout on this machine. `--profile` is a name from this machine's `fleet.toml`:
+`sonnet` (Claude Code), `codex`, `devin` or `agy`.
+
+```sh
+cd <checkout>
+brief=$(mktemp)
+echo 'Run hostname, say which machine you are on, then stop. Change nothing and open no pull request.' > "$brief"
+HERDR_SESSION=SESSION agent-fleet spawn OWNER/NAME --title "Check NAME" --name check-second --host NAME --profile sonnet --brief "$brief" --as agent:NAME/SESSION/me
+```
+
+The command waits for the host's answer, up to 10 minutes. `agent-fleet ps` must then show
+`check-second` on `NAME`, and its pane the answer (`herdr pane list`, then `herdr pane read <pane>`). Then remove it:
+
+```sh
+agent-fleet retire check-second --as agent:NAME/SESSION/me
+rm "$brief"
+git branch -d check-second     # only if the branch is still there
+```
+
+Tell the person what still waits for them, which services or panes you started here and on the
+first machine, and that workers run without asking (`fleet.toml`).
+
+### When a check fails
+
+| What you see | What to do |
+|---|---|
+| `error sending request` or `hub unreachable` | The hub is not reached. Is the tunnel running (`herdr pane read`), is the hub up on the first machine, and does the port in the `hub` file match the tunnel's? |
+| From `ssh`: `Could not request local forwarding` or `remote port forwarding failed` | The port is taken on the near or the far end, often by an older tunnel. Take another port and write the `hub` file. Do not stop a program you did not start. |
+| `401 Unauthorized: missing or wrong bearer token` | The hub was not restarted after `mint-token`, or the `token` file here is not the copy. Check its size and rights with `ls -l`, never print it. To mint again, first delete the line that starts `host:NAME` from `hub-tokens` in the hub's data directory. |
+| `read token …: No such file` | The copy did not arrive: step D. |
+| `not a host of this instance` | The name in `--host` is wrong, or the host has not reported yet. `agent-fleet ps` shows the names. |
+| `no spawn.result … within 10 min` | The host is down, or it serves another session than `SESSION`. Read its pane. |
+| `no checkout for OWNER/NAME on this host` | Step F, on the machine the spawn names. |
+| `would ask to trust`, or `never showed its input prompt` with a screen below | The program waits for the person: signed out, a first question, or the folder. Step G. |
+| `no profile "…" in fleet.toml` | Use a name from this machine's `fleet.toml`. |
+
+### To take the machine out again
+
+Retire its agents, stop its host and tunnel (`systemctl --user disable --now agent-fleet-host
+agent-fleet-tunnel`), and delete the `token` and `hub` files here. On the first machine, delete the
+`host:NAME` line from `hub-tokens` in the hub's data directory and restart the hub, so that the
+token stops working.
+
 ## Any other program
 
 The fleet starts only the programs with a name in brackets in the table. If yours is not one of
@@ -269,11 +502,11 @@ them, it can still do two things.
 too, installed and signed in, for the workers and the coordinator.
 
 **Give work to the fleet and follow it.** Anything that can run a command can use `agent-fleet`. It
-says who it is, once per shell:
+says who it is, once per shell. `--profile` is a profile's name in `fleet.toml`:
 
 ```sh
 export AGENT_FLEET_AGENT=agent:<hostname>/default/me
-agent-fleet spawn OWNER/NAME#123 --profile claude
+agent-fleet spawn OWNER/NAME#123 --profile sonnet
 agent-fleet ps
 agent-fleet tell <agent> FYI OWNER/NAME#123 "keep the old API"
 ```
