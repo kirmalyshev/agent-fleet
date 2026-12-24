@@ -40,6 +40,7 @@ mod orphanpr;
 mod pane;
 mod pr_lifecycle;
 mod presence;
+mod program;
 mod proof;
 mod prs;
 mod queued;
