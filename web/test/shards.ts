@@ -12,7 +12,7 @@ export const HUB = ['panes.tmux.browser.test.ts'];
  * The second and third machines', balanced by time. The first takes every file named in no list,
  * so a new one runs.
  */
-export const SECOND = ['inbox.browser.test.ts', 'kanban.browser.test.ts'];
+export const SECOND = ['browser.test.ts', 'inbox.browser.test.ts', 'kanban.browser.test.ts'];
 export const THIRD = ['keys.browser.test.ts', 'oldAddressesMore.browser.test.ts', 'phoneInbox.browser.test.ts', 'rest.browser.test.ts', 'tree.browser.test.ts'];
 
 const here = fileURLToPath(new URL('.', import.meta.url));

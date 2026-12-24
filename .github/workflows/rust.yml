@@ -177,11 +177,11 @@ jobs:
       run: npm ci
     # The committed page is what `web/` builds, so `cargo build` needs no Node (#1253).
     - name: Build
-      if: matrix.shard == 1
+      if: matrix.shard == 3
       timeout-minutes: 3
       run: npm run build
     - name: The committed page is fresh
-      if: matrix.shard == 1
+      if: matrix.shard == 3
       timeout-minutes: 1
       run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md
     # No `--with-deps`: the runner has the browser's libraries; it would add only fonts.
