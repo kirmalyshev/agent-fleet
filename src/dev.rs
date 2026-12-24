@@ -27,7 +27,12 @@ pub const CONFIG: &str = ".agent-fleet/dev.toml";
 const SHARED: &str = "/var/tmp/agent-fleet-dev";
 const INFRA_TIMEOUT: Duration = Duration::from_secs(120);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-const STOP_GRACE: Duration = Duration::from_secs(10);
+const STOP_GRACE_SHIPPED: Duration = Duration::from_secs(10);
+const STOP_GRACE: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    STOP_GRACE_SHIPPED
+};
 const LOG_LINES: usize = 20;
 
 #[derive(clap::Subcommand)]
@@ -2234,6 +2239,12 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         pid
     }
 
+    /// #1563: a test build waits less; the product gives ten seconds between TERM and KILL.
+    #[test]
+    fn a_group_has_ten_seconds_between_term_and_kill() {
+        assert_eq!(STOP_GRACE_SHIPPED, Duration::from_secs(10));
+    }
+
     #[test]
     fn a_group_that_ignores_term_is_killed_after_the_grace() {
         let mut child = Command::new("sh")
@@ -2248,11 +2259,16 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             .get(&pid)
             .and_then(|p| p.started)
             .expect("this host reports starts");
+        let t = Instant::now();
         stop(&Group {
             pid: pid as i32,
             started,
             env: BTreeMap::new(),
         });
+        assert!(
+            t.elapsed() >= STOP_GRACE,
+            "killed before the grace was over"
+        );
         // The reaper thread takes a beat to wait() the dead leader.
         let t = Instant::now();
         while alive(pid as i32) && t.elapsed() < Duration::from_secs(2) {

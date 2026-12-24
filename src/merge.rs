@@ -1447,7 +1447,12 @@ async fn grouped(
 }
 
 /// How long a command's output is read once the command itself has ended.
-const DRAIN: Duration = Duration::from_secs(5);
+const DRAIN_SHIPPED: Duration = Duration::from_secs(5);
+const DRAIN: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    DRAIN_SHIPPED
+};
 
 /// The `pipe:[inode]` `/proc` calls the pipe behind `end`; `None` where there is no `/proc`.
 fn pipe_name(end: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
@@ -2856,12 +2861,19 @@ esac
         let t = std::time::Instant::now();
         let (r, said) = f.run(H, None).await;
         assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
+        assert!(t.elapsed() >= DRAIN, "the output was not read out");
         let pid = std::fs::read_to_string(&left).unwrap();
         let left = Left(pid.trim().parse().unwrap());
         assert!(said.iter().any(|l| l == "said"), "{said:?}");
         let named = said.iter().find(|l| l.contains("still held its output"));
         let named = named.unwrap_or_else(|| panic!("{said:?}")).clone();
         (left, r, named)
+    }
+
+    /// #1563: a test build waits less; the product reads an ended command's output for five seconds.
+    #[test]
+    fn a_gates_output_is_read_for_five_seconds_after_it_ended() {
+        assert_eq!(DRAIN_SHIPPED, Duration::from_secs(5));
     }
 
     #[tokio::test]
