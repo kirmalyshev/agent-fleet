@@ -16,8 +16,10 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
+# A push to main is a group of its own, so each merge runs its Linux jobs at once and fills the
+# cache; only the macOS job waits its turn (below). A PR's newer push cancels the older run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Every job but `publish` only reads, whatever the repository's default is.
@@ -109,6 +111,11 @@ jobs:
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
     runs-on: macos-26-intel
+    # One at a time on main: the running one finishes, and a newer push replaces the waiting
+    # one, whose run then ends `cancelled`, which says nothing about its commit.
+    concurrency:
+      group: build-macos-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: false
     # One run each with the dependencies built (23 Dec): ARM, Clippy 52 s and tests 343 s;
     # Intel with debug info, 149 s and 609 s, and the median of 60 PR and main jobs that day
     # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
