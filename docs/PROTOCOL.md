@@ -179,7 +179,10 @@ asker's doorbell, so an answer is never recorded without its message. `msg` name
 the host's `msg.delivered` for it, or the asker's `msg.read` when it reads it before any ring, is
 the ack. `approve`
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
-question text it applies to. Every ask from an agent with a declared role is in the Inbox and
+question text it applies to. The answer to a host's escalation goes to `coordinator` (whoever
+holds the role when it is delivered), its text naming the host and its question: a host has no
+inbox (#1758). With nobody in the role it waits, and it is never handed on. Every ask from an
+agent with a declared role is in the Inbox and
 answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
 tells its lead (`msg.sent`, kind `FYI`, `ref` = the ask). An implementer's ask takes one answer:
 a second, different one is `409`; a repeat of it is a duplicate. An agent with no declared role
