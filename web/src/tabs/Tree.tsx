@@ -92,6 +92,7 @@ function teamItem<T>(make: Make, under: string, team: TeamNode<T>, unsaved: numb
     <Row id={id} facts={team.words}>
       <Name color="primary">{`${team.name}’s team`}</Name>
       {!!unsaved && <Hint color="orange" label={`${unsaved} unsaved`} />}
+      {!!team.findings && <Hint label={plural(team.findings, 'finding')} />}
       {team.wrong && <Hint color="orange" label={team.wrong} />}
     </Row>,
     items);

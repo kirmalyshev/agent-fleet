@@ -67,6 +67,10 @@ test('worktrees whose agents all stand under one lead fold under it, in the tree
   assert.deepEqual(tree.repos[0].teams.map(t => [t.name, t.rows.map(r => r.key), t.isFound]), [['checkout-lead', ['w1'], false]]);
   assert.ok(!tree.repos[0].active.some(row => row.key === 'w1'));
   assert.equal(treeRows(data, 'payments-reviewer').repos[0].teams[0].isFound, true);
+  // Its findings are on its row while it is folded: the worktree's and its agents'.
+  const [team] = tree.repos[0].teams;
+  assert.equal(team.findings, data.findings.filter(f => ['w1', busy, idle].includes(f.subject)).length);
+  assert.ok(team.findings > 0);
   const row = worktreeRows(data, '')[0].shown.find(r => r.key === 'w1')!;
   assert.deepEqual([row.agents, row.members.length], [['checkout-lead'], 2]);
 });
