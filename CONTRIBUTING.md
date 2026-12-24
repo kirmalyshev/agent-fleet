@@ -262,8 +262,8 @@ touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops p
 the binary, code only macOS compiles, and that CI itself), and a push to `main` always runs it.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
-newer push. The web tests
+macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
+time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The web tests
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did. One of the three builds the page from `web/` and fails if the committed file differs.
@@ -272,4 +272,5 @@ CI must be green before a PR merges.
 On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
 arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
-A commit whose run was dropped or not green has no build; a later one holds its changes.
+A commit whose run was dropped or not green has no build, nor has one whose workflow files differ
+from `main`'s by the time it publishes (the job's token may not tag it); a later one holds its changes.

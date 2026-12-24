@@ -45,11 +45,17 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     let text = workflow();
     assert!(
         text.contains(
-            "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
+            "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
         ),
         "superseded runs must not keep competing for macOS runners"
     );
     let macos = macos_job(&text);
+    assert!(
+        macos.contains(
+            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: false\n"
+        ),
+        "main's macOS jobs run one at a time, and a running one finishes"
+    );
     let runner = macos
         .lines()
         .find_map(|l| l.trim().strip_prefix("runs-on:"))
@@ -452,4 +458,68 @@ fn web_passes_only_when_every_part_succeeded() {
     ] {
         assert!(web.contains(line), "{line}");
     }
+}
+
+/// The script of `publish`'s `Publish` step, run with a `gh` that answers as told. `ours` and
+/// `main` are the two workflow trees, `create` how `gh release create` ends. Returns the exit
+/// code and the calls that write.
+fn publish_step(ours: &str, main: &str, create: i32) -> (i32, String) {
+    let text = workflow();
+    let (_, step) = job(&text, "publish")
+        .split_once("    - name: Publish\n")
+        .expect("the Publish step");
+    let (_, run) = step.split_once("      run: |\n").expect("its script");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
+        .collect();
+    let gh = r#"gh() {
+      case "$1 $2" in
+        "api "*"ref=main") echo "$MAIN" ;;
+        "api "*) echo "$OURS" ;;
+        "release view") return 1 ;;
+        "release create") echo "create" >&2; return "$CREATE" ;;
+        *) echo "$*" >&2 ;;
+      esac
+    }
+    "#;
+    let out = Command::new("bash")
+        .args(["-eo", "pipefail", "-c", &format!("{gh}{script}")])
+        .env("GITHUB_SHA", "0123456789abcdef")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("OURS", ours)
+        .env("MAIN", main)
+        .env("CREATE", create.to_string())
+        .output()
+        .unwrap();
+    let written = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code().unwrap(), written)
+}
+
+#[test]
+fn publish_skips_a_commit_its_token_may_not_tag_and_fails_on_any_other_refusal() {
+    assert_eq!(publish_step("a", "a", 0), (0, "create\n".into()));
+    // main has other workflow files: nothing is asked of GitHub.
+    assert_eq!(publish_step("a", "b", 0), (0, String::new()));
+    // Refused though the files match: a real failure.
+    assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
+}
+
+/// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.
+#[test]
+fn a_closed_pr_cancels_its_run_and_runs_no_job() {
+    let cancel = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/cancel-closed.yml"),
+    )
+    .unwrap();
+    let main = workflow();
+    assert!(main.starts_with("name: Rust\n"), "the group below names it");
+    assert!(main.contains("group: ${{ github.workflow }}-${{ github.event.pull_request.number ||"));
+    assert!(cancel.contains(
+        "  group: Rust-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n"
+    ));
+    let (on, jobs) = cancel.split_once("\njobs:\n").expect("jobs");
+    assert!(on.contains("  pull_request:\n    types: [closed]\n") && !on.contains("push:"));
+    assert!(jobs.contains("\n    if: false\n"), "{jobs}");
 }

@@ -16,8 +16,10 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
+# A push to main is a group of its own, so each merge runs its Linux jobs at once and fills the
+# cache; only the macOS job waits its turn (below). A PR's newer push cancels the older run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Every job but `publish` only reads, whatever the repository's default is.
@@ -109,6 +111,11 @@ jobs:
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
     runs-on: macos-26-intel
+    # One at a time on main: the running one finishes, and a newer push replaces the waiting
+    # one, whose run then ends `cancelled`, which says nothing about its commit.
+    concurrency:
+      group: build-macos-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: false
     # One run each with the dependencies built (23 Dec): ARM, Clippy 52 s and tests 343 s;
     # Intel with debug info, 149 s and 609 s, and the median of 60 PR and main jobs that day
     # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
@@ -351,10 +358,30 @@ jobs:
         # A run cut off during the upload leaves a draft, maybe with a file missing: made anew.
         draft=$(gh release view "build-$GITHUB_SHA" --json isDraft --jq .isDraft 2>/dev/null || true)
         if [ "$draft" = false ]; then exit 0; fi
+        # GitHub refuses this job's token a tag on a commit whose workflow files differ from
+        # main's: that needs the `workflows` permission, which the token cannot have (docs, "Create
+        # a release"). Such a commit has no build, and that is no failure: its checks passed.
+        workflows() {
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
+        }
+        behind() {
+          local ours theirs
+          ours=$(workflows "$GITHUB_SHA") && theirs=$(workflows main) && [ "$ours" != "$theirs" ]
+        }
+        skip() {
+          echo "::notice::no build for $GITHUB_SHA: main has other workflow files by now"
+          exit 0
+        }
+        if behind; then skip; fi
         if [ "$draft" = true ]; then gh release delete "build-$GITHUB_SHA" --yes; fi
-        gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
+        if ! gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
           --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
           --notes "Made by CI for self-update, not a product release. Check one with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
+        then
+          # main may have moved since the look above.
+          if behind; then skip; fi
+          exit 1
+        fi
     - name: Keep the newest 20
       timeout-minutes: 3
       run: |
