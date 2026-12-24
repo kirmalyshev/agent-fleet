@@ -7,6 +7,7 @@ mod broadcast;
 mod cache;
 mod checkpoint;
 mod chores;
+mod cleared;
 mod cli;
 mod client;
 mod cmdline;
@@ -40,6 +41,7 @@ mod orphanpr;
 mod pane;
 mod pr_lifecycle;
 mod presence;
+mod program;
 mod proof;
 mod prs;
 mod queued;
@@ -196,10 +198,14 @@ async fn main() -> Result<()> {
                 let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
                 if *grok {
                     // Grok's guard: every way out but a recognised, allowed call is exit 2.
-                    match read.ok().and_then(|_| kill::from_grok(&input)) {
-                        Some(known) => input = known,
-                        None => {
-                            eprintln!("{}", kill::GROK_UNKNOWN_CALL);
+                    let grok_home = std::env::var_os("GROK_HOME").map(std::path::PathBuf::from);
+                    let known = read
+                        .map_err(|_| kill::GROK_UNKNOWN_CALL)
+                        .and_then(|_| kill::from_grok(&input, grok_home.as_deref()));
+                    match known {
+                        Ok(known) => input = known,
+                        Err(why) => {
+                            eprintln!("{why}");
                             std::process::exit(2);
                         }
                     }

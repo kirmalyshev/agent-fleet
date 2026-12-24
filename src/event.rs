@@ -2394,8 +2394,7 @@ pub struct SweepKept {
 
 /// What one cleanup freed, by kind of data: the detail of the `retire.result` or sweep notice
 /// (`msg.sent`) that `re` names, which alone says how much was freed. A sweep that freed in more
-/// than one repository writes one per repository. Only the host it names writes it; nothing
-/// writes it yet (readers first).
+/// than one repository writes one per repository. Only the host it names writes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DiskFreed {
@@ -2406,16 +2405,26 @@ pub struct DiskFreed {
     pub bytes: FreedKinds,
 }
 
+fn none_freed(n: &u64) -> bool {
+    *n == 0
+}
+
 /// Bytes freed of each kind; a kind left out freed none.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct FreedKinds {
     /// A removed worktree's own files: what is none of the kinds below.
+    #[serde(skip_serializing_if = "none_freed")]
     pub worktree_files: u64,
+    #[serde(skip_serializing_if = "none_freed")]
     pub build_output: u64,
+    #[serde(skip_serializing_if = "none_freed")]
     pub packages: u64,
+    #[serde(skip_serializing_if = "none_freed")]
     pub caches: u64,
+    #[serde(skip_serializing_if = "none_freed")]
     pub temporary: u64,
+    #[serde(skip_serializing_if = "none_freed")]
     pub transcripts: u64,
 }
 

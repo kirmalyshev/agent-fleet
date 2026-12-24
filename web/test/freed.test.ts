@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {dayColumns, groupFacts, groupsOf, share, size, squaresOf, type Cut, type Disk} from '../src/freed.ts';
+import {dayColumns, groupFacts, groupsOf, share, size, squaresOf, type Cut, type Disk, unrecorded} from '../src/freed.ts';
 import {diskOf, TODAY} from './diskFixture.ts';
 
 const cut = (day: string, repo: string | null, bytes: number, swept = false): Cut =>
@@ -48,6 +48,12 @@ test('sizes and facts as the board writes them', () => {
   assert.deepEqual(groupFacts(groupsOf(cuts, 'repo')[0], 55e9).map(f => f[1]), ['20.0 GB', '36%', '1', '20.0 GB', '20.0 GB', '1 Jan, 20.0 GB']);
 });
 
+test('the note counts only what no record of kinds accounts for', () => {
+  const full = {...cut('2026-01-01', 'shop', 10e9), unrecorded: 0, kinds: {build_output: {bytes: 9.96e9, cleanups: 1, largest: 9.96e9}}};
+  assert.deepEqual(unrecorded([full]), {retired: 0, swept: 0});
+  assert.deepEqual(unrecorded([full, {...cut('2026-01-01', null, 3e9, true), unrecorded: 3e9}, cut('2026-01-02', 'docs', 1e9)]), {retired: 1e9, swept: 3e9});
+});
+
 test("the README picture's data agrees with itself and records every repository and kind", () => {
   const picture = diskOf();
   const sum = (ns: number[]) => ns.reduce((n, m) => n + m, 0);
@@ -58,6 +64,8 @@ test("the README picture's data agrees with itself and records every repository 
     const columns = dayColumns(picture, groups, Date.parse(`${TODAY}T18:00:00Z`));
     assert.deepEqual([columns.length, sum(columns.map(d => d.bytes)), sum(columns.map(d => d.cleanups))], [picture.days, picture.total, picture.cleanups]);
   }
+  // So the card's note says nothing is without a record.
+  assert.deepEqual(unrecorded(picture.cuts!), {retired: 0, swept: 0});
   // As the pictured rows read them: the rounded shares are 100 too.
   assert.equal(sum(groupsOf(picture.cuts!, 'repo').map(g => Number.parseInt(share(g.bytes, picture.total)))), 100);
 });

@@ -253,15 +253,9 @@ pub fn test_daemon(
 /// Every process on this machine: pid → parent and name.
 pub type Table = HashMap<u32, Proc>;
 
-/// Programs that are agents wherever they run.
-/// The agent programs: anything running one of these outside a herdr pane is unmanaged.
-pub(crate) const AGENTS: &[&str] = &["claude", "devin", "codex", "agy", "omp", CURSOR, GROK];
-/// Cursor's CLI. It runs on its own bundled node, so both process tables give it this name
-/// (`name_program`) before anything asks `AGENTS`.
-pub(crate) const CURSOR: &str = "cursor-agent";
-/// xAI's Grok Build. Its binary takes the name of the link it was started by (`grok`,
-/// `agent-host`, Cursor's `cursor-agent` and `agent`), so `name_program` renames the last ones.
-pub(crate) const GROK: &str = "grok";
+/// The agent programs, wherever they run: anything running one of these outside a herdr pane is
+/// unmanaged.
+pub(crate) use crate::program::{CURSOR, GROK, PROCESSES as AGENTS};
 /// Terminal multiplexers whose panes hold agents.
 const MUX: &[&str] = &["herdr"];
 

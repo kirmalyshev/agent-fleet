@@ -5713,12 +5713,19 @@ profile = "devin"
     fn grok_stand_in(loaded: u32) {
         let bin = crate::tmpdir::base().unwrap().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
+        let hook = |matcher: &str| {
+            format!(
+                "{{\"event\":\"pre_tool_use\",\"matcher\":\"{matcher}\",\
+                 \"target\":\"agent-fleet hook bash --grok\",\
+                 \"source\":{{\"type\":\"project\",\"path\":\"%s/.grok/hooks\"}}}}"
+            )
+        };
         let body = format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'grok 2.0.25'; exit; }}\n\
              printf '{{\"projectTrusted\":true,\"permissions\":{{\"loaded\":{loaded},\
-             \"sources\":[]}},\"hooks\":[{{\"event\":\"pre_tool_use\",\"matcher\":\"Bash\",\
-             \"target\":\"agent-fleet hook bash --grok\",\"source\":{{\"type\":\"project\",\
-             \"path\":\"%s/.grok/hooks\"}}}}]}}' \"$PWD\"\n"
+             \"sources\":[]}},\"hooks\":[{},{}]}}' \"$PWD\" \"$PWD\"\n",
+            hook("Bash"),
+            hook(".*")
         );
         crate::write_script(&bin.join("grok"), &body);
     }

@@ -1,0 +1,113 @@
+//! The agent programs the fleet knows, one file each under `program/`: what is true of a program
+//! stands there and nowhere else (#1823). A `Program` has no default, so a new one does not
+//! compile until it answers every question.
+//!
+//! In events, state and fleet.toml a program is its `kind`, a string. An unknown kind is allowed
+//! there and has no `Program`: the caller says what holds for it.
+
+mod agy;
+mod claude;
+mod codex;
+mod cursor;
+mod devin;
+mod grok;
+mod omp;
+
+pub(crate) use cursor::CURSOR;
+pub(crate) use grok::GROK;
+
+pub(crate) struct Program {
+    /// Its name in fleet.toml, in events, and as herdr calls it.
+    pub kind: &'static str,
+    /// Its process's name, and its executable's on `PATH`. Unlike the kind for cursor alone.
+    pub process: &'static str,
+    /// Whether `init` looks for it and writes it a profile.
+    pub offered: bool,
+    /// Whether it takes a prompt typed mid-turn and reads it at the next turn boundary. Any
+    /// other program is never typed into while busy.
+    pub queues_input: bool,
+    /// The hook signal that proves a compaction of its context.
+    pub compaction: Compaction,
+    /// Its own directory in the user's cache dir, which no agent owns, whatever its name.
+    pub cache_dir: Option<&'static str>,
+}
+
+/// Which hook tells that a program compacted its context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compaction {
+    /// The one before it (`compacting`): the program compacts whenever that fires.
+    Before,
+    /// Only the one after it (`compacted`): the program fires the other for every attempt, a
+    /// failed one included, so that one says nothing (#651).
+    After,
+}
+
+impl Compaction {
+    /// The compaction signal of the program of `kind`; an unknown one's is `Before`.
+    pub fn of(kind: &str) -> Self {
+        Program::of(kind).map_or(Compaction::Before, |p| p.compaction)
+    }
+}
+
+/// In the order `init` lists them.
+pub(crate) const PROGRAMS: [&Program; 7] = [
+    &claude::CLAUDE,
+    &codex::CODEX,
+    &devin::DEVIN,
+    &agy::AGY,
+    &omp::OMP,
+    &cursor::PROGRAM,
+    &grok::PROGRAM,
+];
+
+/// The process name of every program: anything running one outside a pane is unmanaged.
+pub(crate) const PROCESSES: [&str; PROGRAMS.len()] = {
+    let mut out = [""; PROGRAMS.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = PROGRAMS[i].process;
+        i += 1;
+    }
+    out
+};
+
+/// The kinds `init` looks for.
+pub(crate) fn offered() -> Vec<&'static str> {
+    let offered = PROGRAMS.into_iter().filter(|p| p.offered);
+    offered.map(|p| p.kind).collect()
+}
+
+impl Program {
+    pub fn of(kind: &str) -> Option<&'static Program> {
+        PROGRAMS.into_iter().find(|p| p.kind == kind)
+    }
+
+    /// The program a process of this name runs. Cursor's and Grok's processes get their name
+    /// from `kill::name_program` first.
+    pub fn of_process(name: &str) -> Option<&'static Program> {
+        PROGRAMS.into_iter().find(|p| p.process == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_found_by_its_kind_and_by_its_process() {
+        for p in PROGRAMS {
+            assert_eq!(Program::of(p.kind).unwrap().kind, p.kind);
+            assert_eq!(Program::of_process(p.process).unwrap().kind, p.kind);
+        }
+        assert_eq!(Program::of_process("cursor-agent").unwrap().kind, "cursor");
+        assert!(Program::of_process("cursor").is_none());
+        assert!(Program::of("cursor-agent").is_none());
+        assert!(Program::of("bash").is_none());
+    }
+
+    #[test]
+    fn an_unknown_program_compacts_as_most_do() {
+        assert!(Compaction::of("bash") == Compaction::Before);
+        assert!(Compaction::of("devin") == Compaction::After);
+    }
+}

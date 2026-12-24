@@ -5,6 +5,7 @@
 //! connected repo's own `[sweep] clean` (#430): the repo vouches for its argv, the sweep only
 //! runs it under pressure, at most once an interval, and reports what it did.
 
+use crate::cleared::Cleared;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -542,6 +543,8 @@ pub struct Report {
     pub transcripts: crate::transcripts::Swept,
     /// The fleet's filesystems under the floor, `<root>: <n> GB free` (#515); said, not news.
     pub short: Vec<String>,
+    /// `freed` by repository and kind, as far as the passes measured it.
+    pub cleared: Cleared,
 }
 
 impl Report {
@@ -567,6 +570,7 @@ impl Report {
     /// Fold another sweep part into this report, for the full record kept on disk.
     pub fn absorb(&mut self, other: Report) {
         self.freed += other.freed;
+        self.cleared.absorb(&other.cleared);
         self.removed.extend(other.removed);
         self.kept.extend(other.kept);
         self.ran.extend(other.ran);
@@ -582,7 +586,7 @@ impl Report {
         let mut t = format!(
             "disk sweep ({why}): freed {:.1} GB {}",
             self.freed as f64 / 1e9,
-            crate::retire::UNSHARED
+            crate::freed::UNSHARED
         );
         if !self.kept.is_empty() {
             t.push_str("; top items: ");
@@ -602,7 +606,7 @@ impl Report {
         let mut t = format!(
             "disk sweep ({why}): freed {:.1} GB {}",
             self.freed as f64 / 1e9,
-            crate::retire::UNSHARED
+            crate::freed::UNSHARED
         );
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
@@ -753,6 +757,7 @@ pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
             ran: rep.ran.clone(),
             transcripts: rep.transcripts.clone(),
             short: rep.short.clone(),
+            cleared: rep.cleared.clone(),
             ..Report::default()
         },
         ..Told::default()
@@ -1042,6 +1047,7 @@ async fn reap_tree(
     rep: &mut Report,
 ) {
     let size = measured_sizes(tree).await;
+    let repo = crate::retire::repo_name(tree);
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
         Ok(tip) => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
@@ -1052,6 +1058,7 @@ async fn reap_tree(
             let bytes = size.freed;
             eprintln!("agent-fleet host: removed {path} ({bytes} bytes)");
             rep.freed += bytes;
+            rep.cleared.tree_freed(repo.as_deref(), &size);
             rep.removed
                 .push(format!("{path} ({:.1} GB)", bytes as f64 / 1e9));
         }
@@ -1078,7 +1085,14 @@ pub(crate) async fn measured_sizes(dir: &Path) -> crate::tmpdir::Sizes {
 }
 
 /// Remove a cargo target dir when nothing is inside (and, with `idle`, it is old enough).
-async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mut Report) {
+/// `kind` says what the directory is for `disk.freed`: build output, or a scratch leftover.
+async fn reap_target(
+    dir: &Path,
+    probe: Prober,
+    idle: Option<Duration>,
+    rep: &mut Report,
+    kind: crate::cleared::Kind,
+) {
     let path = dir.display().to_string();
     if let Some(idle) = idle {
         let new = std::fs::metadata(dir)
@@ -1092,6 +1106,7 @@ async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mu
         Ok(Some(f)) => {
             eprintln!("agent-fleet host: removed {path} ({} bytes)", f.bytes);
             rep.freed += f.bytes;
+            rep.cleared.add(None, kind, f.bytes);
             rep.removed
                 .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
         }
@@ -1111,6 +1126,19 @@ fn target_of(cache: &Path, name: &str) -> PathBuf {
     cache.join(format!("{TARGET_PREFIX}{name}"))
 }
 
+/// What an agent-named cache dir is for `disk.freed`: a cargo target is build output.
+pub(crate) fn cache_kind(dir: &Path) -> crate::cleared::Kind {
+    let target = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(TARGET_PREFIX) || n.ends_with("-target"));
+    if target {
+        crate::cleared::BUILD_OUTPUT
+    } else {
+        crate::cleared::CACHES
+    }
+}
+
 /// What a retire still reaps without the attribution map: the agent's cargo target, unless a
 /// live agent of the same short name uses it. Its attributed extra trees go with it through
 /// the host's guarded retire (#442) — a far stronger claim than this file alone can prove.
@@ -1126,7 +1154,7 @@ pub async fn reap_retired(
     {
         let t = target_of(cache, name);
         if t.is_dir() {
-            reap_target(&t, probe, None, &mut rep).await;
+            reap_target(&t, probe, None, &mut rep, crate::cleared::BUILD_OUTPUT).await;
         }
     }
     rep
@@ -1213,7 +1241,14 @@ pub async fn sweep_orphans(
             if live_names.contains(name) {
                 continue;
             }
-            reap_target(&d, probe, Some(TARGET_IDLE), &mut rep).await;
+            reap_target(
+                &d,
+                probe,
+                Some(TARGET_IDLE),
+                &mut rep,
+                crate::cleared::BUILD_OUTPUT,
+            )
+            .await;
         }
     }
     uv_prune(probe, &mut rep).await;
@@ -1621,7 +1656,7 @@ async fn sweep_target_caches_with(
         };
         // In use is proven by the reap itself (the same probe as the orphan sweep).
         if keep_target_cache(now_free, cfg, age, false).is_none() {
-            reap_target(&d, probe, None, rep).await;
+            reap_target(&d, probe, None, rep, crate::cleared::BUILD_OUTPUT).await;
         }
     }
 }
@@ -1680,6 +1715,7 @@ pub async fn sweep_chrome_scoped(cache: &Path, probe: Prober, rep: &mut Report) 
             root.display()
         );
         rep.freed += freed;
+        rep.cleared.add(None, crate::cleared::TEMPORARY, freed);
         rep.removed.push(format!(
             "{n} {CHROME_SCOPED_PREFIX}* in {} ({:.1} GB)",
             root.display(),
@@ -1797,7 +1833,9 @@ async fn sweep_scratch_targets_with(
             .ok()
             .and_then(Result::ok);
         match newest {
-            Some(n) if n <= fresh => reap_target(&t, probe, None, rep).await,
+            Some(n) if n <= fresh => {
+                reap_target(&t, probe, None, rep, crate::cleared::BUILD_OUTPUT).await
+            }
             Some(_) => {}
             None => rep.keep(
                 t.display().to_string(),
@@ -2177,7 +2215,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
             rep.keep(path, measured_size(&c).await, why);
             continue;
         }
-        reap_target(&c, probe, None, rep).await;
+        reap_target(&c, probe, None, rep, crate::cleared::TEMPORARY).await;
     }
 }
 
@@ -2941,6 +2979,11 @@ pub async fn relieve(
                     f.bytes
                 );
                 rep.freed += f.bytes;
+                let kind = match c.class {
+                    Regen::Build => crate::cleared::BUILD_OUTPUT,
+                    Regen::Retired => crate::cleared::TEMPORARY,
+                };
+                rep.cleared.add(None, kind, f.bytes);
                 rep.removed
                     .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
             }

@@ -94,16 +94,9 @@ fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
 fn agent_proc(t: &crate::kill::Table, pid: u32) -> Option<(u32, &'static str)> {
     let agent = |p: u32| {
         t.get(&p)
-            .and_then(|proc_| crate::kill::AGENTS.iter().find(|&&a| a == proc_.name))
+            .and_then(|proc_| crate::program::Program::of_process(&proc_.name))
             // The kind is what herdr calls it, not the process name.
-            .map(|&a| {
-                if a == crate::kill::CURSOR {
-                    "cursor"
-                } else {
-                    a
-                }
-            })
-            .map(|kind| (p, kind))
+            .map(|program| (p, program.kind))
     };
     if let Some(a) = agent(pid) {
         return Some(a);

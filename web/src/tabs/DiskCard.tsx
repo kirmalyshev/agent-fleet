@@ -10,7 +10,7 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {Ship} from 'lucide-react';
 import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type FocusEvent} from 'react';
-import {dayColumns, dayName, groupFacts, groupsOf, NOT_RECORDED, share, size, SPLITS, squaresOf, type By, type Disk, type Group} from '../freed.ts';
+import {dayColumns, dayName, groupFacts, groupsOf, NOT_RECORDED, share, size, SPLITS, squaresOf, type By, type Disk, type Group, unrecorded} from '../freed.ts';
 
 const COLORS = ['indigo', 'cyan', 'orange', 'teal', 'pink', 'green', 'brown'].map(name => `var(--color-data-categorical-${name})`);
 const colorOf = (groups: Group[], i: number) => (groups[i].name === NOT_RECORDED ? 'var(--color-data-neutral)' : COLORS[i]);
@@ -101,6 +101,7 @@ export function DiskCard({disk}: {disk: Disk}) {
   if (!disk.since || !disk.cuts?.length) return null;
 
   const groups = groupsOf(disk.cuts, by);
+  const whole = unrecorded(disk.cuts);
   const {unit, cells} = squaresOf(groups);
   const columns = dayColumns(disk, groups);
   const machines = new Set(disk.cuts.map(c => c.host)).size;
@@ -202,7 +203,9 @@ export function DiskCard({disk}: {disk: Disk}) {
           </div>
 
           <Text type="supporting" color="secondary">
-            {"Counted from the fleet's own log. A removed worktree counts as a whole, and a disk sweep's notice names no repository and no kind of data."}
+            {"Counted from the fleet's own log."}
+            {whole.retired > 0 && ` ${size(whole.retired)} of removed worktrees has no record of kinds and counts as a whole.`}
+            {whole.swept > 0 && ` ${size(whole.swept)} is from disk sweeps that recorded no repository and no kind of data.`}
             {disk.high > 0 && ` ${size(disk.high)} was counted before files shared with a package cache were left out, so it is a little too high.`}
           </Text>
         </VStack>

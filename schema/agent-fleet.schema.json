@@ -874,7 +874,7 @@
         },
         "DiskFreed": {
           "additionalProperties": false,
-          "description": "What one cleanup freed, by kind of data: the detail of the `retire.result` or sweep notice\n(`msg.sent`) that `re` names, which alone says how much was freed. A sweep that freed in more\nthan one repository writes one per repository. Only the host it names writes it; nothing\nwrites it yet (readers first).",
+          "description": "What one cleanup freed, by kind of data: the detail of the `retire.result` or sweep notice\n(`msg.sent`) that `re` names, which alone says how much was freed. A sweep that freed in more\nthan one repository writes one per repository. Only the host it names writes it.",
           "properties": {
             "bytes": {
               "$ref": "#/$defs/FreedKinds"
@@ -969,37 +969,31 @@
           "description": "Bytes freed of each kind; a kind left out freed none.",
           "properties": {
             "build_output": {
-              "default": 0,
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
             "caches": {
-              "default": 0,
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
             "packages": {
-              "default": 0,
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
             "temporary": {
-              "default": 0,
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
             "transcripts": {
-              "default": 0,
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
             },
             "worktree_files": {
-              "default": 0,
               "description": "A removed worktree's own files: what is none of the kinds below.",
               "format": "uint64",
               "minimum": 0,

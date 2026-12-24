@@ -1212,12 +1212,12 @@ mod tests {
     fn the_start_page_names_the_programs_the_code_knows() {
         let rows = program_rows();
         let mut kinds: Vec<&str> = rows.iter().filter_map(|r| kind_of(r)).collect();
-        let mut known = setup::KINDS.to_vec();
+        let mut known = crate::program::offered();
         kinds.sort();
         known.sort();
         assert_eq!(
             kinds, known,
-            "docs/START.md's table and setup::KINDS differ"
+            "docs/START.md's table and program::offered() differ"
         );
         let d = tempfile::tempdir().unwrap();
         for row in &rows {

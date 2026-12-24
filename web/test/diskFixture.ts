@@ -62,7 +62,7 @@ export function diskOf(cleanups: Cleanup[] = CLEANUPS): Disk {
     const swept = tenths[0] === 0;
     const bytes = tenths.reduce((n, t) => n + t, 0) * GB_TENTH;
     const key = [day, host, repo, swept].join(' ');
-    const cut = cuts.get(key) ?? {day, host, repo, swept, bytes: 0, cleanups: 0, largest: 0, kinds: {}};
+    const cut = cuts.get(key) ?? {day, host, repo, swept, bytes: 0, cleanups: 0, largest: 0, kinds: {}, unrecorded: 0};
     const add = (sum: {bytes: number; cleanups: number; largest: number}, more: number) => {
       sum.bytes += more;
       sum.cleanups += 1;

@@ -1519,7 +1519,7 @@ pub fn live_strays(
 
 /// The disk that removing `dir` frees (`tmpdir::Sizes::disk`), measured off the runtime under
 /// `BLOCK_MAX`; `None` when part of it could not be read or it took too long.
-pub async fn freeable_wait(dir: &Path) -> Option<u64> {
+pub async fn freeable_wait(dir: &Path) -> Option<crate::tmpdir::Sizes> {
     let d = dir.to_path_buf();
     let got = tokio::time::timeout(
         BLOCK_MAX,
@@ -1528,7 +1528,7 @@ pub async fn freeable_wait(dir: &Path) -> Option<u64> {
     .await
     .ok()?
     .ok()?;
-    got.exact.then_some(got.disk)
+    got.exact.then_some(got)
 }
 
 /// A byte count in the unit that names it best: `3.6 GB`, `412 MB`, `8 KB`, `120 B`.
@@ -2349,7 +2349,7 @@ pub(crate) mod tests {
     fn an_agent_program_is_never_a_leftover() {
         // Every `kill::AGENTS` program is in the fleet floor: a retiring agent's leftovers
         // never include one, and a loose `omp` reads as an unmanaged agent, not a leftover.
-        for program in crate::kill::AGENTS {
+        for program in &crate::kill::AGENTS {
             let s = format!(
                 "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
                  \x20   9      1      9   1024   1:00.00 Sat Nov 15 20:01:00 2025 S /usr/bin/{program}"

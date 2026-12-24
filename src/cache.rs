@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::program::PROGRAMS;
 use crate::state::State;
 
 /// The legacy per-user cache root agents wrote beside their fleet scratch: `~/.cache` on
@@ -27,17 +28,13 @@ fn root_from(env: Option<std::ffi::OsString>) -> Option<PathBuf> {
 }
 
 /// Shared tool caches no agent name ever owns, whatever an agent is called (a prefix match).
+/// The agent programs' own are `Program::cache_dir`.
 const NEVER_AN_AGENTS: &[&str] = &[
     "agent-fleet",
     "cargo",
     "chromium",
-    "claude",
-    "codex",
-    "cursor",
-    "devin",
     "go-build",
     "google-chrome",
-    "grok",
     "huggingface",
     "ms-playwright",
     "node-gyp",
@@ -391,7 +388,9 @@ pub fn owned_in(s: &State, host: &str, root: &Path) -> Vec<Owned> {
         .filter(|path| {
             path.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
-                !NEVER_AN_AGENTS.iter().any(|d| n.starts_with(d))
+                let programs = PROGRAMS.iter().filter_map(|p| p.cache_dir);
+                let mut shared = NEVER_AN_AGENTS.iter().copied().chain(programs);
+                !shared.any(|d| n.starts_with(d))
             })
         })
         .filter_map(|path| {

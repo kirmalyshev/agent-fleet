@@ -1391,6 +1391,7 @@ impl Host {
                 };
                 let freed = clean.freed.unwrap_or(0) + clean.extra_freed + clean.cache_freed;
                 rep.freed += freed;
+                rep.cleared.absorb(&clean.cleared);
                 let tail = clean.text();
                 rep.removed.push(format!(
                     "{t} ({:.1} GB){stash}{}",

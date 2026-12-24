@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 /// The hook's file in the agent's tree, kept out of git by the repository's `info/exclude`.
 const HOOK_FILE: &str = ".grok/hooks/agent-fleet.json";
 const HOOK_COMMAND: &str = "agent-fleet hook bash --grok";
+/// `Bash` is proven live to reach the shell tool. `.*`, for the file tools and any other, is not,
+/// so it stands beside it rather than replacing it.
+const MATCHERS: [&str; 2] = ["Bash", ".*"];
 
 /// Whether a live run has proven that Grok honours `failClosed`, that the matcher catches its
 /// shell tool and that the hook runs before an allow rule or a prompt. Until then no spawn
@@ -117,7 +120,8 @@ pub(super) fn env(
 fn hook_body() -> String {
     let hook = json!({"type": "command", "command": HOOK_COMMAND, "failClosed": true,
                       "timeout": 20});
-    let body = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}});
+    let entries = MATCHERS.map(|matcher| json!({"matcher": matcher, "hooks": [hook.clone()]}));
+    let body = json!({"hooks": {"PreToolUse": entries}});
     format!("{body:#}\n")
 }
 
@@ -223,16 +227,19 @@ fn guarded(said: &Value, tree: &Path) -> Result<()> {
         let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         real(Path::new(p)) == real(&dir)
     };
-    let ours = said["hooks"].as_array().is_some_and(|hooks| {
-        hooks.iter().any(|h| {
-            h["event"] == "pre_tool_use"
-                && h["matcher"] == "Bash"
-                && h["target"] == HOOK_COMMAND
-                && h["source"]["type"] == "project"
-                && h["source"]["path"].as_str().is_some_and(same)
-                && h["disabled"].as_bool() != Some(true)
+    let loaded = |matcher: &str| {
+        said["hooks"].as_array().is_some_and(|hooks| {
+            hooks.iter().any(|h| {
+                h["event"] == "pre_tool_use"
+                    && h["matcher"] == matcher
+                    && h["target"] == HOOK_COMMAND
+                    && h["source"]["type"] == "project"
+                    && h["source"]["path"].as_str().is_some_and(same)
+                    && h["disabled"].as_bool() != Some(true)
+            })
         })
-    });
+    };
+    let ours = MATCHERS.iter().all(|m| loaded(m));
     if !ours {
         bail!("grok did not load the fleet's hook from {}", dir.display());
     }
@@ -283,11 +290,14 @@ mod tests {
     #[test]
     fn only_a_trusted_tree_with_our_hook_and_no_rule_is_guarded() {
         let tree = Path::new("/t");
+        let entry = |matcher: &str| {
+            json!({"event": "pre_tool_use", "matcher": matcher, "target": HOOK_COMMAND,
+                   "source": {"type": "project", "path": "/t/.grok/hooks"}})
+        };
         let good = json!({
             "projectTrusted": true,
             "permissions": {"loaded": 0, "sources": []},
-            "hooks": [{"event": "pre_tool_use", "matcher": "Bash", "target": HOOK_COMMAND,
-                       "source": {"type": "project", "path": "/t/.grok/hooks"}}],
+            "hooks": MATCHERS.map(entry),
         });
         guarded(&good, tree).unwrap();
         for (at, value) in [
@@ -301,6 +311,7 @@ mod tests {
             ("/hooks", json!([])),
             ("/hooks/0/source/type", json!("user")),
             ("/hooks/0/source/path", json!("/elsewhere")),
+            ("/hooks/1/matcher", json!("Read")),
         ] {
             let mut bad = good.clone();
             *bad.pointer_mut(at).unwrap() = value;
