@@ -3164,6 +3164,58 @@ mod tests {
         assert_eq!(escalations(&s, "h", at(90), &cfg).len(), 1);
     }
 
+    /// #1779: a task that was held and is free again is news, however it was held.
+    #[test]
+    fn a_task_freed_again_is_carded_again() {
+        let cfg = Config::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
+        log.push(raised("card", 30, &step));
+        let end = |id: &str, re: &str, body: Known| {
+            let mut e = by(id, WORKER, Some(TASK), body);
+            e.re = Some(re.into());
+            e
+        };
+        let lifted = serde_json::from_value(serde_json::json!({})).unwrap();
+        let gone = serde_json::from_value(serde_json::json!({ "reason": "told" })).unwrap();
+        let dep = |id: &str, kind: fn(Dep) -> Known| {
+            by(
+                id,
+                ROOT,
+                Some(TASK),
+                kind(Dep {
+                    on: "task:r/2".into(),
+                }),
+            )
+        };
+        for (why, held, freed) in [
+            (
+                "a blocker",
+                blocks("b", WORKER, Some(TASK)),
+                end("b-end", "b", Known::BlockerResolved(lifted)),
+            ),
+            (
+                "a question",
+                asked("q", WORKER),
+                end("q-end", "q", Known::AskWithdrawn(gone)),
+            ),
+            (
+                "a dependency",
+                dep("d", Known::DepAdded),
+                dep("d-end", Known::DepRemoved),
+            ),
+        ] {
+            let mut log = log.clone();
+            log.push(held);
+            assert!(fold(&log).carded_for.is_empty(), "{why}");
+            log.push(freed);
+            let s = fold(&log);
+            assert!(!s.coordinator_work().is_empty(), "{why}");
+            assert!(s.carded_for.is_empty(), "{why}: news again");
+        }
+        assert!(!fold(&log).carded_for.is_empty(), "nothing held it");
+    }
+
     #[test]
     fn a_trust_blocked_reviewer_spawn_raises_one_ask_with_its_action_and_cost_then_withdraws() {
         let mut log = fixture();

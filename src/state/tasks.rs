@@ -559,6 +559,19 @@ impl State {
         out
     }
 
+    /// Takes what is held back now out of what the coordinator was told (#1779): once its
+    /// blocker, question, dependency or wait ends, it is news again. A task that ended goes too,
+    /// and leaves the rest a smaller set.
+    pub(super) fn forget_held(&mut self) {
+        if self.coordinator().is_none() || (self.woken_for.is_empty() && self.carded_for.is_empty())
+        {
+            return;
+        }
+        let work = self.coordinator_work_ids();
+        self.woken_for.retain(|t| work.contains(t));
+        self.carded_for.retain(|t| work.contains(t));
+    }
+
     /// [`State::coordinator_work`] by id, as it is remembered once told.
     pub fn coordinator_work_ids(&self) -> BTreeSet<String> {
         self.coordinator_work()

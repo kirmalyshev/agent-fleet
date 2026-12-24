@@ -1680,6 +1680,17 @@ impl State {
     }
 
     pub fn apply(&mut self, e: &Event) {
+        self.fold_renamed(e);
+        // The events that can hold a task back (#1779).
+        if matches!(
+            e.body,
+            Body::Known(Known::BlockerRaised(_) | Known::AskRaised(_) | Known::DepAdded(_))
+        ) {
+            self.forget_held();
+        }
+    }
+
+    fn fold_renamed(&mut self, e: &Event) {
         // A replica holds the copy its own host wrote, not the hub's rewrite of it: the fold
         // rewrites an id a rename replaced too, so both fold the same (#711).
         if !self.renamed.is_empty()

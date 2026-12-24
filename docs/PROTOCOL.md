@@ -1801,7 +1801,8 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   open question to a person by it or the owner; one of a domain lead that is up, or of an agent
   under one; one whose owner declared `wait`; and one with an open blocker or an unfinished dep.
   Both name only those, and neither speaks again unless one of them was not in the set it last
-  named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. Once a card has held for `escalate_min` (default 15) the host writes one
+  named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. A task that a blocker, a question, a dependency or a
+  wait took off the list is forgotten, so it is news once that ends. Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
   agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
   clears it. It shows in the board's Inbox, and the root gets `DECISION` at once, not after
