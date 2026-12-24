@@ -158,7 +158,8 @@ test('the card gives the total, a column a day, and the days as a table', () =>
   open('#tab=hosts&token=good', {}, async tab => {
     await tab.getByRole('heading', {name: 'Disk space cleared'}).waitFor();
     await tab.getByText('312.4 GB', {exact: true}).waitFor();
-    await tab.getByRole('img', {name: /^Freed a day/}).waitFor();
+    await tab.getByRole('group', {name: /^Freed a day/}).waitFor();
+    await tab.getByText('per cleanup', {exact: true}).waitFor();
     await tab.getByRole('table', {name: 'Disk space cleared by day (UTC)'}).waitFor();
   }));
 
@@ -174,3 +175,16 @@ test('a log with nothing freed shows no card', async () => {
     DISK.since = kept;
   }
 });
+
+test('a day shows its sizes on hover and on focus, and the arrows go from day to day', () =>
+  open('#tab=hosts&token=good', {}, async tab => {
+    const columns = tab.getByRole('group', {name: /^Freed a day/}).getByRole('img');
+    const caption = tab.getByText(/^\d+ \w+ \d{4}: /);
+    await columns.first().hover();
+    await caption.filter({hasText: 'worktrees 9.0 GB'}).waitFor();
+    await columns.last().focus();
+    await caption.filter({hasText: 'worktrees 16.0 GB'}).waitFor();
+    await tab.keyboard.press('ArrowLeft');
+    await caption.filter({hasText: 'worktrees 12.0 GB'}).waitFor();
+    assert.equal(await columns.nth((await columns.count()) - 2).getAttribute('tabindex'), '0');
+  }));

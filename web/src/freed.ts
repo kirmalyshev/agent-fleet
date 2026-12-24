@@ -34,8 +34,8 @@ export function dayColumns(disk: Disk, now = Date.now()) {
 export function diskFacts(disk: Disk): Fact[] {
   return [
     {label: 'cleanups', value: String(disk.cleanups)},
-    {label: 'a cleanup', value: size(disk.per_cleanup)},
+    {label: 'per cleanup', value: size(disk.per_cleanup)},
     {label: disk.days === 1 ? 'day' : 'days', value: String(disk.days)},
-    {label: 'a day', value: size(disk.per_day)},
+    {label: 'per day', value: size(disk.per_day)},
   ];
 }
