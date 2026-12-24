@@ -218,7 +218,15 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     // The arm64 binary takes a second place, on a push only.
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
-    assert!(!text.replace(binary, "").contains("matrix"));
+    // The web tests' two machines are Linux.
+    let shards = job(&text, "web-shard");
+    assert!(shards.contains("    runs-on: ubuntu-latest\n"));
+    assert!(
+        !text
+            .replace(binary, "")
+            .replace(shards, "")
+            .contains("matrix")
+    );
     let lint = step(macos_job(&text), "Lint AGENTS.md rules");
     assert!(lint.contains("run: scripts/lint-agents.sh"), "{lint}");
     assert!(macos_job(&text).contains("fetch-depth: 0"));
@@ -435,4 +443,20 @@ fn only_a_push_to_main_saves_the_rust_cache() {
         );
     }
     assert!(!workflow().contains("Swatinem"));
+}
+
+/// #1563: `web` is a sum as `build` is, and `web-hub` adds no cache of its own.
+#[test]
+fn web_passes_only_when_every_part_succeeded() {
+    let text = workflow();
+    let web = job(&text, "web");
+    for line in [
+        "    needs: [web-shard, web-hub]\n",
+        "    if: always()\n",
+        "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
+        "        [ \"$RESULTS\" = \"success success\" ]\n",
+    ] {
+        assert!(web.contains(line), "{line}");
+    }
+    assert!(job(&text, "web-hub").contains("        key: host-install\n"));
 }

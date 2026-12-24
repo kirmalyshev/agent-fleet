@@ -1,43 +1,8 @@
-// Old addresses and the one sign-in (#1253): the page as built, on a fake hub.
+// Old addresses and the one sign-in (#1253). Each old address on a load of its own: `oldAddresses.ts`.
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
-import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
-import {TABS} from '../src/address.ts';
-import {fakeHub} from './fakeHub.ts';
-import {fleet} from './kanbanFleet.ts';
-
-let browser: Browser;
-before(async () => {
-  browser = await chromium.launch();
-});
-after(() => browser.close());
-
-type Run = (page: Page, root: string, hub: Awaited<ReturnType<typeof fakeHub>>, context: BrowserContext) => Promise<void>;
-
-async function open(run: Run, width = 1440) {
-  const hub = await fakeHub(600_000, fleet());
-  const context = await browser.newContext({viewport: {width, height: 900}});
-  const problems: string[] = [];
-  context.on('weberror', error => problems.push(error.error().message));
-  try {
-    await run(await context.newPage(), new URL(hub.url).origin, hub, context);
-    assert.deepEqual(problems, []);
-  } finally {
-    await context.close();
-    hub.close();
-  }
-}
-
-const at = (page: Page) => {
-  const {search, hash} = new URL(page.url());
-  return search + hash;
-};
-const heading = (page: Page, name: string) => page.getByRole('heading', {level: 1, name}).waitFor();
-const signIn = async (page: Page, root: string) => {
-  await page.goto(`${root}/#token=good`);
-  await heading(page, 'Inbox');
-};
+import {suite, test} from 'node:test';
+import {at, heading, open, signIn} from './addresses.ts';
 
 // Side by side: each test has its own hub and browser context.
 suite('addresses', {concurrency: availableParallelism()}, () => {
@@ -50,30 +15,6 @@ suite('addresses', {concurrency: availableParallelism()}, () => {
       assert.equal(hub.posts.length, 1);
       assert.ok(hub.item('first')!.pending);
     }));
-
-  for (const base of ['/', '/?old', '/?new', '/?next']) {
-    test(`every old address under ${base} lands on its tab, with a token and without, keeps it, and loads once`, () =>
-      open(async (page, root) => {
-        let loads = 0;
-        let opened = 0;
-        page.on('request', request => void (request.isNavigationRequest() && loads++));
-        await signIn(page, root);
-        for (const tab of TABS) {
-          for (const token of ['', '&token=good']) {
-            const address = `${base}#tab=${tab}${token}`;
-            // From an empty page, so that each address is a load of its own and not a hash change.
-            await page.goto('about:blank');
-            await page.goto(root + address);
-            opened++;
-            await heading(page, tab[0].toUpperCase() + tab.slice(1));
-            assert.equal(at(page), `${base.slice(1)}#${tab}`, address);
-            assert.equal(await page.evaluate(() => localStorage.getItem('agent-fleet-token')), 'good', address);
-          }
-        }
-        // The sign-in was one more.
-        assert.equal(loads, opened + 1);
-      }));
-  }
 
   test('a bare address opens the tab shown last', () =>
     open(async (page, root) => {
