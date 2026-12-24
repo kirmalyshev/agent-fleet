@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 
 use super::{
@@ -63,6 +63,69 @@ pub(super) fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) 
                 "printf h; {{ printf x:; /usr/bin/printenv {name}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
             );
             let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
+            [g.clone(), g]
+        })
+        .collect()
+}
+
+/// Refuses a profile's `env_file` the pane must not be given: a file that is missing, not a
+/// regular file, open to other users, or holding no one-line value. An error names the variable
+/// and the path as configured, never anything read from the file.
+pub(super) fn check_env_files(env_file: &BTreeMap<String, String>, home: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    for (name, path) in env_file {
+        let what = format!("env_file {name}: {path}");
+        let at = expand_tilde(path, home);
+        let meta = std::fs::metadata(&at).with_context(|| what.clone())?;
+        if !meta.is_file() {
+            bail!("{what} is not a file");
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!("{what} is open to other users (mode {mode:o}): chmod 600 it");
+        }
+        // The error of a failed read is dropped: a decoding error can quote the bytes.
+        let Ok(text) = std::fs::read_to_string(&at) else {
+            bail!("{what} cannot be read as text");
+        };
+        let value = text.trim_end_matches('\n');
+        if value.is_empty() {
+            bail!("{what} is empty");
+        }
+        if value.chars().any(char::is_control) {
+            bail!("{what} holds more than one line or a control character");
+        }
+    }
+    Ok(())
+}
+
+/// The line that exports each `env_file` variable. The pane's shell reads the file itself, so the
+/// typed line, and so the screen and the shell's history, hold the path alone; `export` is a
+/// builtin, so no process is started with the value in its arguments. Tracing is switched off
+/// first: it would print the value.
+pub(super) fn env_file_line(env_file: &BTreeMap<String, String>, home: &Path) -> String {
+    let exports: Vec<String> = env_file
+        .iter()
+        .map(|(name, path)| {
+            let path = crate::rotate::sh_quote(&expand_tilde(path, home));
+            format!("{name}=\"$(/bin/cat {path})\" && export {name}")
+        })
+        .collect();
+    format!("set +x +v; {}", exports.join(" && "))
+}
+
+/// Arithmetic guards proving a child process sees each `env_file` variable with its file's value.
+/// Unlike [`env_arithmetic_guard`] no form of the value is typed: the shell compares the two
+/// itself, with the builtin `test`.
+pub(super) fn env_file_guard(env_file: &BTreeMap<String, String>, home: &Path) -> String {
+    env_file
+        .iter()
+        .flat_map(|(name, path)| {
+            let path = crate::rotate::sh_quote(&expand_tilde(path, home));
+            let child = format!("\"$(/usr/bin/printenv {name})\"");
+            let g = format!(
+                " + 0/$(test -n {child} && test {child} = \"$(/bin/cat {path})\" && echo 1 || echo 0)"
+            );
             [g.clone(), g]
         })
         .collect()
@@ -752,6 +815,96 @@ mod tests {
             marker,
             "a corrupted comparison cannot confirm the export"
         );
+    }
+
+    /// A file holding `text` at `mode`, and the `env_file` that names it.
+    fn key_file(dir: &Path, text: &str, mode: u32) -> BTreeMap<String, String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("it's a key");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        BTreeMap::from([("KEY".to_string(), path.to_str().unwrap().to_string())])
+    }
+
+    #[test]
+    fn a_key_file_line_exports_the_value_and_never_types_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "invented-key $(x) 'q'";
+        let vars = key_file(dir.path(), &format!("{key}\n"), 0o600);
+        let home = Path::new("/home/x");
+        let line = env_file_line(&vars, home);
+        let guard = env_file_guard(&vars, home);
+        let (marker, typed) = confirmed_line("s-7", "key file export", 0, &line, &guard);
+        let hex: String = key.bytes().map(|b| format!("{b:02x}")).collect();
+        assert!(
+            !typed.contains("invented") && !typed.contains(&hex),
+            "{typed}"
+        );
+
+        let (_, print) = arithmetic_confirmation("s-7", "key file export", 0, &guard);
+        for shell in ["sh", "bash", "zsh"] {
+            let run = |script: String| {
+                std::process::Command::new(shell)
+                    .arg("-c")
+                    .arg(script)
+                    .env_remove("KEY")
+                    .output()
+            };
+            // Not every machine has every shell.
+            let Ok(out) = run(format!("set -x; {typed}; /usr/bin/printenv KEY")) else {
+                continue;
+            };
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("{marker}\n{key}\n"),
+                "{shell}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("invented"),
+                "{shell}: tracing printed the value"
+            );
+            for (broken, why) in [
+                (line.replacen("export KEY", "true", 1), "not exported"),
+                (format!("{line}; export KEY=other"), "another value"),
+                (String::new(), "never read"),
+            ] {
+                let out = run(format!("{broken}; {print}")).unwrap();
+                assert!(
+                    !String::from_utf8(out.stdout).unwrap().contains(&marker),
+                    "{shell}: {why}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_file_that_is_missing_empty_open_or_no_one_line_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |vars: &BTreeMap<String, String>| {
+            check_env_files(vars, dir.path()).map_err(|e| format!("{e:#}"))
+        };
+        for text in ["invented", "invented\n"] {
+            check(&key_file(dir.path(), text, 0o600)).unwrap();
+        }
+        check(&key_file(dir.path(), "invented", 0o400)).unwrap();
+        for (text, mode, why) in [
+            ("", 0o600, "is empty"),
+            ("\n\n", 0o600, "is empty"),
+            ("invented", 0o640, "open to other users (mode 640)"),
+            ("invented", 0o604, "open to other users"),
+            ("invented\r\n", 0o600, "control character"),
+            ("invented\nsecond", 0o600, "more than one line"),
+        ] {
+            let e = check(&key_file(dir.path(), text, mode)).unwrap_err();
+            assert!(e.contains(why) && e.contains("env_file KEY: "), "{e}");
+            assert!(!e.contains("invented") && !e.contains("second"), "{e}");
+        }
+        for (path, why) in [("~/absent", "No such file"), ("~", "is not a file")] {
+            let vars = BTreeMap::from([("KEY".to_string(), path.to_string())]);
+            let e = check(&vars).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     /// #799: a typed agent command with a stray `~` is a mangled start; a clean screen is not.

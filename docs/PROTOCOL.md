@@ -2940,7 +2940,7 @@ the caller's process group instead: a signal sent to the caller's group (a Ctrl-
 `agent-fleet retire`) reaches it too, so an interrupted retire leaves no hook still holding
 the lock fd — and its timeout can only kill the hook itself. `[merge]` for `agent-fleet merge` (see Merging),
 `[vars]` for extra tokens, `[profiles]` —
-a `kind` (the `agent.start` program), `args`, `unset_env` and `env`, a `prefix` for agent
+a `kind` (the `agent.start` program), `args`, `unset_env`, `env` and `env_file`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY) with its `review_ready`
 opt-in, and `browser` (see Browser
@@ -3285,6 +3285,14 @@ pane and stay visible there, so `env` is for paths and options, never secrets. V
 (NUL is impossible in any environment value and fails fleet.toml),
 with `~` exactly or a leading `~/` expanded to the host user's home (`~user` stays literal), and the same
 confirmed-line mechanism proves every variable holds its exact value before the spawn proceeds.
+`env_file` (#1694) names, per variable, a file on the host that holds the value: an API key. Before
+making anything the host refuses the spawn when a file is missing, not a regular file, open to group
+or others, empty, or not one line without control characters, and when the multiplexer has no shell
+to read it. After the `env` export the pane's shell is told to stop tracing, reads each file itself
+and exports the variable in one confirmed line. Its confirmation compares, with the builtin `test`,
+what a child process sees with the file: unlike the `env` one it holds no form of the value, so the
+value is not on the screen, in the history, in an event or in a process's arguments. A variable is
+in `env_file` or in `env`/`unset_env`, never both, and a path starts with `/` or `~/`.
 `TMPDIR`, `TMP` and `TEMP` are then exported as the agent's scratch dir, overriding profile `env`
 entries of those names, outside any checkout:
 `<cache dir>/agent-fleet/tmp/<session>/<name>` (`~/.cache/agent-fleet/tmp/...` on Linux,

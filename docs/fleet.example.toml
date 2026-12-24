@@ -123,6 +123,13 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               after a restart is a fresh shell without these exports. Upgrade every host and CLI
 #               before adding env: an older binary refuses the whole file. TMPDIR, TMP and
 #               TEMP are overridden afterwards by the agent's scratch isolation
+#   env_file    for an API key: variable name = a file that holds its value, e.g.
+#               env_file = { OPENROUTER_API_KEY = "~/.config/agent-fleet/openrouter.key" }.
+#               The pane's shell reads the file, so the key is never in this file or on the screen.
+#               The path starts with / or ~/; the file is on the host that runs the agent, holds
+#               one line and is closed to other users (chmod 600), else the spawn is refused. A
+#               variable may not also be in env or unset_env. Upgrade every host and CLI before
+#               adding env_file: an older binary refuses the whole file
 #   prefix      the default agent name is prefix + issue number; profiles never share a prefix
 #   cap         live agents of this profile per repository; absent = no cap
 #   fallback    the profile used when this one's quota is out, and `agent-fleet handoff`'s default
@@ -153,6 +160,35 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               (browser ones aside). An unknown name fails the spawn. An older build refuses
 #               the key: set it only once every host runs one that reads it
 #
+# Agents paid by API key (OpenRouter): docs/GUIDE.md, "Pay with an API key". Use a key made for the
+# fleet, with a spending cap set at the provider, and uncomment what you want.
+#
+# [profiles.openrouter]
+# kind = "claude"
+# args = ["--model", "sonnet", "--dangerously-skip-permissions"]
+# prefix = "or-"
+# cap = 2
+# env_file = { ANTHROPIC_AUTH_TOKEN = "~/.config/agent-fleet/openrouter.key" }
+# [profiles.openrouter.env]
+# ANTHROPIC_BASE_URL = "https://openrouter.ai/api"   # not /api/v1: claude appends /v1/messages
+# ANTHROPIC_API_KEY = ""                             # set and empty, not unset
+# CLAUDE_CONFIG_DIR = "~/.claude-openrouter"         # its own login and quota, apart from yours
+# ANTHROPIC_DEFAULT_OPUS_MODEL = "~anthropic/claude-opus-latest"
+# ANTHROPIC_DEFAULT_SONNET_MODEL = "~anthropic/claude-sonnet-latest"
+# ANTHROPIC_DEFAULT_HAIKU_MODEL = "~anthropic/claude-haiku-latest"
+#
+# [profiles.openrouter-codex]
+# kind = "codex"
+# args = ["--dangerously-bypass-approvals-and-sandbox",
+#   "-c", "model_provider=openrouter",
+#   "-c", "model_providers.openrouter.name=openrouter",
+#   "-c", "model_providers.openrouter.base_url=https://openrouter.ai/api/v1",
+#   "-c", "model_providers.openrouter.env_key=OPENROUTER_API_KEY",
+#   "-c", "model=~openai/gpt-sol-latest"]
+# env_file = { OPENROUTER_API_KEY = "~/.config/agent-fleet/openrouter.key" }
+# prefix = "orx-"
+# cap = 2
+
 # The chain below is devin → sonnet → haiku → codex → agy: the implementer a quota-out or a
 # handoff steps down to. opus stands aside — nothing substitutes for it but itself.
 

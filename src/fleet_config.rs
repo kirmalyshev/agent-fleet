@@ -394,6 +394,11 @@ pub struct Profile {
     /// in a value expands to the host user's home directory.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Variables whose value the pane's shell reads from a file, after `env`: variable name to an
+    /// absolute or `~/` path on the host. For a key: only the path is ever in this file or typed
+    /// (#1694). The host checks each file before it makes anything (`spawn::check_env_files`).
+    #[serde(default)]
+    pub env_file: BTreeMap<String, String>,
     /// The default agent name is prefix + issue number.
     #[serde(default)]
     pub prefix: String,
@@ -746,6 +751,25 @@ impl FleetConfig {
                     bail!(
                         "fleet.toml: profile {name:?} names {v:?} in both env and unset_env{}",
                         line_of(src, &format!("\"{v}\""))
+                    );
+                }
+            }
+            for (v, path) in &p.env_file {
+                let at = line_of(src, v);
+                if !is_env_name(v) {
+                    bail!("fleet.toml: profile {name:?} env_file {v:?} is not a valid name{at}");
+                }
+                if p.env.contains_key(v) || p.unset_env.iter().any(|u| u == v) {
+                    bail!(
+                        "fleet.toml: profile {name:?} names {v:?} in env_file and in env or unset_env{at}"
+                    );
+                }
+                // The pane's shell would read a relative path inside the agent's worktree.
+                if !(path.starts_with('/') || path.starts_with("~/"))
+                    || path.chars().any(char::is_control)
+                {
+                    bail!(
+                        "fleet.toml: profile {name:?} env_file {v:?} must be a path that starts with / or ~/{at}"
                     );
                 }
             }
@@ -1506,6 +1530,54 @@ digest_sec = 0
             1,
         );
         assert!(cfg(&src).is_err());
+    }
+
+    #[test]
+    fn an_env_file_names_an_absolute_or_home_path_for_a_variable_set_nowhere_else() {
+        let with = |lines: &str| {
+            cfg(&CFG.replacen("[profiles.devin]", &format!("[profiles.devin]\n{lines}"), 1))
+        };
+        for ok in ["~/k", "/etc/k"] {
+            with(&format!("env_file = {{ KEY = \"{ok}\" }}")).unwrap();
+        }
+        for (bad, why) in [
+            ("env_file = { \"A B\" = \"/k\" }", "valid name"),
+            ("env_file = { KEY = \"k\" }", "starts with / or ~/"),
+            ("env_file = { KEY = \"~other/k\" }", "starts with / or ~/"),
+            (
+                "env_file = { KEY = \"/k\" }\nenv = { KEY = \"v\" }",
+                "in env_file and in env",
+            ),
+            (
+                "env_file = { KEY = \"/k\" }\nunset_env = [\"KEY\"]",
+                "in env_file and in env",
+            ),
+        ] {
+            let e = format!("{:#}", with(bad).unwrap_err());
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    /// The commented API-key profiles of the example are meant to be uncommented as they are.
+    #[test]
+    fn the_examples_api_key_profiles_parse_uncommented() {
+        let example = include_str!("../docs/fleet.example.toml");
+        let (_, rest) = example.split_once("# [profiles.openrouter]\n").unwrap();
+        let (block, _) = rest.split_once("\n# The chain below").unwrap();
+        let profiles: String = block
+            .lines()
+            .map(|l| l.strip_prefix('#').unwrap_or(l).trim_start().to_string() + "\n")
+            .collect();
+        let src = example.replace(
+            "# The chain below",
+            &format!("[profiles.openrouter]\n{profiles}\n# The chain below"),
+        );
+        let c = cfg(&src).unwrap();
+        let claude = &c.profiles["openrouter"];
+        assert_eq!(claude.env["ANTHROPIC_API_KEY"], "");
+        assert!(claude.env_file.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        let codex = &c.profiles["openrouter-codex"];
+        assert!(codex.env_file.contains_key("OPENROUTER_API_KEY"));
     }
 
     #[test]

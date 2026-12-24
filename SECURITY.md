@@ -52,6 +52,12 @@ from a binary and a data directory agents cannot write. The hub's data directory
 token and every scoped token, and the hub restarts into a replaced binary, so a binary an agent
 can replace runs the agent's code as the hub.
 
+**Agents can read their API key.** A profile's `env_file` keeps a key out of `fleet.toml`, the
+screen, events, logs and process arguments as the fleet starts the agent. The agent then has it in
+its environment and runs as your user, so it can read the file and print the value, which would put
+it on its pane, on the board and in its transcript. Give the fleet a key of its own with a spending
+cap set at the provider, never your main key.
+
 **`agent-fleet kill`** refuses, and kills nothing, when a pid is herdr, a pane's shell, an agent,
 an agent-fleet daemon, an ancestor of any of these, the caller's own ancestor, or inside another
 agent's process tree. It kills the caller's own processes and orphans `doctor` proved. A
