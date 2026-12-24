@@ -3,7 +3,6 @@
 import {useEffect, useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
@@ -12,22 +11,36 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {ChevronLeft, Circle, CircleCheck, MessageCircleQuestion, Minus} from 'lucide-react';
 import {folded} from '../answers.ts';
 import {age, type Board} from '../board.ts';
+import {offerTalk, openPanel} from '../BoardKeys.tsx';
 import {inboxItems, inboxOrder, type Item} from '../inbox.ts';
 import {useAnswers, useKept} from '../inboxStore.ts';
+import {Caps} from '../KeyHint.tsx';
+import {keyFor} from '../keys.ts';
 import {PaneTerm} from '../PaneTerm.tsx';
+import {TitleStart} from '../StartNew.tsx';
 import {fill, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
 import {load, save, TALK_SEEN} from '../storage.ts';
-import {TALK_KEYS, nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen, type TalkState} from '../talk.ts';
+import {nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen, type TalkState} from '../talk.ts';
 import {useAsked} from '../useAsked.ts';
 import {AskCard, markMoved, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
 
 /** Kept while the page lives: a phone draws its list and an agent's screen apart. */
 let keptSlots: Slot[] = [];
 let previous: string | null = null;
+let current: string | null = null;
+/** Set by a key, so the focus follows to what the person came for. */
+let wantsFocus = false;
+
+const focusTerminal = () => document.querySelector<HTMLElement>('[data-talk] [data-pane] textarea')?.focus();
+/** The open question of the shown agent, else its terminal. */
+const focusShown = () => {
+  const question = document.querySelector<HTMLElement>('[data-talk] [data-card][data-open]');
+  if (question) question.focus();
+  else focusTerminal();
+};
 
 const readSeen = (): Record<string, Seen> => {
   try {
@@ -59,7 +72,8 @@ function TalkMark({row}: {row: Row}) {
 
 const Unread = () => <StatusDot variant="neutral" label="Unread" style={{backgroundColor: 'var(--color-icon-blue)'}} />;
 
-function AgentRow({row, isSelected, onOpen}: {row: Row; isSelected: boolean; onOpen: () => void}) {
+/** A link, so Enter on the row J and K marked opens it, and so does a Cmd-click. */
+function AgentRow({row, isSelected}: {row: Row; isSelected: boolean}) {
   return (
     <ListItem
       label={
@@ -84,7 +98,7 @@ function AgentRow({row, isSelected, onOpen}: {row: Row; isSelected: boolean; onO
         </HStack>
       }
       isSelected={isSelected}
-      onClick={onOpen}
+      href={`#panes/${encodeURIComponent(row.key)}`}
     />
   );
 }
@@ -142,50 +156,48 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   // Its own question: an open one, else the answer on its way or just given, with its Undo.
   const card: Item | undefined = shown && [...inboxOrder(live).now, ...live, ...sent].find(item => item.ask.by === shown.seat.agent);
 
-  const [jump, setJump] = useState<string | null>(null);
-  const [isHelp, setHelp] = useState(false);
+  const [isLimitsOpen, setLimitsOpen] = useState(false);
   const agents = useRef<HTMLDivElement>(null);
-  // The jump field leaves with the focus in it, and no blur says so.
-  useEffect(() => {
-    if (jump === null && !agents.current?.matches(':hover, :focus-within')) setHeld(null);
-  }, [jump]);
-  /** Set by a key, so the focus follows to what the person came for. */
-  const wantsFocus = useRef(false);
-  const go = (key: string, byKey = false) => {
-    setJump(null);
-    wantsFocus.current = byKey;
-    if (key === shownKey) return;
-    previous = shownKey;
-    // A digit pressed right after a move must not answer a card nobody read.
-    markMoved();
+  const go = (key: string) => {
+    if (key === shownKey) return focusShown();
+    wantsFocus = true;
     location.hash = `panes/${encodeURIComponent(key)}`;
   };
-  const focusTerminal = () => document.querySelector<HTMLElement>('[data-talk] [data-pane] textarea')?.focus();
   useEffect(() => {
-    if (!wantsFocus.current) return;
-    wantsFocus.current = false;
-    const question = document.querySelector<HTMLElement>('[data-talk] [data-card][data-open]');
-    if (question) question.focus();
-    else focusTerminal();
+    if (!shownKey) return;
+    if (shownKey !== current) {
+      // A digit pressed right after a move must not answer a card nobody read.
+      if (current) markMoved();
+      previous = current;
+      current = shownKey;
+    }
+    if (wantsFocus) focusShown();
+    wantsFocus = false;
   }, [shownKey]);
 
+  // The command menu is the jump by name.
+  useEffect(() => offerTalk({agents: rows.map(r => ({key: r.key, name: r.name, detail: r.slot.seat.host})), go}));
+
   useEffect(() => {
-    const isMac = navigator.platform.startsWith('Mac');
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
     const onKey = (event: KeyboardEvent) => {
       const key = talkKey(event, isMac);
-      if (!key) return;
+      // A dialog's own keys come before anything under it.
+      if (!key || document.querySelector('dialog[open]')) return;
+      // Outside the terminal the board takes it, as on every tab.
+      if (key.do === 'menu' && !(event.target as Element).closest('.xterm')) return;
       // Before the terminal, which would send it on.
       event.preventDefault();
       event.stopPropagation();
-      if (key.do === 'row' && rows[key.n - 1]) go(rows[key.n - 1].key, true);
+      if (key.do === 'row' && rows[key.n - 1]) go(rows[key.n - 1].key);
       if (key.do === 'next') {
         const next = nextWaiting(rows, shownKey);
-        if (next) go(next, true);
+        if (next) go(next);
       }
-      if (key.do === 'back' && previous) go(previous, true);
-      if (key.do === 'jump') setJump('');
+      if (key.do === 'back' && previous) go(previous);
+      if (key.do === 'menu') openPanel('menu');
       if (key.do === 'terminal') focusTerminal();
-      if (key.do === 'help') setHelp(was => !was);
+      if (key.do === 'help') openPanel('help');
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
@@ -195,7 +207,12 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   if (answer && !answer.panes.length && !slots.length) {
     return (
       <VStack gap={3} padding={4}>
-        <Heading level={1}>Talk</Heading>
+        <HStack gap={3} vAlign="start">
+          <StackItem size="fill">
+            <Heading level={1}>Talk</Heading>
+          </StackItem>
+          <TitleStart />
+        </HStack>
         <EmptyState headingLevel={2} title="Nobody to show" description="No coordinator or lead is up. Start one: agent-fleet coordinator claude" />
       </VStack>
     );
@@ -204,7 +221,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   const list = (some: Row[]) => (
     <List hasDividers={isPhone}>
       {some.map(r => (
-        <AgentRow key={r.key} row={r} isSelected={!isPhone && r.key === shownKey} onOpen={() => go(r.key)} />
+        <AgentRow key={r.key} row={r} isSelected={!isPhone && r.key === shownKey} />
       ))}
     </List>
   );
@@ -281,40 +298,23 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
             <StackItem size="fill">
               <Heading level={1}>Talk</Heading>
             </StackItem>
-            <Button size="sm" variant="ghost" label="Keys" onClick={() => setHelp(was => !was)} />
+            <TitleStart />
           </HStack>
-          {jump !== null && (
-            <TextInput
-              label="Jump to an agent"
-              isLabelHidden
-              placeholder="Agent name"
-              hasAutoFocus
-              value={jump}
-              onChange={setJump}
-              onKeyDown={event => {
-                const found = rows.find(r => r.name.toLowerCase().includes(jump.trim().toLowerCase()));
-                if (event.key === 'Enter' && found) {
-                  event.preventDefault();
-                  go(found.key, true);
-                }
-                if (event.key === 'Escape') setJump(null);
-              }}
-            />
+          <HStack gap={1} vAlign="center" wrap="wrap">
+            <Text type="supporting" color="secondary">
+              Only panes on the hub’s machine.
+            </Text>
+            <Button size="sm" variant="ghost" label="Limits" aria-expanded={isLimitsOpen} onClick={() => setLimitsOpen(!isLimitsOpen)} />
+            <Button size="sm" variant="ghost" label="Keys" onClick={() => openPanel('help')} />
+            <Button size="sm" variant="ghost" label="Jump" endContent={<Caps keys={keyFor('menu')!.press[0]} />} onClick={() => openPanel('menu')} />
+          </HStack>
+          {isLimitsOpen && (
+            <Text type="supporting" color="secondary">
+              herdr, tmux and Orca panes; an Orca pane is only its screen, read about once a second. No mouse. History is the recent output, read when you ask. The browser keeps some
+              shortcuts, such as Ctrl+W.
+            </Text>
           )}
-          {isHelp && (
-            <Card padding={2}>
-              <VStack gap={1}>
-                {TALK_KEYS.map(([keys, does]) => (
-                  <Text key={keys} type="supporting">{`${keys}: ${does}`}</Text>
-                ))}
-                <Text type="supporting" color="secondary">
-                  Only panes on the hub’s machine, herdr and tmux; an Orca pane has no terminal yet. No mouse. History is the recent output, read when you ask. The
-                  browser keeps some shortcuts, such as Ctrl+W.
-                </Text>
-              </VStack>
-            </Card>
-          )}
-          {list(jump === null ? rows : rows.filter(r => r.name.toLowerCase().includes(jump.trim().toLowerCase())))}
+          {list(rows)}
         </VStack>
       </div>
       <StackItem size="fill" style={{minWidth: 0, minHeight: 0}}>

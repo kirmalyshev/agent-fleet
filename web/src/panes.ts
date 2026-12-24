@@ -89,12 +89,13 @@ export const paneUrl = (page: {protocol: string; host: string}, agent: string) =
 /** One socket's state. */
 export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string} | {state: 'lost'};
 
-export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string} | {type: 'gone'; why: string} | {type: 'fit'; on: boolean};
+export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string} | {type: 'gone'; why: string} | {type: 'fit'; on: boolean} | {type: 'reads'};
 
 /** One message from the hub: a terminal frame, or the hub's word. */
 export function heard(text: string): Heard | null {
   const m = JSON.parse(text);
   if (m.type === 'terminal.frame') return {type: 'frame', bytes: Uint8Array.from(atob(m.bytes), c => c.charCodeAt(0)), cols: m.width, rows: m.height};
+  if (m.type === 'reads') return {type: 'reads'};
   if (m.type === 'fit') return {type: 'fit', on: m.on};
   if (m.type === 'history') return {type: 'history', text: m.text ?? ''};
   if (m.type === 'refused' || m.type === 'gone') return {type: m.type, why: m.reason};

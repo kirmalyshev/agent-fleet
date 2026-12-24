@@ -771,7 +771,7 @@ fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
 
 /// The socket of herdr session `target`, from the caller's own: the default session's sits at
 /// `<root>/herdr.sock`, a named one's at `<root>/sessions/<name>/herdr.sock`.
-pub(super) fn session_socket(
+pub(crate) fn session_socket(
     own: &std::path::Path,
     own_session: &str,
     target: &str,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Item} from '../src/inbox.ts';
 import {fill, type Seat, type Slot} from '../src/panes.ts';
+import {KEYS} from '../src/keys.ts';
 import {nextWaiting, note, ordered, rowOf, talkKey, type Seen} from '../src/talk.ts';
 
 const seat = (name: string, over: Partial<Seat> = {}): Seat => ({agent: `agent:studio/acme/${name}`, role: 'domain-lead', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null, ...over});
@@ -48,8 +49,16 @@ test('the board takes its own chords and no other', () => {
   const press = (code: string, mods: Partial<Record<'altKey' | 'ctrlKey' | 'metaKey' | 'shiftKey', boolean>>) => ({code, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...mods});
   assert.deepEqual(talkKey(press('Digit3', {altKey: true}), true), {do: 'row', n: 3});
   assert.deepEqual(talkKey(press('KeyJ', {altKey: true}), false), {do: 'next'});
-  assert.deepEqual(talkKey(press('KeyK', {metaKey: true}), true), {do: 'jump'});
-  assert.deepEqual(talkKey(press('KeyK', {ctrlKey: true}), false), {do: 'jump'});
+  assert.deepEqual(talkKey(press('KeyK', {metaKey: true}), true), {do: 'menu'});
+  assert.deepEqual(talkKey(press('KeyK', {ctrlKey: true}), false), {do: 'menu'});
   // Ctrl+K on a Mac is the program's, as are Alt+B, AltGr and every bare key.
   for (const other of [press('KeyK', {ctrlKey: true}), press('KeyB', {altKey: true}), press('Digit2', {altKey: true, ctrlKey: true}), press('KeyJ', {})]) assert.equal(talkKey(other, true), null);
+});
+
+test('every chord of Talk in the table of keys is one Talk takes', () => {
+  const code = (name: string) => (/^[0-9]$/.test(name) ? `Digit${name}` : /^[a-z]$/.test(name) ? `Key${name.toUpperCase()}` : name === '/' ? 'Slash' : 'Backquote');
+  for (const {press: [chord]} of KEYS.filter(k => k.place === 'talk')) {
+    const [modifier, name] = chord.split('+');
+    assert.ok(talkKey({code: code(name), altKey: modifier === 'alt', ctrlKey: false, metaKey: false, shiftKey: false}, false), chord);
+  }
 });

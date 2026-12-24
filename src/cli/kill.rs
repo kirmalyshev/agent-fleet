@@ -104,7 +104,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // The caller's worktree is the one the fleet assigned at spawn (`spawn.result`), or, for
     // a hand-started agent, where its host first saw it; never its pane's live cwd, which
     // follows a `cd`; and never a main checkout. No record fails closed.
-    let (homes, led) = match (&state, ctx.me().await) {
+    let (mut homes, led) = match (&state, ctx.me().await) {
         (Some(s), Ok(a)) => {
             let here: Vec<_> = s
                 .worktrees
@@ -260,6 +260,27 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         tmpdir::cache_base().as_deref(),
         led.iter().map(String::as_str),
     ));
+    // A scratch host that hides its environment, by the database it holds open on the caller's own
+    // ground (#1589): that proves it a throwaway and the caller's in one.
+    // The scratch dirs go first: they are small, and the search for the database has a limit.
+    let mut db_grounds: Vec<String> = tmpdir::cache_base().map_or_else(Vec::new, |base| {
+        led.iter()
+            .filter_map(|a| kill::scratch_ground(&base, a))
+            .collect()
+    });
+    db_grounds.extend(homes.mine.iter().cloned());
+    let hidden: std::collections::HashSet<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| {
+            registered.as_deref().is_some_and(|reg| {
+                t.get(pid).is_some_and(|p| {
+                    kill::own_hidden_host(*pid, p, reg, &db_grounds, &homes.others)
+                })
+            })
+        })
+        .collect();
+    homes.marked.extend(&hidden);
     let is_test: std::collections::HashMap<u32, bool> = pids
         .iter()
         .map(|&pid| {
@@ -284,6 +305,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // no daemon either: a test's `dev clean` child (#1241).
     let test_daemon = |pid: u32| {
         is_test.get(&pid).copied().unwrap_or(false)
+            || hidden.contains(&pid)
             || (homes.marked.contains(&pid) && t.get(&pid).is_some_and(kill::fleet_cli))
     };
     // Why a held-tree kill was allowed, read before the process (and its cwd) can be
@@ -326,6 +348,9 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                         "{why}; {} keeps it (pid {}: {}), so no hung report counts",
                         k.agent, k.pid, k.why
                     );
+                }
+                if let Some(hint) = kill::hidden_hint(&t, pid).filter(|_| kill::hides(pid)) {
+                    why = format!("{why}; {hint}");
                 }
                 (pid, why)
             })

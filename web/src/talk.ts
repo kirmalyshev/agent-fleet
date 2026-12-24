@@ -1,4 +1,4 @@
-// The Talk tab's logic (#1465): the rows of its list, what is unread, and its keys. No DOM here.
+// The Talk tab's logic (#1465): the rows of its list, what is unread, and its chords. No DOM here.
 import type {Item} from './inbox.ts';
 import {heading, stateOf, type Slot} from './panes.ts';
 
@@ -67,25 +67,18 @@ export function nextWaiting(rows: Row[], from: string | null): string | null {
   return round.find(row => row.state === 'asking' && row.key !== from)?.key ?? null;
 }
 
-export type TalkKey = {do: 'row'; n: number} | {do: 'next'} | {do: 'back'} | {do: 'jump'} | {do: 'terminal'} | {do: 'help'};
+export type TalkKey = {do: 'row'; n: number} | {do: 'next'} | {do: 'back'} | {do: 'menu'} | {do: 'terminal'} | {do: 'help'};
 
 type Press = {code: string; altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean};
 
-/** The list the help shows. `Mod` is ⌘ on a Mac, Ctrl elsewhere. */
-export const TALK_KEYS: [keys: string, does: string][] = [
-  ['Alt+1…9', 'Agent by row'],
-  ['Alt+J', 'Next agent that waits for you'],
-  ['Alt+Backquote', 'Back to the previous agent'],
-  ['Mod+K', 'Jump to an agent by name'],
-  ['Alt+T', 'Focus the terminal'],
-  ['Alt+/', 'Show these keys'],
-];
-
-/** The chords the board takes; every other one reaches the pane. Read by the physical key. */
+/**
+ * The chords Talk takes, listed in `keys.ts`; every other one reaches the pane. Read by the physical
+ * key: Alt types another character on a Mac.
+ */
 export function talkKey(press: Press, isMac: boolean): TalkKey | null {
   const {code, altKey, ctrlKey, metaKey, shiftKey} = press;
   if (shiftKey) return null;
-  if (code === 'KeyK' && !altKey && (isMac ? metaKey && !ctrlKey : ctrlKey && !metaKey)) return {do: 'jump'};
+  if (code === 'KeyK' && !altKey && (isMac ? metaKey && !ctrlKey : ctrlKey && !metaKey)) return {do: 'menu'};
   // AltGr is Ctrl+Alt on Windows: it types characters.
   if (!altKey || ctrlKey || metaKey) return null;
   const digit = /^Digit([1-9])$/.exec(code);

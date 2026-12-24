@@ -1,6 +1,7 @@
 //! The coordinator's and the leads' panes as terminals on the board (#1397).
 //!
-//! What a multiplexer does for it is `mux/view.rs`: herdr's panes and the fleet's tmux ones.
+//! What a multiplexer does for it is `mux/view.rs`: herdr's panes, the fleet's tmux ones and
+//! Orca's terminals.
 //!
 //! The browser names an agent; the hub resolves it to a pane, only for the root coordinator and
 //! the domain leads that are up, only on this machine. Nothing typed or shown is logged.
@@ -20,12 +21,13 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 
 use super::{Scope, Shared, Tokens, error, operator_only, reject};
 use crate::event::AgentState;
 use crate::event::Level;
-use crate::mux::view::{Fit, Output, View, sessions};
+use crate::mux::view::{Fit, Output, View, orca_panes, sessions};
+use crate::mux::{ORCA_BIN, Panes};
 use crate::state::State;
 
 /// The WebSocket subprotocol of a pane. The token is offered beside it as `token.<hex>`: a
@@ -47,9 +49,11 @@ pub struct Local {
     pub host: String,
     /// The herdr binary.
     pub herdr: String,
+    /// The `orca` CLI.
+    pub orca: String,
     /// The columns and rows of the terminal `shell_pid` runs on.
     pub size: fn(u32) -> Option<(u16, u16)>,
-    /// How often a socket is pinged; one silent for two of these is ended.
+    /// How often a socket is pinged; one that answers two pings with nothing is ended.
     pub ping: Duration,
 }
 
@@ -61,6 +65,7 @@ impl Default for Local {
                 .to_string_lossy()
                 .into_owned(),
             herdr: std::env::var("AGENT_FLEET_HERDR").unwrap_or_else(|_| "herdr".into()),
+            orca: std::env::var("AGENT_FLEET_ORCA").unwrap_or_else(|_| ORCA_BIN.into()),
             size: tty_size,
             ping: Duration::from_secs(30),
         }
@@ -130,13 +135,18 @@ fn session_and_name(agent: &str) -> Option<(&str, &str)> {
     Some((parts.next()?, parts.next()?))
 }
 
-/// Where a seat's terminal is, or why the view has none. A tmux pane id is `%N`, which no
-/// herdr pane id is; `fleet` is the instance whose tmux server this hub may talk to.
+/// Orca's terminals, read once however many seats are in them, and only when one is.
+type OrcaPanes = OnceCell<Result<Panes, String>>;
+
+/// Where a seat's terminal is, or why the view has none. A tmux pane id is `%N` and an Orca
+/// terminal handle `term_…`, which no herdr pane id is; `fleet` is the instance whose tmux
+/// server this hub may talk to.
 async fn locate(
     local: &Local,
     fleet: Option<&str>,
     seat: &Seat,
     sessions: &Result<BTreeMap<String, PathBuf>, String>,
+    orca: &OrcaPanes,
 ) -> Result<View, String> {
     if seat.host != local.host {
         return Err(format!(
@@ -150,10 +160,13 @@ async fn locate(
         let fleet = fleet.ok_or("this hub has no instance, so no tmux server")?;
         return View::tmux(fleet, session, pane, name).await;
     }
+    if pane.starts_with("term_") {
+        let panes = orca.get_or_init(|| orca_panes(&local.orca)).await;
+        let panes = panes.as_ref().map_err(Clone::clone)?;
+        return View::orca(&local.orca, panes, pane, name);
+    }
     let sock = sessions.as_ref().map_err(Clone::clone)?.get(session);
-    let sock = sock.ok_or_else(|| {
-        format!("no herdr session {session} runs here (Orca panes cannot be shown yet)")
-    })?;
+    let sock = sock.ok_or_else(|| format!("no herdr session {session} runs here"))?;
     Ok(View::herdr(&local.herdr, sock, session, pane))
 }
 
@@ -177,9 +190,11 @@ pub(super) async fn get_panes(
     };
     let sessions = sessions(&local.herdr).await;
     let mut panes: Vec<Value> = Vec::with_capacity(seats.len());
+    let orca = OrcaPanes::new();
     for s in &seats {
         let mut v = json!(s);
-        v["reason"] = json!(locate(&local, fleet.as_deref(), s, &sessions).await.err());
+        let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
+        v["reason"] = json!(found.err());
         panes.push(v);
     }
     Json(json!({ "panes": panes })).into_response()
@@ -241,7 +256,8 @@ pub(super) async fn open_pane(
         );
     };
     let sessions = sessions(&local.herdr).await;
-    let target = match locate(&local, fleet.as_deref(), &seat, &sessions).await {
+    let orca = OrcaPanes::new();
+    let target = match locate(&local, fleet.as_deref(), &seat, &sessions, &orca).await {
         Ok(t) => t,
         Err(why) => return error(StatusCode::CONFLICT, &why),
     };
@@ -365,6 +381,11 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         };
         let _ = sink.send(Message::Close(Some(close))).await;
     });
+    // Said before any frame, so the page hides what this pane cannot do.
+    if target.only_reads() {
+        let said = json!({ "type": "reads" }).to_string();
+        let _ = out.send(Message::Text(said.into())).await;
+    }
     let heard = Arc::new(Mutex::new(Instant::now()));
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
@@ -500,6 +521,10 @@ async fn show(
     let mut check = tokio::time::interval(CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ping = tokio::time::interval_at((Instant::now() + local.ping).into(), local.ping);
+    // Never two pings back to back: each has an interval to be answered.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Only the pings sent count, so a slow start is not the browser's silence (#1564).
+    let (mut pinged, mut unanswered) = (Instant::now(), 0);
     let mut fit: Option<Fit> = None;
     let send = async |text: String| {
         out.send_timeout(Message::Text(text.into()), STALLED)
@@ -554,10 +579,13 @@ async fn show(
                 }
                 // A phone that left the network sends no close, and a still pane writes nothing.
                 _ = ping.tick() => {
-                    let silent = heard.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
-                    if silent > local.ping * 2 {
+                    if *heard.lock().unwrap_or_else(|e| e.into_inner()) > pinged {
+                        unanswered = 0;
+                    }
+                    if unanswered == 2 {
                         return None;
                     }
+                    (pinged, unanswered) = (Instant::now(), unanswered + 1);
                     out.send_timeout(Message::Ping(Default::default()), STALLED).await.ok()?;
                 }
                 () = out.closed() => return None,

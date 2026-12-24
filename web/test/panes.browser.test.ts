@@ -4,6 +4,7 @@ import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
 import {BOARD} from './fixture.ts';
 import {fakeHub} from './harness.ts';
+import {arrived} from './fakeHub.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let board = BOARD;
@@ -124,15 +125,17 @@ test('the key row sends what typed keys send, is 44 px high, and leaves the focu
       {type: 'text', text: '\t'},
       ...['up', 'down', 'left', 'right'].map(key => ({type: 'key', key})),
     ];
+    await arrived(pane.said, sent.length);
     assert.deepEqual(pane.said, sent);
     // The keyboard's own say the same, after a Fit too: the reset there takes no mode herdr had sent.
     await page.getByRole('button', {name: 'Fit to this screen'}).tap();
     await shows(page, count => count > 30);
     await page.locator('[data-pane]').tap();
+    // The Fit's own message too, or it lands in the emptied list.
+    await arrived(pane.said, sent.length + 1);
     pane.said.length = 0;
     for (const key of ['Escape', 'Control+c', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) await page.keyboard.press(key);
-    // The last one is still on its way over the socket.
-    for (const until = Date.now() + 5000; pane.said.length < sent.length && Date.now() < until; ) await page.waitForTimeout(20);
+    await arrived(pane.said, sent.length);
     assert.deepEqual(pane.said, sent);
     // The input line, the pane's last row, and the keys under it are on the screen.
     assert.ok((await rows(page).last().boundingBox())!.y < 844);
@@ -145,8 +148,10 @@ test('a screen without touch has no key row, and keeps the hint', () =>
     await live(page);
     await shows(page, count => count === 30);
     assert.equal(await page.getByRole('button', {name: 'Esc'}).count(), 0);
-    await page.getByRole('button', {name: 'Keys'}).click();
-    await page.getByText('an Orca pane has no terminal yet').waitFor();
+    await page.getByText('Only panes on the hub’s machine.').waitFor();
+    assert.equal(await page.getByText('No mouse.').count(), 0);
+    await page.getByRole('button', {name: 'Limits'}).click();
+    await page.getByText('an Orca pane is only its screen').waitFor();
     await page.getByText('Fitting also changes').waitFor();
     // The menu is folded here: no room for the words beside the dot.
     assert.equal(await page.getByText(/^Live · /).count(), 0);
@@ -180,13 +185,14 @@ test('a phone opens Talk on the list, and a row opens that agent without the bar
   hub.open('#tab=panes&token=good', PHONE, async page => {
     await page.routeWebSocket(/\/board\/pane\?/, () => {});
     await page.getByRole('heading', {name: 'Talk'}).waitFor();
-    await page.getByRole('button', {name: /^Coordinator/}).click();
+    await page.getByRole('link', {name: /^Coordinator/}).click();
     await page.getByRole('button', {name: 'Back'}).waitFor();
     assert.equal(await page.getByRole('link', {name: /^Agents/}).count(), 0);
     await page.getByRole('button', {name: 'Back'}).click();
     await page.getByRole('link', {name: /^Agents/}).waitFor();
   }));
 
+const MOD_K = process.platform === 'darwin' ? 'Meta+k' : 'Control+k';
 const LONG_QUESTION = `The export has two formats and the invoices need one of them. ${'The finance team reads both today, and each has a cost. '.repeat(8)}`;
 /** The coordinator's own question, on the board only while a test runs. */
 async function asking(item: object, run: () => Promise<void>) {
@@ -243,9 +249,21 @@ test('a board chord pressed in the terminal stays on the board, and another one 
     await shows(page, count => count === 30);
     await page.locator('[data-pane]').click();
     pane.said.length = 0;
+    const help = page.getByRole('dialog', {name: 'Keyboard shortcuts'});
     await page.keyboard.press('Alt+/');
-    await page.getByText('Alt+J: Next agent that waits for you').waitFor();
+    await help.getByText('Next agent that waits for you').waitFor();
+    await page.keyboard.press('Escape');
+    await help.waitFor({state: 'hidden'});
+    // Main's Cmd/Ctrl+K, taken from the terminal on this tab.
+    await page.locator('[data-pane]').click();
+    await page.keyboard.press(MOD_K);
+    await page.getByRole('dialog', {name: 'Command menu'}).waitFor();
+    // Under a dialog no chord of the tab moves anything.
+    await page.keyboard.press('Alt+t');
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog', {name: 'Command menu'}).waitFor({state: 'hidden'});
     assert.deepEqual(pane.said, []);
+    await page.locator('[data-pane]').click();
     await page.keyboard.press('Alt+x');
     await page.waitForTimeout(200);
     assert.equal(pane.said.length, 1);
@@ -258,9 +276,10 @@ test('after a jump by name the list again puts who needs you first', async () =>
   try {
     await hub.open('#tab=kanban&token=good', DESK, async page => {
       await live(page);
-      await page.getByRole('button', {name: /b-lead/}).waitFor();
-      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+k' : 'Control+k');
-      await page.getByPlaceholder('Agent name').fill('a-lead');
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.keyboard.press(MOD_K);
+      await page.getByPlaceholder(/Go to a tab/).fill('a-lead');
+      await page.getByRole('option', {name: /a-lead/}).first().waitFor();
       await page.keyboard.press('Enter');
       await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
       panes = [seat, lead('a-lead'), {...lead('b-lead'), state: 'blocked'}];
@@ -293,3 +312,37 @@ for (const [width, height] of [[390, 844], [1440, 500], [1440, 900]]) {
       assert.ok(seen.below <= 0, `the last row is ${seen.below} px under the box`);
     }));
 }
+
+test('a pane that is only read says so, and offers no history or resize', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    pane.send(JSON.stringify({type: 'reads'}));
+    await page.getByText('Orca: the screen is read about once a second.').waitFor();
+    for (const name of ['History', 'Fit to this screen']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
+    assert.equal(await page.getByText('Fitting also changes').count(), 0);
+  }));
+
+test('Talk keeps Start new, and J, K and Enter open a row of its list', async () => {
+  const lead = {...seat, agent: 'agent:studio/acme/a-lead', role: 'domain-lead'};
+  panes = [seat, lead];
+  board = {...BOARD, given: {coordinator: null, sent: []}} as typeof BOARD;
+  try {
+    await hub.open('#tab=kanban&token=good', DESK, async page => {
+      await live(page);
+      await page.getByRole('button', {name: /^Start new/}).waitFor();
+      await page.keyboard.press('j');
+      await page.keyboard.press('j');
+      await page.keyboard.press('Enter');
+      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+    });
+    await hub.open('#tab=panes&token=good', PHONE, async page => {
+      await page.getByRole('link', {name: /a-lead/}).waitFor();
+      await page.getByRole('button', {name: /^Start new/}).waitFor();
+      await page.getByRole('button', {name: /^Switch to/}).waitFor();
+    });
+  } finally {
+    panes = [seat];
+    board = BOARD;
+  }
+});

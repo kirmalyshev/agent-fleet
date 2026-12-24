@@ -325,6 +325,10 @@ pub enum Known {
     TreesResult(TreesResult),
     #[serde(rename = "merge.requested")]
     MergeRequested(MergeRequested),
+    #[serde(rename = "merge.waiting")]
+    MergeWaiting(MergeWaiting),
+    #[serde(rename = "merge.started")]
+    MergeStarted(MergeStarted),
     #[serde(rename = "merge.result")]
     MergeResult(MergeResult),
     #[serde(rename = "merge.done")]
@@ -2149,6 +2153,51 @@ pub struct MergeRequested {
     pub skip_review: Option<String>,
 }
 
+/// The gate of the merge asked by `re` started on the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeStarted {}
+
+/// Why the merge asked by `re` has not started. The host that is to run it says so when the
+/// reason appears or changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeWaiting {
+    pub why: MergeWait,
+}
+
+/// A reader that does not know a `kind` cannot read a state that holds it: a later reason is
+/// `other` until every reader has its own kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MergeWait {
+    /// A due self-update of the host, to `target`, goes first.
+    SelfUpdate {
+        target: String,
+    },
+    /// The gate of another PR runs.
+    Gate {
+        pr: u64,
+    },
+    Other {
+        text: String,
+    },
+}
+
+impl std::fmt::Display for MergeWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SelfUpdate { target } => write!(
+                f,
+                "a self-update of its host to {} goes first",
+                target.chars().take(12).collect::<String>()
+            ),
+            Self::Gate { pr } => write!(f, "the merge gate of #{pr} runs first"),
+            Self::Other { text } => f.write_str(text),
+        }
+    }
+}
+
 /// The `merge.requested` named by `re`, answered by the host that ran it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2495,6 +2544,8 @@ impl Known {
             Self::TreesRequested(_) => "trees.requested",
             Self::TreesResult(_) => "trees.result",
             Self::MergeRequested(_) => "merge.requested",
+            Self::MergeWaiting(_) => "merge.waiting",
+            Self::MergeStarted(_) => "merge.started",
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
@@ -2570,6 +2621,8 @@ impl Known {
             | Self::RetireResult(_)
             | Self::RestartResult(_)
             | Self::TreesResult(_)
+            | Self::MergeWaiting(_)
+            | Self::MergeStarted(_)
             | Self::MergeResult(_)
             | Self::ReviewHandoff(_)
             | Self::UpdateRequested(_)
@@ -2638,6 +2691,8 @@ impl Known {
                 | Self::SpawnRetry(_)
                 | Self::RetireResult(_)
                 | Self::TreesResult(_)
+                | Self::MergeWaiting(_)
+                | Self::MergeStarted(_)
                 | Self::MergeResult(_)
                 | Self::UpdateResult(_)
                 | Self::SweepResult(_)

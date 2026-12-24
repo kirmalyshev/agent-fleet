@@ -91,11 +91,12 @@ agent-fleet retire <agent>             # close it and clean up
 
 ## How it works
 
-<img width="500" alt="Six steps: you say what you want; the coordinator hands it out; the agent works in its own folder; someone else approves it; checks pass and the approved commit is merged; the pane is closed and the folder removed" src="docs/images/one-task.gif">
+<img width="500" alt="A pyramid: you, a coordinator, three leads and five agents. You ask for an iOS app for your recipes. The coordinator splits it into App, Server and Release, the leads split those into tasks, and the agents work at the same time, one on a Mac. Each task is reviewed by its lead or another agent; one goes back to be fixed. Finished work joins again on the way up. One question, free or paid, climbs to you and your answer goes down. You get back: the app is ready to try, and the agents are closed." src="docs/images/team.gif">
 
 - Rules in [`fleet.toml`](docs/GUIDE.md#how-a-task-is-routed) pick each task's agent and machine.
 - A task has one owner.
 - A worktree is a task's own checkout and branch.
+- A pull request is merged only at the approved commit, after the checks pass.
 - `agent-fleet tell` records delivery and retries a message that did not arrive.
 - The host tells the lead when an agent stops, and why.
 - `retire` removes the worktree and stops if it holds uncommitted changes.

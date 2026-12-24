@@ -3,6 +3,7 @@
 import {useSyncExternalStore} from 'react';
 import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
 import {TOKEN, load, save} from './storage.ts';
+import {askBoard} from './useBoard.ts';
 
 /** The task field's place among the presses and the drafts (#1496); an ask's id is never this. */
 export const NEW_TASK = 'new-task';
@@ -23,15 +24,19 @@ type Said = {error?: string; held?: string; until?: string; answer?: string; pen
 
 /** `keepalive` lets the request outlive a page that is closed in the same second. */
 async function call(path: string, body: object): Promise<{status: number; said: Said}> {
+  askBoard();
   const reply = await fetch(path, {
     method: 'POST',
     headers: {Authorization: `Bearer ${load(TOKEN)}`, 'Content-Type': 'application/json'},
     body: JSON.stringify(body),
     keepalive: true,
     signal: AbortSignal.timeout(30_000),
-  }).catch(() => {
-    throw new Error('The hub is unreachable.');
-  });
+  })
+    .catch(() => {
+      throw new Error('The hub is unreachable.');
+    })
+    // Asked a moment later: only a board asked after the reply was heard says what came of it.
+    .finally(() => setTimeout(askBoard, 5));
   return {status: reply.status, said: (await reply.json().catch(() => ({}))) as Said};
 }
 const refusal = (status: number, said: Said) => new Error(said.error || `The hub answered ${status}.`);

@@ -12,6 +12,9 @@ function saved(): Partial<Record<Tab, number>> {
   }
 }
 
+/** Whether the tab the address names comes back scrolled from its top. */
+export const isScrolled = () => (saved()[location.hash.slice(1).split('/')[0] as Tab] ?? 0) > 0;
+
 /**
  * The returned ref goes on the tab's scrolling element. `isReady` says its content is drawn;
  * `isAskedFor` says the address names a card, which wins over the saved place.

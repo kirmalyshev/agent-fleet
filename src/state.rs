@@ -14,13 +14,15 @@ pub use crate::proof::{Kept, Orphan, ProcProof, Service};
 
 use crate::event::{
     ActorKind, AgentQuota, AgentState, Body, COORDINATOR, Event, HangNotice, Known, Level,
-    MergeRequested, MergeResult, MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold,
-    ResourceLimit, SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION, TaskState,
-    TreesRequested, TreesResult, Unqueued, UpdateResult, WorktreeProcs, WorktreeState,
+    MergeRequested, MergeResult, MergeWait, MsgSent, ProcessHog, ProcessHung, QuotaWindow,
+    ResourceHold, ResourceLimit, SpawnRequested, SpawnResult, StuckCause, SweepResult,
+    TYPE_VERSION, TaskState, TreesRequested, TreesResult, Unqueued, UpdateResult, WorktreeProcs,
+    WorktreeState,
 };
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+pub use given::{BOARD_TASK, GivenWork};
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -30,6 +32,7 @@ pub use restarts::Restart;
 mod asks;
 mod episodes;
 mod gates;
+mod given;
 mod jobs;
 mod leads;
 mod mail;
@@ -224,6 +227,10 @@ pub struct State {
     /// `MAX_KILLED`, oldest first out.
     #[serde(default)]
     pub killed: BTreeMap<String, KilledProc>,
+    /// What came of each task given on the board (#1535), keyed by the `TASK`'s event id; at
+    /// most `MAX_GIVEN_WORK`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub given_work: BTreeMap<String, GivenWork>,
     /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
     #[serde(default)]
     pub hogs: BTreeMap<String, Hog>,
@@ -242,7 +249,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, GateRun>,
     /// Work a host detached from itself (#1412), keyed by the `job.started` event id;
-    /// `JobPhase::next` is the only transition table. At most `jobs::MAX_JOBS`, oldest first out.
+    /// `JobPhase::next` is the only transition table. Over `jobs::MAX_JOBS` the oldest finished
+    /// one goes; a running one is never dropped.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub jobs: BTreeMap<String, Job>,
     /// `restart.requested` and its answer, keyed by the request's event id.
@@ -1206,8 +1214,67 @@ pub struct Merge {
     pub project: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<MergeResult>,
+    /// Where an unanswered request stands; the default once `result` is there.
+    #[serde(default)]
+    pub run: MergeRun,
     /// The request's `ts`.
     pub since: DateTime<Utc>,
+}
+
+/// A request's states: asked, its gate running, and answered (`Merge::result`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MergeRun {
+    /// `why`: what the host said holds it back.
+    Requested {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<MergeWait>,
+    },
+    Running,
+}
+
+impl Default for MergeRun {
+    fn default() -> Self {
+        Self::Requested { why: None }
+    }
+}
+
+/// What moves an unanswered request.
+enum MergeMove<'a> {
+    Waits(&'a MergeWait),
+    Starts,
+    Answered(&'a MergeResult),
+}
+
+impl Merge {
+    /// What holds this merge back, while it has neither started nor ended.
+    pub fn waiting(&self) -> Option<&MergeWait> {
+        match &self.run {
+            MergeRun::Requested { why } if self.result.is_none() => why.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The one table. Only the host the request names moves it, and nothing does once it is
+    /// answered; a wait said after the gate started is late.
+    fn apply(&mut self, actor: &str, m: MergeMove) {
+        if self.result.is_some() || actor != format!("host:{}", self.request.host) {
+            return;
+        }
+        match (&self.run, m) {
+            (MergeRun::Requested { .. }, MergeMove::Waits(why)) => {
+                self.run = MergeRun::Requested {
+                    why: Some(why.clone()),
+                };
+            }
+            (MergeRun::Requested { .. }, MergeMove::Starts) => self.run = MergeRun::Running,
+            (_, MergeMove::Answered(result)) => {
+                self.run = MergeRun::default();
+                self.result = Some(result.clone());
+            }
+            (MergeRun::Running, MergeMove::Waits(_) | MergeMove::Starts) => {}
+        }
+    }
 }
 
 /// What an implementer delivered (#457).
@@ -1588,6 +1655,13 @@ impl State {
             }
         }
         self.fold_one(e)
+    }
+
+    /// Moves the merge request `e` answers.
+    fn move_merge(&mut self, e: &Event, m: MergeMove) {
+        if let Some(merge) = e.re.as_ref().and_then(|re| self.merges.get_mut(re)) {
+            merge.apply(&e.actor.id, m);
+        }
     }
 
     fn fold_one(&mut self, e: &Event) {
@@ -2095,7 +2169,13 @@ impl State {
             Known::GateStarted(_) | Known::GateLane(_) | Known::GateFinished(_) => {
                 self.fold_gates(e, k)
             }
-            Known::JobStarted(_) | Known::JobEnded(_) => self.fold_jobs(e, k),
+            Known::JobStarted(_) | Known::JobEnded(_) => {
+                // The gate of the merge a job serves has started.
+                if matches!(k, Known::JobStarted(_)) {
+                    self.move_merge(e, MergeMove::Starts);
+                }
+                self.fold_jobs(e, k)
+            }
             Known::RestartRequested(_) | Known::RestartResult(_) => self.fold_restarts(e, k),
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
@@ -2772,20 +2852,15 @@ impl State {
                         by: e.actor.id.clone(),
                         project: e.project.clone(),
                         result: None,
+                        run: MergeRun::default(),
                         since: ts,
                     },
                 );
             }
+            Known::MergeWaiting(d) => self.move_merge(e, MergeMove::Waits(&d.why)),
+            Known::MergeStarted(_) => self.move_merge(e, MergeMove::Starts),
             // Only the host it names may answer, and only once.
-            Known::MergeResult(d) => {
-                if let Some(re) = &e.re
-                    && let Some(m) = self.merges.get_mut(re)
-                    && m.result.is_none()
-                    && e.actor.id == format!("host:{}", m.request.host)
-                {
-                    m.result = Some(d.clone());
-                }
-            }
+            Known::MergeResult(d) => self.move_merge(e, MergeMove::Answered(d)),
             // `merge.done` ends the PR lifecycle in `apply_pr_lifecycle`; no flat slots remain
             // for a late verdict or READY to resurrect.
             Known::MergeDone(_) => {}
@@ -2865,6 +2940,7 @@ impl State {
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
         self.apply_leads(e, k, agent_down_counted, retire_was);
+        self.follow_given(e, k);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -2887,8 +2963,8 @@ impl State {
             });
             !trusted && !done
         });
-        // A failure is kept while its host still runs the commit it failed on: nothing will ask
-        // that host again until `origin/main` moves, and `doctor` reports it until then. That is
+        // A failure is kept while its host still runs the commit it failed on: its host asks
+        // again only a few times (`update::settled`), and `doctor` reports it until then. That is
         // the newest update the host answered, and only if that answer failed: a later success
         // (even "already current") clears it, as in `doctor`.
         let mut newest: BTreeMap<&str, (DateTime<Utc>, &str, &HostUpdate)> = BTreeMap::new();
@@ -2921,6 +2997,7 @@ impl State {
         });
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
+        self.prune_given();
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));
@@ -6015,6 +6092,108 @@ mod tests {
             r.0 == crate::event::RetireOutcome::Refused && r.1 == "from host:kir",
             "the first answer stands"
         );
+    }
+
+    /// #1607: what holds a merge back is part of its requested state.
+    #[test]
+    fn a_merge_waits_until_its_gate_starts_or_it_is_answered() {
+        use crate::event::{JobStarted, MergeRequested, MergeResult, MergeStarted, MergeWaiting};
+        let mut s = State::default();
+        let request = |s: &mut State| {
+            let req = by(
+                "agent:mac/s/me",
+                Known::MergeRequested(MergeRequested {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: "abcdef1".into(),
+                    host: "box".into(),
+                    allow_pin_rewind: None,
+                    skip_review: None,
+                }),
+            );
+            let id = req.id.clone();
+            s.apply(&req.into_event());
+            id
+        };
+        let waits = |id: &str, host: &str, why: MergeWait| {
+            by(host, Known::MergeWaiting(MergeWaiting { why }))
+                .re(id)
+                .into_event()
+        };
+        let update = MergeWait::SelfUpdate {
+            target: "a".repeat(40),
+        };
+        let gate = MergeWait::Gate { pr: 6 };
+        let starts = |id: &str| {
+            by(
+                "host:box",
+                Known::JobStarted(JobStarted {
+                    kind: "gate".into(),
+                    target: "o/r#7@abcdef1".into(),
+                    pid: 1,
+                    started: Utc::now(),
+                    output: "/log".into(),
+                }),
+            )
+            .re(id)
+            .into_event()
+        };
+        let answer = |id: &str| {
+            let result = MergeResult {
+                ok: true,
+                text: "merged".into(),
+            };
+            by("host:box", Known::MergeResult(result))
+                .re(id)
+                .into_event()
+        };
+
+        let id = request(&mut s);
+        assert_eq!(s.merges[&id].waiting(), None);
+        s.apply(&waits(&id, "host:mac", gate.clone()));
+        assert_eq!(
+            s.merges[&id].waiting(),
+            None,
+            "another host does not say it"
+        );
+        s.apply(&waits(&id, "host:box", update.clone()));
+        assert_eq!(s.merges[&id].waiting(), Some(&update));
+        s.apply(&waits(&id, "host:box", gate.clone()));
+        assert_eq!(s.merges[&id].waiting(), Some(&gate));
+        s.apply(&starts(&id));
+        s.apply(&waits(&id, "host:box", update.clone()));
+        assert_eq!(s.merges[&id].run, MergeRun::Running, "a late wait");
+        assert_eq!(s.merges[&id].waiting(), None);
+
+        // A gate that is the host's own child says it has no job.
+        let id = request(&mut s);
+        let started = |host: &str| {
+            by(host, Known::MergeStarted(MergeStarted {}))
+                .re(&id)
+                .into_event()
+        };
+        s.apply(&waits(&id, "host:box", gate.clone()));
+        s.apply(&started("host:mac"));
+        assert_eq!(s.merges[&id].waiting(), Some(&gate), "another host");
+        s.apply(&started("host:box"));
+        assert_eq!(s.merges[&id].run, MergeRun::Running);
+
+        let id = request(&mut s);
+        s.apply(&waits(&id, "host:box", gate.clone()));
+        s.apply(&answer(&id));
+        s.apply(&waits(&id, "host:box", update));
+        s.apply(&starts(&id));
+        assert_eq!(s.merges[&id].run, MergeRun::default(), "answered");
+        assert_eq!(s.merges[&id].waiting(), None);
+    }
+
+    /// A state saved before `run` was on a merge still loads.
+    #[test]
+    fn a_merge_saved_without_its_run_is_requested() {
+        let old = serde_json::json!({"request": {"repo": "o/r", "pr": 7, "sha": "abcdef1", "host": "box"},
+            "by": "agent:mac/s/me", "project": "p", "since": "2026-01-01T00:00:00Z"});
+        let m: Merge = serde_json::from_value(old).unwrap();
+        assert_eq!(m.run, MergeRun::default());
     }
 
     #[test]

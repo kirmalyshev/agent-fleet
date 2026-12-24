@@ -300,7 +300,8 @@ pub(super) async fn push(
     let remote = format!("refs/remotes/origin/{base}");
     let fetch = format!("+refs/heads/{base}:{remote}");
     let pull = format!("pull/{n}/head");
-    git(&co, &["fetch", "-q", "origin", &fetch, &pull])
+    let args = ["fetch", "-q", "origin", &fetch, &pull];
+    crate::update::retry_fetch(|| git(&co, &args))
         .await
         .map_err(|e| format!("git fetch in {}: {e}", co.display()))?;
     let tip = git(&co, &["rev-parse", &remote]).await?;

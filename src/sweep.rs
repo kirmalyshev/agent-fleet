@@ -15,6 +15,9 @@ use crate::presence::Life;
 use crate::scan::Probe;
 use crate::state::State;
 
+pub(crate) use keep::{Class, EVIDENCE, Keep};
+
+mod keep;
 mod scratchpad;
 mod tmp;
 pub(crate) use scratchpad::kept_by_name;
@@ -532,7 +535,7 @@ pub struct Report {
     pub freed: u64,
     pub removed: Vec<String>,
     /// `(path, bytes, why)` of what a proof refused.
-    pub kept: Vec<(String, u64, String)>,
+    pub kept: Vec<(String, u64, Keep)>,
     /// Each repo's own `[sweep] clean`: `<repo>: <status>, freed <n> GB` (#430).
     pub ran: Vec<String>,
     /// Claude Code transcript leftovers the sweep took: folder count and bytes (#443).
@@ -554,6 +557,11 @@ impl Report {
             && self.kept.is_empty()
             && self.ran.is_empty()
             && self.transcripts.count == 0
+    }
+
+    /// Adds what stays at `path` (or a pass's own name, for a problem), its bytes, and why.
+    pub(crate) fn keep(&mut self, path: impl Into<String>, bytes: u64, why: Keep) {
+        self.kept.push((path.into(), bytes, why));
     }
 
     /// Fold another sweep part into this report, for the full record kept on disk.
@@ -581,10 +589,7 @@ impl Report {
                 if i > 0 {
                     t.push_str(", ");
                 }
-                let reason = stable_reason(p, w)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let reason = w.reason().split_whitespace().collect::<Vec<_>>().join(" ");
                 let p = p.replace(['\n', '\r'], " ");
                 t.push_str(&format!("kept {p} ({:.1} GB): {reason}", *b as f64 / 1e9));
             }
@@ -625,8 +630,8 @@ impl Report {
 /// Work at risk, an unreadable path and an operational problem are never plain bytes.
 pub const KEPT_TELL_FLOOR: u64 = 100_000_000;
 
-/// The words of a keep reason that decide who hears of it. A producer renders the variant into
-/// its reason and the classifiers below ask the same variant, so a wording edit moves both.
+/// Words that several keep reasons share, some of them with `retire`'s refusals, which
+/// `Keep::refused` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phrase {
     UpOrUnproven,
@@ -688,74 +693,10 @@ impl std::fmt::Display for Phrase {
     }
 }
 
-/// Whether a keep reason is expected state rather than news: a live agent holds the
-/// tree, or time alone — the dead-tree dwell — will retire it. Nobody can act on either.
-pub fn quiet_keep(why: &str) -> bool {
-    why.starts_with(Phrase::UpOrUnproven.text())
-        || why.starts_with(Phrase::DownOnly.text())
-        || why.starts_with(Phrase::LiveUses.text())
-        || why.starts_with(Phrase::NotIdle.text())
-        || why.starts_with(Phrase::FleetNeeds.text())
-        || why == Phrase::SessionLive.text()
-        || why == Phrase::FreshLeftovers.text()
-        || why == Phrase::KeptByName.text()
-        || why
-            .split("; its work is in ")
-            .next()
-            .unwrap_or(why)
-            .ends_with(Phrase::UpInIt.text())
-}
-
-/// Whether a keep reason means unprotected work may exist there: uncommitted or unpushed
-/// changes, a stopped rebase or bisect, or commits no branch or merged PR protects. The byte
-/// floor is for plain kept bytes; work at risk is news however small the tree is.
-pub(crate) fn unique_work_keep(why: &str) -> bool {
-    let core = why.split("; its work is in ").next().unwrap_or(why);
-    let core = core.strip_prefix("remove failed: ").unwrap_or(core);
-    core == Phrase::Dirty.text()
-        || core.contains(Phrase::Uncommitted.text())
-        || core == Phrase::Rebase.text()
-        || core.contains(Phrase::Unpushed.text())
-        || core.contains(Phrase::Reflog.text())
-        || core.contains(Phrase::CannotPatch.text())
-        || core.starts_with(Phrase::PrsUnreadable.text())
-        || (core.contains("commit") && core.contains(Phrase::NoBranch.text()))
-        || (core.contains("commit") && core.contains(Phrase::NoRemote.text()))
-}
-
-/// Whether a zero-size keep is really a sweep problem rather than a sized tree: a
-/// broken machine or repo sweep configuration, a failed repo clean or cache prune, or a
-/// filesystem whose free space cannot be read. Size tells nothing about those, so the
-/// floor must not silence them.
-fn problem_keep(path: &str, why: &str) -> bool {
-    matches!(
-        path,
-        "docker" | "uv cache" | "target caches" | "dead worktrees" | "transcripts" | "scratchpads"
-    ) || path.starts_with("clean ")
-        || why.starts_with(Phrase::CachesSkipped.text())
-        || why.starts_with(Phrase::ScratchSkipped.text())
-        || why == Phrase::FreeSpace.text()
-}
-
 /// The one BLOCKED tell a sweep problem becomes: small only because it has no tree
 /// size, never because it costs nothing to leave broken.
-fn problem_tell(path: &str, why: &str) -> String {
+fn problem_tell(path: &str, why: &Keep) -> String {
     format!("disk sweep problem at {path}: {why}")
-}
-
-/// Whether a keep reason is an unreadable path inside the tree (`repos_pushed` marks
-/// its io failures "unreadable"): the one keep a person can act on, so it becomes an
-/// ask rather than a repeated notice.
-pub fn unreadable_keep(why: &str) -> bool {
-    unreadable_detail(why).is_some()
-}
-
-/// The unreadable-path proof inside a keep reason, without the removal or patch text
-/// around it: one path is one ask however the sweep reached it.
-fn unreadable_detail(why: &str) -> Option<&str> {
-    let at = why.find(Phrase::Unreadable.text())?;
-    let detail = &why[at..];
-    Some(detail.split("; its work is in ").next().unwrap_or(detail))
 }
 
 /// What of a sweep report is told, and how, given the keys already told (#456):
@@ -773,66 +714,14 @@ pub struct Told {
     pub keys: Vec<String>,
 }
 
-/// The stable reason a kept path's dedupe key names: proof text around it (the patch a
-/// stash wrote, the pid that happened to hold it, one command's stderr tail) is evidence,
-/// not a new episode. The text itself keeps that evidence; only the key drops it.
-fn stable_reason(path: &str, why: &str) -> String {
-    let core = why.split("; its work is in ").next().unwrap_or(why);
-    if core.starts_with("in use by pid ") {
-        return "in use by pid".into();
-    }
-    if core.starts_with("in use; leaked pids ") {
-        return "in use; leaked pids not stopped".into();
-    }
-    if let Some(rest) = core.strip_prefix("pid ")
-        && let Some((pid, rest)) = rest.split_once(' ')
-        && !pid.is_empty()
-        && pid.chars().all(|c| c.is_ascii_digit())
-        && rest.ends_with(" in it is no idle shell")
-    {
-        return format!("pid <pid> {rest}");
-    }
-    for prefix in ["unpushed; PR lookup failed", Phrase::PrsUnreadable.text()] {
-        if core.starts_with(prefix) {
-            return prefix.into();
-        }
-    }
-    if path.starts_with("clean ") && core.starts_with("skipped: modified/untracked: ") {
-        return "skipped: modified/untracked".into();
-    }
-    if let Some(rest) = core.strip_prefix("remove failed: git ")
-        && let Some((head, _)) = rest.split_once(": ")
-    {
-        return format!("remove failed: git {head}");
-    }
-    if path.starts_with("clean ") {
-        if core.starts_with("timed out after ") {
-            return "timed out".into();
-        }
-        if core.starts_with("spawn") {
-            return "spawn error".into();
-        }
-    }
-    if path == "uv cache" && core.starts_with(UV_IN_USE) {
-        return UV_IN_USE.into();
-    }
-    let command_output = path == "docker"
-        || (path == "uv cache" && core.starts_with("prune "))
-        || (path.starts_with("clean ")
-            && (core.starts_with("exit ") || core.starts_with("killed")));
-    if command_output && let Some((head, _)) = core.split_once(": ") {
-        return head.into();
-    }
-    core.into()
-}
-
 /// The most `sweep.kept` events one sweep writes: a flood of kept items is one report's worth.
 pub const KEPT_EVENTS_MAX: usize = 200;
 
 /// A short stable code for why a path was kept (the `sweep.kept` reason): the stable reason
 /// of the dedupe key, lower-cased to `[a-z0-9_]`, at most 48 characters.
-pub fn kept_code(path: &str, why: &str) -> String {
-    let code: String = stable_reason(path, why)
+pub(crate) fn kept_code(why: &Keep) -> String {
+    let code: String = why
+        .reason()
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -850,9 +739,8 @@ pub fn kept_code(path: &str, why: &str) -> String {
     code.chars().take(48).collect()
 }
 
-fn kept_key(path: &str, why: &str) -> String {
-    let reason = unreadable_detail(why).map_or_else(|| stable_reason(path, why), str::to_string);
-    format!("kept {path} {reason}")
+fn kept_key(path: &str, why: &Keep) -> String {
+    format!("kept {path} {}", why.episode())
 }
 
 pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
@@ -870,22 +758,19 @@ pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
     let mut fresh = Vec::new();
     let mut selected = HashSet::new();
     for (p, b, w) in &rep.kept {
-        let problem = problem_keep(p, w);
-        if quiet_keep(w)
-            || (*b <= KEPT_TELL_FLOOR && !unreadable_keep(w) && !problem && !unique_work_keep(w))
-        {
-            continue;
+        match w.class() {
+            Class::Quiet => continue,
+            Class::Plain if *b <= KEPT_TELL_FLOOR => continue,
+            Class::Unreadable | Class::Problem | Class::Work | Class::Plain => {}
         }
         let k = kept_key(p, w);
         if told.contains(&k) || !selected.insert(k.clone()) {
             continue;
         }
-        if unreadable_keep(w) {
-            out.asks.push((k, unreadable_ask(p, w)));
-        } else if problem {
-            out.asks.push((k, problem_tell(p, w)));
-        } else {
-            fresh.push((p.clone(), *b, w.clone(), k));
+        match w.class() {
+            Class::Unreadable => out.asks.push((k, unreadable_ask(p, &w.to_string()))),
+            Class::Problem => out.asks.push((k, problem_tell(p, w))),
+            _ => fresh.push((p.clone(), *b, w.clone(), k)),
         }
     }
     // A notice names at most the three largest fresh keeps; only a keep it names is
@@ -967,6 +852,11 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// `git`, for a judge: a git that fails keeps what it was asked about.
+async fn ask(dir: &Path, args: &[&str]) -> Result<String, Keep> {
+    git(dir, args).await.map_err(|e| Keep::git(args, e))
+}
+
 /// The newest mtime among the tree root, its `.git` file and its gitdir's HEAD, index and reflog:
 /// a commit, checkout or `git add` touches those, though not the root.
 fn newest_touch(tree: &Path) -> Option<SystemTime> {
@@ -983,6 +873,9 @@ fn newest_touch(tree: &Path) -> Option<SystemTime> {
         .max()
 }
 
+/// `judge`'s word for a tree not yet old enough.
+const TOO_NEW: &str = "too new";
+
 /// Whether `tree` may go: the HEAD it vetted, or `Err(reason)` to keep it. `idle` is the age it
 /// must have reached.
 pub async fn judge(
@@ -990,24 +883,31 @@ pub async fn judge(
     probe: Prober,
     idle: Option<Duration>,
     pr_head: PrHead,
-) -> Result<String, String> {
+) -> Result<String, Keep> {
     if let Some(idle) = idle {
-        let touched = newest_touch(tree).ok_or("unproven: no mtime")?;
+        let touched = newest_touch(tree).ok_or_else(|| Keep::unproven("no mtime"))?;
         if touched.elapsed().unwrap_or_default() < idle {
-            return Err("too new".into());
+            return Err(Keep::quiet(TOO_NEW));
         }
     }
-    let p = probe(tree).await.map_err(|e| format!("unproven: {e}"))?;
+    let p = probe(tree).await.map_err(Keep::unproven)?;
     if !p.holders.is_empty() {
-        return Err("in use".into());
+        return Err(Keep::plain("in use"));
     }
     vet(tree, pr_head).await
 }
 
+fn submodule_work() -> Keep {
+    Keep::work(format!(
+        "a submodule with uncommitted or {} work",
+        Phrase::Unpushed
+    ))
+}
+
 /// `judge`'s git half: the HEAD of a tree that holds no unique work, or why it stays.
-pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, String> {
+pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
     if kept_by_name(tree) {
-        return Err(Phrase::KeptByName.to_string());
+        return Err(Keep::quiet(Phrase::KeptByName.text()));
     }
     // A rebase or bisect stopped in it is someone's state, though the tree reads clean.
     let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
@@ -1016,14 +916,14 @@ pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, String> 
             .iter()
             .any(|f| g.join(f).exists())
     }) {
-        return Err(Phrase::Rebase.to_string());
+        return Err(Keep::work(Phrase::Rebase.text()));
     }
     // Named flags: a `status.showUntrackedFiles=no` must not hide work.
-    if !git(tree, &STATUS).await?.trim().is_empty() {
-        return Err(Phrase::Dirty.to_string());
+    if !ask(tree, &STATUS).await?.trim().is_empty() {
+        return Err(Keep::work(Phrase::Dirty.text()));
     }
-    let tip = git(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
-    if git(tree, &["branch", "-r", "--contains", &tip])
+    let tip = ask(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    if ask(tree, &["branch", "-r", "--contains", &tip])
         .await?
         .trim()
         .is_empty()
@@ -1032,15 +932,12 @@ pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, String> 
         // GitHub keeps it under the PR: no work is lost.
         match pr_head(tree, &tip).await {
             Ok(true) => {}
-            Ok(false) => return Err(Phrase::Unpushed.to_string()),
-            Err(e) => return Err(format!("{}; PR lookup failed: {e}", Phrase::Unpushed)),
+            Ok(false) => return Err(Keep::work(Phrase::Unpushed.text())),
+            Err(e) => return Err(Keep::pr_lookup_failed(&e)),
         }
     }
     if submodules_pushed_blocking(tree).await == Some(false) {
-        return Err(format!(
-            "a submodule with uncommitted or {} work",
-            Phrase::Unpushed
-        ));
+        return Err(submodule_work());
     }
     Ok(tip)
 }
@@ -1058,25 +955,26 @@ const STATUS: [&str; 4] = [
 /// even where a config hides it, every checked-out submodule clean, and every submodule git
 /// dir under the tree's own `modules/` (nested, deinited) with its commits on a remote — and
 /// only then one `--force` (never two, which would also take a locked tree).
-pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
+pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
     // Its own repository's checkout: the tree may be a second clone's.
     let t = tree.to_path_buf();
     let main = tokio::task::spawn_blocking(move || crate::retire::main_of(&t))
         .await
-        .map_err(|e| format!("unproven: {e}"))?
-        .ok_or("no main checkout for it")?;
-    if git(tree, &["rev-parse", "HEAD"]).await?.trim() != vetted {
-        return Err("HEAD moved since the proof".into());
+        .map_err(Keep::unproven)?
+        .ok_or_else(|| Keep::plain("no main checkout for it"))?;
+    if ask(tree, &["rev-parse", "HEAD"]).await?.trim() != vetted {
+        return Err(Keep::plain("HEAD moved since the proof"));
     }
-    if !git(tree, &STATUS).await?.trim().is_empty() {
-        return Err("changed since the proof".into());
+    if !ask(tree, &STATUS).await?.trim().is_empty() {
+        return Err(Keep::plain("changed since the proof"));
     }
     // `--force` takes the tree's whole git admin dir, its submodules' git dirs with it: every
     // one of them, nested or deinited, must hold nothing that is not on a remote.
     let t = tree.to_path_buf();
-    tokio::task::spawn_blocking(move || crate::retire::repos_pushed(&t, false))
+    tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t))
         .await
-        .map_err(|e| format!("unproven: {e}"))??;
+        .map_err(Keep::unproven)?
+        .map_err(Keep::refused)?;
     let t = tree.to_string_lossy();
     // Ignored files (build output) do not stop it; no prune, which would drop other trees'
     // metadata too.
@@ -1084,13 +982,11 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String>
         None => &["worktree", "remove", &t],
         Some(true) => &["worktree", "remove", "--force", &t],
         Some(false) => {
-            return Err(format!(
-                "a submodule with uncommitted or {} work",
-                Phrase::Unpushed
-            ));
+            return Err(submodule_work());
         }
     };
-    git(&main, args).await.map(|_| ())
+    let _lock = crate::treelock::lift(tree);
+    ask(&main, args).await.map(|_| ())
 }
 
 /// `retire::submodules_pushed` off the async executor: it shells out to git per submodule.
@@ -1161,9 +1057,7 @@ async fn reap_tree(
     let bytes = measured_size(tree).await;
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
-        Ok(tip) => remove_tree(tree, &tip)
-            .await
-            .map_err(|e| format!("remove failed: {e}")),
+        Ok(tip) => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
         Err(e) => Err(e),
     };
     match verdict {
@@ -1174,8 +1068,8 @@ async fn reap_tree(
                 .push(format!("{path} ({:.1} GB)", bytes as f64 / 1e9));
         }
         // A tree not yet old enough is no news, and the report does not repeat it.
-        Err(why) if why == "too new" => {}
-        Err(why) => rep.kept.push((path, bytes, why)),
+        Err(why) if why.reason() == TOO_NEW => {}
+        Err(why) => rep.keep(path, bytes, why),
     }
 }
 
@@ -1207,11 +1101,11 @@ async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mu
         }
         Ok(None) => {
             let bytes = measured_size(dir).await;
-            rep.kept.push((path, bytes, "in use".into()));
+            rep.keep(path, bytes, Keep::plain("in use"));
         }
         Err(e) => {
             let bytes = measured_size(dir).await;
-            rep.kept.push((path, bytes, format!("unproven: {e}")));
+            rep.keep(path, bytes, Keep::unproven(e));
         }
     }
 }
@@ -1587,11 +1481,8 @@ async fn docker_prune_with(
             }
             Some(Err(e)) => e,
         };
-        rep.kept.push((
-            "docker".into(),
-            0,
-            format!("{} failed: {why}", args[..2].join(" ")),
-        ));
+        let why = format!("{} failed: {why}", args[..2].join(" "));
+        rep.keep("docker", 0, Keep::output(why));
         break;
     }
     if freed > 0 {
@@ -1686,11 +1577,8 @@ async fn sweep_target_caches_with(
 ) {
     let skipped = |rep: &mut Report, why: String| {
         eprintln!("agent-fleet host: target caches: {why}");
-        rep.kept.push((
-            cache.display().to_string(),
-            0,
-            format!("{} {why}", Phrase::CachesSkipped),
-        ));
+        let why = Keep::problem(format!("{} {why}", Phrase::CachesSkipped));
+        rep.keep(cache.display().to_string(), 0, why);
     };
     let max_age = match cfg.max_age() {
         Ok(m) => m,
@@ -1732,8 +1620,7 @@ async fn sweep_target_caches_with(
             .and_then(|r| r.map_err(|e| e.to_string()));
         let Some(age) = newest.ok().and_then(|t| t.elapsed().ok()) else {
             let bytes = measured_size(&d).await;
-            rep.kept
-                .push((d.display().to_string(), bytes, "age unproven".into()));
+            rep.keep(d.display().to_string(), bytes, Keep::plain("age unproven"));
             continue;
         };
         // In use is proven by the reap itself (the same probe as the orphan sweep).
@@ -1873,11 +1760,8 @@ async fn sweep_scratch_targets_with(
     let short = |rep: &mut Report| match free(root) {
         Ok(f) => f < cfg.target_cache_free_gb,
         Err(e) => {
-            rep.kept.push((
-                root.display().to_string(),
-                0,
-                format!("{} {e}", Phrase::ScratchSkipped),
-            ));
+            let why = Keep::problem(format!("{} {e}", Phrase::ScratchSkipped));
+            rep.keep(root.display().to_string(), 0, why);
             false
         }
     };
@@ -1886,14 +1770,11 @@ async fn sweep_scratch_targets_with(
     let mine = std::fs::symlink_metadata(root).is_ok_and(|m| private_dir(&m));
     if !mine {
         if root.exists() {
-            rep.kept.push((
-                root.display().to_string(),
-                0,
-                format!(
-                    "{} not a private directory of this user",
-                    Phrase::ScratchSkipped
-                ),
-            ));
+            let why = format!(
+                "{} not a private directory of this user",
+                Phrase::ScratchSkipped
+            );
+            rep.keep(root.display().to_string(), 0, Keep::problem(why));
         }
         return;
     }
@@ -1922,11 +1803,11 @@ async fn sweep_scratch_targets_with(
         match newest {
             Some(n) if n <= fresh => reap_target(&t, probe, None, rep).await,
             Some(_) => {}
-            None => rep.kept.push((
+            None => rep.keep(
                 t.display().to_string(),
                 measured_size(&t).await,
-                "age unproven".into(),
-            )),
+                Keep::plain("age unproven"),
+            ),
         }
     }
 }
@@ -1952,33 +1833,32 @@ fn scratch_clones(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
 }
 
 /// Ignored files can be the only copy of a `.env` or review notes: a clean tree may hold only
-/// regenerable build output among them.
-async fn only_build_output_ignored(dir: &Path) -> Result<(), String> {
+/// regenerable build output among them. `changed` words any other change.
+async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Keep> {
     let status = [
         "status",
         "--porcelain",
         "--untracked-files=normal",
         "--ignored=matching",
     ];
-    for l in git(dir, &status).await?.lines() {
+    for l in ask(dir, &status).await?.lines() {
         let regenerable = l
             .strip_prefix("!! ")
             .is_some_and(|p| ["target/", "node_modules/", ".venv/"].contains(&p));
         if !regenerable {
-            let why = if l.starts_with("!! ") {
-                "has ignored files"
+            return Err(if l.starts_with("!! ") {
+                Keep::work("has ignored files")
             } else {
-                Phrase::Dirty.text()
-            };
-            return Err(why.into());
+                Keep::work(changed.text())
+            });
         }
     }
     Ok(())
 }
 
 /// A scratch merge: HEAD detached, and all it adds to the remotes is merge commits.
-async fn scratch_merge(dir: &Path) -> Result<bool, String> {
-    let head = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+async fn scratch_merge(dir: &Path) -> Result<bool, Keep> {
+    let head = ask(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
     let own = [
         "rev-list",
         "--no-merges",
@@ -1987,35 +1867,159 @@ async fn scratch_merge(dir: &Path) -> Result<bool, String> {
         "--not",
         "--remotes",
     ];
-    Ok(head.trim() == "HEAD" && git(dir, &own).await?.trim() == "0")
+    Ok(head.trim() == "HEAD" && ask(dir, &own).await?.trim() == "0")
+}
+
+/// Whether every submodule of the clone at `dir` goes with it (#1516). Only the standard
+/// layout does: each gitlink, nested ones too, checked out with a `.git` file into the clone's
+/// own `modules/`, clean, pushed, with no stash and no commit only a reflog holds, and no
+/// other module in there. Any other layout keeps the clone: each has a place of its own for
+/// unique work. `Err` names what keeps it.
+async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
+    let modules = dir.join(".git/modules");
+    let home = std::fs::canonicalize(&modules).ok();
+    let mut checked_out = BTreeSet::new();
+    let mut todo = vec![PathBuf::new()];
+    while let Some(at) = todo.pop() {
+        let index = ask(&dir.join(&at), &["ls-files", "-s", "-z"]).await?;
+        for entry in index.split('\0').filter(|e| e.starts_with("160000 ")) {
+            let Some((_, path)) = entry.split_once('\t') else {
+                return Err(Keep::unproven("an unreadable index entry"));
+            };
+            let name = at.join(path);
+            let gitdir = judge_submodule(&dir.join(&name), home.as_deref())
+                .await
+                .map_err(|why| why.within(&format!("submodule {}: ", name.display())))?;
+            checked_out.insert(gitdir);
+            todo.push(name);
+        }
+    }
+    if let Some(home) = &home {
+        for module in module_gitdirs(home)? {
+            let name = module.strip_prefix(home).unwrap_or(&module);
+            let name = name.to_string_lossy().replace("/modules/", "/");
+            if !checked_out.contains(&module) {
+                return Err(Keep::plain(format!("module {name} is not checked out")));
+            }
+            let none = match std::fs::read_dir(module.join("worktrees")) {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(list) => list.count() == 0,
+            };
+            if !none {
+                return Err(Keep::plain(format!(
+                    "submodule {name}: has linked worktrees"
+                )));
+            }
+        }
+    }
+    if checked_out.is_empty() {
+        return Ok(());
+    }
+    // And what retire asks before it takes a tree's submodules.
+    let clone = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&clone))
+        .await
+        .map_err(Keep::unproven)?
+        .map_err(Keep::refused)
+}
+
+/// The git dir of the submodule checked out at `sub`, when it is the standard layout under
+/// `modules` and holds no unique work.
+async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, Keep> {
+    match std::fs::symlink_metadata(sub.join(".git")) {
+        Ok(m) if m.is_file() => {}
+        Ok(m) if m.is_dir() => return Err(Keep::plain("keeps its git dir in its checkout")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Keep::plain("not checked out"));
+        }
+        _ => return Err(Keep::unproven("its .git is no file")),
+    }
+    let gitdir = crate::scan::worktree_gitdir(&sub.to_string_lossy())
+        .and_then(|g| std::fs::canonicalize(g).ok())
+        .filter(|g| modules.is_some_and(|m| g.starts_with(m)))
+        .ok_or_else(|| Keep::plain("its git dir is not under the clone's modules"))?;
+    if scratchpad::in_progress(&gitdir) {
+        return Err(Keep::work(Phrase::Rebase.text()));
+    }
+    only_build_output_ignored(sub, Phrase::Uncommitted).await?;
+    let on = ask(sub, &["branch", "-r", "--contains", "HEAD"]).await?;
+    if on.trim().is_empty() {
+        return Err(Keep::work(Phrase::Unpushed.text()));
+    }
+    if !ask(sub, &["stash", "list"]).await?.trim().is_empty() {
+        return Err(Keep::work("has a stash"));
+    }
+    let ahead = [
+        "rev-list",
+        "--count",
+        "--all",
+        "--reflog",
+        "--not",
+        "--remotes",
+    ];
+    if ask(sub, &ahead).await?.trim() != "0" {
+        return Err(Keep::work(Phrase::Reflog.text()));
+    }
+    Ok(gitdir)
+}
+
+/// Every git dir under `modules`, nested ones too. Anything else in there is unknown.
+fn module_gitdirs(modules: &Path) -> Result<Vec<PathBuf>, Keep> {
+    let mut out = Vec::new();
+    let mut dirs = vec![modules.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let unproven = |e: std::io::Error| Keep::unproven(format!("{}: {e}", dir.display()));
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+            let nested = dir.join("modules");
+            if nested.try_exists().map_err(unproven)? {
+                dirs.push(nested);
+            }
+            out.push(dir);
+            continue;
+        }
+        // A submodule name with `/` nests plain directories.
+        for e in std::fs::read_dir(&dir).map_err(unproven)? {
+            let e = e.map_err(unproven)?;
+            if e.file_type().map_err(unproven)?.is_dir() {
+                dirs.push(e.path());
+            } else if e.file_name() != ".DS_Store" {
+                return Err(Keep::unproven(format!(
+                    "{} is no module",
+                    e.path().display()
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the clone at `dir` holds nothing that is not safe elsewhere, or `Err(reason)`: no
-/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule, and every local
+/// rebase/bisect, clean tree, no stash, no linked worktree, no submodule that `judge_submodules` keeps it for, and every local
 /// branch, tag and HEAD tip on a remote branch or the head of a merged or closed PR.
 /// With `pad`, an ended session's scratchpad that holds it (#1402): its worktrees may lie in
 /// the pad, a detached scratch merge is no work, and a commit only a reflog holds is.
-async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<String, String> {
+async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<String, Keep> {
     if scratchpad::in_progress(&dir.join(".git")) {
-        return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
+        return Err(Keep::work(
+            "a rebase, merge, cherry-pick, revert or bisect in progress",
+        ));
     }
-    if dir.join(".gitmodules").exists() {
-        return Err("has submodules".into());
+    // Before the clone's own status, which would call a submodule's work the clone's.
+    judge_submodules(dir).await?;
+    only_build_output_ignored(dir, Phrase::Dirty).await?;
+    if !ask(dir, &["stash", "list"]).await?.trim().is_empty() {
+        return Err(Keep::work("has a stash"));
     }
-    only_build_output_ignored(dir).await?;
-    if !git(dir, &["stash", "list"]).await?.trim().is_empty() {
-        return Err("has a stash".into());
-    }
-    let wt = git(dir, &["worktree", "list", "--porcelain"]).await?;
+    let wt = ask(dir, &["worktree", "list", "--porcelain"]).await?;
     // The first one listed is the clone itself.
     let mut linked = wt
         .lines()
         .filter_map(|l| l.strip_prefix("worktree "))
         .skip(1);
     if linked.any(|w| !pad.is_some_and(|p| Path::new(w).starts_with(p))) {
-        return Err("has linked worktrees".into());
+        return Err(Keep::plain("has linked worktrees"));
     }
-    let head = git(dir, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    let head = ask(dir, &["rev-parse", "HEAD"]).await?.trim().to_string();
     if pad.is_some() {
         let lost = [
             "rev-list",
@@ -2026,15 +2030,15 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
             "--remotes",
             "--all",
         ];
-        if git(dir, &lost).await?.trim() != "0" {
-            return Err(Phrase::Reflog.to_string());
+        if ask(dir, &lost).await?.trim() != "0" {
+            return Err(Keep::work(Phrase::Reflog.text()));
         }
     }
     let scratch = pad.is_some() && scratch_merge(dir).await?;
-    let extra = git(dir, &["rev-list", "--count", "--all", "--not", "--remotes"]).await?;
+    let extra = ask(dir, &["rev-list", "--count", "--all", "--not", "--remotes"]).await?;
     if extra.trim() != "0" {
         // Commits on no remote are fine only as the head of a merged or closed PR.
-        let refs = git(dir, &["for-each-ref", "--format=%(refname) %(objectname)"]).await?;
+        let refs = ask(dir, &["for-each-ref", "--format=%(refname) %(objectname)"]).await?;
         let tips: BTreeSet<&str> = refs
             .lines()
             .filter(|l| !l.starts_with("refs/remotes/"))
@@ -2042,15 +2046,15 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
             .chain((!scratch).then_some(head.as_str()))
             .collect();
         for tip in tips {
-            if git(dir, &["branch", "-r", "--contains", tip])
+            if ask(dir, &["branch", "-r", "--contains", tip])
                 .await?
                 .trim()
                 .is_empty()
             {
                 match pr_head(dir, tip).await {
                     Ok(true) => {}
-                    Ok(false) => return Err(Phrase::Unpushed.to_string()),
-                    Err(e) => return Err(format!("{}; PR lookup failed: {e}", Phrase::Unpushed)),
+                    Ok(false) => return Err(Keep::work(Phrase::Unpushed.text())),
+                    Err(e) => return Err(Keep::pr_lookup_failed(&e)),
                 }
             }
         }
@@ -2058,27 +2062,55 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
     Ok(head)
 }
 
-/// The clones among `clones` that another of them borrows objects from (`objects/info/alternates`):
-/// deleting one would corrupt the borrower.
-fn lent(clones: &[PathBuf]) -> BTreeSet<PathBuf> {
+/// The object stores the clone at `dir` borrows from: the alternates of its own objects and of
+/// every git dir under its `modules/`, since a submodule borrows on its own. `Err` when that
+/// cannot be read: what it borrows is unknown.
+fn borrowed(dir: &Path) -> Result<Vec<PathBuf>, Keep> {
+    let git = dir.join(".git");
+    let unproven = |p: &Path, e: std::io::Error| Keep::unproven(format!("{}: {e}", p.display()));
+    let modules = git.join("modules");
+    let mut gitdirs = match modules.try_exists() {
+        Ok(true) => module_gitdirs(&modules)?,
+        Ok(false) => Vec::new(),
+        Err(e) => return Err(unproven(&modules, e)),
+    };
+    gitdirs.push(git);
+    let mut out = Vec::new();
+    for gitdir in gitdirs {
+        let objects = gitdir.join("objects");
+        let list = objects.join("info/alternates");
+        let text = match std::fs::read_to_string(&list) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unproven(&list, e)),
+        };
+        out.extend(
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| std::fs::canonicalize(objects.join(l.trim())).ok()),
+        );
+    }
+    Ok(out)
+}
+
+/// Why a clone another one borrows from stays.
+const LENDS: &str = "another clone borrows its objects";
+
+/// The clones among `clones` that another of them borrows objects from (`borrowed`): deleting
+/// one would corrupt the borrower. `Err` when one of them cannot say what it borrows.
+fn lent(clones: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Keep> {
     let mut out = BTreeSet::new();
     for c in clones {
-        let objects = c.join(".git/objects");
-        let Ok(t) = std::fs::read_to_string(objects.join("info/alternates")) else {
-            continue;
-        };
-        for l in t.lines().filter(|l| !l.starts_with('#')) {
-            if let Ok(a) = std::fs::canonicalize(objects.join(l.trim())) {
-                out.extend(
-                    clones
-                        .iter()
-                        .filter(|o| a.starts_with(o.join(".git")))
-                        .cloned(),
-                );
-            }
+        for a in borrowed(c)? {
+            out.extend(
+                clones
+                    .iter()
+                    .filter(|o| a.starts_with(o.join(".git")))
+                    .cloned(),
+            );
         }
     }
-    out
+    Ok(out)
 }
 
 /// The newest mtime of a clone's root and its `.git`'s HEAD, index and reflog.
@@ -2117,41 +2149,37 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
     let lent = lent(&clones);
     for c in clones.into_iter().filter(|c| !kept_by_name(c)) {
         let path = c.display().to_string();
-        if lent.contains(&c) {
-            rep.kept.push((
-                path,
-                measured_size(&c).await,
-                "another clone borrows its objects".into(),
-            ));
+        let why = match &lent {
+            Ok(l) => l.contains(&c).then(|| Keep::plain(LENDS)),
+            Err(why) => Some(why.clone()),
+        };
+        if let Some(why) = why {
+            rep.keep(path, measured_size(&c).await, why);
             continue;
         }
         let Some(touched) = clone_touch(&c) else {
-            rep.kept
-                .push((path, measured_size(&c).await, "unproven: no mtime".into()));
+            rep.keep(path, measured_size(&c).await, Keep::unproven("no mtime"));
             continue;
         };
         if touched.elapsed().unwrap_or_default() < TREE_IDLE {
             continue;
         }
         let verdict = match probe(&c).await {
-            Err(e) => Err(format!("unproven: {e}")),
-            Ok(p) if !p.holders.is_empty() => Err("in use".into()),
+            Err(e) => Err(Keep::unproven(e)),
+            Ok(p) if !p.holders.is_empty() => Err(Keep::plain("in use")),
             Ok(_) => judge_clone(&c, None, pr_head).await,
         };
         let vetted = match verdict {
             Ok(v) => v,
             Err(why) => {
-                rep.kept.push((path, measured_size(&c).await, why));
+                rep.keep(path, measured_size(&c).await, why);
                 continue;
             }
         };
         // The PR lookups take time: the whole proof is read again right before the move.
         if judge_clone(&c, None, pr_head).await.as_deref() != Ok(vetted.as_str()) {
-            rep.kept.push((
-                path,
-                measured_size(&c).await,
-                "changed since the proof".into(),
-            ));
+            let why = Keep::plain("changed since the proof");
+            rep.keep(path, measured_size(&c).await, why);
             continue;
         }
         reap_target(&c, probe, None, rep).await;
@@ -2166,12 +2194,14 @@ const CLEAN_OUT_CAP: u64 = 64 * 1024;
 /// The stderr tail a report line may carry.
 const CLEAN_TAIL: usize = 200;
 
+const CLEAN_TOUCHED: &str = "skipped: modified/untracked";
+
 /// The `clean` argv committed on `dir`'s default branch (`origin/HEAD`) — never the working
 /// tree's, which an agent edits (#430). No committed file or no argv is `None`. `Err` is a
 /// reported skip: argv[0] must be a path inside the checkout, and both it and
 /// `.agent-fleet/fleet.toml` must be tracked and unmodified — an uncommitted edit would
 /// otherwise become code the host runs.
-pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, String> {
+pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
     #[derive(serde::Deserialize)]
     struct Fleet {
         #[serde(default)]
@@ -2182,25 +2212,26 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, String> {
         #[serde(default)]
         clean: Vec<String>,
     }
+    let skipped = |why: String| Keep::problem(format!("skipped: {why}"));
     let key = "origin/HEAD:.agent-fleet/fleet.toml";
     if git(dir, &["cat-file", "-e", key]).await.is_err() {
         return Ok(None);
     }
-    let src = git(dir, &["show", key]).await?;
-    let f: Fleet = toml::from_str(&src).map_err(|e| format!("{key}: {e}"))?;
+    let src = git(dir, &["show", key]).await.map_err(skipped)?;
+    let f: Fleet = toml::from_str(&src).map_err(|e| skipped(format!("{key}: {e}")))?;
     let argv = f.sweep.clean;
     let Some(prog) = argv.first() else {
         return Ok(None);
     };
     let prog_path = Path::new(prog);
-    let root = std::fs::canonicalize(dir).map_err(|e| format!("checkout: {e}"))?;
+    let root = std::fs::canonicalize(dir).map_err(|e| skipped(format!("checkout: {e}")))?;
     let file = prog_path
         .is_relative()
         .then(|| std::fs::canonicalize(root.join(prog_path)))
         .and_then(|r| r.ok())
         .filter(|f| f.is_file() && f.starts_with(&root));
     if file.is_none() {
-        return Err(format!("{prog}: not a file inside the checkout"));
+        return Err(skipped(format!("{prog}: not a file inside the checkout")));
     }
     // The committed tree only may run: a touched, untracked or ignored argv0 or fleet.toml
     // stops it.
@@ -2215,16 +2246,18 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, String> {
             ".agent-fleet/fleet.toml",
         ],
     )
-    .await?;
+    .await
+    .map_err(skipped)?;
     if !dirty.trim().is_empty() {
-        return Err(format!(
+        let touched = format!(
             "modified/untracked: {}",
             dirty
                 .lines()
                 .map(|l| l.get(3..).unwrap_or(l).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
-        ));
+        );
+        return Err(skipped(touched).stable(CLEAN_TOUCHED));
     }
     // A checkout may sit on another branch whose argv0 is not the default branch's; what runs
     // is what the repo committed there, nothing else.
@@ -2232,7 +2265,7 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, String> {
         .await
         .is_err()
     {
-        return Err(format!("{prog}: differs from default branch"));
+        return Err(skipped(format!("{prog}: differs from default branch")));
     }
     Ok(Some(argv))
 }
@@ -2244,6 +2277,17 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, String> {
 /// sweep.
 pub async fn run_repo_clean(repo: &str, dir: &Path, argv: &[String], rep: &mut Report) {
     run_repo_clean_with(repo, dir, argv, REPO_CLEAN_LIMIT, rep, free_gb).await;
+}
+
+/// The keep of a clean that gave no exit status, from what went wrong.
+fn clean_error(what: &str) -> fn(String) -> Keep {
+    if what.starts_with("timed out after ") {
+        |text| Keep::problem(text).stable("timed out")
+    } else if what.starts_with("spawn") {
+        |text| Keep::problem(text).stable("spawn error")
+    } else {
+        Keep::problem
+    }
 }
 
 async fn run_repo_clean_with(
@@ -2265,7 +2309,7 @@ async fn run_repo_clean_with(
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
     let (what, failed) = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
-        Ok(o) if o.status.success() => ("exit 0".to_string(), false),
+        Ok(o) if o.status.success() => ("exit 0".to_string(), None),
         Ok(o) => {
             let status = o
                 .status
@@ -2280,9 +2324,16 @@ async fn run_repo_clean_with(
                 .chars()
                 .take(CLEAN_TAIL)
                 .collect::<String>();
-            (format!("{status}: {tail}"), true)
+            (
+                format!("{status}: {tail}"),
+                Some(Keep::output as fn(String) -> Keep),
+            )
         }
-        Err(e) => (format!("{e:#}"), true),
+        Err(e) => {
+            let what = format!("{e:#}");
+            let why = clean_error(&what);
+            (what, Some(why))
+        }
     };
     let (freed, delta) = match before.and_then(|b| free(dir).ok().map(|a| a - b)) {
         Some(d) if d >= 0.0 => ((d * 1e9) as u64, format!("freed {d:.1} GB")),
@@ -2290,9 +2341,8 @@ async fn run_repo_clean_with(
         None => (0, "delta unproven".to_string()),
     };
     rep.freed += freed;
-    if failed {
-        rep.kept
-            .push((format!("clean {repo}"), 0, format!("{what}, {delta}")));
+    if let Some(why) = failed {
+        rep.keep(format!("clean {repo}"), 0, why(format!("{what}, {delta}")));
     } else {
         rep.ran.push(format!("{repo}: {what}, {delta}"));
     }
@@ -2331,7 +2381,7 @@ async fn uv_prune_with(uv: &Path, probe: Prober, rep: &mut Report) -> Option<Str
             if stderr.contains(UV_LOCKED) {
                 uv_in_use(uv, probe).await
             } else {
-                format!("prune {}: {}", o.status, stderr.trim())
+                Keep::output(format!("prune {}: {}", o.status, stderr.trim()))
             }
         }
         Err(e)
@@ -2342,15 +2392,15 @@ async fn uv_prune_with(uv: &Path, probe: Prober, rep: &mut Report) -> Option<Str
         {
             return None;
         }
-        Err(e) => format!("skipped: {e}"),
+        Err(e) => Keep::problem(format!("skipped: {e}")),
     };
-    rep.kept.push(("uv cache".into(), 0, why));
+    rep.keep("uv cache", 0, why);
     None
 }
 
 /// The kept line of a held uv cache: who has its lock file open, each one's agent when its
 /// environment names one, and since when it runs. No path: the line goes into a tell.
-async fn uv_in_use(uv: &Path, probe: Prober) -> String {
+async fn uv_in_use(uv: &Path, probe: Prober) -> Keep {
     let mut c = tokio::process::Command::new(uv);
     c.args(["cache", "dir"]);
     let holders = match crate::kill::limited(c, UV_LIMIT).await {
@@ -2384,7 +2434,10 @@ async fn uv_in_use(uv: &Path, probe: Prober) -> String {
     } else {
         named.join(", ")
     };
-    format!("{UV_IN_USE}: {who}; not pruned, the next sweep tries again")
+    Keep::problem(format!(
+        "{UV_IN_USE}: {who}; not pruned, the next sweep tries again"
+    ))
+    .stable(UV_IN_USE)
 }
 
 /// How long `agent` has been dead at `now` (#438): its `agent.down` (`gone`), or — never
@@ -2499,26 +2552,28 @@ pub fn unseen_after(
 
 /// Whether the tree `d` describes may be retired now (#438); `Err(why)` keeps it. `down`
 /// must reach `after`; everything unproven keeps it.
-pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> Result<(), String> {
+pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> Result<(), Keep> {
     if !crate::tree::may_retire(
         d.tree,
         d.now,
         chrono::Duration::from_std(after).unwrap_or(chrono::Duration::MAX),
     ) {
         return Err(match d.tree {
-            crate::tree::Tree::Dead { since } => format!(
+            crate::tree::Tree::Dead { since } => Keep::quiet(format!(
                 "{}{}",
                 Phrase::DownOnly,
                 crate::ui::dur((d.now - *since).num_milliseconds().max(0) as u64)
-            ),
-            crate::tree::Tree::Claimed { .. } => "its spawn is claimed but unanswered".into(),
-            crate::tree::Tree::Booting { .. } => "its agent is booting or never came up".into(),
-            crate::tree::Tree::Retiring { .. } => "a retire still owns it".into(),
-            _ => Phrase::UpOrUnproven.to_string(),
+            )),
+            crate::tree::Tree::Claimed { .. } => Keep::plain("its spawn is claimed but unanswered"),
+            crate::tree::Tree::Booting { .. } => {
+                Keep::plain("its agent is booting or never came up")
+            }
+            crate::tree::Tree::Retiring { .. } => Keep::plain("a retire still owns it"),
+            _ => Keep::quiet(Phrase::UpOrUnproven.text()),
         });
     }
     if !commits_safe(d.branch, d.tip, d.prs, d.ahead) {
-        return Err(if d.branch.is_none() {
+        return Err(Keep::work(if d.branch.is_none() {
             format!(
                 "{} commit{} {}",
                 d.ahead,
@@ -2532,7 +2587,7 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
                 if d.ahead == 1 { "" } else { "s" },
                 Phrase::NoRemote
             )
-        });
+        }));
     }
     for &pid in d.holders {
         if !idle_shell(procs, pid, d.shell_panes) {
@@ -2540,17 +2595,17 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
                 .0
                 .get(&pid)
                 .map_or_else(|| "a process".into(), |p| p.name.clone());
-            return Err(format!("pid {pid} ({what}) in it is no idle shell"));
+            return Err(Keep::no_idle_shell(pid, &what));
         }
     }
     // We should be able to read our own: a same-uid process /proc hides that started
     // after the tree was made is odd and may hold it — fail closed (#438).
     if d.unseen > 0 {
-        return Err(format!(
-            "unproven: {} unreadable process{} of this uid",
+        return Err(Keep::unproven(format!(
+            "{} unreadable process{} of this uid",
             d.unseen,
             if d.unseen == 1 { "" } else { "es" }
-        ));
+        )));
     }
     Ok(())
 }
@@ -2580,15 +2635,18 @@ pub fn retired_tmp_since(
         .filter(|sp| sp.request.host == host)
         .map(|sp| sp.request.agent.as_str())
         .filter(|a| retired(s, a))
-        // A renamed agent's scratch dir keeps the name it was spawned with (#711).
-        .flat_map(|a| {
-            let olds = s.renamed.iter().filter(move |(_, now)| *now == a);
-            std::iter::once(a).chain(olds.map(|(old, _)| old.as_str()))
-        })
-        .filter_map(|a| Some((crate::tmpdir::dir(a)?, s.agents.away_since(a))))
+        .flat_map(|a| s.scratch_names(a).map(move |dir_of| (a, dir_of)))
         // A retire of it did not remove its tree: its scratch may be all that is left of the
         // run (#1444).
-        .filter(|(d, _)| !crate::tmpdir::held(d))
+        .filter_map(|(a, dir_of)| {
+            let d = crate::tmpdir::dir(dir_of)?;
+            let trees = s
+                .spawns
+                .values()
+                .filter(|sp| sp.request.host == host && sp.request.agent == a)
+                .flat_map(|sp| sp.trees());
+            (!crate::tmpdir::held_over(&d, trees)).then(|| (d, s.agents.away_since(dir_of)))
+        })
         .collect();
     d.sort();
     d.dedup();
@@ -2856,7 +2914,7 @@ pub async fn relieve(
             Some(f) if f >= floor => continue,
             Some(_) => {}
             None => {
-                rep.kept.push((path, 0, Phrase::FreeSpace.to_string()));
+                rep.keep(path, 0, Keep::problem(Phrase::FreeSpace.text()));
                 continue;
             }
         }
@@ -2894,13 +2952,9 @@ pub async fn relieve(
                 rep.removed
                     .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
             }
-            Ok(None) if held.is_empty() => rep.kept.push((path, bytes(), "in use".into())),
-            Ok(None) => rep.kept.push((
-                path,
-                bytes(),
-                format!("in use; leaked pids {held:?} not stopped (host log says why)"),
-            )),
-            Err(e) => rep.kept.push((path, bytes(), format!("unproven: {e}"))),
+            Ok(None) if held.is_empty() => rep.keep(path, bytes(), Keep::plain("in use")),
+            Ok(None) => rep.keep(path, bytes(), Keep::leaked(&held)),
+            Err(e) => rep.keep(path, bytes(), Keep::unproven(e)),
         }
     }
 }
@@ -2908,7 +2962,7 @@ pub async fn relieve(
 /// The one decision card (#577) a host sends when it is still under the floor once every
 /// regenerable thing is gone: what is left, largest first, with sizes, for one ask. `None`
 /// when nothing is short.
-pub fn floor_card(short: &[String], kept: &[(String, u64, String)]) -> Option<String> {
+pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<String> {
     if short.is_empty() {
         return None;
     }
@@ -2942,12 +2996,12 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, String)]) -> Option<St
 mod tests {
     #[test]
     fn a_kept_code_is_the_stable_reason_as_a_short_slug() {
-        assert_eq!(kept_code("/t/a", "in use by pid 42"), "in_use_by_pid");
+        assert_eq!(kept_code(&Keep::in_use_by(42, "")), "in_use_by_pid");
         assert_eq!(
-            kept_code("/t/a", "pid 7 sh in it is no idle shell"),
+            kept_code(&Keep::no_idle_shell(7, "sh")),
             "pid_pid_sh_in_it_is_no_idle_shell"
         );
-        assert!(kept_code("/t", &"x ".repeat(100)).len() <= 48);
+        assert!(kept_code(&Keep::plain("x ".repeat(100))).len() <= 48);
     }
 
     use super::*;
@@ -3007,11 +3061,8 @@ mod tests {
         assert!(why.starts_with(&named), "{why}");
         assert!(why.ends_with("the next sweep tries again"), "{why}");
         assert!(!why.contains(&d.display().to_string()), "{why}");
-        assert_eq!(
-            kept_key(path, why),
-            kept_key(path, "cache in use: a process that could not be found")
-        );
-        assert!(problem_keep(path, why));
+        assert_eq!(kept_key(path, why), "kept uv cache cache in use");
+        assert_eq!(why.class(), Class::Problem);
     }
 
     #[tokio::test]
@@ -3546,10 +3597,14 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    fn keptrep(lines: &[(&str, u64, &str)]) -> Report {
+    fn dirty() -> Keep {
+        Keep::work(Phrase::Dirty.text())
+    }
+
+    fn keptrep(lines: &[(&str, u64, Keep)]) -> Report {
         let mut rep = Report::default();
         for (p, b, w) in lines {
-            rep.kept.push((p.to_string(), *b, w.to_string()));
+            rep.keep(*p, *b, w.clone());
         }
         rep
     }
@@ -3559,9 +3614,17 @@ mod tests {
         // The live example of #456: the coordinator's own tree kept because an agent
         // is up in it, in a sweep that freed nothing, must not ring.
         let rep = keptrep(&[
-            ("/t/up", 0, "its agent is up or unproven"),
-            ("/t/shared", 5_000_000_000, "a live agent uses it too"),
-            ("/t/pane", 2_000_000_000, "agent:h/s/a is up in it"),
+            ("/t/up", 0, Keep::quiet(Phrase::UpOrUnproven.text())),
+            (
+                "/t/shared",
+                5_000_000_000,
+                Keep::quiet(Phrase::LiveUses.text()),
+            ),
+            (
+                "/t/pane",
+                2_000_000_000,
+                Keep::quiet("agent:h/s/a is up in it"),
+            ),
         ]);
         let told = select_told(&rep, &HashSet::new());
         assert!(told.info.kept.is_empty(), "live-holder keeps stay out");
@@ -3573,12 +3636,12 @@ mod tests {
     #[test]
     fn a_process_holder_keep_is_not_a_live_agent_and_can_be_news() {
         for why in [
-            "in use",
-            "in use; its work is in patch-a",
-            "in use by pid 42; its work is in patch-a",
-            "pid 26313 (zsh) in it is no idle shell; its work is in patch-a",
+            Keep::plain("in use"),
+            Keep::plain("in use").saved_in("patch-a"),
+            Keep::in_use_by(42, "").saved_in("patch-a"),
+            Keep::no_idle_shell(26313, "zsh").saved_in("patch-a"),
         ] {
-            let rep = keptrep(&[("/t/held", KEPT_TELL_FLOOR + 1, why)]);
+            let rep = keptrep(&[("/t/held", KEPT_TELL_FLOOR + 1, why.clone())]);
             let told = select_told(&rep, &HashSet::new());
             assert_eq!(
                 told.info.kept.len(),
@@ -3590,18 +3653,18 @@ mod tests {
 
     #[test]
     fn a_small_keep_is_silent_until_it_grows_past_the_floor() {
-        let small = keptrep(&[("/t/b", 5, "age unproven")]);
+        let small = keptrep(&[("/t/b", 5, Keep::plain("age unproven"))]);
         let told = select_told(&small, &HashSet::new());
         assert!(told.info.kept.is_empty(), "under the floor: silent");
         assert!(told.keys.is_empty());
-        let big = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "age unproven")]);
+        let big = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, Keep::plain("age unproven"))]);
         let told = select_told(&big, &HashSet::new());
         assert_eq!(told.info.kept.len(), 1, "grown past the floor: news");
     }
 
     #[test]
     fn a_keep_at_the_floor_is_still_silent() {
-        let rep = keptrep(&[("/t/exact", KEPT_TELL_FLOOR, "age unproven")]);
+        let rep = keptrep(&[("/t/exact", KEPT_TELL_FLOOR, Keep::plain("age unproven"))]);
         let told = select_told(&rep, &HashSet::new());
         assert!(
             told.info.kept.is_empty(),
@@ -3613,19 +3676,25 @@ mod tests {
     #[tokio::test]
     async fn unique_work_is_news_under_the_floor_and_goes_out_without_freed_bytes() {
         for why in [
-            "dirty",
-            "unpushed",
-            "unpushed; PR lookup failed: gh: offline",
-            "a rebase or bisect in progress",
-            "2 commits on no branch",
-            "1 commit on no remote and no merged or closed PR",
-            "a submodule with uncommitted or unpushed work",
-            "uncommitted changes",
-            "/w has 2 uncommitted changes; nothing removed.\n  M src/x.rs — edited\ndecide: agent-fleet retire --worktree /w --decide=delete|keep|stash",
-            "/w has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
-            "2 commits of /w only a reflog holds (made on a detached HEAD, or reset away): abc work; check them",
+            dirty(),
+            Keep::work(Phrase::Unpushed.text()),
+            Keep::pr_lookup_failed("gh: offline"),
+            submodule_work(),
+            Keep::refused("2 commits on no branch"),
+            Keep::refused("1 commit on no remote and no merged or closed PR"),
+            Keep::refused("a submodule with uncommitted or unpushed work"),
+            Keep::refused("uncommitted changes"),
+            Keep::refused(
+                "/w has 2 uncommitted changes; nothing removed.\n  M src/x.rs — edited\ndecide: agent-fleet retire --worktree /w --decide=delete|keep|stash",
+            ),
+            Keep::refused(
+                "/w has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
+            ),
+            Keep::refused(
+                "2 commits of /w only a reflog holds (made on a detached HEAD, or reset away): abc work; check them",
+            ),
         ] {
-            let rep = keptrep(&[("/t/work", 5, why)]);
+            let rep = keptrep(&[("/t/work", 5, why.clone())]);
             let told = select_told(&rep, &HashSet::new());
             assert_eq!(
                 told.info.kept.len(),
@@ -3634,7 +3703,7 @@ mod tests {
             );
         }
 
-        let rep = keptrep(&[("/t/work", 5, "dirty")]);
+        let rep = keptrep(&[("/t/work", 5, dirty())]);
         let sent = std::cell::RefCell::new(Vec::new());
         let keys = send_selected(&rep, "test", &HashSet::new(), |kind, text| {
             sent.borrow_mut().push((kind, text));
@@ -3658,9 +3727,17 @@ mod tests {
     #[test]
     fn a_zero_byte_sweep_problem_is_one_block_despite_the_size_floor() {
         let rep = keptrep(&[
-            ("target caches", 0, "skipped, [sweep] config: broken"),
-            ("docker", 0, "container prune failed: disk error"),
-            ("/t/root", 0, "unproven: free space unreadable"),
+            (
+                "target caches",
+                0,
+                Keep::problem("skipped, [sweep] config: broken"),
+            ),
+            (
+                "docker",
+                0,
+                Keep::output("container prune failed: disk error".into()),
+            ),
+            ("/t/root", 0, Keep::problem(Phrase::FreeSpace.text())),
         ]);
         let told = select_told(&rep, &HashSet::new());
         assert_eq!(told.asks.len(), 3, "each failure is told once: {told:?}");
@@ -3680,7 +3757,7 @@ mod tests {
         let rep = keptrep(&[(
             "clean owner/repo",
             0,
-            "exit 3: fixture failed, delta unproven",
+            Keep::output("exit 3: fixture failed, delta unproven".into()),
         )]);
         let told = select_told(&rep, &HashSet::new());
         assert_eq!(
@@ -3693,38 +3770,38 @@ mod tests {
 
     #[test]
     fn a_holder_key_does_not_change_with_only_the_holder_pid() {
-        let key = |why: &str| {
+        let key = |why: Keep| {
             let rep = keptrep(&[("/t/held", KEPT_TELL_FLOOR + 1, why)]);
             select_told(&rep, &HashSet::new()).keys[0].clone()
         };
         assert_eq!(
-            key("pid 42 (zsh) in it is no idle shell"),
-            key("pid 43 (zsh) in it is no idle shell"),
+            key(Keep::no_idle_shell(42, "zsh")),
+            key(Keep::no_idle_shell(43, "zsh")),
             "the same shell episode is one key"
         );
         assert_ne!(
-            key("pid 42 (zsh) in it is no idle shell"),
-            key("pid 42 (cargo) in it is no idle shell"),
+            key(Keep::no_idle_shell(42, "zsh")),
+            key(Keep::no_idle_shell(42, "cargo")),
             "a different holder kind is a different reason"
         );
         assert_eq!(
-            key("in use by pid 42 43"),
-            key("in use by pid 44"),
-            "retire's pid list is evidence, not the episode"
+            key(Keep::in_use_by(42, " (zsh)")),
+            key(Keep::in_use_by(44, "")),
+            "the holder is evidence, not the episode"
         );
         assert_eq!(
-            key("in use; leaked pids [42] not stopped (host log says why)"),
-            key("in use; leaked pids [43, 44] not stopped (host log says why)"),
+            key(Keep::leaked(&[42])),
+            key(Keep::leaked(&[43, 44])),
             "a leaked-holder episode does not rekey as pids come and go"
         );
         assert_eq!(
-            key("unpushed; PR lookup failed: gh: one network error"),
-            key("unpushed; PR lookup failed: gh: another network error"),
+            key(Keep::pr_lookup_failed("gh: one network error")),
+            key(Keep::pr_lookup_failed("gh: another network error")),
             "one unproven-PR episode does not rekey on network noise"
         );
         assert_eq!(
-            key("unproven: its PRs are unreadable: gh: one network error"),
-            key("unproven: its PRs are unreadable: gh: another network error"),
+            key(Keep::prs_unreadable("gh: one network error")),
+            key(Keep::prs_unreadable("gh: another network error")),
             "one PR-read failure does not rekey on network noise"
         );
     }
@@ -3732,7 +3809,7 @@ mod tests {
     #[test]
     fn a_problem_key_does_not_change_with_only_stderr_noise() {
         let key = |why: &str| {
-            let rep = keptrep(&[("docker", 0, why)]);
+            let rep = keptrep(&[("docker", 0, Keep::output(why.into()))]);
             select_told(&rep, &HashSet::new()).asks[0].0.clone()
         };
         assert_eq!(
@@ -3740,46 +3817,52 @@ mod tests {
             key("container prune failed: second stderr"),
             "the same prune failure is one key"
         );
-        let clean_key = |why: &str| {
+        let clean_key = |why: Keep| {
             let rep = keptrep(&[("clean owner/repo", 0, why)]);
             select_told(&rep, &HashSet::new()).asks[0].0.clone()
         };
         assert_eq!(
-            clean_key("exit 3: first stderr, delta unproven"),
-            clean_key("exit 3: second stderr, delta unproven"),
+            clean_key(Keep::output("exit 3: first stderr, delta unproven".into())),
+            clean_key(Keep::output("exit 3: second stderr, delta unproven".into())),
             "the same clean failure is one key"
         );
         assert_ne!(
-            clean_key("exit 3: stderr, delta unproven"),
-            clean_key("exit 4: stderr, delta unproven"),
+            clean_key(Keep::output("exit 3: stderr, delta unproven".into())),
+            clean_key(Keep::output("exit 4: stderr, delta unproven".into())),
             "a different exit is a different reason"
         );
+        let error = |what: &str| clean_error(what)(what.into());
         assert_eq!(
-            clean_key("skipped: modified/untracked: clean.sh"),
-            clean_key("skipped: modified/untracked: clean.sh, .agent-fleet/fleet.toml"),
-            "the files proving one uncommitted-edit skip are evidence"
-        );
-        assert_eq!(
-            clean_key("timed out after 0s, its process group killed, freed 0.0 GB"),
-            clean_key("timed out after 0s, its process group killed, used 2.0 GB"),
+            clean_key(error(
+                "timed out after 0s, its process group killed, freed 0.0 GB"
+            )),
+            clean_key(error(
+                "timed out after 0s, its process group killed, used 2.0 GB"
+            )),
             "one hanging clean is one key however the delta changes"
         );
         assert_eq!(
-            clean_key("spawn: No such file or directory (os error 2), freed 0.0 GB"),
-            clean_key("spawn: Permission denied (os error 13), used 1.0 GB"),
+            clean_key(error(
+                "spawn: No such file or directory (os error 2), freed 0.0 GB"
+            )),
+            clean_key(error("spawn: Permission denied (os error 13), used 1.0 GB")),
             "one clean that cannot start keys on its failure class"
         );
-        let tree_key = |why: &str| kept_key("/t/a", why);
+        let tree_key = |error: &str| {
+            let args = ["worktree", "remove", "/t/a"];
+            let error = format!("git worktree remove /t/a: {error}");
+            kept_key("/t/a", &Keep::git(&args, error).remove_failed())
+        };
         assert_eq!(
-            tree_key("remove failed: git worktree remove /t/a: fatal: '/t/a' is locked"),
-            tree_key("remove failed: git worktree remove /t/a: fatal: a different stderr tail"),
+            tree_key("fatal: '/t/a' is locked"),
+            tree_key("fatal: a different stderr tail"),
             "one worktree removal failure's stderr is evidence, not a new episode"
         );
     }
 
     #[test]
     fn a_keep_waiting_for_the_dead_tree_dwell_is_quiet() {
-        let rep = keptrep(&[("/t/dead", KEPT_TELL_FLOOR + 1, "down only 37m")]);
+        let rep = keptrep(&[("/t/dead", KEPT_TELL_FLOOR + 1, Keep::quiet("down only 37m"))]);
         let told = select_told(&rep, &HashSet::new());
         assert!(
             told.info.kept.is_empty() && told.asks.is_empty(),
@@ -3789,11 +3872,7 @@ mod tests {
 
     #[test]
     fn a_keep_whose_leaked_pids_could_not_stop_is_not_quiet() {
-        let rep = keptrep(&[(
-            "/t/retired",
-            KEPT_TELL_FLOOR + 1,
-            "in use; leaked pids [42] not stopped (host log says why)",
-        )]);
+        let rep = keptrep(&[("/t/retired", KEPT_TELL_FLOOR + 1, Keep::leaked(&[42]))]);
         let told = select_told(&rep, &HashSet::new());
         assert_eq!(
             told.info.kept.len(),
@@ -3808,8 +3887,11 @@ mod tests {
         rep.removed.push("/t/gone (0.0 GB)".into());
         let told = select_told(&rep, &HashSet::new());
         assert!(!told.info.info_worthy(), "0.0 GB freed alone rings no one");
-        rep.kept
-            .push(("/t/big".into(), KEPT_TELL_FLOOR + 1, "age unproven".into()));
+        rep.kept.push((
+            "/t/big".into(),
+            KEPT_TELL_FLOOR + 1,
+            Keep::plain("age unproven"),
+        ));
         let told = select_told(&rep, &HashSet::new());
         assert!(
             told.info.info_worthy(),
@@ -3828,25 +3910,20 @@ mod tests {
             removed: vec!["/t/r-big (1.0 GB)".into(), "/t/r-small (0.0 GB)".into()],
             ..Report::default()
         };
-        rep.kept
-            .push(("/t/k-high".into(), 800_000_000, "dirty".into()));
-        rep.kept
-            .push(("/t/k-mid".into(), 500_000_000, "dirty".into()));
-        rep.kept
-            .push(("/t/k-low".into(), 200_000_000, "dirty".into()));
-        rep.kept
-            .push(("/t/k-fourth".into(), 150_000_000, "dirty".into()));
-        rep.kept
-            .push(("/t/k-tiny".into(), 99_000_000, "dirty".into()));
+        rep.kept.push(("/t/k-high".into(), 800_000_000, dirty()));
+        rep.kept.push(("/t/k-mid".into(), 500_000_000, dirty()));
+        rep.kept.push(("/t/k-low".into(), 200_000_000, dirty()));
+        rep.kept.push(("/t/k-fourth".into(), 150_000_000, dirty()));
+        rep.kept.push(("/t/k-tiny".into(), 99_000_000, dirty()));
         rep.kept.push((
             "/t/k-live".into(),
             900_000_000,
-            "agent:h/s/a is up in it".into(),
+            Keep::quiet("agent:h/s/a is up in it"),
         ));
         rep.kept.push((
             "/t/k-db".into(),
             900_000_000,
-            "unproven: unreadable /t/k-db/data (owner uid 999): Permission denied".into(),
+            Keep::refused("unproven: unreadable /t/k-db/data (owner uid 999): Permission denied"),
         ));
         let notice = select_told(&rep, &HashSet::new())
             .info
@@ -3873,7 +3950,7 @@ mod tests {
 
     #[test]
     fn a_notice_stays_one_line_when_a_path_has_a_newline() {
-        let mut rep = keptrep(&[("/t/broken\npath", KEPT_TELL_FLOOR + 1, "dirty")]);
+        let mut rep = keptrep(&[("/t/broken\npath", KEPT_TELL_FLOOR + 1, dirty())]);
         rep.freed = 100_000_000;
         let notice = select_told(&rep, &HashSet::new()).info.notice("test");
         assert_eq!(notice.lines().count(), 1, "{notice:?}");
@@ -3882,7 +3959,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sent_notice_never_names_a_keep_already_told() {
-        let mut rep = keptrep(&[("/t/old", KEPT_TELL_FLOOR + 1, "dirty")]);
+        let mut rep = keptrep(&[("/t/old", KEPT_TELL_FLOOR + 1, dirty())]);
         rep.freed = 200_000_000;
         rep.removed.push("/t/gone (0.2 GB)".into());
         let prior = HashSet::from(["kept /t/old dirty".to_string()]);
@@ -3902,10 +3979,10 @@ mod tests {
     #[test]
     fn select_told_marks_only_the_three_keeps_a_notice_can_name() {
         let rep = keptrep(&[
-            ("/t/a", 500_000_000, "dirty"),
-            ("/t/b", 400_000_000, "dirty"),
-            ("/t/c", 300_000_000, "dirty"),
-            ("/t/d", 200_000_000, "dirty"),
+            ("/t/a", 500_000_000, dirty()),
+            ("/t/b", 400_000_000, dirty()),
+            ("/t/c", 300_000_000, dirty()),
+            ("/t/d", 200_000_000, dirty()),
         ]);
         let told = select_told(&rep, &HashSet::new());
         assert_eq!(told.info.kept.len(), 3);
@@ -3920,8 +3997,8 @@ mod tests {
     #[test]
     fn a_duplicated_keep_in_one_report_is_selected_once() {
         let rep = keptrep(&[
-            ("/t/b", KEPT_TELL_FLOOR + 1, "dirty"),
-            ("/t/b", KEPT_TELL_FLOOR + 1, "dirty"),
+            ("/t/b", KEPT_TELL_FLOOR + 1, dirty()),
+            ("/t/b", KEPT_TELL_FLOOR + 1, dirty()),
         ]);
         let told = select_told(&rep, &HashSet::new());
         assert_eq!(told.info.kept.len(), 1, "{:?}", told.info.kept);
@@ -3933,12 +4010,14 @@ mod tests {
         let bare = keptrep(&[(
             "/t/db",
             0,
-            "unproven: unreadable /t/db/data (owner uid 999): Permission denied",
+            Keep::refused("unproven: unreadable /t/db/data (owner uid 999): Permission denied"),
         )]);
         let wrapped = keptrep(&[(
             "/t/db",
             0,
-            "remove failed: unproven: unreadable /t/db/data (owner uid 999): Permission denied; its work is in patch-a",
+            Keep::refused("unproven: unreadable /t/db/data (owner uid 999): Permission denied")
+                .remove_failed()
+                .saved_in("patch-a"),
         )]);
         let bare_key = select_told(&bare, &HashSet::new()).asks[0].0.clone();
         let wrapped_key = select_told(&wrapped, &HashSet::new()).asks[0].0.clone();
@@ -3950,13 +4029,17 @@ mod tests {
 
     #[test]
     fn a_big_keep_is_told_once_per_path_and_reason() {
-        let rep = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "dirty")]);
+        let rep = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, dirty())]);
         let told = select_told(&rep, &HashSet::new());
         assert_eq!(told.keys.len(), 1);
         let marked: HashSet<String> = told.keys.iter().cloned().collect();
         let again = select_told(&rep, &marked);
         assert!(again.info.kept.is_empty(), "same tree, same reason: once");
-        let changed = keptrep(&[("/t/b", KEPT_TELL_FLOOR + 1, "unpushed")]);
+        let changed = keptrep(&[(
+            "/t/b",
+            KEPT_TELL_FLOOR + 1,
+            Keep::work(Phrase::Unpushed.text()),
+        )]);
         let told = select_told(&changed, &marked);
         assert_eq!(told.info.kept.len(), 1, "a new reason is news");
     }
@@ -3966,7 +4049,9 @@ mod tests {
         let rep = keptrep(&[(
             "/t/db-tree",
             0,
-            "unproven: unreadable /t/db-tree/pgdata (owner uid 999): Permission denied",
+            Keep::refused(
+                "unproven: unreadable /t/db-tree/pgdata (owner uid 999): Permission denied",
+            ),
         )]);
         let told = select_told(&rep, &HashSet::new());
         assert!(told.info.kept.is_empty(), "an ask instead of a kept line");
@@ -3997,8 +4082,8 @@ mod tests {
     #[test]
     fn removals_and_clean_keeps_still_tell_together() {
         let mut rep = keptrep(&[
-            ("/t/up", 0, "in use"),
-            ("/t/c", KEPT_TELL_FLOOR + 1, "dirty"),
+            ("/t/up", 0, Keep::plain("in use")),
+            ("/t/c", KEPT_TELL_FLOOR + 1, dirty()),
         ]);
         rep.removed.push("/t/a (1.0 GB)".into());
         let told = select_told(&rep, &HashSet::new());
@@ -4599,14 +4684,8 @@ mod tests {
             &mut rep,
         )
         .await;
-        assert_eq!(
-            rep.kept,
-            vec![(
-                "docker".to_string(),
-                0,
-                format!("container prune failed: {denied}")
-            )]
-        );
+        let why = Keep::output(format!("container prune failed: {denied}"));
+        assert_eq!(rep.kept, vec![("docker".to_string(), 0, why)]);
     }
 
     #[tokio::test]
@@ -5079,7 +5158,7 @@ mod tests {
         let mut s = Schedule::default();
         s.note_told_at(&keys, 1_000, &d);
         assert!(s.told().contains("kept /t/a dirty"));
-        let rep = keptrep(&[("/t/a", 5, "dirty")]);
+        let rep = keptrep(&[("/t/a", 5, dirty())]);
         let first: HashSet<String> = s.told().iter().cloned().collect();
         assert!(
             select_told(&rep, &first).info.kept.is_empty(),
@@ -5291,6 +5370,20 @@ mod tests {
             assert!(d.exists(), "{}", d.display());
         }
         assert!(!built.exists(), "only build output is ignored: {rep:?}");
+        // Work that may exist nowhere else is told however small the clone is (#1620).
+        let told = |d: &Path| {
+            let path = d.display().to_string();
+            let kept = rep.kept.iter().filter(|k| k.0 == path).cloned().collect();
+            let rep = Report {
+                kept,
+                ..Report::default()
+            };
+            select_told(&rep, &HashSet::new()).info.kept.len()
+        };
+        for d in [&dirty, &stash, &unpushed, &ignored, &merging] {
+            assert_eq!(told(d), 1, "{}: {rep:?}", d.display());
+        }
+        assert_eq!(told(&linked) + told(&lender), 0, "{rep:?}");
         // A closed PR's head proves the local commit.
         sweep_scratch_clones(&root, idle_probe(), a_pr, &mut rep).await;
         assert!(!merged.exists() && !unpushed.exists(), "{rep:?}");
@@ -5552,6 +5645,7 @@ mod tests {
         std::fs::write(repo.join("clean.sh"), "#!/bin/sh\nexit 1\n").unwrap();
         let e = repo_clean(&repo).await.unwrap_err();
         assert!(e.contains("modified/untracked"), "{e}");
+        assert_eq!(e.reason(), CLEAN_TOUCHED, "the files are evidence");
         sh(&repo, &["checkout", "-q", "--", "clean.sh"]);
         std::fs::write(
             repo.join(".agent-fleet/fleet.toml"),
@@ -5560,6 +5654,7 @@ mod tests {
         .unwrap();
         let e = repo_clean(&repo).await.unwrap_err();
         assert!(e.contains("modified/untracked"), "{e}");
+        assert_eq!(e.reason(), CLEAN_TOUCHED, "the files are evidence");
         sh(&repo, &["checkout", "-q", "--", ".agent-fleet/fleet.toml"]);
         // argv0 outside the checkout — absolute or escaping — is refused.
         for argv0 in ["/etc/hostname", "../outside.sh"] {
@@ -5625,6 +5720,7 @@ mod tests {
         sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         let e = repo_clean(&repo).await.unwrap_err();
         assert!(e.contains("modified/untracked"), "{e}");
+        assert_eq!(e.reason(), CLEAN_TOUCHED, "the files are evidence");
     }
 
     /// An executable `sh` script in `dir`; returns the argv word that runs it.
@@ -5891,15 +5987,15 @@ mod tests {
             .unwrap_err();
             assert_eq!(&why, want);
             assert!(
-                !quiet_keep(&why),
+                why.class() != Class::Quiet,
                 "a transition is not a live holder: {why}"
             );
-            let rep = keptrep(&[("/t/stuck", 0, &why)]);
+            let rep = keptrep(&[("/t/stuck", 0, why.clone())]);
             assert!(
                 select_told(&rep, &HashSet::new()).info.kept.is_empty(),
                 "an unaged transition is ordinary kept bytes, not news: {why}"
             );
-            let big = keptrep(&[("/t/stuck", KEPT_TELL_FLOOR + 1, &why)]);
+            let big = keptrep(&[("/t/stuck", KEPT_TELL_FLOOR + 1, why.clone())]);
             assert_eq!(
                 select_told(&big, &HashSet::new()).info.kept.len(),
                 1,
@@ -6226,7 +6322,7 @@ mod tests {
         s.spawns.insert("e".into(), spawn);
         s.agents.insert_away(id.into(), now);
         assert_eq!(retired_tmp_dirs(&s, "h"), std::slice::from_ref(&scratch));
-        crate::tmpdir::hold(id, tree.to_str().unwrap());
+        crate::tmpdir::hold(id, tree.to_str().unwrap()).unwrap();
         assert!(retired_tmp_dirs(&s, "h").is_empty());
         crate::tmpdir::remove(&scratch).unwrap();
     }
@@ -6237,14 +6333,14 @@ mod tests {
             (
                 "/w/a".to_string(),
                 1_000_000_000,
-                "2 commits on no remote".to_string(),
+                Keep::work("2 commits on no remote"),
             ),
             (
                 "/w/b".to_string(),
                 3_000_000_000,
-                "pid 7 (cargo) in it".to_string(),
+                Keep::plain("pid 7 (cargo) in it"),
             ),
-            ("/w/c".to_string(), 0, "down only 4m".to_string()),
+            ("/w/c".to_string(), 0, Keep::quiet("down only 4m")),
         ];
         assert_eq!(floor_card(&[], &kept), None);
         let none = floor_card(&["/home: 1.2 GB free".into()], &[]).unwrap();
