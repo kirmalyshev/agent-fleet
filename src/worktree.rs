@@ -542,7 +542,7 @@ pub(crate) async fn idle_tree(
     let t = tree.to_path_buf();
     match tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t)).await {
         Ok(Ok(())) => {}
-        Ok(Err(why)) => return Idle::Keep(Keep::refused(why)),
+        Ok(Err(why)) => return Idle::Keep(why),
         Err(e) => return Idle::Keep(Keep::unproven(e)),
     }
     let Some(used) = last_used(path) else {
