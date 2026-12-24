@@ -1,0 +1,84 @@
+//! What the tests that run the built binary share.
+
+use std::process::Command;
+
+/// The listening socket of a hub a test starts, bound here and handed over as a restarting hub
+/// hands its own to its successor (#789). A port chosen and released before the hub binds it can
+/// be taken meanwhile, by a test running beside this one (scripts/ci-test.sh).
+pub struct HubSocket {
+    pub addr: String,
+    socket: std::net::TcpListener,
+}
+
+impl HubSocket {
+    pub fn new() -> Self {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        Self { addr, socket }
+    }
+
+    /// Starts `hub` (`agent-fleet hub`, with `--listen` this address) on the socket, and lets go
+    /// of it here: a hub that dies leaves its port refusing, not queueing.
+    pub fn spawn(self, hub: &mut Command) -> std::process::Child {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let fd = self.socket.as_raw_fd();
+        hub.env("AGENT_FLEET_HUB_FDS", format!("{}={fd}", self.addr));
+        // SAFETY: fcntl alone between fork and exec, clearing close-on-exec in this child only.
+        unsafe {
+            hub.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = hub.spawn().unwrap();
+        drop(self.socket);
+        // Connecting succeeds before the hub is up: wait for an answer.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !answers(&self.addr) {
+            let gone = child.try_wait().unwrap();
+            assert!(
+                gone.is_none() && std::time::Instant::now() < until,
+                "the hub did not start: {gone:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child
+    }
+}
+
+/// Whether something answers an HTTP request at `addr`.
+fn answers(addr: &str) -> bool {
+    use std::io::{Read as _, Write as _};
+    let Ok(mut c) = std::net::TcpStream::connect(addr) else {
+        return false;
+    };
+    let second = Some(std::time::Duration::from_secs(1));
+    c.set_read_timeout(second).unwrap();
+    write!(
+        c,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .is_ok()
+        && c.read(&mut [0; 1]).is_ok_and(|n| n == 1)
+}
+
+/// Writes an executable script from a child process: a write descriptor held here would be
+/// inherited by a child another test thread forks, and running the script then fails with
+/// "Text file busy".
+pub fn write_script(path: &std::path::Path, body: &str) {
+    let ok = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            body,
+        ])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "write {}", path.display());
+}

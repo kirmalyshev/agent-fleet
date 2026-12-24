@@ -15,6 +15,9 @@ use crate::event::*;
 use crate::host::herdr_call;
 use crate::state::State;
 
+mod card;
+pub use card::hook as card_hook;
+
 /// The cap on one hook write, stdin read aside: a hook never slows the program.
 const HOOK_BUDGET: Duration = Duration::from_secs(1);
 

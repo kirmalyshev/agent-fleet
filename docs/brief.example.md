@@ -23,11 +23,13 @@ Rules:
   ```
   A command for the operator goes into `--run "<command>"` (repeatable), never into the
   question; the question says what it does in plain words.
-- Every question to the operator, small, follow-up and repeated ones and approvals to merge,
-  close or deploy included, gets a card with `agent-fleet ask` in the same turn. You may also ask
-  it in chat. Before you end the turn, check `agent-fleet ask ls`. An answer in chat: withdraw the
-  card at once (`agent-fleet ask withdraw <ask-id> --reason "<why>"`). A repeated question whose
-  card is still open needs no second card.
+- A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
+  chat repeats it and says that it is on the board. Small, follow-up and repeated questions and
+  approvals to merge, close or deploy count. A repeated question whose card is still open needs no
+  second card: name the card id. An answer in chat closes the card in the same turn:
+  `agent-fleet ask withdraw <ask-id> --reason "<why>"`. Some approvals count for a program only when
+  the operator types them in one agent's own window (sending mail, signing in): the card then says,
+  from the first time, in which window to answer and gives the sentence to paste.
 - Tells reach you by two channels the fleet writes itself: the message that starts a turn, and the
   `agent-fleet hook unread` context under its own header ("tells sent to you while you worked").
   Each line names its sender (`[fleet a→b]`, older ones `[agent-fleet a→b]`) and ends with the

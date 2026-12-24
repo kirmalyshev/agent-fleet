@@ -1,13 +1,15 @@
-// Which test files each web job of CI runs: `node test/shards.ts <1|2|3|hub>`. `npm test` runs all.
+// Which test files each web job of CI runs: `node test/shards.ts <1|2|3|hub|webkit>`. `npm test` runs all.
 import {spawnSync} from 'node:child_process';
 import {readdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 
-export const SHARDS = ['1', '2', '3', 'hub'] as const;
+export const SHARDS = ['1', '2', '3', 'hub', 'webkit'] as const;
 export type Shard = (typeof SHARDS)[number];
 
 /** Needs the built hub, so the `host-install` job runs it. */
 export const HUB = ['panes.tmux.browser.test.ts'];
+/** Needs WebKit, which only its own job installs. */
+export const WEBKIT = ['startNew.webkit.browser.test.ts'];
 /**
  * The second and third machines', balanced by time. The first takes every file named in no list,
  * so a new one runs.
@@ -22,7 +24,8 @@ export function filesOf(shard: Shard): string[] {
   if (shard === 'hub') return HUB;
   if (shard === '2') return SECOND;
   if (shard === '3') return THIRD;
-  return testFiles().filter(name => ![...HUB, ...SECOND, ...THIRD].includes(name));
+  if (shard === 'webkit') return WEBKIT;
+  return testFiles().filter(name => ![...HUB, ...WEBKIT, ...SECOND, ...THIRD].includes(name));
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

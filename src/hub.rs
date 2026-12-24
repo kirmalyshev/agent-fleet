@@ -551,6 +551,7 @@ impl Hub {
             .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
             .or_else(|| self.state.refuses_adoption(&raw_event))
+            .or_else(|| self.state.refuses_old_name(&raw_event))
         {
             return Err(Reject::Conflict(why));
         }
@@ -605,7 +606,7 @@ impl Hub {
                     | crate::state::AskState::Pending(crate::state::Pending { ask: a, .. }),
                 ) if !self.state.may_withdraw(&e.actor.id, a) => {
                     return Err(Reject::Forbidden(format!(
-                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator)",
+                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator; one about a PR's review rounds, also a lead of that work)",
                         e.actor.id
                     )));
                 }
@@ -4212,6 +4213,47 @@ mod tests {
                 matches!(h.submit(&e), Err(Reject::Conflict(ref m)) if m.contains("no task task:p/never-created"))
             );
         }
+    }
+
+    /// #1634: a renamed agent's `TMPDIR` is the dir of its spawn-time name. A new agent under
+    /// that name would share it, and its pane close would delete it.
+    #[test]
+    fn a_spawn_under_the_old_name_of_a_running_agent_is_refused() {
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut h = hub();
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            serde_json::from_value::<Known>(json!({ "type": "agent.up", "data": {
+                "agent": new, "host": "h", "state": "idle", "pane": "w1:p1" } }))
+            .unwrap(),
+        );
+        h.submit(&serde_json::to_value(up).unwrap()).unwrap();
+        h.state.renamed.insert(old.into(), new.into());
+        let spawn = || {
+            let mut req = spawn_request();
+            (req.name, req.agent) = ("old".into(), old.into());
+            let e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(req)),
+            );
+            serde_json::to_value(e).unwrap()
+        };
+        let refused = h.submit(&spawn());
+        assert!(
+            matches!(&refused, Err(Reject::Conflict(why)) if why.contains("scratch dir")),
+            "{refused:?}"
+        );
+        // Gone for good: nothing runs from the dir, and the name is free.
+        h.state.agents.remove(new);
+        h.submit(&spawn()).unwrap();
     }
 
     /// #474: a handoff's replacement takes the replaced agent's task over: its host may assign

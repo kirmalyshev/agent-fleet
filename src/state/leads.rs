@@ -553,6 +553,31 @@ impl State {
         Some(cwd.split('/').any(|c| c.eq_ignore_ascii_case(short)))
     }
 
+    /// Whether `agent` is a domain lead that is known to work for `repo`.
+    pub(super) fn leads_domain(&self, agent: &str, repo: &str) -> bool {
+        self.roles
+            .get(agent)
+            .is_some_and(|r| r.level == Level::DomainLead)
+            && self.leads_repo(agent, repo) == Some(true)
+    }
+
+    /// Who decides on the review of `worker`'s PR in `repo` (#1326): its lead, else a domain lead
+    /// of the repository, each up and able to read; else the root coordinator.
+    pub fn review_lead(&self, worker: &str, repo: &str, now: DateTime<Utc>) -> Option<String> {
+        self.reporting_lead(worker, now)
+            .or_else(|| {
+                self.up_leads()
+                    .find(|l| {
+                        *l != worker
+                            && self.leads_domain(l, repo)
+                            && !self.stopped_on_account(l)
+                            && !crate::state::limited(self, l, now)
+                    })
+                    .cloned()
+            })
+            .or_else(|| self.coordinator().map(str::to_string))
+    }
+
     /// The invariant behind every start (`standing::plan`), whatever the phase says: a domain
     /// lead of the slot's repository that is up, so none may be started. Until a holder was up
     /// in this slot, one of which nothing says what it leads counts too.

@@ -117,7 +117,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work), note_options[]? (the options sent only with the operator's note: the board opens a text field and never sends one bare), not_urgent? (the card sits under "Not urgent"), lead? (the agent id of the lead who runs the work the question is about) and reference? (`owner/repo#n`, the work; its task names the lead when `lead` does not). Each `/board` inbox item names who runs that work now, after renames and handoffs, as `lead: {agent, title?, url?, reference?}`, and has no `lead` when the ask names none. No writer sets the first two until every host reads them (#1239). An item whose asker is down, with no agent that is up in its place by a rename or a handoff, has `gone: {to?, finished?}`: who the hub hands the answer on to, and whether the ask's task has ended. `agent-fleet ask` refuses a question over 300 characters; the hub takes any length. A command the operator is to run is a line of `context` that starts with `$ `: `$ <machine>: <command>`, written by `ask --run <command>` (repeatable; `--run-on` names another machine), or `$ <command>` by hand (#1641). The board and the tui show it apart; the board gives it a Copy button. `ask` refuses a command over 1000 characters (a line of facts holds 280) or with a control, format, default-ignorable or non-plain-space character; the board shows such a character if an event has one, and offers no Copy. It writes `lead` and `reference` (`--lead`, `--ref`); by default the task's issue and the caller's own lead (the caller, when it is a lead; the task's lead, when it is the root), and only `--ref` leaves `lead` to that issue's task. When none of these names a lead, it names the caller and prints a line saying so; an ask is never refused for a missing lead (#1252). `agent-fleet tell <x> ASK` to the root coordinator or a lead writes one too, before its tell: question = the text, context = the tell's recipient and ref (#456), and the tell's text ends with `` [ask <id>: answer, then `agent-fleet ask withdraw <id> --reason answered`] ``, so whoever answers by tell closes the card and the root gets no `DECISION` for it. Both take the open task the tell's ref names when the sender owns it or leads its owner, else the sender's one open task, and write nothing when that is not exactly one task, nor when an earlier tell of that kind from the sender raised the same text on that task and it is still open (the tell then names that one's id). An ask raised any other way (`agent-fleet ask`, another question) is never reused or named. A tell to a plain worker raises nothing. A failed raise sends no tell; the tell stays the doorbell | task (none on a host's escalation) | agent, host |
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast). `kind` is a free string on the wire; readers classify it through one list, `event::TellKind` (#456), where a kind it lacks is `Other` and means what it did before. `tell` and `broadcast` send only an agent's kind (`TellKind::is_agent`: READY, DONE, MERGED, REPORT, RETIRE, OPEN, FIX, ACK, INFO, FYI, NOTE, ASK, ANSWER, DECIDE, BLOCKED, HANDOFF, REVIEW, GO, CHANGES, QUESTION, STOP, HOLD), in its upper-case wire spelling, and refuse another; the rest (host notices, digests, dead letters, TICK, the tick's CHECKS, the hub's APPROVED, `orphan-pr`) only the fleet writes. STOP and HOLD, the merge brake, and the tick's CHECKS of a red branch (the only CHECKS the root is sent) bypass the root's digest like BLOCKED and ASK, and `agent-fleet merge` refuses a PR while one to the caller (or a role it holds) whose ref is `<repo>#<pr>` is unread (#855). The hub refuses (400) a `to` agent id the log never had in any field of any event (#456); an agent the fold has since pruned is not refused, and its tell dead-letters as before. The hub refuses (409) a host's `IDLE`, `HELD` or `UNMANAGED` ring, and a rule-made `retire.requested` (`auto`, `task_ended`, `review.recorded`), for an agent that is not up, or (not `UNMANAGED`) that works or is past the stretch the event's `re` names — the fold's own guards, run before the append (#742) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer`; on an already-answered ask it replaces the answer (the fold keeps the newest, the ack restarts on the new `msg`), when the post names the held one in `replaces` — a repeat of the held answer and `approve` is a duplicate (the held tell's id back, nothing appended) and a different `replaces` is `409` | re = the ask | human |
-| | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
+| | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator, and for one about a PR's review rounds also a lead of that work (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
 | | `answer.held` | answer, approve?, replaces?, press (the page's id of the press), until — **`human:board` only**, via `POST /board/answer` with `hold` (#1269): the answer is saved and not sent; at `until` the hub writes the tell and `ask.answered`. Folds onto an open ask, or an answered one whose answer `replaces` names; refused while another is pending | re = the ask | human |
 | | `answer.undone` | held (the `answer.held` id) — **`human:board` only**, via `POST /board/undo`: the ask is open again, or has the answer it had before. Folds only for the pending answer it names and only before its `until` | re = the ask | human |
 | | `msg.delivered` | to, observed, rung?, attempts?, session?, taken? (the ring is proven taken, so `hook unread` acks the tell and names it in one line; set by the host for a mailbox doorbell read at a tool call, and for a ring typed into a pane that was not busy whose program then reported a `prompt` naming the doorbell; never for a queued ring. The fold ignores it when a compaction, a `context_reset` or a new `agent.up` came after `rung`, #811) | re = the send | host |
@@ -1141,8 +1141,10 @@ kept under (`<name>-prev`, then `-prev-2`; cut to herdr's 32 characters). One fo
 
 - To `prev` go the earlier incarnation's own records: its presence (still up or not), its spawns,
   retires and restarts, and what its session said or did (idle, stuck and stall episodes, reports,
-  context size, killed processes). Its later reports, still under the name, are read as `prev`'s by
-  session or pane.
+  context size, killed processes), and the aliases of the name that are working ids
+  (`<name>-next`, `-next-N`): it was spawned under one, whose scratch dir is its own (#1634). An
+  alias given by hand stays on the name. Its later reports, still under the
+  name, are read as `prev`'s by session or pane.
 - On the name stay the role, the agents led, tasks, tells, asks, keeps and the standing-lead slot.
 - `from`'s records take the name, as `rename` moves them, and `from` becomes an alias of it.
 - An unread tell the earlier session was rung for counts as not rung; a read one stays read.
@@ -1168,8 +1170,10 @@ host that reported in the last week, has not sent `succeeds: true` in `host.heal
 names the host to update.
 
 Two writers use it. A handoff of a domain lead sends `takes_name: true` and starts the successor as
-`<name>-next`, at the level the lead's role declares; while a host does not follow successions it names the successor as any other
-handoff does. `agent-fleet rename` writes the rule instead of `rename` when the new name has only
+`<name>-next` (else `<name>-next-2` and on: the first that no agent has, and that is no running
+agent's scratch dir, #1634), at the level the lead's role declares; while a host does not follow
+successions it names the successor as any other handoff does. A handoff's own names skip such a
+dir too. `agent-fleet rename` writes the rule instead of `rename` when the new name has only
 the records of earlier incarnations of the same job. A binary older than the readers (the release
 before) refuses all three fields, `prev` with them, so the readers run on the hub and on every
 host first.
@@ -1183,7 +1187,8 @@ and session), `from` the live agent, `pane` its pane. `agent-fleet rename <agent
 writes it. The hub refuses (`409`) an agent that is not up, a name herdr refuses
 (`[a-z][a-z0-9_-]{0,31}`), a name already up, a name any record still names (an earlier agent's
 role, tells or keeps would merge into the renamed one; the renamed session's own are taken
-over, see below), a pane that is not the agent's, a rename
+over, see below), a pane that is not the agent's, the old name of another renamed agent that runs or
+is due back (its scratch dir, #1634; the same refusal meets a `spawn.requested` under it), a rename
 while the agent's host, or any host that reported in the week before the event, has not said
 `renames: true` in `host.health` (an older host would fold it the old way: neither rename the herdr
 pane nor ring the new id, and keep two ids), and a writer that is not the agent, its lead chain, its own
@@ -1734,8 +1739,8 @@ owner's state and its last report. In this section "lead" means `escalate` (a de
 passed up its chain) and "root" is the newest up root coordinator. `SLOW` is not a status-report
 kind: the unread-report digest does not swallow it.
 
-The rest of the section is fleet-wide. Each check runs only on the host of the up root
-coordinator, so a check is sent once, and it takes the most sensitive `chain_min`, `ask_min`, `escalate_min` and
+The rest of the section is fleet-wide. Each check but "Too wide to converge" runs only on the host of
+the up root coordinator, so a check is sent once, and it takes the most sensitive `chain_min`, `ask_min`, `escalate_min` and
 `digest_at` that any connected repository sets.
 
 - **`CHAIN`** (`ref`: the blocker id). An open `blocker.raised` on an open task that other open
@@ -1753,7 +1758,6 @@ coordinator, so a check is sent once, and it takes the most sensitive `chain_min
   an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
   while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
   `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
-  `review-rounds:<repo>#<pr>` — a PR on its 4th review round or later (#454), held by its implementer —
   `quota:<program>`, and `root-idle`: the root coordinator not working while a task is open and no
   open task's owner is working, #212, the one stall nobody above it can ring). Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
@@ -1764,6 +1768,16 @@ coordinator, so a check is sent once, and it takes the most sensitive `chain_min
   sets `cause` (400 otherwise). When nothing waits on the cause any more (the agent works or is
   gone, a later spawn in the same repository on that host starts, the host reports the folder
   trusted, a fallback runs, a failed spawn ages out) the host writes `ask.withdrawn`.
+- **Too wide to converge** (`NOTE`, `ref`: `<owner/repo>#<pr>`; #454, #1326). A PR on its 4th review
+  round or later whose CHANGES has stood for `escalate_min`: the implementer's host tells its lead,
+  who splits the PR or respawns the implementer. With no lead of the worker up and able to read, a
+  domain lead of the repository hears, else the root coordinator; never a person, so it is no ask.
+  One tell per CHANGES. A round is a `READY` that answers a CHANGES: the first `READY` is round 1,
+  and one at a new sha adds a round only when a CHANGES stood at the head it moves, so a merge of
+  main or a push before any finding adds none (#1448). A PR that waits for nobody's fix is not told:
+  a READY verdict, a `READY` newer than the CHANGES at another sha, or GitHub's approval at that head.
+  A `review-rounds:<repo>#<pr>@<host>` ask of an older host is withdrawn by the root's host, and a
+  lead of that work may withdraw it.
 - **`DIGEST`** (`ref`: `digest:<local date>`). Once a day at or after `digest_at` (default
   `08:00`, the host's local time), the root gets the text `agent-fleet digest` prints:
   - per lead, the five open tasks with the highest age / expected — only work past the root's
@@ -2085,6 +2099,17 @@ Devin CLI and Codex match where their hook payloads share the shape.
 `StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`.
 `prompt` and `turn_end` mark a new episode: they clear the stored signal instead of storing
 one. `compacted` stores nothing and clears only a stored `compacting`. An unknown hook event writes nothing.
+
+**The card check (#1538).** On `Stop`, `hook signal` also refuses the turn's end, with
+`{"decision":"block","reason":…}` on stdout, when all of these hold: the program is `claude`; the
+agent's role is a coordinator or a lead (an implementer and an agent with no role pass);
+`last_assistant_message` holds a `?` outside code, quoted text, quote blocks and links; no ask of
+this agent was raised since the turn's last prompt in `transcript_path`; and no open ask of it is
+named, by id, in the message or in what the agent wrote in the turn. It refuses once
+(`stop_hook_active` passes) and writes no `turn_end` for a refused end. Without the transcript or
+the hub, or past 3 s, the turn ends. It is on wherever this hook is wired, so an update of the
+binary reaches running agents. A question without a `?` passes. Whether a chat message answered an
+open ask cannot be known from the log, so nothing names such an ask.
 
 Install all of them in the project's `.claude/settings.json` (Devin CLI reads the same file).
 Every command ends in `|| true`: a Stop or UserPromptSubmit hook exiting 2 blocks Claude

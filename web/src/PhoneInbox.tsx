@@ -138,10 +138,9 @@ export function PhoneList({board, skew, askedAt}: Props) {
   return (
     <VStack gap={5}>
       <Heading level={1}>Inbox</Heading>
+      {/* Nothing above the field but the title: with a keyboard up, Send has to stay over it. */}
       {board.given && (
-        <div style={{marginTop: isEmpty ? '10vh' : 0}}>
-          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
-        </div>
+        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
       )}
       {/* What was just chosen, with its Undo, and what did not go through. */}
       {all.map(item => {

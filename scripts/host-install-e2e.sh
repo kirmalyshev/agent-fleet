@@ -55,7 +55,11 @@ if sys.argv[1] == "inside":
     n = keyctl(11, serial, buf, 256)  # READ
     assert buf.raw[:n] == b"ci-host-token", buf.raw[:n]
     print("uid", os.getuid(), "serial", serial, flush=True)
-    time.sleep(8)
+    # The key lasts as long as this process: stay until the outside read is done, 30 s at most.
+    for _ in range(300):
+        if os.path.exists(sys.argv[2]):
+            break
+        time.sleep(0.1)
 else:
     serial = int(sys.argv[2])
     buf = ctypes.create_string_buffer(256)
@@ -65,11 +69,15 @@ else:
 PY
 chmod 755 "$tmp" "$tmp/probe.py"
 sudo "$launcher" host-launch --user "$me" --sealed /etc/agent-fleet/host.token \
-  --exe /usr/bin/python3 -- -I "$tmp/probe.py" inside >"$tmp/inside.out" 2>"$tmp/inside.err" &
+  --exe /usr/bin/python3 -- -I "$tmp/probe.py" inside "$tmp/outside.done" >"$tmp/inside.out" 2>"$tmp/inside.err" &
+launched=$!
 for _ in $(seq 1 50); do grep -q serial "$tmp/inside.out" 2>/dev/null && break; sleep 0.2; done
 cat "$tmp/inside.out" "$tmp/inside.err"
 grep -q "uid $(id -u) " "$tmp/inside.out" || { echo "the host's user did not receive the key"; exit 1; }
 serial=$(sed -n 's/.*serial \([0-9]*\).*/\1/p' "$tmp/inside.out")
 python3 -I "$tmp/probe.py" outside "$serial" || { echo "a same-uid process outside read the key"; exit 1; }
-wait
+# Still there at the read, or a refusal would prove nothing about a key that was gone.
+kill -0 "$launched" 2>/dev/null || { echo "the launched process ended before the outside read"; exit 1; }
+touch "$tmp/outside.done"
+wait "$launched"
 echo "ok: sealed token installed, dropped to $me, key readable inside and refused outside"
