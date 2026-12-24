@@ -64,6 +64,11 @@ jobs:
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
       run: scripts/ci-test.sh
+    # The next run links them anew: saved, they are only restore time (about 300 MB).
+    - name: Keep the linked binaries out of the cache
+      if: github.event_name == 'push'
+      timeout-minutes: 1
+      run: find target/debug -type f -executable -size +50M -delete
 
   # The check the merge gate reads. It runs whatever became of its parts and passes only when each
   # succeeded: a skipped job would count as success.

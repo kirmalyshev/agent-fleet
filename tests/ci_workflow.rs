@@ -409,6 +409,11 @@ fn build_passes_only_when_every_part_succeeded() {
     }
     assert!(job(&text, "clippy").contains("cargo clippy --all-targets -- -D warnings\n"));
     assert!(job(&text, "test").contains("run: scripts/ci-test.sh\n"));
+    assert!(
+        job(&text, "test")
+            .contains("run: find target/debug -type f -executable -size +50M -delete\n"),
+        "the cache keeps no linked binary"
+    );
     let script =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
             .unwrap();
