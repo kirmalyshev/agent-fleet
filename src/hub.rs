@@ -2843,7 +2843,6 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     }
 }
 
-/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
 /// that can carry a size, off the runtime; each later one only what was appended since.
 async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
@@ -2872,6 +2871,7 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
     }
 }
 
+/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
 async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
     let gate = hub.lock().unwrap().flow_gate.clone();

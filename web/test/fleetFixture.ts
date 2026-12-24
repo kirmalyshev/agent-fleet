@@ -1,3 +1,4 @@
+import type {Disk} from '../src/freed.ts';
 import type {Fleet} from '../src/fleet.ts';
 import type {Flow, Rest, Stats} from '../src/rest.ts';
 
@@ -80,4 +81,12 @@ export const FLOW: Flow = {
     lead_min: {n: 12, p50: 34, p90: 180}, lead_kept_min: {n: 3, p50: 50}, fix_rounds: 5, idle_seat_s: 9000,
     waiting: [{pr: 431, state: 'ready', age_s: 4000, why: 'every reviewer seat of the plan is taken until the quota window resets'}],
   },
+};
+
+export const DISK: Disk = {
+  since: new Date(Date.now() - 16 * 86_400_000).toISOString(),
+  total: 312_400_000_000, retired: 268_100_000_000, swept: 44_300_000_000, high: 61_000_000_000,
+  cleanups: 214, per_cleanup: 1_460_000_000, days: 17, per_day: 18_400_000_000,
+  by_day: Object.fromEntries([9, 0, 0, 0, 4, 0, 21, 38, 17, 92, 6, 29, 11, 24, 33, 12, 16].flatMap((gb, i) =>
+    gb ? [[new Date(Date.now() - (16 - i) * 86_400_000).toISOString().slice(0, 10), {retired: (i === 14 ? 12 : gb) * 1e9, swept: (i === 14 ? 21 : i % 5 === 1 ? 4 : 0) * 1e9}]] : [])),
 };

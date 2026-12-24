@@ -92,6 +92,9 @@ export const shortened = () =>
     .filter(node => getComputedStyle(node).textOverflow === 'ellipsis' && node.scrollWidth > node.clientWidth)
     .map(node => node.textContent!.slice(0, 80));
 
-/** How many tables are wider than the box they are in. */
+/** How many tables are wider than the box they are in. One for a screen reader only is in a box of 1 px. */
 export const cutTables = () =>
-  [...document.querySelectorAll('table')].filter(table => table.getBoundingClientRect().right > table.parentElement!.getBoundingClientRect().right + 1).length;
+  [...document.querySelectorAll('table')].filter(table => {
+    const box = table.parentElement!.getBoundingClientRect();
+    return box.width > 1 && table.getBoundingClientRect().right > box.right + 1;
+  }).length;

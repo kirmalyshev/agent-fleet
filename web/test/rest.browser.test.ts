@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
-import {FLOW, rest, STATS} from './fleetFixture.ts';
+import {DISK, FLOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened} from './harness.ts';
 
 let data = rest();
-const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW})[path]);
+const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': DISK})[path]);
 beforeEach(() => {
   data = rest();
   asked.length = 0;
@@ -153,3 +153,24 @@ for (const width of [390, 1440]) {
     });
   });
 }
+
+test('the card gives the total, a column a day, and the days as a table', () =>
+  open('#tab=hosts&token=good', {}, async tab => {
+    await tab.getByRole('heading', {name: 'Disk space cleared'}).waitFor();
+    await tab.getByText('312.4 GB', {exact: true}).waitFor();
+    await tab.getByRole('img', {name: /^Freed a day/}).waitFor();
+    await tab.getByRole('table', {name: 'Disk space cleared by day (UTC)'}).waitFor();
+  }));
+
+test('a log with nothing freed shows no card', async () => {
+  const kept = DISK.since;
+  DISK.since = null;
+  try {
+    await open('#tab=hosts&token=good', {}, async tab => {
+      await tab.getByText('events in the log').waitFor();
+      assert.equal(await tab.getByRole('heading', {name: 'Disk space cleared'}).count(), 0);
+    });
+  } finally {
+    DISK.since = kept;
+  }
+});
