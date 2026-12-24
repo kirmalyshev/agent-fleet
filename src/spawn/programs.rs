@@ -865,6 +865,9 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
     if kind == "claude" {
         return claude_trust_dialog(&lines).then_some(CLAUDE_TRUST_CAUSE);
     }
+    if kind == "grok" {
+        return grok_signin_screen(&lines).then_some(GROK_SIGNIN_CAUSE);
+    }
     if kind == "cursor" {
         if cursor_login_screen(&lines) {
             return Some(CURSOR_LOGIN_CAUSE);
@@ -884,6 +887,22 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
                     .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
         })
         .map(|(_, _, cause)| *cause)
+}
+
+pub(crate) const GROK_SIGNIN_CAUSE: &str = "grok is not signed in on this host: \
+    the operator runs `grok login` there";
+
+/// Grok Build 2.0.25's screen while signed out, where Enter starts a sign-in: the question on
+/// a line of its own, and the last line that says anything offers to continue signed out.
+fn grok_signin_screen(lines: &[String]) -> bool {
+    let mut said = lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    said.next()
+        .is_some_and(|l| l.contains("continue signed out"))
+        && said.any(|l| l == "choose a sign-in method")
 }
 
 pub(crate) const CURSOR_LOGIN_CAUSE: &str = "cursor-agent is not signed in on this host: \

@@ -560,7 +560,8 @@ machine that is to run one:
 4. Add the `cursor` profile to `fleet.toml` if `init` did not (see `docs/fleet.example.toml`).
 
 Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. The
-fleet cannot drive Grok Build yet: where `cursor-agent --version` answers `grok …`, a `cursor`
+fleet does not start Grok Build yet (`kind = "grok"` is refused until its guard is proven on a
+live run): where `cursor-agent --version` answers `grok …`, a `cursor`
 spawn and `coordinator cursor` refuse, and `init` writes no `cursor` profile.
 
 Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for

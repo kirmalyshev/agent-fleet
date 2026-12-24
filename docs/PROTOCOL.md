@@ -2547,6 +2547,19 @@ Grok also installs itself as `cursor-agent`, so that name is no proof of Cursor'
 spawn and `coordinator cursor` run `cursor-agent --version` and refuse when the answer starts with
 `grok `, before any tree is made; `init` then writes no `cursor` profile.
 
+A profile of `kind = "grok"` is refused at spawn for now: no live run has shown that Grok honours
+the guard's `failClosed`, that the matcher catches its shell tool and that the hook runs before an
+allow rule or a prompt, and nothing lifts the refusal but a later build. What a spawn then does:
+the profile may pick the model and the reasoning effort only, and the fleet adds `--trust
+--permission-mode default`. The agent's `HOME` is `home` inside its scratch folder, so it goes
+when the scratch does, since Grok loads permission rules from `$HOME/.claude/settings.json`;
+`GROK_HOME`, the `XDG_*` folders, cargo's, rustup's, gh's and git's stay where they were. The
+guard is `.grok/hooks/agent-fleet.json` in the agent's tree (`failClosed`, kept out of git by
+`info/exclude`), so a person's own Grok never runs it. The spawn fails unless `grok --trust
+inspect --json`, run with the agent's environment, shows no permission rule, the folder trusted
+and that hook on. It never works in place. Its signed-out screen is a blocking screen. The
+folder stays in Grok's `trusted_folders.toml`.
+
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
 the directory's size in MB, and `no agent up` when that agent is not up; an empty one gets none.

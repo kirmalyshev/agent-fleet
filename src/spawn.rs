@@ -24,6 +24,7 @@ use crate::slow::slow;
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
 use crate::stuck::{handoffs, stuck};
 
+mod grok;
 mod pane;
 mod programs;
 
@@ -893,6 +894,12 @@ async fn run_spawn(
         agy_log_arg(host, &r.name, &mut prof)?;
     }
     check_wire_fields(&checkout, r).await?;
+    if prof.kind == "grok" {
+        grok::admit(&prof.args, r.in_place).with_context(|| format!("profile {:?}", r.profile))?;
+        if !host.cfg.mux.has_shell() {
+            bail!("grok needs a pane with a shell, for the agent's own HOME");
+        }
+    }
     if !prof.env_file.is_empty() {
         // Without the key the program would run on whatever account it is signed in to.
         if !host.cfg.mux.has_shell() {
@@ -1341,6 +1348,17 @@ async fn run_spawn(
             "agent-fleet host: spawn {}: no scratch dir for {} (no home directory?); TMPDIR left as is",
             r.name, r.agent
         ),
+    }
+    if prof.kind == "grok" {
+        grok_prepare(
+            host,
+            r,
+            &prof,
+            &wt,
+            made.pane.as_deref().unwrap_or_default(),
+        )
+        .await?;
+        prof.args.extend(grok::args().map(String::from));
     }
     // Best effort as TMPDIR: a pane that refuses it costs disk, not the spawn.
     if let Some(line) = cargo_debuginfo_line(
@@ -3358,6 +3376,61 @@ fn shellless_brief(brief: &str, vars: &[(String, String)]) -> String {
     format!(
         "{brief}\n\nYour fleet identity (this pane has no shell to export it from): put {vars} in the environment of every agent-fleet command you run."
     )
+}
+
+/// The agent's own `HOME`, the fleet's hook in its tree, and the proof that Grok loads that hook
+/// and no permission rule. Not best effort: a grok agent without them does not start.
+async fn grok_prepare(
+    host: &Host,
+    r: &SpawnRequested,
+    prof: &Profile,
+    tree: &str,
+    pane: &str,
+) -> Result<()> {
+    // A test's spawn reads nothing of the machine's: neither its home nor its grok.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    };
+    let home = home.context("grok: no home directory")?;
+    let scratch = crate::tmpdir::dir(&r.agent).context("grok: no scratch dir")?;
+    let var = |k: &str| {
+        if cfg!(test) {
+            None
+        } else {
+            std::env::var(k).ok()
+        }
+    };
+    let path = if cfg!(test) {
+        Some(home.join("bin").into_os_string())
+    } else {
+        std::env::var_os("PATH")
+    };
+    let program = path
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join(crate::kill::GROK))
+                .find(|p| p.is_file())
+        })
+        .context("grok is not on PATH")?;
+    let env = grok::env(&var, &home, &scratch, &host.cfg.data_dir);
+    std::fs::create_dir_all(scratch.join("home")).context("grok: make the agent's HOME")?;
+    let tree = Path::new(tree);
+    grok::write_hook(tree).await?;
+    let mut inspected = prof.env.clone();
+    inspected.extend(env.clone());
+    grok::check(&program, tree, &inspected, &prof.unset_env).await?;
+    pane_run_confirmed(
+        &host.cfg.mux,
+        pane,
+        &r.name,
+        "grok HOME export",
+        &env_export_line(&env, &home),
+        &env_arithmetic_guard(&env, &home),
+    )
+    .await
+    .context("grok HOME export")
 }
 
 #[cfg(test)]
@@ -6343,6 +6416,76 @@ profile = "devin"
 \x20                                              v2026.10.01-e373342\n\
 \x20                                              Press any key to log in...\n\
 \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+
+    /// A stand-in `grok` that answers `inspect` for the tree it runs in, with `loaded` rules.
+    fn grok_stand_in(loaded: u32) {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let body = format!(
+            "#!/bin/sh\nprintf '{{\"projectTrusted\":true,\"permissions\":{{\"loaded\":{loaded},\
+             \"sources\":[]}},\"hooks\":[{{\"event\":\"pre_tool_use\",\"matcher\":\"Bash\",\
+             \"target\":\"agent-fleet hook bash\",\"source\":{{\"type\":\"project\",\
+             \"path\":\"%s/.grok/hooks\"}}}}]}}' \"$PWD\"\n"
+        );
+        crate::write_script(&bin.join("grok"), &body);
+    }
+
+    async fn grok_spawn(proven: bool, screen: &str) -> (Vec<(String, Value)>, SpawnResult) {
+        super::grok::PROVEN.set(proven);
+        let out = program_spawn("grok", &[("pane.read", vec![pane_read(screen)])]).await;
+        super::grok::PROVEN.set(false);
+        out
+    }
+
+    #[tokio::test]
+    async fn no_grok_is_started_until_it_is_proven() {
+        grok_stand_in(0);
+        let (calls, r) = grok_spawn(false, "").await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok && e.contains("not proven"), "{e}");
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grok_with_rules_of_someone_elses_is_not_started() {
+        grok_stand_in(3);
+        let (calls, r) = grok_spawn(true, "").await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok && e.contains("permission rules"), "{e}");
+        assert!(!calls.iter().any(|(m, _)| m == "agent.start"), "{calls:?}");
+    }
+
+    /// The signed-out screen of Grok Build 2.0.25 (`tmux capture-pane`), art left out.
+    #[tokio::test]
+    async fn a_guarded_grok_starts_asking_and_a_signed_out_one_gets_no_key() {
+        grok_stand_in(0);
+        let screen = "  Grok Build\n    v2.0.25\n  Choose a sign-in method\n  ▶ Sign in with Grok Build\n\
+                      \x20 Select ↑/↓ | Continue Enter | Continue signed out Esc | Quit Ctrl+q\n\n";
+        let (calls, r) = grok_spawn(true, screen).await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok && e.starts_with(GROK_SIGNIN_CAUSE), "{e}");
+        let start = &calls.iter().find(|(m, _)| m == "agent.start").unwrap().1;
+        assert_eq!(
+            start["args"],
+            json!(["--trust", "--permission-mode", "default"]),
+            "{start}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(_, p)| p.to_string().contains("GROK_HOME=")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, _)| m == "agent.prompt" || m == "agent.send_keys"),
+            "{calls:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_cursor_profile_that_would_start_grok_is_refused_before_a_tree() {

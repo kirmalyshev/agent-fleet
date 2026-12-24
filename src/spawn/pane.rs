@@ -493,7 +493,7 @@ pub(super) async fn brief_send(
                     .context("the agent never went idle or done")?;
                 // A blocking startup screen takes keys as answers: the brief must never land
                 // on it, so a screen that cannot be read is no go either.
-                if kind == "codex" || kind == "cursor" {
+                if matches!(kind, "codex" | "cursor" | "grok") {
                     let screen = screen_text(sock, pane)
                         .await
                         .context("cannot read the screen before the brief")?;

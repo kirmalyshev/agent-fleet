@@ -1,0 +1,308 @@
+//! Spawning Grok Build (#1693). It loads permission rules from `$HOME/.claude/settings.json`,
+//! and no setting turns that off, so its agent gets a `HOME` of its own inside its scratch
+//! folder (which retire removes). The fleet's guard is a hook of the agent's tree, so a
+//! person's own Grok never runs it, and `failClosed` denies when it cannot run. The spawn goes
+//! on only when `grok inspect`, run as the agent will run, shows that hook and no permission
+//! rule at all.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+/// The hook's file in the agent's tree, kept out of git by the repository's `info/exclude`.
+const HOOK_FILE: &str = ".grok/hooks/agent-fleet.json";
+const HOOK_COMMAND: &str = "agent-fleet hook bash";
+
+/// Whether a live run has proven that Grok honours `failClosed`, that the matcher catches its
+/// shell tool and that the hook runs before an allow rule or a prompt. Until then no spawn
+/// starts it, and no flag, variable or config key changes that.
+fn proven() -> bool {
+    #[cfg(test)]
+    return PROVEN.get();
+    #[cfg(not(test))]
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PROVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What refuses a grok spawn before anything is made. A profile may pick the model and nothing
+/// else: every other argument can widen what Grok runs without asking.
+pub(super) fn admit(args: &[String], in_place: bool) -> Result<()> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.split_once('=') {
+            Some(("--model" | "--reasoning-effort" | "--effort", _)) => {}
+            None if matches!(
+                a.as_str(),
+                "--model" | "-m" | "--reasoning-effort" | "--effort"
+            ) =>
+            {
+                it.next();
+            }
+            _ => bail!(
+                "a grok profile may only pick the model and the reasoning effort, not {a:?}: \
+                 the fleet starts Grok in its asking mode"
+            ),
+        }
+    }
+    if in_place {
+        bail!(
+            "grok cannot work in place: the fleet's hook would be written into a person's checkout"
+        );
+    }
+    if !proven() {
+        bail!(
+            "grok is not proven yet on the fleet: no live run has shown that its guard refuses \
+             and does not fail open (issue #1693), so no spawn starts it"
+        );
+    }
+    Ok(())
+}
+
+/// The arguments the fleet adds: the tree is one Grok has not seen, and only the asking mode.
+pub(super) fn args() -> [&'static str; 3] {
+    ["--trust", "--permission-mode", "default"]
+}
+
+/// The agent's environment: `HOME` moved into `scratch`, and every other place a tool keeps its
+/// files left where it was. `var` reads the host's environment, `home` is the host's.
+pub(super) fn env(
+    var: &dyn Fn(&str) -> Option<String>,
+    home: &Path,
+    scratch: &Path,
+    data_dir: &Path,
+) -> BTreeMap<String, String> {
+    let at = |name: &str, under: &str| {
+        var(name)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| home.join(under).display().to_string())
+    };
+    let config = at("XDG_CONFIG_HOME", ".config");
+    let gh = var("GH_CONFIG_DIR").unwrap_or_else(|| format!("{config}/gh"));
+    let mut env: BTreeMap<String, String> = [
+        ("HOME", scratch.join("home").display().to_string()),
+        ("GROK_HOME", at("GROK_HOME", ".grok")),
+        ("XDG_CONFIG_HOME", config),
+        ("XDG_DATA_HOME", at("XDG_DATA_HOME", ".local/share")),
+        ("XDG_STATE_HOME", at("XDG_STATE_HOME", ".local/state")),
+        ("XDG_CACHE_HOME", at("XDG_CACHE_HOME", ".cache")),
+        ("CARGO_HOME", at("CARGO_HOME", ".cargo")),
+        ("RUSTUP_HOME", at("RUSTUP_HOME", ".rustup")),
+        ("GH_CONFIG_DIR", gh),
+        ("AGENT_FLEET_HOME", data_dir.display().to_string()),
+        ("GROK_DISABLE_AUTOUPDATER", "1".to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let gitconfig = home.join(".gitconfig");
+    if let Some(g) = var("GIT_CONFIG_GLOBAL")
+        .or_else(|| gitconfig.is_file().then(|| gitconfig.display().to_string()))
+    {
+        env.insert("GIT_CONFIG_GLOBAL".into(), g);
+    }
+    env
+}
+
+fn hook_body() -> String {
+    let hook = json!({"type": "command", "command": HOOK_COMMAND, "failClosed": true,
+                      "timeout": 20});
+    let body = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}});
+    format!("{body:#}\n")
+}
+
+/// Writes the fleet's hook into `tree` and keeps it out of git. A symlink on the way is refused:
+/// a repository could commit one that leads to the person's own `~/.grok`.
+pub(super) async fn write_hook(tree: &Path) -> Result<()> {
+    let mut path = tree.to_path_buf();
+    for part in Path::new(HOOK_FILE) {
+        path.push(part);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!(
+                "{} is a symlink: the fleet writes no hook through it",
+                path.display()
+            );
+        }
+    }
+    let body = hook_body();
+    match std::fs::read_to_string(&path) {
+        Ok(old) if old == body => {}
+        Ok(_) => bail!("{} exists and is not the fleet's hook", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path.parent().context("the hook file has no folder")?)?;
+            std::fs::write(&path, body)?;
+        }
+        Err(e) => return Err(e).context(format!("read {}", path.display())),
+    }
+    let common = crate::spawn::git(
+        tree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    let exclude = PathBuf::from(common.trim()).join("info/exclude");
+    let mut said = std::fs::read_to_string(&exclude).unwrap_or_default();
+    let line = format!("/{HOOK_FILE}");
+    if !said.lines().any(|l| l == line) {
+        if !said.is_empty() && !said.ends_with('\n') {
+            said.push('\n');
+        }
+        said.push_str(&line);
+        said.push('\n');
+        std::fs::create_dir_all(exclude.parent().context("info/exclude has no folder")?)?;
+        std::fs::write(&exclude, said)?;
+    }
+    Ok(())
+}
+
+/// Runs `grok --trust inspect` in `tree` with the agent's environment and checks what it loaded.
+/// `--trust` records the folder, which is what lets the tree's hook run.
+pub(super) async fn check(
+    grok: &Path,
+    tree: &Path,
+    env: &BTreeMap<String, String>,
+    unset: &[String],
+) -> Result<()> {
+    let mut c = tokio::process::Command::new(grok);
+    c.args(["--trust", "inspect", "--json"]).current_dir(tree);
+    for name in unset {
+        c.env_remove(name);
+    }
+    c.env_remove("GROK_DEFAULT_PERMISSION_MODE").envs(env);
+    let out = crate::kill::limited(c, Duration::from_secs(60))
+        .await
+        .context("run grok inspect")?;
+    if !out.status.success() {
+        bail!("grok inspect exited {}", out.status);
+    }
+    let said: Value = serde_json::from_slice(&out.stdout).context("read grok inspect")?;
+    guarded(&said, tree)
+}
+
+/// `Ok` only on proof: the folder trusted, the fleet's hook loaded and on, no permission rule.
+fn guarded(said: &Value, tree: &Path) -> Result<()> {
+    let permissions = &said["permissions"];
+    let sources = permissions["sources"].as_array();
+    if permissions["loaded"].as_u64() != Some(0) || sources.is_none_or(|s| !s.is_empty()) {
+        bail!(
+            "grok would load permission rules the fleet did not give it ({}): the agent could \
+             run commands without asking",
+            permissions["sources"]
+        );
+    }
+    if said["projectTrusted"].as_bool() != Some(true) {
+        bail!("grok does not trust the tree, so its hooks would not run");
+    }
+    let dir = tree.join(".grok/hooks");
+    let same = |p: &str| {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        real(Path::new(p)) == real(&dir)
+    };
+    let ours = said["hooks"].as_array().is_some_and(|hooks| {
+        hooks.iter().any(|h| {
+            h["event"] == "pre_tool_use"
+                && h["matcher"] == "Bash"
+                && h["target"] == HOOK_COMMAND
+                && h["source"]["type"] == "project"
+                && h["source"]["path"].as_str().is_some_and(same)
+                && h["disabled"].as_bool() != Some(true)
+        })
+    });
+    if !ours {
+        bail!("grok did not load the fleet's hook from {}", dir.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grok_profile_picks_the_model_and_nothing_else_and_is_refused_until_proven() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let e = admit(&[], false).unwrap_err().to_string();
+        assert!(e.contains("not proven"), "{e}");
+        PROVEN.set(true);
+        admit(&args(&["-m", "x", "--effort=high"]), false).unwrap();
+        for bad in [
+            &["--always-approve"][..],
+            &["--allow", "Bash"],
+            &["--permission-mode=bypassPermissions"],
+            &["--model", "x", "--yolo"],
+        ] {
+            assert!(admit(&args(bad), false).is_err(), "{bad:?}");
+        }
+        assert!(admit(&[], true).is_err());
+        PROVEN.set(false);
+    }
+
+    #[test]
+    fn the_agents_home_moves_and_its_tools_keep_theirs() {
+        let var = |k: &str| (k == "CARGO_HOME").then(|| "/c".to_string());
+        let e = env(&var, Path::new("/h"), Path::new("/s"), Path::new("/d"));
+        assert_eq!(e["HOME"], "/s/home");
+        assert_eq!(e["GROK_HOME"], "/h/.grok");
+        assert_eq!(e["CARGO_HOME"], "/c");
+        assert_eq!(e["GH_CONFIG_DIR"], "/h/.config/gh");
+        assert_eq!(e["AGENT_FLEET_HOME"], "/d");
+        assert!(!e.contains_key("GIT_CONFIG_GLOBAL"));
+    }
+
+    /// The shape `grok inspect --json` 2.0.25 printed for a trusted tree with this hook.
+    #[test]
+    fn only_a_trusted_tree_with_our_hook_and_no_rule_is_guarded() {
+        let tree = Path::new("/t");
+        let good = json!({
+            "projectTrusted": true,
+            "permissions": {"loaded": 0, "sources": []},
+            "hooks": [{"event": "pre_tool_use", "matcher": "Bash", "target": HOOK_COMMAND,
+                       "source": {"type": "project", "path": "/t/.grok/hooks"}}],
+        });
+        guarded(&good, tree).unwrap();
+        for (at, value) in [
+            ("/permissions/loaded", json!(1)),
+            (
+                "/permissions/sources",
+                json!(["~/.claude/settings.json (settings)"]),
+            ),
+            ("/permissions", json!(null)),
+            ("/projectTrusted", json!(false)),
+            ("/hooks", json!([])),
+            ("/hooks/0/source/type", json!("user")),
+            ("/hooks/0/source/path", json!("/elsewhere")),
+        ] {
+            let mut bad = good.clone();
+            *bad.pointer_mut(at).unwrap() = value;
+            assert!(guarded(&bad, tree).is_err(), "{at}: {bad}");
+        }
+        let mut off = good.clone();
+        off["hooks"][0]["disabled"] = json!(true);
+        assert!(guarded(&off, tree).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_hook_stays_out_of_git_and_is_never_written_through_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let tree = t.path().join("r");
+        std::fs::create_dir(&tree).unwrap();
+        crate::spawn::git(&tree, &["init", "-q"]).await.unwrap();
+        write_hook(&tree).await.unwrap();
+        write_hook(&tree).await.unwrap();
+        let said = crate::spawn::git(&tree, &["status", "--porcelain", "-uall"])
+            .await
+            .unwrap();
+        assert_eq!(said.trim(), "");
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::remove_dir_all(tree.join(".grok")).unwrap();
+        std::os::unix::fs::symlink(&outside, tree.join(".grok")).unwrap();
+        assert!(write_hook(&tree).await.is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+}
