@@ -4,7 +4,7 @@ import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
 import {chromium, type Browser, type Locator, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
-import {fakeHub, LEAD} from './fakeHub.ts';
+import {LEAD, arrived, fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
 before(async () => {
@@ -145,6 +145,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
         await button(page, /^Keep them/).click();
         await line.waitFor();
         await polled(page);
+        await arrived(hub.posts, 2);
         assert.equal(hub.posts[1].replaces, 'Yes, delete them — the archive copy stays');
       },
       {holdMs: 100},
@@ -178,6 +179,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByText('Approve exactly: “Delete the 2024 import files?”').waitFor();
       await button(page, 'Confirm approval').click();
       await said(page, 'second').waitFor();
+      await arrived(hub.posts, 2);
       assert.deepEqual(hub.posts.map(p => [p.answer, p.approve]), [['publish on Tuesday', false], ['approved', true]]);
     }));
 
@@ -186,6 +188,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await openRow(page, 'first');
       await page.keyboard.press('2');
       await said(page, 'first').waitFor();
+      await arrived(hub.posts, 1);
       assert.equal(hub.posts[0].answer, 'Monthly first — keep it as it is today');
     }));
 

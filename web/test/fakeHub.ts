@@ -64,6 +64,14 @@ const whole = (state: Board['state']) => ({
 /** As `doctor` sends them. */
 const FINDINGS = ['cart', 'export', 'search'].map(name => ({kind: 'stale', subject: `agent:studio/acme/${name}`, detail: 'nothing new for 2 hours'}));
 
+/**
+ * The page shows a press before the hub has it: waits for `count` of what the hub got, for the
+ * caller to compare the whole list, so one too many or a wrong one still fails.
+ */
+export async function arrived(got: unknown[], count: number) {
+  for (const end = Date.now() + 10_000; got.length < count && Date.now() < end; ) await new Promise(next => setTimeout(next, 20));
+}
+
 /** `keeps`: the hub keeps a `?wait=` request until its board is another one, as `Board-Wait` says. */
 export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = {}, {keeps = false} = {}) {
   /** The `/board` requests as they came: their query. */
