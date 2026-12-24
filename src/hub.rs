@@ -601,7 +601,7 @@ impl Hub {
                     | crate::state::AskState::Pending(crate::state::Pending { ask: a, .. }),
                 ) if !self.state.may_withdraw(&e.actor.id, a) => {
                     return Err(Reject::Forbidden(format!(
-                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator)",
+                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator; one about a PR's review rounds, also a lead of that work)",
                         e.actor.id
                     )));
                 }
