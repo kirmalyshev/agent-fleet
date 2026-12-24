@@ -278,5 +278,5 @@ mod tests {
 
 #[allow(dead_code)]
 fn ci_final_line() -> u32 {
-    1
+    2
 }
