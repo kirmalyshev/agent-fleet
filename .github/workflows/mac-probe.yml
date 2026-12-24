@@ -1,0 +1,21 @@
+name: Mac probe
+
+# Measurement only (#1563), never merged: does an ARM runner come, and how long after an Intel one.
+on:
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+    - timeout-minutes: 2
+      run: uname -m && sw_vers
