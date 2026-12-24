@@ -46,6 +46,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
@@ -63,6 +67,7 @@ jobs:
         # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
+        PART: ${{ matrix.part }}
       run: scripts/ci-test.sh
     # The next run links them anew: saved, they are only restore time (about 300 MB).
     - name: Keep the linked binaries out of the cache

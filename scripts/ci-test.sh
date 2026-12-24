@@ -1,16 +1,19 @@
 #!/bin/sh
-# The whole `cargo test`, for CI's Linux job (#1563): every binary is built once, then the tests of
-# tests/ run beside those of the crate's binary, whose tests mostly wait. Every test binary runs,
-# and any failure fails the script.
+# Measurement only: the tests on two machines, by module.
 set -eu
 cargo test --no-run
+first="retire:: hub:: merge:: client:: cli:: sweep:: scan:: signal:: kill:: idle:: dev:: job:: replay:: handoff:: heavy:: orphanpr:: bench:: cache:: tick:: watch:: standing:: tests:: tmpdir:: scorecard:: shown:: wakes:: flow:: hostseal:: adopt:: agent_id:: broadcast:: held:: hog:: idle_state:: pane:: presence:: proof:: prs:: queued:: recommend:: restart:: retire_state:: run_mode:: stall:: stats:: tell:: top:: tree:: ui::"
+if [ "$PART" = 1 ]; then
+    exec cargo test --no-fail-fast --bins -- $first
+fi
+skip=
+for m in $first; do skip="$skip --skip $m"; done
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 cargo test --no-fail-fast --test '*' >"$log" 2>&1 &
 others=$!
 failed=0
-cargo test --no-fail-fast --bins || failed=1
+cargo test --no-fail-fast --bins -- $skip || failed=1
 wait "$others" || failed=1
-echo "--- the tests of tests/ ---"
 cat "$log"
 exit "$failed"
