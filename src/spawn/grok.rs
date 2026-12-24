@@ -29,42 +29,40 @@ const SANDBOX_FILE: &str = ".grok/sandbox.toml";
 /// The first line of the fleet's profile: a file without it is someone else's.
 const SANDBOX_MARK: &str = "# written by agent-fleet";
 
-/// Whether a live run has proven that Grok honours `failClosed`, that the matcher catches its
-/// shell tool and that the hook runs before an allow rule or a prompt. Until then no spawn
-/// starts it, and no flag, variable or config key changes that.
-fn proven() -> bool {
-    #[cfg(test)]
-    return PROVEN.get();
-    #[cfg(not(test))]
-    false
-}
+/// The permission modes a profile may pick. The others run every command without asking, or
+/// answer no one.
+const MODES: [&str; 2] = ["default", "auto"];
+const MODE: &str = "--permission-mode";
+/// The one rule the fleet gives: an agent's `tell`, `read` and `task done` wait for no person.
+/// Grok does not let it cover a command chained to one (`scripts/grok-live-proof.sh`).
+const ALLOW: &str = "Bash(agent-fleet *)";
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static PROVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// What refuses a grok spawn before anything is made. A profile may pick the model and nothing
-/// else: every other argument can widen what Grok runs without asking.
+/// What refuses a grok spawn before anything is made. A profile may pick the model and the
+/// permission mode and nothing else: any other argument can widen what Grok runs.
 pub(super) fn admit(args: &[String], in_place: bool) -> Result<()> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let value = match a.split_once('=') {
-            Some(("--model" | "--reasoning-effort" | "--effort", value)) => Some(value),
-            None if matches!(
-                a.as_str(),
-                "--model" | "-m" | "--reasoning-effort" | "--effort"
-            ) =>
-            {
-                it.next().map(String::as_str)
-            }
+        let (name, value) = match a.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (a.as_str(), None),
+        };
+        let taken = matches!(
+            name,
+            "--model" | "--reasoning-effort" | "--effort" | "-m" | MODE
+        );
+        // `-m=x` is not one of Grok's forms.
+        let value = match value {
+            Some(v) if name != "-m" => Some(v),
+            None if taken => it.next().map(String::as_str),
             _ => None,
         };
         // A value that starts with `-` would be read as an option of its own.
-        if value.is_none_or(|v| v.is_empty() || v.starts_with('-')) {
+        let value = value.filter(|v| taken && !v.is_empty() && !v.starts_with('-'));
+        if value.is_none_or(|v| name == MODE && !MODES.contains(&v)) {
             bail!(
-                "a grok profile may only pick the model and the reasoning effort, not {a:?} \
-                 (args {args:?}): the fleet starts Grok in its asking mode"
+                "a grok profile may only pick the model, the reasoning effort and the permission \
+                 mode ({}), not {a:?} (args {args:?})",
+                MODES.join(" or ")
             );
         }
     }
@@ -73,25 +71,68 @@ pub(super) fn admit(args: &[String], in_place: bool) -> Result<()> {
             "grok cannot work in place: the fleet's hook would be written into a person's checkout"
         );
     }
-    if !proven() {
-        bail!(
-            "grok is not proven yet on the fleet: no live run has shown that its guard refuses \
-             and does not fail open (issue #1693), so no spawn starts it"
-        );
+    Ok(())
+}
+
+/// The arguments the fleet adds to the profile's: the tree is one Grok has not seen, the asking
+/// mode unless the profile picks one, the sandbox and the fleet's own rule.
+pub(super) fn args(profile: &[String]) -> Vec<&'static str> {
+    let mut out = vec!["--trust", "--sandbox", SANDBOX, "--allow", ALLOW];
+    if !profile.iter().any(|a| a.split('=').next() == Some(MODE)) {
+        out.extend([MODE, "default"]);
+    }
+    out
+}
+
+/// What herdr's integration for Grok puts in `GROK_HOME`: without it the fleet sees no state.
+const INTEGRATION: [&str; 2] = ["hooks/herdr.json", "hooks/herdr-agent-state.sh"];
+
+/// Installs herdr's integration into the agent's `GROK_HOME` when it is not there.
+pub(super) async fn integration(herdr: &Path, grok_home: &Path) -> Result<()> {
+    if INTEGRATION.iter().all(|f| grok_home.join(f).is_file()) {
+        return Ok(());
+    }
+    let by_hand = format!(
+        "herdr's integration for grok is missing: run `GROK_HOME={} herdr integration install grok` \
+         on this host",
+        crate::cmdline::sh_quote(&grok_home.to_string_lossy())
+    );
+    let mut c = tokio::process::Command::new(herdr);
+    c.args(["integration", "install", crate::kill::GROK])
+        .env("GROK_HOME", grok_home);
+    let out = crate::kill::limited(c, Duration::from_secs(30))
+        .await
+        .with_context(|| by_hand.clone())?;
+    if !out.status.success() || !INTEGRATION.iter().all(|f| grok_home.join(f).is_file()) {
+        bail!("{by_hand}");
     }
     Ok(())
 }
 
-/// The arguments the fleet adds: the tree is one Grok has not seen, only the asking mode, and
-/// the sandbox.
-pub(super) fn args() -> [&'static str; 5] {
-    [
-        "--trust",
-        "--permission-mode",
-        "default",
-        "--sandbox",
-        SANDBOX,
-    ]
+/// Refuses a host where Grok says it is signed out: it would stop at its sign-in screen. Any
+/// other answer, and none, lets the spawn go on: the screen is read after the start as well.
+pub(super) async fn signed_in(
+    grok: &Path,
+    env: &BTreeMap<String, String>,
+    unset: &[String],
+) -> Result<()> {
+    let mut c = tokio::process::Command::new(grok);
+    c.arg("models").stdin(std::process::Stdio::null());
+    for name in unset {
+        c.env_remove(name);
+    }
+    c.envs(env).env("GROK_DISABLE_AUTOUPDATER", "1");
+    let Ok(out) = crate::kill::limited(c, Duration::from_secs(20)).await else {
+        return Ok(());
+    };
+    let said = [out.stdout, out.stderr].concat();
+    if String::from_utf8_lossy(&said).contains("You are not authenticated") {
+        bail!(
+            "grok is signed out on this host: run `{} login` there",
+            crate::cmdline::sh_quote(&grok.to_string_lossy())
+        );
+    }
+    Ok(())
 }
 
 /// The agent's environment: `HOME` moved into `scratch`, and every other place a tool keeps its
@@ -358,28 +399,81 @@ fn guarded(said: &Value, tree: &Path, command: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn strings(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn a_grok_profile_picks_the_model_and_nothing_else_and_is_refused_until_proven() {
-        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let e = admit(&[], false).unwrap_err().to_string();
-        assert!(e.contains("not proven"), "{e}");
-        PROVEN.set(true);
-        admit(&args(&["-m", "x", "--effort=high"]), false).unwrap();
+    fn a_grok_profile_picks_the_model_and_the_mode_and_nothing_else() {
+        admit(&[], false).unwrap();
+        admit(&strings(&["-m", "x", "--effort=high"]), false).unwrap();
+        admit(&strings(&["--permission-mode", "auto"]), false).unwrap();
         for bad in [
             &["--always-approve"][..],
             &["--allow", "Bash"],
             &["--permission-mode=bypassPermissions"],
+            &["--permission-mode", "dontAsk"],
+            &["--permission-mode"],
             &["--model", "x", "--yolo"],
             &["--model", "--always-approve"],
             &["-m", "--yolo"],
+            &["-m=x"],
             &["--effort=--yolo"],
             &["--model"],
             &["--model="],
+            &["--sandbox", "off"],
         ] {
-            assert!(admit(&args(bad), false).is_err(), "{bad:?}");
+            assert!(admit(&strings(bad), false).is_err(), "{bad:?}");
         }
         assert!(admit(&[], true).is_err());
-        PROVEN.set(false);
+    }
+
+    #[test]
+    fn the_fleet_adds_its_rule_always_and_the_asking_mode_when_none_is_picked() {
+        let plain = args(&[]).join(" ");
+        assert!(plain.contains("--allow Bash(agent-fleet *)"), "{plain}");
+        assert!(plain.contains("--permission-mode default"), "{plain}");
+        for picked in [
+            &["--permission-mode", "auto"][..],
+            &["--permission-mode=auto"],
+        ] {
+            let got = args(&strings(picked)).join(" ");
+            assert!(got.contains("--allow") && !got.contains(MODE), "{got}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_grok_is_refused_and_any_other_answer_is_not() {
+        let t = tempfile::tempdir().unwrap();
+        for (n, says, refused) in [
+            (0, "echo 'You are not authenticated.'", true),
+            (1, "echo \"Model 'x' is using its own API key.\"", false),
+            (2, "exit 3", false),
+        ] {
+            let grok = t.path().join(format!("grok{n}"));
+            crate::write_script(&grok, &format!("#!/bin/sh\n{says}\n"));
+            let got = signed_in(&grok, &BTreeMap::new(), &[]).await;
+            assert_eq!(got.is_err(), refused, "{says}: {got:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn herdrs_integration_is_installed_once_or_named() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("grok");
+        let fails = t.path().join("fails");
+        crate::write_script(&fails, "#!/bin/sh\nexit 1\n");
+        let e = integration(&fails, &home).await.unwrap_err().to_string();
+        assert!(e.contains("herdr integration install grok"), "{e}");
+        let installs = t.path().join("installs");
+        crate::write_script(
+            &installs,
+            "#!/bin/sh\nmkdir -p \"$GROK_HOME/hooks\" && cd \"$GROK_HOME/hooks\" && \
+             touch herdr.json herdr-agent-state.sh\n",
+        );
+        integration(&installs, &home).await.unwrap();
+        // There: herdr is not asked again.
+        integration(&fails, &home).await.unwrap();
     }
 
     #[test]

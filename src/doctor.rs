@@ -130,8 +130,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick` and `shipped` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped` and `unproven` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -152,6 +152,29 @@ pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
         .into_iter()
         .map(|s| finding("shipped", s.path.display().to_string(), s.detail(instance)))
         .collect()
+}
+
+/// This machine's Grok Build is of another major version than the fleet's guard was proven on.
+/// `here` is `setup::grok_here`'s answer.
+pub fn grok_findings(here: Option<(std::path::PathBuf, Option<String>)>) -> Vec<Finding> {
+    let major = |v: &str| v.split('.').next().map(str::to_string);
+    let proven = crate::program::grok::PROVEN_VERSION;
+    let Some((program, Some(line))) = here else {
+        return Vec::new();
+    };
+    // `grok 2.0.25 (…)`
+    let here = line.split_whitespace().nth(1).unwrap_or_default();
+    if major(here) == major(proven) {
+        return Vec::new();
+    }
+    vec![finding(
+        "unproven",
+        program.display().to_string(),
+        format!(
+            "Grok Build {here} is here; the fleet's guard was proven on {proven} and not on this \
+             major version: run scripts/grok-live-proof.sh from the agent-fleet repository"
+        ),
+    )]
 }
 
 /// Agents herdr lists in the fleet's session that the hub has no record of (`panes`: pane id and
@@ -6618,5 +6641,16 @@ profile = "devin"
         std::fs::create_dir(&path).unwrap();
         let bad = find(&s, "h").unwrap();
         assert!(bad.starts_with("unknown whether"), "{bad}");
+    }
+
+    #[test]
+    fn a_grok_of_another_major_version_is_named_and_the_proven_one_is_not() {
+        let here =
+            |line: Option<&str>| grok_findings(Some(("/x/grok".into(), line.map(String::from))));
+        assert!(here(Some("grok 2.9.0 (abc)")).is_empty());
+        assert!(here(None).is_empty(), "another program of that name");
+        assert!(grok_findings(None).is_empty());
+        let got = here(Some("grok 3.0.1 (abc)"));
+        assert!(got[0].detail.contains("3.0.1"), "{got:?}");
     }
 }

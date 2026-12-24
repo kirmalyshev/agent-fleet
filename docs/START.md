@@ -74,10 +74,10 @@ agent program there yourself.
 | Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | no | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
 | Cursor (`cursor`) | not tried | yes by the code, no full live run | yes by the code, no full live run | not seen to work | no |
+| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | no | yes, the fleet sets them | no |
 | Gemini CLI | not tried | no | no | no | no |
 | Copilot | not tried | no | no | no | no |
 | OpenCode | not tried | no | no | no | no |
-| Grok Build | not tried | no, refused for now | no | not proven | no |
 | Amp | not tried | no | no | no | no |
 | Any other | not tried | no | no | no | no |
 
@@ -91,9 +91,8 @@ agent program there yourself.
 - **Usage limits**: the fleet sees that the program's account is used up and can move the work.
 - **Cursor and Grok Build**: the `cursor` profile starts `cursor-agent`. Cursor renamed that
   program to Grok Build, and an update puts Grok Build in its place. A `cursor` spawn then
-  refuses. A `grok` profile is refused until a live run has proven its guard
-  ([#1693](https://github.com/kirmalyshev/agent-fleet/issues/1693)). See
-  [Cursor agents](GUIDE.md#cursor-agents).
+  refuses: use the `grok` profile. See [Cursor agents](GUIDE.md#cursor-agents) and
+  [Grok Build agents](GUIDE.md#grok-build-agents).
 
 Your program has a "no" under worker? Read [Any other program](#any-other-program).
 

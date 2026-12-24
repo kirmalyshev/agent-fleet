@@ -1,4 +1,4 @@
-//! xAI's Grok Build. Not offered by `init`: no live run has proven its guard yet (`spawn/grok.rs`).
+//! xAI's Grok Build. How it is guarded: `spawn/grok.rs`.
 
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
@@ -11,7 +11,7 @@ pub(crate) const GROK: &str = "grok";
 pub(super) const PROGRAM: Program = Program {
     kind: GROK,
     process: GROK,
-    offered: Offer::No,
+    offered: Offer::Alone,
     queues_input: false,
     compaction: Compaction::Before,
     cache_dir: Some("grok"),
@@ -40,6 +40,9 @@ pub(super) const PROGRAM: Program = Program {
 fn blocking(lines: &[String]) -> Option<&'static str> {
     grok_signin_screen(lines).then_some(GROK_SIGNIN_CAUSE)
 }
+
+/// The version the fleet's guard was proven on (`scripts/grok-live-proof.sh`).
+pub(crate) const PROVEN_VERSION: &str = "2.0.25";
 
 pub(crate) const GROK_SIGNIN_CAUSE: &str = "Grok Build is not signed in on this host: \
     the operator runs its `login` there (`grok --version` of the right program starts with \
