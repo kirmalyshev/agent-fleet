@@ -263,6 +263,18 @@ fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     ));
 }
 
+/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, beside the other jobs.
+#[test]
+fn a_pr_checks_the_mac_target_on_linux() {
+    let text = workflow();
+    let job = job(&text, "clippy-mac");
+    assert!(job.contains("\n    if: github.event_name == 'pull_request'\n"));
+    assert!(job.contains("\n    runs-on: ubuntu-latest\n") && !job.contains("needs:"));
+    assert!(job.contains("run: scripts/clippy-mac.sh\n"));
+    let script = include_str!("../scripts/clippy-mac.sh");
+    assert!(script.contains("cargo clippy --all-targets --target \"$target\" -- -D warnings\n"));
+}
+
 /// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).
 #[test]
 fn the_rebuild_script_names_every_file_the_web_job_proves() {
