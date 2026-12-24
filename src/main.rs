@@ -65,6 +65,7 @@ mod tell;
 mod tempscan;
 mod tick;
 mod tmpdir;
+mod tokens;
 mod top;
 mod transcripts;
 mod tree;

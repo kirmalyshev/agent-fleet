@@ -1,0 +1,313 @@
+use super::*;
+use crate::event::{
+    Actor, ActorKind, AgentUp, AgentUsage, Envelope, TaskAssigned, TaskStateChanged,
+};
+
+const A: &str = "agent:h/s/a";
+
+/// `(task, agent, output, gaps)` of a report.
+type Row = (Option<String>, String, Option<u64>, Vec<TokenGap>);
+
+fn at(t: &str) -> DateTime<Utc> {
+    format!("2026-12-24T{t}Z").parse().unwrap()
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    projects: PathBuf,
+    data: PathBuf,
+    log: Store,
+    ledger: Ledger,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(projects.join("p")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let ledger = Ledger::open(&data).unwrap();
+        Self {
+            _dir: dir,
+            projects,
+            data,
+            log: Store::memory().unwrap(),
+            ledger,
+        }
+    }
+
+    fn event(&mut self, t: &str, task: Option<&str>, body: Known) {
+        let actor = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        e.ts = at(t);
+        let e = match task {
+            Some(task) => e.task(task),
+            None => e,
+        };
+        self.log.append(&e.into_event()).unwrap();
+    }
+
+    fn session(&mut self, agent: &str, session: &str) {
+        let usage = serde_json::json!({ "agent": agent, "context_session": session });
+        let usage: AgentUsage = serde_json::from_value(usage).unwrap();
+        self.event("00:00:00", None, Known::AgentUsage(usage));
+    }
+
+    fn assign(&mut self, t: &str, task: &str, agent: &str) {
+        let a: TaskAssigned =
+            serde_json::from_value(serde_json::json!({ "agent": agent })).unwrap();
+        self.event(t, Some(task), Known::TaskAssigned(a));
+    }
+
+    fn done(&mut self, t: &str, task: &str) {
+        let s: TaskStateChanged =
+            serde_json::from_value(serde_json::json!({ "state": "completed" })).unwrap();
+        self.event(t, Some(task), Known::TaskState(s));
+    }
+
+    fn write(&self, file: &str, lines: &[String]) {
+        let path = self.projects.join("p").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        for l in lines {
+            text.push_str(l);
+            text.push('\n');
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Follows, reads and takes what is due at `t`, as sent.
+    fn pass(&mut self, t: &str) -> Vec<Row> {
+        self.ledger.follow(&self.log, "h").unwrap();
+        self.ledger
+            .read(std::slice::from_ref(&self.projects), at(t), u64::MAX)
+            .unwrap();
+        self.report(t)
+    }
+
+    fn report(&mut self, t: &str) -> Vec<Row> {
+        let state = State::default();
+        let due = self.ledger.due(&state, "h", at(t), 100).unwrap();
+        due.iter()
+            .map(|r| {
+                self.ledger.sent(r, at(t)).unwrap();
+                let out = r
+                    .used
+                    .models
+                    .iter()
+                    .filter_map(|m| m.output)
+                    .reduce(|a, b| a + b);
+                (
+                    r.task.clone(),
+                    r.used.agent.clone(),
+                    out,
+                    r.used.gaps.clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn answer(id: &str, t: &str, output: u64) -> String {
+    serde_json::json!({
+        "type": "assistant", "timestamp": format!("2026-12-24T{t}Z"), "effort": "high",
+        "message": { "id": id, "model": "claude-x", "content": "private words",
+            "usage": { "input_tokens": 1, "cache_creation_input_tokens": 2,
+                "cache_read_input_tokens": 3, "output_tokens": output } },
+    })
+    .to_string()
+}
+
+fn row(task: &str, output: u64) -> Row {
+    (
+        (!task.is_empty()).then(|| task.into()),
+        A.into(),
+        Some(output),
+        vec![],
+    )
+}
+
+#[test]
+fn an_answer_counts_once_whatever_line_or_file_repeats_it() {
+    let mut f = Fx::new();
+    f.session(A, "s1");
+    f.session("agent:h/s/b", "s2");
+    f.write(
+        "s1.jsonl",
+        &[answer("m1", "10:00:00", 1), answer("m1", "10:00:00", 5)],
+    );
+    assert_eq!(f.pass("11:00:00"), [row("", 5)]);
+    // A resumed session's file holds a copy, read in a later pass: still the first session's.
+    f.write("s2.jsonl", &[answer("m1", "10:00:00", 5)]);
+    f.write("s1.jsonl", &[answer("m1", "10:00:00", 5)]);
+    assert_eq!(f.pass("13:00:00"), []);
+    // A subagent's file is its session's.
+    f.write("s1/subagents/agent-1.jsonl", &[answer("m2", "10:01:00", 7)]);
+    // A saved tool result is no transcript.
+    f.write("s1/tool-results/x.jsonl", &[answer("m3", "10:01:00", 100)]);
+    assert_eq!(f.pass("15:00:00"), [row("", 12)]);
+}
+
+#[test]
+fn a_report_carries_counts_and_names_and_no_words() {
+    let mut f = Fx::new();
+    f.session(A, "s1");
+    f.write("s1.jsonl", &[answer("m1", "10:00:00", 4)]);
+    f.ledger.follow(&f.log, "h").unwrap();
+    f.ledger
+        .read(std::slice::from_ref(&f.projects), at("11:00:00"), u64::MAX)
+        .unwrap();
+    let due = f
+        .ledger
+        .due(&State::default(), "h", at("11:00:00"), 9)
+        .unwrap();
+    let m = &due[0].used.models[0];
+    assert_eq!(
+        (
+            m.model.as_str(),
+            m.effort.as_deref(),
+            m.input,
+            m.cache_write,
+            m.cache_read
+        ),
+        ("claude-x", Some("high"), Some(1), Some(2), Some(3))
+    );
+    assert!(!format!("{due:?}").contains("private"));
+    assert_eq!(label(&serde_json::json!("two words")), None);
+}
+
+#[test]
+fn an_answer_goes_to_the_task_held_then_and_the_last_one_keeps_the_tail() {
+    let mut f = Fx::new();
+    f.session(A, "s1");
+    f.assign("09:00:00", "task:p/1", A);
+    f.done("10:30:00", "task:p/1");
+    f.assign("12:00:00", "task:p/2", A);
+    f.write(
+        "s1.jsonl",
+        &[
+            answer("before", "08:00:00", 1),
+            answer("held", "10:00:00", 2),
+            answer("after", "11:00:00", 4),
+            answer("next", "12:30:00", 8),
+        ],
+    );
+    let mut got = f.pass("14:00:00");
+    got.sort();
+    assert_eq!(got, [row("", 1), row("task:p/1", 6), row("task:p/2", 8)]);
+}
+
+#[test]
+fn a_running_agent_is_reported_hourly_and_at_once_when_it_moves_on() {
+    let mut f = Fx::new();
+    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "claude", "state": "working" });
+    let up: AgentUp = serde_json::from_value(up).unwrap();
+    f.session(A, "s1");
+    f.assign("09:00:00", "task:p/1", A);
+    f.write("s1.jsonl", &[answer("m1", "09:10:00", 1)]);
+    f.ledger.follow(&f.log, "h").unwrap();
+    let mut state = State::default();
+    let actor = Actor {
+        kind: ActorKind::Host,
+        id: "host:h".into(),
+    };
+    state.apply(&Envelope::new(actor, "p", Known::AgentUp(up)).into_event());
+    let due = |f: &mut Fx, t: &str| {
+        f.ledger.follow(&f.log, "h").unwrap();
+        f.ledger
+            .read(std::slice::from_ref(&f.projects), at(t), u64::MAX)
+            .unwrap();
+        let due = f.ledger.due(&state, "h", at(t), 100).unwrap();
+        for r in &due {
+            f.ledger.sent(r, at(t)).unwrap();
+        }
+        due.len()
+    };
+    assert_eq!(due(&mut f, "09:20:00"), 1);
+    f.write("s1.jsonl", &[answer("m2", "09:30:00", 1)]);
+    assert_eq!(due(&mut f, "09:40:00"), 0, "within the hour");
+    f.assign("09:50:00", "task:p/2", A);
+    f.done("09:50:00", "task:p/1");
+    assert_eq!(due(&mut f, "09:55:00"), 1, "it moved to another task");
+}
+
+#[test]
+fn a_folder_is_counted_before_it_is_removed_and_what_is_not_read_is_said() {
+    let mut f = Fx::new();
+    f.session(A, "s1");
+    f.write("s1.jsonl", &[answer("m1", "10:00:00", 3)]);
+    f.ledger.before_delete(
+        &f.projects.join("p"),
+        at("10:05:00"),
+        Duration::from_secs(5),
+    );
+    std::fs::remove_dir_all(f.projects.join("p")).unwrap();
+    assert_eq!(f.pass("11:00:00"), [row("", 3)]);
+
+    // No time at all: the total says it is partial.
+    f.write("s1.jsonl", &[answer("m2", "11:30:00", 3)]);
+    f.ledger
+        .before_delete(&f.projects.join("p"), at("11:40:00"), Duration::ZERO);
+    std::fs::remove_dir_all(f.projects.join("p")).unwrap();
+    let got = f.pass("13:00:00");
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].2, got[0].3.as_slice()),
+        (Some(3), &[TokenGap::Unread][..])
+    );
+}
+
+#[test]
+fn a_program_that_tells_nothing_makes_its_task_partial() {
+    let mut f = Fx::new();
+    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "codex", "state": "working" });
+    let up: AgentUp = serde_json::from_value(up).unwrap();
+    f.event("08:00:00", None, Known::AgentUp(up));
+    f.assign("09:00:00", "task:p/1", A);
+    assert_eq!(
+        f.pass("11:00:00"),
+        [(
+            Some("task:p/1".into()),
+            A.into(),
+            None,
+            vec![TokenGap::Program]
+        )]
+    );
+}
+
+#[test]
+fn the_first_run_reads_slowly_and_each_byte_once() {
+    let mut f = Fx::new();
+    f.session(A, "s1");
+    f.write(
+        "s1.jsonl",
+        &[answer("m1", "10:00:00", 1), answer("m2", "10:00:00", 2)],
+    );
+    let dirs = [f.projects.clone()];
+    assert!(
+        !f.ledger.read(&dirs, at("11:00:00"), 1).unwrap(),
+        "one line a pass"
+    );
+    assert!(f.ledger.read(&dirs, at("11:00:00"), 1).unwrap());
+    assert!(
+        f.ledger.read(&dirs, at("11:00:00"), 1).unwrap(),
+        "nothing left"
+    );
+    f.ledger.follow(&f.log, "h").unwrap();
+    assert_eq!(f.report("11:00:00"), [row("", 3)]);
+    // A line still being written waits for its end.
+    let path = f.projects.join("p/s1.jsonl");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(&answer("m3", "10:00:00", 4));
+    std::fs::write(&path, &text).unwrap();
+    assert_eq!(f.pass("13:00:00"), []);
+    std::fs::write(&path, text + "\n").unwrap();
+    assert_eq!(f.pass("13:00:00"), [row("", 7)]);
+    // Another opening of the ledger goes on where this one stopped.
+    f.ledger = Ledger::open(&f.data).unwrap();
+    assert_eq!(f.pass("15:00:00"), []);
+}
