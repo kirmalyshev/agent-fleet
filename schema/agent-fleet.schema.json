@@ -6037,6 +6037,30 @@
           ],
           "type": "string"
         },
+        "GivenWork": {
+          "description": "One task given on the board.",
+          "properties": {
+            "agents": {
+              "additionalProperties": {
+                "$ref": "#/$defs/Linked"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "since"
+          ],
+          "type": "object"
+        },
         "Handoff": {
           "description": "Where replacing this spawn's agent stands.",
           "oneOf": [
@@ -7064,6 +7088,37 @@
             "root-coordinator"
           ],
           "type": "string"
+        },
+        "Linked": {
+          "properties": {
+            "by": {
+              "description": "Who linked it: the sender of the tell, or the agent that spawned it.",
+              "type": "string"
+            },
+            "ended": {
+              "default": false,
+              "description": "Its id went to another agent after its work was finished: nothing more counts here.",
+              "type": "boolean"
+            },
+            "is_new": {
+              "description": "Started after the board task, so everything it does is for it.",
+              "type": "boolean"
+            },
+            "tasks": {
+              "default": [],
+              "description": "The tasks it was given for this one.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "by",
+            "is_new"
+          ],
+          "type": "object"
         },
         "MachineStats": {
           "additionalProperties": false,
@@ -11554,6 +11609,13 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "given_work": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GivenWork"
+          },
+          "description": "What came of each task given on the board (#1535), keyed by the `TASK`'s event id; at\nmost `MAX_GIVEN_WORK`.",
+          "type": "object"
         },
         "gone": {
           "additionalProperties": {
