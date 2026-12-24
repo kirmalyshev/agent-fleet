@@ -1,5 +1,6 @@
 mod adopt;
 mod agent_id;
+mod asklog;
 mod bench;
 mod broadcast;
 mod cache;
