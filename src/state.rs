@@ -7613,3 +7613,9 @@ pub(crate) fn zz_measure_2() -> usize {
 pub(crate) fn zz_measure_3() -> usize {
     3
 }
+
+/// Measurement only.
+#[allow(dead_code)]
+pub(crate) fn zz_measure_4() -> usize {
+    4
+}
