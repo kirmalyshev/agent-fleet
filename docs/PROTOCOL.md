@@ -3212,13 +3212,15 @@ which closes the pane, removes it too; and when its spawn fails.
 A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
 `.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
 disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The hold is
-renamed into place; when it cannot be written the retire refuses before any pane closes (#1482).
-An empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty
-hold only once every tree the agent's spawns name is gone. The retire
-that removes the tree stops what runs from the dir (#1440), then removes it. A renamed agent's dir keeps the name of its spawn (#711), so the hold, this removal and the floor's pass each look at the agent's name and at the free names it was renamed from, while the alias lasts (#1627); until then those
-processes are left with it; a new spawn under the name removes the hold first, so an
-older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
-the dir of an agent gone for good. Best effort — a pane that
+renamed into place; when it cannot be written the retire refuses before any pane closes (#1482). An
+empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty hold
+only once every tree the agent's spawns name is gone. The retire that removes the tree stops what runs
+from the dir (#1440), then removes it; until then those processes are left with it; a new spawn under
+the name removes the hold first, so an older retire no longer touches it. A renamed agent's dir keeps
+the name of its spawn (#711), so the hold, this removal and the floor's pass each look at the agent's
+name and at the free names it was renamed from, while the alias lasts (#1627). The host reads those
+names again directly before the hold, and refuses the retire when it cannot. Once the tree is gone by
+another way, the floor's pass takes the dir of an agent gone for good. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
 host, in a worktree with a `Cargo.toml`, when no config cargo reads sets `split-debuginfo` (the
 worktree's `Cargo.toml`, each `.cargo/config(.toml)` from the worktree up to `/`, and
