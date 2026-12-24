@@ -244,12 +244,10 @@ mod tests {
 
     #[test]
     fn a_devin_rm_that_waits_is_cut_off_and_an_exit_is_named() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = |name: &str, body: &str| {
             let p = dir.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
             p
         };
         // `cat` ends at once on `/dev/null`; the sleep is a prompt that never comes back.

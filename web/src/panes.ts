@@ -48,8 +48,15 @@ export type Input = {type: 'text'; text: string} | {type: 'paste'; text: string}
 const ARROWS = {A: 'up', B: 'down', C: 'right', D: 'left'} as const;
 
 /**
- * What xterm says was typed. An arrow goes by name: the frames do not say which cursor-key mode
- * the program in the pane is in, and herdr knows it.
+ * The private modes by which a program asks for mouse or focus reports. The view has no mouse, and a
+ * report would be typed into the pane.
+ */
+const REPORTING = new Set([9, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1016]);
+export const onlyReports = (params: (number | number[])[]) => params.length > 0 && params.every(p => typeof p === 'number' && REPORTING.has(p));
+
+/**
+ * What xterm says was typed. An arrow goes by name: the frames need not say which cursor-key
+ * mode the program in the pane is in, and the hub’s machine knows it.
  */
 export function typed(data: string): Input {
   const arrow = /^\x1b[[O]([ABCD])$/.exec(data);
@@ -67,7 +74,7 @@ export const PHONE_KEYS: [name: string, input: Input][] = [
   ['Right', typed('\x1b[C')],
 ];
 
-/** A terminal sends a pasted line break as Enter's byte; herdr brackets the whole when asked to. */
+/** A terminal sends a pasted line break as Enter's byte; the pane brackets the whole when asked to. */
 export const pasted = (text: string): Input => ({type: 'paste', text: text.replace(/\r\n|\n/g, '\r')});
 
 /** The token beside the subprotocol, in hex: a WebSocket takes no header, and no URL holds it. */
@@ -84,7 +91,7 @@ export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why
 
 export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string} | {type: 'gone'; why: string} | {type: 'fit'; on: boolean};
 
-/** One message from the hub: herdr's own frame line, or the hub's word. */
+/** One message from the hub: a terminal frame, or the hub's word. */
 export function heard(text: string): Heard | null {
   const m = JSON.parse(text);
   if (m.type === 'terminal.frame') return {type: 'frame', bytes: Uint8Array.from(atob(m.bytes), c => c.charCodeAt(0)), cols: m.width, rows: m.height};

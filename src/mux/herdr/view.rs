@@ -1,0 +1,191 @@
+//! herdr behind `mux/view.rs`. Output is `herdr terminal session observe` at the pane's own
+//! size, one child per stream; input goes over herdr's socket. `terminal session control` is
+//! only the hold of `Fit to this screen`: it resizes the pane even without a size, and herdr's
+//! own window shows that.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+
+use crate::mux::view::{DETACHED, Fit, Held, KILLED, Output};
+use crate::mux::{Mux, herdr_call, running_agent};
+
+/// The running herdr sessions on this machine, name to socket.
+pub(crate) async fn sessions(herdr: &str) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut cmd = command(herdr);
+    cmd.args(["session", "list", "--json"]).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .map_err(|_| "herdr did not answer".to_string())?
+        .map_err(|e| format!("cannot run herdr on the hub's machine: {e}"))?;
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| "herdr did not list its sessions".to_string())?;
+    Ok(v["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["running"] == true)
+        .filter_map(|s| {
+            Some((
+                s["name"].as_str()?.to_string(),
+                PathBuf::from(s["socket_path"].as_str()?),
+            ))
+        })
+        .collect())
+}
+
+/// herdr without the pane environment a hub started inside herdr would pass on.
+fn command(herdr: &str) -> Command {
+    let mut cmd = Command::new(herdr);
+    for var in [
+        "HERDR_ENV",
+        "HERDR_SOCKET_PATH",
+        "HERDR_SESSION",
+        "HERDR_PANE_ID",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+#[derive(Clone)]
+pub(crate) struct View {
+    bin: String,
+    mux: Mux,
+    session: String,
+    pane: String,
+}
+
+/// One `observe`: the pipe whose closing ends it, and its lines.
+pub(crate) struct Stream {
+    _stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl Stream {
+    /// Cancel safe.
+    pub(crate) async fn next(&mut self) -> Output {
+        let Ok(Some(line)) = self.lines.next_line().await else {
+            return Output::Gone("herdr ended the stream".into());
+        };
+        let v: Value = serde_json::from_str(&line).unwrap_or_default();
+        if v["type"] == "terminal.closed" {
+            return Output::Gone(v["reason"].as_str().unwrap_or("the pane closed").into());
+        }
+        Output::Frame(line)
+    }
+}
+
+impl View {
+    pub(crate) fn new(bin: &str, sock: &Path, session: &str, pane: &str) -> View {
+        View {
+            bin: bin.into(),
+            mux: Mux::herdr(sock),
+            session: session.into(),
+            pane: pane.into(),
+        }
+    }
+
+    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), String> {
+        let got = herdr_call(&self.mux, "agent.get", json!({ "target": self.pane }))
+            .await
+            .map_err(|_| "herdr sees no agent in the pane".to_string())?;
+        let agent = running_agent(&got).ok_or("the agent left the pane")?;
+        if agent["name"].as_str().is_some_and(|n| Some(n) != name) {
+            return Err("another agent is in the pane".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn size(
+        &self,
+        tty: fn(u32) -> Option<(u16, u16)>,
+    ) -> Result<(u16, u16), String> {
+        let got = herdr_call(
+            &self.mux,
+            "pane.process_info",
+            json!({ "pane_id": self.pane }),
+        )
+        .await
+        .map_err(|_| "the pane is closed".to_string())?;
+        let pid = got["process_info"]["shell_pid"].as_u64();
+        // `tty` runs `ps`: not on a worker the other sockets share.
+        let read = match pid.and_then(|p| u32::try_from(p).ok()) {
+            Some(pid) => tokio::task::spawn_blocking(move || tty(pid)).await.ok(),
+            None => None,
+        };
+        read.flatten()
+            .ok_or_else(|| "the pane's size cannot be read".into())
+    }
+
+    /// `terminal session <verb>` on the pane, under `wrapper`.
+    async fn session(&self, wrapper: &str, verb: &str, (cols, rows): (u16, u16)) -> Option<Held> {
+        let (cols, rows) = (cols.to_string(), rows.to_string());
+        let args = [
+            verb,
+            &self.bin,
+            "--session",
+            &self.session,
+            "terminal",
+            "session",
+            verb,
+            &self.pane,
+            "--cols",
+            &cols,
+            "--rows",
+            &rows,
+        ];
+        Held::start(command("sh"), wrapper, &args).await
+    }
+
+    /// `observe` ignores a closed stdin, so it runs under `KILLED`.
+    pub(crate) async fn stream(&self, size: (u16, u16)) -> Option<Stream> {
+        let held = self.session(KILLED, "observe", size).await?;
+        Some(Stream {
+            _stdin: held.stdin,
+            lines: held.stdout.lines(),
+        })
+    }
+
+    /// `control` itself leaves on a closed stdin, and herdr then gives the pane its size back.
+    pub(crate) async fn fit(&self, size: (u16, u16)) -> Option<Fit> {
+        self.session(DETACHED, "control", size).await.map(Fit::of)
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<(), String> {
+        herdr_call(&self.mux, method, params)
+            .await
+            .map(|_| ())
+            .map_err(|_| "herdr did not take the input".to_string())
+    }
+
+    pub(crate) async fn text(&self, text: &str) -> Result<(), String> {
+        let params = json!({ "pane_id": self.pane, "text": text });
+        self.call("pane.send_text", params).await
+    }
+
+    pub(crate) async fn paste(&self, text: &str) -> Result<(), String> {
+        let params = json!({ "pane_id": self.pane, "text": text, "keys": [] });
+        self.call("pane.send_input", params).await
+    }
+
+    pub(crate) async fn key(&self, key: &str) -> Result<(), String> {
+        let params = json!({ "pane_id": self.pane, "keys": [key] });
+        self.call("pane.send_keys", params).await
+    }
+
+    pub(crate) async fn history(&self, lines: u32) -> Result<String, String> {
+        let params = json!({
+            "pane_id": self.pane, "source": "recent", "lines": lines,
+            "format": "ansi", "strip_ansi": false,
+        });
+        match herdr_call(&self.mux, "pane.read", params).await {
+            Ok(v) => Ok(v["read"]["text"].as_str().unwrap_or_default().into()),
+            Err(_) => Err("herdr could not read the pane".into()),
+        }
+    }
+}

@@ -11,6 +11,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::Mux;
 
+pub(super) mod view;
+
 /// herdr socket protocol this build understands.
 pub const HERDR_PROTOCOL: u64 = 22;
 

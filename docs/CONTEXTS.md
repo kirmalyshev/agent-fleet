@@ -1,0 +1,28 @@
+# Contexts and words
+
+Which part of the code owns which rule, and what the words mean. A rule lives in its context;
+the others ask it and do not write it again. The file list is the
+[code map](../CONTRIBUTING.md#code-map).
+
+| Context | Owns | Ask |
+|---|---|---|
+| Agents | who is up, in which life, under which name and lead | `State::life`, `State::current`, `State::chain` |
+| Worktrees | who owns a tree, when it may go (only on positive proof) | `tree::owners`, `tree::tree_of`, `tree::may_retire`; for one tree on this machine `worktree::tree_at` |
+| Review and merge | a PR's READY, review, verdict and merge | `pr_lifecycle::next`, `State::open_pr` |
+| Tasks and asks | work and its owner, questions | `state/tasks.rs`, `state/asks.rs` |
+| Spawns and handoffs | a request and its one answer, the trees it names | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next` |
+| Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
+| Processes | what may be stopped | `proof.rs` |
+
+## One word, several meanings
+
+Name the meaning when the context does not.
+
+| Word | Means |
+|---|---|
+| gone | an agent down for 10 min (`GONE_AFTER`: tells, the merge gate); down for 1 h (`Life::Gone`); a tree missing from disk (`Tree::Gone`); a review nobody can post any more (`ReviewState::Gone`) |
+| session | the multiplexer's session, in an agent id; one `agent.up` (`Agent.session`); the program's own conversation (`context_session`) |
+| claim | a spawn that holds a tree until its agent is up; a `tree.claim` event, which proves nothing; a retire's hold on the tree it removes; taking a task |
+| hold, holder | a lead's CHANGES; who has a lock; an agent, or a process, in a tree |
+| knows an agent | `State::knows_agent` is false while the agent boots; `worktree::knows` is true |
+| implementer, author | the implementer is the worker whose READY bound the PR; a PR a lead wrote has an author and no implementer |

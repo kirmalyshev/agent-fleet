@@ -3,6 +3,7 @@ mod agent_id;
 mod bench;
 mod broadcast;
 mod cache;
+mod checkpoint;
 mod chores;
 mod cli;
 mod client;
@@ -21,6 +22,7 @@ mod hostseal;
 mod hub;
 mod idle;
 mod idle_state;
+mod job;
 mod kill;
 mod merge;
 mod mux;
@@ -33,6 +35,7 @@ mod prs;
 mod queued;
 mod quota;
 mod recommend;
+mod red_main;
 mod replay;
 mod restart;
 mod retire;
@@ -334,7 +337,16 @@ async fn main() -> Result<()> {
             // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
             host::init_path().await;
             let host = ctx.host_name();
-            hub::serve(listen, &db, hub_file.as_deref(), tokens, open_asks, host).await?;
+            hub::serve(
+                listen,
+                &db,
+                hub_file.as_deref(),
+                tokens,
+                open_asks,
+                host,
+                ctx.cli.instance.clone(),
+            )
+            .await?;
         }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
@@ -352,6 +364,7 @@ async fn main() -> Result<()> {
             };
             hostseal::install(user, file, hub, host_args)?;
         }
+        Cmd::JobRun { dir } => job::main(dir).await?,
         Cmd::HostLaunch {
             user,
             sealed,

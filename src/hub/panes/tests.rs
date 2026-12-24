@@ -21,6 +21,8 @@ const FAR: &str = "agent:elsewhere/s/far";
 struct Mux {
     /// The pane's shell pid, which the test's `size` reads back as the column count.
     cols: u64,
+    /// How long the pane's size takes to read: a slow machine's start.
+    slow: Duration,
     /// The agent in the pane: none, or one herdr may name.
     agent: Option<Option<String>>,
     calls: Vec<(String, Value)>,
@@ -75,6 +77,10 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
             };
             let req: Value = serde_json::from_str(&line).unwrap();
             let method = req["method"].as_str().unwrap().to_string();
+            if method == "pane.process_info" {
+                let slow = mux.lock().unwrap().slow;
+                tokio::time::sleep(slow).await;
+            }
             let reply = {
                 let mut mux = mux.lock().unwrap();
                 match method.as_str() {
@@ -122,6 +128,7 @@ case "$*" in
 *observe*)
   echo $$ >>{at}/pids
   echo "$*" >>{at}/args
+  [ -f {at}/slow ] && sleep 1
   echo '{{"type":"terminal.frame","seq":1,"full":true,"width":80,"height":24,"bytes":"aGk="}}'
   while [ ! -f {at}/close ]; do sleep 0.05; done
   echo '{{"type":"terminal.closed","reason":"terminal exited"}}' ;;
@@ -131,6 +138,7 @@ esac
     );
     let mux = Arc::new(Mutex::new(Mux {
         cols: 80,
+        slow: Duration::ZERO,
         agent: Some(None),
         calls: Vec::new(),
     }));
@@ -435,11 +443,12 @@ async fn the_pane_is_resized_only_on_a_press_and_until_released() {
     )
     .await;
     assert_eq!(next(&mut socket).await, on);
-    until("control runs", || !rig.read("controls").is_empty()).await;
-    assert!(
+    // The fake writes `args` after `controls`.
+    until("control runs", || {
         rig.read("args")
             .contains("control w1:p1 --cols 90 --rows 200")
-    );
+    })
+    .await;
     assert!(!rig.read("args").contains("takeover"));
     let first = rig.read("controls").trim().to_string();
     say(&mut socket, json!({"type": "release"})).await;
@@ -477,6 +486,17 @@ async fn a_browser_that_answers_no_ping_is_let_go() {
     until("the observer ended", || !alive(&observer)).await;
 }
 
+/// #1564: the hub let a browser go for two silent ping intervals before it had pinged it once,
+/// when the pane took that long to start.
+#[tokio::test]
+async fn a_pane_slow_to_start_is_not_let_go_before_it_was_pinged() {
+    let rig = rig_pinging(Duration::from_millis(100)).await;
+    // The size is read before the first ping, the first frame comes after it.
+    rig.mux.lock().unwrap().slow = Duration::from_millis(500);
+    std::fs::write(rig.dir.path().join("slow"), "").unwrap();
+    rig.pane(COORD).await;
+}
+
 fn ppid(pid: &str) -> String {
     let out = std::process::Command::new("ps")
         .args(["-o", "ppid=", "-p", pid])
@@ -484,3 +504,5 @@ fn ppid(pid: &str) -> String {
         .unwrap();
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
+
+mod tmux;

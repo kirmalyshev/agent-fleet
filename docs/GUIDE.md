@@ -621,6 +621,10 @@ repository (`[watch_prs]`, above), and the shell probes configured in `[coordina
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
 one line and no model turn. An agent that ended its turn waiting on CI gets one `CHECKS` tell
 when its PR's checks at that head end, green or red, unless it already sent READY there.
+A repository with a `[merge] gate` whose default branch is red (a workflow that also runs on PRs failed its newest
+push run; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
+never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
+whose body has `Fixes-main: <failed sha>` until a run there is green.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -790,26 +794,44 @@ the command line from the selected row, for you to finish and run.
 
 ![The help screen](images/tui-help.png)
 
+The board has keys (#1560). `Cmd/Ctrl+K` opens a command menu that goes to a tab, an agent, a
+task or a question by name, switches light and dark, and signs out. `G` then a letter opens a tab,
+`/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
+question, card or row, and `Enter` opens it. No key answers or approves on its own, and
+while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
+terminal.
+
 The board's **Panes** tab (#1397) shows the root coordinator's and the domain leads' panes as
 real terminals: give the coordinator a task there and it spreads it across the leads. One pane at
 a time has the whole width; the others are a row to pick from, with each agent's name and state.
 Click the terminal to type into it.
 
-Opening the view resizes nothing and takes nothing over: the hub reads the pane with `herdr
-terminal session observe` at the pane's own size and types through herdr's socket. A wide pane
-gets a small font. **Fit to this screen**, off until you press it, gives the pane the size that
-reads well here, through `herdr terminal session control`: **the pane has that size in herdr's own
-window too** until you press `Release size`, pick another pane, leave the tab or lose the
-connection. It never takes over a pane another client controls.
+It works on herdr and on tmux (`mux = "tmux"`). Opening the view resizes nothing and takes
+nothing over. A wide pane gets a small font. **Fit to this screen**, off until you press it, gives
+the pane the size that reads well here: **the pane has that size in its own terminal too** until
+you press `Release size`, pick another pane, leave the tab or lose the connection. It never takes
+over a pane another page or client holds.
+
+On herdr the hub reads the pane with `herdr terminal session observe`, types through herdr's
+socket, and fits with `herdr terminal session control`. On tmux it talks only to the fleet's own
+server (`agent-fleet-<instance>`), never your default one, and only to a pane in a window the fleet
+made that still carries the agent's name. It reads with a read-only control mode client, types
+through a paste buffer, and fits with `resize-window`. Nothing is typed while the pane is in
+tmux's copy mode or its window has `synchronize-panes` on.
+
+To start the coordinator or a lead on tmux, spawn it: `agent-fleet spawn <owner/repo> --title …
+--level root-coordinator` (or `domain-lead`). `agent-fleet coordinator claude --pane` takes a
+herdr pane only, and a claude you start in a tmux window by hand carries no fleet mark, so it is
+not shown.
 
 ![The Panes tab: the coordinator's terminal over the whole width, the leads in a row above it](images/board-panes.png)
 
 What differs from the terminal:
 
-- Only panes on the hub's own machine, and only herdr. A lead on another host, or on tmux or
-  Orca, is listed with the reason and no terminal.
+- Only panes on the hub's own machine. A lead on another host, or on Orca, is listed with the
+  reason and no terminal.
 - No mouse.
-- No live scrollback: `History` reads herdr's last 2000 lines once, to scroll through, by wheel
+- No live scrollback: `History` reads the last 2000 lines once, to scroll through, by wheel
   or by finger.
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
 
@@ -817,8 +839,9 @@ On a touch screen a row of keys under the terminal sends what a phone keyboard l
 Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
 buttons; a refusal and a lost connection still show.
 
-The hub runs `herdr`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names another) and
-run as the user whose herdr holds the panes.
+The hub runs `herdr` or `tmux`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names
+another herdr) and run as the user who holds the panes. For tmux, the hub and the host need the
+same `--instance` and `TMUX_TMPDIR`.
 
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question
@@ -1287,7 +1310,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |
-| `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused. A name only earlier sessions of the same job left is taken over with its records |
+| `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused. A name only earlier sessions of the same job left is taken over with its records. So is one only this same session's own tells name, from a time its herdr pane alone was called so |
 | `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root when a `READY` tell names the PR's author, the reviewer `agent-fleet reviewer` named, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the author's own is refused, naming its writer (the implementer's or, when no worker announced the PR, that of the lead that did), while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
