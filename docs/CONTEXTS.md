@@ -25,6 +25,7 @@ Name the meaning when the context does not.
 | session | the multiplexer's session, in an agent id; one `agent.up` (`Agent.session`); the program's own conversation (`context_session`) |
 | claim | a spawn that holds a tree until its agent is up; a `tree.claim` event, which proves nothing; a retire's hold on the tree it removes; taking a task |
 | keep | a tree or file the sweep leaves, and why (`sweep::Keep`); a person's `keep` file or directory; `agent-fleet keep`, which spares a process |
+| scratch host | for `kill`, a host whose database is in the caller's own worktree or fleet scratch dir (`kill::own_hidden_host`): it says whose the host is, so `/tmp` does not count. Not the same as a host whose data dir is disposable space, where `/tmp` counts and a worktree does not (#1559) |
 | hold, holder | a lead's CHANGES; who has a lock; an agent, or a process, in a tree |
 | knows an agent | `State::knows_agent` is false while the agent boots; `worktree::knows` is true |
 | implementer, author | the implementer is the worker whose READY bound the PR; a PR a lead wrote has an author and no implementer |
