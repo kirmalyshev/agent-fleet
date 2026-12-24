@@ -13,7 +13,7 @@ the others ask it and do not write it again. The file list is the
 | Spawns and handoffs | a request and its one answer, the trees it names | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next` |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
 | Processes | what may be stopped | `proof.rs` |
-| Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only what a retire refused is classed by its text (`Keep::refused`) | `sweep::Keep`, `sweep::select_told` |
+| Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only the words of a repository's own `retire` script are classed by their text (`Keep::hook_said`) | `sweep::Keep`, `sweep::select_told` |
 
 ## One word, several meanings
 

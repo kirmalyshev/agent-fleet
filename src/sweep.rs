@@ -15,7 +15,7 @@ use crate::presence::Life;
 use crate::scan::Probe;
 use crate::state::State;
 
-pub(crate) use keep::{Class, EVIDENCE, Keep};
+pub(crate) use keep::{Class, Keep};
 
 mod keep;
 mod scratchpad;
@@ -631,7 +631,7 @@ impl Report {
 pub const KEPT_TELL_FLOOR: u64 = 100_000_000;
 
 /// Words that several keep reasons share, some of them with `retire`'s refusals, which
-/// `Keep::refused` reads.
+/// `Keep::hook_said` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phrase {
     UpOrUnproven,
@@ -973,8 +973,7 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
     let t = tree.to_path_buf();
     tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t))
         .await
-        .map_err(Keep::unproven)?
-        .map_err(Keep::refused)?;
+        .map_err(Keep::unproven)??;
     let t = tree.to_string_lossy();
     // Ignored files (build output) do not stop it; no prune, which would drop other trees'
     // metadata too.
@@ -1920,7 +1919,6 @@ async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
     tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&clone))
         .await
         .map_err(Keep::unproven)?
-        .map_err(Keep::refused)
 }
 
 /// The git dir of the submodule checked out at `sub`, when it is the standard layout under
@@ -3680,17 +3678,17 @@ mod tests {
             Keep::work(Phrase::Unpushed.text()),
             Keep::pr_lookup_failed("gh: offline"),
             submodule_work(),
-            Keep::refused("2 commits on no branch"),
-            Keep::refused("1 commit on no remote and no merged or closed PR"),
-            Keep::refused("a submodule with uncommitted or unpushed work"),
-            Keep::refused("uncommitted changes"),
-            Keep::refused(
+            Keep::hook_said("2 commits on no branch"),
+            Keep::hook_said("1 commit on no remote and no merged or closed PR"),
+            Keep::hook_said("a submodule with uncommitted or unpushed work"),
+            Keep::hook_said("uncommitted changes"),
+            Keep::hook_said(
                 "/w has 2 uncommitted changes; nothing removed.\n  M src/x.rs — edited\ndecide: agent-fleet retire --worktree /w --decide=delete|keep|stash",
             ),
-            Keep::refused(
+            Keep::hook_said(
                 "/w has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed",
             ),
-            Keep::refused(
+            Keep::hook_said(
                 "2 commits of /w only a reflog holds (made on a detached HEAD, or reset away): abc work; check them",
             ),
         ] {
@@ -3923,7 +3921,7 @@ mod tests {
         rep.kept.push((
             "/t/k-db".into(),
             900_000_000,
-            Keep::refused("unproven: unreadable /t/k-db/data (owner uid 999): Permission denied"),
+            Keep::hook_said("unproven: unreadable /t/k-db/data (owner uid 999): Permission denied"),
         ));
         let notice = select_told(&rep, &HashSet::new())
             .info
@@ -4010,12 +4008,12 @@ mod tests {
         let bare = keptrep(&[(
             "/t/db",
             0,
-            Keep::refused("unproven: unreadable /t/db/data (owner uid 999): Permission denied"),
+            Keep::hook_said("unproven: unreadable /t/db/data (owner uid 999): Permission denied"),
         )]);
         let wrapped = keptrep(&[(
             "/t/db",
             0,
-            Keep::refused("unproven: unreadable /t/db/data (owner uid 999): Permission denied")
+            Keep::hook_said("unproven: unreadable /t/db/data (owner uid 999): Permission denied")
                 .remove_failed()
                 .saved_in("patch-a"),
         )]);
@@ -4049,7 +4047,7 @@ mod tests {
         let rep = keptrep(&[(
             "/t/db-tree",
             0,
-            Keep::refused(
+            Keep::hook_said(
                 "unproven: unreadable /t/db-tree/pgdata (owner uid 999): Permission denied",
             ),
         )]);
