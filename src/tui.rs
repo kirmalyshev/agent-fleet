@@ -3135,6 +3135,8 @@ mod tests {
                 Known::AskRaised(AskRaised {
                     note_options: vec![],
                     not_urgent: false,
+                    rule: None,
+                    why: None,
                     lead: None,
                     reference: None,
                     question: "ship it?".into(),
