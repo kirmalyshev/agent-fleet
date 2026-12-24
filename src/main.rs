@@ -22,6 +22,7 @@ mod hostseal;
 mod hub;
 mod idle;
 mod idle_state;
+mod job;
 mod kill;
 mod merge;
 mod mux;
@@ -364,6 +365,7 @@ async fn main() -> Result<()> {
             };
             hostseal::install(user, file, hub, host_args)?;
         }
+        Cmd::JobRun { dir } => job::main(dir).await?,
         Cmd::HostLaunch {
             user,
             sealed,

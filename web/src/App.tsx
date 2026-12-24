@@ -5,12 +5,16 @@ import {forget} from './inboxStore.ts';
 import {SignIn} from './SignIn.tsx';
 import {LAST_TAB, TOKEN, load, save} from './storage.ts';
 
+/** The hash as `takeAddress` last left it. */
+let taken = '';
+
 /** Reads the address, keeps what it brought, and wipes a token out of it. */
 function takeAddress(): Address {
   const address = readAddress(location.hash, load(LAST_TAB));
   if (address.token) save(TOKEN, address.token);
   if (address.replace) history.replaceState(null, '', location.pathname + location.search + address.replace);
   save(LAST_TAB, address.tab);
+  taken = location.hash;
   return address;
 }
 
@@ -32,6 +36,8 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
       }
     };
     window.addEventListener('hashchange', onHashChange);
+    // The first draw comes after the page has loaded: an address changed in between had no one to hear it.
+    if (location.hash !== taken) onHashChange();
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 

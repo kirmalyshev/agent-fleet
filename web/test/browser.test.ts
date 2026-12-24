@@ -5,6 +5,7 @@ import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
+import {polled, soon} from './clock.ts';
 import {BOARD, EVERY_TASK, LONG, REDS, TABLES} from './fixture.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -53,6 +54,8 @@ async function open(hash: string, options: BrowserContextOptions, run: (page: Pa
   const problems: string[] = [];
   try {
     const tab = await context.newPage();
+    // Time runs as it does, and a test moves it on to what it would wait for.
+    await tab.clock.install();
     tab.on('pageerror', error => problems.push(error.message));
     tab.on('console', said => {
       if (/Content Security Policy/.test(said.text())) problems.push(said.text());
@@ -68,6 +71,16 @@ async function open(hash: string, options: BrowserContextOptions, run: (page: Pa
   }
 }
 const title = (tab: Page) => tab.getByRole('heading', {level: 1});
+/** Waits until what `read` gives has left `from` and stayed for two frames: a scroll is over. */
+async function still(tab: Page, read: () => Promise<number>, from: number) {
+  let last = from;
+  for (;;) {
+    await tab.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const now = await read();
+    if (now !== from && now === last) return;
+    last = now;
+  }
+}
 const saw = async (tab: Page, text: string) => {
   await title(tab).filter({hasText: text}).waitFor();
 };
@@ -141,11 +154,12 @@ test('a refresh and a tab change keep the filter, the caret, closed groups and t
       await stale.click();
       const heading = () => tab.getByRole('heading', {level: 2, name: 'hung'}).evaluate(h => h.getBoundingClientRect().top);
       await tab.mouse.move(700, 400);
+      const before = await heading();
       await tab.mouse.wheel(0, 300);
-      await tab.waitForTimeout(300);
+      await still(tab, heading, before);
       const top = await heading();
       serve({...LONG, findings: [...LONG.findings]});
-      await tab.waitForTimeout(4000);
+      await polled(tab);
       assert.equal(await heading(), top);
       assert.equal(await filter.inputValue(), 'agent');
       assert.equal(await filter.evaluate((input: HTMLInputElement) => input.selectionStart), 4);
@@ -159,9 +173,11 @@ test('a refresh and a tab change keep the filter, the caret, closed groups and t
       await tab.reload();
       await saw(tab, 'Findings');
       await tab.getByRole('heading', {level: 2, name: 'hung'}).waitFor();
-      await tab.waitForTimeout(300);
       // A reload opens the groups and empties the filter; the scroll comes back.
-      assert.ok(Math.abs((await heading()) - top) < 200);
+      await tab.waitForFunction(
+        was => [...document.querySelectorAll('h2')].some(h => h.textContent === 'hung' && Math.abs(h.getBoundingClientRect().top - was) < 200),
+        top,
+      );
     });
   } finally {
     serve(BOARD);
@@ -255,7 +271,7 @@ test('each address of the board sends back only its own ETag', async () => {
     await open('#tab=tasks&token=good', {}, async tab => {
       // A poll that sends an ETag back: the second one after the address was asked first.
       const revalidated = async (isAll: boolean, from: number) => {
-        while (!asked.slice(from).some(a => a.sent && a.url.includes('all=1') === isAll)) await tab.waitForTimeout(200);
+        while (!asked.slice(from).some(a => a.sent && a.url.includes('all=1') === isAll)) await polled(tab);
       };
       await revalidated(false, 0);
       await tab.getByRole('button', {name: 'show all 3'}).click();
@@ -401,12 +417,12 @@ test('a hub that stops answering keeps the board and says how old it is', () =>
     await tab.getByText(/^Live · /).waitFor();
     isDown = true;
     try {
-      await tab.getByText(/^Showing data from /).waitFor({timeout: 10_000});
+      await soon(tab, tab.getByText(/^Showing data from /).waitFor());
       await tab.getByText('The hub answered 503. Retrying every 3 seconds.').waitFor();
     } finally {
       isDown = false;
     }
-    await tab.getByText(/^Live · /).waitFor({timeout: 10_000});
+    await soon(tab, tab.getByText(/^Live · /).waitFor());
   }));
 
 test('the theme and its fonts load, light and dark', () =>
