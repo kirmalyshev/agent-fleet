@@ -620,8 +620,10 @@ impl Host {
                     }
                     // herdr may keep a Devin pane `working` throughout (#310): its doorbell in
                     // the transcript is the delivery, never a second typing.
-                    Ok(_)
+                    Ok(answer)
                         if queue
+                            // tmux saw it on the screen itself; its poller may not have.
+                            || answer["saw_state"] == "working"
                             || self.saw_working(&pane, before).await
                             || (devin && self.queued_visible(&pane, id).await == Some(true)) =>
                     {
@@ -3286,5 +3288,122 @@ mod tests {
                 .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
             "no digest written"
         );
+    }
+
+    /// A stand-in claude that notes each line it is typed and works for 1 s on each turn.
+    const SHORT_TURN: &str = r#"#!/bin/bash
+box() { printf '%s\n' '────────────────────' '❯ ' '────────────────────'; }
+stty -echo; clear; box
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$(dirname "$0")/typed"
+  while IFS= read -r -t 0.2 more; do line=$more; done
+  clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
+done
+"#;
+
+    /// The test's own tmux server, gone with the test.
+    struct TmuxServer(String);
+    impl Drop for TmuxServer {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &self.0, "kill-server"])
+                .output();
+        }
+    }
+
+    /// #1760: the process table takes 3 s to read and the turn is over in 1 s. The doorbell is
+    /// typed once and counts as delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_shorter_than_a_read_of_the_process_table_is_rung_once() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            assert!(std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        crate::write_script(&claude, SHORT_TURN);
+        let run = dir.path().file_name().unwrap().to_string_lossy();
+        let tmux = Arc::new(
+            crate::mux::Tmux::new(&format!("d{}", run.trim_start_matches(".tmp")), "s").unwrap(),
+        );
+        let mux = crate::mux::Mux::Tmux(tmux.clone());
+        let _server = TmuxServer(format!("agent-fleet-d{}", run.trim_start_matches(".tmp")));
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let made = herdr_call(
+            &mux,
+            "workspace.create",
+            json!({ "cwd": cwd, "label": "a", "focus": false }),
+        )
+        .await
+        .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let start = json!({ "pane_id": pane, "kind": claude, "name": "a", "args": [],
+            "timeout_ms": 60_000 });
+        // The new window's shell takes a moment to be there.
+        let started = loop {
+            match herdr_call(&mux, "agent.start", start.clone()).await {
+                Err(e) if format!("{e:#}").contains("agent_pane_busy") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                started => break started.unwrap(),
+            }
+        };
+        let ready = json!({ "target": pane, "until": ["idle"], "timeout_ms": 60_000 });
+        herdr_call(&mux, "agent.wait", ready).await.unwrap();
+
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux,
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            heavy_root: None,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let client = Client::new(
+            "http://127.0.0.1:1",
+            "t".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        let replica = Store::open(&dir.path().join("replica.db")).unwrap();
+        let host = Arc::new(Host::new(cfg, client, replica));
+        let epoch = host.agent_up(&pane, &started["agent"]).await;
+        host.watch_pane(pane.clone(), epoch);
+        let mut sent = tell("ASK").into_event();
+        sent.ts = chrono::Utc::now();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        // From here on a full read of the pane is slower than the whole turn.
+        tmux.slow_table
+            .store(3_000, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+
+        let typed = || {
+            std::fs::read_to_string(dir.path().join("typed"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(&sent.id))
+                .count()
+        };
+        let delivered = || types(&host).iter().any(|t| t == "msg.delivered");
+        for _ in 0..600 {
+            if delivered() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(delivered(), "typed {} times", typed());
+        assert_eq!(typed(), 1);
     }
 }

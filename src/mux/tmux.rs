@@ -257,6 +257,9 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
 
 /// tmux, on the fleet's own server.
 pub struct Tmux {
+    /// Test: how much longer a read of the process table takes.
+    #[cfg(test)]
+    pub(crate) slow_table: AtomicU64,
     /// The server's name (`tmux -L`).
     socket: String,
     /// The tmux session: the host's fleet session.
@@ -287,6 +290,8 @@ impl Tmux {
             session: session.to_string(),
             instance: instance.to_string(),
             server: AtomicU32::new(0),
+            #[cfg(test)]
+            slow_table: AtomicU64::new(0),
             feed: OnceLock::new(),
         })
     }
@@ -402,6 +407,11 @@ impl Tmux {
         let t = tokio::task::spawn_blocking(crate::kill::table)
             .await
             .context("ps")??;
+        #[cfg(test)]
+        tokio::time::sleep(Duration::from_millis(
+            self.slow_table.load(Ordering::Relaxed),
+        ))
+        .await;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // A dead pane's pid is stale: it proves no agent.
@@ -693,6 +703,45 @@ impl Tmux {
         }
     }
 
+    /// After a prompt: samples `pane`'s screen alone, whose agent was read before the typing,
+    /// and answers the state of `until` it saw. A full read of a pane walks the process table,
+    /// which takes seconds on a busy host: a short turn passes between two of them, and the
+    /// ring that started it is typed again (#1760). A screen that cannot be read is `unknown`.
+    async fn watch_screen(
+        &self,
+        pane: &str,
+        kind: &str,
+        until: &Value,
+        ms: u64,
+    ) -> Result<&'static str> {
+        let until: Vec<&str> = until
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let seen = match self.screen(pane).await {
+                Ok(screen) => screen_status(kind, &screen),
+                Err(_) => "unknown",
+            };
+            if until.contains(&seen) {
+                // The screen alone does not say whose it is: the pane must still hold the
+                // program that was typed to.
+                let (_, now) = self.pane(pane).await?;
+                if now.kind.as_deref() != Some(kind) {
+                    anyhow::bail!("{pane} no longer runs {kind}");
+                }
+                return Ok(seen);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("timeout: not {until:?} after {ms} ms: {pane} is {seen}");
+            }
+            tokio::time::sleep(WAIT_POLL).await;
+        }
+    }
+
     /// herdr's agent record of a pane: its workspace is its window.
     fn info(r: &Row, p: &Pane) -> Value {
         json!({
@@ -864,7 +913,7 @@ impl Tmux {
                 Ok(json!({}))
             }
             "agent.prompt" => {
-                let (r, _) = self.pane(&s("target")).await?;
+                let (r, before) = self.pane(&s("target")).await?;
                 self.type_text(&r.id, &s("text")).await?;
                 // Typed: a failure from here on is not `NotTaken`, or a ring is typed twice.
                 self.run(&["send-keys", "-t", &r.id, "Enter"])
@@ -872,9 +921,16 @@ impl Tmux {
                     .map_err(acted)?;
                 if p["wait"].is_object() {
                     let ms = p["wait"]["timeout_ms"].as_u64().unwrap_or(30_000);
-                    self.wait_state(&r.id, &p["wait"]["until"], ms)
-                        .await
-                        .map_err(acted)?;
+                    let until = &p["wait"]["until"];
+                    match &before.kind {
+                        Some(kind) => {
+                            let saw = self.watch_screen(&r.id, kind, until, ms).await;
+                            // `saw_state`: what this call saw itself, for a turn too short
+                            // for the poller to see (#1760).
+                            return Ok(json!({ "saw_state": saw.map_err(acted)? }));
+                        }
+                        None => self.wait_state(&r.id, until, ms).await.map_err(acted)?,
+                    }
                 }
                 Ok(json!({}))
             }
