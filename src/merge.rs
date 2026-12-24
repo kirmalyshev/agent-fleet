@@ -3115,7 +3115,8 @@ esac
         let (out, _) = f.run(H, None).await;
         let e = format!("{:#}", out.unwrap_err());
         assert!(
-            e.contains("main is red: ci failed at cccccccc, green last at aaaaaaaa"),
+            e.contains("main is red: ci failed at cccccccc, waiting for a green run")
+                && e.contains("green last at aaaaaaaa"),
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());

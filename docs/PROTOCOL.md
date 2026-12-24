@@ -3612,17 +3612,21 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    like a rewind; `--allow-pin-rewind=<reason>` lets it through with the reason printed.
    With a `gate` in the effective `[merge]` (step 1: CI a merge did not wait for then runs on
    the base after it) and a base branch that requires a status check (protection or a ruleset;
-   without one the gate alone decides and no run is judged): before the gate, and again right before the merge, the base branch is not red (#1433): the
-   newest finished push run of each workflow that also runs on pull requests did not fail
-   (`gh run list`; a run going, cancelled or skipped says nothing, and only the last 50 are
-   read). A failed run also says nothing when every job of it that did not pass was cancelled before
+   without one the gate alone decides and no run is judged): before the gate, and again right before the merge, the base branch is not red (#1433): in the
+   push runs of each workflow that also runs on pull requests, no failure newer than the last
+   green run still stands (`gh run list`; only the last 50 runs are read). A failed run says nothing when every job of it that did not pass was cancelled before
    any step of its own ran (#320), or failed with no runner and no step (Actions billing refused
    it); jobs that cannot be read leave it failed. The tick names each run with such a cancelled
-   job to the root in one `CHECKS`, to re-run. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
+   job to the root in one `CHECKS`, to re-run. A failed job, by name, stands until the job of that
+   name passes in a newer push run, which may still be going; cancelled, skipped or still running
+   proves nothing, so every failed job must pass, and a later job that fails is red from that run on.
+   A failed run whose failed jobs are not known stands, as does any failure, until a whole newer
+   run is green. The jobs of running and cancelled runs are read only while a failed run is newer
+   than the last green one. The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
-   the last green and the failed commit, again only for a new episode or once the tell has left
+   the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
    the mail.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
