@@ -1040,6 +1040,43 @@
             }
           ]
         },
+        "HostError": {
+          "additionalProperties": false,
+          "description": "One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's\nanswer goes in it.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "kind": {
+              "description": "The counter it is of: `ring`, `herdr` or `write`.",
+              "type": "string"
+            },
+            "recovered_at": {
+              "description": "When a later try of it ended well; absent while none has.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subject": {
+              "description": "The agent or the command that failed.",
+              "type": "string"
+            },
+            "text": {
+              "description": "What happened, in plain words.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "at",
+            "kind",
+            "subject",
+            "text"
+          ],
+          "type": "object"
+        },
         "HostHealth": {
           "additionalProperties": false,
           "properties": {
@@ -1178,6 +1215,13 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "recent": {
+              "description": "The last things that failed, newest last, at most 10. Empty from a host that sends\nonly the counts.",
+              "items": {
+                "$ref": "#/$defs/HostError"
+              },
+              "type": "array"
             },
             "ring_failures": {
               "description": "Rings that failed or were not followed by `working`.",
@@ -1541,6 +1585,84 @@
           "required": [
             "ok",
             "text"
+          ],
+          "type": "object"
+        },
+        "MergeStarted": {
+          "additionalProperties": false,
+          "description": "The gate of the merge asked by `re` started on the host it names.",
+          "type": "object"
+        },
+        "MergeWait": {
+          "description": "A reader that does not know a `kind` cannot read a state that holds it: a later reason is\n`other` until every reader has its own kind.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A due self-update of the host, to `target`, goes first.",
+              "properties": {
+                "kind": {
+                  "const": "self_update",
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The gate of another PR runs.",
+              "properties": {
+                "kind": {
+                  "const": "gate",
+                  "type": "string"
+                },
+                "pr": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "pr"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "other",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "text"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MergeWaiting": {
+          "additionalProperties": false,
+          "description": "Why the merge asked by `re` has not started. The host that is to run it says so when the\nreason appears or changes.",
+          "properties": {
+            "why": {
+              "$ref": "#/$defs/MergeWait"
+            }
+          },
+          "required": [
+            "why"
           ],
           "type": "object"
         },
@@ -4581,6 +4703,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/MergeWaiting"
+            },
+            "type": {
+              "const": "merge.waiting",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/MergeStarted"
+            },
+            "type": {
+              "const": "merge.started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/MergeResult"
             },
             "type": {
@@ -5993,6 +6147,30 @@
           ],
           "type": "string"
         },
+        "GivenWork": {
+          "description": "One task given on the board.",
+          "properties": {
+            "agents": {
+              "additionalProperties": {
+                "$ref": "#/$defs/Linked"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "since"
+          ],
+          "type": "object"
+        },
         "Handoff": {
           "description": "Where replacing this spawn's agent stands.",
           "oneOf": [
@@ -7021,6 +7199,37 @@
           ],
           "type": "string"
         },
+        "Linked": {
+          "properties": {
+            "by": {
+              "description": "Who linked it: the sender of the tell, or the agent that spawned it.",
+              "type": "string"
+            },
+            "ended": {
+              "default": false,
+              "description": "Its id went to another agent after its work was finished: nothing more counts here.",
+              "type": "boolean"
+            },
+            "is_new": {
+              "description": "Started after the board task, so everything it does is for it.",
+              "type": "boolean"
+            },
+            "tasks": {
+              "default": [],
+              "description": "The tasks it was given for this one.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "by",
+            "is_new"
+          ],
+          "type": "object"
+        },
         "MachineStats": {
           "additionalProperties": false,
           "description": "One machine's load and memory at a `host.health` report. Load is the system load average;\nmemory is bytes. `cores` is the online CPU count the load is compared against.",
@@ -7265,6 +7474,13 @@
                 }
               ]
             },
+            "run": {
+              "$ref": "#/$defs/MergeRun",
+              "default": {
+                "state": "requested"
+              },
+              "description": "Where an unanswered request stands; the default once `result` is there."
+            },
             "since": {
               "description": "The request's `ts`.",
               "format": "date-time",
@@ -7341,6 +7557,46 @@
             "text"
           ],
           "type": "object"
+        },
+        "MergeRun": {
+          "description": "A request's states: asked, its gate running, and answered (`Merge::result`).",
+          "oneOf": [
+            {
+              "description": "`why`: what the host said holds it back.",
+              "properties": {
+                "state": {
+                  "const": "requested",
+                  "type": "string"
+                },
+                "why": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/MergeWait"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "state": {
+                  "const": "running",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "MergeState": {
           "description": "The newest merge request's evidence as the fold knows it. Running a gate is host-local, so\nthe log's explicit request states are requested and answered; `merge.done` ends the PR's\nwhole lifecycle instead of being a result flag here.",
@@ -7422,6 +7678,66 @@
               },
               "required": [
                 "answered"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MergeWait": {
+          "description": "A reader that does not know a `kind` cannot read a state that holds it: a later reason is\n`other` until every reader has its own kind.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A due self-update of the host, to `target`, goes first.",
+              "properties": {
+                "kind": {
+                  "const": "self_update",
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The gate of another PR runs.",
+              "properties": {
+                "kind": {
+                  "const": "gate",
+                  "type": "string"
+                },
+                "pr": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "pr"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "other",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "text"
               ],
               "type": "object"
             }
@@ -7772,6 +8088,23 @@
             "why",
             "since",
             "started"
+          ],
+          "type": "object"
+        },
+        "OwnedBefore": {
+          "description": "The owner directly before the newest one (#1586), a release in between or not.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "given": {
+              "description": "A person, a lead or the root gave the task to its newest owner, or asked for the spawn it\ncame with. False: that owner took it itself.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "agent",
+            "given"
           ],
           "type": "object"
         },
@@ -10530,6 +10863,17 @@
                 "null"
               ]
             },
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OwnedBefore"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whom the newest owner had it from. Beside the phase, not in it: it holds through a\nrelease and a finish, until another agent owns the task."
+            },
             "blocked_by": {
               "items": {
                 "type": "string"
@@ -10804,7 +11148,7 @@
           "type": "object"
         },
         "Unmanaged": {
-          "description": "An agent program the host's scan saw outside every herdr pane tree.",
+          "description": "An agent program the host's scan saw outside every pane tree of the fleet's multiplexer.",
           "properties": {
             "cwd": {
               "type": [
@@ -11511,6 +11855,13 @@
           "type": "array",
           "uniqueItems": true
         },
+        "given_work": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GivenWork"
+          },
+          "description": "What came of each task given on the board (#1535), keyed by the `TASK`'s event id; at\nmost `MAX_GIVEN_WORK`.",
+          "type": "object"
+        },
         "gone": {
           "additionalProperties": {
             "format": "date-time",
@@ -11602,7 +11953,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/Job"
           },
-          "description": "Work a host detached from itself (#1412), keyed by the `job.started` event id;\n`JobPhase::next` is the only transition table. At most `jobs::MAX_JOBS`, oldest first out.",
+          "description": "Work a host detached from itself (#1412), keyed by the `job.started` event id;\n`JobPhase::next` is the only transition table. Over `jobs::MAX_JOBS` the oldest finished\none goes; a running one is never dropped.",
           "type": "object"
         },
         "killed": {
@@ -11942,7 +12293,17 @@
             "$ref": "#/$defs/Unmanaged"
           },
           "default": {},
-          "description": "Agent programs outside herdr on each host, keyed `<host>:<pid>`.",
+          "description": "Agent programs outside the fleet on each host, keyed `<host>:<pid>`.",
+          "type": "object"
+        },
+        "up_in": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": "The one pane each agent id was ever up in; `null` once it was up in two, or in none herdr\nnamed. Kept for good: it proves whose the records under a name are (#1533).",
           "type": "object"
         },
         "updates": {

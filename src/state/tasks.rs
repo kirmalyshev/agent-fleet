@@ -111,6 +111,19 @@ pub struct Task {
     pub blocked_by: BTreeSet<String>,
     /// Ids of `handoff` events, oldest first.
     pub handoffs: Vec<String>,
+    /// Whom the newest owner had it from. Beside the phase, not in it: it holds through a
+    /// release and a finish, until another agent owns the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<OwnedBefore>,
+}
+
+/// The owner directly before the newest one (#1586), a release in between or not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OwnedBefore {
+    pub agent: String,
+    /// A person, a lead or the root gave the task to its newest owner, or asked for the spawn it
+    /// came with. False: that owner took it itself.
+    pub given: bool,
 }
 
 /// `/state` keeps the flat fields readers before `TaskPhase` needed. `phase` is authoritative
@@ -137,6 +150,9 @@ impl Serialize for Task {
         }
         out.serialize_entry("blocked_by", &self.blocked_by)?;
         out.serialize_entry("handoffs", &self.handoffs)?;
+        if let Some(before) = &self.before {
+            out.serialize_entry("before", before)?;
+        }
         out.serialize_entry("state", &self.state())?;
         out.end()
     }
@@ -231,6 +247,8 @@ struct TaskJson {
     blocked_by: BTreeSet<String>,
     #[serde(default)]
     handoffs: Vec<String>,
+    #[serde(default)]
+    before: Option<OwnedBefore>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -254,6 +272,7 @@ impl<'de> Deserialize<'de> for Task {
             expect: t.expect,
             blocked_by: t.blocked_by,
             handoffs: t.handoffs,
+            before: t.before,
         })
     }
 }
@@ -420,6 +439,7 @@ pub(crate) fn task_for_test(
         expect: None,
         blocked_by: Default::default(),
         handoffs: vec![],
+        before: None,
     }
 }
 
@@ -522,6 +542,20 @@ impl State {
             _ => None,
         };
         e.re.as_deref().is_none_or(|re| Some(re) == current)
+    }
+
+    /// Whether an assignment by `actor` is somebody giving `agent` the task: a person, a lead or
+    /// the root, or a host answering the spawn one of them asked for. An agent that takes a task
+    /// itself gives nothing.
+    fn gives_tasks(&self, actor: &crate::event::Actor, agent: &str) -> bool {
+        let ranks = |id: &str| id != agent && (id.starts_with("human:") || self.lead_or_root(id));
+        match actor.kind {
+            ActorKind::Human => true,
+            ActorKind::Host => {
+                crate::state::find_spawn(self, agent).is_some_and(|sp| ranks(&sp.by))
+            }
+            _ => ranks(&actor.id),
+        }
     }
 
     /// The one task-ownership transition table. `Ok` is the next phase (often unchanged);
@@ -1011,6 +1045,7 @@ impl State {
             expect: None,
             blocked_by: BTreeSet::new(),
             handoffs: Vec::new(),
+            before: None,
         })
     }
 }
@@ -1043,7 +1078,18 @@ impl State {
                     if let Ok(next) = self.next_task(&current, TaskMove::Event(e))
                         && (next != current || existed)
                     {
+                        let given = self.gives_tasks(&e.actor, &d.agent);
                         let t = self.task_mut(id, &e.project, ts);
+                        let last = t.owner_or_last_owner().map(str::to_string);
+                        t.before = match (last, t.before.take()) {
+                            // It took the task itself, and is now given it.
+                            (Some(last), was) if last == d.agent => was.map(|b| OwnedBefore {
+                                given: b.given || given,
+                                ..b
+                            }),
+                            (Some(agent), _) => Some(OwnedBefore { agent, given }),
+                            (None, _) => None,
+                        };
                         let before_state = t.state();
                         if next != t.phase {
                             t.phase = next;

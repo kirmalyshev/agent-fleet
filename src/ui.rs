@@ -45,7 +45,7 @@ pub fn hold(now: DateTime<Utc>, h: &Hold) -> String {
 /// One tell as `agent-fleet read` prints it: its original sender and time, never the reader's.
 pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
     format!(
-        "{}  [agent-fleet {}→{}] {} {}: {} (event {id})",
+        "{}  [fleet {}→{}] {} {}: {} (ack {id})",
         m.since.format("%Y-%m-%d %H:%M:%SZ"),
         crate::host::short(&m.from),
         crate::host::short(&m.to),
@@ -203,6 +203,19 @@ pub struct DetachedRoot {
     pub since: Option<DateTime<Utc>>,
 }
 
+/// The group `ps`, the tui and the board give the sessions the fleet did not start
+/// (`State.unmanaged`), and what it means. Read only: nothing acts on one (#902).
+pub const OUTSIDE_TITLE: &str = "Running outside the fleet";
+pub const OUTSIDE_NOTE: &str = "The fleet sees these, but cannot message, steer or retire them; \
+                                new work started with `agent-fleet spawn` is managed.";
+
+/// Those sessions: by host, the longest running first.
+pub fn outside(s: &State) -> Vec<&crate::state::Unmanaged> {
+    let mut all: Vec<_> = s.unmanaged.values().collect();
+    all.sort_by_key(|u| (&u.host, u.running_since(), u.pid));
+    all
+}
+
 pub fn ps(s: &State, now: DateTime<Utc>, checkouts: &crate::broadcast::Checkouts) -> String {
     ps_in(s, now, checkouts, &[])
 }
@@ -275,6 +288,26 @@ pub fn ps_in(
     }
     if s.agents.is_empty() {
         out.push_str("(no agents up)\n");
+    }
+    if !s.unmanaged.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{}\n{OUTSIDE_NOTE}\n{:<8} {:<16} {:>7}  FOLDER",
+            OUTSIDE_TITLE.to_uppercase(),
+            "PROGRAM",
+            "HOST",
+            "FOR"
+        );
+        for u in outside(s) {
+            let _ = writeln!(
+                out,
+                "{:<8} {:<16} {:>7}  {}",
+                u.program,
+                u.host,
+                ago(now, u.running_since()),
+                u.cwd.as_deref().unwrap_or("?")
+            );
+        }
     }
     // Seats per profile: busy, parked on an external wait, idle (#1177).
     let seats = crate::doctor::seat_counts(s);
@@ -379,6 +412,16 @@ HOSTS
             "DETACHED",
             detached.join("\n")
         );
+    }
+    for m in s.merges.values() {
+        if let Some(why) = m.waiting() {
+            let r = &m.request;
+            let _ = writeln!(
+                out,
+                "\nmerge {}#{} on {} waits: {why}",
+                r.repo, r.pr, r.host
+            );
+        }
     }
     if s.queued.values().any(|q| q.phase.open()) {
         let _ = writeln!(
@@ -861,7 +904,7 @@ mod tests {
         };
         assert_eq!(
             mail_line("01A", &m("agent:h/s/a", 3)),
-            "2026-11-19 19:00:00Z  [agent-fleet lead→a] ASK x#1: which? (event 01A)"
+            "2026-11-19 19:00:00Z  [fleet lead→a] ASK x#1: which? (ack 01A)"
         );
         let mut s = State::default();
         s.mail
@@ -940,6 +983,41 @@ mod tests {
             row("agent:h/s/a")
         );
         assert!(!row("agent:h/s/b").contains('G'), "no sample, empty cells");
+    }
+
+    #[test]
+    fn ps_lists_sessions_outside_the_fleet_in_their_own_group() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let none = ps(&s, now, &Default::default());
+        assert!(!none.contains("OUTSIDE THE FLEET"), "{none}");
+        for (pid, program, cwd, mins) in [(9, "claude", Some("/w/x"), 5), (10, "codex", None, 90)] {
+            s.unmanaged.insert(
+                format!("h:{pid}"),
+                crate::state::Unmanaged {
+                    host: "h".into(),
+                    pid,
+                    program: program.into(),
+                    cwd: cwd.map(str::to_string),
+                    since: now,
+                    started: Some(now - chrono::Duration::minutes(mins)),
+                    ts: None,
+                },
+            );
+        }
+        let out = ps(&s, now, &Default::default());
+        let (agents, group) = out.split_once("RUNNING OUTSIDE THE FLEET\n").unwrap();
+        assert!(agents.contains("(no agents up)"), "{out}");
+        let lines: Vec<&str> = group.lines().collect();
+        assert_eq!(lines[0], OUTSIDE_NOTE);
+        assert_eq!(
+            lines[2].split_whitespace().collect::<Vec<_>>(),
+            ["codex", "h", "1h30m", "?"]
+        );
+        assert_eq!(
+            lines[3].split_whitespace().collect::<Vec<_>>(),
+            ["claude", "h", "5m", "/w/x"]
+        );
     }
 
     #[test]

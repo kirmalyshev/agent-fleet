@@ -325,6 +325,10 @@ pub enum Known {
     TreesResult(TreesResult),
     #[serde(rename = "merge.requested")]
     MergeRequested(MergeRequested),
+    #[serde(rename = "merge.waiting")]
+    MergeWaiting(MergeWaiting),
+    #[serde(rename = "merge.started")]
+    MergeStarted(MergeStarted),
     #[serde(rename = "merge.result")]
     MergeResult(MergeResult),
     #[serde(rename = "merge.done")]
@@ -956,6 +960,27 @@ pub struct HostStats {
     pub write_failures: u64,
     /// Events this host sent to the spool instead of the hub.
     pub spooled: u64,
+    /// The last things that failed, newest last, at most 10. Empty from a host that sends
+    /// only the counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<HostError>,
+}
+
+/// One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's
+/// answer goes in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostError {
+    pub at: DateTime<Utc>,
+    /// The counter it is of: `ring`, `herdr` or `write`.
+    pub kind: String,
+    /// The agent or the command that failed.
+    pub subject: String,
+    /// What happened, in plain words.
+    pub text: String,
+    /// When a later try of it ended well; absent while none has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_at: Option<DateTime<Utc>>,
 }
 
 /// What an agent's processes cost: the pane's whole process tree, sampled by its host.
@@ -2128,6 +2153,51 @@ pub struct MergeRequested {
     pub skip_review: Option<String>,
 }
 
+/// The gate of the merge asked by `re` started on the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeStarted {}
+
+/// Why the merge asked by `re` has not started. The host that is to run it says so when the
+/// reason appears or changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeWaiting {
+    pub why: MergeWait,
+}
+
+/// A reader that does not know a `kind` cannot read a state that holds it: a later reason is
+/// `other` until every reader has its own kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MergeWait {
+    /// A due self-update of the host, to `target`, goes first.
+    SelfUpdate {
+        target: String,
+    },
+    /// The gate of another PR runs.
+    Gate {
+        pr: u64,
+    },
+    Other {
+        text: String,
+    },
+}
+
+impl std::fmt::Display for MergeWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SelfUpdate { target } => write!(
+                f,
+                "a self-update of its host to {} goes first",
+                target.chars().take(12).collect::<String>()
+            ),
+            Self::Gate { pr } => write!(f, "the merge gate of #{pr} runs first"),
+            Self::Other { text } => f.write_str(text),
+        }
+    }
+}
+
 /// The `merge.requested` named by `re`, answered by the host that ran it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2474,6 +2544,8 @@ impl Known {
             Self::TreesRequested(_) => "trees.requested",
             Self::TreesResult(_) => "trees.result",
             Self::MergeRequested(_) => "merge.requested",
+            Self::MergeWaiting(_) => "merge.waiting",
+            Self::MergeStarted(_) => "merge.started",
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
@@ -2549,6 +2621,8 @@ impl Known {
             | Self::RetireResult(_)
             | Self::RestartResult(_)
             | Self::TreesResult(_)
+            | Self::MergeWaiting(_)
+            | Self::MergeStarted(_)
             | Self::MergeResult(_)
             | Self::ReviewHandoff(_)
             | Self::UpdateRequested(_)
@@ -2617,6 +2691,8 @@ impl Known {
                 | Self::SpawnRetry(_)
                 | Self::RetireResult(_)
                 | Self::TreesResult(_)
+                | Self::MergeWaiting(_)
+                | Self::MergeStarted(_)
                 | Self::MergeResult(_)
                 | Self::UpdateResult(_)
                 | Self::SweepResult(_)
@@ -3046,6 +3122,21 @@ mod tests {
             serde_json::to_value(&legacy).unwrap(),
             serde_json::json!({"host": "h", "outcome": {"status": "failed", "error": ""}})
         );
+    }
+
+    #[test]
+    fn host_stats_read_with_and_without_the_recent_failures() {
+        let old = json!({"uptime_s": 1, "max_rss_kb": 1, "cpu_ms": 1, "rings": 1,
+            "ring_failures": 1, "herdr_errors": 0, "write_failures": 0, "spooled": 0});
+        let stats: HostStats = serde_json::from_value(old.clone()).unwrap();
+        assert!(stats.recent.is_empty());
+        assert_eq!(serde_json::to_value(&stats).unwrap(), old);
+
+        let mut new = old;
+        new["recent"] = json!([{"at": "2026-01-01T00:00:00Z", "kind": "ring",
+            "subject": "w", "text": "the agent did not start working"}]);
+        let stats: HostStats = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&stats).unwrap(), new);
     }
 
     #[test]

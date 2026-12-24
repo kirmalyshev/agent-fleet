@@ -1,17 +1,51 @@
 # agent-fleet
 
-agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
-Codex, OMP, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
-few. agent-fleet starts each agent on a GitHub issue in its own worktree, shows what every agent
-is doing, gives each task one owner, delivers messages, and finds stuck agents, stray processes
-and forgotten worktrees. One Rust binary, no runtime. Linux and macOS.
+Run a team of AI agents. Get the most from your machines. Save your attention and tokens.
 
-![The hub keeps the event log; a host on each machine sends events up and keeps a replica of the log, and watches the agents' herdr panes](docs/images/hub-and-hosts.gif)
+## The problem
+
+One person can follow a few agents. With ten or more, their questions and stuck terminals pile up
+on that person.
+
+<img width="500" alt="Without a fleet, Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, OpenCode and Devin each wait in their own terminal with a question, a reached limit or a permission prompt, and their questions pile up on you. With agent-fleet, Claude Code, Codex, Antigravity, Devin and Oh My Pi agents report to leads, leads to a coordinator; they answer most questions, and fewer reach you." src="docs/images/bottleneck.gif">
+
+New here? [Start with your first day](docs/FIRST-DAY.md).
+
+## How the team is set up
+
+| Who | Does |
+|---|---|
+| **You** | Set goals and judge results. |
+| **Coordinator** | Hands out tasks and watches the fleet. |
+| **Lead** | Runs one area of work, including its merges. |
+| **Agents** | Do one task each and report. |
+
+An area of work that never ends, such as watching error reports, gets a
+[standing lead](docs/GUIDE.md#standing-leads) that is restarted if it disappears.
+
+## What you see
+
+`agent-fleet ui` opens the web board in the browser on your computer. Questions for you arrive in
+its Inbox.
+
+<img width="900" alt="The web board's Inbox in a browser: a question about a pricing page with two options, one marked recommended, and a second question about release notes" src="docs/images/board-inbox.png">
+
+The Talk tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
+into it.
+
+<img width="900" alt="The web board's Talk tab in a browser: the agents in a list, one lead's terminal and its question below it" src="docs/images/board-panes-wide.png">
+
+The same board works on a phone.
+
+<img width="260" alt="The Inbox on a phone" src="docs/images/board-inbox-phone.png">
+
+The terminal version is `agent-fleet tui`
+([guide](docs/GUIDE.md#watch-and-steer-the-fleet-agent-fleet-tui)).
 
 ## Install
 
-You need Rust, [herdr](https://herdr.dev), git, [gh](https://cli.github.com) (signed in) and
-lsof. Keep the clone on `main`: `self-update` pulls it later.
+Needs Linux or macOS, Rust, [herdr](https://herdr.dev), git, a signed-in
+[gh](https://cli.github.com) and lsof. Keep the clone on `main` for `self-update`.
 
 ```sh
 git clone https://github.com/kirmalyshev/agent-fleet
@@ -22,83 +56,59 @@ agent-fleet init                       # this machine's fleet.toml, brief.md and
 
 ## If an agent installs this for you
 
-For the agent: after [Install](#install), run the hub and the host from the quick start, then
-bring your person to the web board. Do not open the TUI unless they ask.
+After [Install](#install), run the hub and host as in the quick start. Then:
 
-- Start a coordinator, so there is someone to talk to:
-  `agent-fleet coordinator claude --pane <herdr pane at a shell prompt>`.
-- Give them the address `agent-fleet ui --url` prints, and the lines `agent-fleet init` ends with:
-  how to sign in, what Inbox and Panes are for, how to start an agent, where the guide is.
-- If the hub is on another machine than theirs, `init` also prints the two `ssh` commands they run
-  themselves. Never print the token into your chat.
+- Start a coordinator: `agent-fleet coordinator claude --pane <herdr pane at a shell prompt>`.
+- Give your person the address `agent-fleet ui --url` prints and the lines `agent-fleet init` ends
+  with.
+- If the hub is on another machine than theirs, they run the two `ssh` commands `init` prints.
+- Do not open the TUI unless they ask. Never print the token into your chat.
 
 ## Quick start
 
-On one machine, with herdr running:
+With herdr running. The **hub** keeps the fleet's log, and a **host** on each machine watches that
+machine's agents.
 
 ```sh
-agent-fleet hub &                      # the event log; first start writes a token file
+agent-fleet hub &                      # first start writes a token file
 agent-fleet host &                     # in a herdr pane; elsewhere add --herdr-socket and --session
 agent-fleet ui                         # the web board, in your browser
 export AGENT_FLEET_AGENT=agent:laptop/main/me   # outside an agent pane: who you are
 cd <checkout of owner/repo>
 agent-fleet repo add owner/repo        # connect the repository
-agent-fleet spawn owner/repo#123       # an agent on issue 123, in its own worktree and pane
+agent-fleet coordinator claude         # a coordinator to talk to; run it in a herdr pane
+```
+
+Tell the coordinator what you want. To start an agent yourself, use a second terminal:
+
+```sh
+export AGENT_FLEET_AGENT=agent:laptop/main/me   # again: who you are
+cd <checkout of owner/repo>
+agent-fleet spawn owner/repo#123       # an agent on issue 123
 agent-fleet ps                         # what every agent is doing
-agent-fleet tui                        # the same fleet in the terminal
-agent-fleet retire <agent>             # close the agent and remove its worktree
+agent-fleet retire <agent>             # close it and clean up
 ```
 
 ## How it works
 
-Every fact is an event in one log on the hub. The state, and every view of it, is computed
-from the events in order.
+<img width="500" alt="A pyramid: you, a coordinator, three leads and five agents. You ask for an iOS app for your recipes. The coordinator splits it into App, Server and Release, the leads split those into tasks, and the agents work at the same time, one on a Mac. Each task is reviewed by its lead or another agent; one goes back to be fixed. Finished work joins again on the way up. One question, free or paid, climbs to you and your answer goes down. You get back: the app is ready to try, and the agents are closed." src="docs/images/team.gif">
 
-![Two agents claim the same task at once: the hub gives it to the first and answers the second with 409](docs/images/claim.gif)
-
-Claiming a task is the one thing that needs the hub's answer. If someone already holds the task,
-the hub answers 409, so two agents never do the same work.
-
-![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, label:review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](docs/images/routing.gif)
-
-`spawn` picks the agent and the machine from the rules in `fleet.toml`, by the issue's labels and
-title; the first match wins. A
-profile at its cap or out of quota hands the work to its fallback.
-
-![The six steps of a task: issue, spawn, work, PR with verdict, gate and merge, retire; a red gate sends the agent back to work](docs/images/task-life.gif)
-
-One issue, one branch, one pull request. `merge` needs a READY verdict on the hub
-(`agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`, from the reviewer or a lead —
-never the implementer) and a green gate; `retire` then closes the pane and removes the worktree.
-
-![A tell as a doorbell: msg.sent reaches the hub, the recipient's host types it into the pane, sees the agent start working and writes msg.delivered; the agent marks it read](docs/images/doorbell.gif)
-
-`agent-fleet tell` is a doorbell. The host types the message into the agent's prompt and records
-`msg.delivered` when the agent starts working; a message without it is visibly lost and retried.
-`agent-fleet rename <agent> <new-name>` renames a live agent in the hub and in herdr; its task,
-roles and queued tells move with it, and its old name still reaches it. `agent-fleet task rename`
-changes a task's slug or title.
-
-![Agent states: working, idle or blocked, agent.stuck with its cause, back to working when the lead answers; done once the PR is merged, then retired](docs/images/agent-states.gif)
-
-When an agent stops, the host reads the cause from the screen and tells the agent's lead. A
-process that is alive but not progressing is `HUNG`; one whose agent is gone is `ORPHAN`.
-
-![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](docs/images/cleanup.gif)
-
-Three cleaners keep the disk free: `retire`, the host's watch and `agent-fleet dev clean`. Below
-the disk floor a host takes no new agents.
+- Rules in [`fleet.toml`](docs/GUIDE.md#how-a-task-is-routed) pick each task's agent and machine.
+- A task has one owner.
+- A worktree is a task's own checkout and branch.
+- A pull request is merged only at the approved commit, after the checks pass.
+- `agent-fleet tell` records delivery and retries a message that did not arrive.
+- The host tells the lead when an agent stops, and why.
+- `retire` removes the worktree and stops if it holds uncommitted changes.
 
 ## More
 
-- [docs/GUIDE.md](docs/GUIDE.md): the whole manual. Setup and services, wiring the agents, the
-  TUI, configuration, routing, roles, the glossary, security and
-  [every command](docs/GUIDE.md#commands).
-- [docs/PROTOCOL.md](docs/PROTOCOL.md): the spec. Events, the rules the hub enforces, the HTTP
-  API, doorbells, presence, spawning, self-update, killing processes.
-- [docs/](docs/README.md): the other documents.
-- [CONTRIBUTING.md](CONTRIBUTING.md): build, test, the code map and the conventions.
-- [SECURITY.md](SECURITY.md): the trust model and how to report a vulnerability.
+- [Guide](docs/GUIDE.md): the manual and [every command](docs/GUIDE.md#commands)
+- [Protocol](docs/PROTOCOL.md): the spec
+- [Other documents](docs/README.md)
+- [The fleet in Russian camp slang](docs/README.blatnoy.ru.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md): trust model and reporting
 
 MIT licensed. See [LICENSE](LICENSE).
 

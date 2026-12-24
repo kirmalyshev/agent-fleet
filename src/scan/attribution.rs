@@ -88,6 +88,25 @@ pub fn env_value(pid: u32, key: &str) -> Option<String> {
         .find_map(|e| e.strip_prefix(want.as_str()).map(str::to_string))
 }
 
+/// `pid`'s program file and whether the kernel says it is deleted; `None` when it cannot be
+/// read, and on macOS, which reports neither.
+pub fn exe_of(pid: u32) -> Option<(String, bool)> {
+    #[cfg(target_os = "linux")]
+    {
+        let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let p = p.to_str()?;
+        Some(match p.strip_suffix(" (deleted)") {
+            Some(p) => (p.to_string(), true),
+            None => (p.to_string(), false),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// `pid`'s [`FleetEnv`](super::FleetEnv), `None` when its environment cannot be read.
 pub fn fleet_env(pid: u32) -> Option<super::FleetEnv> {
     env_blob(pid).map(|b| super::fleet_env_of(&b))

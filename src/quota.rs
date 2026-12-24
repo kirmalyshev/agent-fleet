@@ -3,9 +3,12 @@
 //! `devin auth status`, and the JSON agy's `/usage` probe prints. The I/O is thin; the parsing is
 //! pure and tested on fixtures.
 
+use std::fmt::Display;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use serde_json::{Value, json};
 
 use crate::client::Paths;
@@ -19,14 +22,14 @@ pub fn codex_sessions() -> Option<PathBuf> {
         .map(|d| d.join("sessions"))
 }
 
-/// The platform cache dir's `devin/cli` (`~/.cache/devin/cli` on Linux).
+/// Devin's `cli` cache dir (`~/.cache/devin/cli`, on macOS too).
 pub fn devin_cache() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.cache_dir().join("devin").join("cli"))
+    crate::devin::cache_dir()
 }
 
-/// The platform data dir's `devin/cli/logs`: one `devin_<start>_<pid>.log` per process.
+/// The `logs` of Devin's `cli` data dir: one `devin_<start>_<pid>.log` per process.
 pub fn devin_logs() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.data_dir().join("devin").join("cli").join("logs"))
+    crate::devin::cli_dir().map(|d| d.join("logs"))
 }
 
 /// The machine-wide file `hook statusline` writes for the stock account, in the platform data
@@ -238,17 +241,7 @@ pub fn claude_account(host: &str, kind: &str, file: &Path) -> Option<AgentQuota>
 fn claude_account_quota(host: &str, kind: &str, stored: &str) -> Option<AgentQuota> {
     let v: Value = serde_json::from_str(stored).ok()?;
     let read_at = ts(&v["read_at"])?;
-    let windows: Vec<QuotaWindow> = [("five_hour", "5h"), ("seven_day", "week")]
-        .iter()
-        .filter_map(|(k, name)| {
-            let w = &v["rate_limits"][k];
-            Some(QuotaWindow {
-                name: name.to_string(),
-                used_pct: w["used_percentage"].as_f64()?,
-                resets_at: ts(&w["resets_at"]),
-            })
-        })
-        .collect();
+    let windows = claude_windows(&v["rate_limits"]);
     if windows.is_empty() {
         return None;
     }
@@ -261,6 +254,21 @@ fn claude_account_quota(host: &str, kind: &str, stored: &str) -> Option<AgentQuo
         exhausted,
         read_at,
     })
+}
+
+/// The windows claude's `rate_limits` holds; one it did not send is not there.
+fn claude_windows(limits: &Value) -> Vec<QuotaWindow> {
+    [("five_hour", "5h"), ("seven_day", "week")]
+        .iter()
+        .filter_map(|(k, name)| {
+            let w = &limits[k];
+            Some(QuotaWindow {
+                name: name.to_string(),
+                used_pct: w["used_percentage"].as_f64()?,
+                resets_at: ts(&w["resets_at"]),
+            })
+        })
+        .collect()
 }
 
 // ---------- agy (Antigravity) ----------
@@ -506,15 +514,25 @@ fn b64(s: &str) -> Option<Vec<u8>> {
 
 // ---------- the statusline hook ----------
 
-/// `agent-fleet hook statusline [-- <cmd>…]`: Claude Code's status line, wrapped. The rate
-/// limits it is fed are stored for the host to publish; a wrapped command gets the same stdin
-/// and its stdout passes through. A status line must never break: every error is swallowed.
+/// Set on the command `hook statusline --line` wraps: a `hook statusline` it runs in turn
+/// stores nothing and prints no line of its own, so the input is stored once.
+const WRAPPED: &str = "AGENT_FLEET_STATUSLINE_WRAPPED";
+
+/// How long the command `hook statusline --line` wraps may take.
+const WRAPPED_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
+
+/// `agent-fleet hook statusline [--line] [-- <cmd>…]`: Claude Code's status line, wrapped. The
+/// rate limits it is fed are stored for the host to publish; a wrapped command gets the same
+/// stdin and its stdout passes through. With `--line` (a lean claude, #1502) the fleet's own
+/// short line shows when there is no command, or it fails or outlasts `WRAPPED_LIMIT`. A status
+/// line must never break: every error is swallowed.
 /// When `context_window.used_percentage` is at the context-full mark and the process sits in
 /// a herdr pane, it also writes an `agent.signal` `context_full`, once per session.
 /// `paths` absent (the instance directory could not be made) only mutes the signal write —
 /// the limits file and the wrapped command still run.
 pub async fn statusline(
     cmd: &[String],
+    line: bool,
     paths: Option<&Paths>,
     hub: Option<&str>,
     token_file: Option<&Path>,
@@ -523,12 +541,66 @@ pub async fn statusline(
 ) {
     let mut input = Vec::new();
     let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut input);
-    statusline_input(&input, cmd, paths, hub, token_file, project, host).await;
+    if std::env::var_os(WRAPPED).is_some() {
+        pass_through(&input, cmd);
+        return;
+    }
+    store(&input, paths, hub, token_file, project, host).await;
+    if !line {
+        pass_through(&input, cmd);
+        return;
+    }
+    let out = shown(&input, cmd, chrono::Local::now()).await;
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(&out);
+    // The caller ends with `process::exit`, which flushes nothing.
+    let _ = stdout.flush();
 }
 
-async fn statusline_input(
+/// What `--line` prints: the wrapped command's output when it exits 0 in time (nothing too),
+/// else the fleet's own line.
+async fn shown<Z: TimeZone>(input: &[u8], cmd: &[String], now: DateTime<Z>) -> Vec<u8>
+where
+    Z::Offset: Display,
+{
+    if let Some((prog, args)) = cmd.split_first() {
+        let mut c = tokio::process::Command::new(prog);
+        c.args(args).env(WRAPPED, "1");
+        if let Some(out) = crate::kill::limited_filed(c, input, WRAPPED_LIMIT).await {
+            return out;
+        }
+    }
+    plain_line(input, now).into_bytes()
+}
+
+/// `ctx 42% · 5h 12% (resets 14:00) · week 63% (resets Mon 09:00)`, in `now`'s zone. What
+/// claude did not send is left out, never shown as 0%.
+fn plain_line<Z: TimeZone>(input: &[u8], now: DateTime<Z>) -> String
+where
+    Z::Offset: Display,
+{
+    let v: Value = serde_json::from_slice(input).unwrap_or_default();
+    let context = v["context_window"]["used_percentage"]
+        .as_f64()
+        .map(|p| format!("ctx {p:.0}%"));
+    let windows = claude_windows(&v["rate_limits"]).into_iter().map(|w| {
+        let reset = w.resets_at.map(|t| {
+            let t = t.with_timezone(&now.timezone());
+            let today = t.date_naive() == now.date_naive();
+            let at = t.format(if today { "%H:%M" } else { "%a %H:%M" });
+            format!(" (resets {at})")
+        });
+        format!("{} {:.0}%{}", w.name, w.used_pct, reset.unwrap_or_default())
+    });
+    context
+        .into_iter()
+        .chain(windows)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+async fn store(
     input: &[u8],
-    cmd: &[String],
     paths: Option<&Paths>,
     hub: Option<&str>,
     token_file: Option<&Path>,
@@ -544,12 +616,15 @@ async fn statusline_input(
         // claude, so every run drops it — one local socket lookup, capped like every hook write.
         if crate::rotate::context_tokens(&v).is_some()
             && let Ok(Some((agent, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(1), crate::signal::who(host))
-                    .await
+                tokio::time::timeout(Duration::from_secs(1), crate::signal::who(host)).await
         {
             crate::rotate::store_context(&paths.dir, &agent, &v);
         }
     }
+}
+
+/// The wrapped command, its stdout this process's own.
+fn pass_through(input: &[u8], cmd: &[String]) {
     let Some((prog, args)) = cmd.split_first() else {
         return;
     };
@@ -562,7 +637,7 @@ async fn statusline_input(
         return;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = std::io::Write::write_all(&mut stdin, input);
+        let _ = stdin.write_all(input);
     }
     let _ = child.wait();
 }
@@ -860,20 +935,81 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         let cmd = vec!["sh".into(), "-c".into(), format!("cat > {}", out.display())];
-        statusline_input(
-            br#"{"session_id":"s1","context_window":{"used_percentage":10}}"#,
-            &cmd,
-            None,
-            None,
-            None,
-            "p",
-            "h",
-        )
-        .await;
+        let input = br#"{"session_id":"s1","context_window":{"used_percentage":10}}"#;
+        store(input, None, None, None, "p", "h").await;
+        pass_through(input, &cmd);
         assert_eq!(
             std::fs::read_to_string(&out).unwrap(),
             r#"{"session_id":"s1","context_window":{"used_percentage":10}}"#
         );
+    }
+
+    fn noon() -> DateTime<Utc> {
+        // A Monday.
+        DateTime::parse_from_rfc3339("2026-10-19T12:00:00Z")
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn the_plain_line_names_only_what_claude_sent() {
+        let at = |s: &str| {
+            DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp()
+                .to_string()
+        };
+        let line = |v: Value| plain_line(v.to_string().as_bytes(), noon());
+        let five = json!({ "used_percentage": 12.4, "resets_at": at("2026-10-19T14:00:00Z").parse::<i64>().unwrap() });
+        let week = json!({ "used_percentage": 63, "resets_at": "2026-10-23T09:00:00Z" });
+        assert_eq!(
+            line(json!({ "context_window": { "used_percentage": 42 },
+                "rate_limits": { "five_hour": five, "seven_day": week } })),
+            "ctx 42% · 5h 12% (resets 14:00) · week 63% (resets Fri 09:00)"
+        );
+        assert_eq!(
+            line(json!({ "context_window": { "used_percentage": null },
+                "rate_limits": { "seven_day": week } })),
+            "week 63% (resets Fri 09:00)"
+        );
+        assert_eq!(
+            line(json!({ "context_window": { "used_percentage": 3 },
+                "rate_limits": { "five_hour": { "used_percentage": 0 } } })),
+            "ctx 3% · 5h 0%"
+        );
+        assert_eq!(line(json!({})), "");
+        assert_eq!(plain_line(b"not json", noon()), "");
+    }
+
+    #[tokio::test]
+    async fn the_line_is_the_commands_own_unless_it_fails_or_hangs() {
+        let input = br#"{"context_window":{"used_percentage":42}}"#;
+        let sh = |c: &str| vec!["/bin/sh".to_string(), "-c".into(), c.into()];
+        let run =
+            async |cmd: Vec<String>| String::from_utf8(shown(input, &cmd, noon()).await).unwrap();
+        assert_eq!(run(Vec::new()).await, "ctx 42%");
+        assert_eq!(run(sh("cat")).await.as_bytes(), input);
+        assert_eq!(run(sh("echo own")).await, "own\n");
+        assert_eq!(run(sh("true")).await, "", "a silent command stays silent");
+        assert_eq!(run(sh(&format!("printf %s \"${WRAPPED}\""))).await, "1");
+        assert_eq!(run(sh("echo half; exit 3")).await, "ctx 42%");
+        assert_eq!(run(sh("/no/such/statusline")).await, "ctx 42%");
+        assert_eq!(run(vec!["/no/such/shell".into()]).await, "ctx 42%");
+
+        // A child left holding stdout does not hold the line.
+        let t = std::time::Instant::now();
+        assert_eq!(run(sh("sleep 3 & echo own")).await, "own\n");
+        assert!(t.elapsed() < WRAPPED_LIMIT, "{:?}", t.elapsed());
+
+        // A hang is cut off, its children with it.
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("late");
+        let hang = format!("(sleep 3; touch {}) & sleep 30", mark.display());
+        let t = std::time::Instant::now();
+        assert_eq!(run(sh(&hang)).await, "ctx 42%");
+        assert!(t.elapsed() < std::time::Duration::from_secs(20));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(!mark.exists(), "the group was killed");
     }
 
     #[test]

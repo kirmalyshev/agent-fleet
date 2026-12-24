@@ -91,6 +91,8 @@ struct Plan {
     herdr: bool,
     /// The agent's `mcp.json` and its new servers, when some are named (#1271).
     mcp: Option<(PathBuf, serde_json::Map<String, Value>)>,
+    /// The fleet's settings file it runs with, whose status line is read afresh (#1502).
+    settings: Option<PathBuf>,
     args: Vec<String>,
     cwd: String,
 }
@@ -414,6 +416,7 @@ impl Host {
             Ok(new) => new,
             Err(e) => return refuse(format!("{e:#}")),
         };
+        let settings = crate::spawn::restart_settings(self, agent, args);
         let Some(args) = crate::restart::resume_args(&kind, &session, args) else {
             return refuse(format!("a {kind} session cannot be resumed"));
         };
@@ -422,6 +425,7 @@ impl Host {
             session,
             herdr,
             mcp,
+            settings,
             args,
             cwd,
         })
@@ -476,6 +480,12 @@ impl Host {
                         && let Err(e) = crate::spawn::write_mcp(file, servers)
                     {
                         return refuse(format!("{e:#}"));
+                    }
+                    // A line that stays the old one is no reason to refuse the restart.
+                    if let Some(file) = &plan.settings
+                        && let Err(e) = crate::spawn::refresh_status_line(file)
+                    {
+                        eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
                     }
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (plan, busy);
@@ -912,6 +922,7 @@ mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let client = Client::new(
             "http://127.0.0.1:1",
@@ -1069,6 +1080,40 @@ mod tests {
         let r = f.restart().await;
         assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
         assert!(r.text.contains("no session id"), "{}", r.text);
+    }
+
+    #[tokio::test]
+    async fn a_restart_reads_the_operators_status_line_afresh() {
+        let home = crate::tmpdir::base().unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            json!({ "statusLine": { "type": "command", "command": "new-line" } }).to_string(),
+        )
+        .unwrap();
+        let file = crate::tmpdir::dir(AGENT)
+            .unwrap()
+            .join("fleet-settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let had = json!({
+            "statusLine": { "type": "command", "command": "old" },
+            "claudeMdExcludes": [home.join(".claude/CLAUDE.md"), home.join("CLAUDE.md")],
+            "env": { "K": "v" },
+        });
+        std::fs::write(&file, had.to_string()).unwrap();
+        let args = vec!["--settings".to_string(), file.to_string_lossy().into()];
+        let f = fx(|f| f.args = args).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+        let got: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(
+            got["statusLine"]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("--line -- /bin/sh -c new-line"),
+            "{got}"
+        );
+        assert_eq!(got["env"], had["env"], "only the status line");
     }
 
     #[tokio::test]

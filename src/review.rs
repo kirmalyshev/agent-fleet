@@ -14,6 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration, Utc};
 
+use crate::agent_id::agent_place;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
 use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
@@ -319,12 +320,26 @@ struct WorkerFacts {
     force_light: bool,
 }
 
-/// `agent:<host>/<session>/<name>`'s host and session.
-fn agent_place(agent: &str) -> Option<(&str, &str)> {
-    let mut parts = agent.strip_prefix("agent:")?.split('/');
-    let host = parts.next()?;
-    let session = parts.next()?;
-    (!host.is_empty() && !session.is_empty()).then_some((host, session))
+/// The repository the worker of `ready` was spawned in: its spawn's (`sp`), since the tree is the
+/// spawn's too, else the READY's own copy, kept because the spawn record prunes first. The host
+/// that owes the reviewer and the merge gate that predicts it both ask here.
+pub(crate) fn worker_repo<'a>(
+    sp: Option<&'a crate::state::Spawn>,
+    ready: &'a crate::pr_lifecycle::Ready,
+) -> Option<&'a str> {
+    sp.map(|sp| sp.request.repo.as_str())
+        .or(ready.repo.as_deref())
+}
+
+/// The profile the worker of `ready` runs: the one its READY recorded, else its spawn's (`sp`).
+pub(crate) fn worker_profile<'a>(
+    sp: Option<&'a crate::state::Spawn>,
+    ready: &'a crate::pr_lifecycle::Ready,
+) -> Option<&'a str> {
+    ready
+        .profile
+        .as_deref()
+        .or_else(|| sp.map(|sp| sp.request.profile.as_str()))
 }
 
 /// A connected repository's fleet.toml and its `review_brief` template, read.
@@ -425,12 +440,7 @@ pub fn due(
                 key: None,
             })
         };
-        // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
-        // `reviewer_candidate`: both judge the same tree.
-        let Some(worker_repo) = sp
-            .map(|sp| sp.request.repo.clone())
-            .or_else(|| ready.repo.clone())
-        else {
+        let Some(worker_repo) = worker_repo(sp, ready).map(str::to_string) else {
             out.push(owed(format!("{worker}'s repository is unknown")));
             continue;
         };
@@ -438,11 +448,7 @@ pub fn due(
             out.push(owed(format!("{worker_repo} is not connected on {host}")));
             continue;
         };
-        let Some(profile) = ready
-            .profile
-            .clone()
-            .or_else(|| sp.map(|sp| sp.request.profile.clone()))
-        else {
+        let Some(profile) = worker_profile(sp, ready).map(str::to_string) else {
             continue;
         };
         let Some(rvs) = repo
@@ -1402,7 +1408,8 @@ async fn held(
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
 /// problem to one log line.
 /// Whether GitHub calls `<repo>#<pr>` open now, through `check`; one answer is kept (open
-/// 1 min, not open 1 h) in `open_checks`. Not open or not known: false, logged once (#610).
+/// 1 min, not open 1 h) in `open_checks`. Not open or not known: false, logged once (#610). A
+/// repository GitHub does not know is asked for again after an hour, not each tick (#1611).
 // ponytail: one gh call an hour per stale lifecycle PR per host; end such lifecycles if it adds up.
 async fn still_open<F, Fut>(
     (repo, pr): &(String, u64),
@@ -1424,29 +1431,33 @@ where
         };
         (now - *at < keep).then_some(*open)
     });
-    let open = match cached {
+    match cached {
         Some(open) => open,
         None => match check().await {
             Ok(open) => {
                 open_checks.insert(key, (open, now));
+                if !open {
+                    warn_once(
+                        warned,
+                        format!(
+                            "{repo}#{pr} is no longer open: no reviewer is owed for its durable READY"
+                        ),
+                    );
+                }
                 open
             }
             Err(e) => {
+                if crate::tick::no_such_repo(&format!("{e:#}")) {
+                    open_checks.insert(key, (false, now));
+                }
                 warn_once(
                     warned,
                     format!("{repo}#{pr} could not be checked open ({e:#}): no reviewer this tick"),
                 );
-                return false;
+                false
             }
         },
-    };
-    if !open {
-        warn_once(
-            warned,
-            format!("{repo}#{pr} is no longer open: no reviewer is owed for its durable READY"),
-        );
     }
-    open
 }
 
 /// Logs `msg` once per host process; true the first time.
@@ -2593,6 +2604,18 @@ mod tests {
             "an unknown answer tells nobody this tick"
         );
         assert!(!checks.contains_key(&other), "a failed check is not cached");
+        // #1611: no such repository is an answer. It is kept for the hour, then asked again.
+        let gone = ("r/1541".to_string(), 12);
+        let unknown = "gh pr view 12 -R r/1541: GraphQL: Could not resolve to a Repository with the name 'r/1541'. (repository)";
+        calls.set(0);
+        for (hours, asked) in [(0, 1), (0, 1), (2, 2)] {
+            let at = now + Duration::hours(hours);
+            let answer = || ask(Err(anyhow::anyhow!(unknown)));
+            assert!(!still_open(&gone, &mut checks, &mut warned, at, answer).await);
+            assert_eq!(calls.get(), asked);
+        }
+        let said: Vec<_> = warned.iter().filter(|m| m.contains("r/1541")).collect();
+        assert_eq!(said.len(), 1, "said once, and not that it closed: {said:?}");
     }
 
     /// #713: no recorded tree to borrow (unanswered, failed, or in place in the host's own

@@ -3,6 +3,7 @@
 //! closes or the spawn fails; doctor sizes it.
 //! Outside the worktree so a tool that walks the repository never meets the agent's mktemps.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Where every agent's scratch dir on this machine lives: the platform cache dir's
@@ -16,7 +17,14 @@ pub fn base() -> Option<PathBuf> {
             std::env::temp_dir().join(format!("agent-fleet-test-{}-{t}", std::process::id())),
         );
     }
-    cache_base()
+    KEPT.get().cloned().or_else(cache_base)
+}
+
+static KEPT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// From now on this process's `base` is inside `data_dir` (a scratch host, #1559).
+pub fn keep_inside(data_dir: &std::path::Path) {
+    let _ = KEPT.set(data_dir.join("tmp"));
 }
 
 /// The real scratch root, also under `cfg(test)`.
@@ -60,6 +68,80 @@ pub fn remove_logged(dir: &Path) {
     }
 }
 
+/// In a scratch dir: the tree a retire that closed the agent's pane still has to remove.
+const HOLD: &str = ".retire-hold";
+
+/// Written before a retire closes `agent`'s pane: the scratch outlives the close until that
+/// retire removes `tree` (#1444). An error means the scratch is not held, so the caller closes
+/// nothing (#1482). Renamed into place: a failed write leaves no part of a path behind.
+/// Without a scratch dir there is nothing to hold.
+pub fn hold(agent: &str, tree: &str) -> Result<(), String> {
+    let Some(d) = dir(agent) else { return Ok(()) };
+    let write = || {
+        if !d.try_exists()? {
+            return Ok(());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&d)?;
+        tmp.write_all(tree.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(d.join(HOLD))?;
+        std::fs::File::open(&d)?.sync_all()
+    };
+    write().map_err(|e: std::io::Error| format!("scratch dir {} not held: {e}", d.display()))
+}
+
+/// Whether a retire that did not finish keeps `dir`: its hold names a tree still on disk. A
+/// hold that cannot be read, or reads back empty, keeps it too.
+pub fn held(dir: &Path) -> bool {
+    held_over(dir, std::iter::empty())
+}
+
+/// `held`, with the trees the log names for the dir's agent. An empty hold (a full disk left
+/// one, #1482) says no tree: it keeps `dir` until every named one is gone, and for good when
+/// none is named.
+pub fn held_over<'a>(dir: &Path, named: impl Iterator<Item = &'a str>) -> bool {
+    let there = |t: &str| Path::new(t).try_exists().unwrap_or(true);
+    match std::fs::read_to_string(dir.join(HOLD)) {
+        Ok(tree) if tree.is_empty() => {
+            let named: Vec<_> = named.collect();
+            named.is_empty() || named.into_iter().any(there)
+        }
+        Ok(tree) => there(&tree),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// A new agent under the name takes the dir: an older retire has no more say over it.
+pub fn release(agent: &str) {
+    if let Some(d) = dir(agent)
+        && let Err(e) = std::fs::remove_file(d.join(HOLD))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "agent-fleet: scratch dir {}: hold not released: {e}",
+            d.display()
+        );
+    }
+}
+
+/// Whether `agent`'s scratch is held for the removal of `tree`. Asked by the retire that
+/// removed `agent`'s tree, so an empty hold is that tree's.
+pub fn holds(agent: &str, tree: &str) -> bool {
+    dir(agent).is_some_and(|d| {
+        std::fs::read_to_string(d.join(HOLD)).is_ok_and(|t| t.is_empty() || t == tree)
+    })
+}
+
+/// The retire that held `agent`'s scratch removed `tree`: the scratch goes now. Without that
+/// hold (none written, or a newer spawn released it) nothing is touched.
+pub fn retired_tree(agent: &str, tree: &str) {
+    if holds(agent, tree)
+        && let Some(d) = dir(agent)
+    {
+        remove_logged(&d);
+    }
+}
+
 /// Bytes under `d` (files only, symlinks not followed); 0 when it is missing or unreadable.
 pub fn size(d: &Path) -> u64 {
     size_known(d).0
@@ -88,6 +170,65 @@ pub fn size_known(d: &Path) -> (u64, bool) {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// #1444: a held scratch is kept while its tree is there; a respawn under the name releases
+    /// it, so the older retire's success leaves the new agent's scratch alone.
+    #[test]
+    fn a_hold_lasts_as_long_as_its_tree_and_a_respawn_releases_it() {
+        let id = "agent:h/s/held";
+        let scratch = dir(id).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let wt = tree.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let wt = wt.to_str().unwrap();
+        assert!(!held(&scratch), "no retire: the close removes it");
+        hold(id, wt).unwrap();
+        assert!(held(&scratch));
+        release(id);
+        retired_tree(id, wt);
+        assert!(scratch.exists(), "the new agent's scratch");
+        hold(id, wt).unwrap();
+        std::fs::remove_dir(wt).unwrap();
+        assert!(!held(&scratch), "the tree is gone");
+        retired_tree(id, wt);
+        assert!(!scratch.exists());
+    }
+
+    /// #1482: an empty hold keeps the scratch until the trees the log names are gone, or the
+    /// retire that removed the tree takes it.
+    #[test]
+    fn an_empty_hold_keeps_the_scratch() {
+        let id = "agent:h/s/empty";
+        let scratch = dir(id).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join(HOLD), "").unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let there = tree.path().to_str().unwrap();
+        let gone = tree.path().join("gone");
+        let gone = gone.to_str().unwrap();
+        assert!(held(&scratch));
+        assert!(held_over(&scratch, [gone, there].into_iter()));
+        assert!(!held_over(&scratch, [gone].into_iter()));
+        retired_tree(id, gone);
+        assert!(!scratch.exists());
+    }
+
+    /// #1482: a hold that cannot be written is an error, and leaves nothing half written. A
+    /// directory in the hold's place fails the rename.
+    #[test]
+    fn a_hold_that_cannot_be_written_says_so() {
+        let id = "agent:h/s/unwritable";
+        let scratch = dir(id).unwrap();
+        std::fs::create_dir_all(scratch.join(HOLD)).unwrap();
+        let e = hold(id, "/w").unwrap_err();
+        assert!(e.contains("not held"), "{e}");
+        assert!(held(&scratch));
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+        remove(&scratch).unwrap();
+        hold(id, "/w").unwrap();
+        assert!(!scratch.exists(), "no scratch, nothing to hold");
+    }
 
     fn git(d: &Path, a: &[&str]) -> bool {
         Command::new("git")

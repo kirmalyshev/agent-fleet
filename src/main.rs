@@ -3,10 +3,12 @@ mod agent_id;
 mod bench;
 mod broadcast;
 mod cache;
+mod checkpoint;
 mod chores;
 mod cli;
 mod client;
 mod dev;
+mod devin;
 mod doctor;
 mod event;
 mod fleet_config;
@@ -20,6 +22,7 @@ mod hostseal;
 mod hub;
 mod idle;
 mod idle_state;
+mod job;
 mod kill;
 mod merge;
 mod mux;
@@ -32,6 +35,7 @@ mod prs;
 mod queued;
 mod quota;
 mod recommend;
+mod red_main;
 mod replay;
 mod restart;
 mod retire;
@@ -41,7 +45,9 @@ mod rotate;
 mod run_mode;
 mod scan;
 mod scorecard;
+mod scratch_host;
 mod setup;
+mod shipped;
 mod shown;
 mod signal;
 mod slow;
@@ -60,6 +66,7 @@ mod tmpdir;
 mod top;
 mod transcripts;
 mod tree;
+mod treelock;
 mod tui;
 mod ui;
 mod update;
@@ -178,9 +185,10 @@ async fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             }
-            HookCmd::Statusline { cmd } => {
+            HookCmd::Statusline { line, cmd } => {
                 quota::statusline(
                     cmd,
+                    *line,
                     paths.as_ref(),
                     cli.hub.as_deref(),
                     cli.token_file.as_deref(),
@@ -332,7 +340,16 @@ async fn main() -> Result<()> {
             // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
             host::init_path().await;
             let host = ctx.host_name();
-            hub::serve(listen, &db, hub_file.as_deref(), tokens, open_asks, host).await?;
+            hub::serve(
+                listen,
+                &db,
+                hub_file.as_deref(),
+                tokens,
+                open_asks,
+                host,
+                ctx.cli.instance.clone(),
+            )
+            .await?;
         }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
@@ -350,6 +367,7 @@ async fn main() -> Result<()> {
             };
             hostseal::install(user, file, hub, host_args)?;
         }
+        Cmd::JobRun { dir } => job::main(dir).await?,
         Cmd::HostLaunch {
             user,
             sealed,
@@ -390,6 +408,31 @@ async fn main() -> Result<()> {
                     lock_dirs.push((crate::heavy::HEAVY.to_string(), dir));
                 }
             }
+            let scratch = scratch_host::disposable(&ctx.paths.dir);
+            let mut repos = repos.clone();
+            if let Some(root) = &scratch {
+                let socket_flag = matches
+                    .subcommand_matches("host")
+                    .and_then(|m| m.value_source("herdr_socket"))
+                    == Some(clap::parser::ValueSource::CommandLine);
+                let tmux = std::env::var_os("TMUX_TMPDIR").map(PathBuf::from);
+                if let Some(why) = scratch_host::refuse_mux(
+                    kind,
+                    socket_flag,
+                    tmux.as_deref(),
+                    config_dir.as_deref(),
+                ) {
+                    bail!(
+                        "a scratch host (its data dir {} is inside {}) does not start: {why}",
+                        ctx.paths.dir.display(),
+                        root.display()
+                    );
+                }
+                eprintln!("{}", scratch_host::notice(&ctx.paths.dir, root));
+                repos.retain(|(_, d)| scratch_host::disposable(d).is_some());
+                // Agents' scratch folders too: not beside a live agent's of the same name.
+                tmpdir::keep_inside(&ctx.paths.dir);
+            }
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
@@ -429,6 +472,7 @@ async fn main() -> Result<()> {
                 stall_min: *stall_min,
                 waiting_min: *waiting_min,
                 stuck_act: *stuck_act,
+                scratch,
             };
             host::run(cfg, ctx.client()?).await?;
         }
@@ -752,12 +796,17 @@ async fn main() -> Result<()> {
                 rule: rule.into(),
                 prev,
             });
+            // Read before the write: after it the host may have moved the label already.
+            let label = workspace_note(&ctx.host_name(), &from, new_name, &pane).await;
             client
                 .write_unspooled(&Envelope::new(ctx.me().await?, &ctx.cli.project, body))
                 .await?;
             println!(
                 "renamed {from} to {to}; its host renames herdr pane {pane} within a tick. The old name still reaches it. Its worktree and branch keep their names."
             );
+            if let Some(label) = label {
+                println!("{label}");
+            }
         }
         Cmd::Adopt { pane, name } => {
             let (Some(sock), Ok(session)) = (
@@ -805,6 +854,15 @@ async fn main() -> Result<()> {
                 .transpose()?
                 .unwrap_or_default();
             let mut f = doctor::findings_with(&state, now, heavy);
+            // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                for checkout in setup::registered(&d)?.into_values() {
+                    if merge::gate_running(&checkout).await {
+                        doctor::waits_for_merge(&mut f, &state, &ctx.host_name(), now);
+                        break;
+                    }
+                }
+            }
             if let Some(t) = spawn::machine_dir(&ctx.cli.instance)
                 .and_then(|d| setup::coordinator_rotate_at_tokens(&d).ok().flatten())
             {
@@ -820,6 +878,9 @@ async fn main() -> Result<()> {
                     &ctx.cli.instance,
                     now,
                 ));
+            }
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
@@ -1011,7 +1072,11 @@ async fn main() -> Result<()> {
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
         Cmd::Ui { url, .. } => {
-            let hub = tui::Fleet::hub(&ctx);
+            let mut hub = tui::Fleet::hub(&ctx);
+            // A browser takes one address: of a list, the one that answers.
+            if hub.contains(',') {
+                hub = ctx.client()?.hub_url().await.to_string();
+            }
             if *url {
                 println!("{hub}/");
             } else {
@@ -1267,6 +1332,30 @@ async fn main() -> Result<()> {
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,
     }
     Ok(())
+}
+
+/// What `rename` says of the label herdr shows for the agent's workspace (#1503): why it stays,
+/// or `None` when it moves too. An agent on another host, or a herdr that cannot be asked from
+/// here, gets the rule.
+async fn workspace_note(host_name: &str, from: &str, new: &str, pane: &str) -> Option<String> {
+    let asked = async {
+        let mut id = from.strip_prefix("agent:")?.split('/');
+        let (host, session, old) = (id.next()?, id.next()?, id.next()?);
+        if host != host_name {
+            return None;
+        }
+        let own = std::path::PathBuf::from(std::env::var_os("HERDR_SOCKET_PATH")?);
+        let own_session = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+        let mux = mux::Mux::herdr(kill::session_socket(&own, &own_session, session)?);
+        host::label_move(&mux, pane, old, new).await.ok()
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), asked).await {
+        Ok(Some(Some(host::LabelMove::Keep(why)))) => Some(format!("On herdr {why}.")),
+        Ok(Some(_)) => None,
+        Ok(None) | Err(_) => Some(
+            "On herdr its workspace takes the new name too, unless another agent is in it or someone chose its label.".into(),
+        ),
+    }
 }
 
 /// The up agent whose short name is `name`.

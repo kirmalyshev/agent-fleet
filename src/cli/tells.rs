@@ -233,7 +233,9 @@ fn ready_unmatched(reference: &str, repo: Option<&str>) -> String {
     let own = repo.and_then(|r| Some((r, r.split_once('/')?.1)));
     let form = match (named, own) {
         (Some((name, n)), Some((slug, short)))
-            if name.is_empty() || name.eq_ignore_ascii_case(short) =>
+            if name.is_empty()
+                || name.eq_ignore_ascii_case(short)
+                || state::names_a_task(name, slug) =>
         {
             format!("{slug}#{n}")
         }
@@ -359,18 +361,31 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
+    // #1586: said once the tell is out. A replica may lag, so nothing is said from one.
+    let mut note = None;
     // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.
     if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready {
-        let Some((slug, n)) = state::pr_of(reference, &said) else {
-            let repo = state::find_spawn(&state, &me.id).map(|sp| sp.request.repo.as_str());
+        let repo = state::find_spawn(&state, &me.id).map(|sp| sp.request.repo.as_str());
+        let Some((slug, n)) = state::pr_of(reference, &said)
+            .filter(|(slug, _)| !repo.is_some_and(|own| state::names_a_task(slug, own)))
+        else {
             anyhow::bail!("{}", ready_unmatched(reference, repo));
         };
         let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-        if crate::tick::not_a_pr(&gh, &slug, n).await {
-            anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR");
+        match crate::tick::not_a_pr(&gh, &slug, n).await {
+            Some(crate::tick::NotAPr::Number) => {
+                anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR")
+            }
+            Some(crate::tick::NotAPr::Repository) => anyhow::bail!(
+                "READY refused: GitHub shows `gh` here no repository {slug}, so no review would start; name the PR as `<owner/repo>#{n}`"
+            ),
+            None => {}
         }
         let head = crate::merge::live_head(&gh, &slug, n).await.ok();
         said = ready_text(&slug, n, &said, head.as_deref()).map_err(anyhow::Error::msg)?;
+        if replica.is_none() {
+            note = state.ready_note(&slug, n, &me.id, chrono::Utc::now());
+        }
     }
     // The replica never sees the acks `read` spooled, so it cannot gate: let it through.
     let gated = if replica.is_some() {
@@ -480,6 +495,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     };
     ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(body)))
         .await?;
+    if let Some(note) = note {
+        eprintln!("agent-fleet: {note}");
+    }
     if busy {
         let how = if recipient_queues {
             "queued, read at its next tool call (`hook unread`) or turn boundary"
@@ -506,10 +524,14 @@ mod tests {
             ("Repo#4985", own, "`o/repo#4985`"),
             ("#4985", own, "`o/repo#4985`"),
             ("other#4985", own, "`<owner/repo>#4985`"),
+            ("repo/1541#4985", own, "`o/repo#4985`"),
+            ("other/1541#4985", own, "`<owner/repo>#4985`"),
             ("repo#4985", None, "`<owner/repo>#4985`"),
             ("task:repo/x", own, "`<owner/repo>#<pr>`"),
         ] {
-            assert_eq!(state::pr_of(reference, "ready at the head"), None);
+            // A task in place of the repository has the form of one (#1611).
+            let read = state::pr_of(reference, "ready at the head");
+            assert_eq!(read.is_some(), reference.contains("/1541"), "{read:?}");
             let why = ready_unmatched(reference, repo);
             assert!(why.contains(&format!("use {form} as")), "{why}");
         }

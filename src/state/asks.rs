@@ -376,9 +376,25 @@ pub struct InboxItem {
     #[serde(default)]
     pub blocks: bool,
     /// Who runs the work the question is about, now (#1252): `None` when the ask names no lead
-    /// and no work ("lead not named" on the board).
+    /// and no work (the board then names no lead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<InboxLead>,
+    /// Set on a question whose asker is down with nobody in its place (#1415): the card moves to
+    /// a section of its own unless it blocks work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<AskerGone>,
+}
+
+/// A question that outlived its asker (#1415).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AskerGone {
+    /// Who the hub hands the answer on to (`State::next_up`); `None` while no lead of the asker
+    /// and no coordinator is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// The ask's task is finished or cancelled.
+    #[serde(default)]
+    pub finished: bool,
 }
 
 /// The lead of an Inbox card's work (#1252), after renames and handoffs.
@@ -460,6 +476,7 @@ impl State {
                     pending: None,
                     blocks: self.ask_blocks(ask),
                     lead: self.ask_lead(ask),
+                    gone: self.asker_gone(ask),
                 }),
                 AskState::Pending(p) => Some(InboxItem {
                     id: id.clone(),
@@ -470,6 +487,7 @@ impl State {
                     pending: Some(p.into()),
                     blocks: p.prior.is_none() && self.ask_blocks(&p.ask),
                     lead: self.ask_lead(&p.ask),
+                    gone: p.prior.is_none().then(|| self.asker_gone(&p.ask)).flatten(),
                 }),
                 AskState::Answered(a) => Some(InboxItem {
                     id: id.clone(),
@@ -480,10 +498,43 @@ impl State {
                     pending: None,
                     blocks: false,
                     lead: self.ask_lead(&a.ask),
+                    gone: None,
                 }),
                 AskState::Withdrawn(_) => None,
             })
             .collect()
+    }
+
+    /// `ask`'s asker is down, and no agent that is up took its place by a rename or a handoff.
+    /// A host's escalation has no agent to lose.
+    fn asker_gone(&self, ask: &Ask) -> Option<AskerGone> {
+        let present = !crate::event::is_agent_id(&ask.by)
+            || self.agents.contains_key(&self.running_now(&ask.by));
+        (!present).then(|| AskerGone {
+            to: self.next_up(&ask.by, |_| false),
+            finished: ask.task.as_deref().is_some_and(|t| {
+                let t = self.renamed_to(t).map_or(t, String::as_str);
+                self.tasks.get(t).is_some_and(|t| t.state().is_terminal())
+            }),
+        })
+    }
+
+    /// The next one up from `by` who can take an answer (#1350): its leads, nearest first, then
+    /// its spawn's, then the coordinator; up, not stopped on its account, and not `told` yet.
+    pub fn next_up(&self, by: &str, told: impl Fn(&str) -> bool) -> Option<String> {
+        let spawned = self.tree_lead(by);
+        self.chain(by)
+            .into_iter()
+            .chain(spawned.as_deref())
+            .filter_map(|l| self.recipient(l))
+            .chain(self.coordinator())
+            .find(|to| {
+                *to != by
+                    && self.agents.contains_key(to)
+                    && !self.stopped_on_account(to)
+                    && !told(to)
+            })
+            .map(str::to_string)
     }
 
     /// Who runs the work `ask` is about, now (#1252): its `lead`, else the lead (or, with none,
@@ -744,9 +795,65 @@ impl State {
     }
 }
 
+/// A command the operator is to run travels as a line of the ask's `context` (#1641), so it
+/// needs no event field: `$ <machine>: <command>`, or `$ <command>` written by hand. The board
+/// reads it the same way (`web/src/inbox.ts`).
+const COMMAND_MARK: &str = "$ ";
+
+/// The context line `agent-fleet ask --run` writes.
+pub fn command_line(machine: &str, command: &str) -> String {
+    format!("{COMMAND_MARK}{machine}: {command}")
+}
+
+/// The machine, when the line names one, and the command of a command line.
+pub fn parse_command_line(line: &str) -> Option<(Option<&str>, &str)> {
+    let rest = line
+        .strip_prefix(COMMAND_MARK)?
+        .trim_end_matches([' ', '\r']);
+    let (machine, command) = match rest.split_once(": ") {
+        Some((m, c)) if !m.is_empty() && !m.contains(char::is_whitespace) => (Some(m), c),
+        _ => (None, rest),
+    };
+    let command = command.trim_start_matches(' ');
+    (!command.is_empty()).then_some((machine, command))
+}
+
+/// A character a reader does not see, or that reorders what is around it: a control character,
+/// any space but the plain one, a format or default-ignorable character. In a command the
+/// operator copies, what is read would not be what runs.
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(u32::from(c),
+            0xad | 0x34f | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2
+            | 0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x200b..=0x200f
+            | 0x202a..=0x202e | 0x2060..=0x206f | 0x2800 | 0x3164 | 0xfe00..=0xfe0f | 0xfeff
+            | 0xffa0 | 0xfff0..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1641: what `ask --run` writes is what the readers take back, and a hand-written line
+    /// names no machine.
+    #[test]
+    fn a_command_line_reads_back_and_other_lines_are_text() {
+        let line = command_line("laptop", "git commit -m 'a: b'");
+        assert_eq!(
+            parse_command_line(&line),
+            Some((Some("laptop"), "git commit -m 'a: b'"))
+        );
+        assert_eq!(parse_command_line("$ kill 1 2\r"), Some((None, "kill 1 2")));
+        assert_eq!(parse_command_line("$ echo a: b"), Some((None, "echo a: b")));
+        for text in ["kill 1 2", "$5 a seat", " $ ls", "$ ", "$ laptop:  "] {
+            assert!(
+                parse_command_line(text).is_none_or(|(_, c)| c == "laptop:"),
+                "{text}"
+            );
+        }
+    }
     use crate::event::*;
     use crate::state::tests::{agent_ev, ev, role, role_led};
 
@@ -762,6 +869,92 @@ mod tests {
             context: None,
             cause: None,
         }
+    }
+
+    /// #1415: an asker is gone when it is down and no agent that is up has its place; the card
+    /// then says who gets the answer, as the hub hands it on.
+    #[test]
+    fn an_inbox_card_says_when_its_asker_is_gone() {
+        let (root, lead, asker) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/s/a");
+        let host = |s: &mut State, body: Known| {
+            s.apply(&crate::state::tests::ev(ActorKind::Host, body).into_event());
+        };
+        let up = |s: &mut State, id: &str| {
+            host(
+                s,
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            );
+        };
+        let down = |s: &mut State, id: &str| {
+            host(
+                s,
+                Known::AgentDown(AgentDown {
+                    agent: id.into(),
+                    reason: None,
+                    session: None,
+                }),
+            );
+        };
+        let mut s = State::default();
+        s.apply(&role(root, Level::RootCoordinator));
+        s.apply(&role_led(asker, Level::Implementer, Some(lead)));
+        for id in [root, lead, asker] {
+            up(&mut s, id);
+        }
+        let now = chrono::Utc::now();
+        let work = crate::state::task_for_test("p", "t", TaskState::Working, None, now);
+        s.tasks.insert("task:p/1".into(), work);
+        s.apply(&agent_ev(Known::AskRaised(raised("q"))).into_event());
+        let gone = |s: &State| s.inbox()[0].gone.clone();
+        assert_eq!(gone(&s), None, "up");
+
+        down(&mut s, asker);
+        let to = |id: &str| {
+            Some(AskerGone {
+                to: Some(id.into()),
+                finished: false,
+            })
+        };
+        assert_eq!(gone(&s), to(lead), "down");
+        down(&mut s, lead);
+        assert_eq!(gone(&s), to(root), "its lead is down too");
+        down(&mut s, root);
+        assert_eq!(
+            gone(&s),
+            Some(AskerGone {
+                to: None,
+                finished: false
+            })
+        );
+        up(&mut s, root);
+
+        up(&mut s, "agent:h/s/b");
+        let mut renamed = s.clone();
+        renamed.renamed.insert(asker.into(), "agent:h/s/b".into());
+        assert_eq!(gone(&renamed), None, "renamed");
+        let mut handed = s.clone();
+        handed.successors.insert(asker.into(), "agent:h/s/b".into());
+        assert_eq!(gone(&handed), None, "handed over");
+        down(&mut handed, "agent:h/s/b");
+        assert_eq!(gone(&handed), to(root), "and the successor went down");
+
+        s.tasks.get_mut("task:p/1").unwrap().phase =
+            crate::state::task_for_test("p", "t", TaskState::Completed, None, now).phase;
+        assert!(gone(&s).unwrap().finished);
+
+        let mut waiter = crate::state::task_for_test("p", "w", TaskState::Working, None, now);
+        waiter.blocked_by.insert("task:p/1".into());
+        s.tasks.insert("task:p/2".into(), waiter);
+        let card = &s.inbox()[0];
+        assert!(card.blocks && card.gone.is_some(), "gone and blocking");
+        let json = serde_json::to_value(card).unwrap();
+        assert_eq!(json["gone"]["to"], root);
     }
 
     /// #1239, wire rule step 1: an `ask.raised` without the new fields reads, a writer of today

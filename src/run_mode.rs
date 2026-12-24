@@ -67,11 +67,57 @@ impl Mode {
     }
 }
 
+/// How long a due update goes before new merges on this host, and how long merges then run
+/// freely before it may go first again. One running gate (7 to 11 min) and a build fit in it;
+/// with the gate it delayed, it stays under `merge::WAIT`.
+pub(crate) const HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Who goes first on this host, a due self-update or a new merge (#1468). Decided here because
+/// several leads send merges to one host.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MergeOrder {
+    /// Merge gates start as they come.
+    Open,
+    /// An update is due or running: no new merge gate starts. Running ones are left to end.
+    UpdateNext { since: tokio::time::Instant },
+    /// The update did not get through in `HOLD_MAX`: merges start again.
+    GaveUp { since: tokio::time::Instant },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum OrderEvent {
+    /// An update is due, held by a merge or running.
+    Due { at: tokio::time::Instant },
+    /// No update is due: it ended without a restart, or the host is not behind.
+    Clear,
+    /// Time passed.
+    Expire { at: tokio::time::Instant },
+}
+
+impl MergeOrder {
+    /// The one transition table. `None` refuses the move.
+    fn next(self, event: OrderEvent) -> Option<Self> {
+        let over = |since, at: tokio::time::Instant| at.duration_since(since) >= HOLD_MAX;
+        match (self, event) {
+            (Self::Open, OrderEvent::Due { at }) => Some(Self::UpdateNext { since: at }),
+            (Self::GaveUp { since }, OrderEvent::Due { at }) if over(since, at) => {
+                Some(Self::UpdateNext { since: at })
+            }
+            (Self::UpdateNext { since }, OrderEvent::Expire { at }) if over(since, at) => {
+                Some(Self::GaveUp { since: at })
+            }
+            (Self::UpdateNext { .. } | Self::GaveUp { .. }, OrderEvent::Clear) => Some(Self::Open),
+            _ => None,
+        }
+    }
+}
+
 /// `Mode` plus the in-flight work, behind the one lock a host uses for both. `next_id` staying
 /// inside this value makes a dropped guard's id impossible to confuse with a later one's.
 #[derive(Debug)]
 pub(crate) struct Run {
     mode: Mode,
+    order: MergeOrder,
     busy: BTreeMap<u64, String>,
     next_id: u64,
 }
@@ -80,6 +126,7 @@ impl Default for Run {
     fn default() -> Self {
         Self {
             mode: Mode::Serving { behind_since: None },
+            order: MergeOrder::Open,
             busy: BTreeMap::new(),
             next_id: 0,
         }
@@ -97,6 +144,27 @@ impl Run {
         self.next_id += 1;
         self.busy.insert(id, what);
         Some(id)
+    }
+
+    /// Apply an order event through the table. A refused move changes nothing.
+    pub(crate) fn order(&mut self, event: OrderEvent) -> bool {
+        let Some(to) = self.order.next(event) else {
+            return false;
+        };
+        self.order = to;
+        true
+    }
+
+    /// Whether a due update still goes before new merges; past its bound it no longer does,
+    /// which is logged once.
+    pub(crate) fn holds_merges(&mut self, now: tokio::time::Instant) -> bool {
+        if self.order(OrderEvent::Expire { at: now }) {
+            eprintln!(
+                "agent-fleet host: update: it did not get through in {} min: merges start again",
+                HOLD_MAX.as_secs() / 60
+            );
+        }
+        matches!(self.order, MergeOrder::UpdateNext { .. })
     }
 
     pub(crate) fn unguard(&mut self, id: u64) {
@@ -205,6 +273,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_order_event_pair_is_the_written_table() {
+        let t = tokio::time::Instant::now();
+        let late = t + HOLD_MAX;
+        let states = [
+            ("open", MergeOrder::Open),
+            ("next", MergeOrder::UpdateNext { since: t }),
+            ("gave-up", MergeOrder::GaveUp { since: t }),
+        ];
+        let events = [
+            ("due", OrderEvent::Due { at: t }),
+            ("due-late", OrderEvent::Due { at: late }),
+            ("clear", OrderEvent::Clear),
+            ("expire", OrderEvent::Expire { at: t }),
+            ("expire-late", OrderEvent::Expire { at: late }),
+        ];
+        let legal = [
+            ("open", "due"),
+            ("open", "due-late"),
+            ("next", "clear"),
+            ("next", "expire-late"),
+            ("gave-up", "due-late"),
+            ("gave-up", "clear"),
+        ];
+        for (sn, state) in states {
+            for (en, event) in events {
+                assert_eq!(
+                    state.next(event).is_some(),
+                    legal.contains(&(sn, en)),
+                    "{sn} + {en}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_due_update_holds_new_merges_and_no_longer_than_its_bound() {
+        let t = tokio::time::Instant::now();
+        let mut run = Run::default();
+        assert!(!run.holds_merges(t));
+        assert!(run.order(OrderEvent::Due { at: t }));
+        // Due again does not restart the clock.
+        let almost = t + HOLD_MAX - Duration::from_secs(1);
+        run.order(OrderEvent::Due { at: almost });
+        assert!(run.holds_merges(almost));
+        let late = t + HOLD_MAX;
+        assert!(!run.holds_merges(late));
+        assert!(
+            !run.order(OrderEvent::Due { at: late }),
+            "merges get a turn"
+        );
+        assert!(run.order(OrderEvent::Due {
+            at: late + HOLD_MAX
+        }));
     }
 
     #[test]

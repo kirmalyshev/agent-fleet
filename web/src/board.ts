@@ -8,12 +8,14 @@ export type Finding = {kind: string; subject: string; detail: string};
 export type Board = {
   state: {
     episodes?: Record<string, {cause?: string; detail?: string; program?: {cause: string; since?: string; detail?: string}}>;
-    asks?: Record<string, {by?: string; since?: string; question: string}>;
+    asks?: Record<string, {by?: string; since?: string; task?: string | null; question: string}>;
     roles?: Record<string, {level?: string; lead?: string | null; domain?: string | null}>;
     spawns?: Record<string, {adopted?: boolean; request: {agent: string}}>;
     blockers?: Record<string, {task?: string | null; what: string}>;
     gates?: Record<string, unknown>;
     agents: Record<string, unknown>;
+    /** Agent programs the fleet did not start, keyed `<host>:<pid>`; an older hub sends none when empty. */
+    unmanaged?: Record<string, {host: string; pid: number; program: string; cwd?: string | null; since: string; started?: string | null}>;
     tasks: Record<string, Task>;
     worktrees: Record<string, {state: {host: string; repo: string; branch?: string | null}}>;
     resources: Record<string, {holder?: unknown}>;
@@ -22,11 +24,28 @@ export type Board = {
   };
   findings: Finding[];
   inbox?: Item[];
+  /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
+  given?: {coordinator: string | null; sent: Given[]};
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
   task_window?: {total: number; shipped: number};
 };
+
+/** `late`: not rung for as long as `doctor` waits before it says so. `dead`: handed back unread. */
+export type Given = {
+  id: string;
+  press: string;
+  text: string;
+  since: string;
+  state: 'sent' | 'late' | 'delivered' | 'read' | 'dead';
+  /** What came of it (#1535); absent from an older hub, null for a task it did not follow. */
+  outcome?: 'unlinked' | 'working' | 'done' | 'failed' | null;
+  agents?: Started[];
+};
+
+/** An agent started for a task sent from the board; `state` is null for one that is not up. */
+export type Started = {id: string; by: string; host: string | null; state: string | null; tasks: {id: string; title: string; state: string}[]};
 
 export const TERMINAL = ['completed', 'failed', 'canceled'];
 

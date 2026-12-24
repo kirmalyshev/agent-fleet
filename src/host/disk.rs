@@ -3,6 +3,7 @@
 //! agent's own dirs), and the disk sweep (`sweep_once` and the job it runs off the scan loop).
 
 use super::*;
+use crate::sweep::Keep;
 
 /// The expensive disk-use breakdown (`dust`, never du) is refreshed at most this often.
 pub(super) const DUST_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -390,6 +391,43 @@ pub(super) struct Sweeps {
     sent: HashSet<String>,
 }
 
+/// Whether the `/tmp` pass runs (#1477): under the floor, or with a temp dir in memory filling.
+/// `Some` is what it then passes over: the home, the checkouts, every spawn's tree, herdr's
+/// worktree dir and the fleet's own dirs.
+fn tmp_pass(
+    memory_full: bool,
+    floor_short: &[String],
+    repos: &[String],
+    spawn_trees: &HashSet<String>,
+    herdr_root: Option<&str>,
+    data_dir: &Path,
+    config_dir: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    if !memory_full && floor_short.is_empty() {
+        return None;
+    }
+    let held = repos
+        .iter()
+        .map(String::as_str)
+        .chain(spawn_trees.iter().map(String::as_str))
+        .chain(herdr_root)
+        .map(PathBuf::from);
+    let mut protected: Vec<PathBuf> = held
+        .chain(directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        .chain(crate::cache::root())
+        .chain(crate::tmpdir::base())
+        .chain(config_dir.map(Path::to_path_buf))
+        .chain([
+            data_dir.to_path_buf(),
+            crate::transcripts::scratch_root(),
+            std::env::temp_dir(),
+        ])
+        .collect();
+    protected.sort();
+    protected.dedup();
+    Some(protected)
+}
+
 /// What `run_sweep` is given: a snapshot, so the task never touches the scan's state.
 struct SweepJob {
     attr: crate::sweep::Attribution,
@@ -416,6 +454,8 @@ struct SweepJob {
     short: Vec<String>,
     /// The fleet's filesystems under `sweep::floor_line` (#577): the floor pass runs.
     floor_short: Vec<String>,
+    /// A temp dir in memory is over half full (#1477).
+    memory_full: bool,
     /// The scratch dirs of this host's retired agents: the floor pass takes them (#577).
     retired_tmp: Vec<PathBuf>,
     /// herdr's worktree dir: no tree under it is an orphan (#226).
@@ -463,7 +503,7 @@ struct SweepDone {
     asked: Vec<String>,
     answer: String,
     /// What the due sweep kept (`(path, bytes, why)`): one `sweep.kept` event each (#619).
-    kept: Vec<(String, u64, String)>,
+    kept: Vec<(String, u64, crate::sweep::Keep)>,
 }
 
 /// What a repo-clean task found, applied by the next scan.
@@ -528,6 +568,20 @@ impl Host {
         named: &BTreeMap<String, Option<String>>,
         state: &crate::state::State,
     ) {
+        // A scratch host sweeps nothing (#1559): an asked sweep is answered with why.
+        if self.cfg.scratch.is_some() {
+            let asked = crate::sweep::asked_of(state, &self.cfg.host, Utc::now(), &sw.sent);
+            for id in asked {
+                let body = Known::SweepResult(crate::event::SweepResult {
+                    host: self.cfg.host.clone(),
+                    report: "scratch host: nothing swept".into(),
+                });
+                if self.publish(self.presence(body).re(&id)).await {
+                    sw.sent.insert(id);
+                }
+            }
+            return;
+        }
         if let Some(res) = sw.job.take_finished().await {
             match res {
                 Ok(mut done) => {
@@ -540,7 +594,7 @@ impl Host {
                         if wrote.len() >= crate::sweep::KEPT_EVENTS_MAX {
                             break;
                         }
-                        let reason = crate::sweep::kept_code(&path, &why);
+                        let reason = crate::sweep::kept_code(&why);
                         let key = format!("sweep.kept {path} {reason}");
                         if sw.told.contains(&key) || wrote.contains(&key) {
                             continue;
@@ -712,7 +766,9 @@ impl Host {
         // plus one spawn's tree and build.
         let floor_short =
             crate::sweep::short_filesystems(&fleet_roots, crate::sweep::floor_line(), self.fs);
-        let disk = disk || !short.is_empty() || !floor_short.is_empty();
+        let memory_full =
+            crate::sweep::memory_full(&crate::sweep::tmp_roots(), self.fs, crate::sweep::in_memory);
+        let disk = disk || !short.is_empty() || !floor_short.is_empty() || memory_full;
         let now = Utc::now().timestamp();
         sw.schedule.prune_told(now, &self.cfg.data_dir);
         sw.told = sw.schedule.told().iter().cloned().collect();
@@ -781,8 +837,7 @@ impl Host {
                 host.run_repo_cleans(dirs, w, told).await
             });
         }
-        // SAFETY: getuid only reads the process's real user id.
-        let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
+        let scratch = crate::transcripts::scratch_root();
         let leads: BTreeMap<String, String> = gone
             .iter()
             .map(|a| {
@@ -856,6 +911,7 @@ impl Host {
             claude_configs,
             short,
             floor_short,
+            memory_full,
             retired_tmp,
             asked,
             free_before: crate::sweep::free_by_fs(&fleet_roots, self.fs),
@@ -928,6 +984,31 @@ impl Host {
             // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
             // and what they free may spare the caches below.
             let mut pads = crate::sweep::Report::default();
+            // Before them, under the floor or with `/tmp` filling memory: what ended agents
+            // left directly under it (#1477).
+            if let Some(protected) = tmp_pass(
+                job.memory_full,
+                &job.floor_short,
+                &job.repos,
+                &job.spawn_trees,
+                job.not_orphans.as_deref(),
+                &self.cfg.data_dir,
+                self.cfg.config_dir.as_deref(),
+            ) {
+                let repos: Vec<PathBuf> = job.repos.iter().map(PathBuf::from).collect();
+                // SAFETY: getuid only reads the process's real user id.
+                let uid = unsafe { libc::getuid() };
+                crate::sweep::sweep_tmp(
+                    &crate::sweep::tmp_roots(),
+                    uid,
+                    &protected,
+                    &repos,
+                    probe,
+                    crate::sweep::real_pr_head,
+                    &mut pads,
+                )
+                .await;
+            }
             match &job.claude_configs {
                 Ok(configs) => {
                     crate::sweep::sweep_scratchpads(
@@ -939,9 +1020,7 @@ impl Host {
                     )
                     .await;
                 }
-                Err(e) => pads
-                    .kept
-                    .push(("scratchpads".into(), 0, format!("unproven: {e}"))),
+                Err(e) => pads.keep("scratchpads", 0, Keep::problem(format!("unproven: {e}"))),
             }
             let mut trees = Vec::new();
             let mut made = Vec::new();
@@ -1015,11 +1094,8 @@ impl Host {
                 }
                 (Err(e), _) => {
                     eprintln!("agent-fleet host: [sweep]: {e}");
-                    trep.kept.push((
-                        "target caches".into(),
-                        0,
-                        format!("skipped, [sweep] config: {e}"),
-                    ));
+                    let why = format!("skipped, [sweep] config: {e}");
+                    trep.keep("target caches", 0, Keep::problem(why));
                 }
                 _ => {}
             }
@@ -1032,6 +1108,9 @@ impl Host {
                 &mut trep,
             )
             .await;
+            if let Some(cli) = crate::devin::cli_dir() {
+                crate::devin::sweep_versions(&cli, std::time::SystemTime::now(), &mut trep).await;
+            }
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
             // grace waited for, until the disk is back above it.
             let floor = !job.floor_short.is_empty();
@@ -1110,11 +1189,10 @@ impl Host {
                         .await;
                         remember_told(sent, &mut done, &mut run_told);
                     }
-                    Err(e) => rep.kept.push((
-                        "dead worktrees".into(),
-                        0,
-                        format!("skipped, [sweep] dead_tree_after: {e:#}"),
-                    )),
+                    Err(e) => {
+                        let why = format!("skipped, [sweep] dead_tree_after: {e:#}");
+                        rep.keep("dead worktrees", 0, Keep::problem(why));
+                    }
                 }
             }
             // Every other linked tree of a connected repo, however it was made (#1229):
@@ -1160,10 +1238,11 @@ impl Host {
                     rep.transcripts = got;
                 }
                 Ok(false) => {}
-                Err(e) => {
-                    rep.kept
-                        .push(("transcripts".into(), 0, format!("skipped, [retire]: {e}")))
-                }
+                Err(e) => rep.keep(
+                    "transcripts",
+                    0,
+                    Keep::problem(format!("skipped, [retire]: {e}")),
+                ),
             }
             // The whole report goes to sweep-last.json (an empty one clearing the last) and to
             // an ask's answer; selection shapes the one-line INFO and its asks (#456). The
@@ -1284,14 +1363,14 @@ impl Host {
                     continue;
                 }
                 Err(Idle::Owned(_) | Idle::Ready { .. }) => continue,
-                Err(Idle::Waits { until }) => format!(
+                Err(Idle::Waits { until }) => Keep::quiet(format!(
                     "{}: goes at {}",
                     crate::sweep::Phrase::NotIdle,
                     until.format("%Y-%m-%d %H:%M UTC")
-                ),
+                )),
                 Err(Idle::Keep(why)) => why,
             };
-            rep.kept.push((path, bytes, why));
+            rep.keep(path, bytes, why);
         }
     }
 
@@ -1350,9 +1429,7 @@ impl Host {
             match crate::sweep::repo_clean(dir).await {
                 Ok(Some(argv)) => crate::sweep::run_repo_clean(repo, dir, &argv, &mut rep).await,
                 Ok(None) => {}
-                Err(e) => rep
-                    .kept
-                    .push((format!("clean {repo}"), 0, format!("skipped: {e}"))),
+                Err(e) => rep.keep(format!("clean {repo}"), 0, e),
             }
         }
         if rep.empty() {
@@ -1426,7 +1503,7 @@ mod tests {
             panic!("{rep:?}");
         };
         assert_eq!(path, &new.display().to_string());
-        assert!(crate::sweep::quiet_keep(why), "{why}");
+        assert!(why.class() == crate::sweep::Class::Quiet, "{why}");
     }
 
     #[tokio::test]
@@ -1460,7 +1537,7 @@ mod tests {
         host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
             .await;
         assert!(linked.exists() && inner.exists(), "{rep:?}");
-        let why: Vec<&str> = rep.kept.iter().map(|(.., why)| why.as_str()).collect();
+        let why: Vec<&str> = rep.kept.iter().map(|(.., why)| &**why).collect();
         assert!(
             why[0].contains("connected repository's checkout"),
             "{why:?}"
@@ -1497,6 +1574,7 @@ mod tests {
             transcript_claimed: HashSet::new(),
             short: Vec::new(),
             floor_short: Vec::new(),
+            memory_full: false,
             retired_tmp: Vec::new(),
             not_orphans: None,
             spawn_trees: HashSet::new(),
@@ -1526,12 +1604,14 @@ mod tests {
         rep.kept.push((
             "/w/coordinator".into(),
             2_000_000_000,
-            "2 commits on no remote".into(),
+            Keep::work("2 commits on no remote"),
         ));
         let mut lead_full = crate::sweep::Report::default();
-        lead_full
-            .kept
-            .push(("/w/lead-owned".into(), 3_000_000_000, "down only 4m".into()));
+        lead_full.kept.push((
+            "/w/lead-owned".into(),
+            3_000_000_000,
+            Keep::quiet("down only 4m"),
+        ));
         let full = full_sweep_report(&rep, &lead_full);
         let card = crate::sweep::floor_card(&["/home: 1.2 GB free".into()], &full.kept)
             .expect("kept trees make a decision card");
@@ -1896,8 +1976,8 @@ mod tests {
         sw.job.start(async {
             SweepDone {
                 kept: vec![
-                    ("/t/a".into(), 7, "in use by pid 42".into()),
-                    ("/t/b".into(), 9, "agent:h/s/a is up in it".into()),
+                    ("/t/a".into(), 7, Keep::in_use_by(42, "")),
+                    ("/t/b".into(), 9, Keep::quiet("agent:h/s/a is up in it")),
                 ],
                 ..SweepDone::default()
             }
@@ -1935,13 +2015,13 @@ mod tests {
         let mut sw = Sweeps::load(dir.path());
         let state = crate::state::State::default();
         for why in [
-            "in use by pid 42",
-            "in use by pid 43",
-            "agent:h/s/a is up in it",
+            Keep::in_use_by(42, ""),
+            Keep::in_use_by(43, ""),
+            Keep::quiet("agent:h/s/a is up in it"),
         ] {
             sw.job.start(async move {
                 SweepDone {
-                    kept: vec![("/t/a".into(), 7, why.into())],
+                    kept: vec![("/t/a".into(), 7, why)],
                     ..SweepDone::default()
                 }
             });
@@ -1967,6 +2047,35 @@ mod tests {
             sw.told.contains("sweep.kept /t/a in_use_by_pid"),
             "remembered across a restart"
         );
+    }
+
+    #[tokio::test]
+    async fn a_scratch_host_sweeps_nothing_and_answers_an_ask_with_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::spawn::tests::host_cfg(dir.path(), "/nonexistent".into(), false);
+        cfg.scratch = Some("/tmp".into());
+        let spool = dir.path().join("spool.jsonl");
+        let client = crate::client::Client::new("http://127.0.0.1:1", "t".into(), spool);
+        let replica = crate::store::Store::open(&cfg.replica).unwrap();
+        let host = Arc::new(Host::new(cfg, client, replica));
+        let mut sw = Sweeps::load(dir.path());
+        let mut state = crate::state::State::default();
+        state.disk_sweeps.insert(
+            "ask-1".into(),
+            crate::state::DiskSweep {
+                by: "agent:h/s/a".into(),
+                since: Utc::now(),
+                host: Some("h".into()),
+                results: BTreeMap::new(),
+            },
+        );
+        for _ in 0..2 {
+            host.sweep_once(&mut sw, &BTreeMap::new(), &[], &BTreeMap::new(), &state)
+                .await;
+            assert!(!sw.job.running(), "not even when asked");
+        }
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert_eq!(spool.matches("scratch host: nothing swept").count(), 1);
     }
 
     #[tokio::test]
@@ -2282,5 +2391,32 @@ mod tests {
                 .any(|(p, _, w)| p.contains("pre-up") && w.contains("not made while it was up")),
             "{rep:?}"
         );
+    }
+
+    #[test]
+    fn the_tmp_pass_runs_under_the_floor_or_a_full_tmpfs_and_passes_over_what_is_held() {
+        let repos = ["/tmp/repo".to_string()];
+        let trees = HashSet::from(["/tmp/tree".to_string()]);
+        let pass = |memory_full: bool, floor_short: &[String]| {
+            tmp_pass(
+                memory_full,
+                floor_short,
+                &repos,
+                &trees,
+                Some("/tmp/herdr"),
+                Path::new("/tmp/data"),
+                Some(Path::new("/tmp/config")),
+            )
+        };
+        let short = ["/: 1.0 GB free".to_string()];
+        assert_eq!(pass(false, &[]), None);
+        for protected in [pass(true, &[]), pass(false, &short)] {
+            let protected = protected.unwrap();
+            for p in ["repo", "tree", "herdr", "data", "config"] {
+                assert!(protected.contains(&Path::new("/tmp").join(p)), "{p}");
+            }
+            assert!(protected.contains(&crate::transcripts::scratch_root()));
+            assert!(protected.contains(&std::env::temp_dir()));
+        }
     }
 }

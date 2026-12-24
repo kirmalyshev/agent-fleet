@@ -1,0 +1,496 @@
+//! Built files that are committed conflict whenever two PRs change their sources (#1459). When an
+//! approved PR conflicts with its base only in them, the merge rebuilds them and pushes the merge
+//! commit. The same [`merge_tree`] proves such a commit when the approval is carried over it.
+//!
+//! The base branch opts in with [`SCRIPT`]; without it a conflict refuses as before.
+
+use std::path::{Path, PathBuf};
+
+use super::{Ask, GATE_LOCK, GATE_MAX, GateTree, gh, git, grouped, reap_scratch, short};
+
+/// The base branch's script: `--list` prints the built paths, without arguments it builds them.
+const SCRIPT: &str = ".agent-fleet/rebuild.sh";
+
+const AS_FLEET: [&str; 4] = [
+    "-c",
+    "user.name=agent-fleet",
+    "-c",
+    "user.email=agent-fleet@localhost",
+];
+
+/// The tree a merge of `base_side` into `pr_side` must have: git's own answer when they merge
+/// clean; when they conflict only in built files, that answer with those files freshly built.
+/// Err says why there is none.
+pub(super) async fn merge_tree(
+    a: &Ask<'_>,
+    co: &Path,
+    base: &str,
+    pr_side: &str,
+    base_side: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<String, String> {
+    let (tree, conflicts) = git_merge_tree(co, pr_side, base_side).await?;
+    if conflicts.is_empty() {
+        return Ok(tree);
+    }
+    let conflicted = || format!("conflicts in {}", conflicts.join(", "));
+    let script = format!("refs/remotes/origin/{base}:{SCRIPT}");
+    let Ok(script) = git(co, &["show", &script]).await else {
+        return Err(conflicted());
+    };
+    let listed = grouped(
+        sh(&script, co, &["--list"]),
+        &format!("{SCRIPT} --list"),
+        a.pr,
+        say,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+    if !listed.status.success() {
+        return Err(format!("{}; {SCRIPT} --list failed", conflicted()));
+    }
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let built: Vec<&str> = listed.lines().filter(|l| !l.is_empty()).collect();
+    if !conflicts.iter().all(|c| built.contains(&c.as_str())) {
+        return Err(conflicted());
+    }
+    say(format!(
+        "#{}: {} and {} {}, all built files: building them",
+        a.pr,
+        short(pr_side),
+        short(base_side),
+        conflicted()
+    ));
+    let commit = commit(co, &tree, pr_side, base_side, "the unbuilt merge").await?;
+    let new = build(a, co, &script, &commit, &built, say).await?;
+    // The build runs the PR's code, so what it left in the index is checked, not trusted.
+    let touched = diff_names(co, &tree, &new).await?;
+    if let Some(p) = touched.iter().find(|p| !built.contains(&p.as_str())) {
+        return Err(format!("the build changed {p}, which is not a built file"));
+    }
+    let mb = git(co, &["merge-base", pr_side, base_side])
+        .await
+        .map_err(|e| format!("merge-base: {e}"))?;
+    let before = own_change(co, &mb, pr_side, &built).await?;
+    if before != own_change(co, base_side, &new, &built).await? {
+        return Err(
+            "the PR's own diff without the built files is not the same after the merge".into(),
+        );
+    }
+    Ok(new)
+}
+
+/// `git merge-tree --write-tree`: its tree and the paths that conflict.
+async fn git_merge_tree(
+    co: &Path,
+    ours: &str,
+    theirs: &str,
+) -> Result<(String, Vec<String>), String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(co)
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+        ])
+        .args([ours, theirs])
+        .stdin(std::process::Stdio::null());
+    super::scrub_git_env(&mut cmd);
+    let out = cmd
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("run git: {e}"))?;
+    // 0 is clean, 1 is conflicts; anything else is no answer.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let out = String::from_utf8(out.stdout).map_err(|_| "a path that is not UTF-8".to_string())?;
+    let mut fields = out
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_string);
+    let tree = fields.next().ok_or("merge-tree printed no tree")?;
+    Ok((tree, fields.collect()))
+}
+
+async fn commit(
+    co: &Path,
+    tree: &str,
+    p1: &str,
+    p2: &str,
+    message: &str,
+) -> Result<String, String> {
+    let mut args = AS_FLEET.to_vec();
+    args.extend(["commit-tree", tree, "-p", p1, "-p", p2, "-m", message]);
+    git(co, &args)
+        .await
+        .map_err(|e| format!("git commit-tree: {e}"))
+}
+
+/// The base's script, run with `sh`, so no file of the merge is what starts.
+fn sh(script: &str, cwd: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", script, SCRIPT]).args(args).current_dir(cwd);
+    super::scrub_git_env(&mut cmd);
+    cmd
+}
+
+/// Builds in a scratch worktree of `commit`, like a gate: under the gate's lock, in its own
+/// process group, and named so the next run removes it if this one dies. Ok is the built tree.
+async fn build(
+    a: &Ask<'_>,
+    co: &Path,
+    script: &str,
+    commit: &str,
+    built: &[&str],
+    say: &(dyn Fn(String) + Sync),
+) -> Result<String, String> {
+    let co = co
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", co.display()))?;
+    let common = git(
+        &co,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    let lock = PathBuf::from(common).join(GATE_LOCK);
+    let _held = crate::retire::lock_file(&lock, GATE_MAX, "another merge gate")
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    reap_scratch(&co).await.map_err(|e| format!("{e:#}"))?;
+    let path = co.parent().unwrap_or_else(|| Path::new("/")).join(format!(
+        "merge-gate.base.{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ));
+    let name = path.display().to_string();
+    let added = git(&co, &["worktree", "add", "--detach", &name, commit]).await;
+    let out = match added {
+        Ok(_) => build_in(a, &path, script, built, say).await,
+        Err(e) => Err(format!("git worktree add: {e}")),
+    };
+    match (out, GateTree::Scratch(path).cleanup(&co).await) {
+        (out, Ok(())) => out,
+        (Ok(_), Err(c)) => Err(format!("build worktree cleanup: {c}")),
+        (Err(e), Err(c)) => Err(format!("{e}; build worktree cleanup: {c}")),
+    }
+}
+
+async fn build_in(
+    a: &Ask<'_>,
+    tree: &Path,
+    script: &str,
+    built: &[&str],
+    say: &(dyn Fn(String) + Sync),
+) -> Result<String, String> {
+    // Removed first: a file the build does not write must not keep its conflict markers.
+    let mut had = Vec::new();
+    for p in built {
+        match std::fs::remove_file(tree.join(p)) {
+            Ok(()) => had.push(*p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove {p}: {e}")),
+        }
+    }
+    let out = grouped(sh(script, tree, &[]), SCRIPT, a.pr, say)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if !out.status.success() {
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        say(crate::spawn::tail(said.trim()));
+        return Err(format!("the build failed ({})", out.status));
+    }
+    if let Some(p) = had.iter().find(|p| !tree.join(p).is_file()) {
+        return Err(format!("the build did not write {p}"));
+    }
+    for p in built.iter().filter(|p| tree.join(p).is_file()) {
+        git(tree, &["add", "-f", "--", &format!(":(literal){p}")]).await?;
+    }
+    let other = git(tree, &["diff", "--name-only"]).await?;
+    let new = git(tree, &["ls-files", "--others", "--exclude-standard"]).await?;
+    if !other.is_empty() || !new.is_empty() {
+        return Err(format!(
+            "the build also wrote files {SCRIPT} --list does not name: {other} {new}"
+        ));
+    }
+    git(tree, &["write-tree"]).await
+}
+
+async fn diff_names(co: &Path, from: &str, to: &str) -> Result<Vec<String>, String> {
+    let out = git(co, &["diff", "--no-renames", "--name-only", "-z", from, to]).await?;
+    Ok(out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The changed lines of `from..to` outside the built files, without the line numbers and blob
+/// ids a base that moved changes on its own.
+async fn own_change(co: &Path, from: &str, to: &str, built: &[&str]) -> Result<String, String> {
+    let skip: Vec<String> = built
+        .iter()
+        .map(|p| format!(":(exclude,literal){p}"))
+        .collect();
+    let mut args = vec![
+        "diff",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--full-index",
+        "-U0",
+        from,
+        to,
+        "--",
+        ".",
+    ];
+    args.extend(skip.iter().map(String::as_str));
+    let out = git(co, &args).await?;
+    let lines = out.lines().filter(|l| !l.starts_with("@@ "));
+    // A binary file has no changed lines: its blob ids are what it has, so they stay.
+    let binary = out.lines().any(|l| l.starts_with("Binary files "));
+    Ok(lines
+        .filter(|l| binary || !l.starts_with("index "))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Merges `origin/<base>` into the PR's conflicting `head` and pushes that merge to the PR's
+/// branch: a plain push, so a branch that moved refuses it. Ok is the new head.
+pub(super) async fn push(
+    a: &Ask<'_>,
+    base: &str,
+    head: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<String, String> {
+    let n = a.pr.to_string();
+    let out = gh(
+        a.gh,
+        &[
+            "pr",
+            "view",
+            &n,
+            "-R",
+            a.repo,
+            "--json",
+            "headRefName,isCrossRepository",
+        ],
+        &[],
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&out).map_err(|e| format!("gh pr view: bad JSON: {e}"))?;
+    let branch = match v["headRefName"].as_str() {
+        Some(b) if !b.is_empty() && b != base => format!("refs/heads/{b}"),
+        _ => return Err("the PR names no branch of its own".into()),
+    };
+    if v["isCrossRepository"].as_bool() != Some(false) {
+        return Err("the PR's branch is in another repository".into());
+    }
+    let co = (a.checkout)().map_err(|e| format!("no checkout to rebuild in: {e:#}"))?;
+    let remote = format!("refs/remotes/origin/{base}");
+    let fetch = format!("+refs/heads/{base}:{remote}");
+    let pull = format!("pull/{n}/head");
+    let args = ["fetch", "-q", "origin", &fetch, &pull];
+    crate::update::retry_fetch(|| git(&co, &args))
+        .await
+        .map_err(|e| format!("git fetch in {}: {e}", co.display()))?;
+    let tip = git(&co, &["rev-parse", &remote]).await?;
+    let tree = merge_tree(a, &co, base, head, &tip, say).await?;
+    let message = format!("Merge branch '{base}' and rebuild the built files");
+    let new = commit(&co, &tree, head, &tip, &message).await?;
+    // A branch rewound while the build ran would still take a plain push.
+    let at = git(&co, &["ls-remote", "origin", &branch]).await?;
+    if at.split_whitespace().next() != Some(head) {
+        return Err(format!("head moved while building (approved {head})"));
+    }
+    git(&co, &["push", "-q", "origin", &format!("{new}:{branch}")])
+        .await
+        .map_err(|e| format!("git push: {e}"))?;
+    say(format!(
+        "#{n}: pushed {new}: {} merged into {} with the built files rebuilt",
+        short(&tip),
+        short(head)
+    ));
+    Ok(new)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::super::tests::{Fake, verdict_state};
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    }
+
+    fn commit(co: &Path, file: &str, body: &str) -> String {
+        std::fs::write(co.join(file), body).unwrap();
+        sh(co, &["add", "-A"]);
+        sh(co, &["commit", "-q", "-m", file]);
+        sh(co, &["rev-parse", "HEAD"])
+    }
+
+    /// `page` is `src` on one line, so two changes of `src` always conflict in it.
+    const PAGE: &str = "tr '\\n' ' ' < src > page";
+
+    /// A PR (branch `feat`, approved at the returned sha) that conflicts with `main`. `build` is
+    /// the base script's build; `theirs` is what `main` did to `src`.
+    fn conflicting(build: &str, theirs: &str) -> (Fake, PathBuf, String) {
+        let f = Fake::new();
+        let dir = f.dir.path().to_path_buf();
+        let co = dir.join("checkout");
+        sh(&dir, &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir(&co).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        std::fs::create_dir(co.join(".agent-fleet")).unwrap();
+        std::fs::write(
+            co.join(super::SCRIPT),
+            format!("[ \"$1\" = --list ] && {{ echo page; exit; }}\n{build}\n"),
+        )
+        .unwrap();
+        std::fs::write(co.join("page"), "a b c d e f g ").unwrap();
+        commit(&co, "src", "a\nb\nc\nd\ne\nf\ng\n");
+        sh(&co, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(co.join("page"), "a b c d e f G ").unwrap();
+        let x = commit(&co, "src", "a\nb\nc\nd\ne\nf\nG\n");
+        sh(
+            &co,
+            &["push", "-q", "origin", "feat", "feat:refs/pull/7/head"],
+        );
+        sh(&co, &["checkout", "-q", "main"]);
+        std::fs::write(co.join("page"), theirs.replace('\n', " ")).unwrap();
+        commit(&co, "src", theirs);
+        sh(&co, &["push", "-q", "origin", "main"]);
+
+        // GitHub's two answers about the branch, in front of the usual fake.
+        std::fs::rename(dir.join("gh"), dir.join("gh.base")).unwrap();
+        let d = dir.display();
+        crate::write_script(
+            &dir.join("gh"),
+            &format!(
+                r#"#!/bin/sh
+d={d}
+head=$(git --git-dir $d/origin rev-parse refs/heads/feat)
+echo $head > $d/head
+case "$*" in
+  *headRefName,isCrossRepository) echo '{{"headRefName":"feat","isCrossRepository":false}}' ;;
+  *--json\ state,*)
+    out=$($d/gh.base "$@")
+    [ $head = {x} ] && out=$(echo "$out" | sed 's/"MERGEABLE"/"CONFLICTING"/')
+    echo "$out" ;;
+  *) exec $d/gh.base "$@" ;;
+esac
+"#
+            ),
+        );
+        f.put("head", &x);
+        (f, co, x)
+    }
+
+    const THEIRS: &str = "A\nb\nc\nd\ne\nf\ng\n";
+
+    async fn merge(f: &Fake, sha: &str, approved: &str) -> (anyhow::Result<String>, Vec<String>) {
+        let state = verdict_state(approved);
+        let (r, said) = f.run_review(sha, None, None, Some(&state)).await;
+        (r.map(|m| m.head), said)
+    }
+
+    fn feat(co: &Path) -> String {
+        sh(co, &["ls-remote", "origin", "refs/heads/feat"])[..40].to_string()
+    }
+
+    #[tokio::test]
+    async fn a_conflict_in_built_files_only_is_rebuilt_pushed_and_merged() {
+        let (f, co, x) = conflicting(PAGE, THEIRS);
+        let (r, said) = merge(&f, &x, &x).await;
+        let new = r.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!(feat(&co), new);
+        assert_eq!(sh(&co, &["rev-parse", &format!("{new}^1")]), x);
+        assert_eq!(
+            sh(&co, &["rev-parse", &format!("{new}^2")]),
+            sh(&co, &["rev-parse", "main"])
+        );
+        assert_eq!(sh(&co, &["show", &format!("{new}:page")]), "A b c d e f G");
+        assert!(f.calls().contains(&format!("--match-head-commit {new}")));
+        let trees = sh(&co, &["worktree", "list"]);
+        assert_eq!(trees.lines().count(), 1, "{trees}");
+
+        // A later run, at the pushed head, proves the same merge again by building it.
+        std::fs::remove_file(f.dir.path().join("merged")).unwrap();
+        let (r, said) = merge(&f, &new, &x).await;
+        assert!(r.is_ok(), "{r:?} {said:?}");
+
+        // A built file that is not the fresh build does not carry.
+        std::fs::remove_file(f.dir.path().join("merged")).unwrap();
+        sh(&co, &["fetch", "-q", "origin", "feat"]);
+        sh(&co, &["checkout", "-q", "--detach", &new]);
+        std::fs::write(co.join("page"), "by hand").unwrap();
+        sh(&co, &["commit", "-q", "-a", "--amend", "--no-edit"]);
+        let edited = sh(&co, &["rev-parse", "HEAD"]);
+        sh(&co, &["push", "-q", "-f", "origin", "HEAD:refs/heads/feat"]);
+        let (r, _) = merge(&f, &edited, &x).await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("not the clean auto-merge"),);
+    }
+
+    #[tokio::test]
+    async fn any_other_conflict_or_a_build_that_proves_nothing_pushes_nothing() {
+        let other = "echo x > src; tr '\\n' ' ' < src > page";
+        for (build, theirs, why) in [
+            (PAGE, "a\nb\nc\nd\ne\nf\nZ\n", "conflicts in page, src"),
+            ("exit 3", THEIRS, "the build failed"),
+            ("true", THEIRS, "the build did not write page"),
+            (other, THEIRS, "the build also wrote files"),
+            (
+                "echo x > src; git add src; echo p > page",
+                THEIRS,
+                "is not a built file",
+            ),
+        ] {
+            let (f, co, x) = conflicting(build, theirs);
+            let (r, said) = merge(&f, &x, &x).await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.starts_with("#7 CONFLICTS with main: "), "{e}");
+            assert!(e.contains(why), "{why}: {e} {said:?}");
+            assert!(!e.contains('\n'), "{e}");
+            assert_eq!(feat(&co), x, "{why}");
+            assert!(!f.calls().contains("pr merge"));
+            assert_eq!(sh(&co, &["worktree", "list"]).lines().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_branch_that_moves_during_the_build_is_not_pushed_over() {
+        // The build rewinds the branch: a plain push alone would fast-forward it back.
+        let build = format!("{PAGE}; git push -q -f origin main~1:refs/heads/feat");
+        let (f, co, x) = conflicting(&build, THEIRS);
+        let base = sh(&co, &["rev-parse", "main~1"]);
+        let (r, said) = merge(&f, &x, &x).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("head moved while building"), "{e} {said:?}");
+        assert_eq!(feat(&co), base);
+    }
+}

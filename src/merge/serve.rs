@@ -7,9 +7,10 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use super::{
-    Ask, Config, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config, merged_line,
-    pr_view, run, terminal_done,
+    Ask, Config, Detach, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config,
+    merged_line, pr_view, run_detaching, terminal_done,
 };
+use super::{UpdateFirst, merge_work};
 use crate::event::Envelope;
 
 /// The `merge.requested` ids this host should act on, each once: (to run, to answer
@@ -211,6 +212,19 @@ async fn answer(host: &crate::host::Host, id: &str, ok: bool, text: String) {
     }
 }
 
+/// A request whose gate job was started is followed, however old it is: the job has its result.
+fn followed(
+    data_dir: &std::path::Path,
+    mut todo: Vec<String>,
+    expired: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let (adopted, expired): (Vec<_>, Vec<_>) = expired
+        .into_iter()
+        .partition(|id| crate::job::has(data_dir, id));
+    todo.extend(adopted);
+    (todo, expired)
+}
+
 /// The host's side: each merge asked of this host runs in its own task (a gate takes minutes,
 /// the spawn loop must not wait on it) and is answered with `merge.result`, plus `merge.done`.
 // ponytail: two host agents on one host (two herdr sessions) both run it; the second finds the
@@ -230,6 +244,7 @@ pub fn serve(
         }
     }
     let (todo, expired) = due(&view.state, &host.cfg.host, seen, chrono::Utc::now());
+    let (todo, expired) = followed(&host.cfg.data_dir, todo, expired);
     for id in expired {
         let Some(m) = view.state.merges.get(&id).cloned() else {
             continue;
@@ -295,7 +310,8 @@ pub fn serve(
             let r = &m.request;
             // A self-update drain waits for this: a restart mid-gate would kill it half done.
             // Draining: the restarted host runs it (or answers it expired).
-            let Some(_busy) = host.busy_guard(format!("merge of {}#{}", r.repo, r.pr)) else {
+            let work = || merge_work(&r.repo, r.pr);
+            let Some(mut busy) = host.busy_guard(work()) else {
                 return;
             };
             let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
@@ -338,7 +354,31 @@ pub fn serve(
                 checkout: &co,
                 tick: Duration::from_secs(1),
             };
-            let out = run(&ask, &|l| said.lock().unwrap().push(l)).await;
+            let detach = Detach {
+                host: &host,
+                request: &id,
+            };
+            let out = loop {
+                let say = |l| said.lock().unwrap().push(l);
+                let out = run_detaching(&ask, Some(&detach), &say).await;
+                match out {
+                    // A due update goes before this gate (#1468): wait with no guard, so
+                    // nothing waits for a merge that is not running.
+                    Err(e) => match e.downcast::<UpdateFirst>() {
+                        Ok(first) => {
+                            eprintln!("agent-fleet host: {}: {first}", work());
+                            drop(busy);
+                            first.wait().await;
+                            match host.busy_guard(work()) {
+                                Some(again) => busy = again,
+                                None => return,
+                            }
+                        }
+                        Err(e) => break Err(e),
+                    },
+                    out => break out,
+                }
+            };
             let mut text = said.into_inner().unwrap();
             let ok = match out {
                 // A check of a repeated run fails while the first run's merge is queued.
@@ -388,6 +428,7 @@ pub fn serve(
             let text = crate::spawn::tail(&text.join("\n"));
             eprintln!("agent-fleet host: merge of {}#{}: {text}", r.repo, r.pr);
             answer(&host, &id, ok, text).await;
+            drop(busy);
         });
     }
 }
@@ -432,6 +473,19 @@ mod tests {
     }
 
     #[test]
+    fn an_old_request_with_a_job_is_followed_not_expired() {
+        let data = tempfile::tempdir().unwrap();
+        let job = data.path().join("jobs/o_r-7-abc-main");
+        std::fs::create_dir_all(&job).unwrap();
+        let spec = serde_json::json!({ "request": "old", "checkout": "/x", "repo": "o/r",
+            "pr": 7, "base": "main", "gate": "g", "head": "abc" });
+        std::fs::write(job.join("spec.json"), spec.to_string()).unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (todo, expired) = followed(data.path(), ids(&["new"]), ids(&["old", "gone"]));
+        assert_eq!((todo, expired), (ids(&["new", "old"]), ids(&["gone"])));
+    }
+
+    #[test]
     fn a_host_runs_only_its_own_fresh_unanswered_merges_once() {
         use crate::event::{MergeRequested, MergeResult};
         use crate::state::{Merge, State};
@@ -461,6 +515,7 @@ mod tests {
                         ok: true,
                         text: String::new(),
                     }),
+                    run: Default::default(),
                     since: now - chrono::Duration::minutes(age_min),
                 },
             );
@@ -512,6 +567,7 @@ mod tests {
                         ok,
                         text: String::new(),
                     }),
+                    run: Default::default(),
                     since: Utc::now(),
                 },
             );

@@ -7,14 +7,17 @@
 //! person looks first. Everything that must survive a host restart is in the log.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
+
+use anyhow::Context as _;
 
 use chrono::{DateTime, Duration, Utc};
 
 use crate::event::{
     COORDINATOR, DeclaredLead, Envelope, Known, LeadDeclared, LeadStopped, Level, MsgSent,
 };
-use crate::fleet_config::LeadDecl;
+use crate::fleet_config::{FleetConfig, LeadDecl};
 use crate::host::{Host, PublishOutcome};
 use crate::state::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE, State};
 
@@ -394,6 +397,17 @@ fn expand(p: &str) -> std::path::PathBuf {
     }
 }
 
+/// The machine's fleet.toml in `dir`, when it declares a lead: else `None`, whatever else the
+/// file leaves out (one that only sets `mux` is no project config, #1456). `Err`: the file
+/// cannot be read, or declares leads and does not parse.
+fn leads_config(dir: &Path) -> anyhow::Result<Option<FleetConfig>> {
+    if crate::setup::leads(dir)?.is_empty() {
+        return Ok(None);
+    }
+    let src = std::fs::read_to_string(dir.join("fleet.toml")).context("read fleet.toml")?;
+    FleetConfig::parse(&src).map(Some)
+}
+
 /// The host's pass: read the machine's fleet.toml, then declare, start, stop and tell as
 /// `plan` says. A missing fleet.toml names no leads.
 pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
@@ -405,17 +419,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     let Some(dir) = host.cfg.config_dir.as_deref() else {
         return;
     };
-    let cfg = match std::fs::read_to_string(dir.join("fleet.toml")) {
-        Ok(src) => match crate::fleet_config::FleetConfig::parse(&src) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!("agent-fleet host: leads: fleet.toml: {e:#}");
-                return;
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    let cfg = match leads_config(dir) {
+        Ok(c) => c,
         Err(e) => {
-            eprintln!("agent-fleet host: leads: read fleet.toml: {e}");
+            eprintln!("agent-fleet host: leads: {e:#}");
             return;
         }
     };

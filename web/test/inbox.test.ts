@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {currentIndex, deurl, inboxItems, inboxOrder, linkify, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, webUrl, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, webUrl, revealed, splitCommands, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -102,7 +102,7 @@ test('no answer right after the focus moved on, nor from a held key', () => {
 });
 
 test('only http(s) becomes a link, and a labelled line reads as one', () => {
-  assert.deepEqual(linkify('see https://example.com/a(b). now'), [{text: 'see '}, {text: 'https://example.com/a(b)', url: 'https://example.com/a(b)'}, {text: '. now'}]);
+  assert.deepEqual(linkify('see https://example.com/a(b). now'), [{text: 'see '}, {text: 'example.com/a(b)', url: 'https://example.com/a(b)'}, {text: '. now'}]);
   assert.deepEqual(linkify('Preview: https://example.com/x'), [{text: 'Open preview', url: 'https://example.com/x'}]);
   assert.deepEqual(linkify('javascript:alert(1) data:text/html,x'), [{text: 'javascript:alert(1) data:text/html,x'}]);
   assert.ok(!webUrl('javascript:alert(1)') && !webUrl('data:x') && webUrl('HTTPS://example.com'));
@@ -121,4 +121,111 @@ test('context keeps its paragraphs and lines', () => {
 test('a pull request reads as owner/repo#n', () => {
   assert.equal(refLabel('https://github.com/acme/site/pull/88'), 'acme/site#88');
   assert.equal(refLabel('https://example.com/x'), 'example.com');
+});
+
+test('a short question is its own heading; a long one takes its task title, else an id', () => {
+  const tasks = {'task:p/1': {title: 'Pick a plan'}};
+  const long = `${'The facts of the matter. '.repeat(10)}Ship it?`;
+  assert.ok(isShort('Ship it? The canary is green.'));
+  for (const not of ['One. Two. Ship it?', 'x'.repeat(161), 'Ship it?\nNow?']) assert.ok(!isShort(not), not);
+  assert.equal(headingOf('A1', {question: 'Ship it?', task: 'task:p/1'}, tasks), 'Ship it?');
+  assert.equal(headingOf('A1', {question: long, task: 'task:p/1'}, tasks), 'Pick a plan');
+  assert.equal(headingOf('A1', {question: long, task: 'task:p/2'}, tasks), 'p/2');
+  assert.equal(headingOf('A1', {question: long}, tasks), 'A1');
+});
+
+test('a list written in one line gets a line for each item and for Options:', () => {
+  assert.equal(breakLists('Two ways: (1) keep it (2) drop it. Options: A) keep B) drop'), 'Two ways:\n(1) keep it\n(2) drop it.\nOptions:\nA) keep\nB) drop');
+  assert.equal(breakLists('Варианты: А) да Б) нет'), 'Варианты:\nА) да\nБ) нет');
+  assert.equal(breakLists('A) yes (see A) B) no'), 'A) yes (see A)\nB) no');
+  assert.equal(breakLists('Already:\n(1) one\n(2) two'), 'Already:\n(1) one\n(2) two');
+});
+
+test('a mark that is no list stays in its line', () => {
+  for (const text of [
+    'Call f(1) then f(2) on it',
+    'Keep it (see A) or move it (see B) later',
+    'Only step (1) is done',
+    'Both (1) and (2) are fine',
+    'Both (1), (2) look alike',
+    'The plan B) is odd',
+  ]) assert.equal(breakLists(text), text);
+});
+
+test('the last sentence that asks stands apart', () => {
+  assert.deepEqual(layout('The build is red. The fix is small, e.g. One line. Implement B?'), {body: [['The build is red. The fix is small, e.g. One line.']], asks: 'Implement B?'});
+  assert.deepEqual(layout('First.\n\nSecond line\nShip it?'), {body: [['First.'], ['Second line']], asks: 'Ship it?'});
+  assert.equal(layout('Nothing is asked here. It only tells.').asks, null);
+  assert.equal(layout('One very long question with no sentence before it?').asks, null);
+  assert.equal(layout('Which one: A) this one B) or that one?').asks, null);
+});
+
+test("a gone asker's question goes last unless it blocks work", () => {
+  const item = (id: string, more: Partial<Item> = {}): Item => ({id, ask: {by: 'a', question: 'q', since: '2026-01-01T00:00:00Z'}, ...more});
+  const {now, later, gone} = inboxOrder([item('up'), item('gone', {gone: {to: 'x'}}), item('stuck', {gone: {}, blocks: true})]);
+  assert.deepEqual([now.map(i => i.id), later, gone.map(i => i.id)], [['stuck', 'up'], [], ['gone']]);
+});
+
+test('a list gets a gap before it, and the advice after its last item one of its own', () => {
+  assert.deepEqual(layout('Two ways. Options: A) keep B) drop. I recommend B: it is small. Implement B?'), {
+    body: [['Two ways.'], ['Options:', 'A) keep', 'B) drop.'], ['I recommend B: it is small.']],
+    asks: 'Implement B?',
+  });
+  assert.deepEqual(listItem('(2) drop it'), {mark: '(2)', text: 'drop it'});
+  assert.equal(listItem('Options:'), null);
+});
+
+test('an address reads short; a repository is named when a card names more than one (#1498)', () => {
+  const pull = 'https://github.com/acme/site/pull/88';
+  assert.equal(shortUrl(pull), '#88');
+  assert.equal(shortUrl(`${pull}/files#diff-1`, true), 'acme/site#88');
+  assert.equal(shortUrl('https://example.com/docs/setup/?q=1'), 'example.com/docs/setup');
+  assert.equal(shortUrl('https://example.com/acme/site/actions/runs/123456789/job/42'), 'example.com/…/42');
+  assert.equal(shortUrl(`https://example.com/${'a'.repeat(60)}`), `example.com/${'a'.repeat(23)}…`);
+  // Only GitHub's own address is a number: another host, or one hidden behind a user name, shows.
+  assert.equal(shortUrl('https://git.example.com/acme/site/pull/8'), 'git.example.com/acme/site/pull/8');
+  assert.equal(shortUrl('https://github.com@example.com/a/b/pull/8'), 'example.com/a/b/pull/8');
+  assert.equal(shortUrl('https://['), 'https://[');
+  assert.equal(shortText(`Ship ${pull}, or wait?`), 'Ship #88, or wait?');
+
+  assert.ok(!namesManyRepos([pull, 'and Acme/Site#90', null, 'docs/GUIDE.md and https://example.com/a/b#3']));
+  assert.ok(namesManyRepos([pull, 'see acme/api#3']));
+  assert.ok(namesManyRepos([`(${pull}).`, 'https://github.com/acme/api/issues/3']));
+});
+
+test('owner/repo#n becomes a link; a path or an anchor does not (#1498)', () => {
+  assert.deepEqual(linkify('- (acme/site#101): done'), [
+    {text: '- ('},
+    {text: 'acme/site#101', url: 'https://github.com/acme/site/issues/101'},
+    {text: '): done'},
+  ]);
+  for (const not of ['src/a/b#1', './a/b#1', 'a/b#1x', 'task:a/1', '#12']) assert.deepEqual(linkify(not), [{text: not}], not);
+  assert.deepEqual(linksIn('a/b#1 and https://example.com/x\na/b#1').map(l => l.text), ['a/b#1', 'example.com/x']);
+});
+
+test('a dash list keeps its items; no advice is split out of one (#1498)', () => {
+  assert.deepEqual(listItem('- ship it'), {mark: '-', text: 'ship it'});
+  assert.equal(listItem('-5 degrees'), null);
+  const text = 'Two are ready:\n- one\n- two. I recommend both.\n- Ship them?';
+  assert.deepEqual(layout(text), {body: [text.split('\n')], asks: null});
+});
+
+test('an address the cut leaves unreadable stays as text and breaks nothing (#1498)', () => {
+  for (const text of ['http://[::1]', 'see https://[fe80::1].', 'https://[']) {
+    assert.ok(!namesManyRepos([text]), text);
+    assert.doesNotThrow(() => [linkify(text), shortText(text), linksIn(text)], text);
+  }
+});
+
+test('the `$ ` lines of a context are its commands, and what a reader cannot see is written out (#1641)', () => {
+  assert.deepEqual(splitCommands("Facts.\n\n$ laptop: git commit -m 'a: b'\r\n$ echo a: b\n$5 a seat\n $ ls\n$ "), {
+    words: 'Facts.\n\n$5 a seat\n $ ls\n$ ',
+    commands: [{machine: 'laptop', command: "git commit -m 'a: b'"}, {machine: undefined, command: 'echo a: b'}],
+  });
+  assert.equal(revealed('ls -a é я'), 'ls -a é я');
+  // The characters `ask` refuses (`is_hidden_char` in `src/state/asks.rs`).
+  for (const hidden of ['\t', '\r', '\u001b', '\u00a0', '\u200b', '\u202e', '\u2028', '\u2066', '\u2800', '\ufe0f', '\ufeff', '\u{e0041}']) {
+    assert.match(revealed(`a${hidden}b`), /^a⟨U\+[0-9A-F]{4,}⟩b$/, hidden.codePointAt(0)!.toString(16));
+  }
+  assert.equal(shortText('see `curl https://example.com/a/b`'), 'see `curl https://example.com/a/b`');
 });

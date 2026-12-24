@@ -4,6 +4,7 @@
 //! of a retired agent's extra trees.
 
 use super::*;
+use crate::sweep::Keep;
 
 /// Whether `w`, canonicalized, is canonical tree `real_t` or inside it. Removing the tree removes either.
 fn inside_tree(w: &str, real_t: &str) -> bool {
@@ -20,11 +21,7 @@ fn claims_on(state: &State, host: &str, t: &str, marked: Option<&str>) -> Vec<(S
         .iter()
         .filter(|(_, s)| s.result().is_none() && s.request.host == host)
         .filter(|(_, s)| {
-            s.request
-                .worktree
-                .as_deref()
-                .is_some_and(|w| inside_tree(w, &real_t))
-                || marked == Some(s.request.agent.as_str())
+            s.trees().any(|w| inside_tree(w, &real_t)) || marked == Some(s.request.agent.as_str())
         })
         .map(|(id, s)| (id.clone(), s.request.agent.clone()))
         .collect()
@@ -99,15 +96,7 @@ fn came_alive(
             .spawns
             .values()
             .filter(|s| s.request.host == host)
-            .filter(|s| {
-                [
-                    s.request.worktree.as_deref(),
-                    s.result().and_then(|r| r.worktree.as_deref()),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|w| inside_tree(w, &real_t))
-            })
+            .filter(|s| s.trees().any(|w| inside_tree(w, &real_t)))
             .any(|s| up(&s.request.agent) || live_claim(state, &s.request.agent, now))
 }
 
@@ -196,53 +185,30 @@ pub(super) fn spawn_claims(
 ) -> (HashMap<String, Vec<String>>, HashSet<String>) {
     let mut owners: HashMap<String, Vec<String>> = HashMap::new();
     let mut claimed: HashSet<String> = HashSet::new();
-    for s in state.spawns.values() {
-        if s.request.host != host {
-            continue; // another host's spawn claims trees on its own machine
-        }
-        match s.result() {
+    // The agents of the spawns that hold a tree. A fresh spawn's tree is not in its request:
+    // the marker it leaves there names the agent before the answer lands.
+    let mut pending: HashSet<&str> = HashSet::new();
+    // Another host's spawn claims trees on its own machine.
+    for s in state.spawns.values().filter(|s| s.request.host == host) {
+        let agent = s.request.agent.as_str();
+        let up = up.contains(agent);
+        // An adopted agent's tree is a person's (#1382): the fleet did not make it, so once
+        // the agent is gone the record proves nothing about what runs there.
+        let landed = s.landed().filter(|_| !s.adopted || up).map(scan::real);
+        // Unanswered, or answered while its agent still boots: claimed, never a grave. A failed
+        // spawn keeps no claim: its tree's uncommitted work is for a retire's --decide, not for
+        // holding the ground hostage.
+        let waits = s.result().is_none();
+        if s.stands() && (waits || !up) && live_claim(state, agent, now) {
+            pending.insert(agent);
             // Unanswered: a handoff's request names the tree it lands in.
-            None => {
-                if let Some(w) = s.request.worktree.as_deref()
-                    && live_claim(state, &s.request.agent, now)
-                {
-                    claimed.insert(crate::scan::real(w));
-                }
-            }
-            Some(r) if r.ok => {
-                if let Some(w) = r.worktree.as_deref() {
-                    owners
-                        .entry(crate::scan::real(w))
-                        .or_default()
-                        .push(s.request.agent.clone());
-                    // The result landed but the agent is not up yet — a tree its agent
-                    // is still booting into is claimed, never a grave.
-                    if !up.contains(&s.request.agent) && live_claim(state, &s.request.agent, now) {
-                        claimed.insert(crate::scan::real(w));
-                    }
-                }
-            }
-            // A failed spawn keeps no claim — its tree's uncommitted work is for a
-            // retire's --decide, not for holding the ground hostage.
-            Some(_) => {}
+            let asked = s.request.worktree.as_deref().map(scan::real);
+            claimed.extend(if waits { asked } else { landed.clone() });
+        }
+        if let Some(w) = landed {
+            owners.entry(w).or_default().push(agent.to_string());
         }
     }
-    // A fresh spawn's worktree is not in its request — the spawn marks the tree before
-    // the answer lands and the marker names the agent, so a marked tree a landing spawn
-    // owns is claimed the same: unanswered, or answered while the agent is not up.
-    let pending: HashSet<&str> = state
-        .spawns
-        .values()
-        .filter(|s| {
-            s.request.host == host
-                && match s.result() {
-                    None => true,
-                    Some(r) => r.ok && !up.contains(&s.request.agent),
-                }
-                && live_claim(state, &s.request.agent, now)
-        })
-        .map(|s| s.request.agent.as_str())
-        .collect();
     if !pending.is_empty() {
         for (path, linked) in all {
             if *linked
@@ -256,6 +222,28 @@ pub(super) fn spawn_claims(
     (owners, claimed)
 }
 
+/// The trees a sweep may remove by `host`'s spawn records: each with whether the fleet made it,
+/// and the agents whose death must be proved, one still in flight too. Narrower than
+/// `tree::owners`: an in-place spawn's checkout is a person's, and a failed answer's tree is
+/// left to its marker.
+fn spawned_trees(state: &State, host: &str) -> BTreeMap<String, (bool, Vec<String>)> {
+    let mut trees: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+    for s in state.spawns.values() {
+        if s.request.host != host || s.request.in_place {
+            continue;
+        }
+        for w in s.request.worktree.as_deref().into_iter().chain(s.landed()) {
+            let (made, agents) = trees.entry(scan::real(w)).or_default();
+            // `retire_target`'s rule: only a spawn that pinned no path made the tree.
+            *made |= s.fleet_made().is_some();
+            if !agents.contains(&s.request.agent) {
+                agents.push(s.request.agent.clone());
+            }
+        }
+    }
+    trees
+}
+
 /// The ownership state of each tree the fleet's spawn records or markers name on `host`: what
 /// `retire_dead` reads (`tree_of`, then `owned`), so the kill scan cannot disagree with it.
 pub(super) fn ground_trees(
@@ -264,30 +252,11 @@ pub(super) fn ground_trees(
     all: &[(String, bool)],
     now: DateTime<Utc>,
 ) -> HashMap<String, crate::tree::Tree> {
-    let mut agents: HashMap<String, Vec<String>> = HashMap::new();
-    let mut add = |path: String, agent: &str| {
-        let e = agents.entry(path).or_default();
-        if !e.iter().any(|a| a == agent) {
-            e.push(agent.to_string());
-        }
-    };
-    for s in state.spawns.values().filter(|s| s.request.host == host) {
-        for w in [
-            s.request.worktree.as_deref(),
-            s.result().and_then(|r| r.worktree.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            add(scan::real(w), &s.request.agent);
-        }
-    }
-    for (path, linked) in all {
-        if *linked && let Some(a) = scan::marked_agent(path) {
-            add(path.clone(), &a);
-        }
-    }
-    agents
+    let marks = all
+        .iter()
+        .filter(|(_, linked)| *linked)
+        .filter_map(|(path, _)| Some((path.clone(), scan::marked_agent(path)?)));
+    crate::tree::owners(state, host, &scan::real, marks)
         .into_iter()
         .map(|(path, os)| {
             let t = crate::tree::owned(state, host, &path, crate::tree::tree_of(state, &os, now));
@@ -722,6 +691,23 @@ impl Host {
                     false
                 }
             };
+            if done {
+                match host.view() {
+                    Ok(v) => {
+                        let note = crate::retire::delete_held_scratch(
+                            &v.state,
+                            &host.cfg.host,
+                            &agent,
+                            &wt,
+                        )
+                        .await;
+                        if let Some(note) = note {
+                            eprintln!("agent-fleet host: retire {wt}: {note}");
+                        }
+                    }
+                    Err(_) => crate::tmpdir::retired_tree(&agent, &wt),
+                }
+            }
             host.end_retire(&t, attempt, done).await;
             drop(live);
         });
@@ -901,16 +887,12 @@ impl Host {
     /// pane. A failure means none are proved: every tree a holder sits in is kept.
     async fn shell_panes(&self) -> HashMap<u32, ShellPane> {
         let mut out = HashMap::new();
-        // herdr's `agent.list` names only panes an agent runs in; the bare ones are in
-        // `pane.list`. A mux with no `pane.list` lists them in `agent.list`.
-        let (list, key) = match herdr_call(&self.cfg.mux, "pane.list", json!({})).await {
-            Ok(l) => (l, "panes"),
-            Err(_) => match herdr_call(&self.cfg.mux, "agent.list", json!({})).await {
-                Ok(l) => (l, "agents"),
-                Err(_) => return out,
-            },
-        };
-        for a in list[key].as_array().into_iter().flatten() {
+        // herdr's `agent.list` names only panes an agent runs in.
+        for a in crate::retire::pane_rows(&self.cfg.mux)
+            .await
+            .into_iter()
+            .flatten()
+        {
             if !a["agent"].is_null() {
                 continue;
             }
@@ -999,20 +981,19 @@ impl Host {
         repo: &str,
         claim: &Candidacy,
         ahead: Option<u64>,
-        mut why: String,
+        mut why: Keep,
     ) {
         if claim.stash_kept
             && let Some(notes) = self.kept_patches(tree, repo, ahead)
         {
-            why = format!("{why}; its work is in {notes}");
+            why = why.saved_in(&notes);
         }
-        let b = if crate::sweep::quiet_keep(&why) && !claim.floor {
+        let b = if why.class() == crate::sweep::Class::Quiet && !claim.floor {
             0
         } else {
             crate::sweep::measured_size(tree).await
         };
-        rep.kept
-            .push((crate::scan::real(&tree.to_string_lossy()), b, why));
+        rep.keep(crate::scan::real(&tree.to_string_lossy()), b, why);
     }
 
     /// One claimed tree's guarded retire (#438, #442): `claim` proves it dead-owned, then
@@ -1032,8 +1013,8 @@ impl Host {
     ) {
         // Every pass that takes a tree ends here: a person's `keep` holds it (#1402).
         if crate::sweep::kept_by_name(tree) {
-            let why = crate::sweep::Phrase::KeptByName.to_string();
-            rep.kept.push((t.to_string(), 0, why));
+            let why = Keep::quiet(crate::sweep::Phrase::KeptByName.text());
+            rep.keep(t, 0, why);
             return;
         }
         // A kept extra tree's work leaves as patches before its reason lands (#442): every
@@ -1051,7 +1032,7 @@ impl Host {
                     repo,
                     claim,
                     None,
-                    "unproven: its HEAD is unreadable".into(),
+                    Keep::unproven("its HEAD is unreadable"),
                 )
                 .await;
                 return;
@@ -1068,10 +1049,10 @@ impl Host {
                     repo,
                     claim,
                     Some(ahead),
-                    format!(
+                    Keep::work(format!(
                         "unproven: commits {} and its repo's slug is unknown",
                         crate::sweep::Phrase::NoRemote
-                    ),
+                    )),
                 )
                 .await;
                 return;
@@ -1094,7 +1075,7 @@ impl Host {
                         repo,
                         claim,
                         Some(ahead),
-                        format!("{}: {e}", crate::sweep::Phrase::PrsUnreadable),
+                        Keep::prs_unreadable(e),
                     )
                     .await;
                     return;
@@ -1104,15 +1085,8 @@ impl Host {
         let probe = match scan::open_in(tree).await {
             Ok(p) => p,
             Err(e) => {
-                self.keep_retired_tree(
-                    rep,
-                    tree,
-                    repo,
-                    claim,
-                    Some(ahead),
-                    format!("unproven: {e}"),
-                )
-                .await;
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), Keep::unproven(e))
+                    .await;
                 return;
             }
         };
@@ -1216,7 +1190,7 @@ impl Host {
                         repo,
                         claim,
                         Some(ahead),
-                        format!("unproven: its fleet.toml: {e:#}"),
+                        Keep::unproven(format!("its fleet.toml: {e:#}")),
                     )
                     .await;
                     return;
@@ -1247,7 +1221,7 @@ impl Host {
                     repo,
                     claim,
                     Some(ahead),
-                    format!("unproven: {e:#}"),
+                    Keep::unproven(format!("{e:#}")),
                 )
                 .await;
                 return;
@@ -1300,6 +1274,9 @@ impl Host {
                 t,
             )
         });
+        let devin = cfg.as_ref().map_or_else(Vec::new, |c| {
+            crate::devin::sessions_of(c, crate::spawn::find_spawn(cx.state, &agent), t)
+        });
         let plan = crate::retire::Plan {
             checkout: Path::new(repo),
             script: cfg.as_ref().and_then(|c| c.retire_script()),
@@ -1312,12 +1289,14 @@ impl Host {
             merged: &merged,
             reviewer,
             transcripts: &transcripts,
+            devin: &devin,
             protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),
             agent: (!agent.is_empty()).then_some(agent.as_str()),
         };
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, claim.decide) {
             crate::retire::Ready::Refused(why) => {
+                let why = Keep::refused(why);
                 self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
                 return;
@@ -1345,7 +1324,7 @@ impl Host {
                 repo,
                 claim,
                 Some(ahead),
-                "its owner is not dead, or a retire owns it".into(),
+                Keep::plain("its owner is not dead, or a retire owns it"),
             )
             .await;
             return;
@@ -1362,7 +1341,7 @@ impl Host {
         {
             Ok(live) => live,
             Err(why) => {
-                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why.into())
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), Keep::plain(why))
                     .await;
                 return;
             }
@@ -1429,12 +1408,14 @@ impl Host {
                 );
             }
             Ok((crate::retire::Outcome::Refused(why), _)) => {
+                let why = Keep::refused(why);
                 self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
             }
             Ok((crate::retire::Outcome::Kept | crate::retire::Outcome::Gone, _)) => {}
             Err(e) => {
-                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), format!("{e:#}"))
+                let why = Keep::refused(format!("{e:#}"));
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
             }
         }
@@ -1535,34 +1516,7 @@ impl Host {
                 .clone()
         });
         let state = Arc::new(state);
-        // The agents a spawn record ties to each tree on this host: `true` marks an answered
-        // spawn's tree (the fleet made it); an in-flight request still claims the path and
-        // its agent's death must be proved too.
-        let mut owned: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
-        for s in state.spawns.values() {
-            if s.request.host != self.cfg.host || s.request.in_place {
-                continue;
-            }
-            for (w, made_it) in [
-                (s.request.worktree.as_deref(), false),
-                (
-                    s.result()
-                        .filter(|r| r.ok)
-                        .and_then(|r| r.worktree.as_deref()),
-                    // `retire_target`'s rule: only a spawn that pinned no path made the tree.
-                    s.request.worktree.is_none(),
-                ),
-            ]
-            .into_iter()
-            .filter_map(|(w, m)| w.map(|w| (w, m)))
-            {
-                let e = owned.entry(scan::real(w)).or_default();
-                e.0 |= made_it;
-                if !e.1.contains(&s.request.agent) {
-                    e.1.push(s.request.agent.clone());
-                }
-            }
-        }
+        let owned = spawned_trees(&state, &self.cfg.host);
         let mut cx = self.dead_scan(&state).await;
         let now = cx.now;
         let lost: Vec<&crate::state::Spawn> = state
@@ -1666,11 +1620,8 @@ impl Host {
                             .map(|sp| crate::spawn::lead_now(&state, sp))
                     })
                     .unwrap_or_else(|| crate::event::COORDINATOR.into());
-                reps.entry(lead).or_default().kept.push((
-                    t.clone(),
-                    0,
-                    format!("{}{}", att.holders.join(", "), crate::sweep::Phrase::UpInIt),
-                ));
+                let why = format!("{}{}", att.holders.join(", "), crate::sweep::Phrase::UpInIt);
+                reps.entry(lead).or_default().keep(&t, 0, Keep::quiet(why));
                 continue;
             }
             // A lead's tree is never the sweep's: leads retire only with --replace-lead.
@@ -1690,15 +1641,7 @@ impl Host {
                 .values()
                 .filter(|s| {
                     os.contains(&s.request.agent)
-                        && (s
-                            .request
-                            .worktree
-                            .as_deref()
-                            .is_some_and(|w| scan::real(w) == t)
-                            || s.result()
-                                .and_then(|r| r.worktree.as_deref())
-                                .is_some_and(|w| scan::real(w) == t)
-                            || s.lost_tree(&branch))
+                        && (s.trees().any(|w| scan::real(w) == t) || s.lost_tree(&branch))
                 })
                 // A failed spawn's tree may have landed any time after the request.
                 .map(|s| {
@@ -1846,8 +1789,7 @@ impl Host {
                 .iter()
                 .any(|(a, s)| a != agent && live.contains(a) && s.contains(p))
             {
-                rep.kept
-                    .push((t, 0, crate::sweep::Phrase::LiveUses.to_string()));
+                rep.keep(t, 0, Keep::quiet(crate::sweep::Phrase::LiveUses.text()));
                 continue;
             }
             if spawned.contains(&t) {
@@ -1856,8 +1798,11 @@ impl Host {
             // Only a proven fleet-made extra goes (`sweep::fleet_made`). Anything else stays.
             if !crate::sweep::fleet_made(&state, agent, &t, cx.now) {
                 let why = crate::sweep::unproven_why(&tree);
-                rep.kept
-                    .push((t, crate::sweep::measured_size(&tree).await, why.into()));
+                rep.keep(
+                    t,
+                    crate::sweep::measured_size(&tree).await,
+                    Keep::plain(why),
+                );
                 continue;
             }
             let born = crate::sweep::made_at(&t).map(chrono::DateTime::<chrono::Utc>::from);
@@ -2168,6 +2113,19 @@ mod tests {
         );
         let (owners, _) = spawn_claims(&booting, "h", &up, &all, stale, &none);
         assert_eq!(owners["/w/a"], [a], "a stale boot still owns its tree");
+        // #1430: an adopted agent's tree is its own while it is up, and never a grave after.
+        let mut adopted = booting.clone();
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = true;
+        }
+        let is_up = HashSet::from([a.to_string()]);
+        let (owners, _) = spawn_claims(&adopted, "h", &is_up, &all, stale, &none);
+        assert_eq!(owners["/w/a"], [a]);
+        let (owners, claims) = spawn_claims(&adopted, "h", &up, &all, fresh, &none);
+        assert!(
+            owners.is_empty() && claims.is_empty(),
+            "{owners:?} {claims:?}"
+        );
         let failed = answered_state(false, vec![]);
         assert!(
             claimed(&failed, fresh, &marked).is_empty(),
@@ -3098,7 +3056,7 @@ mod tests {
                     (
                         k.to_string(),
                         crate::sweep::KEPT_TELL_FLOOR + 1,
-                        "w".to_string(),
+                        Keep::plain("w"),
                     )
                 })
                 .collect(),
@@ -3139,12 +3097,14 @@ mod tests {
     fn the_dead_tree_full_share_keeps_what_its_info_filters() {
         let report = crate::sweep::Report {
             kept: vec![
-                ("/w/live".into(), 0, "in use".into()),
-                ("/w/small".into(), 5, "dirty".into()),
+                ("/w/live".into(), 0, Keep::plain("in use")),
+                ("/w/small".into(), 5, Keep::work("dirty")),
                 (
                     "/w/db".into(),
                     0,
-                    "unproven: unreadable /w/db/data (owner uid 999): Permission denied".into(),
+                    Keep::refused(
+                        "unproven: unreadable /w/db/data (owner uid 999): Permission denied",
+                    ),
                 ),
             ],
             ..Default::default()
@@ -3165,7 +3125,7 @@ mod tests {
             kept: vec![(
                 kept.to_string(),
                 crate::sweep::KEPT_TELL_FLOOR + 1,
-                "w".to_string(),
+                Keep::plain("w"),
             )],
             ..Default::default()
         };
@@ -3201,9 +3161,9 @@ mod tests {
                 (
                     "/w/big".into(),
                     crate::sweep::KEPT_TELL_FLOOR + 1,
-                    "dirty".into(),
+                    Keep::work("dirty"),
                 ),
-                ("/w/db".into(), 0, unreadable.into()),
+                ("/w/db".into(), 0, Keep::refused(unreadable)),
             ],
             ..Default::default()
         };
@@ -3347,7 +3307,7 @@ mod tests {
             .map(|(wt, ws, _)| json!({ "path": wt, "label": "repo", "open_workspace_id": ws }))
             .into();
         *fake.workspaces.lock().unwrap() = windows
-            .map(|(_, ws, label)| (ws.to_string(), (label.to_string(), 1)))
+            .map(|(_, ws, label)| (ws.to_string(), label.to_string()))
             .into();
         let made: Vec<(PathBuf, String)> = [
             (&wt1, co1),
@@ -3384,6 +3344,107 @@ mod tests {
             assert!(!wt1.exists(), "{by_lead:?}");
             assert_eq!(*fake.closed.lock().unwrap(), ["w9"]);
         }
+    }
+
+    /// #1452: a real retire of a dead Devin agent's tree runs `devin rm` for its session.
+    #[tokio::test]
+    async fn a_retired_devin_agents_session_is_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let old = chrono::Utc::now() - chrono::Duration::hours(8);
+        let (co, wt) = repo_tree(&root, "devin");
+        std::fs::create_dir(co.join(".agent-fleet")).unwrap();
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.d]\nkind = \"devin\"\n\
+             [[rules]]\nprofile = \"d\"\n",
+        )
+        .unwrap();
+        let cli = crate::devin::cli_dir().unwrap();
+        let bin = cli.join("_versions/current/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = bin.join("asked");
+        std::fs::write(
+            bin.join("devin"),
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("devin"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let db = rusqlite::Connection::open(cli.join("sessions.db")).unwrap();
+        db.execute_batch(
+            "drop table if exists sessions;
+             create table sessions (id text primary key, working_directory text not null,
+               created_at integer not null);",
+        )
+        .unwrap();
+        db.execute(
+            "insert into sessions values ('cord-bistro', ?1, ?2)",
+            rusqlite::params![wt.to_string_lossy(), old.timestamp() + 60],
+        )
+        .unwrap();
+        let agent = "agent:h/s/dv";
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": "dv", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "d", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let lead = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/lead".into(),
+        };
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let mut ask = Envelope::new(lead, "p", Known::SpawnRequested(Box::new(req)));
+        ask.ts = old;
+        let mut res = Envelope::new(
+            by,
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: agent.into(),
+                ok: true,
+                pane: None,
+                worktree: Some(wt.to_string_lossy().into_owned()),
+                error: None,
+            }),
+        )
+        .re(&ask.id);
+        res.ts = old;
+        for ev in [ask.into_event(), res.into_event()] {
+            host.replica.lock().unwrap().append(&ev).unwrap();
+        }
+        let made = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+        let mut by_lead = BTreeMap::new();
+        host.retire_dead(
+            &mut by_lead,
+            &made,
+            Duration::from_secs(3600),
+            false,
+            |_: &str| vec![],
+        )
+        .await;
+        // As in the dead-tree test below: an unreadable process younger than the tree keeps it.
+        let procs = scan::Procs::read();
+        let ambient = scan::open_in(&root)
+            .await
+            .map(|p| p.unseen)
+            .unwrap_or_default();
+        if crate::sweep::unseen_after(&procs, &ambient, old) > 0 {
+            return;
+        }
+        assert!(!wt.exists(), "{by_lead:?}");
+        for _ in 0..1000 {
+            if std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with('\n')) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm cord-bistro\n");
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
@@ -4053,7 +4114,7 @@ mod tests {
         .await;
         let kept: Vec<String> = by_lead
             .values()
-            .flat_map(|r| r.kept.iter().map(|(_, _, w)| w.clone()))
+            .flat_map(|r| r.kept.iter().map(|(_, _, w)| w.to_string()))
             .collect();
         let real_wt = scan::real(&wt.to_string_lossy());
         assert!(
@@ -4112,7 +4173,7 @@ mod tests {
             "repo",
             &claim(false),
             None,
-            "down only 4m".into(),
+            Keep::quiet("down only 4m"),
         )
         .await;
         assert_eq!(usual.kept[0].1, 0, "usual scans skip the walk");
@@ -4123,7 +4184,7 @@ mod tests {
             "repo",
             &claim(true),
             None,
-            "down only 4m".into(),
+            Keep::quiet("down only 4m"),
         )
         .await;
         assert!(

@@ -3,6 +3,10 @@
 import {useSyncExternalStore} from 'react';
 import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
 import {TOKEN, load, save} from './storage.ts';
+import {askBoard} from './useBoard.ts';
+
+/** The task field's place among the presses and the drafts (#1496); an ask's id is never this. */
+export const NEW_TASK = 'new-task';
 
 const DRAFTS = 'agent-fleet-inbox-cards';
 const UNSAVED = 'agent-fleet-inbox-presses';
@@ -20,20 +24,33 @@ type Said = {error?: string; held?: string; until?: string; answer?: string; pen
 
 /** `keepalive` lets the request outlive a page that is closed in the same second. */
 async function call(path: string, body: object): Promise<{status: number; said: Said}> {
+  askBoard();
   const reply = await fetch(path, {
     method: 'POST',
     headers: {Authorization: `Bearer ${load(TOKEN)}`, 'Content-Type': 'application/json'},
     body: JSON.stringify(body),
     keepalive: true,
     signal: AbortSignal.timeout(30_000),
-  }).catch(() => {
-    throw new Error('The hub is unreachable.');
-  });
+  })
+    .catch(() => {
+      throw new Error('The hub is unreachable.');
+    })
+    // Asked a moment later: only a board asked after the reply was heard says what came of it.
+    .finally(() => setTimeout(askBoard, 5));
   return {status: reply.status, said: (await reply.json().catch(() => ({}))) as Said};
 }
 const refusal = (status: number, said: Said) => new Error(said.error || `The hub answered ${status}.`);
 
+/** A task for the fleet: the hub takes one press once, and picks who gets it. */
+async function give({press, answer}: Press): Promise<Reply> {
+  const {status, said} = await call('/board/task', {press, text: answer});
+  if (status !== 200) throw refusal(status, said);
+  taskArrived(answer);
+  return {kind: 'sent'};
+}
+
 async function post(press: Press): Promise<Reply> {
+  if (press.ask === NEW_TASK) return give(press);
   // The hub holds it for Undo; one that does not (a rollback past #1276) sends it at once.
   const {status, said} = await call('/board/answer', {...press, hold: true});
   if (status === 409 && said.pending) return {kind: 'other', pending: said.pending};
@@ -72,12 +89,17 @@ export const setOpen = (key: string, isOpen: boolean) => set({...kept, open: {..
 export const setCard = (ask: string, change: Card) => set({...kept, cards: {...kept.cards, [ask]: {...kept.cards[ask], ...change}}});
 export const cardOf = (ask: string): Card => kept.cards[ask] ?? {};
 
+/** The hub has `text`: the field empties, unless something else was typed since. */
+export function taskArrived(text: string) {
+  if (cardOf(NEW_TASK).draft?.trim() === text) setCard(NEW_TASK, {draft: ''});
+}
+
 /** A card's state goes with an ask that left the Inbox, or that is answered with nothing under way. */
 export function prune(inbox: {id: string; answer?: unknown}[]) {
   const open = new Set(inbox.filter(i => !i.answer).map(i => i.id));
   const listed = new Set(inbox.map(i => i.id));
   // A press on its way keeps the note: Undo of a change brings it back.
-  const stays = ([ask, card]: [string, Card]) => open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
+  const stays = ([ask, card]: [string, Card]) => ask === NEW_TASK || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
   const cards = Object.entries(kept.cards);
   if (!cards.every(stays)) set({...kept, cards: Object.fromEntries(cards.filter(stays))});
 }

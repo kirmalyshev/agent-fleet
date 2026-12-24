@@ -104,7 +104,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // The caller's worktree is the one the fleet assigned at spawn (`spawn.result`), or, for
     // a hand-started agent, where its host first saw it; never its pane's live cwd, which
     // follows a `cd`; and never a main checkout. No record fails closed.
-    let (homes, led) = match (&state, ctx.me().await) {
+    let (mut homes, led) = match (&state, ctx.me().await) {
         (Some(s), Ok(a)) => {
             let here: Vec<_> = s
                 .worktrees
@@ -211,6 +211,10 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     h.held.push(t);
                 }
             }
+            // The caller's own fleet scratch is as much its ground as a tree (#1440).
+            if let Some(base) = tmpdir::base() {
+                h.held.extend(own_scratch(s, &host, &a.id, &base));
+            }
             // No list of logins: no held ground at all, rather than a person's shell.
             match kill::login_shells() {
                 Ok(l) => h.sessions = l,
@@ -256,6 +260,27 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         tmpdir::cache_base().as_deref(),
         led.iter().map(String::as_str),
     ));
+    // A scratch host that hides its environment, by the database it holds open on the caller's own
+    // ground (#1589): that proves it a throwaway and the caller's in one.
+    // The scratch dirs go first: they are small, and the search for the database has a limit.
+    let mut db_grounds: Vec<String> = tmpdir::cache_base().map_or_else(Vec::new, |base| {
+        led.iter()
+            .filter_map(|a| kill::scratch_ground(&base, a))
+            .collect()
+    });
+    db_grounds.extend(homes.mine.iter().cloned());
+    let hidden: std::collections::HashSet<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| {
+            registered.as_deref().is_some_and(|reg| {
+                t.get(pid).is_some_and(|p| {
+                    kill::own_hidden_host(*pid, p, reg, &db_grounds, &homes.others)
+                })
+            })
+        })
+        .collect();
+    homes.marked.extend(&hidden);
     let is_test: std::collections::HashMap<u32, bool> = pids
         .iter()
         .map(|&pid| {
@@ -280,6 +305,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // no daemon either: a test's `dev clean` child (#1241).
     let test_daemon = |pid: u32| {
         is_test.get(&pid).copied().unwrap_or(false)
+            || hidden.contains(&pid)
             || (homes.marked.contains(&pid) && t.get(&pid).is_some_and(kill::fleet_cli))
     };
     // Why a held-tree kill was allowed, read before the process (and its cwd) can be
@@ -290,7 +316,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         pids.iter()
             .filter_map(|&pid| {
                 let tree = kill::held_in(&homes, cwd_of_live(pid).as_deref())?;
-                Some((pid, format!("; cwd in your worktree {tree}")))
+                Some((pid, format!("; cwd in your worktree or scratch {tree}")))
             })
             .collect()
     };
@@ -322,6 +348,9 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                         "{why}; {} keeps it (pid {}: {}), so no hung report counts",
                         k.agent, k.pid, k.why
                     );
+                }
+                if let Some(hint) = kill::hidden_hint(&t, pid).filter(|_| kill::hides(pid)) {
+                    why = format!("{why}; {hint}");
                 }
                 (pid, why)
             })
@@ -458,6 +487,30 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// The fleet scratch folders of `me` on `host` (#1440): the one a spawn on this host gave it,
+/// under its name of then too (#711), unless another agent is up under that one. None for a
+/// hand-started agent, which was given none, or a caller of another host.
+fn own_scratch(s: &state::State, host: &str, me: &str, base: &std::path::Path) -> Vec<String> {
+    if !me.starts_with(&format!("agent:{host}/")) {
+        return Vec::new();
+    }
+    let spawned = s
+        .spawns
+        .values()
+        .any(|sp| sp.request.host == host && sp.request.agent == me);
+    let olds = s
+        .renamed
+        .iter()
+        .filter(|(old, new)| *new == me && !s.agents.contains_key(old))
+        .map(|(old, _)| old.as_str());
+    spawned
+        .then_some(me)
+        .into_iter()
+        .chain(olds)
+        .filter_map(|n| kill::scratch_ground(base, n))
+        .collect()
+}
+
 /// The live keep covering `pid` whose owner is not `caller`: no hung report counts against it.
 fn keep_of_another<'a>(
     state: &'a state::State,
@@ -541,5 +594,18 @@ mod tests {
         }
         assert_eq!(by(70, None, now), None, "not covered");
         assert_eq!(by(60, None, now + chrono::Duration::hours(2)), None, "over");
+    }
+
+    /// #1440: the folder is the one the fleet gave this very agent on this host.
+    #[test]
+    fn a_callers_own_scratch_is_a_spawned_agents_only() {
+        let mut s = state::State::default();
+        s.renamed
+            .insert("agent:h/s/old".into(), "agent:h/s/new".into());
+        let base = std::path::Path::new("/nonexistent-scratch");
+        let own = |me: &str, host: &str| own_scratch(&s, host, me, base);
+        assert_eq!(own("agent:h/s/new", "h"), ["/nonexistent-scratch/s/old"]);
+        assert!(own("agent:h/s/new", "other").is_empty(), "another host's");
+        assert!(own("agent:h/s/hand", "h").is_empty(), "never given one");
     }
 }

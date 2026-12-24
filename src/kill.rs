@@ -11,11 +11,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+#[cfg(target_os = "linux")]
+mod hidden;
 mod hook;
 mod limited;
 
-pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal};
-pub(crate) use limited::{limited, limited_cap, limited_in_group, limited_sync};
+#[cfg(target_os = "linux")]
+pub(crate) use hidden::{hides, own_hidden_host};
+pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal, session_socket};
+pub(crate) use limited::{limited, limited_cap, limited_filed, limited_in_group, limited_sync};
 
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -111,6 +115,16 @@ pub fn scratch_grounds<'a>(
         .filter_map(|a| crate::tmpdir::dir_in(base, a))
         .map(|d| crate::scan::real(&d.to_string_lossy()))
         .collect()
+}
+
+/// The scratch dir of `agent` alone, on positive proof (#1440): `base/<session>/<name>` with
+/// `base` resolved. `None` when anything below `base` is a link, which would make another
+/// folder's processes the agent's.
+pub fn scratch_ground(base: &Path, agent: &str) -> Option<String> {
+    let base = crate::scan::real(&base.to_string_lossy());
+    let dir = crate::tmpdir::dir_in(Path::new(&base), agent)?;
+    let dir = dir.to_str()?;
+    (crate::scan::real(dir) == dir).then(|| dir.to_string())
 }
 
 /// `temp_roots` for a given `$TMPDIR` and scratch root.
@@ -388,6 +402,38 @@ pub fn fleet_cli(p: &Proc) -> bool {
             .as_deref()
             .and_then(fleet_subcommand)
             .is_some_and(|c| c != "hub" && c != "host")
+}
+
+/// No process hides its environment here (`kill/hidden.rs` is Linux's).
+#[cfg(not(target_os = "linux"))]
+pub fn hides(_: u32) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn own_hidden_host(
+    _: u32,
+    _: &Proc,
+    _: &[(String, String)],
+    _: &[String],
+    _: &[String],
+) -> bool {
+    false
+}
+
+/// What a refusal of a process that hides its environment adds: the way to stop the next one.
+pub fn hidden_hint(t: &Table, pid: u32) -> Option<&'static str> {
+    let p = t.get(&pid)?;
+    if p.name == "agent-fleet" {
+        return (p.args.as_deref().and_then(fleet_subcommand) == Some("host")).then_some(
+            "it hides its environment, and no database in your worktree or fleet scratch folder \
+             proves it your scratch host: run one with its AGENT_FLEET_HOME there",
+        );
+    }
+    (agent_of(t, pid).is_none() && never_killable(t, pid).is_none()).then_some(
+        "it hides its environment, so nothing proves it yours: start such a program with \
+         `agent-fleet run --detach`, which records it",
+    )
 }
 
 /// Why no caller may ever signal `pid`: an agent, a pane, a multiplexer or daemon, or anything
@@ -973,6 +1019,40 @@ mod tests {
     use super::hook::agent_start;
     use super::*;
     use crate::event::Level;
+
+    /// #1440: the caller's own fleet scratch is its ground for a process no mark names; a
+    /// link in its place, another agent's, a shared temp root and an unread cwd are not.
+    #[test]
+    fn a_process_in_the_callers_own_scratch_is_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().join("tmp");
+        std::fs::create_dir_all(base.join("s/me")).unwrap();
+        std::fs::create_dir_all(base.join("s/other")).unwrap();
+        std::os::unix::fs::symlink(t.path(), base.join("s/linked")).unwrap();
+        assert_eq!(scratch_ground(&base, "agent:h/s/linked"), None);
+        let mine = scratch_ground(&base, "agent:h/s/me").unwrap();
+        let other = scratch_ground(&base, "agent:h/s/other").unwrap();
+        let proc = |ppid| Proc {
+            ppid,
+            name: "server".into(),
+            args: None,
+            service: None,
+        };
+        let table: Table = [(10, proc(1))].into();
+        let homes = Homes {
+            held: vec![mine.clone()],
+            ..Homes::default()
+        };
+        let judged = |cwd: Option<String>| {
+            judge_in(&table, 99, 10, |_| false, &homes, &|_| cwd.clone(), &|_| {
+                false
+            })
+        };
+        assert_eq!(judged(Some(format!("{mine}/data"))), Ok(()));
+        for refused in [Some(other), Some(base.display().to_string()), None] {
+            assert!(judged(refused.clone()).is_err(), "{refused:?}");
+        }
+    }
 
     /// #1241: what the caller's pane started after its agent is the caller's, wherever its cwd;
     /// another pane's, an earlier incarnation's and an unreadable one are not.
@@ -2016,6 +2096,64 @@ mod tests {
         );
         let why = judge_in(&t, ME, 702, |_| false, &h, &cwd, &|_| false).unwrap_err();
         assert!(why.contains("another agent"), "{why}");
+    }
+
+    /// #1589: what its database proves takes away the daemon refusal and gives the owner, no more.
+    #[test]
+    fn a_proven_hidden_host_is_killable_and_every_other_refusal_stands() {
+        let mut t = fleet();
+        let host = |ppid, service: Option<&str>| Proc {
+            ppid,
+            name: "agent-fleet".into(),
+            args: Some("agent-fleet host".into()),
+            service: service.map(Into::into),
+        };
+        t.insert(700, host(1, None));
+        t.insert(701, host(1, Some("agent-fleet-host.service")));
+        t.insert(702, host(202, None));
+        t.insert(703, host(1, None));
+        t.insert(704, host(600, None));
+        t.insert(600, proc_named(1, "-bash"));
+        let h = Homes {
+            marked: [700, 701, 702, 704].into(),
+            sessions: vec![600],
+            ..Homes::default()
+        };
+        let judged = |pid| judge_in(&t, ME, pid, |_| false, &h, &|_| None, &|p| p != 703);
+        assert_eq!(judged(700), Ok(()));
+        assert!(judged(701).unwrap_err().contains("service-managed"));
+        assert!(judged(702).unwrap_err().contains("another agent"));
+        assert!(
+            judged(703).unwrap_err().contains("agent-fleet daemon"),
+            "unproven"
+        );
+        assert!(judged(704).is_err(), "a person's session");
+    }
+
+    #[test]
+    fn a_refused_hidden_process_is_told_the_way_that_works() {
+        let mut t = fleet();
+        t.insert(700, proc_named(1, "server"));
+        t.insert(701, proc_named(202, "server"));
+        assert!(hidden_hint(&t, 700).unwrap().contains("run --detach"));
+        assert_eq!(hidden_hint(&t, 701), None, "another agent's");
+        let mut fleet = proc_named(1, "agent-fleet");
+        fleet.args = Some("agent-fleet host".into());
+        t.insert(702, fleet.clone());
+        assert!(hidden_hint(&t, 702).unwrap().contains("AGENT_FLEET_HOME"));
+        fleet.args = None;
+        t.insert(703, fleet);
+        assert_eq!(hidden_hint(&t, 703), None, "an unknown command");
+        assert_eq!(hidden_hint(&t, 999), None, "gone");
+    }
+
+    fn proc_named(ppid: u32, name: &str) -> Proc {
+        Proc {
+            ppid,
+            name: name.into(),
+            args: None,
+            service: None,
+        }
     }
 
     #[test]

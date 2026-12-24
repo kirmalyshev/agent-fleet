@@ -13,6 +13,7 @@ use chrono::Utc;
 use crate::client::{Client, Refused};
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::host::Host;
+use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::spawn::tail;
 use crate::state::State;
 
@@ -59,8 +60,9 @@ const LEFTOVER: Duration = Duration::from_secs(45 * 60);
 /// request is answered `expired` (`spawn::REQUEST_MAX_AGE`): one that arrives when the drain
 /// starts must still be fresh for the new process.
 const DRAIN_MAX: Duration = Duration::from_secs(10 * 60);
-/// How long a finished update waits for a running merge gate instead: a gate may wait
-/// `merge::GATE_MAX` for another and then run as long.
+/// How long a finished update waits out a running merge gate, still serving, before the drain
+/// (and its `DRAIN_MAX`) starts: a gate may wait `merge::GATE_MAX` for another and then run as
+/// long.
 const GATE_DRAIN_MAX: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long an update waits for another update in its clone (a build may take `BUILD`).
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(35 * 60);
@@ -68,6 +70,47 @@ pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(35 * 60);
 const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often a finished update looks for the work in flight to end.
 const DRAIN_POLL: Duration = Duration::from_secs(1);
+
+/// How many times a fetch that lost a ref race is run, and the pause before each new try (times
+/// the tries so far).
+const FETCH_TRIES: u32 = 4;
+const FETCH_PAUSE: Duration = Duration::from_millis(500);
+/// How many failed updates to one `origin/main` commit end the asking: each may be a whole
+/// build, which holds merge gates.
+const UPDATE_TRIES: usize = 3;
+
+/// Git's words when another fetch in a repository sharing the refs moved or locked one first.
+fn lost_ref_race(why: &str) -> bool {
+    // The last two are how a batched ref update (git 2.5x) words the same loss; a held ref lock
+    // reads "reference already exists".
+    [
+        "cannot lock ref",
+        "incorrect old value provided",
+        "reference already exists",
+    ]
+    .iter()
+    .any(|m| why.contains(m))
+}
+
+/// Runs `fetch`, again after a short pause while it fails only for having lost a ref race.
+pub(crate) async fn retry_fetch<T, E, F, Fut>(mut fetch: F) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut tries = 1;
+    loop {
+        match fetch().await {
+            Err(e) if tries < FETCH_TRIES && lost_ref_race(&format!("{e:#}")) => {
+                eprintln!("agent-fleet: fetch lost a ref race, trying again: {e:#}");
+                tokio::time::sleep(FETCH_PAUSE * tries).await;
+                tries += 1;
+            }
+            done => return done,
+        }
+    }
+}
 
 /// Runs `c` to the end, or kills its whole process group after `limit` (cargo and git start
 /// children of their own). No git prompt (the environment applies to cargo too): under a
@@ -243,6 +286,11 @@ async fn git_in(clone: &Path, args: &[&str], limit: Duration) -> Result<String> 
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+async fn fetch_main(clone: &Path) -> Result<()> {
+    retry_fetch(|| git_in(clone, &["fetch", "--quiet", "origin", "main"], PULL)).await?;
+    Ok(())
+}
+
 /// One update at a time per clone: the lock lives in the clone's git dir, so two hosts of one
 /// machine never race on `git pull` or both build. An update waits for it (`wait`), the timer's
 /// fetch does not. The file is only held, never read: dropping it releases the lock.
@@ -307,10 +355,11 @@ pub fn sweep(dir: &Path, older_than: Duration) {
     }
 }
 
-/// Whether this path changes what `cargo install` builds. `Cargo.*` is the root glob: this is
+/// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*` is the root glob: this is
 /// one crate, and a manifest in a subdirectory is not its own.
 fn affects_binary(path: &str) -> bool {
     path == "build.rs"
+        || path == "rust-toolchain.toml"
         || path == "src"
         || path.starts_with("src/")
         || (path.starts_with("Cargo.") && !path.contains('/'))
@@ -354,7 +403,7 @@ async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
 
 /// Pulls `clone` (which must be on `main` with no uncommitted changes), and unless `running` is
 /// already its head, builds it and renames the build over `exe`. A pull whose commits touch none
-/// of `src/`, root `Cargo.*` or `build.rs` fast-forwards the clone but does not build. The old
+/// of `src/`, root `Cargo.*`, `rust-toolchain.toml` or `build.rs` fast-forwards the clone but does not build. The old
 /// binary stays as `<exe>.prev`: to roll back, rename it over `exe` and restart.
 pub async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outcome> {
     update_waiting(clone, exe, running, LOCK_WAIT).await
@@ -392,7 +441,7 @@ async fn update_waiting(
     {
         bail!("{} has uncommitted changes", clone.display());
     }
-    git_in(clone, &["fetch", "--quiet", "origin", "main"], PULL).await?;
+    fetch_main(clone).await?;
     let target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
     git_in(clone, &["merge", "--ff-only", &target], GIT).await?;
     let head = git_in(clone, &["rev-parse", "HEAD"], GIT).await?;
@@ -417,7 +466,9 @@ async fn update_waiting(
         .filter(|c| c.exists())
         .unwrap_or_else(|| PathBuf::from("cargo"));
     let mut build = tokio::process::Command::new(&cargo);
+    // In the clone: rustup picks the toolchain by the current directory, and the clone pins it.
     build
+        .current_dir(clone)
         .args(["install", "--locked", "--path"])
         .arg(clone)
         .arg("--root")
@@ -557,11 +608,12 @@ pub(crate) fn merge_under_way(s: &State, host: &str, now: chrono::DateTime<Utc>)
     s.merges
         .values()
         .find(|m| {
-            m.request.host == host
-                && m.result.is_none()
-                && (now - m.since)
+            // As `merge::serve::due`: a `since` ahead of this clock is fresh.
+            let fresh = now < m.since
+                || (now - m.since)
                     .to_std()
-                    .is_ok_and(|age| age <= crate::merge::WAIT)
+                    .is_ok_and(|age| age <= crate::merge::WAIT);
+            m.request.host == host && m.result.is_none() && fresh
         })
         .map(|m| {
             format!(
@@ -586,14 +638,31 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
         .collect()
 }
 
+/// Whether nothing is left to ask for a target, from each request for it: its time and, when
+/// this host answered, whether that answer was ok. The newest must be answered (else it went
+/// stale or was lost), and ok, or the `UPDATE_TRIES`th failure.
+fn settled(requests: impl Iterator<Item = (chrono::DateTime<Utc>, Option<bool>)>) -> bool {
+    let (mut newest, mut failed) = (None, 0);
+    for (since, ok) in requests {
+        failed += usize::from(ok == Some(false));
+        if newest.is_none_or(|(t, _)| since >= t) {
+            newest = Some((since, ok));
+        }
+    }
+    match newest {
+        Some((_, Some(ok))) => ok || failed >= UPDATE_TRIES,
+        _ => false,
+    }
+}
+
 /// What a tick needs from its host, so the tick is testable with fakes.
 trait Io {
     /// Requests not yet answered by this host, still fresh or already satisfied by `running`.
     /// `None` is a replica read error: it says nothing about the requests, so no local answer state may change on it.
     fn pending(&self) -> Option<Vec<Pending>>;
-    /// Whether the newest request for `target` that asks this host carries its answer: the
-    /// fold's memory of what was already asked. `None` is a replica read error.
-    fn answered(&self, target: &str) -> Option<bool>;
+    /// Whether the requests for `target` that ask this host leave nothing to ask (`settled`):
+    /// the fold's memory of what was already asked. `None` is a replica read error.
+    fn settled(&self, target: &str) -> Option<bool>;
     /// Whether the answer was written.
     async fn publish(&self, id: &str, r: UpdateResult) -> bool;
     /// Writes an `update.requested` that asks this host only, for `target`; whether it was written.
@@ -604,6 +673,8 @@ trait Io {
     fn busy_work(&self) -> Vec<String>;
     /// The merge under way on this host, running or asked for: no update starts over it (#1285).
     async fn merging(&self) -> Option<String>;
+    /// Says whether a due update goes before new merge gates (#1468).
+    async fn order(&self, event: OrderEvent);
     /// The merge or gate running on this host now: a restart waits for it.
     async fn gate_running(&self) -> Option<String>;
     /// Why the machine is too loaded to build and restart now: `None` when it is not (#1245).
@@ -613,8 +684,9 @@ trait Io {
     /// One line for the host's log.
     fn note(&self, line: String);
     /// One way: no new such work starts, until the process exits. `for_commit` names the binary
-    /// the drain is for; the move is refused once the host already left `Serving`.
-    fn drain(&self, for_commit: String, until: tokio::time::Instant);
+    /// the drain is for; the move is refused once the host already left `Serving`. False: a
+    /// merge started since the last look and nothing changed; `over_merge` drains regardless.
+    fn drain(&self, for_commit: String, until: tokio::time::Instant, over_merge: bool) -> bool;
     fn exit(&self, code: i32);
 }
 
@@ -632,18 +704,29 @@ impl Io for HostIo {
         if let Some(running) = self.gate_running().await {
             return Some(running);
         }
+        // Merges asked for wait behind the update at their gate, and where a gate outlives the
+        // host, an unanswered request is taken up again (#1412): the restarted host runs them.
+        if self.0.holds_merges() || crate::job::can_survive().await {
+            return None;
+        }
         let v = self.0.view().ok()?;
         merge_under_way(&v.state, &self.0.cfg.host, Utc::now())
     }
 
+    async fn order(&self, event: OrderEvent) {
+        self.0.order(event).await;
+    }
+
     async fn gate_running(&self) -> Option<String> {
         // The guard `merge::serve` holds, else the lock of a gate run by hand.
-        let mut asked = self.0.busy_work().into_iter();
-        if let Some(w) = asked.find(|w| w.starts_with("merge of ")) {
+        let mut asked = self.0.unparked_work().into_iter();
+        if let Some(w) = asked.find(|w| w.starts_with(crate::merge::MERGE_WORK)) {
             return Some(format!("the {w} is under way"));
         }
+        let apart = crate::job::surviving(&self.0.cfg.data_dir);
         for (repo, checkout) in self.0.cfg.checkouts_now().ok()? {
-            if crate::merge::gate_running(&checkout).await {
+            let here = checkout.canonicalize().unwrap_or_else(|_| checkout.clone());
+            if !apart.contains(&here) && crate::merge::gate_running(&checkout).await {
                 return Some(format!("a merge gate of {repo} is running"));
             }
         }
@@ -660,20 +743,20 @@ impl Io for HostIo {
         }
     }
 
-    fn answered(&self, target: &str) -> Option<bool> {
+    fn settled(&self, target: &str) -> Option<bool> {
         match self.0.view() {
             Ok(v) => {
                 let me = self.0.cfg.host.as_str();
-                let newest = v
-                    .state
-                    .updates
-                    .values()
-                    .filter(|u| {
-                        u.target.as_deref() == Some(target)
-                            && u.host.as_deref().is_none_or(|h| h == me)
-                    })
-                    .max_by_key(|u| u.since);
-                Some(newest.is_some_and(|u| u.results.contains_key(me)))
+                Some(settled(
+                    v.state
+                        .updates
+                        .values()
+                        .filter(|u| {
+                            u.target.as_deref() == Some(target)
+                                && u.host.as_deref().is_none_or(|h| h == me)
+                        })
+                        .map(|u| (u.since, u.results.get(me).map(|r| r.ok()))),
+                ))
             }
             Err(err) => {
                 eprintln!("agent-fleet host: replica: {err}");
@@ -697,11 +780,11 @@ impl Io for HostIo {
     }
 
     fn busy(&self) -> bool {
-        self.0.is_busy()
+        self.0.is_busy() && !self.0.unparked_work().is_empty()
     }
 
     fn busy_work(&self) -> Vec<String> {
-        self.0.busy_work()
+        self.0.unparked_work()
     }
 
     fn note(&self, line: String) {
@@ -725,8 +808,12 @@ impl Io for HostIo {
         }
     }
 
-    fn drain(&self, for_commit: String, until: tokio::time::Instant) {
+    fn drain(&self, for_commit: String, until: tokio::time::Instant, over_merge: bool) -> bool {
+        if !over_merge {
+            return self.0.drain_unless_merging(for_commit, until);
+        }
         self.0.drain(for_commit, until);
+        true
     }
 
     fn exit(&self, code: i32) {
@@ -803,6 +890,8 @@ impl Step {
 #[derive(Default)]
 struct HostUpdates {
     steps: BTreeMap<String, Step>,
+    /// The requests already logged as held back by a merge: once each, not once a tick.
+    held: std::collections::BTreeSet<String>,
 }
 
 impl HostUpdates {
@@ -843,6 +932,8 @@ struct Timer {
     /// Since when the fetch has found `origin/main` ahead of this binary's commit; `host.health`
     /// reports it, so `doctor` sees a fleet that agrees on an old commit.
     behind_since: Option<chrono::DateTime<Utc>>,
+    /// The last look found an update held by a merge: look again as soon as it ends.
+    waiting: bool,
 }
 
 /// What a tick runs against.
@@ -854,7 +945,7 @@ struct Ctx<'a> {
     running: Option<&'a str>,
     poll: Duration,
     drain_max: Duration,
-    /// The same, while a merge gate runs.
+    /// How long a running merge gate is waited out before the drain starts.
     gate_drain_max: Duration,
     /// How often the timer looks at `origin/main`.
     check_every: Duration,
@@ -882,8 +973,17 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         // Over a merge, no pull or build starts (#1285); the request is looked at again on
         // the next tick. One already satisfied is only answered.
         let satisfied = p.target.is_some() && p.target.as_deref() == c.running;
-        if !satisfied && io.merging().await.is_some() {
-            continue;
+        if !satisfied {
+            // From here to the restart no new gate starts (#1468), for at most
+            // `run_mode::HOLD_MAX`. Before the look, so none starts between the two.
+            let at = tokio::time::Instant::now();
+            io.order(OrderEvent::Due { at }).await;
+            if let Some(why) = io.merging().await {
+                if updates.held.insert(p.id.clone()) {
+                    io.note(format!("update: request {} waits because {why}", p.id));
+                }
+                continue;
+            }
         }
         if !updates.apply(&p.id, StepEvent::Start { since: p.since }) {
             continue;
@@ -948,6 +1048,10 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             }
         };
         updates.apply(&p.id, event);
+        // It ended with no restart to come: merges go again.
+        if !replaced && !satisfied {
+            io.order(OrderEvent::Clear).await;
+        }
         let mut written = io.publish(&p.id, result.clone()).await;
         if !replaced {
             if written {
@@ -971,32 +1075,39 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         // A running gate is waited out while the host still serves, up to a bound in hours
         // (#1285); only then does the drain start.
         let bound = tokio::time::Instant::now() + c.gate_drain_max;
-        let mut said = false;
-        while let Some(why) = io.gate_running().await {
-            if tokio::time::Instant::now() >= bound {
-                let text = format!(
-                    "{}: self-update restarts this host although {why}: it waited {} min.",
-                    c.me,
-                    c.gate_drain_max.as_secs() / 60
-                );
-                eprintln!("agent-fleet host: {text}");
-                io.warn(text).await;
-                break;
+        let (mut said, mut over) = (false, false);
+        let until = loop {
+            if !over && let Some(why) = io.gate_running().await {
+                if tokio::time::Instant::now() >= bound {
+                    let text = format!(
+                        "{}: self-update restarts this host although {why}: it waited {} min.",
+                        c.me,
+                        c.gate_drain_max.as_secs() / 60
+                    );
+                    eprintln!("agent-fleet host: {text}");
+                    io.warn(text).await;
+                    over = true;
+                    continue;
+                }
+                if !said {
+                    io.note(format!(
+                        "update: the restart waits because {why}, at most {} min",
+                        c.gate_drain_max.as_secs() / 60
+                    ));
+                    said = true;
+                }
+                if !written {
+                    written = io.publish(&p.id, result.clone()).await;
+                }
+                tokio::time::sleep(c.poll).await;
+                continue;
             }
-            if !said {
-                io.note(format!(
-                    "update: the restart waits because {why}, at most {} min",
-                    c.gate_drain_max.as_secs() / 60
-                ));
-                said = true;
-            }
-            if !written {
-                written = io.publish(&p.id, result.clone()).await;
+            let until = tokio::time::Instant::now() + c.drain_max;
+            if io.drain(for_commit.clone(), until, over) {
+                break until;
             }
             tokio::time::sleep(c.poll).await;
-        }
-        let until = tokio::time::Instant::now() + c.drain_max;
-        io.drain(for_commit, until);
+        };
         while io.busy() {
             if !written {
                 written = io.publish(&p.id, result.clone()).await;
@@ -1031,7 +1142,7 @@ async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
     let Some(running) = running else {
         return Ok(None);
     };
-    git_in(clone, &["fetch", "--quiet", "origin", "main"], PULL).await?;
+    fetch_main(clone).await?;
     let target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
     if target == running {
         return Ok(None);
@@ -1053,10 +1164,13 @@ async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
 
 /// Every `check_every`: when this host's commit is behind `origin/main`, ask this host (and no
 /// other) to update, once per target the fold still owes an answer for. The request is run by
-/// `tick` like any other.
+/// `tick` like any other. While a merge holds it, no new merge gate starts and it is asked for as
+/// soon as the running ones end (#1468).
 async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
     let now = tokio::time::Instant::now();
-    if t.last.is_some_and(|l| now - l < c.check_every) {
+    if t.last.is_some_and(|l| now - l < c.check_every)
+        && !(t.waiting && io.merging().await.is_none())
+    {
         return;
     }
     t.last = Some(now);
@@ -1071,24 +1185,39 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
     match behind(c.clone, c.running).await {
         Ok(Some(target)) => {
             t.behind_since.get_or_insert_with(Utc::now);
+            t.waiting = false;
+            // A target this host is done with (it answered ok, or failed `UPDATE_TRIES` times) is
+            // not asked for again until `origin/main` moves, and holds no merge. A failed one is
+            // asked again, and so is one never answered. A replica read error asks nothing.
+            match io.settled(&target) {
+                Some(false) => {}
+                Some(true) => return io.order(OrderEvent::Clear).await,
+                None => return,
+            }
             // An auto-update builds, then restarts the host, which folds its whole replica
             // again: never on a machine already past its load limit (#1245). Asked once the
             // load is back under; a person's `agent-fleet update` is not held back.
-            let why = match io.overloaded() {
-                Some(why) => Some(why),
-                None => io.merging().await,
-            };
-            if let Some(why) = why {
+            if let Some(why) = io.merging().await {
+                // Held by a merge: it goes before the next one (#1468).
+                io.order(OrderEvent::Due { at: now }).await;
+                t.waiting = true;
+                io.note(format!(
+                    "update: origin/main is {}; {why}: no new merge gate starts until this host has updated, at most {} min",
+                    short(Some(&target)),
+                    HOLD_MAX.as_secs() / 60
+                ));
+                return;
+            }
+            if let Some(why) = io.overloaded() {
+                // Nothing is asked for, so merges have nothing to wait for.
+                io.order(OrderEvent::Clear).await;
                 io.note(format!(
                     "update: origin/main is {}; not asking while {why}",
                     short(Some(&target))
                 ));
                 return;
             }
-            // A target this host already answered — a failed build included — is not asked for
-            // again until `origin/main` moves. One it was asked for and never answered went
-            // stale and is asked again. A replica read error asks nothing.
-            if !io.answered(&target).unwrap_or(true) && io.ask(&target).await {
+            if io.ask(&target).await {
                 io.note(format!(
                     "update: running {}, origin/main is {}; asked this host to update",
                     short(c.running),
@@ -1096,7 +1225,11 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                 ));
             }
         }
-        Ok(None) => t.behind_since = None,
+        Ok(None) => {
+            t.behind_since = None;
+            t.waiting = false;
+            io.order(OrderEvent::Clear).await;
+        }
         // A failed fetch tells nothing: the clock keeps running.
         Err(e) => eprintln!("agent-fleet host: update check: {e:#}"),
     }
@@ -1113,7 +1246,28 @@ fn overload(m: &crate::event::MachineStats, per_core: f64) -> Option<String> {
     })
 }
 
+/// A scratch host's answer to each request: it neither pulls nor builds (#1559).
+async fn refuse_updates<I: Io>(io: &I, me: &str, running: Option<&str>) {
+    for p in io.pending().unwrap_or_default() {
+        let result = UpdateResult {
+            host: me.to_string(),
+            outcome: UpdateOutcome::Failed {
+                running: running.map(String::from),
+                error: "a scratch host does not self-update".into(),
+            },
+        };
+        io.publish(&p.id, result).await;
+    }
+}
+
 pub async fn update_loop(host: Arc<Host>) {
+    if host.cfg.scratch.is_some() {
+        let (me, io) = (host.cfg.host.clone(), HostIo(host));
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            refuse_updates(&io, &me, COMMIT).await;
+        }
+    }
     let exe = this_exe();
     match &exe {
         Ok(exe) => {
@@ -1127,6 +1281,15 @@ pub async fn update_loop(host: Arc<Host>) {
     let io = HostIo(host.clone());
     let mut updates = HostUpdates::default();
     let mut timer_state = Timer::default();
+    // Apart from the loop below, which a build or a running gate keeps: the bound of a hold
+    // must let the gates go all the same.
+    let holds = host.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            holds.sync_gate_holds().await;
+        }
+    });
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let c = Ctx {
@@ -1211,7 +1374,7 @@ where
                 match s.and_then(|s| s.updates.get(id)?.results.get(h)) {
                     None => println!("{h}  no answer (still runs {})", short(runs)),
                     Some(r) => println!(
-                        "{h}  built {} but still runs {} — did its supervisor restart it?",
+                        "{h}  built {} but still runs {} — it restarts after a merge gate running on it (at most 3 h); with none, did its supervisor restart it?",
                         short(r.commit()),
                         short(runs)
                     ),
@@ -1408,6 +1571,20 @@ chmod +x "$root/bin/agent-fleet"
     }
 
     #[tokio::test]
+    async fn cargo_runs_in_the_clone_so_its_pinned_toolchain_builds_it() {
+        let here = r#"pwd -P > "$(dirname "$0")/built-in"
+"#;
+        let (_t, origin, clone, exe) = fixture_with(&format!("{here}{}", builds("new")));
+        newer(&origin);
+        update(&clone, &exe, None).await.ok();
+        let built_in = std::fs::read_to_string(exe.with_file_name("built-in")).unwrap();
+        assert_eq!(
+            Path::new(built_in.trim_end()),
+            clone.canonicalize().unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn a_dirty_clone_or_one_off_main_is_refused_and_the_binary_untouched() {
         let (_t, _origin, clone, exe) = fixture();
         std::fs::write(clone.join("f"), "edited").unwrap();
@@ -1493,6 +1670,7 @@ chmod +x "$root/bin/agent-fleet"
             "Cargo.lock",
             "Cargo.config",
             "build.rs",
+            "rust-toolchain.toml",
         ] {
             assert!(affects_binary(path), "{path}");
         }
@@ -1685,12 +1863,15 @@ chmod +x "$root/bin/agent-fleet"
     struct Fake {
         requests: std::cell::RefCell<Vec<Pending>>,
         answered_ids: std::cell::RefCell<std::collections::HashSet<String>>,
+        failed_ids: std::cell::RefCell<std::collections::HashSet<String>>,
         asked_targets: std::cell::RefCell<Vec<String>>,
         /// The commit the binary runs, mirroring `Ctx::running`.
         running: std::cell::RefCell<Option<String>>,
         replica_error: std::cell::Cell<bool>,
         log: std::cell::RefCell<Vec<String>>,
         busy: std::cell::Cell<bool>,
+        /// A merge that takes its guard after the last look: the next drain is refused once.
+        late_merge: std::cell::Cell<bool>,
         drop_publish: std::cell::Cell<bool>,
         asked: std::cell::Cell<usize>,
         ask_fails: std::cell::Cell<bool>,
@@ -1699,6 +1880,7 @@ chmod +x "$root/bin/agent-fleet"
         gate: std::cell::RefCell<Option<String>>,
         notes: std::cell::RefCell<Vec<String>>,
         results: std::cell::RefCell<Vec<UpdateResult>>,
+        order: std::cell::RefCell<Vec<&'static str>>,
     }
 
     impl Fake {
@@ -1720,6 +1902,13 @@ chmod +x "$root/bin/agent-fleet"
         }
         async fn merging(&self) -> Option<String> {
             self.merging.borrow().clone()
+        }
+        async fn order(&self, event: OrderEvent) {
+            self.order.borrow_mut().push(match event {
+                OrderEvent::Due { .. } => "due",
+                OrderEvent::Clear => "clear",
+                OrderEvent::Expire { .. } => "expire",
+            });
         }
         async fn gate_running(&self) -> Option<String> {
             self.gate.borrow().clone()
@@ -1745,18 +1934,21 @@ chmod +x "$root/bin/agent-fleet"
                     .collect(),
             )
         }
-        fn answered(&self, target: &str) -> Option<bool> {
+        fn settled(&self, target: &str) -> Option<bool> {
             if self.replica_error.get() {
                 return None;
             }
-            let newest = self
-                .requests
-                .borrow()
-                .iter()
-                .filter(|p| p.target.as_deref() == Some(target))
-                .max_by_key(|p| p.since)
-                .map(|p| p.id.clone());
-            Some(newest.is_some_and(|id| self.answered_ids.borrow().contains(&id)))
+            let (answered, failed) = (self.answered_ids.borrow(), self.failed_ids.borrow());
+            Some(settled(
+                self.requests
+                    .borrow()
+                    .iter()
+                    .filter(|p| p.target.as_deref() == Some(target))
+                    .map(|p| {
+                        let ok = answered.contains(&p.id).then(|| !failed.contains(&p.id));
+                        (p.since, ok)
+                    }),
+            ))
         }
         async fn publish(&self, id: &str, r: UpdateResult) -> bool {
             self.log
@@ -1764,6 +1956,9 @@ chmod +x "$root/bin/agent-fleet"
                 .push(format!("publish {id} ok={}", r.ok()));
             self.results.borrow_mut().push(r);
             if !self.drop_publish.get() {
+                if self.results.borrow().last().is_some_and(|r| !r.ok()) {
+                    self.failed_ids.borrow_mut().insert(id.to_string());
+                }
                 self.answered_ids.borrow_mut().insert(id.to_string());
             }
             !self.drop_publish.get()
@@ -1795,8 +1990,13 @@ chmod +x "$root/bin/agent-fleet"
         async fn warn(&self, text: String) {
             self.log.borrow_mut().push(format!("warn {text}"));
         }
-        fn drain(&self, _for_commit: String, _until: tokio::time::Instant) {
+        fn drain(&self, _for_commit: String, _until: tokio::time::Instant, over: bool) -> bool {
+            if !over && self.late_merge.take() {
+                *self.gate.borrow_mut() = Some("the merge of o/r#7 is under way".into());
+                return false;
+            }
             self.log.borrow_mut().push("drain".into());
+            true
         }
         fn exit(&self, code: i32) {
             self.log.borrow_mut().push(format!("exit {code}"));
@@ -1891,10 +2091,137 @@ chmod +x "$root/bin/agent-fleet"
         let mut seen = HostUpdates::default();
         let c = ctx(&clone, &exe, None);
         tick(&io, &c, &mut seen).await;
+        tick(&io, &c, &mut seen).await;
         assert!(io.log.borrow().is_empty(), "{:?}", io.log.borrow());
+        let held = |n: &&String| n.contains("request r1 waits because a merge of o/r#7");
+        assert_eq!(io.notes.borrow().iter().filter(held).count(), 1);
         *io.merging.borrow_mut() = None;
         tick(&io, &c, &mut seen).await;
         assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
+    }
+
+    /// #1468, gates back to back: the update starts after the first gate, not after the last.
+    #[tokio::test]
+    async fn an_update_held_by_a_gate_goes_before_the_next_gate() {
+        let (_t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let exe = Ok(exe);
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::spawn::tests::host_cfg(dir.path(), dir.path().join("sock"), false);
+        cfg.checkouts = BTreeMap::from([("o/r".to_string(), clone.clone())]);
+        let host = Arc::new(Host::new(
+            cfg,
+            crate::client::Client::new(
+                "http://127.0.0.1:9",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let io = HostIo(host.clone());
+        // A gate run by hand: it holds its checkout's lock and nothing else.
+        let lock = clone.join(".git/agent-fleet-merge.lock");
+        let first = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+            .await
+            .unwrap();
+        let fake = Fake::default();
+        *fake.merging.borrow_mut() = io.merging().await;
+        let c = Ctx {
+            check_every: Duration::from_secs(3600),
+            ..ctx(&clone, &exe, Some(&running))
+        };
+        let mut t = Timer::default();
+        timer(&fake, &c, &mut t).await;
+        assert_eq!(*fake.order.borrow(), ["due"], "held by the first gate");
+        assert!(fake.log.borrow().is_empty());
+        io.order(OrderEvent::Due {
+            at: tokio::time::Instant::now(),
+        })
+        .await;
+        // The next gate finds this held once it has the gate lock, and gives that back.
+        let next = crate::merge::update_lock(&clone).await.unwrap();
+        let taken = |lock: &Path| {
+            let lock = lock.to_path_buf();
+            async move {
+                crate::retire::lock_file(&lock, Duration::ZERO, "test")
+                    .await
+                    .is_err()
+            }
+        };
+        assert!(taken(&next).await);
+        drop(first);
+        assert_eq!(io.merging().await, None, "nothing holds the update now");
+        // The timer looks again at once, not at its next interval.
+        *fake.merging.borrow_mut() = None;
+        timer(&fake, &c, &mut t).await;
+        assert_eq!(*fake.log.borrow(), ["ask"]);
+        tick(&fake, &c, &mut HostUpdates::default()).await;
+        assert_eq!(fake.log.borrow().last().unwrap(), "exit 75");
+        assert!(!fake.order.borrow().contains(&"clear"), "held to the exit");
+        // The bound passes: let go. The same once the host is gone.
+        tokio::time::pause();
+        tokio::time::advance(HOLD_MAX).await;
+        tokio::time::resume();
+        host.sync_gate_holds().await;
+        assert!(!taken(&next).await);
+        tokio::time::pause();
+        tokio::time::advance(HOLD_MAX).await;
+        tokio::time::resume();
+        io.order(OrderEvent::Due {
+            at: tokio::time::Instant::now(),
+        })
+        .await;
+        assert!(taken(&next).await);
+        drop(io);
+        drop(host);
+        assert!(!taken(&next).await);
+    }
+
+    /// #1468: an overloaded host asks for no update, so it holds no merge gate.
+    #[tokio::test]
+    async fn an_overloaded_host_holds_no_merge() {
+        let (_t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let exe = Ok(exe);
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        let io = Fake::default();
+        *io.overloaded.borrow_mut() = Some("5-minute load is over".into());
+        timer(
+            &io,
+            &ctx(&clone, &exe, Some(&running)),
+            &mut Timer::default(),
+        )
+        .await;
+        assert!(io.log.borrow().is_empty(), "{:?}", io.log.borrow());
+        assert_eq!(*io.order.borrow(), ["clear"]);
+    }
+
+    /// #1468: an update that ends with no restart lets merges go again.
+    #[tokio::test]
+    async fn an_update_that_fails_or_is_not_needed_holds_no_merge() {
+        let (_t, origin, clone, _exe) = fixture();
+        newer(&origin);
+        let exe = Err(anyhow!("no path"));
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        let io = Fake::default();
+        *io.requests.borrow_mut() = pendings(&["r1"]);
+        let c = ctx(&clone, &exe, Some(&running));
+        tick(&io, &c, &mut HostUpdates::default()).await;
+        assert!(!io.results.borrow()[0].ok());
+        assert_eq!(*io.order.borrow(), ["due", "clear"]);
+        // The target that failed is not asked for again, and holds nothing over a merge.
+        let target = sh(&origin, &["rev-parse", "HEAD"]);
+        io.requests.borrow_mut().push(Pending {
+            id: "r2".into(),
+            since: Utc::now(),
+            target: Some(target),
+        });
+        io.answered_ids.borrow_mut().insert("r2".into());
+        io.order.borrow_mut().clear();
+        *io.merging.borrow_mut() = Some("a merge of o/r#7 is under way".into());
+        timer(&io, &c, &mut Timer::default()).await;
+        assert_eq!(*io.order.borrow(), ["clear"]);
     }
 
     #[tokio::test]
@@ -1926,6 +2253,26 @@ chmod +x "$root/bin/agent-fleet"
                 "{:?}",
                 io.notes.borrow()
             );
+            *io.gate.borrow_mut() = None;
+        });
+        assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_starts_after_the_last_look_is_waited_out_too() {
+        let (_t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        *io.requests.borrow_mut() = pendings(&["r1"]);
+        io.late_merge.set(true);
+        let c = ctx(&clone, &exe, None);
+        let mut seen = HostUpdates::default();
+        tokio::join!(tick(&io, &c, &mut seen), async {
+            while io.log.borrow().is_empty() {
+                tokio::time::sleep(POLL).await;
+            }
+            assert_eq!(*io.log.borrow(), ["publish r1 ok=true"], "no drain over it");
             *io.gate.borrow_mut() = None;
         });
         assert_eq!(*io.log.borrow(), ["publish r1 ok=true", "drain", "exit 75"]);
@@ -1991,6 +2338,46 @@ chmod +x "$root/bin/agent-fleet"
         }
     }
 
+    /// #1412: a merge following a detached gate holds no restart; any other merge does.
+    #[tokio::test]
+    async fn a_parked_merge_holds_no_restart_and_an_unparked_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock");
+        let host = Arc::new(Host::new(
+            crate::spawn::tests::host_cfg(dir.path(), sock, false),
+            crate::client::Client::new(
+                "http://127.0.0.1:9",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let io = HostIo(host.clone());
+        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+        let _followed = host.busy_guard("merge of o/r#7").unwrap();
+        assert!(
+            !io.drain("abc".into(), until, false),
+            "a merge holds its guard"
+        );
+        assert!(!host.is_draining());
+        assert!(io.busy() && io.gate_running().await.is_some());
+        let parked = host.park("merge of o/r#7".into());
+        assert!(!io.busy() && io.gate_running().await.is_none());
+        let other = host.busy_guard("merge of o/r#8").unwrap();
+        assert!(io.busy());
+        assert!(io.gate_running().await.is_some_and(|w| w.contains("o/r#8")));
+        drop(other);
+        drop(parked);
+        assert!(io.busy(), "the gate ended: the merge after it counts again");
+        let parked = host.park("merge of o/r#7".into());
+        assert!(
+            io.drain("abc".into(), until, false),
+            "a parked merge holds none"
+        );
+        assert!(host.is_draining());
+        drop(parked);
+    }
+
     #[test]
     fn a_merge_is_under_way_until_answered_or_its_asker_gives_up() {
         use crate::event::{MergeRequested, MergeResult};
@@ -2015,6 +2402,7 @@ chmod +x "$root/bin/agent-fleet"
                         ok: true,
                         text: String::new(),
                     }),
+                    run: Default::default(),
                     since: now - chrono::Duration::minutes(age_min),
                 },
             );
@@ -2024,6 +2412,7 @@ chmod +x "$root/bin/agent-fleet"
         assert!(!under_way("h", 40, true));
         assert!(!under_way("other", 1, false));
         assert!(!under_way("h", 80, false));
+        assert!(under_way("h", -5, false), "asked by a clock ahead of ours");
     }
 
     #[test]
@@ -2421,6 +2810,86 @@ chmod +x "$root/bin/agent-fleet"
         assert!(behind(&clone, Some(&"0".repeat(40))).await.is_err());
     }
 
+    /// A clone behind its origin whose first `n` fetches find `origin/main` locked, by a real
+    /// git: the remote's `upload-pack` takes the lock as another fetch would, and each run of it
+    /// is a line in the returned file.
+    fn losing_fetches(n: usize) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let (t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let runs = t.path().join("runs");
+        let pack = t.path().join("upload-pack");
+        let lock = clone.join(".git/refs/remotes/origin/main.lock");
+        crate::write_script(
+            &pack,
+            &format!(
+                "#!/bin/sh\necho x >> '{runs}'\nmkdir -p \"$(dirname '{lock}')\"\n\
+                 if [ $(wc -l < '{runs}') -le {n} ]; then : > '{lock}'; else rm -f '{lock}'; fi\n\
+                 exec git-upload-pack \"$@\"\n",
+                runs = runs.display(),
+                lock = lock.display(),
+            ),
+        );
+        sh(
+            &clone,
+            &["config", "remote.origin.uploadpack", pack.to_str().unwrap()],
+        );
+        (t, clone, exe, runs)
+    }
+
+    fn lines(f: &Path) -> usize {
+        std::fs::read_to_string(f).unwrap().lines().count()
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_loses_the_ref_race_once_is_run_again() {
+        let (_t, clone, _exe, runs) = losing_fetches(1);
+        let head = sh(&clone, &["rev-parse", "HEAD"]);
+        assert!(behind(&clone, Some(&head)).await.unwrap().is_some());
+        assert_eq!(lines(&runs), 2);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_always_loses_the_ref_race_gives_up() {
+        let (_t, clone, _exe, runs) = losing_fetches(100);
+        let head = sh(&clone, &["rev-parse", "HEAD"]);
+        let err = behind(&clone, Some(&head)).await.unwrap_err();
+        assert!(lost_ref_race(&format!("{err:#}")), "{err:#}");
+        assert_eq!(lines(&runs), FETCH_TRIES as usize);
+    }
+
+    #[tokio::test]
+    async fn only_a_lost_ref_race_is_tried_again() {
+        for (why, runs) in [
+            (
+                "error: fetching ref refs/remotes/origin/main failed: incorrect old value provided",
+                2,
+            ),
+            ("fatal: could not read from remote repository", 1),
+        ] {
+            let mut ran = 0;
+            let got = retry_fetch(|| {
+                ran += 1;
+                let out = if ran == 1 {
+                    Err(why.to_string())
+                } else {
+                    Ok(())
+                };
+                async move { out }
+            })
+            .await;
+            assert_eq!((ran, got.is_ok()), (runs, runs == 2), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scratch_host_answers_an_update_request_without_updating() {
+        let io = Fake::default();
+        *io.requests.borrow_mut() = pendings(&["r1"]);
+        refuse_updates(&io, "h", Some("abc")).await;
+        assert_eq!(*io.log.borrow(), ["publish r1 ok=false"]);
+        assert_eq!(io.results.borrow()[0].commit(), Some("abc"));
+    }
+
     #[tokio::test]
     async fn a_request_that_was_not_written_is_asked_again_next_interval() {
         let (_t, origin, clone, exe) = fixture();
@@ -2519,7 +2988,7 @@ chmod +x "$root/bin/agent-fleet"
     }
 
     #[tokio::test]
-    async fn a_target_that_failed_to_build_is_not_asked_for_again_until_main_moves() {
+    async fn a_failed_update_is_asked_again_a_few_times_per_target() {
         let t = tempfile::tempdir().unwrap();
         let builds = t.path().join("builds");
         let (_f, origin, clone, exe) = fixture_with(&format!(
@@ -2532,17 +3001,16 @@ chmod +x "$root/bin/agent-fleet"
         let io = Fake::default();
         let (mut seen, mut tm) = (HostUpdates::default(), Timer::default());
         let c = ctx(&clone, &exe, Some(&first));
-        for _ in 0..3 {
+        for _ in 0..UPDATE_TRIES + 2 {
             timer(&io, &c, &mut tm).await;
             tick(&io, &c, &mut seen).await;
         }
-        let built = |n| std::fs::read_to_string(&builds).unwrap().lines().count() == n;
-        assert!(built(1), "built once");
-        assert_eq!(io.log.borrow().iter().filter(|l| *l == "ask").count(), 1);
+        assert_eq!(lines(&builds), UPDATE_TRIES, "then no more");
+        assert_eq!(io.asked.get(), UPDATE_TRIES);
         sh(&origin, &["commit", "-q", "--allow-empty", "-m", "three"]);
         timer(&io, &c, &mut tm).await;
         tick(&io, &c, &mut seen).await;
-        assert!(built(2), "origin/main moved: tried again");
+        assert_eq!(lines(&builds), UPDATE_TRIES + 1, "origin/main moved");
     }
 
     #[test]

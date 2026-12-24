@@ -3083,6 +3083,10 @@ mod tests {
         shell: Duration::from_secs(1),
     };
 
+    /// A limit for a wait a test needs several reads to succeed within: it ends on success, and
+    /// a loaded runner does not get through them inside `FAST`'s (#1616).
+    const LONG: Duration = Duration::from_secs(30);
+
     /// A fake pane, a taken handover, and a start command that appends a line to `started` and
     /// exits `code`.
     async fn rig(fake: Pane, code: i32) -> (tempfile::TempDir, Arc<Pane>, Mux, Vec<String>) {
@@ -3212,7 +3216,11 @@ mod tests {
         );
         let start = vec!["sh".into(), "-c".into(), script];
         let backup = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+        let waits = Waits {
+            shell: LONG,
+            ..FAST
+        };
+        finish(&sock, "w:1", "coordinator", &start, &backup, &waits, None)
             .await
             .unwrap();
         assert_eq!(starts(d.path()), 1, "started once, at the shell");
@@ -3247,7 +3255,8 @@ mod tests {
         *fake.busy.lock().unwrap() = 1;
         let backup = rotating_path(d.path());
 
-        finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+        let waits = Waits { exit: LONG, ..FAST };
+        finish(&sock, "w:1", "coordinator", &start, &backup, &waits, None)
             .await
             .unwrap();
 
@@ -3385,7 +3394,8 @@ mod tests {
         *fake.leave_after.lock().unwrap() = 2;
         let backup = rotating_path(d.path());
 
-        finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+        let waits = Waits { exit: LONG, ..FAST };
+        finish(&sock, "w:1", "coordinator", &start, &backup, &waits, None)
             .await
             .unwrap();
 

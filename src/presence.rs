@@ -15,7 +15,7 @@ use crate::state::{Agent, State, Usage};
 const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
 
 /// How long an away agent is remembered.
-const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
+pub(crate) const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
 /// Where an agent's latest incarnation is in its life, judged against its latest spawn:
 /// derived here and only here; callers match on it instead of re-deriving (#502, #534).
@@ -76,7 +76,7 @@ impl State {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 // One per agent in a map, moved rarely: boxing `Up` would cost more reading than it saves.
 #[allow(clippy::large_enum_variant)]
 pub enum Presence {
@@ -442,6 +442,16 @@ impl Agents {
             Presence::Away { last_session, .. } => Some(last_session),
             Presence::LeftUnseen { .. } => None,
         }
+    }
+
+    /// Every presence whole: `Wire` leaves an away agent's last session out.
+    pub(crate) fn whole(&self) -> &BTreeMap<String, Presence> {
+        &self.0
+    }
+
+    /// What `whole` gave, read back from the hub's saved state.
+    pub(crate) fn from_whole(map: BTreeMap<String, Presence>) -> Self {
+        Agents(map)
     }
 
     /// Nothing of `agent`, which is not up, is remembered.

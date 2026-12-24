@@ -1,4 +1,5 @@
 import type {Board, Finding} from './board.ts';
+import {headingOf} from './inbox.ts';
 
 // A finding in plain words (#1239): who handles it and what happens next, each sentence as the
 // code that acts on the kind does it (doctor.rs, the host's watch, GUIDE.md). `you` only where a
@@ -54,6 +55,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   "fleet-toml": ["the repository's lead", "This checkout's fleet.toml lags the default branch, and the host reads the checkout: pull it."],
   hooks: ["the machine's owner", "A hook agent-fleet needs is missing; the detail names the file and the line to add."],
   rotate: ["the coordinator, then you", "The coordinator's swap to a fresh session failed; the host asks again after its next compaction. If its pane was left at the shell, it needs a start by hand: the BLOCKED tell has the command.", true],
+  shipped: ['you', 'A brief or coordinator text on this machine is behind the shipped one; the detail has the command.'],
   tick: ["you", "No scheduler completes `coordinator tick` on the coordinator's host, so red or conflicting PRs wake nobody; the detail has the scheduler line.", true],
   bug: ["you", "agent-fleet caught a bug in itself: please file an issue with this line.", true],
 };
@@ -133,7 +135,7 @@ export function boardAlerts({state: s, findings, inbox}: Board, tab: string): Al
       .map(([id, stop]) => ({wait: true as const, who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
     ...Object.entries(s.asks ?? {})
       .filter(([id]) => !carded.has(id))
-      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: ask.question})),
+      .map(([id, ask]) => ({wait: true as const, who: ask.by || id, by: ask.by, since: ask.since, text: codeParts(headingOf(id, ask, s.tasks)).join('')})),
   ];
   const found =
     tab === 'findings'

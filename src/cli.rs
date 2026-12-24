@@ -28,7 +28,8 @@ pub(crate) struct Cli {
         hide_default_value = true
     )]
     pub(crate) instance: String,
-    /// Hub URL [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
+    /// Hub URL, or a comma-separated list of the same hub's URLs: the first that answers is used
+    /// until it fails [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
     #[arg(long, global = true, env = "AGENT_FLEET_HUB")]
     pub(crate) hub: Option<String>,
     /// Bearer token file [default: <data dir>/token].
@@ -64,7 +65,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         db: Option<PathBuf>,
         /// Read the log and fold it, read-only, and exit 0 when this binary can run it. A hub
-        /// follows a replaced binary only after this passes.
+        /// follows a replaced binary only after this passes. The folded state is saved beside the
+        /// log (`hub.state.json`), so the start that follows is short.
         #[arg(long)]
         check: bool,
     },
@@ -130,6 +132,9 @@ pub(crate) enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// What a host starts to run one merge gate apart from itself (#1412).
+    #[command(hide = true)]
+    JobRun { dir: PathBuf },
     /// Report a release gate run to the hub: `started` (prints `gate.started <run>`), one `lane`
     /// per lane, `finished` with the verdict, so a release is a state the board shows. A red
     /// `finished` also opens one unowned root-cause task for the run.
@@ -338,6 +343,7 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
         task: Option<String>,
+        /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
@@ -349,10 +355,27 @@ pub(crate) enum Cmd {
         /// primary button.
         #[arg(long = "rec")]
         recommendation: Option<String>,
-        /// Context shown under the question; its http(s) URLs become links, and a
-        /// "Label: <url>" line becomes an "Open <label>" link.
-        #[arg(long)]
+        /// Context shown under the question. A line holds at most 280 characters (links not
+        /// counted) and one link. http(s) URLs and owner/repo#n become links, and a
+        /// "Label: <url>" line becomes an "Open <label>" link. Write one item per line:
+        ///
+        /// - owner/repo#101 developer tool: also deletes old test databases
+        /// - owner/repo#102 two-way sync: users edit fields, the other side gets the change
+        /// All are green and need one approval. This only asks for reviews; nothing merges.
+        #[arg(long, verbatim_doc_comment, allow_hyphen_values = true)]
+        // a list starts "- "
+        // The example is as `ask` takes it: its last line stands right under the list.
+        #[allow(clippy::doc_lazy_continuation)]
         context: Option<String>,
+        /// A command for the operator to run goes here, never into the question, which says what
+        /// it does in plain words; repeatable. The card shows each in its own block with a Copy
+        /// button. One line, at most 1000 characters, no invisible characters. It is written
+        /// into the context as `$ <machine>: <command>`.
+        #[arg(long = "run", value_name = "COMMAND", allow_hyphen_values = true)]
+        run: Vec<String>,
+        /// The machine the `--run` commands are for [default: this one].
+        #[arg(long, value_name = "MACHINE", requires = "run")]
+        run_on: Option<String>,
         /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask
         /// is then sent, never spooled: its pictures go up right after it.
         #[arg(long = "image", value_name = "FILE")]
@@ -568,7 +591,8 @@ pub(crate) enum Cmd {
     /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
     /// domain's lead or the root coordinator may; a name already up or still named by a record,
     /// one herdr refuses, or an agent on a host too old to follow renames is refused. A name only
-    /// earlier sessions of the same job left is taken over with its records.
+    /// earlier sessions of the same job left is taken over with its records. So is one only this
+    /// same session's own tells name, from a time its herdr pane alone was called so.
     Rename {
         /// The agent: its short name or full id, old or new.
         agent: String,
@@ -634,11 +658,13 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "REASON")]
         skip_review: Option<String>,
     },
-    /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
+    /// Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`.
     /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
     /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text,
     /// and the PR's head sha in the text.
+    /// One that does not move the PR, as another agent is its implementer, is sent with a note
+    /// on stderr of what is missing.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
@@ -977,6 +1003,10 @@ pub(crate) enum HookCmd {
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
     /// passes its stdout through. Always exits 0.
     Statusline {
+        /// Print the fleet's own short line (context used, the 5 hour and week limits) when
+        /// there is no command, or it fails or takes over 5 s. A spawned claude runs with it.
+        #[arg(long)]
+        line: bool,
         /// The status line to wrap, as `-- <cmd> <args>…`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,

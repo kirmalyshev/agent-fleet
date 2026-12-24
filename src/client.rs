@@ -151,7 +151,8 @@ impl Paths {
         out
     }
 
-    /// The hub this instance uses: what `agent-fleet hub` last wrote here, or the local default.
+    /// The hub this instance uses, one URL or a list (`Client::new`): what `agent-fleet hub` last
+    /// wrote here, or the local default.
     pub fn hub_url(&self) -> String {
         std::fs::read_to_string(self.hub_file())
             .ok()
@@ -277,9 +278,105 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
 /// How long ordinary writes spool without asking the hub after a post got no answer.
 const COOLDOWN: Duration = Duration::from_secs(60);
 
+/// How much later each next URL of a list is tried: an address that takes packets and never
+/// answers costs a command this, not a connect timeout.
+const NEXT_HUB_AFTER: Duration = Duration::from_millis(250);
+
+/// How long a post waits for the hub's answer before the event goes to the spool.
+const POST_TIMEOUT: Duration = Duration::from_secs(10);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_POST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn post_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_POST.get() {
+        return short;
+    }
+    POST_TIMEOUT
+}
+
+/// How long a URL of a list has to answer a probe, which costs a hub next to nothing. One that
+/// connects and stays silent is a hub that hangs, or one still reading its log.
+///
+/// It ends clearly after `CONNECT_LIMIT`: were the two equal, the probe's own limit would end one
+/// to an address that drops packets, which would then pass for a silent hub (#1480).
+const PROBE_LIMIT: Duration = Duration::from_secs(4);
+
+/// How long connecting may take.
+const CONNECT_LIMIT: Duration = Duration::from_secs(3);
+
+/// The hub's URLs, in the order to try them (#1427): one hub at several addresses.
+struct Hubs {
+    urls: Vec<String>,
+    pick: std::sync::Mutex<Pick>,
+}
+
+#[derive(Default)]
+struct Pick {
+    /// The URL in use, kept until a request to it fails.
+    now: Option<usize>,
+    /// The URL last said to be in use. Until one is said, that is the first.
+    said: usize,
+}
+
+impl Hubs {
+    /// A comma-separated list, or one URL. Never empty: an empty one fails at the first request.
+    fn parse(list: &str) -> Self {
+        let mut urls: Vec<String> = list
+            .split(',')
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if urls.is_empty() {
+            urls.push(String::new());
+        }
+        Self {
+            urls,
+            pick: Default::default(),
+        }
+    }
+
+    /// Uses URL `i` from now on. Returns what to log when that is a change.
+    fn picked(&self, i: usize) -> Option<String> {
+        let mut pick = self.pick.lock().unwrap();
+        pick.now = Some(i);
+        let before = std::mem::replace(&mut pick.said, i);
+        (before != i).then(|| format!("now using hub {} (was {})", self.urls[i], self.urls[before]))
+    }
+
+    /// A request to URL `i` failed: the next one looks for a hub again. A late failure of a URL
+    /// already left changes nothing.
+    fn failed(&self, i: usize) {
+        let mut pick = self.pick.lock().unwrap();
+        if pick.now == Some(i) {
+            pick.now = None;
+        }
+    }
+}
+
+/// The URL a request goes to.
+struct Target {
+    i: usize,
+    /// It took the token, now or when it was picked. Otherwise it is only the likeliest one, and
+    /// looking again at once finds nothing better.
+    ours: bool,
+    /// Every URL of the list refused the token.
+    all_refused: bool,
+}
+
+/// Whether `r` is an answer a hub gives, not a web server's that has its address now: a hub
+/// speaks JSON and event streams to a client.
+fn from_hub(r: &reqwest::Response) -> bool {
+    r.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("application/json") || t.starts_with("text/event-stream"))
+}
+
 #[derive(Clone)]
 pub struct Client {
-    base: String,
+    hubs: std::sync::Arc<Hubs>,
     token: String,
     http: reqwest::Client,
     spool: PathBuf,
@@ -348,35 +445,141 @@ enum Post {
 }
 
 impl Client {
+    /// `base` is the hub's URL, or a comma-separated list of them (`Hubs`).
     pub fn new(base: &str, token: String, spool: PathBuf) -> Self {
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
+            .connect_timeout(CONNECT_LIMIT)
             .build()
             .expect("http client");
         Self {
-            base: base.trim_end_matches('/').to_string(),
+            hubs: std::sync::Arc::new(Hubs::parse(base)),
             token,
             http,
             spool,
             cooling_until: Default::default(),
-            post_timeout: Duration::from_secs(10),
+            post_timeout: post_timeout(),
             #[cfg(test)]
             before_spool_append: None,
         }
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+    /// The hub URL requests go to now; the first when none answers.
+    pub(crate) async fn hub_url(&self) -> &str {
+        &self.hubs.urls[self.hub().await.map_or(0, |t| t.i)]
+    }
+
+    /// The URL in use, else the first of the list that answers with this token. With none, the
+    /// likeliest: one that connects and stays silent, else one that answered otherwise; the
+    /// caller's own request then says what is wrong. `Err` when none could be connected to.
+    async fn hub(&self) -> reqwest::Result<Target> {
+        let target = |i, ours, all_refused| Target {
+            i,
+            ours,
+            all_refused,
+        };
+        // Nothing to choose between, so nothing to look for after a failure either.
+        if self.hubs.urls.len() == 1 {
+            return Ok(target(0, false, false));
+        }
+        let now = self.hubs.pick.lock().unwrap().now;
+        if let Some(i) = now {
+            return Ok(target(i, true, false));
+        }
+        let mut probes: futures_util::stream::FuturesUnordered<_> =
+            (0..self.hubs.urls.len()).map(|i| self.probe(i)).collect();
+        // The first URL, in the list's order, of each kind of failure.
+        let first = |seen: Option<usize>, i: usize| Some(seen.map_or(i, |s| s.min(i)));
+        let (mut silent, mut answered, mut refused) = (None, None, 0);
+        let mut dead: Option<(usize, reqwest::Error)> = None;
+        while let Some((i, res)) = probes.next().await {
+            match res {
+                Ok(r) if r.status().is_success() && from_hub(&r) => {
+                    if let Some(line) = self.hubs.picked(i) {
+                        eprintln!("agent-fleet: {line}");
+                    }
+                    return Ok(target(i, true, false));
+                }
+                Ok(r) => {
+                    answered = first(answered, i);
+                    refused += usize::from(r.status() == StatusCode::UNAUTHORIZED);
+                }
+                Err(e) if e.is_connect() => {
+                    if dead.as_ref().is_none_or(|(d, _)| i < *d) {
+                        dead = Some((i, e));
+                    }
+                }
+                Err(_) => silent = first(silent, i),
+            }
+        }
+        match (silent.or(answered), dead) {
+            (None, Some((_, e))) => Err(e),
+            (i, _) => Ok(target(
+                i.unwrap_or(0),
+                false,
+                refused == self.hubs.urls.len(),
+            )),
+        }
+    }
+
+    /// Asks URL `i` for `/schema`: every hub has it, behind the token, and answers it without its
+    /// log's lock.
+    async fn probe(&self, i: usize) -> (usize, reqwest::Result<reqwest::Response>) {
+        tokio::time::sleep(NEXT_HUB_AFTER * i as u32).await;
+        let res = self
+            .http
+            .get(format!("{}/schema", self.hubs.urls[i]))
+            .bearer_auth(&self.token)
+            .timeout(PROBE_LIMIT)
+            .send()
+            .await;
+        (i, res)
+    }
+
+    /// Sends the request `build` makes for a hub URL. With a list, a failure, a `401` (a hub is
+    /// there, but another one) or an answer no hub gives leaves that URL. A request no hub took,
+    /// refused so or never connected, goes to the next URL that takes the token.
+    async fn send(
+        &self,
+        build: impl Fn(&str) -> reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let to = |i: usize| build(&self.hubs.urls[i]).bearer_auth(&self.token).send();
+        let target = self.hub().await?;
+        let mut res = to(target.i).await;
+        let untaken = match &res {
+            Ok(r) if r.status() == StatusCode::UNAUTHORIZED => true,
+            Ok(r) if from_hub(r) => return res,
+            // It may have reached the hub through a proxy: not sent twice.
+            Ok(_) => false,
+            Err(e) => e.is_connect(),
+        };
+        self.hubs.failed(target.i);
+        let mut all_refused = target.all_refused;
+        if untaken
+            && target.ours
+            && let Ok(next) = self.hub().await
+        {
+            all_refused = next.all_refused;
+            if next.ours {
+                res = to(next.i).await;
+                if res.is_err() {
+                    self.hubs.failed(next.i);
+                }
+            }
+        }
+        match res {
+            Ok(r) if all_refused && r.status() == StatusCode::UNAUTHORIZED => Ok(every_refused(&r)),
+            res => res,
+        }
     }
 
     async fn post(&self, event: &Value) -> Post {
         let res = self
-            .http
-            .post(self.url("/events"))
-            .bearer_auth(&self.token)
-            .timeout(self.post_timeout)
-            .json(event)
-            .send()
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}/events"))
+                    .timeout(self.post_timeout)
+                    .json(event)
+            })
             .await;
         let res = match res {
             Ok(r) => {
@@ -389,6 +592,10 @@ impl Client {
             }
         };
         let status = res.status();
+        if status.is_success() && !from_hub(&res) {
+            // Taken for a yes, it would lose the event.
+            return Post::Transient(format!("{status}, but not from a hub"));
+        }
         let body: Value = res.json().await.unwrap_or_default();
         if status.is_success() {
             Post::Ok {
@@ -469,13 +676,14 @@ impl Client {
 
     /// Attaches a picture to the open ask `ask` (#761); never spooled. Returns its name on the hub.
     pub async fn attach_image(&self, ask: &str, bytes: Vec<u8>) -> Result<String> {
+        let bytes = axum::body::Bytes::from(bytes);
         let res = self
-            .http
-            .post(self.url(&format!("/asks/{ask}/images")))
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(60))
-            .body(bytes)
-            .send()
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}/asks/{ask}/images"))
+                    .timeout(Duration::from_secs(60))
+                    .body(bytes.clone())
+            })
             .await
             .context("hub unreachable")?;
         let status = res.status();
@@ -799,11 +1007,7 @@ impl Client {
 
     async fn get_within(&self, path: &str, limit: Duration) -> Result<reqwest::Response> {
         let res = self
-            .http
-            .get(self.url(path))
-            .bearer_auth(&self.token)
-            .timeout(limit)
-            .send()
+            .send(|hub| self.http.get(format!("{hub}{path}")).timeout(limit))
             .await?;
         if !res.status().is_success() {
             let status = res.status();
@@ -832,12 +1036,12 @@ impl Client {
     /// Returns the `ask.answered` id.
     pub async fn answer(&self, ask: &str, answer: &str, approve: bool) -> Result<String> {
         let res = self
-            .http
-            .post(self.url("/board/answer"))
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(10))
-            .json(&serde_json::json!({ "ask": ask, "answer": answer, "approve": approve }))
-            .send()
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}/board/answer"))
+                    .timeout(Duration::from_secs(10))
+                    .json(&serde_json::json!({ "ask": ask, "answer": answer, "approve": approve }))
+            })
             .await?;
         let status = res.status();
         let body: Value = res.json().await.unwrap_or_default();
@@ -891,14 +1095,16 @@ impl Client {
         after: Option<&str>,
         mut f: impl FnMut(Event) -> Result<()>,
     ) -> Result<()> {
-        let mut req = self
-            .http
-            .get(self.url("/events/stream"))
-            .bearer_auth(&self.token);
-        if let Some(id) = after {
-            req = req.query(&[("after", id)]);
-        }
-        let res = req.send().await?.error_for_status()?;
+        let res = self
+            .send(|hub| {
+                let req = self.http.get(format!("{hub}/events/stream"));
+                match after {
+                    Some(id) => req.query(&[("after", id)]),
+                    None => req,
+                }
+            })
+            .await?
+            .error_for_status()?;
         let mut bytes = res.bytes_stream();
         let mut buf = Vec::new();
         while let Some(chunk) = bytes.next().await {
@@ -909,6 +1115,17 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// The hub's `401`, `r`, saying that no URL of the list took the token.
+fn every_refused(r: &reqwest::Response) -> reqwest::Response {
+    use reqwest::ResponseBuilderExt;
+    axum::http::Response::builder()
+        .status(r.status())
+        .url(r.url().clone())
+        .body(serde_json::json!({ "error": "every hub refused our token" }).to_string())
+        .expect("a status and a body")
+        .into()
 }
 
 /// Removes every complete SSE frame from `buf` and returns its `data`. Works on bytes, so a
@@ -1088,6 +1305,295 @@ mod tests {
         );
         let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, hub)
+    }
+
+    #[test]
+    fn a_hub_list_is_split_and_a_change_is_said_once() {
+        let one = Hubs::parse("http://a:1/");
+        assert_eq!(one.urls, ["http://a:1"]);
+        let two = Hubs::parse(" http://a:1/, http://b:2 ,");
+        assert_eq!(two.urls, ["http://a:1", "http://b:2"]);
+        assert_eq!(Hubs::parse(",").urls, [""], "always one to name");
+
+        assert_eq!(two.picked(0), None, "the first is what a reader expects");
+        two.failed(0);
+        let line = two.picked(1).unwrap();
+        assert_eq!(line, "now using hub http://b:2 (was http://a:1)");
+        two.failed(1);
+        assert_eq!(two.picked(1), None, "the same one again is no change");
+        two.failed(0);
+        assert_eq!(
+            two.pick.lock().unwrap().now,
+            Some(1),
+            "a late failure of a URL already left"
+        );
+        assert!(two.picked(0).is_some(), "back to the first is a change");
+    }
+
+    /// #1427: the first URL refuses the connection and the second is another instance's hub,
+    /// which refuses the token: the third is used, and kept.
+    #[tokio::test]
+    async fn a_hub_list_uses_the_first_that_answers_with_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign = format!("http://{}", other.local_addr().unwrap());
+        let app = router(
+            Hub::new(Store::open(&dir.path().join("other.db")).unwrap()).unwrap(),
+            "another".into(),
+        );
+        let other = tokio::spawn(async move { axum::serve(other, app).await.unwrap() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+
+        let down = "http://127.0.0.1:1";
+        let list = format!("{down},{foreign},{base}");
+        let c = Client::new(&list, "tok".into(), dir.path().join("spool.jsonl"));
+        assert_eq!(
+            c.write(&block(1)).await.unwrap(),
+            Sent::Accepted { duplicate: false }
+        );
+        assert_eq!(c.events_after(None).await.unwrap().len(), 1);
+        assert_eq!(c.hub_url().await, base);
+        assert_eq!(c.hubs.pick.lock().unwrap().said, 2, "the change was said");
+
+        // The one in use goes away: the write that finds out is sent, not spooled.
+        let c = Client::new(
+            &format!("{down},{base}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        c.hubs.picked(0);
+        assert_eq!(
+            c.write(&block(2)).await.unwrap(),
+            Sent::Accepted { duplicate: false }
+        );
+        assert_eq!(c.hub_url().await, base);
+
+        // The address in use is another hub's by now: the request that finds out moves on.
+        let c = Client::new(
+            &format!("{foreign},{base}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        c.hubs.picked(0);
+        assert_eq!(c.events_after(None).await.unwrap().len(), 2);
+        assert_eq!(c.hub_url().await, base);
+        c.hubs.picked(0);
+        assert_eq!(
+            c.write(&block(3)).await.unwrap(),
+            Sent::Accepted { duplicate: false },
+            "a write moves on too"
+        );
+
+        // Only a hub that refuses the token answers: its 401 is the error, not the dead URL's.
+        let c = Client::new(
+            &format!("{down},{foreign}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        let err = c.events_after(None).await.unwrap_err();
+        let refused = err.downcast_ref::<Refused>().unwrap();
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.message, "missing or wrong bearer token");
+
+        // Every one refuses it: the first is kept, and the error says so. A write is not lost.
+        let spool = dir.path().join("refused.jsonl");
+        let c = Client::new(&format!("{base},{foreign}"), "wrong".into(), spool.clone());
+        let err = c.events_after(None).await.unwrap_err();
+        let refused = err.downcast_ref::<Refused>().unwrap();
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.message, "every hub refused our token");
+        assert_eq!(c.hub_url().await, base);
+        match c.write(&block(4)).await.unwrap() {
+            Sent::Spooled(why) => assert!(why.contains("every hub refused our token"), "{why}"),
+            sent => panic!("{sent:?}"),
+        }
+        assert!(spool.exists());
+        hub.abort();
+        other.abort();
+    }
+
+    /// A stand-in hub that answers while `up`, and otherwise drops the connection. Counts what
+    /// it was asked.
+    async fn switched_hub(
+        up: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(up));
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (is_up, count) = (up.clone(), asked.clone());
+        let app = axum::Router::new().fallback(move || {
+            let (is_up, count) = (is_up.clone(), count.clone());
+            async move {
+                count.fetch_add(1, SeqCst);
+                assert!(is_up.load(SeqCst), "down: drops the connection");
+                axum::Json(serde_json::json!([]))
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, up, asked)
+    }
+
+    /// #1480: the hub's old address is a web server's now, which answers everything, or nothing it
+    /// knows. Neither is taken for the hub, and a client that was using it leaves it.
+    #[tokio::test]
+    async fn a_hub_list_leaves_an_address_that_is_no_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let page = axum::Router::new().fallback(|| async { "welcome" });
+        for (n, app) in [page, axum::Router::new()].into_iter().enumerate() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let web = format!("http://{}", listener.local_addr().unwrap());
+            let web_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let spool = dir.path().join(format!("spool{n}.jsonl"));
+            let c = Client::new(&format!("{web},{base}"), "tok".into(), spool);
+            assert_eq!(c.hub_url().await, base);
+            c.hubs.picked(0);
+            assert!(c.events_after(None).await.is_err(), "not sent twice");
+            c.events_after(None).await.unwrap();
+            assert_eq!(c.hub_url().await, base);
+            // Its 200 to a write is no hub's yes: the event is kept, and the hub gets it.
+            c.hubs.picked(0);
+            let sent = c.write(&block(n as u32)).await.unwrap();
+            assert!(matches!(sent, Sent::Spooled(_)), "{sent:?}");
+            assert_eq!(c.flush_spool().await.unwrap().sent, 1);
+            web_server.abort();
+        }
+        hub.abort();
+    }
+
+    /// #1480: with no hub to find, a call looks once, and asks only a URL that took a connection.
+    #[tokio::test]
+    async fn a_hub_list_with_no_hub_up_is_looked_through_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let (down, down2) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
+        let (flaky, _, asked) = switched_hub(false).await;
+        let list = format!("{down},{flaky}");
+        let c = Client::new(&list, "tok".into(), dir.path().join("spool.jsonl"));
+        assert!(c.events_after(None).await.is_err());
+        assert_eq!(asked.load(SeqCst), 2, "one probe and the request itself");
+
+        // Callers tell an unreachable hub by its error's kind.
+        let list = format!("{down},{down2}");
+        let c = Client::new(&list, "tok".into(), dir.path().join("spool.jsonl"));
+        let err = c.events_after(None).await.unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_connect(), "{err:?}");
+        assert!(err.url().unwrap().as_str().starts_with(down), "{err}");
+        assert_eq!(c.hub_url().await, down);
+    }
+
+    /// An address that drops packets: a listener whose queue is full, so it takes no connection
+    /// while what is returned with its URL is held.
+    async fn dropping_address() -> (
+        String,
+        (tokio::net::TcpListener, Vec<tokio::net::TcpStream>),
+    ) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let at = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let connect = tokio::net::TcpStream::connect(at);
+            match tokio::time::timeout(Duration::from_secs(1), connect).await {
+                Ok(stream) => held.push(stream.unwrap()),
+                Err(_) => return (format!("http://{at}"), (listener, held)),
+            }
+        }
+        panic!("the queue of {at} never filled");
+    }
+
+    /// #1563: the shipped wait for a post.
+    #[test]
+    fn a_post_waits_ten_seconds_for_the_hubs_answer() {
+        assert_eq!(POST_TIMEOUT, Duration::from_secs(10));
+    }
+
+    /// #1480: an address that drops packets is a dead one, not a hub that hangs: with nothing
+    /// else no request follows the probes, and it does not hide what another URL answered.
+    #[tokio::test]
+    async fn an_address_that_drops_packets_is_dead_not_silent() {
+        assert!(
+            PROBE_LIMIT >= CONNECT_LIMIT + Duration::from_secs(1),
+            "connecting must end first"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ((one, _held1), (two, _held2)) = tokio::join!(dropping_address(), dropping_address());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let client = |list: String, token: &str, spool: &str| {
+            Client::new(&list, token.into(), dir.path().join(spool))
+        };
+        let dead = client(format!("{one},{two}"), "tok", "dead.jsonl");
+        let refused = client(format!("{one},{foreign}"), "wrong", "refused.jsonl");
+        let (dead, refused) = tokio::join!(dead.events_after(None), refused.events_after(None));
+
+        let err = dead.unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_connect(), "{err:?}");
+        let asked = err.url().unwrap().path();
+        assert_eq!(asked, "/schema", "the probe's error, no request after it");
+        let err = refused.unwrap_err();
+        let err = err.downcast_ref::<Refused>().expect("the hub's own 401");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        hub.abort();
+    }
+
+    /// #1427: the first URL coming back does not take a client off the one that works.
+    #[tokio::test]
+    async fn a_hub_list_keeps_the_working_url_until_it_fails() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let (first, first_up, first_asked) = switched_hub(false).await;
+        let (second, second_up, _) = switched_hub(true).await;
+        let list = format!("{first},{second}");
+        let c = Client::new(&list, "tok".into(), dir.path().join("spool.jsonl"));
+        c.events_after(None).await.unwrap();
+        assert_eq!(c.hub_url().await, second);
+
+        first_up.store(true, SeqCst);
+        let before = first_asked.load(SeqCst);
+        for _ in 0..3 {
+            c.events_after(None).await.unwrap();
+        }
+        assert_eq!(c.hub_url().await, second);
+        assert_eq!(first_asked.load(SeqCst), before, "the first is not asked");
+
+        second_up.store(false, SeqCst);
+        assert!(
+            c.events_after(None).await.is_err(),
+            "it had the request: not sent twice"
+        );
+        c.events_after(None).await.unwrap();
+        assert_eq!(c.hub_url().await, first);
+    }
+
+    /// One URL is asked for what the caller wants and nothing else.
+    #[tokio::test]
+    async fn a_single_hub_url_is_never_probed() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let (base, up, asked) = switched_hub(true).await;
+        let c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
+        c.events_after(None).await.unwrap();
+        assert_eq!(asked.load(SeqCst), 1);
+        up.store(false, SeqCst);
+        assert!(c.events_after(None).await.is_err());
+        up.store(true, SeqCst);
+        c.events_after(None).await.unwrap();
+        assert_eq!(c.hub_url().await, base);
     }
 
     #[tokio::test]
@@ -1720,14 +2226,10 @@ mod tests {
     #[tokio::test]
     async fn a_hung_hub_costs_one_timeout_then_writes_spool_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Nothing accepts until the writes are done: the kernel completes each connection and
+        // queues it, so the hub never answers and the queue counts the client's attempts.
+        let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", hung.local_addr().unwrap());
-        let held = tokio::spawn(async move {
-            let mut conns = Vec::new();
-            while let Ok(c) = hung.accept().await {
-                conns.push(c);
-            }
-        });
         let mut c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
         c.post_timeout = Duration::from_millis(300);
         let events: Vec<_> = (1..5).map(block).collect();
@@ -1735,15 +2237,12 @@ mod tests {
             c.write(&events[0]).await.unwrap(),
             Sent::Spooled(_)
         ));
-        let quick = std::time::Instant::now();
         for e in &events[1..] {
             assert!(matches!(c.write(e).await.unwrap(), Sent::Spooled(_)));
         }
-        assert!(
-            quick.elapsed() < Duration::from_millis(250),
-            "no more timeouts"
-        );
-        held.abort();
+        hung.set_nonblocking(true).unwrap();
+        let connections = std::iter::from_fn(|| hung.accept().ok()).count();
+        assert_eq!(connections, 1, "no more timeouts");
         let ids: Vec<_> = c
             .spool_lines()
             .unwrap()

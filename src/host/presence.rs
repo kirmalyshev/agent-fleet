@@ -16,6 +16,68 @@ fn relabelled(label: &str, old: &str, new: &str) -> Option<String> {
     spawned.then(|| format!("{new}{rest}"))
 }
 
+/// What a rename does to the label of the workspace its agent sits in.
+#[derive(Debug, PartialEq)]
+pub(crate) enum LabelMove {
+    Relabel {
+        workspace: String,
+        label: String,
+    },
+    /// The label stays, and why, for a person to read.
+    Keep(String),
+}
+
+/// The renamed agent's own workspace takes its new name (#795): a herdr workspace with no other
+/// agent in it, still labelled with the old name, is the one its spawn made for it. A pane at a
+/// shell does not make it shared (#1503). `None`: there is no label to keep in step, as on Orca
+/// and tmux, or it has the new name already.
+pub(crate) async fn label_move(
+    mux: &crate::mux::Mux,
+    pane: &str,
+    old: &str,
+    new: &str,
+) -> Result<Option<LabelMove>> {
+    let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (mux, pane.split_once(':')) else {
+        return Ok(None);
+    };
+    let get = json!({ "workspace_id": ws });
+    let info = match herdr_call(mux, "workspace.get", get).await {
+        Ok(info) => info,
+        // No such workspace: nothing to keep in step.
+        Err(e) if mux_gone(&e, &["workspace_not_found"]) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let label = info["workspace"]["label"].as_str().unwrap_or_default();
+    if relabelled(label, new, new).is_some() {
+        return Ok(None);
+    }
+    let keeps = format!("its workspace keeps the label `{label}`");
+    let Some(relabel) = relabelled(label, old, new) else {
+        return Ok(Some(LabelMove::Keep(format!(
+            "{keeps}: it is not the agent's old name, so someone chose it"
+        ))));
+    };
+    let listed = herdr_call(mux, "pane.list", json!({})).await?;
+    let panes = listed["panes"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("pane.list: no panes"))?;
+    let other = panes.iter().find(|p| {
+        p["workspace_id"] == ws
+            && p["pane_id"] != pane
+            && p.get("agent").is_some_and(|a| !a.is_null())
+    });
+    Ok(Some(match other {
+        Some(p) => LabelMove::Keep(format!(
+            "{keeps}: another agent is in it, in pane {}",
+            p["pane_id"].as_str().unwrap_or("?")
+        )),
+        None => LabelMove::Relabel {
+            workspace: ws.to_string(),
+            label: relabel,
+        },
+    }))
+}
+
 fn agent_state(v: &Value) -> AgentState {
     serde_json::from_value(v.clone()).unwrap_or(AgentState::Unknown)
 }
@@ -74,6 +136,11 @@ fn session_of(info: &Value) -> Option<&str> {
         .as_str()
         .filter(|s| !s.is_empty())
 }
+
+/// What `HostStats.recent` says of a failed `agent.get`, `agent.rename` and `events.subscribe`.
+const PANE_UNREAD: &str = "herdr did not describe this pane.";
+const NOT_RENAMED: &str = "herdr did not rename the agent in this pane.";
+const WATCH_LOST: &str = "The watch on this pane's status was lost. It is started again.";
 
 impl Host {
     /// Records the agent in `pane` and publishes `agent.up`. Returns the generation to watch.
@@ -155,9 +222,12 @@ impl Host {
             // Timed: this runs under the one pane write permit.
             let call = herdr_call(&self.cfg.mux, "agent.rename", params);
             let renamed = tokio::time::timeout(Duration::from_secs(10), call).await;
-            if let Err(e) = renamed.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer"))) {
-                bump(&self.n.herdr_errors);
-                eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
+            match renamed.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer"))) {
+                Ok(_) => self.answered(name, NOT_RENAMED),
+                Err(e) => {
+                    self.failed(Counted::Herdr, name.as_str(), NOT_RENAMED);
+                    eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
+                }
             }
         }
         self.note_session(&agent, pane, info, asked);
@@ -528,9 +598,12 @@ impl Host {
     /// `agent-fleet adopt` renamed `pane` in herdr: register its agent under the new name.
     pub(crate) async fn adopt(self: &Arc<Self>, pane: &str) {
         match herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await {
-            Ok(info) => self.adopted(pane, &info["agent"]).await,
+            Ok(info) => {
+                self.answered(&self.subject_of(pane), PANE_UNREAD);
+                self.adopted(pane, &info["agent"]).await
+            }
             Err(e) => {
-                bump(&self.n.herdr_errors);
+                self.failed(Counted::Herdr, self.subject_of(pane), PANE_UNREAD);
                 eprintln!("agent-fleet host: adopt {pane}: {e:#}");
             }
         }
@@ -583,27 +656,15 @@ impl Host {
         self.watch_pane(pane.to_string(), epoch);
     }
 
-    /// The renamed agent's own workspace takes its new name (#795): a herdr workspace with this
-    /// one pane, still labelled with the old name, is the one its spawn made for it. A shared
-    /// workspace, or one someone relabelled, keeps its label. Orca and tmux have no workspace
-    /// label to keep in step.
+    /// Moves the label of the renamed agent's workspace, as `label_move` says.
     async fn relabel_workspace(&self, pane: &str, old: &str, new: &str) -> Result<()> {
-        let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (&self.cfg.mux, pane.split_once(':'))
-        else {
-            return Ok(());
-        };
-        let get = json!({ "workspace_id": ws });
-        let info = match herdr_call(&self.cfg.mux, "workspace.get", get).await {
-            Ok(info) => info,
-            // No such workspace: nothing to keep in step.
-            Err(e) if mux_gone(&e, &["workspace_not_found"]) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let w = &info["workspace"];
-        let label = w["label"].as_str().unwrap_or_default();
-        if let (Some(1), Some(relabel)) = (w["pane_count"].as_u64(), relabelled(label, old, new)) {
-            let params = json!({ "workspace_id": ws, "label": relabel });
-            herdr_call(&self.cfg.mux, "workspace.rename", params).await?;
+        match label_move(&self.cfg.mux, pane, old, new).await? {
+            Some(LabelMove::Relabel { workspace, label }) => {
+                let params = json!({ "workspace_id": workspace, "label": label });
+                herdr_call(&self.cfg.mux, "workspace.rename", params).await?;
+            }
+            Some(LabelMove::Keep(why)) => eprintln!("agent-fleet host: {pane}: {why}"),
+            None => {}
         }
         Ok(())
     }
@@ -663,9 +724,14 @@ impl Host {
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
                 {
-                    Ok(_) => l.name = Some(name.to_string()),
+                    Ok(_) => {
+                        self.rename_failures(old_name, name);
+                        self.answered(name, NOT_RENAMED);
+                        l.name = Some(name.to_string());
+                    }
                     Err(e) => {
-                        bump(&self.n.herdr_errors);
+                        self.rename_failures(old_name, name);
+                        self.failed(Counted::Herdr, name, NOT_RENAMED);
                         eprintln!("agent-fleet host: rename {pane} to {name} (retried): {e:#}");
                         failed.insert(pane.clone(), Instant::now());
                     }
@@ -790,14 +856,28 @@ impl Host {
         // not in the retire that may follow. That one can end minutes later, when a respawn
         // under the same name already uses the dir; and none follows for a handoff's old
         // agent, a tree already removed or, on a close alone, a repo without a `retire` hook.
-        let respawning = self
-            .view()
-            .is_ok_and(|v| crate::cache::respawning(&v.state, &l.agent));
+        let view = self.view().ok();
+        let respawning = view
+            .as_ref()
+            .is_some_and(|v| crate::cache::respawning(&v.state, &l.agent));
         if closed
             && !respawning
             && let Some(d) = crate::tmpdir::dir(&l.agent)
         {
-            crate::tmpdir::remove_logged(&d);
+            // A retire closed this pane and has not removed its tree (#1444).
+            if crate::tmpdir::held(&d) {
+                eprintln!(
+                    "agent-fleet host: scratch dir {} kept: a retire holds it",
+                    d.display()
+                );
+            } else {
+                // What it left running in there is found first (#1440); the stop takes its
+                // grace beside this report, not inside it.
+                if let Some(v) = view {
+                    self.stop_scratch_leaks(v, &l.agent).await;
+                }
+                crate::tmpdir::remove_logged(&d);
+            }
         }
         if let Some((repo, wt, issue)) = target {
             self.retire_closed(l.agent, repo, wt, issue);
@@ -984,7 +1064,7 @@ impl Host {
                 match host.watch(&pane, epoch).await {
                     Ok(()) => return,
                     Err(why) => {
-                        bump(&host.n.herdr_errors);
+                        host.failed(Counted::Herdr, host.subject_of(&pane), WATCH_LOST);
                         eprintln!("agent-fleet host: watch {pane}: {why:#}; again in {wait:?}");
                         tokio::time::sleep(wait).await;
                         wait = backoff(wait);
@@ -1000,6 +1080,7 @@ impl Host {
         let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
         let info = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await?;
+        self.answered(&self.subject_of(pane), WATCH_LOST);
         if running_agent(&info).is_none() && !self.restart_holds(pane) {
             self.agent_down_of(pane, Some(epoch), "agent left the pane")
                 .await;
@@ -1136,7 +1217,8 @@ impl Host {
         loop {
             let started = Instant::now();
             if let Err(err) = self.presence_once().await {
-                bump(&self.n.herdr_errors);
+                let what = "The watch on herdr's panes stopped. It is started again.";
+                self.failed(Counted::Herdr, "presence", what);
                 eprintln!("agent-fleet host: presence: {err:#}; again in {wait:?}");
             }
             if started.elapsed() > Duration::from_secs(60) {
@@ -1163,6 +1245,7 @@ impl Host {
         for (pane, epoch) in self.inventory().await? {
             self.watch_pane(pane, epoch);
         }
+        self.recovered(Counted::Herdr, "presence");
         // Pushed events wake the loop; the slow re-read below reconciles what none announced
         // (a rename, an agent leaving its pane), as Orca's and tmux's polls always did.
         let mut slow = tokio::time::interval_at(tokio::time::Instant::now() + SLOW, SLOW);
@@ -1179,10 +1262,14 @@ impl Host {
                             .collect()
                     };
                     let read = match self.inventory_keeping(true).await {
-                        Ok(r) => r,
+                        Ok(r) => {
+                            self.recovered(Counted::Herdr, "pane re-read");
+                            r
+                        }
                         // One failed re-read skips a tick; the subscription stays.
                         Err(e) => {
-                            bump(&self.n.herdr_errors);
+                            let what = "The regular re-read of herdr's panes failed. It is tried again.";
+                            self.failed(Counted::Herdr, "pane re-read", what);
                             eprintln!("agent-fleet host: slow re-read: {e:#}; next tick");
                             continue;
                         }
@@ -1205,7 +1292,11 @@ impl Host {
             match ev["event"].as_str().unwrap_or_default() {
                 "pane_agent_detected" => {
                     let target = json!({ "target": pane });
-                    match herdr_call(&self.cfg.mux, "agent.get", target).await {
+                    let got = herdr_call(&self.cfg.mux, "agent.get", target).await;
+                    if got.is_ok() {
+                        self.answered(&self.subject_of(&pane), PANE_UNREAD);
+                    }
+                    match got {
                         // Gone again before the read: nothing to bring up.
                         Ok(info) if running_agent(&info).is_none() => {}
                         Ok(info) => {
@@ -1213,7 +1304,7 @@ impl Host {
                             self.watch_pane(pane, epoch);
                         }
                         Err(err) => {
-                            bump(&self.n.herdr_errors);
+                            self.failed(Counted::Herdr, self.subject_of(&pane), PANE_UNREAD);
                             eprintln!("agent-fleet host: agent in {pane}: {err}");
                         }
                     }
@@ -1709,22 +1800,52 @@ mod tests {
         assert!(!types(&host).contains(&"agent.down".to_string()));
     }
 
-    /// #795: the agent's own workspace (one pane, still labelled with the old name) takes the new
-    /// name with the pane; a shared or hand-relabelled workspace keeps its label.
+    /// #795, #1503: the agent's own workspace, still labelled with the old name, takes the new
+    /// name with the pane, a shell beside it or not. One shared with another agent, or labelled
+    /// by hand, keeps its label, and the reason is given.
     #[tokio::test]
     async fn a_rename_relabels_the_agents_own_workspace_only() {
+        let pane = |id: &str, ws: &str, agent: Value| json!({ "pane_id": id, "workspace_id": ws, "agent": agent, "agent_status": "idle" });
+        let own = || pane("w:1", "w", "claude".into());
+        let shell = || json!({ "pane_id": "w:2", "workspace_id": "w", "agent_status": "unknown" });
+        // As herdr lists a named pane whose agent left.
+        let left = || pane("w:3", "w", Value::Null);
+        let other = || pane("w:4", "w", "codex".into());
+        let elsewhere = || pane("x:1", "x", "codex".into());
         for (label, panes, want) in [
-            ("a", 1, Some("new")),
-            ("a #12", 1, Some("new #12")),
-            ("a", 2, None),
-            ("mine", 1, None),
+            ("a", vec![own(), elsewhere()], Ok("new")),
+            ("a #12", vec![own()], Ok("new #12")),
+            ("a", vec![own(), shell(), left()], Ok("new")),
+            (
+                "a",
+                vec![own(), shell(), other()],
+                Err("another agent is in it, in pane w:4"),
+            ),
+            ("mine", vec![own()], Err("someone chose it")),
+            ("mine", vec![own(), shell()], Err("someone chose it")),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
             fake.workspaces
                 .lock()
                 .unwrap()
-                .insert("w".into(), (label.into(), panes));
+                .insert("w".into(), label.into());
+            *fake.bare.lock().unwrap() = panes.clone();
+            match (
+                label_move(&host.cfg.mux, "w:1", "a", "new").await.unwrap(),
+                want,
+            ) {
+                (Some(LabelMove::Relabel { workspace, label }), Ok(want)) => {
+                    assert_eq!((workspace.as_str(), label.as_str()), ("w", want));
+                }
+                (Some(LabelMove::Keep(why)), Err(want)) => {
+                    assert!(
+                        why.contains(want) && why.contains(&format!("`{label}`")),
+                        "{why}"
+                    );
+                }
+                (got, _) => panic!("{label} with {panes:?}: {got:?}"),
+            }
             let ev = |actor: &str, kind, body| {
                 Envelope::new(
                     Actor {
@@ -1763,15 +1884,20 @@ mod tests {
             let mut failed = HashMap::new();
             host.renamed(&state, &mut failed).await;
             let want: Vec<(String, String)> = want
+                .ok()
                 .map(|l| ("w".to_string(), l.to_string()))
                 .into_iter()
                 .collect();
             assert_eq!(
                 *fake.ws_renames.lock().unwrap(),
                 want,
-                "{label} with {panes} pane(s)"
+                "{label} with {panes:?}"
             );
             assert!(failed.is_empty());
+            if !want.is_empty() {
+                let again = label_move(&host.cfg.mux, "w:1", "a", "new").await.unwrap();
+                assert_eq!(again, None, "it has the new name already");
+            }
         }
     }
 
@@ -2530,5 +2656,12 @@ mod tests {
         host.agent_up("w:1", &info).await;
         host.agent_down("w:1", "pane closed").await;
         assert!(!scratch.exists());
+        // #1444: a retire holds it until it removes its tree.
+        std::fs::create_dir_all(&scratch).unwrap();
+        crate::tmpdir::hold("agent:h/s/a", dir.path().to_str().unwrap()).unwrap();
+        host.agent_up("w:1", &info).await;
+        host.agent_down("w:1", "pane closed").await;
+        assert!(scratch.exists(), "a retire that has not removed its tree");
+        crate::tmpdir::remove(&scratch).unwrap();
     }
 }

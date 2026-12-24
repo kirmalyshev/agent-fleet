@@ -381,11 +381,13 @@ pub enum PrEvent {
         /// `State::gone_reviewers`).
         gone: Vec<String>,
     },
+    /// `new` carries on `old`'s work: its handoff's replacement or, once `old` is gone, the
+    /// agent its task was given to that told READY (#1586).
     ImplementerReplaced {
         old: String,
         new: String,
-        profile: String,
-        repo: String,
+        profile: Option<String>,
+        repo: Option<String>,
         lead: Option<String>,
         /// The writers of the PR's posted reviews that are not up (#1386,
         /// `State::gone_reviewers`).
@@ -521,21 +523,45 @@ fn review_matches(review: &ReviewState, sha: &str) -> bool {
     review.sha().is_some_and(|s| same_sha(s, sha))
 }
 
-/// Whether `reviewer` is independent of the work `worker` delivered. A handoff predecessor is
-/// still an implementer of the same work, never newly independent of it.
-pub(crate) fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
-    reviewer != worker
-        && open.implementer.as_deref() != Some(reviewer)
-        && !open
-            .implementer_predecessors
-            .iter()
-            .any(|old| old == reviewer)
+/// How an agent wrote a PR. Who may review, be named or give a verdict asks `author` and names
+/// the kinds it refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Author {
+    /// The bound implementer, or one before it: a handoff predecessor is still an implementer of
+    /// the same work, never newly independent of it.
+    Implementer,
+    /// A lead or the root that told READY (#1265), or replaced the agent that did. Only with no
+    /// implementer bound: with one, a lead's READY tell only passes the work on.
+    Lead,
+    /// It wrote a READY and is not bound: a plain worker, or anybody while nobody is bound. It
+    /// cannot be named the reviewer; its verdict is judged like another agent's.
+    Ready,
 }
 
-/// Whether `agent` is the PR's author as a lead or the root (#1265). With an implementer bound
-/// that one is the author, and a lead's READY tell only passes it on.
+/// How `agent` is an author of the PR, or `None`.
+pub(crate) fn author(open: &OpenPr, agent: &str) -> Option<Author> {
+    let is = |a: &String| a == agent;
+    if open.implementer.iter().any(is) || open.implementer_predecessors.iter().any(is) {
+        return Some(Author::Implementer);
+    }
+    if open.implementer.is_none() && open.lead_authors.iter().any(is) {
+        return Some(Author::Lead);
+    }
+    let told = |r: &ReadyEvidence| {
+        is(&r.worker) && (r.implementer_candidate || open.implementer.is_none())
+    };
+    (open.ready.iter().any(|r| is(&r.worker)) || open.ready_evidence.iter().any(told))
+        .then_some(Author::Ready)
+}
+
+/// Whether `reviewer` is independent of the work `worker` delivered.
+pub(crate) fn independent_reviewer(open: &OpenPr, reviewer: &str, worker: &str) -> bool {
+    reviewer != worker && author(open, reviewer) != Some(Author::Implementer)
+}
+
+/// Whether `agent` is the PR's author as a lead or the root.
 pub(crate) fn lead_author(open: &OpenPr, agent: &str) -> bool {
-    open.implementer.is_none() && open.lead_authors.iter().any(|a| a == agent)
+    author(open, agent) == Some(Author::Lead)
 }
 
 /// The newest READY, with its sha, that an author told as a lead or the root: such a READY
@@ -556,23 +582,13 @@ pub(crate) fn lead_author_refusal(key: &str, agent: &str) -> String {
     )
 }
 
-/// Why `reviewer` cannot be this PR's named reviewer: it is the PR's implementer, a predecessor
-/// of it, a worker that wrote a READY for it, its author as a lead, or the one naming it. `None`
-/// when it can.
+/// Why `reviewer` cannot be this PR's named reviewer: it is an author of any kind, or the one
+/// naming it. `None` when it can.
 pub(crate) fn naming_refused(open: &OpenPr, reviewer: &str, by: &str) -> Option<String> {
     if reviewer == by {
         return Some(format!("{by} cannot name itself the reviewer"));
     }
-    let worker = open.ready.as_ref().map(|r| r.worker.as_str());
-    if !independent_reviewer(open, reviewer, worker.unwrap_or(""))
-        || lead_author(open, reviewer)
-        || open.ready_evidence.iter().any(|r| {
-            r.worker == reviewer && (r.implementer_candidate || open.implementer.is_none())
-        })
-    {
-        return Some(format!("{reviewer} is the PR's author"));
-    }
-    None
+    author(open, reviewer).map(|_| format!("{reviewer} is the PR's author"))
 }
 
 /// What makes `agent`'s refused review or verdict at `sha` count, to end the refusal with
@@ -642,8 +658,9 @@ pub(crate) fn carried_review<'a>(
 }
 
 /// A post of the named reviewer at the due sha, written after the READY that made it due,
-/// settles the review whatever the host spawned (#1265). The naming is checked again here: the
-/// implementer may have been bound after it.
+/// settles the review whatever the host spawned (#1265). Named after another's review settled
+/// that sha, its post written after the naming replaces that review (#1493). The naming is
+/// checked again here: the implementer may have been bound after it.
 fn settle_named(open: &mut OpenPr) {
     let Some(named) = open.named_reviewer.clone() else {
         return;
@@ -663,9 +680,18 @@ fn settle_named(open: &mut OpenPr) {
             (sha.to_string(), since)
         }
         (ReviewState::NotRequired, Some((sha, since))) => (sha.to_string(), since),
+        (ReviewState::Reviewed { sha, by, at, .. }, None)
+            if *by != named.reviewer && named.at > *at =>
+        {
+            (sha.clone(), named.at)
+        }
         _ => return,
     };
-    let ready_at = open.ready.as_ref().map_or(since, |r| r.at);
+    let mut ready_at = open.ready.as_ref().map_or(since, |r| r.at);
+    // Over a settled review, only a post the naming asked for counts.
+    if matches!(open.review, ReviewState::Reviewed { .. }) {
+        ready_at = ready_at.max(since);
+    }
     if naming_refused(open, &named.reviewer, &named.by).is_some() {
         return;
     }
@@ -1100,8 +1126,8 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                     && ready.worker == *old
                 {
                     ready.worker = new.clone();
-                    ready.profile = Some(profile.clone());
-                    ready.repo = Some(repo.clone());
+                    ready.profile = profile.clone();
+                    ready.repo = repo.clone();
                     ready.lead = lead.clone();
                 }
                 match &mut open.review {
@@ -1123,10 +1149,10 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 {
                     let mut evidence = evidence;
                     if evidence.profile.is_none() {
-                        evidence.profile = Some(profile.clone());
+                        evidence.profile = profile.clone();
                     }
                     if evidence.repo.is_none() {
-                        evidence.repo = Some(repo.clone());
+                        evidence.repo = repo.clone();
                     }
                     if evidence.lead.is_none() {
                         evidence.lead = lead.clone();
@@ -1669,6 +1695,78 @@ mod tests {
             lead: Some("agent:h/s/lead".into()),
             at: at(seconds),
             gone: Vec::new(),
+        }
+    }
+
+    /// Each kind of author, and what each kind may still do.
+    #[test]
+    fn an_author_is_one_kind_and_each_rule_names_the_kinds_it_refuses() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let told = |implementer_candidate| ReadyEvidence {
+            worker: a.into(),
+            sha: None,
+            implementer_candidate,
+            profile: None,
+            repo: None,
+            lead: None,
+            at: Utc::now(),
+        };
+        let open = |implementer: Option<&str>, before: &[&str], leads: &[&str], evidence| OpenPr {
+            implementer: implementer.map(Into::into),
+            implementer_predecessors: before.iter().map(|i| i.to_string()).collect(),
+            lead_authors: leads.iter().map(|i| i.to_string()).collect(),
+            ready_evidence: evidence,
+            ..Default::default()
+        };
+        // What `a` is, whether it may review `b`'s work, and whether it may be named.
+        for (what, open, kind, independent, nameable) in [
+            ("nobody", open(None, &[], &[], vec![]), None, true, true),
+            (
+                "bound",
+                open(Some(a), &[], &[a], vec![]),
+                Some(Author::Implementer),
+                false,
+                false,
+            ),
+            (
+                "before it",
+                open(Some(b), &[a], &[], vec![]),
+                Some(Author::Implementer),
+                false,
+                false,
+            ),
+            (
+                "a lead",
+                open(None, &[], &[a], vec![]),
+                Some(Author::Lead),
+                true,
+                false,
+            ),
+            (
+                "a lead passing it on",
+                open(Some(b), &[], &[a], vec![told(false)]),
+                None,
+                true,
+                true,
+            ),
+            (
+                "a worker not bound",
+                open(Some(b), &[], &[], vec![told(true)]),
+                Some(Author::Ready),
+                true,
+                false,
+            ),
+            (
+                "nobody bound",
+                open(None, &[], &[], vec![told(false)]),
+                Some(Author::Ready),
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(author(&open, a), kind, "{what}");
+            assert_eq!(independent_reviewer(&open, a, b), independent, "{what}");
+            assert_eq!(naming_refused(&open, a, b).is_none(), nameable, "{what}");
         }
     }
 
@@ -2745,8 +2843,8 @@ mod tests {
             &PrEvent::ImplementerReplaced {
                 old: worker.into(),
                 new: reviewer.into(),
-                profile: "devin".into(),
-                repo: "o/r".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
                 lead: Some("agent:h/s/lead".into()),
                 gone: Vec::new(),
             },
@@ -2778,8 +2876,8 @@ mod tests {
             &PrEvent::ImplementerReplaced {
                 old: old.into(),
                 new: worker.into(),
-                profile: "devin".into(),
-                repo: "o/r".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
                 lead: Some("agent:h/s/lead".into()),
                 gone: Vec::new(),
             },
@@ -2829,8 +2927,8 @@ mod tests {
             &PrEvent::ImplementerReplaced {
                 old: old.into(),
                 new: worker.into(),
-                profile: "devin".into(),
-                repo: "o/r".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
                 lead: Some("agent:h/s/lead".into()),
                 gone: Vec::new(),
             },
@@ -3337,8 +3435,8 @@ mod tests {
             &PrEvent::ImplementerReplaced {
                 old: "agent:h/s/dv".into(),
                 new: "agent:h/s/dv-2".into(),
-                profile: "codex".into(),
-                repo: "o/other".into(),
+                profile: Some("codex".into()),
+                repo: Some("o/other".into()),
                 lead: Some("agent:h/s/new-lead".into()),
                 gone: Vec::new(),
             },

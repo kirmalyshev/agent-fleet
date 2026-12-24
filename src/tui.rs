@@ -1331,6 +1331,7 @@ pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
     else {
         return Ok(());
     };
+    let _lock = crate::treelock::lift(Path::new(path));
     let out = match hook {
         Some(h) => {
             tokio::process::Command::new(h)
@@ -1519,6 +1520,25 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         .map(|(i, r)| if i % 2 == 1 { r.bg(ZEBRA) } else { r })
         .collect();
     let empty = rows.is_empty();
+    // The sessions outside the fleet go right under the agents, apart from the table: no
+    // row of theirs can be selected, so no key reaches one.
+    let group = match app.tab {
+        // The table keeps its header and three rows.
+        Tab::Agents => outside_group(&app.state, now, table.width, table.height.saturating_sub(4)),
+        _ => Vec::new(),
+    };
+    let mut table = table;
+    if !group.is_empty() {
+        let height = group.len() as u16;
+        let own = (rows.len().max(1) as u16 + 1).min(table.height.saturating_sub(height));
+        let under = Rect {
+            y: table.y + own,
+            height,
+            ..table
+        };
+        f.render_widget(Paragraph::new(group), under.intersection(table));
+        table.height = own;
+    }
     let t = Table::new(rows, widths)
         .header(Row::new(header).style(Style::new().fg(DIM)))
         .row_highlight_style(Style::new().fg(Color::Black).bg(Color::White))
@@ -1751,6 +1771,52 @@ fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
         rows,
         about,
     )
+}
+
+/// The group of sessions outside the fleet (`ui::outside`), in at most `height` lines, the
+/// ones that do not fit counted; empty when there are none, or no room for one row.
+fn outside_group(s: &State, now: DateTime<Utc>, width: u16, height: u16) -> Vec<Line<'static>> {
+    let all = crate::ui::outside(s);
+    let mut lines = vec![
+        Line::raw(""),
+        Line::styled(crate::ui::OUTSIDE_TITLE, Style::new().bold()),
+    ];
+    // The note on one line where it fits, else broken after its first clause.
+    let note = crate::ui::OUTSIDE_NOTE;
+    let parts = match note.split_once("; ") {
+        Some((a, b)) if note.len() > width as usize => vec![format!("{a};"), b.to_string()],
+        _ => vec![note.to_string()],
+    };
+    lines.extend(
+        parts
+            .into_iter()
+            .map(|p| Line::styled(p, Style::new().fg(DIM))),
+    );
+    let room = (height as usize).saturating_sub(lines.len());
+    if all.is_empty() || room == 0 {
+        return Vec::new();
+    }
+    let shown = if all.len() <= room {
+        all.len()
+    } else {
+        room - 1
+    };
+    lines.extend(all.iter().take(shown).map(|u| {
+        Line::raw(format!(
+            "  {:<8} {:<16} {:>7}  {}",
+            u.program,
+            u.host,
+            ago(now, u.running_since()),
+            u.cwd.as_deref().map(home).unwrap_or_else(|| "?".into())
+        ))
+    }));
+    if shown < all.len() {
+        lines.push(Line::styled(
+            format!("  and {} more: agent-fleet ps", all.len() - shown),
+            Style::new().fg(DIM),
+        ));
+    }
+    lines
 }
 
 fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
@@ -2248,6 +2314,26 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
+/// A command line of an ask (#1641) stands out under the machine it is for, and shows what a
+/// reader would not see; any other line is as the asker wrote it.
+fn context_line(line: &str) -> Line<'static> {
+    let Some((machine, command)) = crate::state::parse_command_line(line) else {
+        return Line::raw(line.to_string());
+    };
+    let shown: String = command
+        .chars()
+        .map(|c| match crate::state::is_hidden_char(c) {
+            true => format!("⟨U+{:04X}⟩", u32::from(c)),
+            false => c.to_string(),
+        })
+        .collect();
+    let on = machine.map_or("run:".into(), |m| format!("run on {m}:"));
+    Line::from(vec![
+        Span::styled(format!("{on}  "), Style::new().fg(DIM)),
+        Span::styled(shown, Style::new().bold()),
+    ])
+}
+
 /// The board's Inbox in its order (#1239): what blocks work, then oldest; not urgent last.
 fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
     let inbox = app.state.inbox_ordered();
@@ -2289,7 +2375,7 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
         }
         // The context keeps the asker's lines and paragraphs.
         if let Some(c) = &i.ask.context {
-            l.extend(c.lines().map(|x| Line::raw(x.to_string())));
+            l.extend(c.lines().map(context_line));
         }
         for (n, o) in i.ask.options.iter().enumerate() {
             let rec = i.ask.recommendation.as_deref().is_some_and(|r| {
@@ -3427,6 +3513,38 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         cells.chunks(w).map(|l| l.concat() + "\n").collect()
+    }
+
+    #[test]
+    fn the_agents_tab_lists_sessions_outside_the_fleet_under_it_and_counts_them_as_none() {
+        let fleets = [Told(Default::default())];
+        let mut app = App::new();
+        assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
+        for pid in 0..40u32 {
+            app.state.unmanaged.insert(
+                format!("h:{pid}"),
+                crate::state::Unmanaged {
+                    host: "h".into(),
+                    pid,
+                    program: "claude".into(),
+                    cwd: Some(format!("/w/x{pid}")),
+                    since: Utc::now() - chrono::Duration::minutes(i64::from(100 - pid)),
+                    started: None,
+                    ts: None,
+                },
+            );
+        }
+        let out = screen(&app, &fleets);
+        assert!(out.contains(crate::ui::OUTSIDE_TITLE), "{out}");
+        assert!(out.contains(crate::ui::OUTSIDE_NOTE), "{out}");
+        assert!(
+            out.contains("/w/x0") && out.contains("more: agent-fleet ps"),
+            "{out}"
+        );
+        assert!(out.contains("0 agents, 0 working"), "{out}");
+        assert_eq!(app.rows(), 0, "no row of theirs can be selected");
+        app.tab = Tab::Tasks;
+        assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
     }
 
     #[tokio::test]

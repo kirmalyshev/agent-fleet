@@ -35,8 +35,16 @@ pub fn config_dir(
 }
 
 /// The per-uid scratch root claude names its per-directory scratch dirs under:
-/// `/tmp/claude-<uid>`.
+/// `/tmp/claude-<uid>`, or `AGENT_FLEET_SCRATCH_ROOT` when set: a throwaway host must not
+/// sweep the real one.
 pub fn scratch_root() -> PathBuf {
+    scratch_root_from(std::env::var_os("AGENT_FLEET_SCRATCH_ROOT"))
+}
+
+fn scratch_root_from(env: Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(r) = env.filter(|r| !r.is_empty()) {
+        return PathBuf::from(r);
+    }
     if cfg!(test) {
         // A test's sweep never reads, much less removes, the real scratchpads.
         return std::env::temp_dir()
@@ -172,7 +180,16 @@ pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String
             let mut found = false;
             for t in projects.iter().map(|p| p.join(format!("{sid}.jsonl"))) {
                 let text = match std::fs::read(&t) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    // `NotADirectory`: a file beside the project dirs, such as macOS's
+                    // `.DS_Store` (#1402).
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue;
+                    }
                     r => r.map_err(|e| format!("{}: {e}", t.display()))?,
                 };
                 found = true;
@@ -486,6 +503,15 @@ pub fn sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scratch_root_can_be_moved() {
+        assert_eq!(
+            scratch_root_from(Some("/x/scratch".into())),
+            PathBuf::from("/x/scratch")
+        );
+        assert_eq!(scratch_root_from(Some("".into())), scratch_root_from(None));
+    }
     use tempfile::tempdir;
 
     /// `p` with the symlinks of its deepest existing ancestor resolved, the rest rejoined —
@@ -811,5 +837,33 @@ profile = "sonnet"
             Ok(false),
             "a dead session owns nothing"
         );
+    }
+
+    /// #1402: macOS leaves a `.DS_Store` among the project dirs; it is not one, and reading
+    /// through it proves nothing either way.
+    #[test]
+    fn a_file_among_the_project_dirs_leaves_ownership_proven() {
+        let d = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        std::fs::create_dir_all(d.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(d.path().join("projects/p")).unwrap();
+        for dir in ["sessions", "projects"] {
+            std::fs::write(d.path().join(dir).join(".DS_Store"), "x").unwrap();
+        }
+        std::fs::write(
+            d.path().join(format!("sessions/{me}.json")),
+            format!(r#"{{"pid":{me},"sessionId":"live"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("projects/p/live.jsonl"),
+            r#"{"scratchpadDirectory":"/tmp/claude-1/s/777/scratchpad"}"#,
+        )
+        .unwrap();
+        let ids = ["777".to_string(), "888".to_string()];
+        let configs = [d.path().to_path_buf()];
+        let owned = live_owners(&configs, &ids).unwrap();
+        assert_eq!(owned, HashSet::from(["777".to_string()]));
+        assert_eq!(live_owner(d.path(), "777"), Ok(true));
     }
 }
