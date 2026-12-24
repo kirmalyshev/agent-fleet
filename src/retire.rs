@@ -1537,7 +1537,7 @@ async fn clear_to_close(
     if let Some(why) = removal_refuses(wt, plan.reviewer) {
         return Err(format!("{why}; nothing closed or removed"));
     }
-    let end = tokio::time::Instant::now() + LINGER;
+    let end = tokio::time::Instant::now() + linger();
     loop {
         let procs = table_or_why(crate::scan::table_wait().await)?;
         let mut left = unstoppable_in(&procs, plan, wt, c);
@@ -1811,7 +1811,7 @@ pub async fn finish(
     // that is — is stopped now, TERM then KILL after a grace. Anything else stays: a cwd in
     // the tree alone never proves ownership (an ssh shell, an editor), and with no `retire`
     // hook to judge it, a refusal.
-    let left = crate::scan::wait_free(tree, LINGER).await;
+    let left = crate::scan::wait_free(tree, linger()).await;
     if !left.is_empty() {
         let mut stop_err = String::new();
         if let Some(protect) = plan.protect.as_deref()
@@ -1834,7 +1834,7 @@ pub async fn finish(
                 }
             }
         }
-        let left = crate::scan::wait_free(tree, LINGER).await;
+        let left = crate::scan::wait_free(tree, linger()).await;
         if plan.script.is_none() && !left.is_empty() {
             let mut note = match clean.text() {
                 t if t.is_empty() => String::new(),
@@ -2263,12 +2263,18 @@ pub(crate) async fn delete_held_scratch(
 }
 
 /// How long a retire waits for a closed pane's processes to leave the tree.
-const LINGER_SHIPPED: Duration = Duration::from_secs(5);
-const LINGER: Duration = if cfg!(test) {
-    Duration::from_secs(2)
-} else {
-    LINGER_SHIPPED
-};
+const LINGER: Duration = Duration::from_secs(5);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_LINGER: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn linger() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_LINGER.get() {
+        return short;
+    }
+    LINGER
+}
 
 /// The guarded retire in one call, for a caller with nothing to do between the read and the
 /// removal (the host's close-retire, a failed spawn): locks up to `wait`, `assess`, `finish`.
@@ -6197,6 +6203,8 @@ profile = "p"
             std::thread::sleep(Duration::from_millis(300));
             c
         };
+        // Nothing here leaves the tree: the retire waits the whole bound.
+        SHORT_LINGER.set(Some(Duration::from_secs(2)));
         for (d, closed, pid) in [
             over_a_second_pane(standing_in, "$ git push", true).await,
             over_a_second_pane(standing_in, "$ ", false).await,
@@ -6248,6 +6256,8 @@ profile = "p"
             *late.lock().unwrap() = Some(standing_in(&f.wt));
             None
         };
+        // Nothing here leaves the tree: the retire waits the whole bound.
+        SHORT_LINGER.set(Some(Duration::from_secs(2)));
         let d = run_here(&here_with(&f, &s, &sp, sock, &closing)).await;
         if let Some(c) = late.lock().unwrap().take() {
             end(c);
@@ -6263,6 +6273,8 @@ profile = "p"
     async fn the_scratch_goes_only_with_a_retire_that_removed_the_tree() {
         let id = "agent:h/s/t-1";
         for late in [true, false] {
+            // With a late process the retire waits the whole bound; else it waits as the product.
+            SHORT_LINGER.set(late.then(|| Duration::from_secs(2)));
             let f = fx();
             let (s, sp) = no_hook_spawn(&f);
             let scratch = crate::tmpdir::dir(id).unwrap();
@@ -6944,10 +6956,10 @@ profile = "p"
         );
     }
 
-    /// #1563: a test build waits less; the product gives a closed pane's processes five seconds.
+    /// #1563: the shipped wait for a closed pane's processes.
     #[test]
     fn a_retire_gives_a_closed_panes_processes_five_seconds() {
-        assert_eq!(LINGER_SHIPPED, Duration::from_secs(5));
+        assert_eq!(LINGER, Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -6987,6 +6999,8 @@ profile = "p"
     /// is no leftover the retiring agent may take, so the stop refuses before any signal.
     #[tokio::test]
     async fn a_retire_never_stops_a_leftover_another_agents_keep_covers() {
+        // Nothing here leaves the tree: the retire waits the whole bound.
+        SHORT_LINGER.set(Some(Duration::from_secs(2)));
         let f = fx();
         let out = std::process::Command::new("sh")
             .arg("-c")

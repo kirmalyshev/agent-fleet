@@ -1387,7 +1387,7 @@ async fn grouped(
                 _ = &mut read => Ok::<_, std::io::Error>((child.wait().await?, true)),
                 status = child.wait() => {
                     let status = status?;
-                    Ok((status, tokio::time::timeout(DRAIN, &mut read).await.is_ok()))
+                    Ok((status, tokio::time::timeout(drain(), &mut read).await.is_ok()))
                 }
             }
         })
@@ -1431,7 +1431,7 @@ async fn grouped(
         };
         say(format!(
             "#{pr}: {what} ended, but {who} still held its output after {} s; {}",
-            DRAIN.as_secs(),
+            drain().as_secs(),
             if ours {
                 "its process group was killed"
             } else {
@@ -1447,12 +1447,18 @@ async fn grouped(
 }
 
 /// How long a command's output is read once the command itself has ended.
-const DRAIN_SHIPPED: Duration = Duration::from_secs(5);
-const DRAIN: Duration = if cfg!(test) {
-    Duration::from_secs(2)
-} else {
-    DRAIN_SHIPPED
-};
+const DRAIN: Duration = Duration::from_secs(5);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_DRAIN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn drain() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_DRAIN.get() {
+        return short;
+    }
+    DRAIN
+}
 
 /// The `pipe:[inode]` `/proc` calls the pipe behind `end`; `None` where there is no `/proc`.
 fn pipe_name(end: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
@@ -2843,6 +2849,8 @@ esac
     /// Merges with a gate that leaves `start` running with its output and exits `exit`; returns
     /// that process, the merge's result and the line that names it.
     async fn merge_past_a_leftover(start: &str, exit: u8) -> (Left, Result<Merged>, String) {
+        // What the gate leaves never lets go of its output: the merge waits the whole bound.
+        SHORT_DRAIN.set(Some(Duration::from_secs(2)));
         let mut f = Fake::new();
         f.machine = config_of("[merge]\ngate = \"gate.sh\"\n").unwrap();
         let co = f.dir.path().join("checkout");
@@ -2861,7 +2869,7 @@ esac
         let t = std::time::Instant::now();
         let (r, said) = f.run(H, None).await;
         assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
-        assert!(t.elapsed() >= DRAIN, "the output was not read out");
+        assert!(t.elapsed() >= drain(), "the output was not read out");
         let pid = std::fs::read_to_string(&left).unwrap();
         let left = Left(pid.trim().parse().unwrap());
         assert!(said.iter().any(|l| l == "said"), "{said:?}");
@@ -2870,10 +2878,10 @@ esac
         (left, r, named)
     }
 
-    /// #1563: a test build waits less; the product reads an ended command's output for five seconds.
+    /// #1563: the shipped wait for an ended command's output.
     #[test]
     fn a_gates_output_is_read_for_five_seconds_after_it_ended() {
-        assert_eq!(DRAIN_SHIPPED, Duration::from_secs(5));
+        assert_eq!(DRAIN, Duration::from_secs(5));
     }
 
     #[tokio::test]
