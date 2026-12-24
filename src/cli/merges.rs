@@ -220,7 +220,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
         ),
     }
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     // The trail names only the agent's short name: the full id carries a hostname
     // this public repository must not get.
     let by = verdict_by(
@@ -393,7 +393,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     let (repo, Some(pr)) = spawn::parse_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let machine = spawn::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
     let cfg = merge::plan(&gh, &repo, pr, &machine_cfg).await?;

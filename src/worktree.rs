@@ -375,7 +375,7 @@ const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Your PRs in `slug`: one `gh pr list`, killed (with its process group) past `GH_LIST_LIMIT`.
 /// `AGENT_FLEET_GH` names the binary.
 pub fn prs(slug: &str) -> Result<Vec<Pr>> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     prs_with(&gh, slug, GH_LIST_LIMIT)
 }
 
@@ -415,7 +415,7 @@ const OPEN_HEADS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Every open PR of `slug`, anyone's, drafts included: one `gh pr list`. An Err is no answer.
 pub fn open_heads(slug: &str) -> Result<Vec<OpenHead>> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     open_heads_with(&gh, slug, OPEN_HEADS_WAIT)
 }
 
@@ -1086,7 +1086,7 @@ pub async fn run(
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
     let host = fleet.host();
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let procs = crate::scan::table();
     // Process groups and start times, which every platform reports: what `dev` records.
     let groups = Procs::read();

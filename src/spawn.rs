@@ -40,7 +40,7 @@ pub(crate) fn lean_claude_args(
     let home = if cfg!(test) {
         crate::tmpdir::base()
     } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        crate::tmpdir::home()
     }
     .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))?;
     let config = programs::agent_config("claude", &[], &Default::default(), &home, |v| {
@@ -742,7 +742,7 @@ pub(crate) fn restart_mcp(
     let home = if cfg!(test) {
         crate::tmpdir::base()
     } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        crate::tmpdir::home()
     };
     let config = home
         .and_then(|h| pane_config(&prof, &h))
@@ -893,7 +893,7 @@ async fn run_spawn(
         let home = if cfg!(test) {
             crate::tmpdir::base()
         } else {
-            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+            crate::tmpdir::home()
         };
         let home = home.context("env_file: no home directory")?;
         check_env_files(&prof.env_file, &home)
@@ -931,7 +931,7 @@ async fn run_spawn(
     let home = if cfg!(test) {
         crate::tmpdir::base()
     } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        crate::tmpdir::home()
     };
     let config = home.and_then(|h| pane_config(&prof, &h));
     // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused before any
@@ -1264,7 +1264,7 @@ async fn run_spawn(
         let home = if cfg!(test) {
             crate::tmpdir::base()
         } else {
-            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+            crate::tmpdir::home()
         };
         let needs_home = prof.env.values().any(|v| v == "~" || v.starts_with("~/"));
         if needs_home && home.is_none() {
@@ -1292,7 +1292,7 @@ async fn run_spawn(
         let home = if cfg!(test) {
             crate::tmpdir::base()
         } else {
-            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+            crate::tmpdir::home()
         };
         let home = home.context("env_file: no home directory")?;
         pane_run_confirmed(
@@ -1348,7 +1348,7 @@ async fn run_spawn(
         cfg!(target_os = "macos"),
         std::env::var_os("CARGO_HOME")
             .map(std::path::PathBuf::from)
-            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".cargo")))
+            .or_else(|| crate::tmpdir::home().map(|h| h.join(".cargo")))
             .as_deref(),
     ) && shell
         && let Err(e) = pane_run_confirmed(
@@ -1382,7 +1382,7 @@ async fn run_spawn(
         let home = if cfg!(test) {
             crate::tmpdir::base()
         } else {
-            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+            crate::tmpdir::home()
         };
         let home = home.context("agy trust: no home directory")?;
         agy_trust_worktree(&home.join(".gemini/antigravity-cli/settings.json"), &wt)

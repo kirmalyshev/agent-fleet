@@ -1144,7 +1144,7 @@ pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
         let Ok(repos) = crate::setup::registered(dir) else {
             continue;
         };
-        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        let gh = crate::gh::bin();
         let open = open_lifecycles(&view.state, repos.keys());
         for o in ended_observations(&gh, &open).await {
             // An unwritten end is asked again on the next pass.

@@ -336,10 +336,7 @@ fn live_dirs() -> (Option<PathBuf>, PathBuf) {
         let t = crate::tmpdir::base();
         return (t.clone(), t.unwrap_or_else(|| PathBuf::from("/tmp")));
     }
-    (
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()),
-        scratch_root(),
-    )
+    (crate::tmpdir::home(), scratch_root())
 }
 
 /// `for_agent` with this process's resolution inputs (`live_dirs`) and environment, the

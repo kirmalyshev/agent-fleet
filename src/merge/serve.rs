@@ -120,7 +120,7 @@ fn terminal_watch_done(
 /// restart selects the still-open request again.
 async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state::Merge) {
     let r = &m.request;
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let none = || bail!("no checkout");
     let ask = Ask {
         gh: &gh,
@@ -297,7 +297,7 @@ pub fn serve(
         tokio::spawn(async move {
             // Another run (a crash after `gh pr merge`, a second host agent) may have merged it.
             let r = &m.request;
-            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            let gh = crate::gh::bin();
             let none = || bail!("no checkout");
             let ask = Ask {
                 gh: &gh,
@@ -359,7 +359,7 @@ pub fn serve(
             let Some(mut busy) = host.busy_guard(work()) else {
                 return;
             };
-            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            let gh = crate::gh::bin();
             let machine = host.cfg.config_dir.clone();
             let here = host
                 .cfg

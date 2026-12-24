@@ -28,7 +28,7 @@ fn xdg(var: &str, default: &str, test: &str) -> Option<PathBuf> {
         // A test never reads, much less deletes from, a real Devin.
         return crate::tmpdir::base().map(|t| t.join(test));
     }
-    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+    let home = crate::tmpdir::home()?;
     Some(cli_under(&home, std::env::var_os(var), default))
 }
 

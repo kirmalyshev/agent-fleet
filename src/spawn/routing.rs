@@ -28,7 +28,7 @@ pub struct Issue {
 
 /// `gh issue view <n> -R <owner/repo> --json title,labels`. `AGENT_FLEET_GH` names the binary.
 pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let nn = n.to_string();
     let args = ["issue", "view", &nn, "-R", repo, "--json", "title,labels"];
     let out = crate::gh::text(&gh, &args).await?;
