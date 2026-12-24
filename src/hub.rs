@@ -2217,9 +2217,9 @@ struct BoardQuery {
     wait: Option<u64>,
 }
 
-const FNV_START: u64 = 0xcbf29ce484222325;
+pub(crate) const FNV_START: u64 = 0xcbf29ce484222325;
 
-fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(hash, |hash, b| {
         (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
