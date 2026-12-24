@@ -1588,6 +1588,79 @@
           ],
           "type": "object"
         },
+        "MergeWait": {
+          "description": "A reader that does not know a `kind` cannot read a state that holds it: a later reason is\n`other` until every reader has its own kind.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A due self-update of the host, to `target`, goes first.",
+              "properties": {
+                "kind": {
+                  "const": "self_update",
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The gate of another PR runs.",
+              "properties": {
+                "kind": {
+                  "const": "gate",
+                  "type": "string"
+                },
+                "pr": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "pr"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "other",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "text"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MergeWaiting": {
+          "additionalProperties": false,
+          "description": "Why the merge asked by `re` has not started. The host that is to run it says so when the\nreason appears or changes.",
+          "properties": {
+            "why": {
+              "$ref": "#/$defs/MergeWait"
+            }
+          },
+          "required": [
+            "why"
+          ],
+          "type": "object"
+        },
         "MsgDelivered": {
           "additionalProperties": false,
           "description": "The `msg.sent` named by `re` reached the agent, which then turned `observed`.",
@@ -4625,6 +4698,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/MergeWaiting"
+            },
+            "type": {
+              "const": "merge.waiting",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/MergeResult"
             },
             "type": {
@@ -7364,6 +7453,13 @@
                 }
               ]
             },
+            "run": {
+              "$ref": "#/$defs/MergeRun",
+              "default": {
+                "state": "requested"
+              },
+              "description": "Where an unanswered request stands; the default once `result` is there."
+            },
             "since": {
               "description": "The request's `ts`.",
               "format": "date-time",
@@ -7440,6 +7536,46 @@
             "text"
           ],
           "type": "object"
+        },
+        "MergeRun": {
+          "description": "A request's states: asked, its gate running, and answered (`Merge::result`).",
+          "oneOf": [
+            {
+              "description": "`why`: what the host said holds it back.",
+              "properties": {
+                "state": {
+                  "const": "requested",
+                  "type": "string"
+                },
+                "why": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/MergeWait"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "state": {
+                  "const": "running",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "MergeState": {
           "description": "The newest merge request's evidence as the fold knows it. Running a gate is host-local, so\nthe log's explicit request states are requested and answered; `merge.done` ends the PR's\nwhole lifecycle instead of being a result flag here.",
@@ -7521,6 +7657,66 @@
               },
               "required": [
                 "answered"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MergeWait": {
+          "description": "A reader that does not know a `kind` cannot read a state that holds it: a later reason is\n`other` until every reader has its own kind.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A due self-update of the host, to `target`, goes first.",
+              "properties": {
+                "kind": {
+                  "const": "self_update",
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The gate of another PR runs.",
+              "properties": {
+                "kind": {
+                  "const": "gate",
+                  "type": "string"
+                },
+                "pr": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "pr"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "other",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "text"
               ],
               "type": "object"
             }
