@@ -399,6 +399,32 @@ fn running(root: &Path) -> Vec<Running> {
         .collect()
 }
 
+/// How many jobs run now, for the host's report (#1646): the marks whose process is alive with
+/// the recorded start, the proof `prune` goes by. It only reads. `None` when the marks cannot be
+/// read, which is not the same as none running.
+pub fn running_count(root: &Path) -> Option<u32> {
+    // The dir goes with its last job, so a missing one is no job.
+    let marks = match std::fs::read_dir(dir(root).join("running")) {
+        Ok(marks) => marks,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let mut n = 0;
+    for mark in marks {
+        let path = mark.ok()?.path();
+        match std::fs::read(&path) {
+            Ok(_) => {}
+            // Its job ended between the listing and here.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+        if seat(&path).is_some_and(|(pid, started, id)| !gone(pid, started, id.as_deref())) {
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
 /// `me`'s ticket in the standard waiter format: pid, scope, cwd on the first three lines —
 /// the host's `resource.waiting` read — and the process start on the fourth for the prune.
 fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> Result<PathBuf> {
@@ -545,6 +571,40 @@ mod tests {
 
     fn at(s: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(s, 0).unwrap()
+    }
+
+    #[test]
+    fn running_count_counts_live_marks_only_and_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(running_count(root), Some(0), "no queue dir: no job");
+        let marks = dir(root).join("running");
+        std::fs::create_dir_all(&marks).unwrap();
+        let me = std::process::id();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        let live = mark(me, "s", "c", Utc::now(), "t");
+        // The same live pid, recorded with another process's start.
+        let reused = format!("{me}\ns\nc\n1\n1\nt\nanother-boot 1\n");
+        let dead = mark(exited.id(), "s", "c", Utc::now(), "t");
+        for (name, text) in [("live", live), ("reused", reused), ("dead", dead)] {
+            std::fs::write(marks.join(name), text).unwrap();
+        }
+        assert_eq!(running_count(root), Some(1));
+        assert_eq!(
+            std::fs::read_dir(&marks).unwrap().count(),
+            3,
+            "nothing pruned"
+        );
+    }
+
+    #[test]
+    fn running_count_says_nothing_for_marks_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir(tmp.path())).unwrap();
+        // Not a directory: listing it fails, and not with "not found".
+        std::fs::write(dir(tmp.path()).join("running"), "x").unwrap();
+        assert_eq!(running_count(tmp.path()), None);
     }
 
     fn rule() -> Rule {
