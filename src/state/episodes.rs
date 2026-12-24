@@ -2,6 +2,7 @@
 //! and never-started ladders, and hot and hung process reports, each with its transition table.
 
 use super::*;
+use crate::program::screen::{RL_DEFAULT, retry_in};
 use chrono::Duration;
 
 /// Why a stopped agent is stopped — an `agent.stuck` cause or a program signal's stop kind,
@@ -177,10 +178,10 @@ impl SignalKind {
     /// The stop kind this signal is, with the reset its `detail` names read against `at`:
     /// a `rate_limit` with no readable wait retries in 5 min, a `quota` names one or none.
     fn stop_cause(&self, detail: Option<&str>, at: DateTime<Utc>) -> Option<EpisodeCause> {
-        let wait = || detail.and_then(crate::state::retry_in);
+        let wait = || detail.and_then(retry_in);
         Some(match self {
             Self::RateLimit => EpisodeCause::RateLimit {
-                until: Some(at + wait().unwrap_or(crate::state::RL_DEFAULT)),
+                until: Some(at + wait().unwrap_or(RL_DEFAULT)),
             },
             Self::Quota => EpisodeCause::Quota {
                 until: wait().map(|w| at + w),
@@ -1275,70 +1276,6 @@ impl State {
 /// An out-of-quota agent whose reset is at most this far out is just reported; further out
 /// its work moves to the profile's `on_quota`.
 pub const QUOTA_WAIT: Duration = Duration::minutes(30);
-
-/// A rate-limit line without a number waits this long before the `continue`.
-pub(crate) const RL_DEFAULT: Duration = Duration::minutes(5);
-
-/// "reset(s) in ~?N", "retry after N" and friends: the wait a rate-limit line names,
-/// including a compound one such as `4h2m29s`.
-/// Only a line that is itself about a limit — "git reset in 3 steps" is not one.
-pub(crate) fn retry_in(line: &str) -> Option<Duration> {
-    let low = line.to_lowercase();
-    if !(low.contains("limit") || low.contains("retry") || low.contains("quota")) {
-        return None;
-    }
-    for needle in ["reset", "retry after"] {
-        let Some(pos) = low.find(needle) else {
-            continue;
-        };
-        let rest = low[pos + needle.len()..]
-            .trim_start_matches(['s', ' '])
-            .trim_start();
-        let rest = if needle == "reset" {
-            let Some(r) = rest.strip_prefix("in") else {
-                continue;
-            };
-            r.trim_start().trim_start_matches('~').trim_start()
-        } else {
-            rest
-        };
-        let mut rest = rest;
-        let mut total = Duration::zero();
-        let mut parts = 0;
-        loop {
-            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits == 0 {
-                break;
-            }
-            let Ok(n) = rest[..digits].parse::<i64>() else {
-                break;
-            };
-            let after = &rest[digits..];
-            let unit = after.trim_start();
-            let letters = unit.chars().take_while(|c| c.is_ascii_alphabetic()).count();
-            let (wait, word) = match unit.chars().next() {
-                Some('s') => (Duration::seconds(n), true),
-                Some('h') => (Duration::hours(n), true),
-                Some('m') => (Duration::minutes(n), true),
-                _ => (Duration::minutes(n), false),
-            };
-            total += wait;
-            parts += 1;
-            if !word {
-                break;
-            }
-            let letters = letters.max(1);
-            rest = unit[letters..].trim_start();
-            if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                break;
-            }
-        }
-        if parts > 0 {
-            return Some(total);
-        }
-    }
-    None
-}
 
 /// When a limit `cause` stopped at `since` lifts, as `recorded_reset`.
 pub(crate) fn reset_of(cause: crate::state::EpisodeCause, since: DateTime<Utc>) -> DateTime<Utc> {
@@ -3687,23 +3624,6 @@ mod tests {
             s.never_started.get(a),
             Some(NeverStarted::Started { session }) if session == &s4
         ));
-    }
-
-    #[test]
-    fn retry_in_reads_compound_durations() {
-        assert_eq!(
-            retry_in("RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h2m29s."),
-            Some(Duration::hours(4) + Duration::minutes(2) + Duration::seconds(29))
-        );
-        assert_eq!(
-            retry_in("rate limit, retry after 30s"),
-            Some(Duration::seconds(30))
-        );
-        assert_eq!(
-            retry_in("quota resets in ~45 minutes"),
-            Some(Duration::minutes(45))
-        );
-        assert_eq!(retry_in("git reset in 3 steps"), None);
     }
 
     #[test]

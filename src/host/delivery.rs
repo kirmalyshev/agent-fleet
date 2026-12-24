@@ -471,7 +471,10 @@ impl Host {
                 // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
                 // the screen before any ring, and never ring over one.
                 let shown = crate::stuck::screen_of(&self, &pane).await;
-                if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
+                if shown
+                    .as_deref()
+                    .is_none_or(crate::program::screen::dialog_open)
+                {
                     if ring.apply(id, Move::Block) {
                         eprintln!(
                             "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",

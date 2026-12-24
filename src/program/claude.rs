@@ -1,6 +1,10 @@
 //! Claude Code.
 
+use super::screen::{
+    Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open, draft,
+};
 use super::{Compaction, Program};
+use crate::event::AgentState;
 
 pub(super) const CLAUDE: Program = Program {
     kind: "claude",
@@ -9,4 +13,231 @@ pub(super) const CLAUDE: Program = Program {
     queues_input: true,
     compaction: Compaction::Before,
     cache_dir: Some("claude"),
+    ends_turn_with: None,
+    screen: ProgramScreen {
+        blocking: Some(blocking),
+        state: StateReader::Plain(state),
+        input_box: claude_ready,
+        typed: Some(typed),
+        box_closed: true,
+        lines: &LINES,
+    },
 };
+
+pub(super) const LINES: Lines = Lines {
+    context_full: |l| claude_context_pct(l).is_some_and(|p| p <= 10.0),
+    ..USUAL
+};
+
+/// Its interrupt line is `Working`, else a dialog or a blocking screen `Blocked`, else its empty
+/// input box `Idle`.
+fn state(screen: &str) -> Option<AgentState> {
+    let working = screen
+        .lines()
+        .zip(chrome_lines(Some("claude"), screen))
+        .any(|(l, chrome)| chrome && l.contains("esc to interrupt"));
+    if working {
+        Some(AgentState::Working)
+    } else if dialog_open(screen) || blocking_screen(Some("claude"), screen).is_some() {
+        Some(AgentState::Blocked)
+    } else {
+        claude_ready(screen).then_some(AgentState::Idle)
+    }
+}
+
+/// Its box: a rule, the prompt glyph, a rule below.
+fn typed(ansi: &str) -> Option<bool> {
+    let rule = |l: &str| {
+        let t = l.trim();
+        t.starts_with(&"─".repeat(10)) && t.ends_with('─')
+    };
+    let start = |plain: &[String]| {
+        (1..plain.len()).rev().find(|&i| {
+            rule(&plain[i - 1])
+                && plain[i].trim_start().starts_with(['❯', '>'])
+                && plain[i + 1..].iter().any(|l| rule(l))
+        })
+    };
+    draft(ansi, &['❯', '>'], start, rule)
+}
+
+/// It draws its trust dialog from the top of a fresh pane: on a tall one it sits above a run of
+/// blank rows, so the whole pane is read, the dialog anchored to its layout.
+fn blocking(lines: &[String]) -> Option<&'static str> {
+    claude_trust_dialog(lines).then_some(CLAUDE_TRUST_CAUSE)
+}
+
+/// Why Claude Code's folder-trust dialog holds an agent (#487): trusting a folder is the
+/// operator's decision, never the fleet's.
+pub(crate) const CLAUDE_TRUST_CAUSE: &str = "claude asks whether to trust this folder: the operator decides (start claude once in a worktree of the repository on this host and accept 'Yes, I trust this folder and its repository'), the fleet never answers";
+
+/// Claude Code's own input box, ready for a brief: its top edge (a rule of `─`, which may carry
+/// the session's `--name` near its end, as `──── coordinator ─`), a line starting with the
+/// prompt glyph right below it, and a plain rule further down (the box's bottom edge).
+pub(crate) fn claude_ready(screen: &str) -> bool {
+    let rule = |l: &str| {
+        let t = l.trim();
+        t.chars().count() >= 10 && t.chars().all(|c| c == '─')
+    };
+    let top = |l: &str| {
+        let t = l.trim();
+        t.starts_with(&"─".repeat(10)) && t.ends_with('─')
+    };
+    let lines: Vec<&str> = screen.lines().collect();
+    (1..lines.len()).any(|i| {
+        top(lines[i - 1])
+            && lines[i].trim_start().starts_with(['❯', '>'])
+            && lines[i + 1..].iter().any(|l| rule(l))
+    })
+}
+
+/// Claude Code 2.1's folder-trust dialog (#487), in any of its forms: its labels change with
+/// the folder (a plain folder, a folder in a repository, a list of worktrees, settings that
+/// grant permissions or hooks), so it is matched by its shape. A "yes" and a "no" option, each a
+/// line of its own starting `yes, ` / `no, ` after the cursor and an optional `N. `; a line
+/// naming trust; and the dialog's own `Accessing workspace:` title or `enter to confirm` footer
+/// alone on a line. A brief or prose quoting the options lacks the title and footer.
+fn claude_trust_dialog(lines: &[String]) -> bool {
+    let options: Vec<&str> = lines
+        .iter()
+        .map(|l| {
+            let l = l.trim().trim_start_matches(['❯', '>']).trim_start();
+            match l.split_once(". ") {
+                Some((n, rest)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => rest,
+                _ => l,
+            }
+        })
+        .collect();
+    let option = |label: &str| options.iter().any(|o| o.starts_with(label));
+    let frame = lines.iter().any(|l| {
+        let l = l.trim();
+        l == "accessing workspace:" || l.starts_with("enter to confirm")
+    });
+    frame && lines.iter().any(|l| l.contains("trust")) && option("yes, ") && option("no, ")
+}
+
+/// Claude's `Context left until auto-compact: P%`.
+fn claude_context_pct(line: &str) -> Option<f64> {
+    let low = line.to_lowercase();
+    let rest = low.split("context left until auto-compact:").nth(1)?;
+    let rest = rest.trim_start();
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    rest[digits.len()..]
+        .trim_start()
+        .starts_with('%')
+        .then(|| digits.parse().ok())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spawn::tests::{CLAUDE_TRUST, READY_BOX};
+
+    #[test]
+    fn claudes_folder_trust_dialog_is_a_blocked_cause_for_the_operator() {
+        assert_eq!(
+            blocking_screen(Some("claude"), CLAUDE_TRUST),
+            Some(CLAUDE_TRUST_CAUSE)
+        );
+        // Another program's pane quoting it is prose; one phrase alone is no dialog.
+        assert_eq!(blocking_screen(Some("codex"), CLAUDE_TRUST), None);
+        assert_eq!(blocking_screen(None, CLAUDE_TRUST), None);
+        let half = "  the dialog says: Yes, I trust this folder\n❯ \n";
+        assert_eq!(blocking_screen(Some("claude"), half), None);
+        // A tall pane: Claude draws from the top, blank rows below. The whole pane is read.
+        let tall = format!("{CLAUDE_TRUST}{}", "\n".repeat(40));
+        assert_eq!(
+            blocking_screen(Some("claude"), &tall),
+            Some(CLAUDE_TRUST_CAUSE)
+        );
+        // Its other forms in Claude Code 2.1: a folder in a repository, numbered options, and
+        // the list of worktrees.
+        for (yes, no) in [
+            (
+                "❯ 1. Yes, I trust this folder and its repository",
+                "  2. No, exit",
+            ),
+            (
+                "  Yes, I trust this folder",
+                "❯ No, continue without trusting the repository",
+            ),
+            (
+                "❯ Yes, trust every listed worktree",
+                "  No, exit Claude Code",
+            ),
+            // Its "no" changes with what the folder's settings grant.
+            (
+                "  1. Yes, I trust this folder and its repository",
+                "❯ 2. No, continue without these permissions",
+            ),
+            (
+                "  Yes, I trust this folder",
+                "❯ No, continue without this folder's plugins and agent hooks",
+            ),
+        ] {
+            let screen = format!(" Accessing workspace:\n\n {yes}\n {no}\n\n enter to confirm\n");
+            assert_eq!(
+                blocking_screen(Some("claude"), &screen),
+                Some(CLAUDE_TRUST_CAUSE),
+                "{screen}"
+            );
+        }
+        // The title or the footer alone frames it; another yes/no select is no trust dialog.
+        let opts = " ❯ 1. Yes, I trust this folder\n   2. No, exit\n";
+        for frame in [
+            " Accessing workspace:\n",
+            " enter to confirm · esc to cancel\n",
+        ] {
+            let screen = format!("{frame}{opts}");
+            assert_eq!(
+                blocking_screen(Some("claude"), &screen),
+                Some(CLAUDE_TRUST_CAUSE),
+                "{screen}"
+            );
+        }
+        let select = " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n";
+        assert_eq!(blocking_screen(Some("claude"), select), None);
+        // A brief quoting the options as a numbered list, echoed with its lines: no title, no
+        // footer, so no dialog.
+        let listed =
+            "> Claude shows:\n  1. Yes, I trust this folder and its repository\n  2. No, exit\n";
+        assert_eq!(blocking_screen(Some("claude"), listed), None);
+        // A brief quoting both options is prose: neither stands alone on its line.
+        let quoted = "fix #487: the dialog shows ❯ No, exit / Yes, I trust this folder\nit offers \"Yes, I trust this folder\" and \"No, exit\"\n";
+        assert_eq!(blocking_screen(Some("claude"), quoted), None);
+    }
+
+    /// #487: claude is ready only when its own input box shows; a dialog, a blank or any other
+    /// screen is not, whatever its wording.
+    #[test]
+    fn claude_is_ready_only_at_its_own_input_box() {
+        assert!(claude_ready(READY_BOX));
+        // A session started with `--name` (the root coordinator's) shows it in the top edge,
+        // as Claude Code 2.1.346 draws it.
+        let named = "                     ◐ medium · /effort\n──────────────────────────────────── coordinator ─\n❯ Try \"edit <filepath> to…\"\n────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+        assert!(claude_ready(named));
+        // A brief sitting pasted in the box: still the box.
+        let pasted = "──────────────\n❯ line one of the brief\n  line two\n──────────────\n";
+        assert!(claude_ready(pasted));
+        assert!(!claude_ready(CLAUDE_TRUST));
+        assert!(!claude_ready(""));
+        // A text line that only contains a rule is no top edge.
+        assert!(!claude_ready(
+            "  Pick one ──────────────\n❯ 1. Yes\n──────────────\n"
+        ));
+        // Text framed by rules, but no prompt glyph under the top one: no box.
+        assert!(!claude_ready(
+            "──────────────\n  Choose a theme\n──────────────\n"
+        ));
+        // A select under a rule, its cursor right below, but no bottom edge: no box.
+        assert!(!claude_ready(
+            "──────────────\n❯ 1. Yes, go ahead\n  2. No\n\n enter to confirm\n"
+        ));
+        assert!(!claude_ready(
+            "  Welcome! Please log in.\n ❯ 1. Claude account\n"
+        ));
+    }
+}

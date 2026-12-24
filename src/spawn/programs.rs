@@ -1,5 +1,5 @@
 //! What spawn knows about each agent program: the wait for claude's input box, codex's start
-//! arguments, agy's log and folder trust. What a screen says is in `screens.rs`, the lean start in
+//! arguments, agy's log and folder trust. What a screen says is in `program/screen.rs`, the lean start in
 //! `lean.rs`. Which step runs for which kind is still chosen in `spawn.rs`, `spawn/pane.rs`,
 //! `spawn/routing.rs` and `stuck.rs`.
 
@@ -15,7 +15,7 @@ use crate::event::*;
 use crate::fleet_config::Profile;
 use crate::host::Host;
 use crate::mux::Mux;
-use crate::screens::{blocking_screen, claude_ready};
+use crate::program::screen::{blocking_screen, claude_ready};
 
 /// agy writes the quota failure the host acts on only to its log. Give every agy a stable
 /// host-owned log path; the file is truncated so a previous run's line cannot be mistaken for
@@ -53,35 +53,6 @@ pub(super) fn coordinator_name_args(
         vec!["--name".into(), "coordinator".into()]
     } else {
         Vec::new()
-    }
-}
-
-/// The composer line of `kind`'s input box on `screen`: the only place a brief can land.
-/// codex opens it with `›`, devin with `❭`, agy with `>` (claude is answered by
-/// `claude_ready`, never this) — it may hold our text, or none of it. A screen without
-/// one — a dialog, a spinner, the agent mid-work — is no place to re-send: agy's box is
-/// a bare `>` row — a `> text` line reads as its own submitted echo — that stays drawn
-/// while it works, so the `esc to cancel` footer refuses it; devin's `❭` stays drawn
-/// too, then holding "Guide Devin while it works" under an `(esc` spinner. An unknown
-/// kind answers to the usual `›`/`❯` pair.
-pub(super) fn input_box_shows(kind: &str, screen: &str) -> bool {
-    let tail: Vec<&str> = screen
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(5)
-        .collect();
-    match kind {
-        "agy" => !screen.contains("esc to cancel") && tail.iter().any(|l| l.trim() == ">"),
-        "devin" => {
-            !tail.iter().any(|l| l.contains("(esc"))
-                && tail.iter().any(|l| {
-                    l.trim_start()
-                        .strip_prefix('❭')
-                        .is_some_and(|r| !r.trim_start().starts_with("Guide Devin"))
-                })
-        }
-        _ => tail.iter().any(|l| l.trim_start().starts_with(['›', '❯'])),
     }
 }
 

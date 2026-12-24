@@ -1576,7 +1576,7 @@ async fn at_empty_prompt(mux: &Mux, pane: &str) -> bool {
         return false;
     };
     got["read"]["text"].as_str().is_some_and(|text| {
-        crate::restart::plain(text)
+        crate::program::screen::plain(text)
             .lines()
             .map(str::trim_end)
             .rfind(|l| !l.is_empty())

@@ -1,5 +1,6 @@
 //! xAI's Grok Build. Not offered by `init`: no live run has proven its guard yet (`spawn/grok.rs`).
 
+use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::{Compaction, Program};
 
 /// Its binary takes the name of the link it was started by (`grok`, `agent-host`, Cursor's
@@ -13,4 +14,34 @@ pub(super) const PROGRAM: Program = Program {
     queues_input: false,
     compaction: Compaction::Before,
     cache_dir: Some("grok"),
+    ends_turn_with: None,
+    screen: ProgramScreen {
+        blocking: Some(blocking),
+        state: StateReader::Unread,
+        input_box: prompt_glyph_shows,
+        typed: None,
+        box_closed: false,
+        lines: &USUAL,
+    },
 };
+
+fn blocking(lines: &[String]) -> Option<&'static str> {
+    grok_signin_screen(lines).then_some(GROK_SIGNIN_CAUSE)
+}
+
+pub(crate) const GROK_SIGNIN_CAUSE: &str = "Grok Build is not signed in on this host: \
+    the operator runs its `login` there (`grok --version` of the right program starts with \
+    `grok `)";
+
+/// Grok Build 2.0.25's screen while signed out, where Enter starts a sign-in: the question on
+/// a line of its own, and the last line that says anything offers to continue signed out.
+fn grok_signin_screen(lines: &[String]) -> bool {
+    let mut said = lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    said.next()
+        .is_some_and(|l| l.contains("continue signed out"))
+        && said.any(|l| l == "choose a sign-in method")
+}

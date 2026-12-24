@@ -8,9 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde_json::json;
 
-use super::{
-    Profile, blocking_screen, claude_ready, claude_ready_wait, expand_tilde, input_box_shows,
-};
+use super::{Profile, blocking_screen, claude_ready_wait, expand_tilde, input_box_shows};
 use crate::event::*;
 use crate::host::Host;
 use crate::mux::{Mux, herdr_call};
@@ -530,11 +528,7 @@ pub(super) async fn brief_send(
                 let screen = screen_text(sock, pane)
                     .await
                     .context("cannot read the screen before the re-send")?;
-                let takes_more = if claude {
-                    claude_ready(&screen)
-                } else {
-                    input_box_shows(kind, &screen)
-                };
+                let takes_more = input_box_shows(kind, &screen);
                 if let Some(cause) = blocking_screen(Some(kind), &screen) {
                     state = Brief::Blocked { cause };
                 } else if !takes_more {

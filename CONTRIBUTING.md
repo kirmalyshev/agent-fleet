@@ -106,7 +106,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/state/succession.rs` | A successor takes its predecessor's name (`agent.renamed` rule `succeed`): the hub's check, the fold, and the one place that says which agent an id or a short name means now (`State::current`, `State::agents_named`). |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
-| `src/program.rs` | The agent programs the fleet knows (#1823): `Program`, what is true of one (its names, whether `init` offers it, whether it queues typed input, what proves a compaction, its cache directory), with no default, and the lists made of them. `src/program/<kind>.rs`: one program each. |
+| `src/program.rs` | The agent programs the fleet knows (#1823): `Program`, what is true of one (its names, whether `init` offers it, whether it queues typed input, what proves a compaction, its cache directory, the limit that ends its turn, how its screen is read), with no default, and the lists made of them. `src/program/<kind>.rs`: one program each. `src/program/screen.rs`: what the programs' screens share, and one function per question the fleet asks a screen (blocked at start, state, input box, typed text, notices), which asks the program's own file. Pure. |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
 | `src/checkpoint.rs` | The hub's folded state saved beside its log, so a start folds only the events after it (#1374). |
@@ -136,7 +136,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |
 | `src/mux/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
-| `src/restart.rs` | A restart's parts with no I/O: its phases and transition table, the arguments a session is resumed with, the unsent draft on a prompt line. |
+| `src/restart.rs` | A restart's parts with no I/O: its phases and transition table, the arguments a session is resumed with. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |
@@ -191,7 +191,6 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/spawn/pane.rs` | Driving a spawn's pane: shell input and ctrl-c, the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`), reading the screen. |
 | `src/rejects.rs` | The failed spawn answers a host process still owes: one state per request and its table of moves. |
 | `src/spawn/programs.rs` | What spawn knows about each agent program: the wait for claude's input box, codex's start arguments, agy's log and folder trust. The executor, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs` still choose per kind. |
-| `src/screens.rs` | What an agent program's screen says: claude's input box is ready (`claude_ready`), or a startup screen blocks the agent, and why (`blocking_screen`). Pure. |
 | `src/lean.rs` | The lean start: the settings, hooks, MCP servers and flags an agent program starts with in place of the operator's own, and which folders claude trusts. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |

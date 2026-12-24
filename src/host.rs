@@ -2833,7 +2833,7 @@ impl Host {
     /// herdr's status for some programs does not follow their screen: a Devin pane stays
     /// `working` (or turns `done`) after a rate-limit notice (#310), a Codex pane turns `done` at
     /// its usage-limit notice (#335). Each pass reads every pane whose program has a screen
-    /// classifier (`stuck::screen_reader`) and records what the screen shows: `blocked` while
+    /// classifier (`screen::screen_reader`) and records what the screen shows: `blocked` while
     /// the notice stands before its reset (with the `agent.signal` it stands for, `rate_limit`
     /// or `quota`, naming the reset, once per episode), `idle` at the box, `working` while it
     /// works. A pane with a dialog open is left to herdr.
@@ -2846,17 +2846,17 @@ impl Host {
             .agents()
             .filter_map(|(p, l)| {
                 let kind = s.agents.get(&l.agent)?.kind.clone()?;
-                crate::stuck::screen_reader(&kind)?;
+                crate::program::screen::screen_reader(&kind)?;
                 Some((p.clone(), l.agent.clone(), l.epoch, l.state, kind))
             })
             .collect();
         for (pane, agent, epoch, was, kind) in panes {
-            let Some(reader) = crate::stuck::screen_reader(&kind) else {
+            let Some(reader) = crate::program::screen::screen_reader(&kind) else {
                 continue;
             };
             let read = crate::stuck::screen_of(self, &pane)
                 .await
-                .filter(|t| !crate::stuck::dialog_open(t));
+                .filter(|t| !crate::program::screen::dialog_open(t));
             let screen = read.as_deref().and_then(|t| reader(t, now, tz));
             let Some(screen) = screen else {
                 // Unreadable or unclassified: a block this loop set ends at its own reset.
@@ -2871,7 +2871,7 @@ impl Host {
                 continue;
             };
             let limit = screen.limit(s, &agent, now);
-            let crate::stuck::Screen {
+            let crate::program::screen::Screen {
                 mut state,
                 until,
                 signal,
@@ -4280,65 +4280,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    pub(super) const DIALOG: &str = "Bash command\n  rm -rf build\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently\n\nEsc to cancel";
-
-    #[test]
-    fn dialog_open_sees_a_permission_menu_and_not_prose() {
-        assert!(crate::stuck::dialog_open(DIALOG));
-        assert!(crate::stuck::dialog_open("Which?\n❯ 1. A\n  2. B"));
-        assert!(!crate::stuck::dialog_open(
-            "⏺ I will ask: Do you want to proceed? later\n\n────────────\n❯ \n────────────"
-        ));
-        // A turn that ends on its own question, indented as a message's later lines are.
-        assert!(!crate::stuck::dialog_open(
-            "⏺ Done, PR #12 is up.\n\n  Do you want to merge it now, or wait for review?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
-        ));
-        assert!(crate::stuck::dialog_open(
-            "│ Do you want to proceed?\n│ ❯ 1. Yes\n│   2. No\n│ Esc to cancel"
-        ));
-        // An agent's own numbered list, then its question.
-        assert!(!crate::stuck::dialog_open(
-            "⏺ Two ways on:\n\n  1. Merge now.\n  2. Wait for review.\n\n  Do you want to merge it now?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
-        ));
-        assert!(!crate::stuck::dialog_open("────────────\n❯ \n────────────"));
-        // A past human prompt that starts with a number, the input line below it.
-        assert!(!crate::stuck::dialog_open(
-            "❯ 0.9.5 broke the ring, look\n\n⏺ Looking.\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
-        ));
-        assert!(!crate::stuck::dialog_open(
-            "› 1. Fix the ring\n\n• Fixing.\n\n› Ask Codex to do anything\n\n  gpt medium · Ready"
-        ));
-        // The footer alone, its cursor's option out of the tail.
-        assert!(crate::stuck::dialog_open(&format!(
-            "❯ 1. main{}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
-            "\n    preview".repeat(30)
-        )));
-        // Fixtures from rotate.rs (`/exit`), spawn.rs (claude's select, codex's switch picker and
-        // hooks dialog).
-        for screen in [
-            "  Background work is running\n  ❯ 1. Exit and stop tasks\n    2. Move to background and exit\n    3. Stay\n  Enter to confirm · Esc to cancel\n",
-            " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n",
-            "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n\n  Press enter to confirm or esc to go back\n",
-            "  Hooks need review\n\n  1 hook is new or changed.\n\n› 1. Review hooks\n  2. Trust all and continue\n\n  enter confirm · esc skip\n",
-        ] {
-            assert!(crate::stuck::dialog_open(screen), "{screen}");
-        }
-        // A tall question with the cursor moved to option 2 and option 1 out of the tail: the
-        // cursor alone, and the footer alone, each show it.
-        let tall = format!(
-            "  1. main{}\n❯ 2. dev\n  3. Type something.",
-            "\n    preview".repeat(30)
-        );
-        assert!(crate::stuck::dialog_open(&tall));
-        assert!(crate::stuck::dialog_open(&format!(
-            "{tall}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel"
-        )));
-        let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
-        assert!(
-            !crate::stuck::dialog_open(&old),
-            "a dialog scrolled far up is history"
-        );
-    }
+    pub(crate) const DIALOG: &str = "Bash command\n  rm -rf build\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently\n\nEsc to cancel";
 
     #[tokio::test]
     async fn a_screen_verdict_from_a_state_herdr_has_left_is_dropped() {
@@ -4439,7 +4381,7 @@ pub(crate) mod tests {
         let detail = sig.detail.as_str();
         assert!(detail.starts_with("usage limit resets in 12"), "{detail}");
         assert_eq!(
-            crate::stuck::retry_in(detail).map(|d| d.num_minutes() / 10),
+            crate::program::screen::retry_in(detail).map(|d| d.num_minutes() / 10),
             Some(12),
             "the quota cause reads its reset back: {detail}"
         );

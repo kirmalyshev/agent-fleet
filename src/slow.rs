@@ -764,7 +764,7 @@ struct Card<'a> {
 
 /// The dialogs the fleet never answers, by the cause text the spawn or stuck check gives them.
 fn dialog(text: &str) -> Option<&'static str> {
-    use crate::screens::{CLAUDE_TRUST_CAUSE, HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
+    use crate::program::screen::{CLAUDE_TRUST_CAUSE, HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
     [
         (CLAUDE_TRUST_CAUSE, "claude-trust"),
         (HOOK_REVIEW_CAUSE, "codex-hooks"),
@@ -2715,7 +2715,7 @@ mod tests {
     fn trust_error() -> String {
         format!(
             "{}; the screen:\nAccessing workspace:",
-            crate::screens::CLAUDE_TRUST_CAUSE
+            crate::program::screen::CLAUDE_TRUST_CAUSE
         )
     }
 
@@ -3450,7 +3450,7 @@ mod tests {
 
     #[test]
     fn an_agent_stopped_at_a_dialog_or_logged_out_raises_its_cause_and_a_plain_prompt_does_not() {
-        use crate::screens::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
+        use crate::program::screen::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
         let with = |e: Event| {
             let mut log = fixture();
             log.push(codex_up());
@@ -3559,7 +3559,7 @@ mod tests {
 
     #[test]
     fn a_later_spawn_that_starts_in_the_same_repository_clears_a_dialog_failure() {
-        let hooks = format!("{}; the screen:", crate::screens::HOOK_REVIEW_CAUSE);
+        let hooks = format!("{}; the screen:", crate::program::screen::HOOK_REVIEW_CAUSE);
         let mut log = fixture();
         log.push(reviewer_spawn("sp7", 0, RV, 7));
         log.push(spawn_failed("sp7", 0, RV, &hooks));

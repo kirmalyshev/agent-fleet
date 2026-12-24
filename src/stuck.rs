@@ -18,9 +18,14 @@ use crate::fleet_config::{Profile, load_in};
 use crate::handoff::{hand_off, host_handoff_request};
 use crate::host::Host;
 use crate::mux::herdr_call;
+use crate::program::Program;
+use crate::program::screen::{
+    Lines, SWITCH_PICKER_CAUSE, Screen, blocking_screen, chrome_lines, dialog_open, limit_reset,
+    queued_text, reset_at, retry_in, screen_reader,
+};
 use crate::spawn::{reached_working, replacement_open};
 use crate::state::{Agent, Quota, Spawn, State};
-pub(crate) use crate::state::{QUOTA_WAIT, RL_DEFAULT, limited, recorded_reset, retry_in};
+pub(crate) use crate::state::{QUOTA_WAIT, limited, recorded_reset};
 
 /// A stuck agent's cause: `detail` as the screen showed it, `until` when it lifts.
 pub struct Cause {
@@ -78,247 +83,6 @@ fn last_n(s: &str, n: usize) -> String {
         .join(" | ")
 }
 
-/// The message waiting in a Devin input box, read off the screen: the box is the
-/// rule-bounded block directly above the model footer (`… Context: …`), the message the
-/// lines from `❭` on. `None` when no box can be located; `Some("")` for an empty box.
-pub fn queued_text(screen: &str) -> Option<String> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let hold = ["Guide Devin while it works", "Ask Devin to build features"];
-    let f = lines
-        .iter()
-        .rposition(|l| l.contains("Context: ") && !l.starts_with(char::is_whitespace))?;
-    if f == 0 || !rule(lines[f - 1]) {
-        return None;
-    }
-    let t = (0..f - 1).rev().find(|&i| rule(lines[i]))?;
-    let body = &lines[t + 1..f - 1];
-    let s = body.iter().position(|l| l.trim_start().starts_with('❭'))?;
-    let first = body[s]
-        .trim_start()
-        .trim_start_matches('❭')
-        .trim()
-        .to_string();
-    if first.starts_with("Press Enter to send queued") {
-        // A busy turn holds its queued messages above the box as `○ ` lines; exactly one
-        // is the text, several are ambiguous and are not re-sent.
-        let mut ring = Vec::new();
-        for l in lines[..t].iter().rev() {
-            if let Some(m) = l.trim_start().strip_prefix("○ ") {
-                ring.push(m.trim().to_string());
-            } else if !l.trim().is_empty() {
-                break;
-            }
-        }
-        return if ring.len() == 1 {
-            Some(ring.swap_remove(0))
-        } else {
-            Some(String::new())
-        };
-    }
-    if !hold.iter().any(|h| first.starts_with(h)) {
-        let mut parts = vec![first];
-        for l in &body[s + 1..] {
-            let l = l.trim();
-            if !l.is_empty() {
-                parts.push(l.to_string());
-            }
-        }
-        return Some(parts.join(" "));
-    }
-    Some(String::new())
-}
-
-/// The program's own alert icons — `✱`/`▲`/`✗`/`✓`, or `[i]`/`[!]`/`[X]`/`[~]` on a
-/// legacy terminal. A notice opens with one of them and then its title.
-const ALERT_ICONS: [&str; 10] = ["[i]", "[!]", "[x]", "[~]", "✱", "▲", "✗", "✓", "⚠", "ℹ"];
-
-/// `line` opens with an alert icon.
-fn alert_icon(line: &str) -> bool {
-    let t = line.trim_start();
-    ALERT_ICONS
-        .iter()
-        .any(|i| t.get(..i.len()).is_some_and(|h| h.eq_ignore_ascii_case(i)))
-}
-
-/// The text past a leading alert icon — `▲ Quota exhausted` yields `Quota exhausted`;
-/// a line with no icon is itself, trimmed.
-fn notice_text(line: &str) -> &str {
-    let t = line.trim_start();
-    for icon in ALERT_ICONS {
-        if t.get(..icon.len())
-            .is_some_and(|h| h.eq_ignore_ascii_case(icon))
-        {
-            return t[icon.len()..].trim_start_matches('\u{fe0f}').trim_start();
-        }
-    }
-    t
-}
-
-/// Which lines of `screen` are the program's own UI, by position — not by first
-/// character. From the input box's top rule down (the box, the `Context:` footer, the
-/// status lines under it) everything is the program's. Above it, a `⏺`/`●`/`•`/`⎿`/`│`/
-/// `└`/`○`/`❯`/`❭`/`›`/`>` line opens an assistant or tool block that runs to the next
-/// blank line or the box; every line inside it is the agent's prose or its tool's
-/// output — a hard-wrapped line resumes at column 0 — and so is every indented line
-/// (a reply paragraph, printed file contents). The exception is a line opening with an
-/// alert icon: the program's notice keeps its shape wherever it sits.
-pub(crate) fn chrome_lines(program: Option<&str>, screen: &str) -> Vec<bool> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let prompt = |l: &str| {
-        let l = l.trim_start();
-        l.starts_with('❭') || l.starts_with('❯') || l.starts_with('›')
-    };
-    // the input box: the last rule directly above a ❭/❯/› prompt line; with its top
-    // scrolled off, the last rule at all still fences the footers below it
-    let top = lines
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|&(i, l)| rule(l) && lines.get(i + 1).is_some_and(|l| prompt(l)))
-        .map(|(i, _)| i)
-        .or_else(|| lines.iter().rposition(|l| rule(l)));
-    let mut out = vec![true; lines.len()];
-    let mut block = false;
-    for (i, l) in lines.iter().enumerate() {
-        if top.is_some_and(|b| i >= b) {
-            break;
-        }
-        let t = l.trim_start();
-        if t.is_empty() {
-            block = false;
-            continue;
-        }
-        if t.starts_with(['⏺', '●', '•', '⎿', '│', '└', '○', '❯', '❭', '›', '>'])
-        {
-            block = true;
-            out[i] = false;
-        } else if program.is_none_or(|p| p == "devin") && alert_icon(t) {
-            // a notice keeps its shape even inside a block
-        } else if block || l.starts_with(char::is_whitespace) {
-            out[i] = false;
-        }
-    }
-    out
-}
-
-/// Devin's footer `Context: N / M tokens (P%)`: the percent inside the parens.
-fn devin_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let rest = &low[low.find("context:")?..];
-    let t = rest.find("tokens")?;
-    if !rest[..t].contains('/') {
-        return None;
-    }
-    let p = rest[t..].find('(')? + t + 1;
-    rest[p..].split('%').next()?.trim().parse().ok()
-}
-
-/// Claude's `Context left until auto-compact: P%`.
-fn claude_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let rest = low.split("context left until auto-compact:").nth(1)?;
-    let rest = rest.trim_start();
-    let digits: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    rest[digits.len()..]
-        .trim_start()
-        .starts_with('%')
-        .then(|| digits.parse().ok())?
-}
-
-/// Codex's `P% context left` — a count DOWN, so small means full.
-fn codex_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let (before, _) = low.split_once("% context left")?;
-    let digits: Vec<char> = before
-        .trim_end()
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.into_iter().rev().collect::<String>().parse().ok()
-}
-
-/// The line's context fullness, in the program's own anchored shape only: Devin's
-/// `Context: N / M tokens (P%)` is full at ≥90%, Claude's `Context left until
-/// auto-compact: P%` and Codex's `P% context left` at ≤10%.
-fn context_full(program: Option<&str>, line: &str) -> bool {
-    let devin = devin_context_pct(line).is_some_and(|p| p >= 90.0);
-    let claude = claude_context_pct(line).is_some_and(|p| p <= 10.0);
-    let codex = codex_context_pct(line).is_some_and(|p| p <= 10.0);
-    match program {
-        Some("devin") => devin,
-        Some("claude") => claude,
-        Some("codex") => codex,
-        _ => devin || claude || codex,
-    }
-}
-
-/// The line is the program's own rate-limit line; `Some(wait)` is the parsed retry
-/// window. Devin's notices are Alert titles — a title leads its line, so a reply that
-/// mentions one mid-sentence is not a notice.
-fn rate_limit_on_screen(program: Option<&str>, line: &str) -> Option<Duration> {
-    let wait = retry_in(line);
-    if program == Some("devin") {
-        let t = notice_text(line).to_lowercase();
-        return (t.starts_with("rate limit") || t.starts_with("retry after") || wait.is_some())
-            .then(|| wait.unwrap_or(RL_DEFAULT));
-    }
-    let low = line.to_lowercase();
-    (low.contains("rate limit") || low.contains("retry after") || wait.is_some())
-        .then(|| wait.unwrap_or(RL_DEFAULT))
-}
-
-/// The line is the program's own out-of-quota banner. For Devin — the one program
-/// whose replies render as bare indented prose — the pattern is an Alert title and
-/// leads its line past the icon.
-fn quota_on_screen(program: Option<&str>, line: &str) -> bool {
-    let low = line.to_lowercase();
-    let title = notice_text(line).to_lowercase();
-    let devin = ["quota exhausted", "usage limit", "usage paused"]
-        .iter()
-        .any(|p| title.starts_with(p));
-    let other = low.contains("usage limit") || low.contains("limit reached");
-    match program {
-        Some("devin") => devin,
-        Some("codex") => low.contains("usage limit"),
-        Some(_) => other,
-        None => devin || low.contains("quota exhausted") || other,
-    }
-}
-
-/// The line is the program's own error banner — for Devin an Alert title leading the
-/// line; its replies can quote one mid-sentence.
-fn error_on_screen(program: Option<&str>, line: &str) -> bool {
-    let low = line.to_lowercase();
-    let generic = low.contains("something went wrong")
-        || low.contains("send a message to continue")
-        || low.contains("api error");
-    let devin = [
-        "something went wrong",
-        "send a message to continue",
-        "api error",
-        "an internal error",
-        "an unexpected error",
-        "connection error",
-        "response truncated",
-    ]
-    .iter()
-    .any(|p| notice_text(line).to_lowercase().starts_with(p));
-    match program {
-        Some("devin") => devin,
-        Some(_) => generic,
-        None => devin || generic,
-    }
-}
-
 /// ONE cause for a stopped agent, read off `screen_tail` — only the program's own UI
 /// lines carry a signal: everything inside an assistant or tool block, a reply
 /// paragraph or a printed file is the agent's prose and never does. `None` means the
@@ -333,6 +97,7 @@ pub fn stuck_cause(
 ) -> Option<Cause> {
     let lines: Vec<&str> = screen_tail.lines().collect();
     let chrome = chrome_lines(program, screen_tail);
+    let says = Lines::of(program);
     let ui = |i: usize| chrome.get(i).copied().unwrap_or(false);
     let t6 = lines.len().saturating_sub(6);
     let t14 = lines.len().saturating_sub(14);
@@ -354,7 +119,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find_map(|(i, l)| ui(i).then(|| rate_limit_on_screen(program, l)).flatten());
+        .find_map(|(i, l)| ui(i).then(|| (says.rate_limit)(l)).flatten());
     if let Some(wait) = rl {
         return Some(Cause {
             kind: StuckCause::RateLimit,
@@ -368,7 +133,7 @@ pub fn stuck_cause(
         .iter()
         .enumerate()
         .skip(t14)
-        .any(|(i, l)| ui(i) && quota_on_screen(program, l))
+        .any(|(i, l)| ui(i) && (says.out_of_quota)(l))
     {
         let until = spent_reset(program, quota, now);
         return Some(Cause {
@@ -382,7 +147,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find(|(i, l)| ui(*i) && context_full(program, l))
+        .find(|(i, l)| ui(*i) && (says.context_full)(l))
         .map(|(_, l)| *l)
     {
         return Some(Cause {
@@ -396,7 +161,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find(|(i, l)| ui(*i) && error_on_screen(program, l))
+        .find(|(i, l)| ui(*i) && (says.error)(l))
         .map(|(_, l)| *l)
     {
         return Some(Cause {
@@ -505,120 +270,6 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
     }
 }
 
-/// What a Devin screen says about the program, when herdr's own status cannot be trusted:
-/// after a rate-limit notice herdr may keep a Devin pane `working` (or call it `done`) while
-/// it sits at its input box. `Blocked` with the reset is the rate-limit notice as the last
-/// thing above an idle box, until the reset; past the reset, or an empty box with no spinner,
-/// is `Idle`; a spinner or the busy box is `Working`. `None`: no box found, or text typed in it.
-/// The third field says the reset is a clock time off the screen, not a countdown from `now`.
-pub(crate) fn devin_screen(
-    screen: &str,
-    now: DateTime<Utc>,
-) -> Option<(AgentState, Option<DateTime<Utc>>, bool)> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let top = (0..lines.len().saturating_sub(1))
-        .rev()
-        .find(|&i| rule(lines[i]) && lines[i + 1].trim_start().starts_with('❭'))?;
-    let input = lines[top + 1].trim_start().trim_start_matches('❭').trim();
-    let spinner = lines[top.saturating_sub(4)..]
-        .iter()
-        .any(|l| l.contains("(esc"));
-    if spinner || input.starts_with("Guide Devin while it works") {
-        return Some((AgentState::Working, None, false));
-    }
-    if !(input.is_empty() || input.starts_with("Ask Devin to build features")) {
-        return None;
-    }
-    // The last block above the box: the program's notice opens it with an alert icon. Newer
-    // Devins draw the working directory (`● ~/…`) between it and the box.
-    let cwd = |l: &str| {
-        l.trim_start()
-            .strip_prefix('●')
-            .is_some_and(|p| p.trim_start().starts_with(['~', '/']))
-    };
-    let block: Vec<&str> = lines[..top]
-        .iter()
-        .rev()
-        .skip_while(|l| l.trim().is_empty())
-        .skip_while(|l| cwd(l))
-        .skip_while(|l| l.trim().is_empty())
-        .take_while(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-    // A warning icon: `✓`/`ℹ` open every tool line and info, and a command may name the phrase.
-    let limited = block.last().is_some_and(|l| {
-        alert_icon(l)
-            && !["✓", "ℹ", "[i]"]
-                .iter()
-                .any(|i| l.trim_start().starts_with(i))
-    }) && block
-        .iter()
-        .any(|l| l.to_lowercase().contains("rate limit"));
-    if !limited {
-        return Some((AgentState::Idle, None, false));
-    }
-    let fixed = block.iter().find_map(|l| reset_at(l, now));
-    let until = fixed
-        .or_else(|| block.iter().find_map(|l| retry_in(l)).map(|w| now + w))
-        .unwrap_or(now + RL_DEFAULT);
-    let state = if now < until {
-        AgentState::Blocked
-    } else {
-        AgentState::Idle
-    };
-    Some((state, Some(until), fixed.is_some()))
-}
-
-/// What an agy screen says: its input box (`>` between two rules) with `esc to cancel` in the
-/// footer under it is `Working`; an empty box is `Idle`. `None`: no box, or text typed in it.
-/// agy's blocked screens are not read (none observed).
-pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let top = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
-        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
-    })?;
-    if lines[top + 2..].iter().any(|l| l.contains("esc to cancel")) {
-        Some(AgentState::Working)
-    } else if lines[top].trim() == ">" {
-        Some(AgentState::Idle)
-    } else {
-        None
-    }
-}
-
-/// Devin's `(at 15:01 UTC)`: the reset as a clock time, from 20 h before `now` to 4 h after.
-fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let rest = &line[line.find("(at ")? + 4..];
-    let (hm, tail) = rest.split_once(' ')?;
-    if !tail.starts_with("UTC") {
-        return None;
-    }
-    let (h, m) = hm.split_once(':')?;
-    let t = chrono::NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)?;
-    let at = now.date_naive().and_time(t).and_utc();
-    // A reset is minutes to hours ahead; one far behind is an old notice still on screen.
-    Some(if at < now - Duration::hours(20) {
-        at + Duration::days(1)
-    } else if at > now + Duration::hours(4) {
-        at - Duration::days(1)
-    } else {
-        at
-    })
-}
-
-/// What a program's screen says when herdr's status does not follow its notices: the state,
-/// the reset, whether that reset is a clock time off the screen, and the `agent.signal` its
-/// notice stands for (#310, #335).
-#[derive(Debug, PartialEq)]
-pub(crate) struct Screen {
-    pub state: AgentState,
-    pub until: Option<DateTime<Utc>>,
-    pub fixed: bool,
-    pub signal: &'static str,
-}
-
 /// What a limit notice on a screen says beside the limit already recorded for its agent.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Limit {
@@ -678,149 +329,12 @@ pub(crate) fn at_limit(s: &State, agent: &str, screen: &str, now: DateTime<Utc>)
         .is_some_and(|l| l != Limit::Over)
 }
 
-/// A program's screen classifier, for the programs herdr calls `done`/`working` while their own
-/// notice holds them: Devin at a rate limit, Codex at its usage limit. `tz` is the host's
-/// local offset, the zone a screen's wall-clock times are in.
-pub(crate) type ScreenReader = fn(&str, DateTime<Utc>, chrono::FixedOffset) -> Option<Screen>;
-
-/// The classifier for `kind`, if it has one.
-pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
-    match kind {
-        "devin" => Some(|t, now, _| {
-            devin_screen(t, now).map(|(state, until, fixed)| Screen {
-                state,
-                until,
-                fixed,
-                signal: "rate_limit",
-            })
-        }),
-        "codex" => Some(codex_screen),
-        _ => None,
-    }
-}
-
-/// A Codex screen: its usage-limit notice (`■ You've hit your usage limit. … try again at
-/// 9:26 PM.`) as the last block above an empty input box is `Blocked` on quota until the
-/// local clock time it names; past it, or with anything else above the box, `Idle`; the
-/// working line (`esc to interrupt`) is `Working`. `None`: no box found, or text typed in it.
-pub(crate) fn codex_screen(
-    screen: &str,
-    now: DateTime<Utc>,
-    tz: chrono::FixedOffset,
-) -> Option<Screen> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let boxed = |l: &str| l.starts_with("› ") || l == "›";
-    let top = (0..lines.len()).rev().find(|&i| boxed(lines[i]))?;
-    // Only the footer may follow the box: a prompt line further up is the transcript.
-    if lines[top + 1..]
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .count()
-        > 3
-    {
-        return None;
-    }
-    let input = lines[top].trim_start_matches('›').trim();
-    let screen = |state, until, fixed| Screen {
-        state,
-        until,
-        fixed,
-        signal: "quota",
-    };
-    let above: Vec<&str> = lines[..top]
-        .iter()
-        .rev()
-        .skip_while(|l| l.trim().is_empty())
-        .take_while(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-    if above.iter().any(|l| l.contains("esc to interrupt")) {
-        return Some(screen(AgentState::Working, None, false));
-    }
-    if !(input.is_empty() || input.starts_with("Ask Codex to do anything")) {
-        return None;
-    }
-    // The notice is one wrapped paragraph opened by the program's `■`.
-    let notice = above.iter().rev().copied().collect::<Vec<_>>().join(" ");
-    if !(notice.starts_with('■') && notice.to_lowercase().contains("usage limit")) {
-        return Some(screen(AgentState::Idle, None, false));
-    }
-    let until = try_again_at(&notice, now, tz);
-    let state = if until.is_none_or(|u| now < u) {
-        AgentState::Blocked
-    } else {
-        AgentState::Idle
-    };
-    Some(screen(state, until, until.is_some()))
-}
-
 /// `until` re-read off a screen names the recorded reset `r` again: the same minute, or that
 /// minute a whole number of days away (a bare clock time left on screen past its reset reads
 /// as tomorrow's).
 pub(crate) fn same_reset(until: DateTime<Utc>, r: DateTime<Utc>) -> bool {
     let off = (until - r).num_minutes().rem_euclid(24 * 60);
     off <= 1 || off >= 24 * 60 - 1
-}
-
-/// Codex's `try again at 9:26 PM` (a reset today) or `try again at Dec 4th, 2026 1:15 AM` (on
-/// another day), in local wall-clock time. A bare time is the next one within 6 h before `now`
-/// to 18 h after (a 5 h window resets hours ahead; an older one is a stale notice).
-fn try_again_at(
-    notice: &str,
-    now: DateTime<Utc>,
-    tz: chrono::FixedOffset,
-) -> Option<DateTime<Utc>> {
-    let low = notice.to_lowercase();
-    let rest = &low[low.find("try again at ")? + 13..];
-    let words: Vec<&str> = rest
-        .split_whitespace()
-        .map(|w| w.trim_end_matches(['.', ',']))
-        .collect();
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ];
-    let first = *words.first()?;
-    let month = MONTHS.iter().position(|m| first.starts_with(m));
-    let (date, clock) = match month {
-        Some(m) => {
-            let day: u32 = words
-                .get(1)?
-                .trim_end_matches(char::is_alphabetic)
-                .parse()
-                .ok()?;
-            let year: i32 = words.get(2)?.parse().ok()?;
-            (
-                Some(chrono::NaiveDate::from_ymd_opt(year, m as u32 + 1, day)?),
-                words.get(3..5)?,
-            )
-        }
-        None => (None, words.get(0..2)?),
-    };
-    let (h, m) = clock[0].split_once(':')?;
-    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
-    let h = match (clock[1], h) {
-        ("am", 12) => 0,
-        ("am", h) if h < 12 => h,
-        ("pm", 12) => 12,
-        ("pm", h) if h < 12 => h + 12,
-        _ => return None,
-    };
-    let day = date.unwrap_or_else(|| now.with_timezone(&tz).date_naive());
-    let at = day
-        .and_time(chrono::NaiveTime::from_hms_opt(h, m, 0)?)
-        .and_local_timezone(tz)
-        .single()?
-        .with_timezone(&Utc);
-    if date.is_some() {
-        return Some(at);
-    }
-    Some(if at < now - Duration::hours(6) {
-        at + Duration::days(1)
-    } else if at > now + Duration::hours(18) {
-        at - Duration::days(1)
-    } else {
-        at
-    })
 }
 
 /// The cause for a stopped agent: an intentional hold first, then herdr's `blocked` (a
@@ -1166,7 +680,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             } else {
                 // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved. codex's
                 // model-switch picker (#385) holds the agent until someone answers it: handed off too.
-                let picker = cause.detail == crate::screens::SWITCH_PICKER_CAUSE;
+                let picker = cause.detail == SWITCH_PICKER_CAUSE;
                 let broke = cause.detail == NO_CREDIT;
                 let far = picker || broke || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
                 let until = cause
@@ -1369,33 +883,6 @@ pub(crate) fn background_shell(screen: &str) -> bool {
                     && w[3] == "running"
             })
     })
-}
-
-/// Whether the bottom of `screen` shows a selection dialog (a permission prompt, an
-/// `AskUserQuestion` menu, a plan approval): an Enter typed there would pick an option on
-/// the agent's behalf. Only the last lines count, so prose higher up cannot trip it.
-pub(crate) fn dialog_open(screen: &str) -> bool {
-    // Only what prose cannot produce counts (#825): the program's footer at the start of a line
-    // (maybe behind a box border), or its cursor on a numbered option (any one: it moves). The
-    // cursor is the last `❯`/`›` line: a past prompt has the program's input line below it.
-    let tail: Vec<&str> = screen
-        .lines()
-        .rev()
-        .take(25)
-        .map(|l| l.trim_start_matches([' ', '│', '┃']))
-        .collect();
-    let footer = tail
-        .iter()
-        .any(|t| t.starts_with("Enter to select") || t.starts_with("Esc to cancel"));
-    let cursor = tail
-        .iter()
-        .find_map(|t| t.strip_prefix(['❯', '›']))
-        .is_some_and(|rest| {
-            let rest = rest.trim_start();
-            let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            n > 0 && rest[n..].starts_with(['.', ')'])
-        });
-    footer || cursor
 }
 
 /// The agy log scanner's memory: bytes already read per agent, and when a quota signal was last
@@ -1858,8 +1345,8 @@ pub async fn check(
         });
     // codex's pre-limit model-switch picker (#385) shows mid-run too, on a worked agent: unlike a
     // startup screen it reads as quota, handed off at once, never answered.
-    let on_screen = crate::screens::blocking_screen(a.kind.as_deref(), &screen);
-    let picker = on_screen == Some(crate::screens::SWITCH_PICKER_CAUSE);
+    let on_screen = blocking_screen(a.kind.as_deref(), &screen);
+    let picker = on_screen == Some(SWITCH_PICKER_CAUSE);
     let startup = on_screen.filter(|_| !picker);
     let quota_key = a.kind.as_deref().map(|k| agent_quota_kind(host, s, id, k));
     let quota = quota_key
@@ -1924,14 +1411,10 @@ pub async fn check(
         )
     {
         // codex shows the picker below its usage-limit notice too (#393): its reset rides along.
-        let until = screen.rfind('■').and_then(|i| {
-            let notice = screen[i..].split("\n\n").next().unwrap_or_default();
-            let notice = notice.split_whitespace().collect::<Vec<_>>().join(" ");
-            try_again_at(&notice, a.since, *chrono::Local::now().offset())
-        });
+        let until = limit_reset(&screen, a.since, *chrono::Local::now().offset());
         cause = Cause {
             kind: StuckCause::Quota,
-            detail: crate::screens::SWITCH_PICKER_CAUSE.into(),
+            detail: SWITCH_PICKER_CAUSE.into(),
             until: until.filter(|u| now < *u),
         };
     }
@@ -2000,17 +1483,19 @@ pub async fn check(
     // agy's quota line and Codex's usage-limit notice (#335) are the program's own final
     // answer for the turn: unlike a screen hint, waiting out the usual stall grace only leaves
     // the issue parked.
+    let program = a.kind.as_deref().and_then(Program::of);
+    let ends_turn = program.and_then(|p| p.ends_turn_with);
     let immediate = cause.kind == StuckCause::Quota
         && (notice.is_some()
             || picker
-            || matches!(a.kind.as_deref(), Some("agy" | "codex"))
+            || ends_turn == Some(StuckCause::Quota)
                 && s.episodes.get(id).and_then(|e| e.program.as_ref()).is_some_and(|p| {
                     matches!(p.cause, crate::state::EpisodeCause::Quota { .. })
                         && a.worked.is_none_or(|w| p.since >= w)
                 }))
         // Devin's rate limit is read off its own notice and lasts minutes: the grace would
         // outlast it.
-        || (cause.kind == StuckCause::RateLimit && a.kind.as_deref() == Some("devin"));
+        || (cause.kind == StuckCause::RateLimit && ends_turn == Some(StuckCause::RateLimit));
     if closed || busy || (blocked.is_none() && !immediate && now - start < stall) {
         return Some((cause, tail));
     }
@@ -2983,7 +2468,7 @@ fn next_escalation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::spawn::tests::{
         CFG, actor, agy_valid, cfg, checkout, host_actor, msgs, pane_read, req, run, run_act,
@@ -3741,16 +3226,16 @@ profile = "work"
     }
 
     /// A Devin screen: `above` the input box, `input` in it.
-    fn devin(above: &str, input: &str) -> String {
+    pub(crate) fn devin(above: &str, input: &str) -> String {
         let r = "─".repeat(60);
         format!(
             "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 164k / 262k tokens (62%)\n"
         )
     }
 
-    const LIMIT: &str = " ✓ Read lines 1-300 in ./scripts/x.ts\n\n ▲ Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 10 minutes (at 15:01 UTC). Send a message to retry\n";
+    pub(crate) const LIMIT: &str = " ✓ Read lines 1-300 in ./scripts/x.ts\n\n ▲ Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 10 minutes (at 15:01 UTC). Send a message to retry\n";
 
-    fn utc(h: u32, m: u32) -> DateTime<Utc> {
+    pub(crate) fn utc(h: u32, m: u32) -> DateTime<Utc> {
         chrono::NaiveDate::from_ymd_opt(2026, 12, 3)
             .unwrap()
             .and_hms_opt(h, m, 0)
@@ -3759,82 +3244,13 @@ profile = "work"
     }
 
     /// A Codex pane as it shows its usage limit (layout from a live pane; text made generic).
-    fn codex(above: &str, input: &str) -> String {
+    pub(crate) fn codex(above: &str, input: &str) -> String {
         format!(
             "› [agent-fleet lead→x-1] TASK 7: do the thing (event 01ABC; ack:\n  agent-fleet read)\n\n\n{above}\n\n\n› {input}\n\n  gpt medium · ~/w/x-1 · x-1 · Ready · Context 22% left · 5h 0% left · Main [default]\n  ← for agents · ? for shortcuts      ⚠ 6 warnings · f2 to view\n"
         )
     }
 
-    const CODEX_LIMIT: &str = "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 9:26 PM.";
-
-    #[test]
-    fn a_codex_usage_limit_screen_is_blocked_on_quota_until_its_local_reset() {
-        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
-        let s = codex(CODEX_LIMIT, "Ask Codex to do anything");
-        // 9:26 PM CET is 20:26 UTC.
-        let reset = Some(utc(20, 26));
-        let at = |now| codex_screen(&s, now, cet).unwrap();
-        assert_eq!(
-            at(utc(17, 15)),
-            Screen {
-                state: AgentState::Blocked,
-                until: reset,
-                fixed: true,
-                signal: "quota"
-            }
-        );
-        assert_eq!(at(utc(20, 27)).state, AgentState::Idle, "past its reset");
-        // An empty box and a wrapped notice read the same.
-        let wrapped = CODEX_LIMIT.replacen(" visit", "\nvisit", 1);
-        assert_eq!(
-            codex_screen(&codex(&wrapped, ""), utc(17, 15), cet)
-                .unwrap()
-                .until,
-            reset
-        );
-        // Early morning, the time names this evening... and just after midnight, last night's.
-        assert_eq!(at(utc(4, 0)).until, reset);
-        assert_eq!(at(utc(23, 30)).state, AgentState::Idle);
-        // Working, idle at the box, and text typed into it.
-        let busy = codex(
-            "• Working (12s • esc to interrupt)",
-            "Ask Codex to do anything",
-        );
-        assert_eq!(
-            codex_screen(&busy, utc(17, 0), cet).unwrap().state,
-            AgentState::Working
-        );
-        let idle = codex("• Done: the PR is open.", "Ask Codex to do anything");
-        assert_eq!(
-            codex_screen(&idle, utc(17, 0), cet).unwrap().state,
-            AgentState::Idle
-        );
-        assert_eq!(
-            codex_screen(&codex(CODEX_LIMIT, "half a reply"), utc(17, 0), cet),
-            None
-        );
-        // A reply that mentions the phrase is not the notice.
-        let prose = codex("• the usage limit is per user", "");
-        assert_eq!(
-            codex_screen(&prose, utc(17, 0), cet).unwrap().state,
-            AgentState::Idle
-        );
-        assert!(screen_reader("codex").is_some() && screen_reader("claude").is_none());
-        // A reset on another day names its date; none at all is still the limit.
-        let dated = CODEX_LIMIT.replace("9:26 PM", "Dec 4th, 2026 1:15 AM");
-        let d = codex_screen(&codex(&dated, ""), utc(22, 0), cet).unwrap();
-        assert_eq!(
-            (d.state, d.until, d.fixed),
-            (
-                AgentState::Blocked,
-                Some(utc(0, 15) + Duration::days(1)),
-                true
-            )
-        );
-        let later = "■ You’ve hit your usage limit. Upgrade to Pro or try again later.";
-        let l = codex_screen(&codex(later, ""), utc(22, 0), cet).unwrap();
-        assert_eq!((l.state, l.until), (AgentState::Blocked, None));
-    }
+    pub(crate) const CODEX_LIMIT: &str = "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 9:26 PM.";
 
     #[test]
     fn a_recorded_limit_lifts_at_its_reset_and_a_day_shift_is_the_same_reset() {
@@ -3858,116 +3274,6 @@ profile = "work"
         assert!(same_reset(r, r) && same_reset(r + Duration::days(1), r));
         assert!(same_reset(r + Duration::minutes(1), r));
         assert!(!same_reset(r + Duration::hours(3), r), "a new limit");
-    }
-
-    #[test]
-    fn a_devin_rate_limit_above_its_working_directory_line_is_blocked() {
-        // Devin 2026-12 draws the working directory between its last block and the box.
-        let s = " \u{25b2} Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 49 minutes (at 15:01 UTC). Send a message to retry\n\n \u{25cf} ~/worktrees/app/dv-1\n────────────────────\n\u{276d} Ask Devin to build features, fix bugs, or work on your code\n────────────────────\nSWE-2.1 Medium \u{b7} bypass";
-        assert_eq!(
-            devin_screen(s, utc(14, 12)),
-            Some((AgentState::Blocked, Some(utc(15, 1)), true))
-        );
-        // The line alone is a pane at its prompt.
-        let idle =
-            " \u{25cf} /work/app/dv-1\n────────────────────\n\u{276d} \n────────────────────";
-        assert_eq!(
-            devin_screen(idle, utc(14, 12)),
-            Some((AgentState::Idle, None, false))
-        );
-    }
-
-    #[test]
-    fn a_devin_rate_limit_screen_is_blocked_until_its_reset_then_idle() {
-        let s = devin(LIMIT, "Ask Devin to build features");
-        let reset = Some(utc(15, 1));
-        assert_eq!(
-            devin_screen(&s, utc(14, 51)),
-            Some((AgentState::Blocked, reset, true))
-        );
-        // Past the reset the same screen is a pane at its prompt.
-        assert_eq!(
-            devin_screen(&s, utc(15, 2)),
-            Some((AgentState::Idle, reset, true))
-        );
-        // A notice left on screen half a day after its reset is old, not tomorrow's.
-        assert_eq!(
-            devin_screen(&s, utc(23, 30)),
-            Some((AgentState::Idle, reset, true))
-        );
-        // An empty box reads the same.
-        assert_eq!(
-            devin_screen(&devin(LIMIT, ""), utc(14, 51)),
-            Some((AgentState::Blocked, reset, true))
-        );
-        // Without the clock time the countdown counts from now.
-        let rel = devin(
-            " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes. Send a message to retry",
-            "",
-        );
-        assert_eq!(
-            devin_screen(&rel, utc(14, 0)),
-            Some((AgentState::Blocked, Some(utc(14, 10)), false))
-        );
-    }
-
-    #[test]
-    fn a_devin_at_its_prompt_is_idle_and_one_with_a_spinner_is_working() {
-        let idle = devin(
-            " ✓ Edited ./a.rs +1\n\nDone: the PR is open.\n",
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&idle, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
-        let busy = devin(
-            " ✓ Edited ./a.rs +1\n\n⠈⠃ Thinking · 2m 45s (esc twice to interrupt)",
-            "Guide Devin while it works",
-        );
-        assert_eq!(
-            devin_screen(&busy, utc(14, 0)),
-            Some((AgentState::Working, None, false))
-        );
-        // A notice above a busy box is history: the turn resumed.
-        let resumed = devin(
-            &format!("{LIMIT}\n⠈⠃ Thinking · 5s (esc twice to interrupt)"),
-            "Guide Devin while it works",
-        );
-        assert_eq!(
-            devin_screen(&resumed, utc(14, 51)),
-            Some((AgentState::Working, None, false))
-        );
-        // A notice further up, the agent's later work below it: not limited.
-        let later = devin(
-            &format!("{LIMIT}\n ✓ Ran agent-fleet read\n"),
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&later, utc(14, 51)),
-            Some((AgentState::Idle, None, false))
-        );
-        // A tool line naming the phrase is no notice.
-        let tool = devin(" ✓ Ran rg 'rate limit' src", "Ask Devin to build features");
-        assert_eq!(
-            devin_screen(&tool, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
-        // Text typed in the box, or no box: nothing to say.
-        assert_eq!(
-            devin_screen(&devin("x", "half a sentence"), utc(14, 0)),
-            None
-        );
-        assert_eq!(devin_screen("plain output\n", utc(14, 0)), None);
-        // Prose quoting the phrase is not a notice.
-        let prose = devin(
-            "The rate limit resets in 3 minutes, I said.",
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&prose, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
     }
 
     #[test]
@@ -4347,17 +3653,6 @@ profile = "work"
             kind(stuck_cause(Some("claude"), "usage limit", None, now)),
             Some(StuckCause::Quota)
         );
-    }
-
-    #[test]
-    fn the_input_box_holds_the_queued_and_the_pasted() {
-        let screen = "○ do the thing\n──────────────\n❭ Press Enter to send queued\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(screen).as_deref(), Some("do the thing"));
-        let two = "○ one\n○ two\n──────────────\n❭ Press Enter to send queued\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(two).as_deref(), Some(""));
-        let empty = "──────────────\n❭ Guide Devin while it works\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(empty).as_deref(), Some(""));
-        assert!(queued_text("no box here").is_none());
     }
 
     fn cause(k: StuckCause, until: Option<DateTime<Utc>>) -> Cause {

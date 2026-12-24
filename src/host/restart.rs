@@ -441,7 +441,7 @@ impl Host {
         let Ok(Some(ansi)) = got.map(|v| v["read"]["text"].as_str().map(str::to_string)) else {
             return refuse("its screen cannot be read");
         };
-        match crate::restart::draft(kind, &ansi) {
+        match crate::program::screen::typed(kind, &ansi) {
             Some(false) => {}
             Some(true) => return refuse("its prompt line holds an unsent draft"),
             None => return refuse("its prompt line is not on the screen (a dialog?)"),
@@ -638,7 +638,7 @@ impl Host {
                     } else {
                         let screen = crate::stuck::screen_of(self, pane).await;
                         let ready = screen.is_some_and(|s| {
-                            plan.kind != "claude" || crate::screens::claude_ready(&s)
+                            plan.kind != "claude" || crate::program::screen::claude_ready(&s)
                         });
                         if resting(&got) && ready {
                             break;

@@ -7,7 +7,7 @@
 //!
 //! tmux knows no agents: a pane's agent is the shallowest `kill::AGENTS` program of its process
 //! tree (its own process first), its state the screen's verdict (`screen_status`), else
-//! `unknown`. Only programs whose screen tells their state (`READABLE`) are started. tmux pushes
+//! `unknown`. Only programs whose screen tells their state (`screen::readable`) are started. tmux pushes
 //! no events, so presence is the shared poller's diffs (`mux::feed`), as on Orca. No agent
 //! session ids, so no resume. A method with no tmux equivalent fails as `unknown_method`.
 
@@ -38,10 +38,6 @@ const LIST_FMT: &str = "#{pane_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_co
 
 /// `pane_current_command` of a pane at its shell.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
-
-/// The agent programs whose state `screen_status` can read off their screen. Any other one
-/// would show `unknown` for good, and the spawn's wait for it to go idle could never end.
-const READABLE: &[&str] = &["claude", "codex", "devin", "agy"];
 
 /// A new session's size: tmux gives a detached one 80x24, too small for an agent's screen.
 const SIZE: (&str, &str) = ("220", "50");
@@ -158,47 +154,15 @@ fn still_under(pane: u32, agent: u32) -> bool {
     true
 }
 
-/// What the screen proves of a `kind` agent's state, in herdr's words. The program's own
-/// reader (`stuck::screen_reader`, codex's) when it gives a verdict. Else, for claude only:
-/// its interrupt line is `working`, else a dialog or a blocking screen `blocked`, else its
-/// empty input box `idle`. Anything else is `unknown`.
+/// What the screen proves of a `kind` agent's state, in herdr's words (`state_on_screen`).
 fn screen_status(kind: &str, screen: &str) -> &'static str {
     use crate::event::AgentState;
-    if let Some(read) = crate::stuck::screen_reader(kind)
-        && let Some(s) = read(screen, chrono::Utc::now(), *chrono::Local::now().offset())
-    {
-        return match s.state {
-            AgentState::Idle => "idle",
-            AgentState::Working => "working",
-            AgentState::Blocked => "blocked",
-            AgentState::Done => "done",
-            AgentState::Unknown => "unknown",
-        };
-    }
-    if kind == "agy" {
-        return match crate::stuck::agy_screen(screen) {
-            Some(AgentState::Working) => "working",
-            Some(_) => "idle",
-            None => "unknown",
-        };
-    }
-    if kind != "claude" {
-        return "unknown";
-    }
-    let working = screen
-        .lines()
-        .zip(crate::stuck::chrome_lines(Some("claude"), screen))
-        .any(|(l, chrome)| chrome && l.contains("esc to interrupt"));
-    if working {
-        "working"
-    } else if crate::stuck::dialog_open(screen)
-        || crate::screens::blocking_screen(Some(kind), screen).is_some()
-    {
-        "blocked"
-    } else if crate::screens::claude_ready(screen) {
-        "idle"
-    } else {
-        "unknown"
+    match crate::program::screen::state_on_screen(kind, screen) {
+        Some(AgentState::Idle) => "idle",
+        Some(AgentState::Working) => "working",
+        Some(AgentState::Blocked) => "blocked",
+        Some(AgentState::Done) => "done",
+        Some(AgentState::Unknown) | None => "unknown",
     }
 }
 
@@ -906,10 +870,13 @@ impl Tmux {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if !READABLE.contains(&program.as_str()) {
+                // Any other one would show `unknown` for good, and the spawn's wait for it to go
+                // idle could never end.
+                let readable: Vec<&str> = crate::program::screen::readable().collect();
+                if !readable.contains(&program.as_str()) {
                     return Err(NotTaken(format!(
                         "unsupported_program: tmux cannot tell {program}'s state from its screen (only {}); run it on herdr or Orca",
-                        READABLE.join(", ")
+                        readable.join(", ")
                     ))
                     .into());
                 }
@@ -1235,7 +1202,7 @@ mod tests {
         let busy = format!("✻ Thinking… (3s · esc to interrupt)\n{boxed}");
         assert_eq!(screen_status("claude", &busy), "working");
         assert_eq!(screen_status("claude", "$ "), "unknown");
-        // A program with its own classifier gets its verdict (`stuck::codex_screen`).
+        // A program with its own classifier gets its verdict (`Program::screen`).
         assert_eq!(screen_status("codex", "› \n"), "idle");
         assert_eq!(screen_status("agy", "anything"), "unknown");
         let rule = "─".repeat(60);

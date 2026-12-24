@@ -1186,7 +1186,7 @@ impl Host {
         for (pane, epoch, was) in panes {
             let Some(job) = crate::stuck::screen_of(self, &pane)
                 .await
-                .filter(|t| !crate::stuck::dialog_open(t))
+                .filter(|t| !crate::program::screen::dialog_open(t))
                 .map(|t| crate::stuck::background_shell(&t))
             else {
                 continue;

@@ -450,7 +450,7 @@ pub fn classify(screen: &str, hints: &[String]) -> Option<Sight> {
             .iter()
             .any(|h| !h.is_empty() && l.contains(h.as_str()))
     });
-    let text = crate::stuck::queued_text(screen).unwrap_or_default();
+    let text = crate::program::screen::queued_text(screen).unwrap_or_default();
     if busy || hinted || !text.is_empty() {
         return Some(Sight::Unsent { text, busy });
     }
@@ -730,7 +730,7 @@ pub(crate) async fn nudge(
             continue;
         };
         // A selection dialog takes an Enter as an answer: never type into one.
-        if crate::stuck::dialog_open(&screen) {
+        if crate::program::screen::dialog_open(&screen) {
             continue;
         }
         let n = seen
