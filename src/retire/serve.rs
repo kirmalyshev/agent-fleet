@@ -502,7 +502,13 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     for (id, mut send) in std::mem::take(&mut served.unsent) {
         // An answer to a request that no longer takes one is dropped; the follow-ups are not.
         if !view.state.retire(&id).is_some_and(|r| r.answerable()) {
-            send.retain(|e| !matches!(e.body, crate::event::Known::RetireResult(_)));
+            // Its detail goes with it: nothing else would say the bytes it splits.
+            send.retain(|e| {
+                !matches!(
+                    e.body,
+                    crate::event::Known::RetireResult(_) | crate::event::Known::DiskFreed(_)
+                )
+            });
         }
         served.deliver(host, id, send).await;
     }
@@ -738,11 +744,25 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 }),
             ));
         }
+        let cleared = if done.ok {
+            let said = crate::freed::said_by_answer(&done.text).unwrap_or(0);
+            done.cleared.records(&host.cfg.host, said)
+        } else {
+            Vec::new()
+        };
         let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
-        send.push(
-            host.presence(crate::event::Known::RetireResult(answer))
-                .re(&id),
-        );
+        let answer = host
+            .presence(crate::event::Known::RetireResult(answer))
+            .re(&id);
+        let details: Vec<_> = cleared
+            .into_iter()
+            .map(|r| {
+                host.presence(crate::event::Known::DiskFreed(r))
+                    .re(&answer.id)
+            })
+            .collect();
+        send.push(answer);
+        send.extend(details);
         served.deliver(host, id, send).await;
     }
 }

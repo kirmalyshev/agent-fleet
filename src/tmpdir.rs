@@ -192,6 +192,57 @@ pub struct Sizes {
     pub disk: u64,
     /// False when something under the tree could not be read: the numbers are lower bounds.
     pub exact: bool,
+    /// Of `freed` and `disk`, what is under a cargo target dir.
+    pub built: Part,
+    /// Of `freed` and `disk`, what is under a `node_modules` or a Python virtualenv.
+    pub packages: Part,
+}
+
+/// A part of `Sizes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Part {
+    pub freed: u64,
+    pub disk: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Within {
+    Other,
+    Built,
+    Packages,
+}
+
+/// A file with more than one link: the links seen under the tree, all of them, and what it holds.
+struct Linked {
+    seen: u64,
+    links: u64,
+    len: u64,
+    blocks: u64,
+    at: Within,
+}
+
+impl Sizes {
+    fn count(&mut self, within: Within, freed: u64, disk: u64) {
+        self.freed += freed;
+        self.disk += disk;
+        let part = match within {
+            Within::Other => return,
+            Within::Built => &mut self.built,
+            Within::Packages => &mut self.packages,
+        };
+        part.freed += freed;
+        part.disk += disk;
+    }
+}
+
+/// What a directory is by the mark its tool leaves; its name alone proves nothing for `target`.
+fn within(dir: &Path) -> Within {
+    match dir.file_name().and_then(|n| n.to_str()) {
+        Some("node_modules") => Within::Packages,
+        Some("target") if dir.join("CACHEDIR.TAG").is_file() => Within::Built,
+        _ if dir.join("pyvenv.cfg").is_file() => Within::Packages,
+        _ => Within::Other,
+    }
 }
 
 /// `Sizes` of `d`, symlinks not followed; a missing `d` is read and holds nothing.
@@ -200,11 +251,10 @@ pub fn sizes(d: &Path) -> Sizes {
         exact: true,
         ..Sizes::default()
     };
-    // Files with more than one link: (links seen under `d`, all links, length, blocks).
-    let mut linked: std::collections::HashMap<(u64, u64), (u64, u64, u64, u64)> =
-        Default::default();
-    let mut todo = vec![d.to_path_buf()];
-    while let Some(p) = todo.pop() {
+    // Files with more than one link: (links seen under `d`, all links, length, blocks, where).
+    let mut linked: std::collections::HashMap<(u64, u64), Linked> = Default::default();
+    let mut todo = vec![(d.to_path_buf(), Within::Other)];
+    while let Some((p, mut at)) = todo.pop() {
         let meta = match std::fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(e) => {
@@ -214,12 +264,15 @@ pub fn sizes(d: &Path) -> Sizes {
         };
         let blocks = meta.blocks() * 512;
         if meta.is_dir() {
-            out.disk += blocks;
+            if matches!(at, Within::Other) {
+                at = within(&p);
+            }
+            out.count(at, 0, blocks);
             match std::fs::read_dir(&p) {
                 Ok(rd) => {
                     for e in rd {
                         match e {
-                            Ok(e) => todo.push(e.path()),
+                            Ok(e) => todo.push((e.path(), at)),
                             Err(_) => out.exact = false,
                         }
                     }
@@ -233,17 +286,21 @@ pub fn sizes(d: &Path) -> Sizes {
         if meta.nlink() > 1 {
             linked
                 .entry((meta.dev(), meta.ino()))
-                .or_insert((0, meta.nlink(), len, blocks))
-                .0 += 1;
+                .or_insert(Linked {
+                    seen: 0,
+                    links: meta.nlink(),
+                    len,
+                    blocks,
+                    at,
+                })
+                .seen += 1;
         } else {
-            out.freed += len;
-            out.disk += blocks;
+            out.count(at, len, blocks);
         }
     }
-    for (seen, links, len, blocks) in linked.into_values() {
-        if seen >= links {
-            out.freed += len;
-            out.disk += blocks;
+    for l in linked.into_values() {
+        if l.seen >= l.links {
+            out.count(l.at, l.len, l.blocks);
         }
     }
     out
@@ -279,6 +336,30 @@ mod tests {
         );
     }
     use std::process::Command;
+
+    #[test]
+    fn sizes_names_what_is_build_output_and_what_is_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let t = root.path();
+        for (path, len) in [
+            ("target/CACHEDIR.TAG", 1),
+            ("target/debug/bin", 1_000),
+            ("web/node_modules/a/i.js", 200),
+            (".venv/pyvenv.cfg", 2),
+            (".venv/lib/x.py", 30),
+            // A directory only named like a build dir is the tree's own.
+            ("src/target/mod.rs", 5_000),
+        ] {
+            let p = t.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0u8; len]).unwrap();
+        }
+        let got = sizes(t);
+        assert_eq!(got.built.freed, 1_001);
+        assert_eq!(got.packages.freed, 232);
+        assert_eq!(got.freed, 6_233);
+        assert!(got.built.disk + got.packages.disk < got.disk, "{got:?}");
+    }
 
     /// #1444: a held scratch is kept while its tree is there; a respawn under the name releases
     /// it, so the older retire's success leaves the new agent's scratch alone.

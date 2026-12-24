@@ -3,6 +3,7 @@
 //! agent's own dirs), and the disk sweep (`sweep_once` and the job it runs off the scan loop).
 
 use super::*;
+use crate::cleared::Cleared;
 use crate::sweep::Keep;
 
 /// The expensive disk-use breakdown (`dust`, never du) is refreshed at most this often.
@@ -604,6 +605,35 @@ impl Host {
         self.tell_ref(to, kind, "disk-sweep", text).await
     }
 
+    /// `tell`, and when the text is a sweep's notice of space freed, its detail by repository
+    /// and kind: one `disk.freed` a repository, naming the notice.
+    async fn tell_cleared(&self, to: String, kind: &str, text: String, cleared: &Cleared) -> bool {
+        let said = crate::freed::said_by_notice(&text);
+        let m = Known::MsgSent(crate::event::MsgSent {
+            to,
+            kind: kind.into(),
+            reference: "disk-sweep".into(),
+            text,
+            closes: Vec::new(),
+            group: None,
+        });
+        let notice = self.presence(m);
+        let id = notice.id.clone();
+        if !self.publish(notice).await {
+            eprintln!("agent-fleet host: the disk-sweep {kind} tell was not sent");
+            return false;
+        }
+        for record in cleared.records(&self.cfg.host, said.unwrap_or(0)) {
+            if !self
+                .publish(self.presence(Known::DiskFreed(record)).re(&id))
+                .await
+            {
+                eprintln!("agent-fleet host: disk.freed: not published");
+            }
+        }
+        true
+    }
+
     /// Attribute extra trees to agents (inline: in memory plus one git call per cwd), then hand
     /// the removals to a spawned task, so `lsof`, git and `uv cache prune` never block the scan
     /// loop. At most one task runs at a time; its result is applied by a later scan.
@@ -1005,6 +1035,7 @@ impl Host {
             let trep =
                 crate::sweep::reap_retired(agent, &job.live_names, cache.as_deref(), probe).await;
             rep.freed += trep.freed;
+            rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
             done.reaped.push((
@@ -1012,13 +1043,14 @@ impl Host {
                 rep.kept.iter().map(|(p, ..)| p.clone()).collect(),
             ));
             let why_retired = format!("{agent} retired");
+            let cleared = &rep.cleared;
             let to = job.leads[agent].clone();
             // ponytail: a lost INFO is not retried; the removal is in the host log.
             // The agent's own lead hears of its sweep, the coordinator only without one (#456).
             let sent = crate::sweep::send_selected(&rep, &why_retired, &run_told, |kind, text| {
                 let host = self;
                 let to = to.clone();
-                async move { host.tell(to, &kind, text).await }
+                async move { host.tell_cleared(to, &kind, text, cleared).await }
             })
             .await;
             remember_told(sent, &mut done, &mut run_told);
@@ -1203,6 +1235,8 @@ impl Host {
                 .await;
             }
             rep.freed += pads.freed + trep.freed;
+            rep.cleared.absorb(&pads.cleared);
+            rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(pads.removed);
             rep.removed.extend(trep.removed);
             // The clone pass below may name a repository the scratchpad pass already kept.
@@ -1228,9 +1262,15 @@ impl Host {
                         // Every lead's full lines stay in the stored report, though only
                         // the coordinator's share shapes the coordinator's own notice.
                         dead_lead_full = split.lead_full;
+                        let by_lead: BTreeMap<String, Cleared> = split
+                            .leads
+                            .iter()
+                            .map(|(lead, r)| (lead.clone(), r.cleared.clone()))
+                            .collect();
                         let sent = tell_leads(split.leads, why, &run_told, |l, k, t| {
                             let host = self;
-                            async move { host.tell(l, &k, t).await }
+                            let cleared = by_lead.get(&l).cloned().unwrap_or_default();
+                            async move { host.tell_cleared(l, &k, t, &cleared).await }
                         })
                         .await;
                         remember_told(sent, &mut done, &mut run_told);
@@ -1281,6 +1321,8 @@ impl Host {
                     tdirs.push(job.scratch.clone());
                     let got = crate::transcripts::sweep(&tdirs, &roots, &job.transcript_claimed);
                     rep.freed += got.bytes;
+                    rep.cleared
+                        .add(None, crate::cleared::TRANSCRIPTS, got.bytes);
                     rep.transcripts = got;
                 }
                 Ok(false) => {}
@@ -1321,10 +1363,11 @@ impl Host {
             }
             done.report = Some(full.text(why));
             done.kept = full.kept.clone();
+            let cleared = &rep.cleared;
             let sent = crate::sweep::send_selected(&rep, why, &run_told, |kind, text| {
                 let host = self;
                 async move {
-                    host.tell(crate::event::COORDINATOR.into(), &kind, text)
+                    host.tell_cleared(crate::event::COORDINATOR.into(), &kind, text, cleared)
                         .await
                 }
             })
@@ -1405,6 +1448,8 @@ impl Host {
                     let bytes = size.freed;
                     eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
                     rep.freed += bytes;
+                    let repo = repo.file_name().and_then(|n| n.to_str());
+                    rep.cleared.tree_freed(repo, &size);
                     rep.removed
                         .push(format!("{path} ({:.1} GB){unseen}", bytes as f64 / 1e9));
                     continue;
@@ -1590,6 +1635,50 @@ mod tests {
             "{why:?}"
         );
         assert!(why[1].ends_with("lies below it"), "{why:?}");
+    }
+
+    /// #1715: a sweep's notice is followed by its detail, one `disk.freed` a repository, which
+    /// names the notice and never says more than it.
+    #[tokio::test]
+    async fn a_sweep_notice_is_followed_by_what_it_freed_by_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let mut cleared = Cleared::default();
+        cleared.tree(Some("app"), 200_000_000, 150_000_000, 0);
+        cleared.add(None, crate::cleared::TEMPORARY, 100_000_000);
+        let text = "disk sweep (daily): freed 0.2 GB unshared".to_string();
+        assert!(
+            host.tell_cleared(crate::event::COORDINATOR.into(), "INFO", text, &cleared)
+                .await
+        );
+        assert!(
+            host.tell_cleared(
+                crate::event::COORDINATOR.into(),
+                "BLOCKED",
+                "a card".into(),
+                &cleared
+            )
+            .await
+        );
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let events: Vec<crate::event::Event> = spool
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| serde_json::from_value(v.get("event").cloned().unwrap_or(v)).ok())
+            .collect();
+        let mut tally = crate::freed::Tally::default();
+        events.iter().for_each(|e| tally.add(e));
+        let report = tally.report(Utc::now());
+        assert_eq!(report.total, 200_000_000, "{spool}");
+        let named: u64 = report
+            .cuts
+            .iter()
+            .flat_map(|c| c.kinds.values())
+            .map(|k| k.bytes)
+            .sum();
+        assert_eq!(named, 200_000_000, "{spool}");
+        // The second tell is no notice; the first is detailed once a repository.
+        assert_eq!(spool.matches("\"disk.freed\"").count(), 2, "{spool}");
     }
 
     #[tokio::test]

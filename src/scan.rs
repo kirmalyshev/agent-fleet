@@ -1519,7 +1519,7 @@ pub fn live_strays(
 
 /// The disk that removing `dir` frees (`tmpdir::Sizes::disk`), measured off the runtime under
 /// `BLOCK_MAX`; `None` when part of it could not be read or it took too long.
-pub async fn freeable_wait(dir: &Path) -> Option<u64> {
+pub async fn freeable_wait(dir: &Path) -> Option<crate::tmpdir::Sizes> {
     let d = dir.to_path_buf();
     let got = tokio::time::timeout(
         BLOCK_MAX,
@@ -1528,7 +1528,7 @@ pub async fn freeable_wait(dir: &Path) -> Option<u64> {
     .await
     .ok()?
     .ok()?;
-    got.exact.then_some(got.disk)
+    got.exact.then_some(got)
 }
 
 /// A byte count in the unit that names it best: `3.6 GB`, `412 MB`, `8 KB`, `120 B`.

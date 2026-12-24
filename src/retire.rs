@@ -12,6 +12,8 @@
 //! The host's side, which runs a `retire.requested` and answers `trees.requested`, is in
 //! `retire/serve.rs`.
 
+use crate::cleared::Cleared;
+use crate::freed::UNSHARED;
 use crate::mux::Mux;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
@@ -1296,8 +1298,9 @@ pub async fn sweep(
     let mut clean = Clean::default();
     for x in &found.take {
         match take_extra(&plan, x, None).await {
-            Ok((bytes, _)) => {
-                clean.extra_freed += bytes;
+            Ok((size, repo, _)) => {
+                clean.extra_freed += size.freed;
+                clean.cleared.tree_freed(repo.as_deref(), &size);
                 clean.extra_taken.push(x.display().to_string());
             }
             Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
@@ -1317,16 +1320,26 @@ pub(crate) fn main_of(tree: &Path) -> Option<PathBuf> {
     (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
 }
 
-/// Take one extra tree: Ok(bytes freed, the patch a stash wrote), Err(why it stays). A process inside, commits on no
+/// The repository `tree` is a linked worktree of, by its main checkout's directory name, as
+/// `disk.freed` names it; None for a clone of its own or a directory git does not read.
+pub(crate) fn repo_name(tree: &Path) -> Option<String> {
+    let main = main_of(tree)?;
+    if main.canonicalize().ok()? == tree.canonicalize().ok()? {
+        return None;
+    }
+    Some(main.file_name()?.to_str()?.to_string())
+}
+
+/// Take one extra tree: Ok(what it freed, its repository, the patch a stash wrote), Err(why it stays). A process inside, commits on no
 /// remote (unless HEAD is a merged PR's head), dirt written since `assess` without a decision, or
 /// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
     x: &Path,
     decide: Option<Decide>,
-) -> std::result::Result<(u64, Option<PathBuf>), String> {
+) -> std::result::Result<(crate::tmpdir::Sizes, Option<String>, Option<PathBuf>), String> {
     if !x.exists() {
-        return Ok((0, None));
+        return Ok((Default::default(), None, None));
     }
     let probe = crate::scan::open_in(x).await?;
     if !probe.holders.is_empty() {
@@ -1368,7 +1381,8 @@ async fn take_extra(
     }
     // `--force` below deletes every repository inside the tree, however laid out (#520).
     repos_pushed(x, plan.reviewer).map_err(|why| why.to_string())?;
-    let bytes = crate::tmpdir::sizes(x).freed;
+    let size = crate::tmpdir::sizes(x);
+    let repo = repo_name(x);
     let p = x.to_string_lossy();
     // Its own repository's: the tree may be a second clone's.
     let main = main_of(x).unwrap_or_else(|| plan.checkout.to_path_buf());
@@ -1376,7 +1390,7 @@ async fn take_extra(
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
     let _ = git(&main, &["worktree", "prune"]);
-    Ok((bytes, stashed))
+    Ok((size, repo, stashed))
 }
 
 /// Under the locks, before anything irreversible: may this retire go on?
@@ -1743,10 +1757,6 @@ pub fn assess(plan: &Plan<'_>, wt: &str, decide: Option<Decide>) -> Ready {
     }
 }
 
-/// Follows a freed size that leaves out files a hard link outside what was removed still holds
-/// (#1343). A record without it was measured with those files counted.
-pub const UNSHARED: &str = "unshared";
-
 /// What a retire did besides its outcome: the retiring agent's own leftovers it stopped and
 /// the disk the tree freed. A kept or refused tree, or one already gone, reports neither.
 #[derive(Debug, Default)]
@@ -1768,6 +1778,8 @@ pub struct Clean {
     pub extra_left: Vec<String>,
     /// Bytes the agent's claude leftovers (`plan.transcripts`) held.
     pub transcripts_freed: u64,
+    /// The bytes of the trees and caches above by repository and kind.
+    pub cleared: Cleared,
 }
 
 impl Clean {
@@ -1830,6 +1842,12 @@ impl Clean {
             );
         }
         out
+    }
+    /// Everything `text` says was freed, by repository and kind.
+    pub fn all_cleared(&self) -> Cleared {
+        let mut all = self.cleared.clone();
+        all.add(None, crate::cleared::TRANSCRIPTS, self.transcripts_freed);
+        all
     }
     /// Nothing stopped, measured, or left a note.
     pub fn empty(&self) -> bool {
@@ -1987,12 +2005,20 @@ pub async fn finish(
         }
     }
     let before = crate::scan::freeable_wait(tree).await;
+    let repo = repo_name(tree);
     run_hook(plan.checkout, wt, plan.script, &extra, b, plan.reviewer).await?;
     // A `retire` hook can answer success and leave the tree (#1343): only a tree that is gone
     // freed anything.
     match tree.try_exists() {
-        Ok(false) => clean.freed = before,
-        _ => clean.left = Some((wt.to_string(), before)),
+        Ok(false) => {
+            clean.freed = before.map(|s| s.disk);
+            if let Some(s) = before {
+                clean
+                    .cleared
+                    .tree(repo.as_deref(), s.disk, s.built.disk, s.packages.disk);
+            }
+        }
+        _ => clean.left = Some((wt.to_string(), before.map(|s| s.disk))),
     }
     // Resolved before the extra trees go: a gone path no longer canonicalizes.
     let extra_real: Vec<String> = plan
@@ -2002,8 +2028,9 @@ pub async fn finish(
         .collect();
     for x in plan.extra {
         match take_extra(plan, x, decide).await {
-            Ok((bytes, stashed)) => {
-                clean.extra_freed += bytes;
+            Ok((size, repo, stashed)) => {
+                clean.extra_freed += size.freed;
+                clean.cleared.tree_freed(repo.as_deref(), &size);
                 clean.extra_taken.push(match stashed {
                     Some(f) => format!("{} (changes stashed in {})", x.display(), f.display()),
                     None => x.display().to_string(),
@@ -2022,6 +2049,9 @@ pub async fn finish(
         match crate::cache::remove_unused(dir).await {
             Ok(Some(f)) => {
                 clean.cache_freed += f.bytes;
+                clean
+                    .cleared
+                    .add(None, crate::sweep::cache_kind(dir), f.bytes);
                 clean.cache_notes.extend(f.note(dir));
             }
             Ok(None) => clean.cache_notes.push(format!("{} in use", dir.display())),
@@ -2708,6 +2738,8 @@ pub struct Done {
     pub outcome: RetireOutcome,
     pub text: String,
     pub blocked: Option<crate::event::MsgSent>,
+    /// What `text` says was freed, by repository and kind.
+    pub cleared: Cleared,
 }
 
 fn done(outcome: RetireOutcome, text: impl Into<String>) -> Done {
@@ -2716,6 +2748,7 @@ fn done(outcome: RetireOutcome, text: impl Into<String>) -> Done {
         outcome,
         text: text.into(),
         blocked: None,
+        cleared: Cleared::default(),
     }
 }
 
@@ -3138,6 +3171,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         outcome: RetireOutcome::Refused,
                         blocked: Some(blocked(h.state, sp, &repo, issue, &why)),
                         text: why,
+                        cleared: Cleared::default(),
                     });
                 }
             };
@@ -3153,6 +3187,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                     outcome: RetireOutcome::Refused,
                     blocked: Some(blocked(h.state, sp, &repo, issue, &why)),
                     text: why,
+                    cleared: Cleared::default(),
                 });
             }
             close_bare(&bare, h.sock.as_ref(), &wt).await?;
@@ -3195,15 +3230,20 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         t if t.is_empty() => String::new(),
         t => format!(" ({t})"),
     };
+    let cleared = clean.all_cleared();
+    let freed = |d: Done| Done {
+        cleared: cleared.clone(),
+        ..d
+    };
     Ok(match outcome {
-        Outcome::Retired => done(RetireOutcome::Retired, format!("retired {wt}{tail}")),
-        Outcome::Stashed(f) => done(
+        Outcome::Retired => freed(done(RetireOutcome::Retired, format!("retired {wt}{tail}"))),
+        Outcome::Stashed(f) => freed(done(
             RetireOutcome::Stashed,
             format!(
                 "stashed {wt}'s uncommitted changes in {} (on this host)\nretired {wt}{tail}",
                 f.display()
             ),
-        ),
+        )),
         Outcome::Kept => done(
             RetireOutcome::Kept,
             format!("kept {wt}: decided keep, nothing removed"),
@@ -3214,6 +3254,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             outcome: RetireOutcome::Refused,
             blocked: Some(blocked(h.state, sp, &repo, issue, &why.to_string())),
             text: why.to_string(),
+            cleared: Cleared::default(),
         },
     })
 }
@@ -4224,15 +4265,20 @@ async fn try_path(
         t if t.is_empty() => String::new(),
         t => format!(" ({t})"),
     };
+    let cleared = clean.all_cleared();
+    let freed = |d: Done| Done {
+        cleared: cleared.clone(),
+        ..d
+    };
     Ok(match outcome {
-        Outcome::Retired => done(RetireOutcome::Retired, format!("retired {wt}{tail}")),
-        Outcome::Stashed(f) => done(
+        Outcome::Retired => freed(done(RetireOutcome::Retired, format!("retired {wt}{tail}"))),
+        Outcome::Stashed(f) => freed(done(
             RetireOutcome::Stashed,
             format!(
                 "stashed {wt}'s uncommitted changes in {} (on this host)\nretired {wt}{tail}",
                 f.display()
             ),
-        ),
+        )),
         Outcome::Kept => done(
             RetireOutcome::Kept,
             format!("kept {wt}: decided keep, nothing removed"),

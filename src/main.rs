@@ -7,6 +7,7 @@ mod broadcast;
 mod cache;
 mod checkpoint;
 mod chores;
+mod cleared;
 mod cli;
 mod client;
 mod cmdline;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {dayColumns, groupFacts, groupsOf, share, size, squaresOf, type Cut, type Disk} from '../src/freed.ts';
+import {dayColumns, groupFacts, groupsOf, share, size, squaresOf, type Cut, type Disk, unrecorded} from '../src/freed.ts';
 
 const cut = (day: string, repo: string | null, bytes: number, swept = false): Cut =>
   ({day, host: 'studio', repo, swept, bytes, cleanups: 1, largest: bytes});
@@ -45,4 +45,10 @@ test('sizes and facts as the board writes them', () => {
   assert.deepEqual([3.14e9, 218_600_000, 9000].map(size), ['3.1 GB', '219 MB', '9 KB']);
   assert.deepEqual([share(1, 1000), share(1, 3)], ['<1%', '33%']);
   assert.deepEqual(groupFacts(groupsOf(cuts, 'repo')[0], 55e9).map(f => f[1]), ['20.0 GB', '36%', '1', '20.0 GB', '20.0 GB', '1 Jan, 20.0 GB']);
+});
+
+test('the note counts only what no record of kinds accounts for', () => {
+  const full = {...cut('2026-01-01', 'shop', 10e9), unrecorded: 0, kinds: {build_output: {bytes: 9.96e9, cleanups: 1, largest: 9.96e9}}};
+  assert.deepEqual(unrecorded([full]), {retired: 0, swept: 0});
+  assert.deepEqual(unrecorded([full, {...cut('2026-01-01', null, 3e9, true), unrecorded: 3e9}, cut('2026-01-02', 'docs', 1e9)]), {retired: 1e9, swept: 3e9});
 });
