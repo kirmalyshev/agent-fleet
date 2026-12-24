@@ -41,20 +41,6 @@ pub fn hold(now: DateTime<Utc>, h: &Hold) -> String {
     out
 }
 
-/// Each held or queued-for resource, then the capacity rules.
-/// One tell as `agent-fleet read` prints it: its original sender and time, never the reader's.
-pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
-    format!(
-        "{}  [fleet {}→{}] {} {}: {} (ack {id})",
-        m.since.format("%Y-%m-%d %H:%M:%SZ"),
-        crate::host::short(&m.from),
-        crate::host::short(&m.to),
-        m.kind,
-        m.reference,
-        m.text
-    )
-}
-
 /// `agent-fleet sent`: each of `me`'s tells, its recipient and where it is.
 pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     use crate::state::MailStatus;
@@ -78,6 +64,7 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     out
 }
 
+/// Each held or queued-for resource, then the capacity rules.
 pub fn resources(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
     for (key, r) in &s.resources {
@@ -640,7 +627,9 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
         );
     }
     let waits = crate::signal::questions(s);
-    let open = s.asks.values().filter(|a| a.open().is_some()).count();
+    let open = (s.asks.values())
+        .filter(|a| s.operators_open(a).is_some())
+        .count();
     let _ = writeln!(
         out,
         "\n== waiting for the principal ({})",
@@ -652,7 +641,7 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
     {
         let rec = a
             .recommendation
@@ -908,7 +897,7 @@ mod tests {
             since: now - chrono::Duration::hours(h),
         };
         assert_eq!(
-            mail_line("01A", &m("agent:h/s/a", 3)),
+            crate::tell::mail_line("01A", &m("agent:h/s/a", 3)),
             "2026-11-19 19:00:00Z  [fleet lead→a] ASK x#1: which? (ack 01A)"
         );
         let mut s = State::default();
@@ -1378,6 +1367,8 @@ mod tests {
         s.asks.insert(
             "ask1".into(),
             crate::state::AskState::Open(Ask {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -1419,6 +1410,8 @@ mod tests {
             s.asks.insert(
                 id.into(),
                 crate::state::AskState::Open(crate::state::Ask {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
@@ -1444,6 +1437,8 @@ mod tests {
             crate::state::AskState::Withdrawn(crate::state::Withdrawn {
                 answer: None,
                 ask: crate::state::Ask {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,

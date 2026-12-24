@@ -310,6 +310,13 @@ fn agent_admin(w: &[String]) -> bool {
     {
         return true;
     }
+    if base(&w[0]) == super::GROK
+        && args
+            .first()
+            .is_some_and(|a| matches!(a.as_str(), "whoami" | "usage" | "inspect" | "about"))
+    {
+        return true;
+    }
     match args {
         [] => false,
         [f] => matches!(
@@ -327,7 +334,7 @@ fn agent_admin(w: &[String]) -> bool {
 }
 
 /// A one-shot run that answers and exits: `claude -p|--print …`, `codex exec …`, `agy -p|--print|--prompt …`,
-/// `cursor-agent -p|--print …`.
+/// `cursor-agent -p|--print …`, `grok -p|--single|--prompt-file|--prompt-json …`.
 fn agent_oneshot(w: &[String]) -> bool {
     match base(&w[0]) {
         "claude" => w[1..].iter().any(|a| a == "-p" || a == "--print"),
@@ -336,6 +343,12 @@ fn agent_oneshot(w: &[String]) -> bool {
             .iter()
             .any(|a| matches!(a.as_str(), "-p" | "--print" | "--prompt")),
         super::CURSOR => w[1..].iter().any(|a| a == "-p" || a == "--print"),
+        super::GROK => w[1..].iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-p" | "--single" | "--prompt-file" | "--prompt-json"
+            )
+        }),
         _ => false,
     }
 }
@@ -365,8 +378,8 @@ fn first_arg(w: &[String]) -> Option<&String> {
     w.iter().find(|a| !a.starts_with('-'))
 }
 
-/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy`, `omp` or
-/// `cursor-agent` run for a session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
+/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy`, `omp`,
+/// `cursor-agent` or `grok` run for a session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
 /// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
 pub(super) fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
     scan_cmds(line, 0, false, &|w: &[String], _| {
@@ -613,11 +626,11 @@ async fn agent_pane_env(env: &impl Fn(&str) -> Option<String>) -> bool {
 /// Whether herdr at `sock` says a running agent holds `pane` — a second to answer, no hub.
 async fn pane_is_agents(sock: &std::path::Path, pane: &str) -> bool {
     let mux = crate::mux::Mux::herdr(sock.to_path_buf());
-    let call = crate::host::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
+    let call = crate::mux::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
     let Ok(Ok(got)) = tokio::time::timeout(std::time::Duration::from_secs(1), call).await else {
         return false;
     };
-    crate::host::running_agent(&got).is_some()
+    crate::mux::running_agent(&got).is_some()
 }
 
 /// The first `Bash`/`exec` `command` in the payload that would move the HEAD of a
@@ -808,7 +821,7 @@ pub(super) fn pane_holder(
     w: &HerdrWrite,
     got: &serde_json::Value,
 ) -> Option<(String, String)> {
-    let a = crate::host::running_agent(got)?;
+    let a = crate::mux::running_agent(got)?;
     let pane = a["pane_id"].as_str()?;
     let mine = me.is_some_and(|(session, own)| {
         own == pane && w.session.as_deref().is_none_or(|s| s == session)
@@ -859,7 +872,7 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
             };
             let params = serde_json::json!({ "target": w.target });
             let Ok(got) =
-                crate::host::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
+                crate::mux::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
             else {
                 continue;
             };

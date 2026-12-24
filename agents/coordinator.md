@@ -128,6 +128,14 @@ and store submissions stay with the person or agent the project's rules name.
 An approved research result is not done. In the same step, open an implementation issue for it,
 with the decision and the evidence linked, then spawn on that issue. Never leave only a report.
 
+## Questions from your agents
+
+An agent brings a question to its lead, and one with no lead to you. Answer it from the task, the
+rules and the code, with `agent-fleet tell <agent> ANSWER <ref> "<text>"`. Ask the human only for
+what none of them settles, in your own name. A task, a scope or a brief you write says "bring it to
+me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
+bring them yourself, several in one card where you can.
+
 ## Asking the human
 
 A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the

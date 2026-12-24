@@ -11,8 +11,8 @@ use serde::Deserialize;
 
 use crate::event::{Event, Known, MsgSent};
 use crate::host::Host;
-use crate::spawn::{load_in, task_project};
-use crate::state::State;
+use crate::spawn::load_in;
+use crate::state::{State, task_project};
 
 /// `[slow]` in fleet.toml.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -134,7 +134,7 @@ fn text(
         crate::ui::ago(now, assigned_at),
         expected,
         source(expect.source),
-        crate::spawn::short(owner),
+        crate::agent_id::short(owner),
     )
 }
 
@@ -503,7 +503,7 @@ fn ask_line(s: &State, id: &str, a: &crate::state::Ask, now: DateTime<Utc>) -> S
         "open {}: {} (asked by {}){holds}{action}",
         crate::ui::ago(now, a.since),
         a.question,
-        crate::spawn::short(&a.by)
+        crate::agent_id::short(&a.by)
     )
 }
 
@@ -519,7 +519,7 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
         return Some(format!("{} is {state}", task_name(id)));
     }
     let context = a.context.as_deref().unwrap_or_default();
-    if let Some((slug, n)) = crate::review::pr_of(&a.question, context)
+    if let Some((slug, n)) = crate::state::pr_of(&a.question, context)
         && s.pr_ended(&State::verdict_key(&slug, n))
     {
         return Some(format!("{slug}#{n} is merged or closed"));
@@ -563,7 +563,7 @@ pub fn asks(
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
     {
         if !live_ask(s, a) {
             continue;
@@ -626,7 +626,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
                 waits.push(format!(
                     "{} ({}): {} — {reason}",
                     task_name(id),
-                    crate::spawn::short(owner),
+                    crate::agent_id::short(owner),
                     t.title
                 ));
             }
@@ -648,7 +648,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
             continue;
         }
         let lead = lead_of(s, owner, t).map_or("(no lead)".to_string(), |l| {
-            crate::spawn::short(l).to_string()
+            crate::agent_id::short(l).to_string()
         });
         per.entry(lead).or_default().push((
             ratio,
@@ -657,7 +657,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
                 task_name(id),
                 crate::ui::ago(now, at),
                 crate::ui::ago(now, now - Duration::seconds(expect as i64)),
-                crate::spawn::short(owner),
+                crate::agent_id::short(owner),
                 t.title
             ),
         ));
@@ -694,7 +694,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
         .filter(|(_, a)| live_ask(s, a))
     {
         match moot(s, a) {
@@ -822,7 +822,7 @@ fn prs_of(s: &State, agent: &str, why: Option<&str>) -> Vec<String> {
     ]
     .into_iter()
     .flatten()
-    .filter_map(|(a, b)| crate::review::pr_of(a, b))
+    .filter_map(|(a, b)| crate::state::pr_of(a, b))
     .map(|(slug, n)| format!("{slug}#{n}"))
     .collect()
 }
@@ -973,7 +973,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
         let agents: Vec<&str> = card
             .held
             .iter()
-            .map(|h| crate::spawn::short(h.agent))
+            .map(|h| crate::agent_id::short(h.agent))
             .collect();
         let agents = agents.join(", ");
         let program = kind.split_once(':').map_or("", |(_, p)| p);
@@ -1073,7 +1073,7 @@ pub fn wide_reviews(
                 "{pr} is in review round {}, {ABOUT}: its CHANGES has stood for {}. Split the PR or respawn its implementer {}, or let it go on; nobody else is asked",
                 o.rounds,
                 crate::ui::ago(now, since),
-                crate::spawn::short(who),
+                crate::agent_id::short(who),
             ),
         });
     }
@@ -1116,7 +1116,7 @@ fn question(key: &str, card: &Card, now: DateTime<Utc>) -> String {
     let agents: Vec<&str> = card
         .held
         .iter()
-        .map(|h| crate::spawn::short(h.agent))
+        .map(|h| crate::agent_id::short(h.agent))
         .collect();
     format!(
         "{} on {host}: {n} agent{} blocked ({}), {hours:.1} h in all; PRs waiting: {}",
@@ -1150,6 +1150,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
         };
         let settled = s.asks.values().any(|x| match x {
             crate::state::AskState::Open(a) => mine(a),
+            crate::state::AskState::Passed(p) => mine(&p.ask),
             crate::state::AskState::Pending(p) => mine(&p.ask),
             crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
             crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
@@ -1267,6 +1268,8 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 ..
             } => {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
                     rule: Some("only a person can clear it".into()),
@@ -2167,6 +2170,8 @@ mod tests {
             mins,
             "r",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2764,6 +2769,8 @@ mod tests {
             mins,
             "s",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -3249,6 +3256,8 @@ mod tests {
             actor(),
             "s",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

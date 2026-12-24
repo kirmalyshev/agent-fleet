@@ -13,8 +13,8 @@ use super::{
     tail_bytes,
 };
 use crate::event::*;
-use crate::host::{Host, herdr_call};
-use crate::mux::Mux;
+use crate::host::Host;
+use crate::mux::{Mux, herdr_call};
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
@@ -35,7 +35,7 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
         .map(|(name, value)| {
             format!(
                 "{name}={}",
-                crate::rotate::sh_quote(&expand_tilde(value, home))
+                crate::cmdline::sh_quote(&expand_tilde(value, home))
             )
         })
         .fold("export".to_string(), |line, assignment| {
@@ -113,7 +113,7 @@ pub(super) fn env_file_line(env_file: &BTreeMap<String, String>, home: &Path) ->
     let exports: Vec<String> = env_file
         .iter()
         .map(|(name, path)| {
-            let path = crate::rotate::sh_quote(&expand_tilde(path, home));
+            let path = crate::cmdline::sh_quote(&expand_tilde(path, home));
             format!("{name}=\"$(/bin/cat {path})\" && export {name}")
         })
         .collect();
@@ -127,7 +127,7 @@ pub(super) fn env_file_guard(env_file: &BTreeMap<String, String>, home: &Path) -
     env_file
         .iter()
         .flat_map(|(name, path)| {
-            let path = crate::rotate::sh_quote(&expand_tilde(path, home));
+            let path = crate::cmdline::sh_quote(&expand_tilde(path, home));
             let child = format!("\"$(/usr/bin/printenv {name})\"");
             let g = format!(
                 " + 0/$(test -n {child} && test {child} = \"$(/bin/cat {path})\" && echo 1 || echo 0)"
@@ -717,8 +717,8 @@ mod tests {
             ("PAD", " lead trail ", "lead trail"),
             ("DBL", "a  b", "a b"),
         ] {
-            let was = format!("{name}={}", crate::rotate::sh_quote(value));
-            let now = format!("{name}={}", crate::rotate::sh_quote(altered));
+            let was = format!("{name}={}", crate::cmdline::sh_quote(value));
+            let now = format!("{name}={}", crate::cmdline::sh_quote(altered));
             let wrong = line.replacen(&was, &now, 1);
             assert_ne!(wrong, line, "{name} was not altered");
             assert_ne!(run(&wrong), marker, "{name}: a whitespace change must fail");
@@ -744,7 +744,7 @@ mod tests {
         assert!(line.contains("PLAIN=one"), "{line}");
         assert!(line.contains("SPACED='two words'\\'' worth'"), "{line}");
         assert_eq!(
-            crate::rotate::sh_quote("=printf"),
+            crate::cmdline::sh_quote("=printf"),
             "'=printf'",
             "zsh expands an unquoted leading equals as a command path"
         );
@@ -782,7 +782,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(String::from_utf8(run(&line).stdout).unwrap().trim(), marker);
-        let quoted = crate::rotate::sh_quote("two words' worth");
+        let quoted = crate::cmdline::sh_quote("two words' worth");
         let wrong = line.replacen(&format!("SPACED={quoted}"), "SPACED=wrong", 1);
         assert_ne!(wrong, line, "the export assignment alone was corrupted");
         assert_ne!(

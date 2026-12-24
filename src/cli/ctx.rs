@@ -228,7 +228,7 @@ impl Ctx {
                 .context("this pane names no herdr session")?;
             // The pane id stands in only for an agent herdr knows to be unnamed, as `agent-fleet host`
             // does; a failed lookup must not quietly give this agent a second identity.
-            let got = host::herdr_call(&mux::Mux::herdr(sock), "agent.get", json!({ "target": pane }))
+            let got = mux::herdr_call(&mux::Mux::herdr(sock), "agent.get", json!({ "target": pane }))
                 .await
                 .map_err(|err| {
                     anyhow::anyhow!(
@@ -456,7 +456,11 @@ impl Ctx {
     pub(crate) async fn ask_id(&self, ask: &str) -> Result<String> {
         let s = self.state().await?;
         match s.asks.get(ask) {
-            Some(crate::state::AskState::Open(_) | crate::state::AskState::Pending(_)) => {
+            Some(
+                crate::state::AskState::Open(_)
+                | crate::state::AskState::Passed(_)
+                | crate::state::AskState::Pending(_),
+            ) => {
                 return Ok(ask.to_string());
             }
             Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),

@@ -395,7 +395,7 @@ impl Hub {
             .asks
             .iter()
             .filter(|(_, a)| match a {
-                AskState::Open(_) | AskState::Pending(_) => false,
+                AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => false,
                 AskState::Answered(a) => a.at < cutoff,
                 AskState::Withdrawn(w) => w.at < cutoff,
             })
@@ -602,6 +602,43 @@ impl Hub {
         if let Some(why) = self.state.refuses_handoff_request(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
+        // An agent never answers for the operator (#1750): only a question that is for an agent,
+        // by that agent or the root coordinator, and only the first answer.
+        if let (Known::AskAnswered(d), Some(ask)) = (&e.body, &e.re)
+            && e.actor.kind == ActorKind::Agent
+        {
+            match self.state.asks.get(ask) {
+                Some(crate::state::AskState::Open(a))
+                    if !d.approve && self.state.may_answer(&e.actor.id, a) => {}
+                Some(crate::state::AskState::Open(_)) => {
+                    return Err(Reject::Forbidden(format!(
+                        "{} may not answer {ask}: an agent answers a question for it (or as the root coordinator), never its own, and approves nothing",
+                        e.actor.id
+                    )));
+                }
+                Some(_) => {
+                    return Err(Reject::Conflict(format!(
+                        "{ask} is answered, passed on to the operator or withdrawn"
+                    )));
+                }
+                None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
+            }
+        }
+        // A card passes on open questions its writer may answer, one card for each (#1750).
+        if let Known::AskRaised(d) = &e.body {
+            for id in &d.passes {
+                let may = matches!(
+                    self.state.asks.get(id),
+                    Some(crate::state::AskState::Open(a)) if self.state.may_answer(&e.actor.id, a)
+                );
+                if !may {
+                    return Err(Reject::Conflict(format!(
+                        "{id} is not an open question {} may pass on",
+                        e.actor.id
+                    )));
+                }
+            }
+        }
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
@@ -616,6 +653,7 @@ impl Hub {
                 None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
                 Some(
                     crate::state::AskState::Open(a)
+                    | crate::state::AskState::Passed(crate::state::Passed { ask: a, .. })
                     | crate::state::AskState::Pending(crate::state::Pending { ask: a, .. }),
                 ) if !self.state.may_withdraw(&e.actor.id, a) => {
                     return Err(Reject::Forbidden(format!(
@@ -835,6 +873,12 @@ impl Hub {
         let (open, prior) = match self.state.asks.get(ask) {
             Some(AskState::Answered(a)) => (&a.ask, Some(a)),
             Some(AskState::Open(a)) => (a, None),
+            Some(AskState::Passed(p)) => {
+                return Err(Reject::Conflict(format!(
+                    "{ask} is passed on; answer the card {}",
+                    p.card
+                )));
+            }
             // The first press wins, whichever device it came from (#1269).
             Some(AskState::Pending(p)) => {
                 return Err(Reject::Conflict(format!(
@@ -844,7 +888,8 @@ impl Hub {
             }
             _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
-        if !self.state.inbox().iter().any(|i| i.id == ask) {
+        // A person may answer a question for an agent at any time (#1750), on the board or not.
+        if open.addressee.is_none() && !self.state.inbox().iter().any(|i| i.id == ask) {
             return Err(Reject::Forbidden(format!(
                 "{} has no declared role; its lead answers for it",
                 open.by
@@ -1084,7 +1129,7 @@ impl Hub {
                     "that is not the answer waiting to be sent, or its time is up: \"{}\"",
                     p.answer
                 ),
-                AskState::Open(_) => "there is no answer to undo".into(),
+                AskState::Open(_) | AskState::Passed(_) => "there is no answer to undo".into(),
                 AskState::Withdrawn(_) => {
                     "there is no answer to undo: the ask was withdrawn".into()
                 }
@@ -1156,6 +1201,10 @@ impl Hub {
                     return None;
                 }
                 let by = a.ask.by.as_str();
+                let whose = a
+                    .by
+                    .as_ref()
+                    .map_or_else(|| "the operator's".into(), |l| format!("{l}'s"));
                 let next = s.next_up(by, |to| tells.iter().any(|(_, m)| m.to == to))?;
                 let e = board_event(
                     &a.ask,
@@ -1165,7 +1214,7 @@ impl Hub {
                         kind: first.kind.clone(),
                         reference: ask.clone(),
                         text: format!(
-                            "[the operator's answer, relayed from {by}, who did not take it; see to it. Question: \"{}\"] {}",
+                            "[{whose} answer, relayed from {by}, who did not take it; see to it. Question: \"{}\"] {}",
                             a.ask.question, first.text
                         ),
                         closes: Vec::new(),
@@ -1810,7 +1859,7 @@ pub async fn serve(
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
     }
     // Taken before the log loads, which can take a while: a replacement meanwhile is noticed.
-    let exe = crate::update::this_exe();
+    let exe = crate::cmdline::this_exe();
     let started_as = exe.as_ref().ok().and_then(|e| file_id(e));
     // Bound before the log loads (#789): a client meanwhile waits in the accept queue instead of
     // being refused. A restarted hub takes the sockets its predecessor handed over.
@@ -2401,8 +2450,8 @@ fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject>
         .map_err(|e| Reject::Internal(e.to_string()))
 }
 
-/// `/board` without its pictures and its `now`. `findings`, `worktree_of` and the Inbox are computed from
-/// the full state; `state` itself is only what the browser's views read.
+/// `/board` without its pictures and its `now`. `findings`, `worktree_of`, `under` and the Inbox are
+/// computed from the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
     all_tasks: bool,
@@ -2412,7 +2461,7 @@ fn board_json(
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
         .iter()
-        .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
+        .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
     let inbox = s.inbox();
     let mut projected = s.board_projection(now, all_tasks);
@@ -2425,6 +2474,7 @@ fn board_json(
         &crate::doctor::findings(s, now),
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
+    put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(
@@ -2893,7 +2943,6 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     }
 }
 
-/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
 /// that can carry a size, off the runtime; each later one only what was appended since.
 async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
@@ -2922,6 +2971,7 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
     }
 }
 
+/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
 async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
     let gate = hub.lock().unwrap().flow_gate.clone();
@@ -4634,7 +4684,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                assert!(body.len() < 560_000, "{} bytes on the wire", body.len());
+                // 560 000 until the Tasks tab got the library's multi-select filters (#1749). The next
+                // time this is reached, load the terminal code separately instead of raising it.
+                assert!(body.len() < 600_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),
@@ -5650,6 +5702,8 @@ console.log("ok");
         h.state.asks.insert(
             "ask".into(),
             crate::state::AskState::Open(crate::state::Ask {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -5840,6 +5894,8 @@ console.log("ok");
             agent(who),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -6050,6 +6106,8 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -6088,6 +6146,68 @@ console.log("ok");
         // A second answer is a re-answer, not a conflict — when it names the held one.
         h.answer(&ask, "b", false, Some("a")).unwrap();
         assert_eq!(h.state.asks[&ask].answered().unwrap().answer, "b");
+    }
+
+    /// #1750: the hub takes an agent's `ask.answered` only for a question that is for it: never
+    /// one for the operator, and never a card that passes a question on.
+    #[test]
+    fn an_agent_never_answers_for_the_operator() {
+        let mut h = hub();
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let post = |h: &mut Hub, who: &str, body: Known, re: Option<&str>| {
+            let mut e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            e.re = re.map(Into::into);
+            let id = e.id.clone();
+            h.submit(&serde_json::to_value(e).unwrap()).map(|_| id)
+        };
+        let ask = |to: Option<&str>, passes: Vec<String>| {
+            Known::AskRaised(AskRaised {
+                passes,
+                addressee: to.map(Into::into),
+                ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
+            })
+        };
+        let answer = || {
+            Known::AskAnswered(event::AskAnswered {
+                avoidable: None,
+                answer: "a".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            })
+        };
+        let for_operator = post(&mut h, worker, ask(None, vec![]), None).unwrap();
+        let for_lead = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        for who in [lead, worker] {
+            assert!(matches!(
+                post(&mut h, who, answer(), Some(&for_operator)),
+                Err(Reject::Forbidden(_))
+            ));
+        }
+        assert!(matches!(
+            post(&mut h, worker, answer(), Some(&for_lead)),
+            Err(Reject::Forbidden(_))
+        ));
+        let card = post(&mut h, lead, ask(None, vec![for_lead.clone()]), None).unwrap();
+        assert!(matches!(
+            post(&mut h, lead, answer(), Some(&card)),
+            Err(Reject::Forbidden(_))
+        ));
+        assert!(matches!(
+            post(&mut h, lead, answer(), Some(&for_lead)),
+            Err(Reject::Conflict(_))
+        ));
+        // One card for each question.
+        assert!(matches!(
+            post(&mut h, lead, ask(None, vec![for_lead.clone()]), None),
+            Err(Reject::Conflict(_))
+        ));
+        let other = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        post(&mut h, lead, answer(), Some(&other)).unwrap();
+        assert_eq!(
+            h.state.asks[&other].answered().unwrap().by.as_deref(),
+            Some(lead)
+        );
     }
 
     /// An `ask.withdrawn` of `ask` written by `actor`.
@@ -6142,6 +6262,8 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -6181,6 +6303,8 @@ console.log("ok");
                     agent(worker),
                     "p",
                     Known::AskRaised(AskRaised {
+                        addressee: None,
+                        passes: vec![],
                         note_options: vec![],
                         not_urgent: false,
                         rule: None,
@@ -6255,6 +6379,8 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -7399,6 +7525,8 @@ console.log("ok");
             },
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -7426,6 +7554,8 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

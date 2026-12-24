@@ -763,7 +763,7 @@ fn review_due(
             })
         }
         _ => {
-            let sp = crate::spawn::find_spawn(state, &ready.worker);
+            let sp = crate::state::find_spawn(state, &ready.worker);
             let profile = crate::review::worker_profile(sp, ready)?;
             let wr = worker_repo_of(state, repo, ready);
             if let Some(why) = cfg.unreadable.get(&wr) {
@@ -795,7 +795,7 @@ fn worker_repo_of(
     repo: &str,
     ready: &crate::pr_lifecycle::Ready,
 ) -> String {
-    let sp = crate::spawn::find_spawn(state, &ready.worker);
+    let sp = crate::state::find_spawn(state, &ready.worker);
     crate::review::worker_repo(sp, ready)
         .unwrap_or(repo)
         .to_string()
@@ -2370,41 +2370,25 @@ pub async fn wait_result(
     client: &crate::client::Client,
     id: &str,
 ) -> Result<crate::event::MergeResult> {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let mut last: Option<String> = None;
     let mut waits = None;
-    loop {
-        match client.state().await {
-            Ok(s) => {
-                if let Some(r) = s.merges.get(id).and_then(|m| m.result.clone()) {
-                    return Ok(r);
-                }
-                // Said when it appears and when it changes, not at each poll.
-                if let Some(why) = news(&mut waits, s.merges.get(id)) {
-                    eprintln!("waiting for the merge result: {why}");
-                }
-                last = None;
-            }
-            Err(e) if e.downcast_ref::<crate::client::Refused>().is_some() => {
-                bail!("waiting for the merge result: {e:#}");
-            }
-            Err(e) => {
-                let e = format!("{e:#}");
-                if last.as_deref() != Some(e.as_str()) {
-                    eprintln!("waiting for the merge result: the hub: {e}");
-                }
-                last = Some(e);
-            }
+    let result = |s: crate::state::State| {
+        let merge = s.merges.get(id);
+        let done = merge.and_then(|m| m.result.clone());
+        // Said when it appears and when it changes, not at each poll.
+        if done.is_none()
+            && let Some(why) = news(&mut waits, merge)
+        {
+            eprintln!("waiting for the merge result: {why}");
         }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "no merge.result for {id} within 75 min: the host may be down (or too old an agent-fleet to answer merge requests){}",
-                last.map(|e| format!("; last hub error: {e}"))
-                    .unwrap_or_default()
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
+        done
+    };
+    let poll = Duration::from_secs(2);
+    let done = crate::client::follow(|| client.state(), "merge result", poll, WAIT, result).await?;
+    done.map_err(|last| {
+        anyhow!(
+            "no merge.result for {id} within 75 min: the host may be down (or too old an agent-fleet to answer merge requests){last}"
+        )
+    })
 }
 
 /// This machine's checkout of `repo` for its gate: the connected one (`agent-fleet repo add`,
@@ -3317,7 +3301,7 @@ esac
     /// The canonical review state this spawn represents, for merge-gate test setup.
     fn review_state_of(sp: &crate::state::Spawn, sha: &str) -> crate::pr_lifecycle::ReviewState {
         use crate::pr_lifecycle::ReviewState;
-        let task = crate::review::task_of(sp);
+        let task = crate::state::task_of(sp);
         let reviewer = sp.request.agent.clone();
         match sp.result() {
             None => ReviewState::Requested {
@@ -3477,7 +3461,7 @@ esac
                 error: None,
             }),
         );
-        let task = crate::review::task_of(&sp);
+        let task = crate::state::task_of(&sp);
         let mut state = with_spawn(sp);
         state.spawns.get_mut("sp").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(1);
         let down = chrono::Utc::now() - crate::state::GONE_AFTER + chrono::Duration::minutes(1);

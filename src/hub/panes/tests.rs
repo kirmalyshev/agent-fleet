@@ -532,5 +532,5 @@ async fn an_uploaded_file_is_pasted_as_its_path_with_no_enter() {
     assert_eq!(calls[0].1["keys"], json!([]));
     let path = crate::files::dropped(&files.join(&file));
     assert!(path.contains("up\\ loads"), "{path}");
-    assert_eq!(calls[0].1["text"], path);
+    assert_eq!(calls[0].1["text"], format!("{path} "));
 }

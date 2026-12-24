@@ -37,6 +37,7 @@ const NEVER_AN_AGENTS: &[&str] = &[
     "devin",
     "go-build",
     "google-chrome",
+    "grok",
     "huggingface",
     "ms-playwright",
     "node-gyp",
@@ -353,8 +354,8 @@ pub fn in_use(s: &State, agent: &str) -> bool {
 
 pub fn respawning(s: &State, agent: &str) -> bool {
     s.spawns.values().any(|sp| {
-        // The short name too, as `spawn::find_spawn` matches it (#534).
-        (sp.request.agent == agent || crate::spawn::short(&sp.request.agent) == agent)
+        // The short name too, as `state::find_spawn` matches it (#534).
+        (sp.request.agent == agent || crate::agent_id::short(&sp.request.agent) == agent)
             && sp.result().is_none()
     })
 }

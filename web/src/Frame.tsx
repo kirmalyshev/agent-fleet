@@ -58,6 +58,7 @@ import {InboxTab} from './tabs/Inbox.tsx';
 import {KanbanTab} from './tabs/Kanban.tsx';
 import {PanesTab} from './tabs/Panes.tsx';
 import type {TabProps} from './tabs/tab.ts';
+import {tabAddress} from './taskView.ts';
 import {Tasks} from './tabs/Tasks.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 
@@ -161,7 +162,7 @@ function View({
   if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
   if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
   const {View: TabView} = TAB_VIEWS[tab];
-  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} />;
+  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} />;
 }
 
 /** The column each tab's content is held to. */
@@ -320,7 +321,7 @@ export function Frame({
                   <SideNavItem
                     label={VIEWS[id].label}
                     icon={VIEWS[id].icon}
-                    href={`#${id}`}
+                    href={`#${tabAddress(id)}`}
                     isSelected={id === tab}
                     endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'warning' : 'neutral'} />}
                   />
@@ -336,7 +337,8 @@ export function Frame({
       <HasStart.Provider value={!!live.data?.given && !isPromptPage}>
         <Body
           tab={tab}
-          card={address.card}
+          // A Tasks address holds filters and an order, not a card to scroll to.
+          card={tab === 'tasks' ? null : address.card}
           isReady={live.data !== null}
           question={
             item &&
