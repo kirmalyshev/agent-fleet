@@ -1,5 +1,6 @@
 // What the Tasks and Agents tabs list, ported from the board at `/` (`tasksTab`, `gatesPanel`,
 // `agentsTab`, `findingBadges`).
+import {seatOf} from './team.ts';
 import {taskState, TERMINAL, type Board, type Finding} from './board.ts';
 import {findingPlain, matches, shortId} from './findings.ts';
 import {taskRef, type TaskRef} from './fleet.ts';
@@ -86,7 +87,8 @@ export function outsideRows({state: s}: Board, filter: string): OutsideRow[] {
     .sort((a, b) => a.host.localeCompare(b.host) || Date.parse(a.since) - Date.parse(b.since) || a.id.localeCompare(b.id));
 }
 
-export type TaskRow = {id: string; state: string; owner: string; blockers: string[]; since: string; title: string; url?: string | null};
+/** `head` is whom the row names for `owner` (#1718): the lead of its team. */
+export type TaskRow = {id: string; state: string; owner: string; head: string; blockers: string[]; since: string; title: string; url?: string | null};
 
 /** A task's states in the order the work goes through them, not by letter. */
 const TASK_ORDER = ['submitted', 'working', 'input-required', ...TERMINAL];
@@ -97,7 +99,7 @@ const projectOf = (id: string) => /^task:([^/]+)\//.exec(id)?.[1] ?? '';
 
 const byName = (a: string, b: string) => a.localeCompare(b, undefined, {numeric: true});
 
-const FACET_OF: Record<Facet, (row: TaskRow) => string> = {state: r => r.state, owner: r => r.owner || NO_OWNER, project: r => projectOf(r.id)};
+const FACET_OF: Record<Facet, (row: TaskRow) => string> = {state: r => r.state, owner: r => r.head || NO_OWNER, project: r => projectOf(r.id)};
 
 /** Ascending, as a column's header sorts. `For` ascending is the shortest first. */
 const COMPARE: Record<SortKey, (a: TaskRow, b: TaskRow) => number> = {
@@ -105,15 +107,19 @@ const COMPARE: Record<SortKey, (a: TaskRow, b: TaskRow) => number> = {
   title: (a, b) => byName(a.title, b.title),
   state: (a, b) => workRank(a.state) - workRank(b.state),
   // By the name the cell shows; no owner last.
-  owner: (a, b) => Number(!a.owner) - Number(!b.owner) || byName(shortId(a.owner), shortId(b.owner)) || byName(a.owner, b.owner),
+  owner: (a, b) => Number(!a.head) - Number(!b.head) || byName(shortId(a.head), shortId(b.head)) || byName(a.head, b.head),
   blockers: (a, b) => a.blockers.length - b.blockers.length,
   since: (a, b) => Date.parse(b.since) - Date.parse(a.since),
 };
 
-function everyTask({state: s}: Board): TaskRow[] {
+function everyTask(board: Board): TaskRow[] {
+  const {state: s} = board;
   const blockers: Record<string, string[]> = {};
   for (const b of Object.values(s.blockers ?? {})) if (b.task) (blockers[b.task] ??= []).push(b.what);
-  return Object.entries(s.tasks as Record<string, KTask>).map(([id, t]) => ({id, state: taskState(t) ?? '', owner: ownerOrFinisher(t) ?? '', blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url}));
+  return Object.entries(s.tasks as Record<string, KTask>).map(([id, t]) => {
+    const owner = ownerOrFinisher(t) ?? '';
+    return {id, state: taskState(t) ?? '', owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url};
+  });
 }
 
 /** What each of the Tasks tab's filters can be set to: what the tasks have, and what is already set. */
@@ -136,8 +142,9 @@ export function taskRows(board: Board, filter: string, showAll: boolean, now: nu
   const isShown = (r: TaskRow) => showAll || !TERMINAL.includes(r.state) || now - Date.parse(r.since) < WEEK_MS;
   const every = everyTask(board);
   const all = every
-    .filter(r => matches(filter, r.id, r.title, r.owner, r.state))
-    .filter(r => (Object.keys(FACET_OF) as Facet[]).every(f => !view[f].length || view[f].includes(FACET_OF[f](r))))
+    .filter(r => matches(filter, r.id, r.title, r.owner, r.head, r.state))
+    // A link kept from before #1718 names the agent itself in `owner`: it still finds that agent's tasks.
+    .filter(r => (Object.keys(FACET_OF) as Facet[]).every(f => !view[f].length || view[f].includes(FACET_OF[f](r)) || (f === 'owner' && view[f].includes(r.owner))))
     .sort((a, b) => Number(TERMINAL.includes(a.state)) - Number(TERMINAL.includes(b.state)) || Date.parse(b.since) - Date.parse(a.since) || a.id.localeCompare(b.id));
   const rows = all.filter(isShown);
   // Sorting keeps the order above among equals.
