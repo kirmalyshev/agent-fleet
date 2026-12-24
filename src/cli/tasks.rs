@@ -1496,7 +1496,7 @@ mod tests {
                 (Some(root), Some("o/r#7")),
                 (Some("agent:h/s/x"), Some("o/r#9")),
                 (Some(lead), Some("o/r#7")),
-                (None, None)
+                (Some(lead), Some("o/r#7"))
             ]
         );
         server.abort();
