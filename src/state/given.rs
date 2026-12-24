@@ -36,6 +36,9 @@ pub struct Linked {
     pub by: String,
     /// Started after the board task, so everything it does is for it.
     pub is_new: bool,
+    /// Its id went to another agent after its work was finished: nothing more counts here.
+    #[serde(default)]
+    pub ended: bool,
     /// The tasks it was given for this one.
     #[serde(default)]
     pub tasks: BTreeSet<String>,
@@ -82,6 +85,9 @@ impl State {
                 self.link(&m.reference.clone(), &m.to.clone(), from, is_new);
             }
             Known::SpawnRequested(d) => {
+                if d.replaces.is_none() {
+                    self.spawned_again(&d.agent);
+                }
                 // A handoff's replacement goes on with its predecessor's work.
                 let from = [Some(e.actor.id.as_str()), d.replaces.as_deref()];
                 let found: Vec<(String, String)> = self
@@ -89,9 +95,9 @@ impl State {
                     .iter()
                     .filter_map(|(id, work)| {
                         let parent = from.iter().flatten().find(|a| {
-                            work.agents
-                                .get(**a)
-                                .is_some_and(|l| l.is_new || d.replaces.as_deref() == Some(**a))
+                            work.agents.get(**a).is_some_and(|l| {
+                                !l.ended && (l.is_new || d.replaces.as_deref() == Some(**a))
+                            })
                         })?;
                         Some((id.clone(), parent.to_string()))
                     })
@@ -107,12 +113,29 @@ impl State {
                     return;
                 }
                 for work in self.given_work.values_mut() {
-                    if let Some(linked) = work.agents.get_mut(&a.agent) {
+                    if let Some(linked) = work.agents.get_mut(&a.agent).filter(|l| !l.ended) {
                         linked.tasks.insert(task.clone());
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A spawn under a linked id: the queued agent its `GO` was sent to, or, once the linked
+    /// one's work is finished, another agent with the same name.
+    fn spawned_again(&mut self, agent: &str) {
+        let tasks = &self.tasks;
+        for work in self.given_work.values_mut() {
+            let Some(linked) = work.agents.get_mut(agent) else {
+                continue;
+            };
+            let finished = |t: &String| tasks.get(t).is_some_and(|t| t.state().is_terminal());
+            if linked.tasks.is_empty() {
+                linked.is_new = true;
+            } else if linked.tasks.iter().all(finished) {
+                linked.ended = true;
+            }
         }
     }
 
@@ -133,6 +156,7 @@ impl State {
                 .or_insert_with(|| Linked {
                     by: by.to_string(),
                     is_new,
+                    ended: false,
                     tasks: held,
                 });
         }
@@ -359,6 +383,23 @@ mod tests {
         assert_eq!(outcome(&s, &t), Outcome::Working);
         assert_eq!(agents(&s, &t), [A], "still listed");
         finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
+    }
+
+    #[test]
+    fn a_spawn_still_queued_at_its_go_is_new_and_a_reused_name_counts_no_more() {
+        let (mut s, t) = given();
+        s.apply(&tell(ROOT, LEAD, "GO", &t));
+        spawn(&mut s, ROOT, LEAD);
+        spawn(&mut s, LEAD, A);
+        assert_eq!(agents(&s, &t), [A, LEAD], "a new lead's agents");
+
+        let a = assign(&mut s, A, "task:o/r#1");
+        finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
+        spawn(&mut s, ROOT, A);
+        assign(&mut s, A, "task:o/r#2");
+        let tasks: Vec<_> = s.given_work[&t].agents[A].tasks.iter().collect();
+        assert_eq!(tasks, ["task:o/r#1"]);
+        assert_eq!(outcome(&s, &t), Outcome::Done);
     }
 
     #[test]

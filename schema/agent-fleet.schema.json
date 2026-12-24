@@ -7095,6 +7095,11 @@
               "description": "Who linked it: the sender of the tell, or the agent that spawned it.",
               "type": "string"
             },
+            "ended": {
+              "default": false,
+              "description": "Its id went to another agent after its work was finished: nothing more counts here.",
+              "type": "boolean"
+            },
             "is_new": {
               "description": "Started after the board task, so everything it does is for it.",
               "type": "boolean"

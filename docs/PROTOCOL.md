@@ -634,7 +634,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 `ref` is that id, from the root coordinator or an agent already linked to it, links its recipient
 (never the root). What a linked agent started after the `TASK` spawns is linked without a tell, as
 is a handoff's replacement of a linked one; an agent that was already running passes the work on by
-`GO` only. An agent's tasks are those assigned to it once linked, and for a new one those it holds
+`GO` only. Once a linked agent's work is finished, a new spawn under its id counts no more here. An agent's tasks are those assigned to it once linked, and for a new one those it holds
 or finished. `done` needs at least one task, every task completed, and no linked agent without one
 unless it passed the work on; a failed or cancelled task makes it `failed`. The fold keeps a
 `TASK`'s entry while its tell is kept or its outcome is `working`, at most 64, oldest finished
