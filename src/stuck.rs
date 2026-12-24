@@ -2959,6 +2959,7 @@ profile = "work"
             checkouts: [("o/r".to_string(), checkout)].into_iter().collect(),
             config_dir: Some(machine),
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

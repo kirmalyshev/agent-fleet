@@ -2399,6 +2399,7 @@ digest_sec = 0
                 .collect(),
             config_dir: Some(config_dir.to_path_buf()),
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

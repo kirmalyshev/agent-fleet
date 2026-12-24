@@ -5795,6 +5795,7 @@ esac
                 checkouts: Default::default(),
                 config_dir: None,
                 locks: Vec::new(),
+                heavy_root: None,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,

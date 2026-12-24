@@ -61,6 +61,9 @@ pub struct Config {
     pub config_dir: Option<PathBuf>,
     /// Lock directories to report as resources: (name, directory).
     pub locks: Vec<(String, PathBuf)>,
+    /// The heavy queue's data root, when the machine's fleet.toml sets `[heavy]`: its running
+    /// jobs are counted into `host.health` (#1646).
+    pub heavy_root: Option<PathBuf>,
     /// Minutes an agent may idle/block after working before its lead is told it's stalled.
     pub stall_min: u64,
     /// Minutes an agent's BLOCKED/QUESTION may go unanswered while it idles before the lead is re-rung.
@@ -1166,28 +1169,34 @@ impl Host {
                     )
                 })
             });
-            self.publish(self.presence(Known::HostHealth(Box::new(HostHealth {
-                host: self.cfg.host.clone(),
-                disk_free,
-                disk_total,
-                agents,
-                machine: Some(crate::stats::machine_usage()),
-                disk: Some(DiskReport {
-                    sampled_at,
-                    breakdown_at: cached.as_ref().map(|(ts, _)| *ts),
-                    breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
-                }),
-                repos,
-                claude_untrusted,
-                stats: Some(self.stats()),
-                commit: crate::update::COMMIT.map(str::to_string),
-                behind_since,
-                renames: Some(self.cfg.mux.renames()),
-                // This build folds a succession (#1356).
-                succeeds: Some(true),
-                scanned_at,
-                heavy_running: None,
-            }))))
+            self.publish(
+                self.presence(Known::HostHealth(Box::new(HostHealth {
+                    host: self.cfg.host.clone(),
+                    disk_free,
+                    disk_total,
+                    agents,
+                    machine: Some(crate::stats::machine_usage()),
+                    disk: Some(DiskReport {
+                        sampled_at,
+                        breakdown_at: cached.as_ref().map(|(ts, _)| *ts),
+                        breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
+                    }),
+                    repos,
+                    claude_untrusted,
+                    stats: Some(self.stats()),
+                    commit: crate::update::COMMIT.map(str::to_string),
+                    behind_since,
+                    renames: Some(self.cfg.mux.renames()),
+                    // This build folds a succession (#1356).
+                    succeeds: Some(true),
+                    scanned_at,
+                    heavy_running: self
+                        .cfg
+                        .heavy_root
+                        .as_deref()
+                        .and_then(crate::heavy::running_count),
+                }))),
+            )
             .await;
             // `publish` logs a refusal. The loop runs, so the pass counts: only a hang, never a
             // refused write, ends the host (#1246).
@@ -4091,6 +4100,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -4914,6 +4924,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -4982,6 +4993,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5041,6 +5053,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5163,6 +5176,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5221,6 +5235,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5268,6 +5283,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

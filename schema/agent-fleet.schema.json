@@ -1135,7 +1135,7 @@
               "type": "integer"
             },
             "heavy_running": {
-              "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count. No writer sends it yet (wire\nphase 1).",
+              "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count.",
               "format": "uint32",
               "minimum": 0,
               "type": [

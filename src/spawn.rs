@@ -3884,6 +3884,7 @@ pub(crate) mod tests {
             checkouts: [("o/r".to_string(), dir.join("co"))].into_iter().collect(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act,
