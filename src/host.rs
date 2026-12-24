@@ -213,6 +213,9 @@ pub(crate) struct Host {
     /// whole life of the process (#1064, #1245); `health_step` is what it names.
     health_at: Mutex<Option<tokio::time::Instant>>,
     health_step: Mutex<&'static str>,
+    /// Since when the hub's event stream is followed; `None` while it is not. A hub cannot be
+    /// stopped, restored or changed for another without ending it (`disk::Listed`).
+    stream: Mutex<Option<Instant>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
@@ -529,7 +532,7 @@ type DeadTrees = (
 /// How one publish ended, beyond the boolean most writers need.
 pub(crate) enum PublishOutcome {
     /// Accepted by the hub or safe in the spool, and appended to the replica.
-    Written,
+    Written { spooled: bool },
     /// The hub gave a verdict: retrying the same fact cannot help.
     Refused(String),
     /// Not written for a reason that may repair itself.
@@ -595,6 +598,7 @@ impl Host {
             rotation_wait_logged: Mutex::default(),
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
+            stream: Mutex::new(None),
             folded: Default::default(),
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
@@ -859,7 +863,10 @@ impl Host {
     /// Returns whether the event was written. One that was not stays out of the replica.
     /// `task.assigned` is exclusive: it goes through the sequencer, never the spool.
     pub(crate) async fn publish(&self, e: Envelope<Known>) -> bool {
-        matches!(self.publish_outcome(e).await, PublishOutcome::Written)
+        matches!(
+            self.publish_outcome(e).await,
+            PublishOutcome::Written { .. }
+        )
     }
 
     /// `publish`, with a hub verdict told apart from a failure a retry may repair.
@@ -924,7 +931,7 @@ impl Host {
         if let Err(err) = appended {
             eprintln!("agent-fleet host: replica append: {err}");
         }
-        PublishOutcome::Written
+        PublishOutcome::Written { spooled }
     }
 
     /// herdr's `agent.list`, and when it was asked: the last answer if it is under `ttl` old,
@@ -1102,6 +1109,7 @@ impl Host {
         // One breakdown at a time; a panicked task is collected as the job's `Err` and the
         // job goes `Idle` — never a flag stuck running (the bug the `Job` replaced).
         let mut dust: Job<()> = Job::default();
+        let mut listed: Option<Listed> = None;
         loop {
             *self.health_step.lock().unwrap() = "waiting for its tick";
             tick.tick().await;
@@ -1165,7 +1173,13 @@ impl Host {
                     )
                 })
             });
-            self.publish(self.presence(Known::HostHealth(Box::new(HostHealth {
+            let report = Listing {
+                measured: cached.as_ref().map(|(ts, _)| *ts),
+                stream: *self.stream.lock().unwrap(),
+                at: Instant::now(),
+            };
+            let leaves_out = report.leaves_out(listed);
+            let health = self.presence(Known::HostHealth(Box::new(HostHealth {
                 host: self.cfg.host.clone(),
                 disk_free,
                 disk_total,
@@ -1173,8 +1187,11 @@ impl Host {
                 machine: Some(crate::stats::machine_usage()),
                 disk: Some(DiskReport {
                     sampled_at,
-                    breakdown_at: cached.as_ref().map(|(ts, _)| *ts),
-                    breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
+                    breakdown_at: report.measured,
+                    breakdown: cached
+                        .filter(|_| !leaves_out)
+                        .map(|(_, entries)| entries)
+                        .unwrap_or_default(),
                 }),
                 repos,
                 claude_untrusted,
@@ -1185,8 +1202,12 @@ impl Host {
                 // This build folds a succession (#1356).
                 succeeds: Some(true),
                 scanned_at,
-            }))))
-            .await;
+            })));
+            let accepted = matches!(
+                self.publish_outcome(health).await,
+                PublishOutcome::Written { spooled: false }
+            );
+            listed = report.sent(listed, accepted);
             // `publish` logs a refusal. The loop runs, so the pass counts: only a hang, never a
             // refused write, ends the host (#1246).
             self.health_written();
@@ -2740,14 +2761,18 @@ impl Host {
         if f.capped {
             return Ok(true);
         }
-        self.client
+        *self.stream.lock().unwrap() = Some(Instant::now());
+        let followed = self
+            .client
             .follow(cursor.as_deref(), |e| {
                 let id = e.id.clone();
                 self.ingest(&[e], Some(&id))?;
                 self.wake.notify_one();
                 Ok(())
             })
-            .await?;
+            .await;
+        *self.stream.lock().unwrap() = None;
+        followed?;
         bail!("hub closed the event stream")
     }
 
@@ -5176,6 +5201,48 @@ pub(crate) mod tests {
         assert!(capped);
         assert_eq!(host.replica.lock().unwrap().len().unwrap(), 100);
         assert_eq!(std::fs::read_to_string(spool).unwrap().lines().count(), 1);
+    }
+
+    /// #1526: `stream` is set while the hub's events are followed and cleared when that ends.
+    #[tokio::test]
+    async fn the_hosts_stream_ends_with_the_hubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let gone = Arc::new(tokio::sync::Notify::new());
+        let end = gone.clone();
+        let app = axum::Router::new()
+            .route("/events", axum::routing::get(async || "[]"))
+            .route(
+                "/events/stream",
+                axum::routing::get(move || async move { end.notified().await }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let client = Client::new(&base, "t".into(), dir.path().join("spool.jsonl"));
+        let replica = Store::open(&cfg.replica).unwrap();
+        let host = Arc::new(Host::new(cfg, client, replica));
+        assert!(host.stream.lock().unwrap().is_none());
+        let h = host.clone();
+        let sync = tokio::spawn(async move { h.sync_once().await });
+        assert!(until(|| host.stream.lock().unwrap().is_some()).await);
+        gone.notify_one();
+        assert!(sync.await.unwrap().is_err());
+        assert!(host.stream.lock().unwrap().is_none());
     }
 
     #[tokio::test]

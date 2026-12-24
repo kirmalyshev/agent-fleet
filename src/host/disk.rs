@@ -8,6 +8,53 @@ use crate::sweep::Keep;
 /// The expensive disk-use breakdown (`dust`, never du) is refreshed at most this often.
 pub(super) const DUST_EVERY: Duration = Duration::from_secs(30 * 60);
 
+/// The report whose breakdown the hub has: it accepted that `host.health` itself (#1526).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Listed {
+    /// The list's `breakdown_at`.
+    measured: DateTime<Utc>,
+    /// The `Host::stream` it was sent under.
+    stream: Instant,
+    at: Instant,
+}
+
+/// One `host.health` about to go out: what decides whether it repeats the breakdown.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Listing {
+    pub measured: Option<DateTime<Utc>>,
+    pub stream: Option<Instant>,
+    pub at: Instant,
+}
+
+impl Listing {
+    /// Whether this report may leave the list out: the hub accepted the same one, and its event
+    /// stream has not ended since, so it is the same hub with the same log. In doubt the list
+    /// goes in, and at least every `DUST_EVERY` whatever this host believes.
+    pub(super) fn leaves_out(&self, listed: Option<Listed>) -> bool {
+        listed.is_some_and(|l| {
+            self.measured == Some(l.measured)
+                && self.stream == Some(l.stream)
+                && self.at.duration_since(l.at) < DUST_EVERY
+        })
+    }
+
+    /// What the hub has after this report. One it did not accept (spooled, refused, lost) leaves
+    /// that in doubt.
+    pub(super) fn sent(&self, listed: Option<Listed>, accepted: bool) -> Option<Listed> {
+        if !accepted {
+            None
+        } else if self.leaves_out(listed) {
+            listed
+        } else {
+            Some(Listed {
+                measured: self.measured?,
+                stream: self.stream?,
+                at: self.at,
+            })
+        }
+    }
+}
+
 /// One whole breakdown's budget (#248): roots it has not reached when this runs out keep the
 /// size they last measured, and are tried first next time.
 const DUST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1871,6 +1918,84 @@ mod tests {
             println!("run {run}: {} entries in {took:.1?}", entries.len());
             assert!(took < DUST_TIMEOUT + Duration::from_secs(1), "{took:?}");
         }
+    }
+
+    /// #1526: the hub's fold has this host's list after every report it accepts, whatever
+    /// happened to the ones before; only a change of hub under a report already on its way
+    /// hides it, until the next one.
+    #[test]
+    fn a_host_leaves_the_breakdown_out_only_while_the_hub_has_it() {
+        let (start, day) = (Instant::now(), Utc::now());
+        let mut listed = None;
+        let mut hub = State::default();
+        // The report of minute `min`: sent under `stream`, its list measured at minute `m`.
+        // Whether the list went in, and whether the hub's fold has it.
+        let mut report = |hub: &mut State, min: u64, m: i64, stream: Option<u64>, ok: bool| {
+            let secs = |m: u64| start + Duration::from_secs(m * 60);
+            let ts = day + chrono::Duration::minutes(min as i64);
+            let one = Listing {
+                measured: Some(day + chrono::Duration::minutes(m)),
+                stream: stream.map(secs),
+                at: secs(min),
+            };
+            let list = vec![DiskEntry {
+                root: "cache".into(),
+                path: format!("/measured/{m}"),
+                bytes: 1,
+                agent: None,
+            }];
+            let left_out = one.leaves_out(listed);
+            listed = one.sent(listed, ok);
+            if ok {
+                let health: HostHealth = serde_json::from_value(json!({
+                    "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0,
+                    "disk": DiskReport {
+                        sampled_at: ts,
+                        breakdown_at: one.measured,
+                        breakdown: if left_out { Vec::new() } else { list.clone() },
+                    },
+                }))
+                .unwrap();
+                let actor = Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                };
+                let health = Known::HostHealth(Box::new(health));
+                let mut e = Envelope::new(actor, "p", health).into_event();
+                e.ts = ts;
+                hub.apply(&e);
+            }
+            let has = hub.hosts.get("h").and_then(|h| h.disk.as_ref());
+            (!left_out, has.is_some_and(|d| d.breakdown == list))
+        };
+        let (sent, left_out) = ((true, true), (false, true));
+        assert_eq!(report(&mut hub, 1, 0, None, true), sent, "no stream yet");
+        assert_eq!(report(&mut hub, 2, 0, Some(1), true), sent, "a new stream");
+        assert_eq!(report(&mut hub, 3, 0, Some(1), true), left_out);
+        assert_eq!(report(&mut hub, 4, 0, Some(1), true), left_out);
+        assert_eq!(report(&mut hub, 5, 5, Some(1), true), sent, "measured anew");
+        assert_eq!(report(&mut hub, 6, 5, Some(1), true), left_out);
+        // Spooled or refused: in doubt until the hub has accepted the list again.
+        assert!(!report(&mut hub, 7, 5, Some(1), false).0);
+        assert!(report(&mut hub, 8, 5, Some(1), false).0);
+        assert_eq!(report(&mut hub, 9, 5, Some(1), true), sent);
+        assert_eq!(report(&mut hub, 10, 5, Some(1), true), left_out);
+        // The hub is replaced by one from an older copy: the stream ended.
+        hub = State::default();
+        assert_eq!(report(&mut hub, 11, 5, None, true), sent);
+        assert_eq!(
+            report(&mut hub, 12, 5, None, true),
+            sent,
+            "not followed yet"
+        );
+        assert_eq!(report(&mut hub, 13, 5, Some(12), true), sent);
+        assert_eq!(report(&mut hub, 14, 5, Some(12), true), left_out);
+        // Replaced with the stream's end not seen: hidden, but for no longer than a refresh.
+        hub = State::default();
+        for min in 15..43 {
+            assert_eq!(report(&mut hub, min, 5, Some(12), true), (false, false));
+        }
+        assert_eq!(report(&mut hub, 43, 5, Some(12), true), sent, "30 min on");
     }
 
     #[test]
