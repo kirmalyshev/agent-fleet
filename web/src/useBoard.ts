@@ -4,9 +4,9 @@ import type {Board} from './board.ts';
 const POLL_MS = 3000;
 const ANSWER_MS = 30_000;
 
-/** `askedAt` is when the last answered poll began; `skew` is the hub's clock less this one's, for the deadlines it names. */
-export type Live = {data: Board | null; path: string; loadedAt: number; askedAt: number; error: string | null; skew: number};
-const NOTHING: Live = {data: null, path: '/board', loadedAt: 0, askedAt: 0, error: null, skew: 0};
+/** `askedAt` is when the last answered poll began; `isHeld`, that the hub keeps the next one until there is news; `skew` is the hub's clock less this one's, for the deadlines it names. */
+export type Live = {data: Board | null; path: string; loadedAt: number; askedAt: number; isHeld: boolean; error: string | null; skew: number};
+const NOTHING: Live = {data: null, path: '/board', loadedAt: 0, askedAt: 0, isHeld: false, error: null, skew: 0};
 
 /** The first `/board` request, which `index.html` sends before this script has loaded. */
 type Early = {token: string; askedAt: number; answeredAt: number; reply: Promise<Response>};
@@ -23,32 +23,63 @@ function takeEarly(token: string, path: string): Early | undefined {
   return early && early.token === token && path === '/board' ? early : undefined;
 }
 
+/** The least time between the answers of a hub that keeps requests. */
+const GAP_MS = 1000;
+
+const asks = new EventTarget();
 /**
- * The hub's board, asked again 3 seconds after each answer. An unchanged board is a 304, or the
- * same text, and redraws nothing but its age. `onRefused` runs when the hub refuses the token.
+ * Something was pressed: a kept request is given up, so that the press has a connection, and the
+ * board is asked anew, so that one asked after the hub's reply tells what came of it.
+ */
+export const askBoard = () => void asks.dispatchEvent(new Event('ask'));
+
+/** Resolves once what React was told is on the screen. */
+const painted = () => new Promise<void>(done => requestAnimationFrame(() => setTimeout(done)));
+const isVisible = () => document.visibilityState === 'visible';
+
+/**
+ * The hub's board. A hub that keeps a request until the board is another one (`Board-Wait`) is
+ * asked again 1 second after each answer, or 4 times what a new board took to arrive and draw;
+ * any other hub, and a hidden page, 3 seconds after. An unchanged board is a 304, or the same
+ * text, and redraws nothing but its age. `onRefused` runs when the hub refuses the token.
  * `path` is `/board` or `/board?all=1`; one answer's text and ETag belong to one of them.
  */
 export function useBoard(token: string, path: string, onRefused: () => void): Live {
   const [live, setLive] = useState(NOTHING);
   useEffect(() => {
-    const stop = new AbortController();
+    let turn = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let etag: string | null = null;
     let body: string | null = null;
-    const poll = async () => {
+    /** The seconds the hub keeps a request; 0: it keeps none. */
+    let holds = 0;
+    let isWaiting = false;
+    const poll = async (mayWait: boolean) => {
+      clearTimeout(timer);
+      turn.abort();
+      const mine = (turn = new AbortController());
+      const seconds = mayWait && etag && isVisible() ? holds : 0;
+      isWaiting = seconds > 0;
+      // The ages on the page go on while nothing arrives.
+      const ticks = seconds ? setInterval(() => setLive(was => ({...was})), POLL_MS) : undefined;
+      let gap = POLL_MS;
       try {
         const headers: Record<string, string> = {Authorization: `Bearer ${token}`};
         if (etag) headers['If-None-Match'] = etag;
-        const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(ANSWER_MS)]);
+        const signal = AbortSignal.any([mine.signal, AbortSignal.timeout(ANSWER_MS)]);
         const early = takeEarly(token, path);
         const askedAt = early?.askedAt ?? Date.now();
-        const reply = await (early?.reply ?? fetch(path, {headers, cache: 'no-store', signal}));
+        const url = seconds ? `${path}${path.includes('?') ? '&' : '?'}wait=${seconds}` : path;
+        const reply = await (early?.reply ?? fetch(url, {headers, cache: 'no-store', signal}));
+        const heardAt = performance.now();
         if (reply.status === 401) return onRefused();
         if (!reply.ok && reply.status !== 304) throw new Error(`The hub answered ${reply.status}.`);
         const text = reply.status === 304 ? body : await reply.text();
         const fresh = text !== null && text !== body ? (JSON.parse(text) as Board) : null;
-        if (stop.signal.aborted) return;
+        if (mine.signal.aborted) return;
         if (reply.status !== 304) [body, etag] = [text, reply.headers.get('ETag')];
+        holds = Number(reply.headers.get('Board-Wait')) || 0;
+        const isHeld = holds > 0;
         // The reply's own date, not the body's `now`: the hub caches a body for up to a minute.
         // An early answer may have waited for this script: its date is compared with when it came.
         const sent = Date.parse(reply.headers.get('Date') ?? '');
@@ -56,18 +87,40 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
         setLive(was => {
           const skew = Number.isNaN(sent) ? was.skew : sent - answeredAt;
           // The date has no fraction of a second: a small difference is none.
-          return {data: fresh ?? was.data, path, loadedAt: answeredAt, askedAt, error: null, skew: Math.abs(skew) < 2000 ? 0 : skew};
+          return {data: fresh ?? was.data, path, loadedAt: answeredAt, askedAt, isHeld, error: null, skew: Math.abs(skew) < 2000 ? 0 : skew};
         });
+        if (isHeld && isVisible()) {
+          if (fresh) await painted();
+          gap = Math.max(GAP_MS, fresh ? 4 * (performance.now() - heardAt) : 0);
+        }
       } catch (error) {
-        if (stop.signal.aborted) return;
+        if (mine.signal.aborted) return;
+        holds = 0;
         const said = error instanceof Error && error.message.startsWith('The hub') ? error.message : 'The hub is unreachable.';
-        setLive(was => ({...was, error: said}));
+        setLive(was => ({...was, isHeld: false, error: said}));
+      } finally {
+        clearInterval(ticks);
       }
-      timer = setTimeout(poll, POLL_MS);
+      if (!mine.signal.aborted) timer = setTimeout(poll, gap, true);
     };
-    void poll();
+    const askNow = () => void poll(false);
+    // A hidden page keeps no request: the browser has few connections to one hub.
+    const seen = () => {
+      if (isVisible()) {
+        if (holds) askNow();
+      } else if (isWaiting) {
+        turn.abort();
+        isWaiting = false;
+        timer = setTimeout(poll, POLL_MS, false);
+      }
+    };
+    asks.addEventListener('ask', askNow);
+    document.addEventListener('visibilitychange', seen);
+    void poll(false);
     return () => {
-      stop.abort();
+      asks.removeEventListener('ask', askNow);
+      document.removeEventListener('visibilitychange', seen);
+      turn.abort();
       clearTimeout(timer);
     };
   }, [token, path, onRefused]);
