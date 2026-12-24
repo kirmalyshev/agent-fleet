@@ -873,17 +873,23 @@ fn argv_of(pid: u32) -> Vec<String> {
 
 /// The argv of each of `pids`, for `kill::table`'s snapshot: `/proc` on Linux; elsewhere one
 /// `ps` for all of them, as one per pid would age the table a caller then signals from. A pid
-/// that is gone is left out, or has an empty argv.
+/// that is gone is left out, or has an empty argv. Each column has its own `-o`, the
+/// portable spelling: POSIX reads what follows a `=` as that column's header.
 pub(crate) fn argvs_of(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
     if cfg!(target_os = "linux") {
         return pids.iter().map(|&p| (p, argv_of(p))).collect();
     }
+    ps_argvs(pids)
+}
+
+/// `argvs_of` by `ps`. Linux runs it too in the test, so both systems' `ps` answers it.
+fn ps_argvs(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
     if pids.is_empty() {
         return Vec::new();
     }
     let list: Vec<String> = pids.iter().map(u32::to_string).collect();
     std::process::Command::new("ps")
-        .args(["-ww", "-o", "pid=,args=", "-p", &list.join(",")])
+        .args(["-ww", "-o", "pid=", "-o", "args=", "-p", &list.join(",")])
         .output()
         .map(|o| parse_argvs(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
@@ -2360,6 +2366,18 @@ pub(crate) mod tests {
             );
             let t = Procs(parse_ps(&s));
             assert!(fleet_pids(&t).contains(&9), "{program}");
+        }
+    }
+
+    #[test]
+    fn argvs_of_answers_for_this_process_beside_a_gone_one() {
+        let me = std::process::id();
+        let program = std::env::args().next().unwrap();
+        // The second pid is above any system's largest.
+        for got in [argvs_of(&[me, 999_999_999]), ps_argvs(&[me, 999_999_999])] {
+            let argv = &got.iter().find(|(p, _)| *p == me).expect("own pid").1;
+            assert_eq!(argv.first(), Some(&program), "{got:?}");
+            assert!(got.iter().all(|(p, a)| *p == me || a.is_empty()), "{got:?}");
         }
     }
 
