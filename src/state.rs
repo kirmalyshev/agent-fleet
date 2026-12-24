@@ -3042,6 +3042,11 @@ impl State {
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn zz_measure_0() -> usize {
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7594,28 +7599,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Measurement only.
-#[allow(dead_code)]
-pub(crate) fn zz_measure_1() -> usize {
-    1
-}
-
-/// Measurement only.
-#[allow(dead_code)]
-pub(crate) fn zz_measure_2() -> usize {
-    2
-}
-
-/// Measurement only.
-#[allow(dead_code)]
-pub(crate) fn zz_measure_3() -> usize {
-    3
-}
-
-/// Measurement only.
-#[allow(dead_code)]
-pub(crate) fn zz_measure_4() -> usize {
-    4
 }
