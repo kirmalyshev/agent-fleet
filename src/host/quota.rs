@@ -518,7 +518,7 @@ impl Host {
     /// The flag is false when a checkout's profiles could not be read, so which files are claimed is
     /// unknown.
     fn claude_account_sources(&self) -> (Vec<(String, PathBuf)>, bool) {
-        let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) else {
+        let Some(home) = crate::tmpdir::home() else {
             return (Vec::new(), false);
         };
         let mut out = BTreeSet::new();
@@ -572,7 +572,7 @@ impl Host {
         ] {
             self.publish_quota(q, kind, read.flatten(), false).await;
         }
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let home = crate::tmpdir::home();
         let (sources, complete) = self.claude_account_sources();
         let accounts: Vec<(String, PathBuf)> = sources
             .into_iter()
@@ -2082,7 +2082,7 @@ profile = "work"
         assert!(
             accounts
                 .iter()
-                .all(|(_, dir)| dir.starts_with(directories::BaseDirs::new().unwrap().home_dir())),
+                .all(|(_, dir)| dir.starts_with(crate::tmpdir::home().unwrap())),
             "{accounts:?}"
         );
     }

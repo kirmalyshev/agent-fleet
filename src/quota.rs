@@ -18,7 +18,7 @@ use crate::event::{AgentQuota, QuotaWindow};
 pub fn codex_sessions() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| home().map(|h| h.join(".codex")))
+        .or_else(|| crate::tmpdir::home().map(|h| h.join(".codex")))
         .map(|d| d.join("sessions"))
 }
 
@@ -69,7 +69,10 @@ pub fn claude_file_for(config: &Path, home: &Path) -> Option<PathBuf> {
 /// The file this hook process writes: account-specific when it inherited `CLAUDE_CONFIG_DIR`,
 /// otherwise the stock account's file.
 pub fn claude_file_from_env() -> Option<PathBuf> {
-    claude_file_for_env(std::env::var_os("CLAUDE_CONFIG_DIR"), &home()?)
+    claude_file_for_env(
+        std::env::var_os("CLAUDE_CONFIG_DIR"),
+        &crate::tmpdir::home()?,
+    )
 }
 
 fn claude_file_for_env(config: Option<std::ffi::OsString>, home: &Path) -> Option<PathBuf> {
@@ -99,10 +102,6 @@ pub fn newest_unclaimed_claude(dir: &Path, claimed: Option<&[PathBuf]>) -> Optio
         .map(|e| e.path())
         .filter(|p| *p == stock || !claimed.contains(p))
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
-}
-
-fn home() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
 
 /// A program's quota is published when two reads differ in anything but `read_at`.

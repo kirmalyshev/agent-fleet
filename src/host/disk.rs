@@ -460,7 +460,7 @@ fn tmp_pass(
         .chain(herdr_root)
         .map(PathBuf::from);
     let mut protected: Vec<PathBuf> = held
-        .chain(directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        .chain(crate::tmpdir::home())
         .chain(crate::cache::root())
         .chain(crate::tmpdir::base())
         .chain(config_dir.map(Path::to_path_buf))
@@ -788,8 +788,7 @@ impl Host {
         });
         // Every filesystem the fleet writes to, not only the one the host reports (#515): a
         // full `/` under /tmp and /var/tmp starts a sweep though home has room.
-        let fleet_roots: Vec<PathBuf> = directories::BaseDirs::new()
-            .map(|b| b.home_dir().to_path_buf())
+        let fleet_roots: Vec<PathBuf> = crate::tmpdir::home()
             .into_iter()
             .chain(crate::cache::root())
             .chain([

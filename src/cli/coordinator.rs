@@ -481,7 +481,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // #848: the agents whose PR's checks ended while they wait.
     let mut rings = Vec::new();
     if cfg.prs {
-        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        let gh = crate::gh::bin();
         let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
         let watch = setup::watch_prs(&dir);
         let listed = tick::list_watched(&gh, &state, slugs, &watch).await;
@@ -676,7 +676,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let mut observed = observed;
     observed.extend(tick::ended_observations(&gh, &ended).await);
     let host = Actor {

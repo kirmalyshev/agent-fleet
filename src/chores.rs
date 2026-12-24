@@ -148,7 +148,7 @@ fn judge_unit(show: &str) -> (bool, String) {
 async fn read_watch(w: &WatchCfg) -> Option<(bool, String)> {
     if let (Some(log), Some(bad)) = (&w.log, &w.bad) {
         use std::io::{Read, Seek, SeekFrom};
-        let mut f = match std::fs::File::open(expand(log)) {
+        let mut f = match std::fs::File::open(crate::tmpdir::expand(log)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Some((true, String::new()));
@@ -798,15 +798,6 @@ pub struct Seen {
     watched: Arc<std::sync::Mutex<HashMap<String, (bool, String)>>>,
 }
 
-fn expand(p: &str) -> PathBuf {
-    match p.strip_prefix("~/") {
-        Some(rest) => directories::BaseDirs::new()
-            .map(|d| d.home_dir().join(rest))
-            .unwrap_or_else(|| PathBuf::from(p)),
-        None => PathBuf::from(p),
-    }
-}
-
 async fn keys(host: &Host, pane: &str, ks: &[&str]) -> bool {
     herdr_call(
         &host.cfg.mux,
@@ -981,7 +972,7 @@ async fn queue(
     bins: &Bins,
     now: DateTime<Utc>,
 ) {
-    let file = expand(&cfg.file);
+    let file = crate::tmpdir::expand(&cfg.file);
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -1426,7 +1417,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     {
         let flag = seen.checking.clone();
         let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
-        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        let gh = crate::gh::bin();
         tokio::spawn(async move {
             close_ended(&h, &s2, &co, &gh, now).await;
             flag.store(false, Ordering::SeqCst);
@@ -1465,7 +1456,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             let seats = free.min(1);
             match crate::cmdline::this_exe() {
                 Ok(exe) => {
-                    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+                    let gh = crate::gh::bin();
                     queue(s, q, seats, &dir, seen, &Bins { exe, gh }, now).await;
                 }
                 Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),
@@ -1522,7 +1513,11 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 let (running, key) = (seen.sweeping.clone(), repo.clone());
                 let (sw, dir) = (sw.clone(), dir.clone());
                 tokio::spawn(async move {
-                    let extra = sw.also.iter().map(|d| expand(d)).collect::<Vec<_>>();
+                    let extra = sw
+                        .also
+                        .iter()
+                        .map(|d| crate::tmpdir::expand(d))
+                        .collect::<Vec<_>>();
                     sweep(sw.clone(), dir).await;
                     for d in extra {
                         sweep(sw.clone(), d).await;

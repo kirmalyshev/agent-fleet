@@ -1609,7 +1609,7 @@ async fn run_gate(
 
 /// The gate of one `agent-fleet job-run` (#1412).
 pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync)) -> Result<()> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let checkout = || Ok(s.checkout.clone());
     let ask = Ask {
         gh: &gh,

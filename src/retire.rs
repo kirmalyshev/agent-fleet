@@ -3036,7 +3036,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         .and_then(|mut r| r.remove(&repo));
     let checkout = checkout_for(&repo, registered, h.cwd_checkout.clone())?;
     let (cfg, _) = crate::spawn::load_in(&checkout, h.machine.as_deref())?;
-    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let home = crate::tmpdir::home();
     let patches = patches_dir(cfg.retire_patches.as_deref(), home.as_deref(), h.data_dir)?;
     let cache = crate::cache::root()
         .map(|root| crate::cache::owned_by(h.state, h.host, &root, &sp.request.agent, true))
@@ -4007,7 +4007,7 @@ async fn try_path(
     let base = cfg
         .as_ref()
         .map_or_else(|| "origin/main".to_string(), |c| c.base.clone());
-    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let home = crate::tmpdir::home();
     let patches = patches_dir(
         cfg.as_ref().and_then(|c| c.retire_patches.as_deref()),
         home.as_deref(),

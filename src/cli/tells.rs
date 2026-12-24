@@ -387,7 +387,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         else {
             anyhow::bail!("{}", ready_unmatched(reference, repo));
         };
-        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        let gh = crate::gh::bin();
         match crate::tick::not_a_pr(&gh, &slug, n).await {
             Some(crate::tick::NotAPr::Number) => {
                 anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR")
