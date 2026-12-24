@@ -116,8 +116,12 @@ into each other's panes. Edit the two files, then start the hub and the host as 
 start below.
 
 Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
-`coordinator.md` with the old text. To take the new text and keep your edits, install the new
-binary, have it write fresh copies into an empty dir, and compare:
+`coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
+`coordinator` say it each time, and `coordinator tick` wakes the coordinator with it once for
+each new shipped text. An unedited older copy is named as such, with the command that brings the
+new one; of an edited one, the number of blocks of the shipped text that are not in it. To take
+the new text and keep your edits, have the new binary write fresh copies into an empty dir, and
+compare:
 
 ```sh
 new=$(mktemp -d)
