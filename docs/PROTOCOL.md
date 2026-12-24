@@ -3578,7 +3578,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; a failed cargo step also prints the failed tests and the start
    of their messages, and the path of its whole output, `merge-gate.logs/<pr>.log` beside the checkout (#1760). The
    required CI checks still apply after it (it adds to them; a repository with none merges on the gate alone). The gate's builds
-   carry line tables as their only debug info.
+   carry line tables as their only debug info. A `target/` of its own worktrees over 20 GB (`AGENT_FLEET_GATE_TARGET_MAX_KB`) is
+   removed at the start and built again (#1805).
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
    `merge.result` (75 min); that host runs every step below itself, each request in its own
    task, and writes `merge.done`. A request it has not answered is run also after a restart or a sync gap (#1388); one more than 75 min old, when its asker has stopped waiting, is answered
