@@ -1,0 +1,106 @@
+// The board's keys (#1560): one handler over the table in `keys.ts`, the command menu and the list.
+import {useEffect, useMemo, useRef, useState} from 'react';
+import {useTheme} from '@astryxdesign/core/theme';
+import type {LucideIcon} from 'lucide-react';
+import type {Tab} from './address.ts';
+import type {Board} from './board.ts';
+import {CommandMenu} from './CommandMenu.tsx';
+import {commands, type Command} from './commands.ts';
+import {FILTER} from './Filter.tsx';
+import {setFilter} from './inboxStore.ts';
+import {KeyList} from './KeyList.tsx';
+import {read, type Does, type Focus, type Waiting} from './keys.ts';
+
+function focusOf(target: EventTarget | null): Focus {
+  const element = target instanceof Element ? target : null;
+  if (element?.closest('.xterm')) return 'terminal';
+  // A dialog's own keys, Esc among them, come before anything under it.
+  if (document.querySelector('dialog[open]')) return 'dialog';
+  return element?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="combobox"], [role="listbox"], [role="menu"]') ? 'field' : 'page';
+}
+
+export function BoardKeys({
+  board,
+  views,
+  onAppearance,
+  onSignOut,
+}: {
+  board: Board | null;
+  views: Record<Tab, {label: string; icon: LucideIcon}>;
+  onAppearance: (mode: 'light' | 'dark') => void;
+  onSignOut: () => void;
+}) {
+  const [open, setOpen] = useState<'menu' | 'help' | null>(null);
+  // Nothing of either is on the page until first asked for.
+  const [used, setUsed] = useState({menu: false, help: false});
+  if (open && !used[open]) setUsed({...used, [open]: true});
+  const nextMode = useTheme().mode === 'dark' ? 'light' : 'dark';
+
+  const act = (does: Does) => {
+    if (does.kind === 'menu' || does.kind === 'help') setOpen(was => (was === does.kind ? null : does.kind));
+    else if (does.kind === 'go') location.hash = does.tab;
+    else if (does.kind === 'filter') {
+      const field = document.querySelector<HTMLInputElement>(FILTER);
+      field?.focus();
+      field?.select();
+    } else (document.activeElement as HTMLElement | null)?.blur();
+  };
+
+  // One listener for the page's life: a waiting `G` survives a poll that redraws the board.
+  const latest = useRef(act);
+  latest.current = act;
+  useEffect(() => {
+    let waiting: Waiting = null;
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const onKey = (event: KeyboardEvent) => {
+      // Something nearer the focus has taken it.
+      if (event.defaultPrevented) return;
+      const focus = focusOf(event.target);
+      const said = read(event, focus, waiting, Date.now(), isMac);
+      waiting = said.waiting;
+      if (!said.isTaken) return;
+      event.preventDefault();
+      // The terminal would send it to the program.
+      if (focus === 'terminal') event.stopPropagation();
+      if (said.does) latest.current(said.does);
+    };
+    // A terminal takes its keys before they bubble, so its way out is read on the way in.
+    const onTerminalKey = (event: KeyboardEvent) => focusOf(event.target) === 'terminal' && onKey(event);
+    const onPageKey = (event: KeyboardEvent) => focusOf(event.target) !== 'terminal' && onKey(event);
+    const forget = () => (waiting = null);
+    document.addEventListener('keydown', onTerminalKey, true);
+    document.addEventListener('keydown', onPageKey);
+    document.addEventListener('pointerdown', forget, true);
+    return () => {
+      document.removeEventListener('keydown', onTerminalKey, true);
+      document.removeEventListener('keydown', onPageKey);
+      document.removeEventListener('pointerdown', forget, true);
+    };
+  }, []);
+
+  const all = useMemo(() => (open === 'menu' ? commands(board, views, nextMode) : []), [open, board, views, nextMode]);
+
+  const run = ({go}: Command) => {
+    setOpen(null);
+    // After the dialog has given the focus back, so it does not take it from where this goes.
+    setTimeout(() => {
+      if (go.kind === 'theme') onAppearance(nextMode);
+      else if (go.kind === 'sign-out') onSignOut();
+      else if (go.kind === 'tab') location.hash = go.tab;
+      else if (go.kind === 'question') {
+        setFilter('');
+        location.hash = `inbox/${encodeURIComponent(go.id)}`;
+      } else {
+        setFilter(go.kind === 'agent' ? go.name : go.code);
+        location.hash = go.kind === 'agent' ? 'agents' : 'tasks';
+      }
+    });
+  };
+
+  return (
+    <>
+      {used.menu && <CommandMenu isOpen={open === 'menu'} onOpenChange={is => setOpen(is ? 'menu' : null)} all={all} icons={views} onRun={run} />}
+      {used.help && <KeyList isOpen={open === 'help'} onOpenChange={is => setOpen(is ? 'help' : null)} />}
+    </>
+  );
+}

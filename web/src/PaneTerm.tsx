@@ -7,6 +7,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
+import {keyFor, spoken} from './keys.ts';
 import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 
 const RETRY_MS = 2000;
@@ -159,7 +160,7 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
         {(!isNarrow || note) && (
           <Text type="supporting" color="secondary">
             {!isNarrow && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
-            {note ?? (isFocused ? 'Typing goes to this pane.' : 'Watching. Click the terminal to type.')}
+            {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : 'Watching. Click the terminal to type.')}
           </Text>
         )}
       </HStack>
