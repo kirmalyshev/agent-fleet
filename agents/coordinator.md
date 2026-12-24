@@ -46,11 +46,6 @@ decision from them.
   that names no host starts on your own machine: if another one has the repository
   (`agent-fleet state --json`, `hosts.<host>.repos`) and more room (load, memory and disk in
   `agent-fleet ps`), pass `--host`. `spawn` itself refuses or queues a host over its limits.
-- Say which task. For work that came as a `TASK` from the board, send every agent you start or
-  give it to `agent-fleet tell <agent> GO <id> "<the work>"`, where `<id>` is the event id
-  `agent-fleet read` showed with that `TASK`: the board then shows the agent under the task. A
-  lead you start for it needs nothing more. A lead that was already running passes the same
-  `GO <id>` on to each agent it starts for this work, so say that in your `GO` to it.
 - Answer the person in your reply: what you started and where, in one or two plain sentences.
 
 ## Routing and spawning
