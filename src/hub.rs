@@ -4601,7 +4601,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                assert!(body.len() < 570_000, "{} bytes on the wire", body.len());
+                // 560 000 until the Tasks tab got the library's multi-select filters (#1749). The next
+                // time this is reached, load the terminal code separately instead of raising it.
+                assert!(body.len() < 600_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),

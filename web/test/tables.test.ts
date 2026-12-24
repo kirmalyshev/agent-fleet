@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Board} from '../src/board.ts';
-import {agentRows, findingTags, gateRows, megabytes, outsideRows, taskRows} from '../src/tables.ts';
+import {agentRows, findingTags, gateRows, megabytes, outsideRows, taskChoices, taskRows} from '../src/tables.ts';
+import {NO_OWNER, NO_VIEW, type SortKey, type TaskView} from '../src/taskView.ts';
 
 const NOW = Date.parse('2026-01-31T00:00:00Z');
 const day = (n: number) => new Date(NOW - n * 864e5).toISOString();
@@ -67,7 +68,7 @@ test('tasks: open first, then ended; a week of ended ones unless all are shown',
   assert.deepEqual(week.rows[0].blockers, ['quota']);
   assert.equal(week.rows[1].owner, 'agent:h/r/busy');
   assert.deepEqual(taskRows(board, '', true, NOW).rows.map(r => r.id), ['task:r/1', 'task:r/2', 'task:r/3']);
-  assert.deepEqual(taskRows(board, 'long ago', false, NOW), {rows: [], matched: 1});
+  assert.deepEqual(taskRows(board, 'long ago', false, NOW), {rows: [], matched: 1, unfiltered: 2});
 });
 
 test('two tasks of the same moment stay in the order of their ids', () => {
@@ -97,4 +98,58 @@ test('sessions outside the fleet: by host, longest running first, and the filter
   ]);
   assert.deepEqual(outsideRows(seen, 'codex').map(u => u.id), ['h:2']);
   assert.deepEqual(outsideRows(board, ''), []);
+});
+
+const sorted: Board = {
+  ...board,
+  state: {
+    ...board.state,
+    tasks: {
+      'task:shop/10': {phase: owned('agent:h/r/zoe'), since: day(3), title: 'beta'},
+      'task:shop/9': {phase: {kind: 'queued'}, since: day(1), title: 'Gamma'},
+      'task:billing/2': {phase: {kind: 'owned', owner: 'agent:h/r/amy', sub: 'input-required'}, since: day(2), title: 'alpha'},
+      'task:billing/3': {phase: ended('agent:h/r/zoe'), since: day(4), title: 'delta'},
+      'task:billing/4': {phase: {kind: 'finished', outcome: 'failed'}, since: day(5), title: 'epsilon'},
+    } as Board['state']['tasks'],
+    blockers: {b1: {task: 'task:shop/10', what: 'quota'}},
+  },
+};
+const ids = (view: Partial<TaskView>) => taskRows(sorted, '', false, NOW, {...NO_VIEW, ...view}).rows.map(r => r.id.slice(5));
+const by = (key: SortKey, isDescending = false) => ids({sort: {key, isDescending}});
+
+test('tasks sort by every column, either way, equals keeping the tab’s own order', () => {
+  assert.deepEqual(by('id'), ['billing/2', 'billing/3', 'billing/4', 'shop/9', 'shop/10']);
+  assert.deepEqual(by('id', true), ['shop/10', 'shop/9', 'billing/4', 'billing/3', 'billing/2']);
+  assert.deepEqual(by('title'), ['billing/2', 'shop/10', 'billing/3', 'billing/4', 'shop/9']);
+  assert.deepEqual(by('title', true), ['shop/9', 'billing/4', 'billing/3', 'shop/10', 'billing/2']);
+  // submitted, working, input-required, completed, failed: not by letter.
+  assert.deepEqual(by('state'), ['shop/9', 'shop/10', 'billing/2', 'billing/3', 'billing/4']);
+  assert.deepEqual(by('state', true), ['billing/4', 'billing/3', 'billing/2', 'shop/10', 'shop/9']);
+  // amy, zoe, then those without an owner.
+  assert.deepEqual(by('owner'), ['billing/2', 'shop/10', 'billing/3', 'shop/9', 'billing/4']);
+  assert.deepEqual(by('owner', true), ['shop/9', 'billing/4', 'shop/10', 'billing/3', 'billing/2']);
+  assert.deepEqual(by('blockers'), ['shop/9', 'billing/2', 'billing/3', 'billing/4', 'shop/10']);
+  assert.deepEqual(by('blockers', true), ['shop/10', 'shop/9', 'billing/2', 'billing/3', 'billing/4']);
+  // For: the shortest first, by the time and not by the words "1d" and "3d".
+  assert.deepEqual(by('since'), ['shop/9', 'billing/2', 'shop/10', 'billing/3', 'billing/4']);
+  assert.deepEqual(by('since', true), ['billing/4', 'billing/3', 'shop/10', 'billing/2', 'shop/9']);
+});
+
+test('tasks filter by state, owner and project, any value of one and all of the filters', () => {
+  assert.deepEqual(ids({state: ['working']}), ['shop/10']);
+  assert.deepEqual(ids({state: ['working', 'submitted']}), ['shop/9', 'shop/10']);
+  assert.deepEqual(ids({owner: ['agent:h/r/zoe']}), ['shop/10', 'billing/3']);
+  assert.deepEqual(ids({owner: [NO_OWNER]}), ['shop/9', 'billing/4']);
+  assert.deepEqual(ids({project: ['billing']}), ['billing/2', 'billing/3', 'billing/4']);
+  assert.deepEqual(ids({project: ['billing'], owner: ['agent:h/r/zoe']}), ['billing/3']);
+  const found = taskRows(sorted, 'alpha', false, NOW, {...NO_VIEW, project: ['billing']});
+  assert.deepEqual([found.rows.length, found.matched, found.unfiltered], [1, 1, 5]);
+});
+
+test('the filters offer what the tasks have, and what is set even if no task has it now', () => {
+  assert.deepEqual(taskChoices(sorted, {...NO_VIEW, project: ['gone']}), {
+    state: ['submitted', 'working', 'input-required', 'completed', 'failed'],
+    owner: ['agent:h/r/amy', 'agent:h/r/zoe', NO_OWNER],
+    project: ['billing', 'gone', 'shop'],
+  });
 });

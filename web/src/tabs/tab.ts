@@ -10,4 +10,6 @@ export type TabProps = {
   all: {isAsked: boolean; isShown: boolean; toggle: () => void};
   /** For a tab that asks the hub for more than the board. */
   token: string;
+  /** What the address says after the tab's name. */
+  card: string | null;
 };
