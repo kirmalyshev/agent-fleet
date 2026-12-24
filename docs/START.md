@@ -46,7 +46,7 @@ You need a Mac or a Linux machine that stays on while the agents work, and a Git
 | Program | Installs the fleet for you | The fleet starts it as a worker | Can be the coordinator | Hooks and kill guard | Usage limits seen |
 |---|---|---|---|---|---|
 | Claude Code (`claude`) | yes | yes | yes | yes, the fleet sets them | yes |
-| Codex (`codex`) | in work | yes | in work | no | yes |
+| Codex (`codex`) | not tried to the end | yes | by `spawn`, not tried | no | yes |
 | Devin (`devin`) | not tried | yes | by `spawn`, not tried | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
 | Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | no | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
@@ -94,7 +94,8 @@ the step does not say what to do, stop and show the person the error.
 
 **Ask the person first:**
 
-- before you install a program, and before anything with `sudo`;
+- before you install any program other than agent-fleet, and before anything with `sudo`. They asked
+  you for agent-fleet itself, so step 2 needs no second question;
 - to sign in themselves (GitHub, an agent program). Never ask for a password, a key or a code;
 - before you make a service that starts by itself;
 - which checkout to use, if you find more than one.
