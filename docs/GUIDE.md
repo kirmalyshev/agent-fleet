@@ -951,6 +951,11 @@ If the hub machine's address can change, give every address it may have, comma-s
 use the first that answers with their token, and look again when it fails. The token is sent to
 every address in the list, so list only addresses of your own hub.
 
+From another machine the commands fetch the fleet's state compressed. An address written as
+loopback (`localhost`, `127.0.0.1`) counts as this machine and gets it plain. At the near end of
+a tunnel, give the address a name of its own: a line `127.0.0.1 fleet-hub` in `/etc/hosts` and
+`AGENT_FLEET_HUB=http://fleet-hub:7710`.
+
 ### Run on Orca
 
 A host runs its agents in herdr by default. To run them in Orca instead, set `mux` at the top of
