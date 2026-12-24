@@ -1,0 +1,37 @@
+name: Rust cache
+description: The registry and target/, saved by every run of main and restored by all.
+
+# Not Swatinem/rust-cache (#1563): when its key does not match in full, it deletes what has an mtime
+# over a week old, and cargo 1.100 keeps artifacts in per-package folders whose mtime stays that of
+# the first build, so a change of Cargo.toml rebuilt most dependencies. It also drops the crate's
+# own incremental results, which save compile time here.
+# A pull request only restores; what it could save is not visible to main anyway.
+# GitHub removes old entries: at 10 GB the least recently read, and any unread for 7 days.
+runs:
+  using: composite
+  steps:
+  - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: |
+        ~/.cargo/registry/index
+        ~/.cargo/registry/cache
+        ~/.cargo/git/db
+        target
+      # With the commit, each run of main saves: the crate's results are of the newest main.
+      key: rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+      restore-keys: |
+        rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+        rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+  - if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: |
+        ~/.cargo/registry/index
+        ~/.cargo/registry/cache
+        ~/.cargo/git/db
+        target
+      key: rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+      restore-keys: |
+        rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+        rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
