@@ -16,7 +16,8 @@ function items(): HTMLElement[] {
 const itemAt = (element: Element | null) => items().findLast(item => item.contains(element)) ?? null;
 
 export type Mark = {
-  move: (step: 1 | -1) => void;
+  /** `false`: there is nowhere to go, and the key is left to the page, to scroll. */
+  move: (step: 1 | -1) => boolean;
   /** Opens what is marked, when the focus is on it. `false`: the key is left to what has it. */
   open: () => boolean;
   drop: () => void;
@@ -57,12 +58,12 @@ export function marker(): Mark {
       const here = itemAt(document.activeElement);
       // Nothing is marked yet: the first that is in view.
       const next = here ? all[all.indexOf(here) + step] : (all.find(item => item.getBoundingClientRect().bottom > 0) ?? all[0]);
-      const item = next ?? here;
-      if (!item) return;
-      show(item);
-      item.scrollIntoView({block: 'nearest', inline: 'nearest'});
+      if (!next) return false;
+      show(next);
+      next.scrollIntoView({block: 'nearest', inline: 'nearest'});
       // A digit right after this answers a card nobody has read.
-      if (item.matches('[data-card]')) markMoved();
+      if (next.matches('[data-card]')) markMoved();
+      return true;
     },
     open() {
       const item = document.activeElement as HTMLElement;
