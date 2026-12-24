@@ -3941,6 +3941,19 @@ pub(crate) mod tests {
         (host, fake, epoch)
     }
 
+    /// The watcher's catch-up read of herdr may still be on its way when `fake_host` returns,
+    /// and lands as herdr's word over whatever the test has set since (#1603). It is behind once
+    /// events sent after it are handled. By way of `blocked`, at which nothing is rung.
+    pub(super) async fn caught_up(host: &Arc<Host>, fake: &FakeHerdr, status: (&str, AgentState)) {
+        for (say, want) in [("blocked", AgentState::Blocked), status] {
+            fake.set(say).await;
+            assert!(
+                until(|| host.view().unwrap().state.agents["agent:h/s/a"].state == want).await,
+                "the watcher did not report {say}"
+            );
+        }
+    }
+
     /// A tell from `lead` to `a`, as `agent-fleet tell` writes it.
     pub(super) fn tell(kind: &str) -> Envelope<Known> {
         Envelope::new(
@@ -4270,6 +4283,7 @@ pub(crate) mod tests {
         );
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&limited, false)).await;
+        caught_up(&host, &fake, ("working", AgentState::Working)).await;
         let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
         host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
@@ -4312,6 +4326,7 @@ pub(crate) mod tests {
             "› TASK 7: go\n\n\n■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at {at}.\n\n\n› Ask Codex to do anything\n\n  gpt medium · ~/w/x-1 · Ready · 5h 0% left\n  ← for agents · ? for shortcuts\n"
         );
         let (host, fake, _) = fake_host(dir.path(), "done", "codex", (&limited, false)).await;
+        caught_up(&host, &fake, ("done", AgentState::Done)).await;
         let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
         host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
@@ -4360,6 +4375,7 @@ pub(crate) mod tests {
         );
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&screen, false)).await;
+        caught_up(&host, &fake, ("working", AgentState::Working)).await;
         let mut s = host.view().unwrap().state.clone();
         let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
