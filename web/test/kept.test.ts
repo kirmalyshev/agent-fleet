@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import type {Fleet} from '../src/fleet.ts';
+import {byReason, keptItems, total, type Kept} from '../src/kept.ts';
+import {keptRecords} from './keptFixture.ts';
+
+const NOW = Date.parse('2026-01-10T12:00:00Z');
+const fleet = {state: {agents: {}, worktrees: {}}, worktree_of: {}} as unknown as Fleet;
+const record = (path: string, reason: string, hoursAgo = 1, bytes?: number): Kept =>
+  ({at: new Date(NOW - hoursAgo * 3_600_000).toISOString(), host: 'studio', path, reason, bytes});
+
+test('a few hundred records shaped like the real ones fall into three lists', () => {
+  const items = keptItems(keptRecords(NOW), fleet, NOW);
+  const count = (where: string) => items.filter(i => i.where === where).length;
+  assert.deepEqual([items.length, count('yours'), count('later'), count('left')], [408, 33, 159, 216]);
+  assert.deepEqual(byReason(items.filter(i => i.where === 'later')).map(r => [r.why, r.items.length]).sort((a, b) => Number(b[1]) - Number(a[1])), [
+    ['Files git cannot judge, written in the last 24 h', 102], ['An agent is up in it', 26], ['A session is live in it', 12],
+    ['A process is using it', 8], ['Not idle long enough', 6], ['Its agent has not been down long enough', 5],
+  ]);
+  assert.deepEqual(items.map(i => i.bytes ?? 0), items.map(i => i.bytes ?? 0).toSorted((a, b) => b - a));
+});
+
+test('one item a path by its newest record; one not written for two days is gone', () => {
+  const items = keptItems([record('/a', 'in_use', 30, 5), record('/a', 'dirty', 2, 7), record('/b', 'dirty', 50)], fleet, NOW);
+  assert.deepEqual(items.map(i => [i.path, i.where, i.bytes, i.since]), [['/a', 'yours', 7, new Date(NOW - 30 * 3_600_000).toISOString()]]);
+});
+
+test('an unmeasured size is unknown, never 0', () => {
+  const items = keptItems([record('/a', 'dirty', 1, 0), record('/b', 'dirty', 1), record('/c', 'dirty', 1, 3e9)], fleet, NOW);
+  assert.deepEqual(items.map(i => i.bytes), [3e9, undefined, undefined]);
+  assert.deepEqual(total(items), {bytes: 3e9, unknown: 2});
+});
+
+test('work of an agent that is up is not the operator’s to decide', () => {
+  const busy = {state: {agents: {'agent:studio/shop/s-1': {}}, worktrees: {'studio:/w/s-1': {}}}, worktree_of: {'agent:studio/shop/s-1': 'studio:/w/s-1', 'agent:studio/shop/gone': 'studio:/w/s-2'}} as unknown as Fleet;
+  const items = keptItems([record('/w/s-1', 'dirty'), record('/w/s-2', 'dirty')], busy, NOW);
+  assert.deepEqual(items.map(i => [i.path, i.where, i.look]), [['/w/s-1', 'later', undefined], ['/w/s-2', 'yours', `git -C '/w/s-2' status --short`]]);
+});
+
+test('each kind of reason has its command; a reason no rule knows is shown as written', () => {
+  const of = (reason: string) => keptItems([record("/w/it's", reason)], fleet, NOW)[0];
+  assert.equal(of('unpushed').look, `git -C '/w/it'\\''s' log --oneline --branches --not --remotes`);
+  for (const [reason, where] of [['2_commits_on_no_remote_and_no_merged_or_closed_pr', 'yours'], ['remove_failed_in_use', 'left'], ['in_use_leaked_pids_not_stopped', 'left'], ['unproven_its_prs_are_unreadable', 'yours'], ['pid_pid_a_process_in_it_is_no_idle_shell', 'later']]) assert.equal(of(reason).where, where, reason);
+  assert.deepEqual([of('a_new_reason').where, of('a_new_reason').why], ['left', 'a new reason']);
+});
