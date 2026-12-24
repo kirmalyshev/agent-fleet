@@ -15,7 +15,7 @@ use crate::presence::Life;
 use crate::scan::Probe;
 use crate::state::State;
 
-pub(crate) use keep::{Class, Keep};
+pub(crate) use keep::{Class, EVIDENCE, Keep};
 
 mod keep;
 mod scratchpad;

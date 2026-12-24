@@ -642,6 +642,7 @@ fn here(tree: &Path, heads: &[String]) -> Result<Vec<String>, String> {
 /// What a tree's own reflog and refs alone hold: the first commits by sha and subject, and only
 /// then the command that drops them. `input` is the `rev-list` question that found them.
 /// An entry reaches one of them only when it is one itself: what a safe commit reaches is safe.
+/// The count is evidence too: without GitHub's answer the merged PRs' commits are in it.
 fn lost_commits(
     tree: &Path,
     left: u64,
@@ -661,11 +662,6 @@ fn lost_commits(
         .filter(|l| !l.starts_with("commit "))
         .collect::<Vec<_>>()
         .join("; ");
-    let more = if left > 3 {
-        format!("; and {} more", left - 3)
-    } else {
-        String::new()
-    };
     let all = listed(&[]);
     let lost: std::collections::HashSet<&str> = all.lines().collect();
     // The numbers git's own delete counts by: the lines of the log, newest first. Highest number
@@ -680,13 +676,15 @@ fn lost_commits(
         .filter(|&i| lost.contains(entries[i].as_str()))
         .map(|i| format!("HEAD@{{{i}}}"))
         .collect();
+    // Past this many a notice would be a page of numbers.
+    let exact = counted == entries && numbers.len() <= 20;
     let mut drop = Vec::new();
-    if !numbers.is_empty() && counted == entries {
+    if !numbers.is_empty() && exact {
         drop.push(format!("`git -C {t} reflog delete {}`", numbers.join(" ")));
     } else if !numbers.is_empty() {
         drop.push(format!(
-            "`git -C {t} reflog delete HEAD@{{<n>}}` for each entry `git -C {t} reflog show HEAD` \
-             lists with one, highest number first"
+            "`git -C {t} reflog delete HEAD@{{<n>}}` for each entry of `git -C {t} reflog show \
+             HEAD` with a listed commit, highest number first"
         ));
     }
     drop.extend(own_refs.iter().filter_map(|r| {
@@ -700,10 +698,21 @@ fn lost_commits(
         Ok(()) => "none of them in a merged PR of yours".to_string(),
         Err(e) => format!("and GitHub did not say whether a merged PR has them: {e}"),
     };
+    // Every commit the command drops, and a merged PR's among them where one is.
+    let listing = if left > 3 || !exact {
+        format!(
+            ", and all of them, with those of merged PRs, are listed by `git -C {t} reflog show \
+             --format=%H HEAD | git -C {t} log --oneline --glob=refs/worktree --stdin --not \
+             --branches --remotes --tags HEAD`"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{left} commit{} only the HEAD reflog or refs/worktree of {t} holds (made on a detached \
-         HEAD, or on a branch since deleted), {pr}: {shown}{more}. Put what you need on a branch \
-         and push it; the rest is dropped for good, with no way back, by {}",
+        "commits only the HEAD reflog or refs/worktree of {t} holds (made on a detached \
+         HEAD, or on a branch since deleted){}{left} commit{}: {shown}{listing}; {pr}. Put what you need on a \
+         branch and push it; the rest is dropped for good, with no way back, by {}",
+        crate::sweep::EVIDENCE,
         if left == 1 { "" } else { "s" },
         drop.join(" and ")
     )
@@ -9167,7 +9176,7 @@ profile = "p"
             let unknown = "a".repeat(40);
             assert_eq!(pushed_with(&f, &[&unknown, &head]), Ok(()), "{n}");
             let why = pushed_with(&f, &[&unknown]).unwrap_err();
-            assert!(why.starts_with(&format!("{n} commit")), "{why}");
+            assert!(why.contains(&format!("now: {n} commit")), "{why}");
         }
     }
 
@@ -9181,7 +9190,7 @@ profile = "p"
         sh(&f.wt, &["checkout", "-q", "second"]);
         let why = pushed_with(&f, &[&head]).unwrap_err();
         assert!(
-            why.starts_with("1 commit ") && why.contains("on top"),
+            why.contains("now: 1 commit: ") && why.contains("on top"),
             "{why}"
         );
         // The version before a rebase, of the same change.
@@ -9199,7 +9208,7 @@ profile = "p"
         sh(&f.wt, &["checkout", "-q", "second"]);
         let why = pushed_with(&f, &[&new]).unwrap_err();
         assert!(
-            why.starts_with("1 commit ") && why.contains(&old[..7]),
+            why.contains("now: 1 commit: ") && why.contains(&old[..7]),
             "{why}"
         );
     }
@@ -9304,6 +9313,78 @@ profile = "p"
         // Without the PR the rest is named, and goes the same way.
         run_printed(&pushed_with(&f, &[]).unwrap_err());
         assert_eq!(pushed_with(&f, &[]), Ok(()));
+    }
+
+    /// Three stray commits more than a notice names, then more entries than it lists by number.
+    #[test]
+    fn more_commits_than_the_refusal_names_are_listed_by_its_command() {
+        let f = fx();
+        for (n, numbered) in [(5, true), (25, false)] {
+            sh(&f.wt, &["checkout", "-q", "--detach", "main"]);
+            for i in 0..n {
+                let m = format!("stray {n}-{i}");
+                sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", &m]);
+            }
+            sh(&f.wt, &["checkout", "-q", "feat"]);
+            let why = pushed_with(&f, &[]).unwrap_err();
+            let list = why.split('`').nth(1).unwrap();
+            let out = Command::new("bash").args(["-c", list]).output().unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            for i in 0..n {
+                assert!(out.contains(&format!("stray {n}-{i}\n")), "{why}\n{out}");
+            }
+            assert!(why.find(list) < why.find("reflog delete"), "{why}");
+            assert_eq!(why.contains("HEAD@{<n>}"), !numbered, "{why}");
+            if numbered {
+                run_printed(&why);
+                assert_eq!(pushed_with(&f, &[]), Ok(()));
+            } else {
+                assert!(why.len() < 1500, "{}: {why}", why.len());
+            }
+        }
+    }
+
+    /// The same commits are one episode of one class, whatever `gh` said, wherever the entries
+    /// moved and whatever the commits are called; also as the error a removal ends with.
+    #[test]
+    fn what_changes_from_pass_to_pass_is_no_new_reason() {
+        use crate::sweep::{Class, Keep};
+        let f = fx();
+        let merged = two_prs(&f, 2);
+        sh(&f.wt, &["checkout", "-q", "--detach", "main"]);
+        let m = "tell of unpushed work, unproven: unreadable /x";
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", m]);
+        sh(&f.wt, &["checkout", "-q", "second"]);
+        let first = pushed_with(&f, &[&merged]).unwrap_err();
+        sh(&f.wt, &["checkout", "-q", "--detach", "main"]);
+        sh(&f.wt, &["checkout", "-q", "second"]);
+        let later = repos_pushed_by(&f.wt, false, &|_| Err("gh: 502".into())).unwrap_err();
+        assert!(
+            first.contains("now: 1 commit: ") && first.contains(m),
+            "{first}"
+        );
+        assert!(
+            later.contains("now: 3 commits: ") && later.contains("502"),
+            "{first}\n{later}"
+        );
+        assert!(
+            first.contains("HEAD@{1}") && later.contains("HEAD@{3}"),
+            "{first}\n{later}"
+        );
+        let wrapped = |why: &str| format!("would delete work in /w: {why}; nothing removed");
+        for as_met in [
+            &(|w: &str| Keep::refused(w)) as &dyn Fn(&str) -> Keep,
+            &|w| Keep::refused(wrapped(w)),
+            &|w| Keep::refused(w).within("clone c: "),
+            &|w| Keep::refused(w).remove_failed(),
+        ] {
+            let (a, b) = (as_met(&first), as_met(&later));
+            assert_ne!(a.to_string(), b.to_string());
+            assert_eq!(a.episode(), b.episode());
+            let named = "commits only the HEAD reflog or refs/worktree of ";
+            assert!(a.episode().contains(named), "{}", a.episode());
+            assert_eq!((a.class(), b.class()), (Class::Plain, Class::Plain));
+        }
     }
 
     #[test]

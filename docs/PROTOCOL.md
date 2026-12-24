@@ -2820,7 +2820,10 @@ answer of `gh pr list` (your merged PRs in the repository of the tree's `origin`
 says so, never a ref such as the merge gate's; it is asked only when it decides, and once per
 repository in a sweep. No GitHub `origin`, a `gh` that fails and an answer that does not read
 refuse. So do a commit on top of a merged head, a closed PR's, and the version before a rebase. The
-refusal names up to three commits by sha and subject, then the command that drops them for good.
+refusal names up to three commits by sha and subject, for more of them a command that lists all,
+then the command that drops them for good (past 20 reflog entries its general form). Only its fixed
+part, which names the tree, gives the class and the dedupe key; the count (without an answer the
+merged commits are in it), the commits, GitHub's answer and the commands are evidence.
 Where no `retire` hook judges the tree, the retire reads who is in it before any pane closes
 (#1444): a process outside the closing panes' own trees that it may not stop itself refuses
 with every pane up, as does a process table it cannot read; one that leaves within 5 s does
