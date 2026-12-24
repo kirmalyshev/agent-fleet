@@ -2732,7 +2732,12 @@ classified, nor is one with a listening TCP socket (a server it keeps) or `mcp` 
 MCP server started through a shell), or anything under them. Nor is a command with an
 established TCP connection anywhere under its shell, now or at a tick within the last 5 minutes
 (a network wait such as `gh pr checks --watch --interval 60 | tail`: a poller and its pipe
-readers sit at 0% CPU between polls, and holds a connection only around each poll). Each gets one state:
+readers sit at 0% CPU between polls, and holds a connection only around each poll). For
+`gh pr checks --watch` and `gh run watch` the 5 minutes grow by two of its own intervals
+(`--interval`, else `gh`'s default; at most 30 minutes) and run from its start while no
+connection was seen, and until they are over the host also looks for its connection every 20
+seconds between ticks: the tick alone meets a 60 s poller at the same point of its cycle each
+time (#1380). Past that it is judged as any other. Each gets one state:
 
 - `working`: over 1% CPU over the interval, its stdout/stderr file changed, a child started
   since the last tick, a device tool other than `simctl bootstatus` (`xcodebuild`, `maestro`,
@@ -2810,6 +2815,8 @@ report that drops out for one scan and comes back is not told again (#307, #456)
 orphan, only a new `why` for the same process is. Its `kill:` line names only the
 pids `agent-fleet kill` accepts, by the same rule; when it would refuse the top, the tell says why
 instead of giving a line that fails (#302).
+A hung tell carries that line for the agent that started the process; its lead reads `ask <agent>`
+instead, and gets the line only when that agent is down or outside the fleet tree (#1380).
 A worktree the fleet made (herdr or a spawn) that no agent holds, with unpushed commits that
 main does not already hold (`in_main`), agentless for 24 h, raises one `ORPHAN` tell to the
 root coordinator with `ref` `<host>:<path>` (#455). It carries the `agent-fleet ask` (task
