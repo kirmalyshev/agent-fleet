@@ -2026,6 +2026,18 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     assert!(state.contains(r#""kind":"READY""#), "{state}");
     assert!(state.contains(r#""o/r#7""#), "its PR is open: {state}");
     assert!(state.contains(&format!("{both} (head: {head})")), "{state}");
+    // #1586: another worker's READY goes out too, and it hears why the PR does not move. The
+    // implementer hears nothing.
+    for (who, noted) in [("agent:h/s/me", false), ("agent:h/s/other", true)] {
+        let text = format!("again {full}");
+        let args = ["--hub", &hub, "--host-name", "h", "--as", who];
+        let tell = ["tell", "t-1", "READY", "o/r#7", &text];
+        let out = bin(&[&args[..], &tell[..]].concat()).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{who}: {err}");
+        assert_eq!(err.contains("does not move o/r#7"), noted, "{who}: {err}");
+        assert_eq!(err.contains("you own no task"), noted, "{who}: {err}");
+    }
 }
 
 /// #608: offline, `dep add` on a task the replica and the spool both lack is refused up front

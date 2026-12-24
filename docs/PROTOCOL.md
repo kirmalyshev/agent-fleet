@@ -515,6 +515,17 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   replaced. A replacement's `READY` that folded before the successful handoff is kept as durable
   evidence and replayed through the same transition when the handoff lands, with the handoff's
   profile, repository and lead filling what the early fold could not yet know.
+- **A READY takes a gone implementer's PR over (#1586).** Without a handoff, the implementer binding
+  moves from O to N when N tells `READY` on the PR and all of this holds: N owns a task that O owned
+  directly before it, a release in between or not (`Task.before`); a person, a lead or the root gave
+  it to N, by its own `task.assigned` or by asking for the spawn the host's assignment answers (a
+  task N took itself is no proof); N wrote the READY after that assignment; O was gone when N wrote
+  it, retired or down for 10 minutes (`GONE_AFTER`); and N may be an implementer of the PR (no lead,
+  not its reviewer). Every time is the events' own, never a clock's, and the evidence may fold in any
+  order. The move is the handoff's: O stays an implementer of the same work, so its later `READY`
+  moves nothing and neither O nor N may approve. An O the log forgot (a day after its down) counts as
+  gone for a READY of that day; one the log never saw up does not. No event ties a task to a PR: an N
+  that was given one of O's tasks can take another of O's PRs by naming it in its own READY.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
@@ -849,6 +860,11 @@ GitHub, in full or by its first 7 or more digits; the refusal gives the head. Th
 text's last full sha, so `tell` adds the head at the end when the text names it short or names another
 commit after it (#1316). When `gh` cannot read the head, a text with a full sha goes out and one without
 is refused. `--force` lifts none of these.
+
+A worker's `READY` that does not move the PR, because another agent is its implementer, is sent all
+the same and exits 0; `tell` says so on stderr, with each proof that is missing for it to take the PR
+over and what brings it (#1586). A lead, the root, the PR's reviewer and the implementer itself get no
+such note, nor does anyone while the hub does not answer: the replica may lag.
 
 The host starts a review only at a commit the PR holds, read from GitHub just before the spawn or the
 handoff. At any other sha it starts none and tells the worker (its lead when the worker is not up)

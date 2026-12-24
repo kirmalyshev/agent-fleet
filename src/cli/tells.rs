@@ -359,6 +359,8 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
+    // #1586: said once the tell is out. A replica may lag, so nothing is said from one.
+    let mut note = None;
     // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.
     if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready {
         let Some((slug, n)) = state::pr_of(reference, &said) else {
@@ -371,6 +373,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         }
         let head = crate::merge::live_head(&gh, &slug, n).await.ok();
         said = ready_text(&slug, n, &said, head.as_deref()).map_err(anyhow::Error::msg)?;
+        if replica.is_none() {
+            note = state.ready_note(&slug, n, &me.id, chrono::Utc::now());
+        }
     }
     // The replica never sees the acks `read` spooled, so it cannot gate: let it through.
     let gated = if replica.is_some() {
@@ -480,6 +485,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     };
     ctx.write(Envelope::new(me, &ctx.cli.project, Known::MsgSent(body)))
         .await?;
+    if let Some(note) = note {
+        eprintln!("agent-fleet: {note}");
+    }
     if busy {
         let how = if recipient_queues {
             "queued, read at its next tool call (`hook unread`) or turn boundary"
