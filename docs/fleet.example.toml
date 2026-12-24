@@ -129,7 +129,9 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               The path starts with / or ~/; the file is on the host that runs the agent, holds
 #               one line and is closed to other users (chmod 600), else the spawn is refused. A
 #               variable may not also be in env or unset_env. Upgrade every host and CLI before
-#               adding env_file: an older binary refuses the whole file
+#               adding env_file: an older binary refuses the whole file. Such a profile's quota
+#               account is its key file, not your subscription; for OpenRouter the fleet reads
+#               what the key may still spend and moves work to on_quota when it is nothing
 #   prefix      the default agent name is prefix + issue number; profiles never share a prefix
 #   cap         live agents of this profile per repository; absent = no cap
 #   fallback    the profile used when this one's quota is out, and `agent-fleet handoff`'s default
@@ -172,7 +174,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # [profiles.openrouter.env]
 # ANTHROPIC_BASE_URL = "https://openrouter.ai/api"   # not /api/v1: claude appends /v1/messages
 # ANTHROPIC_API_KEY = ""                             # set and empty, not unset
-# CLAUDE_CONFIG_DIR = "~/.claude-openrouter"         # its own login and quota, apart from yours
+# CLAUDE_CONFIG_DIR = "~/.claude-openrouter"         # its own login, apart from yours: see the guide
 # ANTHROPIC_DEFAULT_OPUS_MODEL = "~anthropic/claude-opus-latest"
 # ANTHROPIC_DEFAULT_SONNET_MODEL = "~anthropic/claude-sonnet-latest"
 # ANTHROPIC_DEFAULT_HAIKU_MODEL = "~anthropic/claude-haiku-latest"
@@ -186,6 +188,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #   "-c", "model_providers.openrouter.env_key=OPENROUTER_API_KEY",
 #   "-c", "model=~openai/gpt-sol-latest"]
 # env_file = { OPENROUTER_API_KEY = "~/.config/agent-fleet/openrouter.key" }
+# env = { CODEX_HOME = "~/.codex-openrouter" }       # its session logs stay out of your codex quota
 # prefix = "orx-"
 # cap = 2
 

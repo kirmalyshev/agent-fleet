@@ -4,6 +4,8 @@
 
 use super::*;
 
+/// How often a key's balance is asked for.
+const BALANCE_EVERY: Duration = Duration::from_secs(300);
 /// How often the host reads each agent program's usage quota.
 pub(super) const QUOTA_EVERY: Duration = Duration::from_secs(60);
 
@@ -30,6 +32,7 @@ pub(super) struct Quotas {
     devin_status: Option<Instant>,
     /// The asynchronous `agy /usage` probe; joining it never blocks the scan loop.
     agy_probe: Job<Option<AgentQuota>>,
+    balances: Job<Vec<(String, Result<AgentQuota, String>)>>,
 }
 
 struct ProbeOutput {
@@ -97,6 +100,26 @@ async fn command_output_partial(
         stdout: std::mem::take(&mut *stdout_bytes.lock().unwrap()),
         stderr: std::mem::take(&mut *stderr_bytes.lock().unwrap()),
     })
+}
+
+/// Reads each key's file as a spawn does and asks OpenRouter what it may still spend.
+async fn balances(
+    host: String,
+    keys: BTreeMap<String, (String, String)>,
+    home: PathBuf,
+) -> Vec<(String, Result<AgentQuota, String>)> {
+    let mut out = Vec::new();
+    for (kind, (var, path)) in keys {
+        let read = match crate::spawn::read_env_file(&var, &path, &home) {
+            Ok(key) => {
+                let base = crate::quota::OPENROUTER;
+                crate::quota::openrouter_balance(base, &host, &kind, &key).await
+            }
+            Err(e) => Err(format!("{e:#}")),
+        };
+        out.push((kind, read));
+    }
+    out
 }
 
 /// One `agy -p "/usage"` probe. stdin is /dev/null because a logged-out CLI otherwise waits for
@@ -457,6 +480,38 @@ impl Host {
         }
     }
 
+    /// Every profile of this host's checkouts. The flag is false when one's could not be read.
+    fn every_profile(&self) -> (Vec<crate::fleet_config::Profile>, bool) {
+        let mut out = Vec::new();
+        let mut complete = true;
+        let Ok(checkouts) = self.cfg.checkouts_now() else {
+            return (out, false);
+        };
+        for checkout in checkouts.values() {
+            match crate::spawn::load_in(checkout, self.cfg.config_dir.as_deref()) {
+                Ok((cfg, _)) => out.extend(cfg.profiles.into_values()),
+                Err(e) => {
+                    eprintln!("quota: the profiles of a checkout are unknown: {e:#}");
+                    complete = false;
+                }
+            }
+        }
+        (out, complete)
+    }
+
+    /// The balance of each OpenRouter key this host's profiles name (#1694), by quota account:
+    /// the `env_file` entry that holds it.
+    fn openrouter_keys(&self) -> BTreeMap<String, (String, String)> {
+        let mut out = BTreeMap::new();
+        for profile in self.every_profile().0 {
+            if let Some(var) = crate::quota::openrouter_var(&profile) {
+                let path = profile.env_file[&var].clone();
+                out.insert(crate::spawn::quota_kind(&profile), (var, path));
+            }
+        }
+        out
+    }
+
     /// The claude accounts this host's profiles can start beyond the stock one: quota key and
     /// locally expanded config dir. The key uses the profile's raw configured value, matching
     /// what the routing CLI can compute without knowing this host's home directory.
@@ -466,30 +521,24 @@ impl Host {
         let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) else {
             return (Vec::new(), false);
         };
-        let mut out = BTreeMap::new();
-        let mut complete = true;
-        let Ok(checkouts) = self.cfg.checkouts_now() else {
-            return (Vec::new(), false);
-        };
-        for checkout in checkouts.values() {
-            let cfg = match crate::spawn::load_in(checkout, self.cfg.config_dir.as_deref()) {
-                Ok((cfg, _)) => cfg,
-                Err(e) => {
-                    eprintln!("quota: claude accounts unknown, reading the stock file only: {e:#}");
-                    complete = false;
-                    continue;
-                }
+        let mut out = BTreeSet::new();
+        let (profiles, complete) = self.every_profile();
+        for profile in profiles {
+            // Any claude profile with a config dir of its own writes its own file, whatever
+            // account it is counted under.
+            let Some(raw) = profile.env.get("CLAUDE_CONFIG_DIR") else {
+                continue;
             };
-            for profile in cfg.profiles.values() {
-                if profile.kind != "claude" || crate::spawn::quota_kind(profile) == "claude" {
-                    continue;
-                }
-                let raw = &profile.env["CLAUDE_CONFIG_DIR"];
-                out.insert(
-                    crate::spawn::quota_kind(profile),
-                    PathBuf::from(crate::spawn::expand_tilde(raw, &home)),
-                );
+            if profile.kind != "claude"
+                || raw.is_empty()
+                || Path::new(raw) == Path::new("~/.claude")
+            {
+                continue;
             }
+            out.insert((
+                crate::spawn::quota_kind(&profile),
+                PathBuf::from(crate::spawn::expand_tilde(raw, &home)),
+            ));
         }
         (out.into_iter().collect(), complete)
     }
@@ -544,7 +593,32 @@ impl Host {
             claude.push((kind, Some(read)));
         }
         for (kind, read) in claude {
-            self.publish_quota(q, &kind, read.flatten(), false).await;
+            // An API key has no rate limits to write: nothing is missing when it wrote none.
+            let read = read.flatten();
+            if read.is_some() || !kind.starts_with(crate::spawn::KEY_ACCOUNT) {
+                self.publish_quota(q, &kind, read, false).await;
+            }
+        }
+        if !q.balances.running()
+            && q.balances
+                .last()
+                .is_none_or(|t| t.elapsed() >= BALANCE_EVERY)
+        {
+            let keys = self.openrouter_keys();
+            if let (false, Some(home)) = (keys.is_empty(), home) {
+                q.balances.start(balances(host.clone(), keys, home));
+            }
+        }
+        if let Some(res) = q.balances.take_finished().await {
+            for (kind, read) in res.unwrap_or_default() {
+                if let Err(e) = &read
+                    && !q.missing.contains(&kind)
+                {
+                    eprintln!("agent-fleet host: balance of {kind}: {e}");
+                }
+                // As agy: an empty account stays believed only while its read is fresh.
+                self.publish_quota(q, &kind, read.ok(), true).await;
+            }
         }
         if !q.agy_probe.running()
             && q.agy_probe

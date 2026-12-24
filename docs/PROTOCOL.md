@@ -393,7 +393,21 @@ spelled `~/.claude`), which stays plain `claude`. The same directory as an absol
 own key and reads the stock file. Only a value declared in the profile's `env` splits
 an account: a `CLAUDE_CONFIG_DIR` the pane merely inherits counts toward plain `claude`, so a claude
 profile should set the variable or unset it. A pane herdr restores after a restart is a fresh shell
-without the profile's exports, so an agent resumed there runs on the account that shell names. The host samples three file/cache sources every minute:
+without the profile's exports, so an agent resumed there runs on the account that shell names.
+
+A profile with `env_file` pays with that key (#1694): whatever its program and config directory,
+its quota kind is `key@<the configured paths, encoded as above, joined with +>`. Where such a
+profile points its program at `https://openrouter.ai/` (claude's `ANTHROPIC_BASE_URL`, codex's
+`base_url` in `args`), a host that has the key file sends `GET /api/v1/key` every five minutes,
+to that fixed address and following no redirect, and reports it as this `agent.quota`: with a cap
+one window `credit` (the share spent, no reset) and `plan` `$<limit_remaining> left`, `exhausted`
+at zero; without a cap no window and `plan` `no limit set`; on 402 `plan` `no credit` and
+`exhausted`. Nothing else of the answer is kept. An agent of a key account that is stopped, and
+either stopped no more than six minutes before its account was read as out or ended its turn on
+`API Error: 402` (Claude Code names that error `unknown`), is stopped on `quota` with no reset,
+and unlike other quota stops with no known reset is handed to `on_quota`.
+
+The host samples three file/cache sources every minute:
 the newest session log under `~/.codex/sessions` for codex, the
 `claude-rate-limits*.json` files in the fleet data directory root for claude (written by
 `agent-fleet hook statusline`, the status-line wrapper that stores the `rate_limits` it is fed

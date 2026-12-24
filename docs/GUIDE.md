@@ -1051,6 +1051,82 @@ The fleet does not yet read what a key may still spend. A claude profile with it
 `CLAUDE_CONFIG_DIR` has its own quota account; the codex one is counted with your other codex
 profiles, so a usage limit of one holds back the other.
 
+### Pay with an API key
+
+A profile can run its program on a provider's API key in place of your subscription. An API key
+is not an agent: the profile names the program (`claude` or `codex`), the provider's address and
+model, and the file that holds the key. `docs/fleet.example.toml` has ready OpenRouter profiles
+for both programs, commented out.
+
+1. At [OpenRouter](https://openrouter.ai), make a key for the fleet alone and give it a spending
+   cap.
+2. On each host that runs such an agent, put the key in a file only you can read, without it
+   passing through your shell's history:
+
+   ```sh
+   mkdir -p ~/.config/agent-fleet
+   (umask 077; cat > ~/.config/agent-fleet/openrouter.key)   # paste, Enter, ctrl-d
+   ```
+
+3. Upgrade every host and CLI, then uncomment a profile in `fleet.toml`.
+4. Give the profile's own config directory what yours has, then run the program in it once.
+   For the claude profile, on each host:
+
+   ```sh
+   mkdir -p ~/.claude-openrouter
+   # your settings, without the three keys that would replace the profile's address, key or model
+   jq 'del(.env, .apiKeyHelper, .model)' ~/.claude/settings.json > ~/.claude-openrouter/settings.json
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter herdr integration install claude
+   ```
+
+   The fleet's own hooks (the kill guard, signals, unread tells) and status line need no step: a
+   spawned claude gets them from the fleet, whatever its config directory. herdr's hook and your
+   `permissions` and `autoMode` rules are read from that directory, so without these lines a
+   restart cannot resume the agent and your deny rules do not apply to it. Run these lines again
+   after you change those rules. A `claude` you start by hand reads the whole file, and an `env`
+   or `apiKeyHelper` in it wins over your shell's variables; a spawned one reads only the parts
+   named here. Then, in a checkout of each repository, get through claude's
+   first-run screens and trust the folder:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter ANTHROPIC_BASE_URL=https://openrouter.ai/api \
+     ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$(cat ~/.config/agent-fleet/openrouter.key)" claude
+   ```
+
+   For the codex profile, whose directory must exist:
+
+   ```sh
+   mkdir -p ~/.codex-openrouter
+   CODEX_HOME=~/.codex-openrouter herdr integration install codex
+   CODEX_HOME=~/.codex-openrouter OPENROUTER_API_KEY="$(cat ~/.config/agent-fleet/openrouter.key)" \
+     codex -c model_provider=openrouter -c model_providers.openrouter.name=openrouter \
+     -c model_providers.openrouter.base_url=https://openrouter.ai/api/v1 \
+     -c model_providers.openrouter.env_key=OPENROUTER_API_KEY
+   ```
+
+   Trust herdr's hook when codex asks.
+
+5. `agent-fleet spawn <issue> --profile openrouter`.
+
+`env_file` is read by the pane's shell, so the key is not in `fleet.toml`, on the screen, in the
+shell's history, in an event or in a process's arguments. It does not protect the key from the
+agent: see [Security](#security). A pane herdr restores after a restart of herdr is a fresh shell
+without the profile's variables, and a T3 Code agent has no shell, so a spawn with `env_file` is
+refused there.
+
+OpenRouter guarantees Claude Code only with Anthropic's own models. Codex says at its start that
+it has no metadata for an OpenRouter model name; it runs with defaults.
+
+**Money.** A profile with `env_file` is not counted with your subscription: its quota account is
+the key file, `key@<path>`, shared by every profile that names it. For an OpenRouter profile each
+host that has the file asks OpenRouter every 5 minutes what the key may still spend; the quota
+list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
+left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
+moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. The
+balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
+an empty account shows money left until a request is refused. For another provider the account
+is separate, and no balance is read.
+
 ### Run on Orca
 
 A host runs its agents in herdr by default. To run them in Orca instead, set `mux` at the top of

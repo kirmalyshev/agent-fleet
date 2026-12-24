@@ -271,6 +271,106 @@ fn claude_windows(limits: &Value) -> Vec<QuotaWindow> {
         .collect()
 }
 
+// ---------- OpenRouter (#1694) ----------
+
+/// Where a key's balance is read: a fixed address, never one taken from a config, so a key is
+/// sent nowhere else.
+pub const OPENROUTER: &str = "https://openrouter.ai";
+
+/// The `env_file` variable holding `profile`'s OpenRouter key; `None` when its program is not
+/// pointed at OpenRouter, so no other provider's key is ever sent there.
+pub fn openrouter_var(profile: &crate::fleet_config::Profile) -> Option<String> {
+    let there = |url: &str| url.starts_with("https://openrouter.ai/");
+    let var = match profile.kind.as_str() {
+        "claude" if there(profile.env.get("ANTHROPIC_BASE_URL")?) => "ANTHROPIC_AUTH_TOKEN".into(),
+        "codex" => {
+            let set = |key: &str| {
+                profile.args.iter().rev().find_map(|a| {
+                    let (k, v) = a.split_once('=')?;
+                    (k == key).then(|| v.trim_matches(['"', '\'']).to_string())
+                })
+            };
+            let provider = set("model_provider")?;
+            if !there(&set(&format!("model_providers.{provider}.base_url"))?) {
+                return None;
+            }
+            set(&format!("model_providers.{provider}.env_key"))?
+        }
+        _ => return None,
+    };
+    profile.env_file.contains_key(&var).then_some(var)
+}
+
+/// What `GET /api/v1/key` says the key may still spend, as the quota row of account `kind`.
+/// A key with a cap has one window, `credit`; one without says `no limit set`. 402 is an account
+/// with no credit. Anything else is no reading. Only the two numbers are taken from the answer:
+/// its `label` shows part of the key.
+fn openrouter_quota(
+    host: &str,
+    kind: &str,
+    status: u16,
+    body: &str,
+    read_at: DateTime<Utc>,
+) -> Option<AgentQuota> {
+    let row = |windows, plan: String, exhausted| AgentQuota {
+        host: host.into(),
+        kind: kind.into(),
+        windows,
+        plan: Some(plan),
+        exhausted,
+        read_at,
+    };
+    if status == 402 {
+        return Some(row(Vec::new(), "no credit".into(), true));
+    }
+    if status != 200 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(body).ok()?;
+    let limit = v["data"].get("limit")?;
+    if limit.is_null() {
+        return Some(row(Vec::new(), "no limit set".into(), false));
+    }
+    let limit = limit.as_f64()?;
+    let left = v["data"]["limit_remaining"].as_f64()?.max(0.0);
+    let used_pct = if limit > 0.0 {
+        (100.0 * (limit - left) / limit).clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    let window = QuotaWindow {
+        name: "credit".into(),
+        used_pct,
+        resets_at: None,
+    };
+    Some(row(vec![window], format!("${left:.2} left"), left <= 0.0))
+}
+
+/// One read of `key`'s balance at `base` (`OPENROUTER`). The error never holds the key.
+pub async fn openrouter_balance(
+    base: &str,
+    host: &str,
+    kind: &str,
+    key: &str,
+) -> Result<AgentQuota, String> {
+    let why = |e: reqwest::Error| format!("{:#}", anyhow::Error::new(e));
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(why)?;
+    let got = http
+        .get(format!("{base}/api/v1/key"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(why)?;
+    let status = got.status().as_u16();
+    let body = got.text().await.map_err(why)?;
+    openrouter_quota(host, kind, status, &body, Utc::now())
+        .ok_or_else(|| format!("GET /api/v1/key answered {status} with no balance"))
+}
+
 // ---------- agy (Antigravity) ----------
 
 /// agy's bucket name in a QUOTA row: the model group and its window. The names are part of the
@@ -663,6 +763,111 @@ fn store_limits(input: &[u8], file: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile(toml: &str) -> crate::fleet_config::Profile {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn a_key_is_asked_about_only_for_a_program_pointed_at_openrouter() {
+        let claude = |url: &str| {
+            profile(&format!(
+                "kind = \"claude\"\nenv = {{ ANTHROPIC_BASE_URL = \"{url}\" }}\nenv_file = {{ ANTHROPIC_AUTH_TOKEN = \"~/k\" }}"
+            ))
+        };
+        let codex = |url: &str| {
+            profile(&format!(
+                "kind = \"codex\"\nargs = [\"-c\", \"model_provider=or\", \"-c\", 'model_providers.or.base_url=\"{url}\"', \"-c\", \"model_providers.or.env_key=K\"]\nenv_file = {{ K = \"~/k\" }}"
+            ))
+        };
+        let there = "https://openrouter.ai/api";
+        assert_eq!(
+            openrouter_var(&claude(there)).as_deref(),
+            Some("ANTHROPIC_AUTH_TOKEN")
+        );
+        assert_eq!(openrouter_var(&codex(there)).as_deref(), Some("K"));
+        for elsewhere in [
+            "https://api.example.test/anthropic",
+            "http://openrouter.ai/api",
+            "https://openrouter.ai.example.test/api",
+        ] {
+            assert_eq!(openrouter_var(&claude(elsewhere)), None, "{elsewhere}");
+            assert_eq!(openrouter_var(&codex(elsewhere)), None, "{elsewhere}");
+        }
+    }
+
+    #[test]
+    fn a_key_answer_reads_as_money_left_no_limit_or_no_credit() {
+        let at = Utc::now();
+        let read = |status, body: &str| openrouter_quota("h", "key@~/k", status, body, at);
+        let capped = |limit: f64, left: f64| {
+            let body = json!({ "data": { "label": "sk-or-v1-inv...ted", "limit": limit,
+                "limit_remaining": left } });
+            read(200, &body.to_string()).unwrap()
+        };
+        let q = capped(20.0, 5.0);
+        assert_eq!(
+            (q.plan.as_deref(), q.exhausted),
+            (Some("$5.00 left"), false)
+        );
+        assert_eq!(
+            (q.windows[0].name.as_str(), q.windows[0].used_pct),
+            ("credit", 75.0)
+        );
+        for q in [capped(20.0, 0.0), capped(20.0, -1.0), capped(0.0, 0.0)] {
+            assert_eq!(q.windows[0].used_pct, 100.0);
+            assert!(q.exhausted);
+        }
+        let q = read(200, r#"{"data":{"limit":null,"limit_remaining":null}}"#).unwrap();
+        assert_eq!(
+            (q.plan.as_deref(), q.exhausted),
+            (Some("no limit set"), false)
+        );
+        assert!(q.windows.is_empty());
+        assert!(read(402, "").unwrap().exhausted);
+        for (status, body) in [(401, "{}"), (500, ""), (200, "{}"), (200, "<html>")] {
+            assert_eq!(read(status, body), None, "{status} {body}");
+        }
+    }
+
+    /// A local stand-in for the provider: the request is what a balance read sends, and a
+    /// redirect takes the key nowhere.
+    #[tokio::test]
+    async fn a_balance_read_sends_the_key_to_the_one_address() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let ok = r#"{"data":{"limit":null}}"#;
+            let answers = [
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok}", ok.len()),
+                "HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+            ];
+            let mut seen = Vec::new();
+            for answer in answers {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut got = vec![0; 4096];
+                let n = s.read(&mut got).await.unwrap();
+                seen.push(String::from_utf8_lossy(&got[..n]).to_lowercase());
+                s.write_all(answer.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let q = openrouter_balance(&base, "h", "key@~/k", "invented-key").await;
+        assert_eq!(q.unwrap().plan.as_deref(), Some("no limit set"));
+        let e = openrouter_balance(&base, "h", "key@~/k", "invented-key")
+            .await
+            .unwrap_err();
+        assert!(e.contains("302") && !e.contains("invented"), "{e}");
+        let seen = server.await.unwrap();
+        for request in &seen {
+            assert!(request.starts_with("get /api/v1/key http/1.1"), "{request}");
+            assert!(
+                request.contains("authorization: bearer invented-key"),
+                "{request}"
+            );
+        }
+    }
 
     fn varint(mut v: u64, out: &mut Vec<u8>) {
         loop {
