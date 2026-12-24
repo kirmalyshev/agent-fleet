@@ -1837,10 +1837,17 @@ the host re-reads it each minute.
   scratchpad stays. A file or directory named `keep` at the top of a scratchpad holds it and its
   trees from every pass of the disk sweep. Nothing may hold a file or cwd in it, and every git repository in it must hold no
   unique work: a clone or linked worktree with a clean tree (ignored files only `target/`,
-  `node_modules/`, `.venv/`), no stash, rebase or submodule, every commit (reflogs included) on
+  `node_modules/`, `.venv/`), no stash or rebase, every commit (reflogs included) on
   a remote ref or the head of a merged or closed PR, or a detached scratch merge (only merge
   commits of its own); a clone's worktrees inside the same scratchpad, and no clone outside
-  borrowing its objects. Repositories go at once. What git cannot judge (logs, builds,
+  borrowing its objects. A clone's submodules go with it (#1516) only in the standard layout:
+  every gitlink, nested ones too, checked out with a `.git` file into the clone's `modules/`,
+  clean under the same ignored-files rule, its HEAD on a ref of its own remote, with no stash,
+  no commit only a reflog holds and no linked worktree, and no other module in `modules/`. Any
+  other layout (a git dir in the checkout or elsewhere, a deinited or removed module, anything
+  unknown) keeps the whole clone with that reason. A submodule checkout whose clone is not
+  around it stays unproven.
+  Repositories go at once. What git cannot judge (logs, builds,
   downloads) keeps the rest of the scratchpad until nothing in it was written for 24 h. Unique
   work, a bare repository or anything unreadable keeps the whole scratchpad at any age, named
   with its reason in the report.
