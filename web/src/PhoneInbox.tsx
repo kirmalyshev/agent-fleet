@@ -182,7 +182,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
 }
 
 /** One question: who asks, what, and at the bottom, always in reach, the answer. */
-export function QuestionScreen({item, board, token, skew, askedAt, banner}: Props & {item: Item; banner?: ReactNode}) {
+export function QuestionScreen({item, board, token, skew, askedAt, banner, note}: Props & {item: Item; banner?: ReactNode; note?: ReactNode}) {
   const {id, ask, answer, lead} = item;
   const kept = useKept().cards[id] ?? {};
   const mine = useAnswers()[id];
@@ -222,7 +222,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                       {item.blocks && !answer && (
                         <span style={{color: 'var(--color-text-orange)'}}>Blocks work · </span>
                       )}
-                      {`${ago(ask.since, skew)} ago`}
+                      {note || `${ago(ask.since, skew)} ago`}
                     </Text>
                   </VStack>
                 </StackItem>

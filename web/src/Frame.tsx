@@ -1,4 +1,4 @@
-import {useEffect, useState, type ComponentType, type ReactNode} from 'react';
+import {useEffect, useLayoutEffect, useRef, useState, type ComponentType, type ReactNode} from 'react';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -9,6 +9,7 @@ import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
+import {Token} from '@astryxdesign/core/Token';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {useTheme} from '@astryxdesign/core/theme';
 import {
@@ -47,7 +48,7 @@ import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
 import {Agents} from './tabs/Agents.tsx';
 import {Findings} from './tabs/Findings.tsx';
-import {InboxTab} from './tabs/Inbox.tsx';
+import {InboxTab, markMoved} from './tabs/Inbox.tsx';
 import {KanbanTab} from './tabs/Kanban.tsx';
 import {PanesTab} from './tabs/Panes.tsx';
 import type {TabProps} from './tabs/tab.ts';
@@ -95,9 +96,9 @@ function useSince(then: number) {
   return Math.max(0, now - then);
 }
 
-function LiveStatus({live: {loadedAt, error}}: {live: Live}) {
+function LiveStatus({live: {loadedAt, error, isKept}}: {live: Live}) {
   const since = age(useSince(loadedAt));
-  const isLive = loadedAt > 0 && !error;
+  const isLive = loadedAt > 0 && !error && !isKept;
   return (
     <HStack gap={2} vAlign="center" padding={2}>
       <StatusDot variant={isLive ? 'success' : 'warning'} label={isLive ? 'Live' : 'Not live'} />
@@ -105,6 +106,21 @@ function LiveStatus({live: {loadedAt, error}}: {live: Live}) {
         {loadedAt ? `${isLive ? 'Live' : 'Last update'} · ${since} ago` : 'Connecting'}
       </Text>
     </HStack>
+  );
+}
+
+/**
+ * Says the board on screen is an earlier visit's, until the hub's arrives. It floats, so that
+ * nothing moves when it goes, and takes no click.
+ */
+function KeptNote({loadedAt, isInLine}: {loadedAt: number; isInLine?: boolean}) {
+  const note = <Token size="sm" color="orange" label={`Saved ${age(useSince(loadedAt))} ago · updating`} />;
+  // A question alone on a phone has its asker's name up there: the note stands in the line below.
+  if (isInLine) return <span role="status">{note}</span>;
+  return (
+    <div role="status" style={{position: 'fixed', top: 2, insetInline: 0, zIndex: 10, display: 'flex', justifyContent: 'center', pointerEvents: 'none'}}>
+      {note}
+    </div>
   );
 }
 
@@ -164,6 +180,7 @@ function Body({
   question,
   waiting,
   alerts,
+  note,
   onAppearance,
   children,
 }: {
@@ -175,6 +192,8 @@ function Body({
   question: ReactNode;
   waiting: number;
   alerts: ReactNode;
+  /** What floats over the tab. A question alone says it in its own header. */
+  note: ReactNode;
   onAppearance: (mode: 'light' | 'dark') => void;
   children: ReactNode;
 }) {
@@ -184,28 +203,31 @@ function Body({
   const scroller = useTabScroll(tab, isReady && !isAlone, card !== null);
   if (isAlone) return question;
   return (
-    <Layout
-      height="fill"
-      contentWidth={widthOf(tab)}
-      content={
-        <LayoutContent ref={scroller} padding={4}>
-          <VStack gap={6}>
-            {alerts}
-            {/* One element at every width, so a turned phone keeps what a tab holds. */}
-            <div style={{position: 'relative'}}>
-              {children}
-              {isMobile && (
-                // Centred on the title's line, over the corner no title reaches.
-                <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
-                  <AppearanceToggle onChoose={onAppearance} size="md" />
-                </div>
-              )}
-            </div>
-          </VStack>
-        </LayoutContent>
-      }
-      footer={isMobile ? <TabBar tab={tab} waiting={waiting} /> : undefined}
-    />
+    <>
+      {note}
+      <Layout
+        height="fill"
+        contentWidth={widthOf(tab)}
+        content={
+          <LayoutContent ref={scroller} padding={4}>
+            <VStack gap={6}>
+              {alerts}
+              {/* One element at every width, so a turned phone keeps what a tab holds. */}
+              <div style={{position: 'relative'}}>
+                {children}
+                {isMobile && (
+                  // Centred on the title's line, over the corner no title reaches.
+                  <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
+                    <AppearanceToggle onChoose={onAppearance} size="md" />
+                  </div>
+                )}
+              </div>
+            </VStack>
+          </LayoutContent>
+        }
+        footer={isMobile ? <TabBar tab={tab} waiting={waiting} /> : undefined}
+      />
+    </>
   );
 }
 
@@ -231,6 +253,12 @@ export function Frame({
   const [isAllAsked, setAllAsked] = useState(false);
   const path = isAllAsked ? '/board?all=1' : '/board';
   const live = useBoard(token, path, onRefused);
+  // The hub's board has just replaced the kept one: a press meant for what stood there is not taken.
+  const wasKept = useRef(live.isKept);
+  useLayoutEffect(() => {
+    if (wasKept.current && !live.isKept) markMoved();
+    wasKept.current = live.isKept;
+  }, [live.isKept]);
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
   const mine = useAnswers();
   const counts = live.data ? tabCounts(live.data) : {};
@@ -293,10 +321,13 @@ export function Frame({
               skew={live.skew}
               askedAt={live.askedAt}
               banner={live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
+              note={live.isKept && !live.error && <KeptNote loadedAt={live.loadedAt} isInLine />}
             />
           )
         }
         waiting={counts.inbox ?? 0}
+        // A hub that does not answer has its own banner, with the board's age.
+        note={live.isKept && !live.error && <KeptNote loadedAt={live.loadedAt} />}
         onAppearance={onAppearance}
         alerts={
           live.data && (

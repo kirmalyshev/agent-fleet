@@ -1,4 +1,5 @@
 import react from '@vitejs/plugin-react';
+import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {defineConfig, type Plugin} from 'vite';
 
@@ -41,6 +42,9 @@ function oneFile(name: string): Plugin {
           delete bundle[file];
         }
         if (!bundle[LICENSES]) throw new Error('no licence report');
+        // The page's own name, from its content, for what it keeps between visits (#1534).
+        if (!html.includes('__AF_PAGE_ID__')) throw new Error('the page has no place for its name');
+        html = html.replaceAll('__AF_PAGE_ID__', createHash('sha256').update(html).digest('hex').slice(0, 16));
         delete bundle['index.html'];
         this.emitFile({type: 'asset', fileName: name, source: html.trimEnd() + '\n'});
       },

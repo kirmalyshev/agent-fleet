@@ -1,12 +1,52 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import type {Board} from './board.ts';
+import {keepBoard, readKept} from './keptBoard.ts';
 
 const POLL_MS = 3000;
 const ANSWER_MS = 30_000;
+/** The kept board is written this often at most, and as the page is left. */
+const KEEP_MS = 30_000;
 
-/** `askedAt` is when the last answered poll began; `skew` is the hub's clock less this one's, for the deadlines it names. */
-export type Live = {data: Board | null; path: string; loadedAt: number; askedAt: number; error: string | null; skew: number};
-const NOTHING: Live = {data: null, path: '/board', loadedAt: 0, askedAt: 0, error: null, skew: 0};
+/**
+ * `askedAt` is when the last answered poll began; `skew` is the hub's clock less this one's, for the
+ * deadlines it names. `isKept`: `data` is the one an earlier visit kept, not yet the hub's word, and
+ * `askedAt` is 0. `body` is the hub's last `/board` text, to keep.
+ */
+export type Live = {data: Board | null; path: string; loadedAt: number; askedAt: number; error: string | null; skew: number; isKept: boolean; body: string | null};
+const NOTHING: Live = {data: null, path: '/board', loadedAt: 0, askedAt: 0, error: null, skew: 0, isKept: false, body: null};
+
+/** What shows before the hub's first answer. */
+function firstLive(token: string): Live {
+  const kept = readKept(token);
+  return kept ? {...NOTHING, data: kept.data, loadedAt: kept.at, isKept: true} : NOTHING;
+}
+
+/** Keeps the board once it is drawn, so one that breaks the page is never kept. */
+function useKeeping(token: string, {body, loadedAt}: Live) {
+  const drawn = useRef<{token: string; body: string; at: number} | null>(null);
+  const keptAt = useRef(0);
+  const keep = useRef(() => {
+    const last = drawn.current;
+    if (!last) return;
+    keptAt.current = Date.now();
+    keepBoard(last.token, last.body, last.at);
+  }).current;
+  useEffect(() => {
+    if (body === null) return;
+    drawn.current = {token, body, at: loadedAt};
+    if (Date.now() - keptAt.current >= KEEP_MS) keep();
+  }, [token, body, loadedAt, keep]);
+  useEffect(() => {
+    // A phone may end a hidden page without another word.
+    const onHidden = () => document.visibilityState === 'hidden' && keep();
+    addEventListener('pagehide', keep);
+    addEventListener('visibilitychange', onHidden);
+    return () => {
+      removeEventListener('pagehide', keep);
+      removeEventListener('visibilitychange', onHidden);
+    };
+  }, [keep]);
+}
 
 /** The first `/board` request, which `index.html` sends before this script has loaded. */
 type Early = {token: string; askedAt: number; answeredAt: number; reply: Promise<Response>};
@@ -29,7 +69,7 @@ function takeEarly(token: string, path: string): Early | undefined {
  * `path` is `/board` or `/board?all=1`; one answer's text and ETag belong to one of them.
  */
 export function useBoard(token: string, path: string, onRefused: () => void): Live {
-  const [live, setLive] = useState(NOTHING);
+  const [live, setLive] = useState(() => (path === '/board' ? firstLive(token) : NOTHING));
   useEffect(() => {
     const stop = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -56,7 +96,9 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
         setLive(was => {
           const skew = Number.isNaN(sent) ? was.skew : sent - answeredAt;
           // The date has no fraction of a second: a small difference is none.
-          return {data: fresh ?? was.data, path, loadedAt: answeredAt, askedAt, error: null, skew: Math.abs(skew) < 2000 ? 0 : skew};
+          const isKept = was.isKept && !fresh;
+          const whole = path === '/board' ? body : was.body;
+          return {data: fresh ?? was.data, path, loadedAt: answeredAt, askedAt, error: null, skew: Math.abs(skew) < 2000 ? 0 : skew, isKept, body: whole};
         });
       } catch (error) {
         if (stop.signal.aborted) return;
@@ -71,5 +113,6 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
       clearTimeout(timer);
     };
   }, [token, path, onRefused]);
+  useKeeping(token, live);
   return live;
 }

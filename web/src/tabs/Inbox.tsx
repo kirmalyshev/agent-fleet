@@ -583,8 +583,10 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
 function useAnchor() {
   const anchor = useRef<{id: string; top: number} | null>(null);
   // An open card first: an answered one moves to "Answered", and the page must not follow it.
+  // Of those, the one under the pointer, so that it stays there.
   const visible = cardElements().filter(card => card.getBoundingClientRect().bottom > 0 && card.getBoundingClientRect().top < innerHeight);
-  const first = visible.find(card => card.dataset.open !== undefined) ?? visible[0];
+  const open = visible.filter(card => card.dataset.open !== undefined);
+  const first = open.find(card => card.matches(':hover')) ?? open[0] ?? visible[0];
   anchor.current = first ? {id: first.dataset.card!, top: first.getBoundingClientRect().top} : null;
   useLayoutEffect(() => {
     const was = anchor.current;
@@ -601,6 +603,8 @@ function useAnchor() {
 export function useBoardTruth(board: Board, askedAt: number) {
   const mine = useAnswers();
   useEffect(() => {
+    // A kept board (#1534) is not the hub's word: it settles nothing and drops no draft.
+    if (!askedAt) return;
     const all = board.inbox ?? [];
     // A task whose reply was lost is on the board all the same.
     const task = answers.get()[NEW_TASK];
@@ -653,11 +657,13 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
 
   // #inbox/<ask id>: that card, once per visit of its address. An unknown id is just the Inbox.
   const [marked, setMarked] = useState<string | null>(null);
+  // A kept board may not have the card yet: then it is moved to when the hub's brings it.
+  const isListed = all.some(i => i.id === address.card);
   useEffect(() => {
     const card = address.card ? cardElement(address.card) : undefined;
     setMarked(card?.dataset.open === undefined ? null : address.card);
     if (card?.dataset.open !== undefined) moveTo(card);
-  }, [address]);
+  }, [address, isListed]);
 
   // After an answer the focus goes to the next open card, once.
   const [from, setFrom] = useState<string | null>(null);

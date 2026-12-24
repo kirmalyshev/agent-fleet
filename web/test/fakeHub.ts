@@ -69,6 +69,9 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   let version = 0;
   let isUnreachable = false;
   let isReplyLost = false;
+  let isRefusing = false;
+  /** While set, `/board` waits for it. */
+  let gate: Promise<void> | null = null;
   const posts: Record<string, unknown>[] = [];
   const delivered: {ask: string; answer: string}[] = [];
   const tasks: {press: string; text: string}[] = [];
@@ -97,9 +100,10 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     const json = (status: number, body: object, headers: Record<string, string> = {}) =>
       reply.writeHead(status, {'content-type': 'application/json', ...headers}).end(JSON.stringify(body));
     if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(read('../../src/board-next.html'));
-    if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
+    if (isRefusing || request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
     if (path.startsWith('/asks/')) return reply.writeHead(200, {'content-type': 'image/svg+xml'}).end(PICTURE);
     if (path === '/board') {
+      await gate;
       const etag = `"${version}"`;
       if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
       const board: Board & {worktree_of: object} = {...BOARD, state: whole({...BOARD.state, ...state}), inbox: items, findings: FINDINGS, given, worktree_of: {}, images: {first: ['the-two-pricing-pages-side-by-side.svg']}};
@@ -161,6 +165,18 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     given(edit: (now: NonNullable<Board['given']>) => void) {
       edit(given);
       version += 1;
+    },
+    /** `/board` waits until the returned call. */
+    holdBoard() {
+      let release = () => {};
+      gate = new Promise<void>(done => (release = done));
+      return () => {
+        gate = null;
+        release();
+      };
+    },
+    set refusing(value: boolean) {
+      isRefusing = value;
     },
     set replyLost(value: boolean) {
       isReplyLost = value;
