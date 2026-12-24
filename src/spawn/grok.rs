@@ -208,8 +208,9 @@ fn out_of_reach(program: &Path, tree: &Path, env: &BTreeMap<String, String>) -> 
         .filter_map(|k| env.get(*k).map(PathBuf::from));
     let temps = ["/tmp", "/var/tmp", "/private/var/folders"].map(PathBuf::from);
     for folder in written.chain(temps).chain([tree.to_path_buf()]) {
-        let real = folder.canonicalize().unwrap_or(folder);
-        if program.starts_with(&real) {
+        // As given and as resolved: on macOS `/tmp` is a link into `/private`.
+        let real = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        if program.starts_with(&folder) || program.starts_with(&real) {
             bail!(
                 "{} is under {}, which the agent writes: it could replace the guard. Run the \
                  host from an installed agent-fleet",
@@ -566,6 +567,7 @@ mod tests {
             tree.join("target/debug/agent-fleet").display().to_string(),
             "/tmp/build/agent-fleet".to_string(),
             "/h/.grok/bin/agent-fleet".to_string(),
+            t.path().join("link/agent-fleet").display().to_string(),
         ] {
             let e = at(&reached).unwrap_err().to_string();
             assert!(e.contains("replace the guard"), "{reached}: {e}");
