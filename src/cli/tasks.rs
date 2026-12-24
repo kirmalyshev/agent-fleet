@@ -834,6 +834,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         cmd: sub,
         task,
         question,
+        rule,
+        why,
         options,
         recommendation,
         context,
@@ -848,13 +850,17 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     };
     match sub {
         Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state_to_show().await?, now)),
-        Some(AskCmd::Withdraw { ask, reason }) => {
+        Some(AskCmd::Withdraw {
+            ask,
+            reason,
+            answer,
+        }) => {
             let id = ctx.ask_id(ask).await?;
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
-                    answer: None,
+                    answer: answer.clone(),
                     reason: reason.clone(),
                 }),
             );
@@ -863,6 +869,15 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         None => {
             let (Some(task), Some(question)) = (task, question) else {
                 bail!("raise an ask: agent-fleet ask <task> <question>");
+            };
+            let given = |s: &Option<String>| {
+                s.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            };
+            let (Some(rule), Some(why)) = (given(rule), given(why)) else {
+                bail!("{}", without_rule(std::env::args().skip(1)));
             };
             let length = question.chars().count();
             if length > hub::MAX_ASK_QUESTION {
@@ -918,8 +933,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let body = Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
-                rule: None,
-                why: None,
+                rule: Some(rule),
+                why: Some(why),
                 lead,
                 reference,
                 question: question.clone(),
@@ -958,6 +973,43 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The rules by which a question is the operator's, as `ask` names them when it gets none. A
+/// suggestion: any name is taken.
+const RULE_NAMES: [&str; 9] = [
+    "merge approval",
+    "deploy or shared environment",
+    "money",
+    "deleting or irreversible",
+    "sending or publishing outside",
+    "access or login",
+    "personal or customer data",
+    "product choice",
+    "fleet settings or guards",
+];
+
+/// What `ask` says when `--rule` or `--why` is missing (#1741): it raised nothing, and this is
+/// the command to run again. About the form only: no reason given is judged.
+fn without_rule(args: impl Iterator<Item = String>) -> String {
+    let plain = |a: &str| {
+        !a.is_empty()
+            && a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=#@,".contains(c))
+    };
+    let mut again = String::from("agent-fleet");
+    for a in args {
+        again.push(' ');
+        if plain(&a) {
+            again.push_str(&a);
+        } else {
+            again.push_str(&crate::rotate::sh_quote(&a));
+        }
+    }
+    format!(
+        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again} --rule \"<rule>\" --why \"<one sentence>\"\n\nRules: {}; or name your own.",
+        RULE_NAMES.join(", ")
+    )
 }
 
 /// `--context` with a command line for each `--run` under it (#1641). Every command line, one
@@ -1202,6 +1254,7 @@ mod tests {
             let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
             args.push(token.to_str().unwrap());
             args.extend(["--as", me, "--project", "r", "ask", "task:r/7", "q"]);
+            args.extend(["--rule", "money", "--why", "It costs money."]);
             args.extend(extra);
             Ctx {
                 cli: Cli::try_parse_from(args).unwrap(),

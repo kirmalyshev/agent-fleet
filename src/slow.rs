@@ -1269,8 +1269,8 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
                     note_options: vec![],
                     not_urgent: false,
-                    rule: None,
-                    why: None,
+                    rule: Some("only a person can clear it".into()),
+                    why: Some("The host sees work held up that no agent can free.".into()),
                     lead: None,
                     reference: None,
                     question,

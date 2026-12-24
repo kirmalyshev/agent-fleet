@@ -9,17 +9,36 @@ export type Ask = {
   context?: string | null;
   note_options?: string[];
   not_urgent?: boolean;
+  /** The rule by which this is the operator's decision, and why it applies (#1741). */
+  rule?: string | null;
+  why?: string | null;
   since: string;
 };
 /** An answer the hub holds until `until`; Undo withdraws it. */
-export type Pending = {answer: string; approve: boolean; held: string; until: string};
+export type Pending = {answer: string; approve: boolean; held: string; until: string; avoidable?: boolean | null};
 /** The agent running the work the question is about, and that work (#1252). */
 export type Lead = {agent: string; title?: string | null; url?: string | null; reference?: string | null};
-export type Answered = {answer: string; approve?: boolean; acked?: string | null; at?: string; hold?: {until: string} | null};
+export type Answered = {answer: string; approve?: boolean; avoidable?: boolean | null; acked?: string | null; at?: string; hold?: {until: string} | null};
 /** The asker is down with nobody in its place (#1415): `to` gets the answer, `finished` its task. */
 export type Gone = {to?: string | null; finished?: boolean};
 /** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
 export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null};
+
+/** The small line under a question: why the operator is the one asked (#1741). */
+export function whyYou({rule, why}: Ask): string {
+  const said = [rule, why].flatMap(s => s?.trim() || []);
+  if (!said.length) return 'Why you: not given';
+  return `Why you: ${said.map((s, i) => (i < said.length - 1 ? s.replace(/[.\s]+$/, '') : s)).join('. ')}`;
+}
+
+/** A host's escalation is no asker's question: it takes no tick (#1741). */
+export const takesTick = (ask: Ask) => !ask.by.startsWith('host:');
+
+/**
+ * The tick "the asker should have answered this" as the card shows it: what was set here, else
+ * what the answer being sent or in force says, else on.
+ */
+export const tickOf = (item: Item, set?: boolean) => set ?? item.pending?.avoidable ?? item.answer?.avoidable ?? true;
 
 /** The hub's Undo time, for an answer it sent without holding it. */
 const UNDO_MS = 5000;

@@ -663,25 +663,20 @@ impl Hub {
         &mut self,
         ask: &str,
         answer: &str,
-        approve: bool,
+        said: impl Into<Said>,
         replaces: Option<&str>,
     ) -> Result<Accepted, Reject> {
+        let said = said.into();
         let now = chrono::Utc::now();
         self.send_due(now);
-        match self.answerable(ask, answer, approve, replaces)? {
+        match self.answerable(ask, answer, said, replaces)? {
             Answerable::Duplicate(id) => Ok(Accepted {
                 id,
                 duplicate: true,
             }),
-            Answerable::New { open, prior } => {
-                let events = self.answer_events(
-                    ask,
-                    &open,
-                    prior.as_deref(),
-                    answer.trim(),
-                    (approve, None),
-                    now,
-                )?;
+            Answerable::New { open, prior, said } => {
+                let events =
+                    self.answer_events(ask, &open, prior.as_deref(), answer.trim(), said, now)?;
                 self.append_answer(events)
             }
         }
@@ -834,7 +829,7 @@ impl Hub {
         &self,
         ask: &str,
         answer: &str,
-        approve: bool,
+        said: Said,
         replaces: Option<&str>,
     ) -> Result<Answerable, Reject> {
         let (open, prior) = match self.state.asks.get(ask) {
@@ -859,9 +854,16 @@ impl Hub {
         if answer.is_empty() {
             return Err(Reject::BadRequest("the answer is empty".into()));
         }
+        // A host's escalation is no asker's question: it takes no tick (#1741).
+        let said = Said {
+            avoidable: said.avoidable.filter(|_| !open.by.starts_with("host:")),
+            ..said
+        };
         if let Some(a) = prior {
             let held = &a.answer;
-            if answer == *held && approve == a.approve {
+            // Another tick is another answer; a post that shows none repeats the one held.
+            let same_tick = said.avoidable.is_none_or(|t| a.avoidable == Some(t));
+            if answer == *held && said.approve == a.approve && same_tick {
                 return Ok(Answerable::Duplicate(a.msg.clone()));
             }
             // An implementer acts on the first answer (its lead may have answered it already, or
@@ -895,6 +897,7 @@ impl Hub {
         Ok(Answerable::New {
             open: Box::new(open.clone()),
             prior: prior.map(|a| a.answer.clone()),
+            said,
         })
     }
 
@@ -913,7 +916,7 @@ impl Hub {
         open: &crate::state::Ask,
         prior: Option<&str>,
         answer: &str,
-        (approve, avoidable): (bool, Option<bool>),
+        Said { approve, avoidable }: Said,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<event::Event>, Reject> {
         let tell = |to: &str, kind: &str, text: String| {
@@ -994,11 +997,12 @@ impl Hub {
         &mut self,
         ask: &str,
         answer: &str,
-        approve: bool,
+        said: impl Into<Said>,
         replaces: Option<&str>,
         press: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Held, Reject> {
+        let said = said.into();
         check_press(press)?;
         self.send_due(now);
         let known = match self.state.asks.get(ask) {
@@ -1012,7 +1016,7 @@ impl Hub {
                 duplicate: true,
             });
         }
-        let (open, prior) = match self.answerable(ask, answer, approve, replaces)? {
+        let (open, prior, said) = match self.answerable(ask, answer, said, replaces)? {
             // The answer in force already says this: there is nothing to hold or to undo.
             Answerable::Duplicate(_) => {
                 return Ok(Held {
@@ -1020,20 +1024,20 @@ impl Hub {
                     duplicate: true,
                 });
             }
-            Answerable::New { open, prior } => (open, prior),
+            Answerable::New { open, prior, said } => (open, prior, said),
         };
         let answer = answer.trim();
         // What the deadline will write is checked now, while the operator can still be told.
-        self.answer_events(ask, &open, prior.as_deref(), answer, (approve, None), now)?;
+        self.answer_events(ask, &open, prior.as_deref(), answer, said, now)?;
         let until = now + HOLD;
         let e = checked(
             board_event(
                 &open,
                 now,
                 Known::AnswerHeld(event::AnswerHeld {
-                    avoidable: None,
+                    avoidable: said.avoidable,
                     answer: answer.into(),
-                    approve,
+                    approve: said.approve,
                     replaces: prior,
                     press: press.into(),
                     until,
@@ -1113,13 +1117,15 @@ impl Hub {
         for (ask, p) in due {
             let prior = p.prior.as_ref().map(|a| a.answer.as_str());
             let sent = self
-                // The held tick goes on as it was held (#1741); no press of this hub holds one.
                 .answer_events(
                     &ask,
                     &p.ask,
                     prior,
                     &p.answer,
-                    (p.approve, p.avoidable),
+                    Said {
+                        approve: p.approve,
+                        avoidable: p.avoidable,
+                    },
                     now,
                 )
                 .and_then(|events| self.append_answer(events));
@@ -1228,6 +1234,24 @@ pub struct Held {
     duplicate: bool,
 }
 
+/// What the operator says with an answer's words: an approval, and the tick (#1741).
+#[derive(Debug, Clone, Copy)]
+pub struct Said {
+    pub approve: bool,
+    /// "The asker should have answered this"; `None`: no tick was shown.
+    pub avoidable: Option<bool>,
+}
+
+/// An answer with no tick shown.
+impl From<bool> for Said {
+    fn from(approve: bool) -> Self {
+        Self {
+            approve,
+            avoidable: None,
+        }
+    }
+}
+
 /// What an answer the operator may give would do.
 enum Answerable {
     /// The answer in force says the same: the id of its tell.
@@ -1236,6 +1260,8 @@ enum Answerable {
         open: Box<crate::state::Ask>,
         /// The answer it replaces.
         prior: Option<String>,
+        /// As it is to be written.
+        said: Said,
     },
 }
 
@@ -2490,6 +2516,10 @@ struct AnswerBody {
     answer: String,
     #[serde(default)]
     approve: bool,
+    /// The tick "the asker should have answered this" (#1741), as the card showed it; absent
+    /// from a page or a command that shows none.
+    #[serde(default)]
+    avoidable: Option<bool>,
     /// The answer the card held, on a re-answer; a re-answer naming anything else is refused.
     #[serde(default)]
     replaces: Option<String>,
@@ -2546,10 +2576,14 @@ async fn post_answer(
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
     let replaces = b.replaces.as_deref();
+    let said = Said {
+        approve: b.approve,
+        avoidable: b.avoidable,
+    };
     let done = operator_only(&scope).and_then(|()| {
         if b.hold {
             let press = b.press.as_deref().unwrap_or("");
-            let h = hub.hold(&b.ask, &b.answer, b.approve, replaces, press, now)?;
+            let h = hub.hold(&b.ask, &b.answer, said, replaces, press, now)?;
             Ok(json!({
                 "held": h.hold.as_ref().map(|x| &x.held),
                 "until": h.hold.as_ref().map(|x| x.until),
@@ -2557,7 +2591,7 @@ async fn post_answer(
                 "now": now,
             }))
         } else {
-            let a = hub.answer(&b.ask, &b.answer, b.approve, replaces)?;
+            let a = hub.answer(&b.ask, &b.answer, said, replaces)?;
             Ok(json!({ "id": a.id, "duplicate": a.duplicate, "now": now }))
         }
     });
@@ -6418,6 +6452,48 @@ console.log("ok");
             h.state.asks[&ask].answered().unwrap().avoidable,
             Some(false)
         );
+    }
+
+    /// #1741: an equal answer with another tick is a change, and one with no tick shown repeats
+    /// the answer held.
+    #[test]
+    fn another_tick_is_another_answer() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let tick = |avoidable: Option<bool>| Said {
+            approve: false,
+            avoidable,
+        };
+        let kept = |h: &Hub| h.state.asks[&ask].answered().unwrap().avoidable;
+        h.answer(&ask, "b", tick(Some(true)), None).unwrap();
+        assert_eq!(kept(&h), Some(true));
+        assert!(h.answer(&ask, "b", false, Some("b")).unwrap().duplicate);
+        let same = h.answer(&ask, "b", tick(Some(true)), Some("b")).unwrap();
+        assert!(same.duplicate);
+        let flipped = h.answer(&ask, "b", tick(Some(false)), Some("b")).unwrap();
+        assert!(!flipped.duplicate);
+        assert_eq!(kept(&h), Some(false));
+    }
+
+    /// #1741: a host's escalation is no asker's question: a tick sent with it is not written.
+    #[test]
+    fn a_hosts_escalation_takes_no_tick() {
+        let mut h = hub();
+        // Makes `who` the root, so the escalation is in the Inbox like any.
+        let other = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
+        let mut open = h.state.asks[&other].open().unwrap().clone();
+        open.by = "host:h".into();
+        let id = ulid::Ulid::new().to_string();
+        h.state.asks.insert(id.clone(), AskState::Open(open));
+        let said = Said {
+            approve: false,
+            avoidable: Some(true),
+        };
+        let answerable = h.answerable(&id, "done", said, None).unwrap();
+        let Answerable::New { said, .. } = answerable else {
+            panic!("a new answer");
+        };
+        assert_eq!(said.avoidable, None);
     }
 
     #[test]

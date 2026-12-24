@@ -5,7 +5,7 @@ import {after, before, suite, test} from 'node:test';
 import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
-import {fakeHub} from './fakeHub.ts';
+import {arrived, fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
 before(async () => {
@@ -726,6 +726,46 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           // A second repository: each number says which.
           hub.change(() => void (hub.item('first')!.ask.context += '\nThe other side is acme/data#7.'));
           await soon(page, link('acme/storefront-and-checkout#102').waitFor());
+        },
+        {width},
+      ));
+  }
+});
+
+suite('the tick', {concurrency: availableParallelism()}, () => {
+  const TICK = 'The asker should have answered this without me';
+  for (const width of [1440, 390]) {
+    test(`is on, goes with the answer as it stands, and a host has none, at ${width} px (#1741)`, () =>
+      open(
+        async (page, hub) => {
+          hub.change(items => {
+            items[0].ask.rule = 'product choice';
+            items[0].ask.why = 'It changes what visitors see.';
+            items[2].ask.by = 'host:studio';
+          });
+          const show = async (id: string) => {
+            if (width < 600) await page.goto(`${hub.url}#inbox/${id}`);
+          };
+          const press = async (id: string, name: string) => {
+            await settle(page);
+            const before = hub.posts.length;
+            await page.getByRole('button', {name: new RegExp(name)}).first().click();
+            await arrived(hub.posts, before + 1);
+          };
+          await show('first');
+          await page.getByText('Why you: product choice. It changes what visitors see.').waitFor({timeout: 10_000});
+          await press('first', 'Yearly first');
+          await show('second');
+          const tick = width < 600 ? page.getByRole('checkbox', {name: TICK}) : card(page, 'second').getByRole('checkbox', {name: TICK});
+          assert.ok(await tick.isChecked());
+          await tick.uncheck();
+          await press('second', 'Keep them');
+          await show('third');
+          await page.getByText('Why you: not given').first().waitFor();
+          if (width < 600) assert.equal(await page.getByRole('checkbox', {name: TICK}).count(), 0);
+          else assert.equal(await card(page, 'third').getByRole('checkbox').count(), 0);
+          await press('third', 'Publish');
+          assert.deepEqual(hub.posts.map(p => p.avoidable), [true, false, undefined]);
         },
         {width},
       ));

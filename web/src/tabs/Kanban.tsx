@@ -18,7 +18,7 @@ import {PlainWords} from '../PlainWords.tsx';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth} from './Inbox.tsx';
+import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth, Tick, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
 
@@ -154,6 +154,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
               {item && !item.answer && !going && (
                 <>
                   {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
+                  {(kept.note !== undefined || !!item.ask.options?.length) && <Tick item={item} kept={kept} />}
                   {kept.note === undefined ? (
                     <>
                       {!item.ask.options?.length && <Small>No options: write your answer in the Inbox.</Small>}
@@ -165,6 +166,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
                   )}
                 </>
               )}
+              <WhyYou ask={ask} />
               {item && <Link href={`#inbox/${encodeURIComponent(id)}`}>Open in the Inbox</Link>}
             </VStack>
           )}

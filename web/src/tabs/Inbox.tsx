@@ -4,6 +4,7 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {AspectRatio} from '@astryxdesign/core/AspectRatio';
 import {Card} from '@astryxdesign/core/Card';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Code} from '@astryxdesign/core/CodeBlock';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
@@ -26,7 +27,7 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, splitCommands, urlsIn, webUrl,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, splitCommands, takesTick, tickOf, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
@@ -378,6 +379,27 @@ function Reply({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}
   );
 }
 
+/** Why the operator is asked, as a footnote (#1741). */
+export function WhyYou({ask}: {ask: Item['ask']}) {
+  return (
+    <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
+      {whyYou(ask)}
+    </Text>
+  );
+}
+
+/** The tick saved with the answer (#1741): on until the operator takes it off. */
+export function Tick({item, kept}: {item: Item; kept: Kept}) {
+  if (!takesTick(item.ask)) return null;
+  return (
+    <CheckboxInput
+      label="The asker should have answered this without me"
+      value={tickOf(item, kept.avoidable)}
+      onChange={avoidable => setCard(item.id, {avoidable})}
+    />
+  );
+}
+
 /** The time left to Undo, by the hub's clock. It shows the deadline; the hub acts on it. */
 function TimeLeft({until, skew}: {until: string; skew: number}) {
   const [now, setNow] = useState(Date.now);
@@ -545,6 +567,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
               <Button label="Keep it" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
             </HStack>
           )}
+          {!isPhone && <Tick item={item} kept={kept} />}
           {isPhone ? (
             <AnswerCard item={item} kept={kept} actions={actions} />
           ) : kept.note === undefined ? (
@@ -556,6 +579,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
             <NoteBox item={item} kept={kept} actions={actions} />
           )}
           {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
+          <WhyYou ask={ask} />
         </VStack>
       </Card>
     </ManyRepos>
@@ -582,8 +606,9 @@ export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; ac
 /** What a press does, in the Inbox and on a Kanban card. `onPressed` runs once the card folds. */
 export function useActions(onPressed?: (ask: string) => void): Actions {
   // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
-  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId()) => {
-    if (!answers.press({ask: item.id, press: id, answer, approve, replaces})) return;
+  const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId(),
+    avoidable = takesTick(item.ask) ? tickOf(item, cardOf(item.id).avoidable) : undefined) => {
+    if (!answers.press({ask: item.id, press: id, answer, approve, replaces, avoidable})) return;
     // The card folds and what is below moves under the pointer: the second click of a double one must not answer it.
     movedAt = Date.now();
     setCard(item.id, {isConfirming: false, isChanging: false, note: undefined});
@@ -616,7 +641,7 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
     },
     retry(item) {
       const failed = answers.get()[item.id];
-      if (failed) press(item, failed.answer, failed.approve, failed.replaces, failed.press);
+      if (failed) press(item, failed.answer, failed.approve, failed.replaces, failed.press, failed.avoidable);
     },
   };
 }
