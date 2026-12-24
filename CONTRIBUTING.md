@@ -164,6 +164,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/devin.rs` | Devin's leftovers: the sessions a retire deletes and the old installed versions the sweep removes. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
+| `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). |
 | `src/quota.rs` | Each agent program's usage quota and `hook statusline`. |
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |

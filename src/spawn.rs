@@ -3881,6 +3881,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act,
+            scratch: None,
         }
     }
 

@@ -263,6 +263,17 @@ fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
     }
 }
 
+/// `State::scratch_names` in the view as it is now, for the hold (#1627). A spawn this host
+/// runs is in its view before it takes a scratch dir.
+fn scratch_names(host: &crate::host::Host, agent: &str) -> Result<Vec<String>, String> {
+    let view = host.view().map_err(|e| format!("{e:#}"))?;
+    Ok(view
+        .state
+        .scratch_names(agent)
+        .map(str::to_string)
+        .collect())
+}
+
 /// `open_pr_keeps` for the retire `id`, when an idle rule asked for it.
 fn kept_by_pr(
     state: &crate::state::State,
@@ -585,6 +596,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 match unrecorded(state, &req.request.agent, &host.cfg.host) {
                     Ok(Some(u)) => {
                         let recheck = || before_close(host, &id);
+                        let names = |a: &str| scratch_names(host, a);
                         let args = PathArgs {
                             state,
                             wt: u.tree.as_deref().unwrap_or_default(),
@@ -601,6 +613,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                                 &args,
                                 Some(&host.cfg.mux),
                                 Some(&recheck),
+                                Some(&names),
                             )
                             .await,
                             req.project.clone(),
@@ -644,8 +657,10 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .as_deref()
                     .and_then(|d| d.parse::<Decide>().ok());
                 let recheck = || before_close(host, &id);
+                let names = |a: &str| scratch_names(host, a);
                 let here = Here {
                     recheck: Some(&recheck),
+                    names: Some(&names),
                     state,
                     sp,
                     host: &host.cfg.host,
@@ -1337,6 +1352,7 @@ mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = crate::host::Host::new(
             cfg,

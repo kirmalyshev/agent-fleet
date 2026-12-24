@@ -4,7 +4,7 @@ import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
 import {chromium, type Browser, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
-import {fakeHub} from './fakeHub.ts';
+import {arrived, fakeHub} from './fakeHub.ts';
 import {fleet} from './kanbanFleet.ts';
 
 let browser: Browser;
@@ -144,6 +144,7 @@ suite('the Kanban tab', {concurrency: availableParallelism()}, () => {
       await page.getByRole('button', {name: /Yearly first/}).click();
       await next.click();
       await polled(page);
+      await arrived(hub.posts, 1);
       assert.equal(hub.posts.length, 1);
     }));
 

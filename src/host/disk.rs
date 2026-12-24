@@ -568,6 +568,20 @@ impl Host {
         named: &BTreeMap<String, Option<String>>,
         state: &crate::state::State,
     ) {
+        // A scratch host sweeps nothing (#1559): an asked sweep is answered with why.
+        if self.cfg.scratch.is_some() {
+            let asked = crate::sweep::asked_of(state, &self.cfg.host, Utc::now(), &sw.sent);
+            for id in asked {
+                let body = Known::SweepResult(crate::event::SweepResult {
+                    host: self.cfg.host.clone(),
+                    report: "scratch host: nothing swept".into(),
+                });
+                if self.publish(self.presence(body).re(&id)).await {
+                    sw.sent.insert(id);
+                }
+            }
+            return;
+        }
         if let Some(res) = sw.job.take_finished().await {
             match res {
                 Ok(mut done) => {
@@ -2033,6 +2047,35 @@ mod tests {
             sw.told.contains("sweep.kept /t/a in_use_by_pid"),
             "remembered across a restart"
         );
+    }
+
+    #[tokio::test]
+    async fn a_scratch_host_sweeps_nothing_and_answers_an_ask_with_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::spawn::tests::host_cfg(dir.path(), "/nonexistent".into(), false);
+        cfg.scratch = Some("/tmp".into());
+        let spool = dir.path().join("spool.jsonl");
+        let client = crate::client::Client::new("http://127.0.0.1:1", "t".into(), spool);
+        let replica = crate::store::Store::open(&cfg.replica).unwrap();
+        let host = Arc::new(Host::new(cfg, client, replica));
+        let mut sw = Sweeps::load(dir.path());
+        let mut state = crate::state::State::default();
+        state.disk_sweeps.insert(
+            "ask-1".into(),
+            crate::state::DiskSweep {
+                by: "agent:h/s/a".into(),
+                since: Utc::now(),
+                host: Some("h".into()),
+                results: BTreeMap::new(),
+            },
+        );
+        for _ in 0..2 {
+            host.sweep_once(&mut sw, &BTreeMap::new(), &[], &BTreeMap::new(), &state)
+                .await;
+            assert!(!sw.job.running(), "not even when asked");
+        }
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert_eq!(spool.matches("scratch host: nothing swept").count(), 1);
     }
 
     #[tokio::test]

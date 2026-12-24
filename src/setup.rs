@@ -2367,7 +2367,21 @@ digest_sec = 0
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         }
+    }
+
+    #[test]
+    fn a_scratch_host_connects_only_checkouts_that_are_disposable() {
+        let cfg = tempfile::tempdir().unwrap();
+        let own = cfg.path().to_str().unwrap();
+        let mut host = host_cfg(cfg.path(), &[("o/own", own), ("o/live", "/")]);
+        assert_eq!(host.checkouts_now().unwrap().len(), 2);
+        host.scratch = Some("/tmp".into());
+        assert_eq!(
+            host.checkouts_now().unwrap(),
+            BTreeMap::from([("o/own".into(), cfg.path().to_path_buf())])
+        );
     }
 
     #[test]

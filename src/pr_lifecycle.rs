@@ -381,11 +381,13 @@ pub enum PrEvent {
         /// `State::gone_reviewers`).
         gone: Vec<String>,
     },
+    /// `new` carries on `old`'s work: its handoff's replacement or, once `old` is gone, the
+    /// agent its task was given to that told READY (#1586).
     ImplementerReplaced {
         old: String,
         new: String,
-        profile: String,
-        repo: String,
+        profile: Option<String>,
+        repo: Option<String>,
         lead: Option<String>,
         /// The writers of the PR's posted reviews that are not up (#1386,
         /// `State::gone_reviewers`).
@@ -1124,8 +1126,8 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                     && ready.worker == *old
                 {
                     ready.worker = new.clone();
-                    ready.profile = Some(profile.clone());
-                    ready.repo = Some(repo.clone());
+                    ready.profile = profile.clone();
+                    ready.repo = repo.clone();
                     ready.lead = lead.clone();
                 }
                 match &mut open.review {
@@ -1147,10 +1149,10 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 {
                     let mut evidence = evidence;
                     if evidence.profile.is_none() {
-                        evidence.profile = Some(profile.clone());
+                        evidence.profile = profile.clone();
                     }
                     if evidence.repo.is_none() {
-                        evidence.repo = Some(repo.clone());
+                        evidence.repo = repo.clone();
                     }
                     if evidence.lead.is_none() {
                         evidence.lead = lead.clone();
@@ -2841,8 +2843,8 @@ mod tests {
             &PrEvent::ImplementerReplaced {
                 old: worker.into(),
                 new: reviewer.into(),
-                profile: "devin".into(),
-                repo: "o/r".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
                 lead: Some("agent:h/s/lead".into()),
                 gone: Vec::new(),
             },
@@ -2874,8 +2876,8 @@ mod tests {
             &PrEvent::ImplementerReplaced {
                 old: old.into(),
                 new: worker.into(),
-                profile: "devin".into(),
-                repo: "o/r".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
                 lead: Some("agent:h/s/lead".into()),
                 gone: Vec::new(),
             },
@@ -2925,8 +2927,8 @@ mod tests {
             &PrEvent::ImplementerReplaced {
                 old: old.into(),
                 new: worker.into(),
-                profile: "devin".into(),
-                repo: "o/r".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
                 lead: Some("agent:h/s/lead".into()),
                 gone: Vec::new(),
             },
@@ -3433,8 +3435,8 @@ mod tests {
             &PrEvent::ImplementerReplaced {
                 old: "agent:h/s/dv".into(),
                 new: "agent:h/s/dv-2".into(),
-                profile: "codex".into(),
-                repo: "o/other".into(),
+                profile: Some("codex".into()),
+                repo: Some("o/other".into()),
                 lead: Some("agent:h/s/new-lead".into()),
                 gone: Vec::new(),
             },

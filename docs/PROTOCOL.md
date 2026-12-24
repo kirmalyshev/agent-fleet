@@ -515,6 +515,17 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   replaced. A replacement's `READY` that folded before the successful handoff is kept as durable
   evidence and replayed through the same transition when the handoff lands, with the handoff's
   profile, repository and lead filling what the early fold could not yet know.
+- **A READY takes a gone implementer's PR over (#1586).** Without a handoff, the implementer binding
+  moves from O to N when N tells `READY` on the PR and all of this holds: N owns a task that O owned
+  directly before it, a release in between or not (`Task.before`); a person, a lead or the root gave
+  it to N, by its own `task.assigned` or by asking for the spawn the host's assignment answers (a
+  task N took itself is no proof); N wrote the READY after that assignment; O was gone when N wrote
+  it, retired or down for 10 minutes (`GONE_AFTER`); and N may be an implementer of the PR (no lead,
+  not its reviewer). Every time is the events' own, never a clock's, and the evidence may fold in any
+  order. The move is the handoff's: O stays an implementer of the same work, so its later `READY`
+  moves nothing and neither O nor N may approve. An O the log forgot (a day after its down) counts as
+  gone for a READY of that day; one the log never saw up does not. No event ties a task to a PR: an N
+  that was given one of O's tasks can take another of O's PRs by naming it in its own READY.
 - **One implementer, one PR (#457), the lead's call.** `task.assigned` to an `implementer` that
   already sent a `READY` in its current incarnation (`State.delivered`, cleared on its
   `agent.down`; a handoff's replacement inherits its predecessor's when it comes up, as it
@@ -849,6 +860,11 @@ GitHub, in full or by its first 7 or more digits; the refusal gives the head. Th
 text's last full sha, so `tell` adds the head at the end when the text names it short or names another
 commit after it (#1316). When `gh` cannot read the head, a text with a full sha goes out and one without
 is refused. `--force` lifts none of these.
+
+A worker's `READY` that does not move the PR, because another agent is its implementer, is sent all
+the same and exits 0; `tell` says so on stderr, with each proof that is missing for it to take the PR
+over and what brings it (#1586). A lead, the root, the PR's reviewer and the implementer itself get no
+such note, nor does anyone while the hub does not answer: the replica may lag.
 
 The host starts a review only at a commit the PR holds, read from GitHub just before the spawn or the
 handoff. At any other sha it starts none and tells the worker (its lead when the worker is not up)
@@ -1189,10 +1205,12 @@ reported in the last week runs the hub's own commit (`host.health.commit`).
 The agent's host moves its own record of the pane, its saved session, its incarnation counters
 and the tells it is ringing to the new id in place, then renames the herdr pane (on Orca the
 terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the pane id kept). On
-herdr its own workspace follows (#795): a workspace with only this pane, still labelled with the old
-name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
-keeping that suffix; a shared or hand-relabelled workspace keeps its label,
-and a missing one is skipped. A herdr rename, of the pane or of that workspace, that fails is tried
+herdr its own workspace follows (#795): a workspace with no other agent in it, still labelled with the
+old name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
+keeping that suffix. A pane at a shell does not make it shared (#1503). A shared or hand-relabelled
+workspace keeps its label, and a missing one is skipped. `agent-fleet rename` says when a label stays
+and why, read from herdr just before the write; from another host, or outside herdr, it gives the
+rule instead, as it cannot read that workspace. A herdr rename, of the pane or of that workspace, that fails is tried
 again 5 minutes later. A re-listing of a pane the hub holds under the new id
 keeps it (and its counters), even while herdr still says the old name. An inventory that read the
 hub before a rename does not take the old id down while the pane holds its session under the new
@@ -3238,13 +3256,15 @@ which closes the pane, removes it too; and when its spawn fails.
 A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
 `.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
 disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The hold is
-renamed into place; when it cannot be written the retire refuses before any pane closes (#1482).
-An empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty
-hold only once every tree the agent's spawns name is gone. The retire
-that removes the tree stops what runs from the dir (#1440), then removes it; until then those
-processes are left with it; a new spawn under the name removes the hold first, so an
-older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
-the dir of an agent gone for good. Best effort — a pane that
+renamed into place; when it cannot be written the retire refuses before any pane closes (#1482). An
+empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty hold
+only once every tree the agent's spawns name is gone. The retire that removes the tree stops what runs
+from the dir (#1440), then removes it; until then those processes are left with it; a new spawn under
+the name removes the hold first, so an older retire no longer touches it. A renamed agent's dir keeps
+the name of its spawn (#711), so the hold, this removal and the floor's pass each look at the agent's
+name and at the free names it was renamed from, while the alias lasts (#1627). The host reads those
+names again directly before the hold, and refuses the retire when it cannot. Once the tree is gone by
+another way, the floor's pass takes the dir of an agent gone for good. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
 host, in a worktree with a `Cargo.toml`, when no config cargo reads sets `split-debuginfo` (the
 worktree's `Cargo.toml`, each `.cargo/config(.toml)` from the worktree up to `/`, and
@@ -3606,6 +3626,33 @@ hub's state cannot report itself: run `doctor` by the installed binary's full pa
 the CLI writes it as `host:<this machine>`, but that is a schema rule, **not access control**:
 the hub has one shared token and an actor names itself, so anyone holding the token can still
 write it, as any other event. Treat the token as the right to restart the fleet.
+
+### Scratch hosts
+
+A **scratch host** is an `agent-fleet host` whose data dir is disposable (#1559): canonical,
+it lies inside `/tmp`, `/var/tmp`, `/var/folders` or the fleet's per-agent scratch base (of the
+process's `HOME` or of the user's own). `$TMPDIR` is not read, and a path that does not resolve
+is not disposable. No flag declares it. A data dir inside a worktree is not detected. This is
+not the rule `kill` uses for a test daemon, which asks whose a process is (#1589): there a
+bare temp root does not count and a worktree does.
+
+It says so in one line at start, and then:
+
+- **Multiplexer.** It does not start on one it was not given: herdr only with `--herdr-socket`
+  (not `HERDR_SOCKET_PATH`), tmux only with a `TMUX_TMPDIR` that is a disposable directory of
+  its own, T3Code only with a disposable config dir, Orca never.
+- **Repositories.** It connects only checkouts that are disposable too, so spawn, retire,
+  merge, review, chores and tree locks reach no other.
+- **Does not run:** the disk sweep (timed, on low disk, or asked: `sweep` is answered
+  `scratch host: nothing swept`), with its low-disk pass, `[sweep] clean` and stopping of
+  leaked processes; self-update (`update` is answered as failed); the stopping of orphans and
+  of what a retired agent left; the release of a dead `[[locks]]` holder; quota probes;
+  coordinator rotation; the close of orphan PRs.
+- **Agents' scratch folders** are inside its data dir, so a spawn or retire reaches no live
+  agent's folder.
+
+Its other loops write to its own hub and data dir or act on its own panes. A spawn in one of
+its repositories also writes what the agent program keeps in `HOME` (folder trust).
 
 **Automatic trigger.** Every 5 minutes a host fetches `origin/main` of its clone. When the commit
 its binary was built from is an ancestor of `origin/main`, not equal to it, and the difference

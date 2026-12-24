@@ -4,6 +4,7 @@ import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
 import {BOARD} from './fixture.ts';
 import {fakeHub} from './harness.ts';
+import {arrived} from './fakeHub.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes: [seat]} : undefined));
@@ -127,13 +128,17 @@ test('the key row sends what typed keys send, is 44 px high, and leaves the focu
       {type: 'text', text: '\t'},
       ...['up', 'down', 'left', 'right'].map(key => ({type: 'key', key})),
     ];
+    await arrived(pane.said, sent.length);
     assert.deepEqual(pane.said, sent);
     // The keyboard's own say the same, after a Fit too: the reset there takes no mode herdr had sent.
     await page.getByRole('button', {name: 'Fit to this screen'}).tap();
     await shows(page, count => count > 30);
     await page.locator('[data-pane]').tap();
+    // The Fit's own message too, or it lands in the emptied list.
+    await arrived(pane.said, sent.length + 1);
     pane.said.length = 0;
     for (const key of ['Escape', 'Control+c', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) await page.keyboard.press(key);
+    await arrived(pane.said, sent.length);
     assert.deepEqual(pane.said, sent);
     // The input line, the pane's last row, and the keys under it are on the screen.
     assert.ok((await rows(page).last().boundingBox())!.y < 844);

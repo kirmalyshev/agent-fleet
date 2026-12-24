@@ -1246,7 +1246,28 @@ fn overload(m: &crate::event::MachineStats, per_core: f64) -> Option<String> {
     })
 }
 
+/// A scratch host's answer to each request: it neither pulls nor builds (#1559).
+async fn refuse_updates<I: Io>(io: &I, me: &str, running: Option<&str>) {
+    for p in io.pending().unwrap_or_default() {
+        let result = UpdateResult {
+            host: me.to_string(),
+            outcome: UpdateOutcome::Failed {
+                running: running.map(String::from),
+                error: "a scratch host does not self-update".into(),
+            },
+        };
+        io.publish(&p.id, result).await;
+    }
+}
+
 pub async fn update_loop(host: Arc<Host>) {
+    if host.cfg.scratch.is_some() {
+        let (me, io) = (host.cfg.host.clone(), HostIo(host));
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            refuse_updates(&io, &me, COMMIT).await;
+        }
+    }
     let exe = this_exe();
     match &exe {
         Ok(exe) => {
@@ -2857,6 +2878,15 @@ chmod +x "$root/bin/agent-fleet"
             .await;
             assert_eq!((ran, got.is_ok()), (runs, runs == 2), "{why}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_scratch_host_answers_an_update_request_without_updating() {
+        let io = Fake::default();
+        *io.requests.borrow_mut() = pendings(&["r1"]);
+        refuse_updates(&io, "h", Some("abc")).await;
+        assert_eq!(*io.log.borrow(), ["publish r1 ok=false"]);
+        assert_eq!(io.results.borrow()[0].commit(), Some("abc"));
     }
 
     #[tokio::test]

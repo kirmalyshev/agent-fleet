@@ -68,6 +68,8 @@ pub struct Config {
     /// `host --stuck-act`: let the host act on a stuck cause itself — keystrokes and
     /// handoffs. Off (the default) it only classifies, records `agent.stuck`, and tells.
     pub stuck_act: bool,
+    /// The disposable root the data dir is in: this is a scratch host (`scratch_host`).
+    pub scratch: Option<PathBuf>,
 }
 
 impl Config {
@@ -80,6 +82,10 @@ impl Config {
             None => BTreeMap::new(),
         };
         all.extend(self.checkouts.clone());
+        // A scratch host writes in no checkout that outlives it (#1559).
+        if self.scratch.is_some() {
+            all.retain(|_, d| crate::scratch_host::disposable(d).is_some());
+        }
         Ok(all)
     }
 
@@ -1219,8 +1225,10 @@ impl Host {
                     }
                 }
                 _ = qt.tick() => {
-                    self.quota_once(&mut quotas).await;
-                    self.rotate_once(&mut rotate_cfg_warned).await;
+                    if self.cfg.scratch.is_none() {
+                        self.quota_once(&mut quotas).await;
+                        self.rotate_once(&mut rotate_cfg_warned).await;
+                    }
                 }
             }
         }
@@ -1531,8 +1539,11 @@ impl Host {
                 .await;
             }
         }
-        self.reap_orphans(state, &procs, &proved, now).await;
-        self.stop_scratch_left(view.clone(), &procs).await;
+        // A scratch host knows too little of this machine to stop anything it did not start.
+        if self.cfg.scratch.is_none() {
+            self.reap_orphans(state, &procs, &proved, now).await;
+            self.stop_scratch_left(view.clone(), &procs).await;
+        }
         self.publish_services(serviced, &procs, state).await;
         self.clear_ended(state, &procs, read_at).await;
         // #262: a pane herdr could not list is missing from `hog_owned`, so its own build would
@@ -2525,7 +2536,7 @@ impl Host {
         loop {
             tick.tick().await;
             for (name, dir) in &self.cfg.locks {
-                if scan::release_dead(dir) {
+                if self.cfg.scratch.is_none() && scan::release_dead(dir) {
                     eprintln!("agent-fleet host: lock {name}: holder and owner dead, released");
                 }
                 let now = scan::read_lock(dir);
@@ -3699,8 +3710,8 @@ pub(crate) mod tests {
         pub(super) keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
         pub(super) refuse_rename: Mutex<bool>,
-        /// `workspace.get`: id -> (label, pane count); absent answers `workspace_not_found`.
-        pub(super) workspaces: Mutex<HashMap<String, (String, u64)>>,
+        /// `workspace.get`: id -> label; absent answers `workspace_not_found`.
+        pub(super) workspaces: Mutex<HashMap<String, String>>,
         /// The `(workspace_id, label)` of each `workspace.rename`.
         pub(super) ws_renames: Mutex<Vec<(String, String)>>,
         /// What `agent.list` lists.
@@ -3857,9 +3868,9 @@ pub(crate) mod tests {
                             let id = req["params"]["workspace_id"].as_str().unwrap_or("");
                             let got = fake.workspaces.lock().unwrap().get(id).cloned();
                             let answer = match got {
-                                Some((label, panes)) => reply(json!({
+                                Some(label) => reply(json!({
                                     "type": "workspace_info",
-                                    "workspace": { "workspace_id": id, "label": label, "pane_count": panes }
+                                    "workspace": { "workspace_id": id, "label": label }
                                 })),
                                 None => format!(
                                     "{}\n",
@@ -3873,7 +3884,7 @@ pub(crate) mod tests {
                             let id = p["workspace_id"].as_str().unwrap().to_string();
                             let label = p["label"].as_str().unwrap().to_string();
                             if let Some(w) = fake.workspaces.lock().unwrap().get_mut(&id) {
-                                w.0 = label.clone();
+                                *w = label.clone();
                             }
                             fake.ws_renames.lock().unwrap().push((id, label));
                             wr.write_all(reply(json!({ "type": "workspace_info" })).as_bytes())
@@ -3936,9 +3947,7 @@ pub(crate) mod tests {
                                 .lock()
                                 .unwrap()
                                 .iter()
-                                .map(|(id, (label, _))| {
-                                    json!({ "workspace_id": id, "label": label })
-                                })
+                                .map(|(id, label)| json!({ "workspace_id": id, "label": label }))
                                 .collect();
                             wr.write_all(
                                 reply(json!({ "type": "workspace_list", "workspaces": all }))
@@ -4083,6 +4092,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let client = Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl"));
         let host = Arc::new(Host::new(
@@ -4905,6 +4915,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let client = Client::new(&base, "t".into(), spool.clone());
         let host = Host::new(cfg, client, Store::open(&replica).unwrap());
@@ -4972,6 +4983,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = Host::new(
             cfg,
@@ -5030,6 +5042,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = Host::new(
             cfg,
@@ -5150,6 +5163,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let replica = Store::open(&cfg.replica).unwrap();
         let host = Host::new(cfg, client, replica);
@@ -5207,6 +5221,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let replica = Store::open(&cfg.replica).unwrap();
         replica
@@ -5253,6 +5268,7 @@ pub(crate) mod tests {
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let client = Client::new(&base, "t".into(), dir.path().join("spool.jsonl"));
         let replica = Store::open(&cfg.replica).unwrap();
