@@ -423,8 +423,9 @@ const GROK_HARMLESS: &[&str] = &[
     "exit_plan_mode",
 ];
 
-pub(crate) const GROK_PROTECTED: &str = "agent-fleet: a file tool may not change what guards this \
-agent: anything under a `.grok` folder, Claude's `settings*.json`, or a whole folder.";
+pub(crate) const GROK_PROTECTED: &str = "agent-fleet: this could change what guards this agent: \
+a file tool may not write under a `.grok` folder, to Claude's `settings*.json` or over a whole \
+folder, and a shell line may not name `.grok` or those settings.";
 
 /// Grok's `PreToolUse` payload (`toolName`, `toolInput`) in the shape the guards read. `Err` is
 /// the refusal: a call this cannot read, a command or input Grok cut short included, and a file
@@ -462,6 +463,12 @@ pub(crate) fn from_grok(stdin: &str, grok_home: Option<&Path>) -> Result<String,
     let command = v["toolInput"]["command"]
         .as_str()
         .ok_or(GROK_UNKNOWN_CALL)?;
+    // A text match: a glob or a built-up name gets past it, and the sandbox does not hold a
+    // rename of `.grok` or a new file in it.
+    let said = command.to_ascii_lowercase();
+    if said.contains(".grok") || (said.contains(".claude") && said.contains("settings")) {
+        return Err(GROK_PROTECTED);
+    }
     Ok(serde_json::json!({
         "tool_name": "Bash",
         "tool_input": { "command": command },
@@ -1638,6 +1645,15 @@ mod tests {
             assert!(read(&bad.to_string()).is_err(), "{bad}");
         }
         assert!(read("not json").is_err());
+        for line in [
+            "mv .grok .grok-moved",
+            "echo '{}' > .GROK/hooks/new.json",
+            "cd .claude && echo x > settings.json",
+        ] {
+            let mut aimed = call.clone();
+            aimed["toolInput"]["command"] = json!(line);
+            assert_eq!(read(&aimed.to_string()), Err(GROK_PROTECTED), "{line}");
+        }
     }
 
     /// The file tools' names and inputs as Grok Build 2.0.25 printed its own calls; no hook

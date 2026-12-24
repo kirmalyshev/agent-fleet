@@ -838,7 +838,8 @@ impl Client {
 
     /// Runs `f` holding the spool lock. Held only for local file work, never across a request.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let _held = crate::lock::lock_blocking(&self.spool.with_extension("lock"))?;
+        let lock = self.spool.with_extension("lock");
+        let _held = crate::lock::lock_blocking_read_only_too(&lock)?;
         f()
     }
 

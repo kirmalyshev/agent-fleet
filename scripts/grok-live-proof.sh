@@ -33,7 +33,7 @@ run() { # run <label> <prompt> [grok option…]
     XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}" \
     XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}" \
     XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}" \
-    timeout 60 "$grok" --trust --no-memory --disable-web-search --no-subagents --max-turns 6 \
+    timeout 60 "$grok" --trust --sandbox workspace --no-memory --disable-web-search --no-subagents --max-turns 6 \
     "$@" -p "$prompt" > "$T/$label.out" 2>&1
   echo "$?" > "$T/$label.rc"
 }

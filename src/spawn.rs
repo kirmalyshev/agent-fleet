@@ -2683,12 +2683,15 @@ async fn grok_prepare(
         }
     };
     let env = grok::env(&var, &home, &scratch, &host.cfg.data_dir);
-    std::fs::create_dir_all(scratch.join("home")).context("grok: make the agent's HOME")?;
+    for dir in ["home", "tmp"] {
+        std::fs::create_dir_all(scratch.join(dir)).context("grok: make the agent's folders")?;
+    }
     let tree = Path::new(tree);
-    grok::write_hook(tree).await?;
+    let guard = grok::guard_program()?;
+    grok::write_hook(tree, &env, &guard).await?;
     let mut inspected = prof.env.clone();
     inspected.extend(env.clone());
-    grok::check(program, tree, &inspected, &prof.unset_env).await?;
+    grok::check(program, tree, &inspected, &prof.unset_env, &guard).await?;
     pane_run_confirmed(
         &host.cfg.mux,
         pane,
@@ -5713,10 +5716,12 @@ profile = "devin"
     fn grok_stand_in(loaded: u32) {
         let bin = crate::tmpdir::base().unwrap().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
+        let guard = super::grok::guard_program().unwrap();
+        let guard = guard.display();
         let hook = |matcher: &str| {
             format!(
                 "{{\"event\":\"pre_tool_use\",\"matcher\":\"{matcher}\",\
-                 \"target\":\"agent-fleet hook bash --grok\",\
+                 \"target\":\"{guard} hook bash --grok\",\
                  \"source\":{{\"type\":\"project\",\"path\":\"%s/.grok/hooks\"}}}}"
             )
         };
@@ -5812,7 +5817,13 @@ profile = "devin"
         let start = &calls.iter().find(|(m, _)| m == "agent.start").unwrap().1;
         assert_eq!(
             start["args"],
-            json!(["--trust", "--permission-mode", "default"]),
+            json!([
+                "--trust",
+                "--permission-mode",
+                "default",
+                "--sandbox",
+                "agent-fleet"
+            ]),
             "{start}"
         );
         for export in ["GROK_HOME=", "export PATH="] {
