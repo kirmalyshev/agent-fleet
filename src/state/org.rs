@@ -87,6 +87,10 @@ impl State {
         if self.agents.contains_key(to) {
             return Some(format!("{name} is already up"));
         }
+        // Its pane close would delete the dir too.
+        if let Some(why) = self.scratch_in_use(to, Some(from)) {
+            return Some(why);
+        }
         if self.mentions(to) && !self.own_records(to, pane) {
             return Some(format!(
                 "{name} still names an earlier agent's records (a role, tells, keeps): pick another name"
@@ -334,6 +338,29 @@ impl State {
             now.as_str() == agent && !self.agents.contains_key(old.as_str())
         });
         std::iter::once(agent).chain(olds.map(|(old, _)| old.as_str()))
+    }
+
+    /// Why nothing new may take `id`: it is the spawn-time name of a renamed agent that runs or
+    /// is due back, so that agent's `TMPDIR` is `id`'s scratch dir (#1634, #711). `but`: the
+    /// agent asking for the name, which may take its own back.
+    pub fn scratch_in_use(&self, id: &str, but: Option<&str>) -> Option<String> {
+        let now = self.renamed.get(id)?;
+        let running = self.agents.contains_key(now) || self.agents.returning(now);
+        (running && Some(now.as_str()) != but).then(|| {
+            format!(
+                "{} is still {now}'s scratch dir, from before its rename: pick another name",
+                crate::agent_id::short(id)
+            )
+        })
+    }
+
+    /// The hub's refusal of a spawn under such a name: the two would write into one dir, and
+    /// the new one's pane close would delete it.
+    pub fn refuses_old_name(&self, e: &Event) -> Option<String> {
+        let Body::Known(Known::SpawnRequested(r)) = &e.body else {
+            return None;
+        };
+        self.scratch_in_use(&r.agent, None)
     }
 
     /// Why a rename `e` would split the replicas: a host that reported in the week before it
@@ -1478,6 +1505,21 @@ mod tests {
         assert_eq!(s.scratch_names(new).collect::<Vec<_>>(), [new, old]);
         s.agents.insert_away(old.into(), Utc::now());
         assert_eq!(s.scratch_names(new).count(), 2, "away holds no name");
+    }
+
+    /// #1634: another agent may not be renamed onto a running agent's scratch name; the agent
+    /// itself may go back to it.
+    #[test]
+    fn a_rename_onto_a_running_agents_scratch_name_is_refused() {
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(old, "w1:p1"));
+        s.apply(&up_in("agent:h/s/other", "w2:p1"));
+        s.apply(&rename_by(old, old, new, "w1:p1"));
+        let why = s.rename_problem("agent:h/s/other", old, "w2:p1", Utc::now());
+        assert!(why.is_some_and(|w| w.contains("scratch dir")));
+        assert_eq!(s.rename_problem(new, old, "w1:p1", Utc::now()), None);
     }
 
     #[test]

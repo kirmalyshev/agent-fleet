@@ -284,16 +284,20 @@ pub fn handoff_request(
         bail!("handoff of {}: {why}", old.name);
     }
     // A handoff to the agent's own profile is a fresh session of it (#457): the next free
-    // `<name>-N`, never the agent it replaces nor one up, down or spawned under that name.
+    // `<name>-N`, never the agent it replaces nor one up, down or spawned under that name, and
+    // never a name the hub refuses as a running agent's scratch dir (#1634).
     let id_of = |n: &str| format!("agent:{}/{}/{n}", old.host, cfg.session);
+    let in_use = |id: &str| state.scratch_in_use(id, None).is_some();
     let taken = |id: &str| {
         id == old.agent
+            || in_use(id)
             || state.life(id, Utc::now()) != crate::presence::Life::Unknown
             || state.spawns.values().any(|s| s.request.agent == id)
     };
     // A cut name can equal another agent's: two long names sharing their first 30 characters.
     if old.name == name
         || old.name.starts_with(&format!("{name}-"))
+        || in_use(&id_of(&name))
         || (cut && taken(&id_of(&name)))
     {
         // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
@@ -1046,6 +1050,65 @@ mod tests {
         r.replaces = Some(old_agent.into());
         fold_replacement_success(&mut s, &r);
         assert!(handoff_moves(&s, &r).tasks.is_empty());
+    }
+
+    /// A handoff of `old` (spawned as `name`) to `to`, with `old` up and each of `renamed`
+    /// (scratch name, agent now) folded: the new agent's id, and the hub's answer to it.
+    fn handed_over(
+        old: &str,
+        name: &str,
+        to: &str,
+        level: Level,
+        renamed: &[(&str, &str)],
+    ) -> (String, Option<String>) {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "@@HANDOFF@@").unwrap();
+        let mut r = req(Some("/w/x".into()));
+        (r.name, r.agent, r.level) = (name.into(), old.into(), Some(level));
+        r.issue = Some(5);
+        let mut s = State::default();
+        s.follows_successions("h", true);
+        for agent in std::iter::once(old).chain(renamed.iter().map(|(_, now)| *now)) {
+            up_in(&mut s, agent, "w1:p1", Path::new("/w/x"));
+        }
+        for (was, now) in renamed {
+            s.renamed.insert((*was).into(), (*now).into());
+        }
+        let out = handoff_request(&s, &c, dir.path(), &spawn_of(r), to, "", "t", None).unwrap();
+        let agent = out.agent.clone();
+        let asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(out))).into_event();
+        (agent, s.refuses_old_name(&asked))
+    }
+
+    /// #1634: a lead's successor is spawned as `<name>-next` and renamed, so its scratch keeps
+    /// that name. The next handoff takes another.
+    #[test]
+    fn a_leads_second_handoff_takes_a_name_the_hub_accepts() {
+        let lead = "agent:h/s/ui-lead";
+        let renamed = [("agent:h/s/ui-lead-next", lead)];
+        let (agent, refused) = handed_over(lead, "ui-lead", "sonnet", Level::DomainLead, &renamed);
+        assert_eq!(refused, None, "{agent}");
+        assert_eq!(agent, "agent:h/s/ui-lead-next-2");
+    }
+
+    /// #1634: the name made from the issue is the one the renamed agent itself was spawned with.
+    #[test]
+    fn a_renamed_implementers_handoff_takes_a_name_the_hub_accepts() {
+        let foo = "agent:h/s/foo";
+        let level = Level::Implementer;
+        let (agent, refused) = handed_over(foo, "s-5", "sonnet", level, &[("agent:h/s/s-5", foo)]);
+        assert_eq!(refused, None, "{agent}");
+    }
+
+    /// #1634: handed to another profile, the name made from the issue can be the scratch name
+    /// of a renamed agent that is still up; `taken` is asked of it too.
+    #[test]
+    fn a_handoffs_first_name_is_not_a_running_agents_scratch_name() {
+        let level = Level::Implementer;
+        let renamed = [("agent:h/s/s-5", "agent:h/s/foo")];
+        let (agent, refused) = handed_over("agent:h/s/dv-5", "dv-5", "sonnet", level, &renamed);
+        assert_eq!(refused, None, "{agent}");
     }
 
     /// #743: an agent spawned with `--title`, whose work is now two tasks of another project,

@@ -126,7 +126,8 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     // `changes` is skipped on a push, and a skip runs down the whole chain unless the condition
     // has a status function; with one, each need's result has to be asked for by name.
     let needs = [
-        "build",
+        "clippy",
+        "test",
         "build-macos",
         "web",
         "host-install",
@@ -451,18 +452,17 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
     }
 }
 
-/// #1563: the merge gate reads `build`, and a skipped required job counts as success.
+/// #1563: the merge gate reads `clippy` and `test` themselves. A skipped required job counts as
+/// success, so neither may have a condition.
 #[test]
-fn build_passes_only_when_every_part_succeeded() {
+fn the_required_rust_jobs_run_on_every_pr() {
     let text = workflow();
-    let build = job(&text, "build");
-    for line in [
-        "    needs: [clippy, test]\n",
-        "    if: always()\n",
-        "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
-        "        [ \"$RESULTS\" = \"success success\" ]\n",
-    ] {
-        assert!(build.contains(line), "{line}");
+    for name in ["clippy", "test"] {
+        let job = job(&text, name);
+        assert!(
+            !job.contains("\n    if:") && !job.contains("\n    needs:"),
+            "{name}"
+        );
     }
     assert!(job(&text, "clippy").contains("cargo clippy --all-targets -- -D warnings\n"));
     assert!(job(&text, "test").contains("run: scripts/ci-test.sh\n"));
@@ -656,6 +656,10 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
         !text.contains("playwright install "),
         "an unbounded install"
     );
+    // WebKit takes the same tries, and stays out of the cache the shards read.
+    let webkit = job(&text, "web-webkit");
+    assert!(webkit.contains("run: ../scripts/playwright-install.sh --with-deps webkit\n"));
+    assert!(!webkit.contains("playwright-cache"));
     let script = include_str!("../scripts/playwright-install.sh");
     assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
 }
@@ -664,6 +668,11 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
 /// code and the number of tries.
 #[cfg(target_os = "linux")]
 fn browser_install(body: &str) -> (i32, String) {
+    browser_install_of(&[], body)
+}
+
+#[cfg(target_os = "linux")]
+fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
     let dir =
         std::env::temp_dir().join(format!("pw-install-{}-{}", std::process::id(), body.len()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -686,6 +695,7 @@ fn browser_install(body: &str) -> (i32, String) {
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
     let status = Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/playwright-install.sh"))
+        .args(args)
         .env("PATH", path)
         .env("PLAYWRIGHT_TRY_SECONDS", "2")
         .stdout(Stdio::null())
@@ -706,4 +716,9 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     );
     assert_eq!(browser_install("[ $n = 2 ] || exit 1"), (0, "2".into()));
     assert_eq!(browser_install("exit 7"), (1, "2".into()));
+    let chromium = r#"[ "$*" = "playwright install --only-shell chromium" ]"#;
+    assert_eq!(browser_install(chromium), (0, "1".into()));
+    let webkit = r#"[ "$*" = "playwright install --with-deps webkit" ]"#;
+    let args = ["--with-deps", "webkit"];
+    assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
 }
