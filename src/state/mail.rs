@@ -3158,6 +3158,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: q.into(),
@@ -3202,9 +3204,15 @@ mod tests {
             "an ask is no blocker"
         );
         s.apply(
-            &from(me, Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }))
-                .re(&by_tell)
-                .into_event(),
+            &from(
+                me,
+                Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
+                    reason: "x".into(),
+                }),
+            )
+            .re(&by_tell)
+            .into_event(),
         );
         assert_eq!(decide(&s, COORDINATOR, true, "q"), raise, "withdrawn");
 

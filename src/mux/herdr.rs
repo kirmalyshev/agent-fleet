@@ -16,6 +16,27 @@ pub(super) mod view;
 /// herdr socket protocol this build understands.
 pub const HERDR_PROTOCOL: u64 = 22;
 
+/// The herdr session the environment `var` puts us in; `None` outside herdr, where nothing is
+/// guessed. herdr sets no `HERDR_SESSION` in its default session (#146), so inside it (a socket
+/// or a pane variable) a missing name is read from the socket, which for a named session sits at
+/// `…/sessions/<name>/herdr.sock`, and is `default` otherwise (#1726).
+pub(crate) fn session_here(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let set = |k| var(k).filter(|v| !v.is_empty());
+    if let Some(name) = set("HERDR_SESSION") {
+        return Some(name);
+    }
+    let Some(sock) = set("HERDR_SOCKET_PATH") else {
+        return set("HERDR_PANE_ID").map(|_| "default".into());
+    };
+    let mut up = Path::new(&sock).ancestors().skip(1);
+    let dir = up.next().and_then(Path::file_name);
+    let named = up.next().and_then(Path::file_name) == Some("sessions".as_ref());
+    Some(match dir.and_then(|d| d.to_str()) {
+        Some(name) if named => name.into(),
+        _ => "default".into(),
+    })
+}
+
 /// An open subscription. herdr ends it when the client hangs up, so the write half lives here
 /// too; Orca's and tmux's are the shared poller's diffs (`mux::Feed`).
 pub(crate) enum Sub {
@@ -155,6 +176,28 @@ pub(crate) async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_session_name_is_read_only_inside_herdr() {
+        let here = |vars: &[(&str, &str)]| {
+            session_here(|k| {
+                let v = vars.iter().find(|(n, _)| *n == k)?;
+                Some(v.1.to_string())
+            })
+        };
+        let default = Some("default".to_string());
+        assert_eq!(here(&[]), None, "outside herdr");
+        assert_eq!(here(&[("HERDR_ENV", "1")]), None, "no socket or pane");
+        assert_eq!(here(&[("HERDR_PANE_ID", "w:1")]), default);
+        assert_eq!(
+            here(&[("HERDR_SOCKET_PATH", "/c/herdr/herdr.sock")]),
+            default
+        );
+        let named = ("HERDR_SOCKET_PATH", "/c/herdr/sessions/web/herdr.sock");
+        assert_eq!(here(&[named]).as_deref(), Some("web"), "never default");
+        assert_eq!(here(&[named, ("HERDR_SESSION", "s")]).as_deref(), Some("s"));
+        assert_eq!(here(&[("HERDR_SESSION", "")]), None);
+    }
 
     #[tokio::test]
     async fn a_herdr_that_never_replies_ends_at_the_deadline() {

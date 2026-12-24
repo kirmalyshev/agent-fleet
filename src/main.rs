@@ -11,8 +11,11 @@ mod dev;
 mod devin;
 mod doctor;
 mod event;
+mod files;
 mod fleet_config;
 mod flow;
+mod freed;
+mod gh;
 mod git;
 mod handoff;
 mod heavy;
@@ -109,6 +112,32 @@ fn refuse_pinned(cli: &Cli, pinned: bool) -> Result<()> {
     Ok(())
 }
 
+/// The session `host` runs: the one given, else on a herdr machine the one herdr puts us in
+/// (`mux::session_here`, read by `var`). A `socket` other than the pane's own names none of
+/// ours, so nothing is guessed for it.
+fn host_session(
+    given: Option<String>,
+    kind: setup::MuxKind,
+    socket: Option<&std::path::Path>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    if let Some(session) = given {
+        return Ok(session);
+    }
+    if kind != setup::MuxKind::Herdr {
+        bail!("pass --session <name>: the session this host runs its agents in");
+    }
+    let own = var("HERDR_SOCKET_PATH");
+    socket
+        .is_none_or(|s| own.is_some_and(|o| s == std::path::Path::new(&o)))
+        .then(|| mux::session_here(var))
+        .flatten()
+        .context(
+            "which herdr session? Run this in a herdr pane, or pass --session <name> \
+             (`herdr session list` shows the names; the default one is `default`)",
+        )
+}
+
 /// `tui --all`: a context for each instance under `base`, each with its own data dir, so its own
 /// hub, token and replica, and the command line's other flags.
 fn every_instance(matches: &clap::ArgMatches, base: &std::path::Path) -> Result<Vec<Ctx>> {
@@ -131,7 +160,7 @@ async fn main() -> Result<()> {
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
-        && let Ok(session) = std::env::var("HERDR_SESSION")
+        && let Some(session) = mux::session_here(|k| std::env::var(k).ok())
         && let Ok(base) = Paths::base()
         && let Some(name) = client::session_instance(&base, &session)
     {
@@ -402,6 +431,9 @@ async fn main() -> Result<()> {
                 Some(d) => setup::mux_kind(d)?,
                 None => setup::MuxKind::Herdr,
             };
+            let session = host_session(session.clone(), kind, herdr_socket.as_deref(), |k| {
+                std::env::var(k).ok()
+            })?;
             // A `[heavy]` section makes the machine's heavy queue a lock the host reports on:
             // the board shows its holder and its waiters with no extra wiring. It is read
             // from the root config dir — the one machine-wide place every instance shares,
@@ -453,7 +485,7 @@ async fn main() -> Result<()> {
                     kind,
                     herdr_socket.clone(),
                     &ctx.cli.instance,
-                    session,
+                    &session,
                     match (&config_dir, kind) {
                         (Some(d), setup::MuxKind::T3Code) => {
                             setup::t3code_config(d)?.map(|c| mux::T3Settings {
@@ -605,10 +637,9 @@ async fn main() -> Result<()> {
             let client = ctx.client()?;
             let state = client.state().await?;
             let since = now - chrono::Duration::hours(24);
-            let events = match room::cursor(&state, since) {
-                Some(id) => client.events_from(Some(id)).await?,
-                None => client.all_events().await?,
-            };
+            let events = client
+                .events_of(&["agent.usage"], room::cursor(&state, since))
+                .await?;
             let peaks = scorecard::resources(&events, now, now - since)
                 .into_iter()
                 .map(|r| (r.agent, (r.rss_peak_gb * (1u64 << 30) as f64) as u64))
@@ -728,11 +759,19 @@ async fn main() -> Result<()> {
             by,
             log,
             flow,
+            disk,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *flow {
+            if *disk {
+                let v = client.disk().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", freed::render(&v));
+                }
+            } else if *flow {
                 let v = client.flow().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -837,11 +876,11 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Adopt { pane, name } => {
-            let (Some(sock), Ok(session)) = (
+            let (Some(sock), Some(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(mux::Mux::herdr),
-                std::env::var("HERDR_SESSION"),
+                mux::session_here(|k| std::env::var(k).ok()),
             ) else {
-                bail!("run adopt in a herdr pane: HERDR_SOCKET_PATH and HERDR_SESSION are unset");
+                bail!("run adopt in a herdr pane: HERDR_SOCKET_PATH is unset");
             };
             let state = ctx.state().await?;
             let host_name = ctx.host_name();
@@ -997,9 +1036,9 @@ async fn main() -> Result<()> {
                 ));
             }
             // Only from inside a herdr pane: that session's herdr is the one to compare with.
-            if let (Some(sock), Ok(session)) = (
+            if let (Some(sock), Some(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-                std::env::var("HERDR_SESSION"),
+                mux::session_here(|k| std::env::var(k).ok()),
             ) && let Ok(list) =
                 host::herdr_call(&mux::Mux::herdr(sock), "agent.list", json!({})).await
             {
@@ -1373,7 +1412,7 @@ async fn workspace_note(host_name: &str, from: &str, new: &str, pane: &str) -> O
             return None;
         }
         let own = std::path::PathBuf::from(std::env::var_os("HERDR_SOCKET_PATH")?);
-        let own_session = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+        let own_session = mux::session_here(|k| std::env::var(k).ok())?;
         let mux = mux::Mux::herdr(kill::session_socket(&own, &own_session, session)?);
         host::label_move(&mux, pane, old, new).await.ok()
     };
@@ -1462,6 +1501,29 @@ fn write_script(path: &std::path::Path, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_takes_the_default_session_only_inside_herdr() {
+        use setup::MuxKind::{Herdr, Orca, Tmux};
+        let pane = |k: &str| (k == "HERDR_SOCKET_PATH").then(|| "/h/herdr.sock".to_string());
+        let outside = |_: &str| None;
+        let sock = Some(std::path::Path::new("/h/herdr.sock"));
+        let run = |kind, socket, var: &dyn Fn(&str) -> Option<String>| {
+            host_session(None, kind, socket, var).map_err(|e| e.to_string())
+        };
+        assert_eq!(run(Herdr, sock, &pane).as_deref(), Ok("default"));
+        let other = Some(std::path::Path::new("/other/herdr.sock"));
+        for refused in [
+            run(Herdr, sock, &outside),
+            run(Herdr, other, &pane),
+            run(Tmux, sock, &pane),
+            run(Orca, None, &pane),
+        ] {
+            assert!(refused.unwrap_err().contains("--session <name>"));
+        }
+        let given = host_session(Some("s".into()), Tmux, None, outside);
+        assert_eq!(given.unwrap(), "s");
+    }
 
     /// #590: worktrees that share one cargo target dir share one test binary, judged fresh by
     /// source mtimes, so `cargo test` in one tree can run a binary another tree built and

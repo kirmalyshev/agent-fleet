@@ -34,6 +34,7 @@ use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod files;
 mod panes;
 mod wait;
 
@@ -51,6 +52,10 @@ pub struct Hub {
     outcomes: BTreeMap<&'static str, u64>,
     /// Where asks' pictures are kept, one directory per ask id (#761); `None`: nowhere.
     images: Option<PathBuf>,
+    /// Where the board's uploaded files are kept (#1713); `None`: nowhere.
+    files: Option<PathBuf>,
+    /// The hosts that said they bring those files to their agents, and when.
+    fetchers: std::collections::HashMap<String, Instant>,
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
     /// whole-log fold never sits inside this lock (#774).
     db: Option<PathBuf>,
@@ -68,6 +73,9 @@ pub struct Hub {
     stats_gate: StatsGate,
     /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
     flow_gate: StatsGate,
+    /// The freed-space tally and the log position it has read to (#1715): each `/disk` answer
+    /// adds only what the log got since.
+    freed: Arc<tokio::sync::Mutex<(crate::freed::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -111,21 +119,7 @@ All are green and need one approval. This only asks for reviews; nothing merges.
 pub const MAX_ASK_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 5 << 20;
 
-/// A picture's file extension, read off its first bytes: PNG, JPEG, GIF or WebP, never SVG or
-/// anything else a browser could run as a page.
-pub fn image_kind(b: &[u8]) -> Option<&'static str> {
-    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if b.starts_with(b"\xff\xd8\xff") {
-        Some("jpg")
-    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
-        Some("gif")
-    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
-        Some("webp")
-    } else {
-        None
-    }
-}
+pub use crate::files::image_kind;
 
 /// The most bytes all asks' pictures together may take; past it the hub refuses another (#767
 /// prunes them).
@@ -154,6 +148,16 @@ fn prune_images(hub: &Shared, now: chrono::DateTime<chrono::Utc>) -> usize {
 async fn prune_images_forever(hub: Shared) {
     loop {
         let h = hub.clone();
+        let dir = hub.lock().unwrap().files.clone();
+        if let Some(dir) = dir {
+            let pruned =
+                tokio::task::spawn_blocking(move || crate::files::prune(&dir, chrono::Utc::now()));
+            if let Ok(n) = pruned.await
+                && n > 0
+            {
+                eprintln!("agent-fleet hub: removed {n} files older than 7 days");
+            }
+        }
         // The disk work stays off the async threads and outside the hub lock.
         if let Ok(n) =
             tokio::task::spawn_blocking(move || prune_images(&h, chrono::Utc::now())).await
@@ -335,6 +339,8 @@ impl Hub {
             post_us: VecDeque::with_capacity(TIMINGS),
             outcomes: BTreeMap::new(),
             images: None,
+            files: None,
+            fetchers: Default::default(),
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
@@ -343,6 +349,7 @@ impl Hub {
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            freed: Default::default(),
             stats_folds: 0,
             local: panes::Local::default(),
             instance: None,
@@ -352,6 +359,12 @@ impl Hub {
     /// Keeps asks' pictures under `dir`.
     pub fn with_images(mut self, dir: PathBuf) -> Self {
         self.images = Some(dir);
+        self
+    }
+
+    /// Keeps the board's uploaded files under `dir`.
+    pub fn with_files(mut self, dir: PathBuf) -> Self {
+        self.files = Some(dir);
         self
     }
 
@@ -661,8 +674,14 @@ impl Hub {
                 duplicate: true,
             }),
             Answerable::New { open, prior } => {
-                let events =
-                    self.answer_events(ask, &open, prior.as_deref(), answer.trim(), approve, now)?;
+                let events = self.answer_events(
+                    ask,
+                    &open,
+                    prior.as_deref(),
+                    answer.trim(),
+                    (approve, None),
+                    now,
+                )?;
                 self.append_answer(events)
             }
         }
@@ -701,6 +720,8 @@ impl Hub {
         if text.is_empty() {
             return Err(Reject::BadRequest("the task is empty".into()));
         }
+        let root = self.state.coordinator().map(str::to_string);
+        self.check_files(text, &root.iter().map(String::as_str).collect::<Vec<_>>())?;
         // The event's `project` is the coordinator's session, as on a host's own events.
         let project = self
             .state
@@ -856,6 +877,21 @@ impl Hub {
                 )));
             }
         }
+        // The asker, and an implementer's lead, who is told the answer too.
+        let lead = self
+            .is_implementer(&open.by)
+            .then(|| {
+                self.state
+                    .roles
+                    .get(&open.by)
+                    .and_then(|r| r.lead.as_deref())
+            })
+            .flatten();
+        let to: Vec<&str> = [Some(open.by.as_str()), lead]
+            .into_iter()
+            .flatten()
+            .collect();
+        self.check_files(answer, &to)?;
         Ok(Answerable::New {
             open: Box::new(open.clone()),
             prior: prior.map(|a| a.answer.clone()),
@@ -877,7 +913,7 @@ impl Hub {
         open: &crate::state::Ask,
         prior: Option<&str>,
         answer: &str,
-        approve: bool,
+        (approve, avoidable): (bool, Option<bool>),
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<event::Event>, Reject> {
         let tell = |to: &str, kind: &str, text: String| {
@@ -922,6 +958,7 @@ impl Hub {
             open,
             now,
             Known::AskAnswered(event::AskAnswered {
+                avoidable,
                 answer: answer.into(),
                 approve,
                 approves: approve.then(|| open.question.clone()),
@@ -987,13 +1024,14 @@ impl Hub {
         };
         let answer = answer.trim();
         // What the deadline will write is checked now, while the operator can still be told.
-        self.answer_events(ask, &open, prior.as_deref(), answer, approve, now)?;
+        self.answer_events(ask, &open, prior.as_deref(), answer, (approve, None), now)?;
         let until = now + HOLD;
         let e = checked(
             board_event(
                 &open,
                 now,
                 Known::AnswerHeld(event::AnswerHeld {
+                    avoidable: None,
                     answer: answer.into(),
                     approve,
                     replaces: prior,
@@ -1075,7 +1113,15 @@ impl Hub {
         for (ask, p) in due {
             let prior = p.prior.as_ref().map(|a| a.answer.as_str());
             let sent = self
-                .answer_events(&ask, &p.ask, prior, &p.answer, p.approve, now)
+                // The held tick goes on as it was held (#1741); no press of this hub holds one.
+                .answer_events(
+                    &ask,
+                    &p.ask,
+                    prior,
+                    &p.answer,
+                    (p.approve, p.avoidable),
+                    now,
+                )
                 .and_then(|events| self.append_answer(events));
             if let Err(e) = sent {
                 eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
@@ -1772,7 +1818,9 @@ pub async fn serve(
     }
     // Pictures live beside the log, one directory per ask (#761).
     let images = db.with_file_name("ask-images");
-    let mut hub = Hub::new(Store::open(db)?)?.with_images(images);
+    let mut hub = Hub::new(Store::open(db)?)?
+        .with_images(images)
+        .with_files(db.with_file_name("files"));
     hub.local.host = host;
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
@@ -1949,6 +1997,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/state", get(get_state))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
+        .route("/disk", get(get_disk))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
@@ -1959,6 +2008,13 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
             post(post_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
         )
         .route("/asks/{ask}/images/{name}", get(get_image))
+        .route(
+            "/files",
+            get(files::get_fetcher)
+                .post(files::post_file)
+                .layer(DefaultBodyLimit::max(crate::files::MAX_FILE_BYTES)),
+        )
+        .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
@@ -2683,14 +2739,24 @@ async fn post_event(
 struct Cursor {
     after: Option<String>,
     limit: Option<usize>,
+    /// Comma-separated event types: only these (#1722). A hub from before ignores it and
+    /// answers every type, so a reader still picks its own.
+    types: Option<String>,
 }
 
 async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Response {
-    let events = hub
-        .lock()
-        .unwrap()
-        .store
-        .after(q.after.as_deref(), q.limit.unwrap_or(1000));
+    let limit = q.limit.unwrap_or(1000);
+    let events = {
+        let h = hub.lock().unwrap();
+        match &q.types {
+            None => h.store.after(q.after.as_deref(), limit),
+            Some(types) => h.store.position(q.after.as_deref()).and_then(|seq| {
+                let types: Vec<&str> = types.split(',').collect();
+                let got = h.store.of_types(&types, seq, "", limit)?;
+                Ok(got.into_iter().map(|(_, e)| e).collect())
+            }),
+        }
+    };
     match events {
         Ok(v) => Json(v).into_response(),
         Err(e) => read_error(e),
@@ -2794,6 +2860,34 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
 }
 
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
+/// The space retires and sweeps freed (#1715). The first answer reads every record of the log
+/// that can carry a size, off the runtime; each later one only what was appended since.
+async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
+    let kept = hub.lock().unwrap().freed.clone();
+    let mut kept = kept.lock_owned().await;
+    let r = tokio::task::spawn_blocking(move || {
+        let (tally, read) = &mut *kept;
+        let db = hub.lock().unwrap().db.clone();
+        let types = crate::freed::TYPES;
+        let new_of = |s: &Store| s.of_types(&types, *read, "", usize::MAX);
+        let new = match db {
+            Some(db) => new_of(&Store::open_readonly(&db)?)?,
+            None => new_of(&hub.lock().unwrap().store)?,
+        };
+        for (seq, e) in new {
+            tally.add(&e);
+            *read = seq;
+        }
+        Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
 async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
     let gate = hub.lock().unwrap().flow_gate.clone();
@@ -2812,10 +2906,12 @@ async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
             (h.db.clone(), h.state.clone())
         };
         let min = flow::window_start_id(now);
+        let read = |s: &Store| s.of_types(&flow::TYPES, 0, &min, usize::MAX);
         let events = match db {
-            Some(db) => Store::open_readonly(&db)?.since_id(&min)?,
-            None => hub.lock().unwrap().store.since_id(&min)?,
+            Some(db) => read(&Store::open_readonly(&db)?)?,
+            None => read(&hub.lock().unwrap().store)?,
         };
+        let events: Vec<_> = events.into_iter().map(|(_, e)| e).collect();
         let v = Arc::new(json!(flow::compute(&events, &state, now)));
         *last = Some((Instant::now(), 0, v.clone()));
         Ok::<_, anyhow::Error>(v)
@@ -4706,6 +4802,86 @@ mod tests {
         );
     }
 
+    /// #1722: `types` narrows the read, and its cursor works on an event of any type.
+    #[tokio::test]
+    async fn events_of_reads_only_the_asked_types_after_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let ev = |n: u32, ty: &str, data: Value| -> Event {
+            serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z", "actor": {"kind": "host", "id": "host:h"},
+                "project": "p", "type": ty, "data": data
+            }))
+            .unwrap()
+        };
+        let down = || json!({"agent": "agent:h/s/a"});
+        let read = || json!({});
+        for (n, ty, data) in [
+            (1, "agent.down", down()),
+            (2, "msg.read", read()),
+            (3, "agent.down", down()),
+        ] {
+            store.append(&ev(n, ty, data)).unwrap();
+        }
+        let app = router(Hub::new(store).unwrap(), "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
+        let ids = |v: Vec<Event>| -> Vec<String> {
+            v.into_iter().map(|e| e.id[25..].to_string()).collect()
+        };
+        let got = client.events_of(&["agent.down"], None).await.unwrap();
+        assert_eq!(ids(got), ["1", "3"]);
+        let after = ev(2, "msg.read", read()).id;
+        let got = client.events_of(&["agent.down"], Some(&after)).await;
+        assert_eq!(ids(got.unwrap()), ["3"]);
+    }
+
+    /// #1715: `/disk` keeps its tally: a record appended after an answer is added to the next,
+    /// and no record counts twice.
+    #[tokio::test]
+    async fn disk_adds_what_the_log_got_since_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let retired = |n: u32| {
+            let e = serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+                "type": "retire.result",
+                "data": {"agent": "agent:h/s/a", "ok": true,
+                         "text": "retired /w/a (freed 2.0 GB unshared)"}
+            }))
+            .unwrap();
+            shared.lock().unwrap().store.append(&e).unwrap();
+        };
+        let disk = async || {
+            http.get(format!("{base}/disk"))
+                .bearer_auth("tok")
+                .send()
+                .await
+                .unwrap()
+                .json::<crate::freed::Report>()
+                .await
+                .unwrap()
+        };
+        assert_eq!(disk().await.total, 0);
+        retired(1);
+        assert_eq!(disk().await.total, 2_000_000_000);
+        retired(2);
+        let got = disk().await;
+        assert_eq!((got.total, got.cleanups), (4_000_000_000, 2));
+        assert_eq!(disk().await.total, 4_000_000_000);
+    }
+
     /// #774: `/board` carries the first paint; a write must still show on the very next read.
     #[tokio::test]
     async fn a_write_is_on_the_board_one_poll_later() {
@@ -5442,6 +5618,8 @@ console.log("ok");
             crate::state::AskState::Open(crate::state::Ask {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 project: "p".into(),
@@ -5630,6 +5808,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -5838,6 +6018,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),
@@ -5880,6 +6062,7 @@ console.log("ok");
             agent(actor),
             "p",
             Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
                 reason: "stale".into(),
             }),
         )
@@ -5927,6 +6110,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -5964,6 +6149,8 @@ console.log("ok");
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
+                        rule: None,
+                        why: None,
                         lead: None,
                         reference: None,
                         question: "which one?".into(),
@@ -6036,6 +6223,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -6208,6 +6397,29 @@ console.log("ok");
         assert_eq!(h.state.msgs().len(), 1, "sent once");
     }
 
+    /// #1741: a tick already held in the log goes out with the answer at its deadline.
+    #[test]
+    fn a_held_tick_is_sent_with_its_answer() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let open = h.state.asks[&ask].open().unwrap().clone();
+        let held = Known::AnswerHeld(AnswerHeld {
+            answer: "b".into(),
+            approve: false,
+            replaces: None,
+            press: "p1".into(),
+            until: t0 + secs(5),
+            avoidable: Some(false),
+        });
+        h.append(checked(board_event(&open, t0, held).re(&ask)).unwrap())
+            .unwrap();
+        assert!(h.send_due(t0 + secs(5)));
+        assert_eq!(
+            h.state.asks[&ask].answered().unwrap().avoidable,
+            Some(false)
+        );
+    }
+
     #[test]
     fn an_undo_after_the_send_is_refused_and_the_answer_stands() {
         let (mut h, t0) = (hub(), chrono::Utc::now());
@@ -6365,6 +6577,7 @@ console.log("ok");
         for who in [agent(lead), host, human] {
             for body in [
                 Known::AnswerHeld(AnswerHeld {
+                    avoidable: None,
                     answer: "b".into(),
                     approve: false,
                     replaces: None,
@@ -7112,6 +7325,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "disk full?".into(),
@@ -7137,6 +7352,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),

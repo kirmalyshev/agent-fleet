@@ -36,11 +36,8 @@ Your agent installs the other programs. It may need you to sign in to GitHub on 
 
 ### 1. Let your agent install it
 
-Say this to Claude Code, with the name of your repository:
-
-> Install agent-fleet from https://github.com/kirmalyshev/agent-fleet. Follow the README,
-> including "If an agent installs this for you". Connect my repository OWNER/NAME, start a
-> coordinator and give me the address of the web board.
+Paste the text from [Start with the fleet](START.md#1-copy-this) into Claude Code, with the name
+of your repository. It asks for your yes on the way.
 
 ### 2. Open the board
 

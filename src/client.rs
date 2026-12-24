@@ -1057,6 +1057,22 @@ impl Client {
         Ok(res)
     }
 
+    /// One uploaded file's bytes (#1713).
+    pub async fn file(&self, file: &str) -> Result<Vec<u8>> {
+        let path = format!("/files/{file}");
+        let res = self.get_within(&path, Duration::from_secs(60)).await?;
+        Ok(res.bytes().await?.into())
+    }
+
+    /// Says `host` brings uploaded files to its agents.
+    pub async fn brings_files(&self, host: &str) -> Result<()> {
+        self.get_with("/files", Duration::from_secs(10), |_, r| {
+            r.query(&[("host", host)])
+        })
+        .await
+        .map(drop)
+    }
+
     pub async fn state(&self) -> Result<State> {
         self.state_within(Duration::from_secs(10)).await
     }
@@ -1127,6 +1143,10 @@ impl Client {
         Ok(self.get("/flow").await?.json().await?)
     }
 
+    pub async fn disk(&self) -> Result<crate::freed::Report> {
+        Ok(self.get("/disk").await?.json().await?)
+    }
+
     pub async fn events_after(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let path = match after {
             Some(id) => format!("/events?after={id}"),
@@ -1152,6 +1172,28 @@ impl Client {
                 return Ok(all);
             }
             all.extend(page);
+        }
+    }
+
+    /// The events of `types` after the event `after`, oldest first; a hub that does not filter
+    /// sends every type, and they are dropped here.
+    pub async fn events_of(&self, types: &[&str], after: Option<&str>) -> Result<Vec<Event>> {
+        let query = format!("/events?types={}", types.join(","));
+        let mut all: Vec<Event> = Vec::new();
+        let mut cursor = after.map(str::to_string);
+        loop {
+            let path = match &cursor {
+                Some(id) => format!("{query}&after={id}"),
+                None => query.clone(),
+            };
+            let page: Vec<Event> = self.get(&path).await?.json().await?;
+            let Some(last) = page.last() else {
+                return Ok(all);
+            };
+            cursor = Some(last.id.clone());
+            all.extend(page.into_iter().filter(|e| {
+                matches!(&e.body, crate::event::Body::Known(k) if types.contains(&k.type_name()))
+            }));
         }
     }
 

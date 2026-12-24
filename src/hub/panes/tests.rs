@@ -508,3 +508,29 @@ fn ppid(pid: &str) -> String {
 
 mod orca;
 mod tmux;
+
+/// #1713: an uploaded file is pasted as a dropped one, by the hub's own path, with no Enter; a
+/// name the hub does not have types nothing.
+#[tokio::test]
+async fn an_uploaded_file_is_pasted_as_its_path_with_no_enter() {
+    let rig = rig().await;
+    let files = rig.dir.path().join("up loads");
+    let file = crate::files::new_name("png");
+    crate::files::write_private(&files, &file, b"x").unwrap();
+    rig.hub.lock().unwrap().files = Some(files.clone());
+    let mut socket = rig.pane(LEAD).await;
+    say(&mut socket, json!({"type": "file", "file": "../secret"})).await;
+    assert_eq!(
+        next(&mut socket).await,
+        json!({"type": "refused", "reason": "the hub no longer has that file"})
+    );
+    say(&mut socket, json!({"type": "file", "file": file})).await;
+    until("pasted", || !rig.calls().is_empty()).await;
+    let calls = rig.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "pane.send_input");
+    assert_eq!(calls[0].1["keys"], json!([]));
+    let path = crate::files::dropped(&files.join(&file));
+    assert!(path.contains("up\\ loads"), "{path}");
+    assert_eq!(calls[0].1["text"], path);
+}
