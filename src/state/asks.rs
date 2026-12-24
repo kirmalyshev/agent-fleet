@@ -39,6 +39,11 @@ pub struct Ask {
     /// `ask.raised`'s `passes` (#1750).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
+    /// A host rang the one it waits on again (#1750), then the root coordinator: once each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rung_lead: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rung_root: bool,
     pub since: DateTime<Utc>,
 }
 
@@ -608,6 +613,60 @@ impl State {
             .find(|a| *a != asker && self.agents.contains_key(a))
     }
 
+    /// Whom a question `me` raises is for (#1750): an implementer's goes to its lead, one with no
+    /// lead to the coordinator. `None`: the operator, as for anyone else, and for an implementer
+    /// whose lead is a person.
+    pub fn addressee_of(&self, me: &str) -> Option<String> {
+        if self.roles.get(me)?.level != Level::Implementer {
+            return None;
+        }
+        match self.tree_lead(me) {
+            Some(l) if l != COORDINATOR && !crate::event::is_agent_id(&l) => None,
+            Some(l) => Some(l),
+            None => Some(COORDINATOR.into()),
+        }
+    }
+
+    /// The questions of `host`'s agents to ring again (#1750), as `(ask, whom, question)`: after
+    /// `min` without an answer the one it waits on, after twice that the root coordinator. It
+    /// never becomes the operator's by this.
+    pub fn asks_to_ring<'a>(
+        &'a self,
+        host: &str,
+        now: DateTime<Utc>,
+        min: chrono::Duration,
+    ) -> Vec<(&'a String, String, &'a Ask)> {
+        self.asks
+            .iter()
+            .filter_map(|(id, a)| match a {
+                AskState::Open(a) if a.addressee.is_some() => Some((id, a)),
+                _ => None,
+            })
+            .filter_map(|(id, a)| {
+                let waits_on = self.answerer(a)?;
+                let to = if !a.rung_lead {
+                    (now - a.since >= min).then_some(waits_on)?
+                } else {
+                    let root = self.coordinator()?;
+                    let due = !a.rung_root && now - a.since >= min * 2;
+                    (due && root != waits_on && root != a.by).then(|| root.to_string())?
+                };
+                let here = self.agents.get(&to).is_some_and(|x| x.host == host);
+                here.then_some((id, to, a))
+            })
+            .collect()
+    }
+
+    /// A host's `STILL-WAITING` about the question `ask`.
+    pub(super) fn ask_rung(&mut self, ask: &str) {
+        if let Some(AskState::Open(a)) = self.asks.get_mut(ask) {
+            if a.rung_lead {
+                a.rung_root = true;
+            }
+            a.rung_lead = true;
+        }
+    }
+
     /// The ask of `a`, while the operator is the one it waits on: not one for a lead that can
     /// take it, nor one another card passes on (#1750).
     pub fn operators_open<'a>(&self, a: &'a AskState) -> Option<&'a Ask> {
@@ -922,6 +981,8 @@ impl State {
                         why: d.why.clone(),
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
+                        rung_lead: false,
+                        rung_root: false,
                         since: ts,
                     }),
                 );
@@ -951,8 +1012,21 @@ impl State {
                     *ask = next;
                     if matches!(ask, AskState::Withdrawn(_)) {
                         for other in self.asks.values_mut() {
-                            if let Some(back) = other.next(&AskMove::Returned { card: re }) {
-                                *other = back;
+                            // Answered in chat: the questions are closed with that answer, not
+                            // put back to the lead as if nobody had answered.
+                            let moved = match other {
+                                AskState::Passed(p) if p.card == *re && d.answer.is_some() => {
+                                    other.next(&AskMove::Withdrawn {
+                                        reason: &d.reason,
+                                        answer: d.answer.as_deref(),
+                                        by: &e.actor.id,
+                                        at: ts,
+                                    })
+                                }
+                                _ => other.next(&AskMove::Returned { card: re }),
+                            };
+                            if let Some(next) = moved {
+                                *other = next;
                             }
                         }
                     }

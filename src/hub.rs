@@ -623,6 +623,8 @@ impl Hub {
                 }
                 None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
             }
+            let (ask, d) = (ask.clone(), d.clone());
+            return self.agent_answer(e.into_event(), ask, d);
         }
         // A card passes on open questions its writer may answer, one card for each (#1750).
         if let Known::AskRaised(d) = &e.body {
@@ -664,7 +666,80 @@ impl Hub {
                 _ => {}
             }
         }
+        // A card answered in chat: each question it passed on hears that answer (#1750).
+        if let (Known::AskWithdrawn(d), Some(card)) = (&e.body, &e.re)
+            && let Some(answer) = &d.answer
+        {
+            let (actor, now) = (e.actor.clone(), e.ts);
+            let by = actor.id.clone();
+            let mut events: Vec<event::Event> = self
+                .state
+                .asks
+                .values()
+                .filter_map(|a| match a {
+                    AskState::Passed(p) if p.card == *card => Some(&p.ask),
+                    _ => None,
+                })
+                .map(|q| {
+                    let text = format!(
+                        "the operator answered your question \"{}\" in chat, as {by} reports it: {answer}",
+                        q.question
+                    );
+                    let mut tell = board_event(q, now, answer_tell(&q.by, card, "ANSWER", text));
+                    tell.actor = actor.clone();
+                    checked(tell)
+                })
+                .collect::<Result<_, _>>()?;
+            if !events.is_empty() {
+                events.insert(0, e.into_event());
+                let id = events[0].id.clone();
+                self.append_answer(events)?;
+                return Ok(Accepted {
+                    id,
+                    duplicate: false,
+                });
+            }
+        }
         self.append(e.into_event())
+    }
+
+    /// An agent's `ask.answered`, already checked (#1750), with the doorbell to the asker that it
+    /// names, written here so that both are in the log or neither is.
+    fn agent_answer(
+        &mut self,
+        answered: event::Event,
+        ask: String,
+        d: event::AskAnswered,
+    ) -> Result<Accepted, Reject> {
+        if !canonical(&d.msg) || self.state.mail.contains_key(&d.msg) {
+            return Err(Reject::BadRequest(format!(
+                "`msg` {:?} is not a new tell id",
+                d.msg
+            )));
+        }
+        let Some(AskState::Open(open)) = self.state.asks.get(&ask) else {
+            return Err(Reject::Conflict(format!("{ask} is not open")));
+        };
+        let by = answered.actor.id.clone();
+        let who = if self.state.coordinator() == Some(by.as_str()) {
+            "the coordinator"
+        } else {
+            "your lead"
+        };
+        let text = format!(
+            "{by} ({who}, not the operator) answered your question \"{}\": {}",
+            open.question, d.answer
+        );
+        let mut tell = board_event(open, answered.ts, answer_tell(&open.by, &ask, "ANSWER", text));
+        tell.actor = answered.actor.clone();
+        tell.id = d.msg.clone();
+        let tell = checked(tell)?;
+        let id = answered.id.clone();
+        self.append_answer(vec![tell, answered])?;
+        Ok(Accepted {
+            id,
+            duplicate: false,
+        })
     }
 
     fn append(&mut self, e: event::Event) -> Result<Accepted, Reject> {
@@ -1015,11 +1090,49 @@ impl Hub {
         )
         .re(ask);
         answered.task = open.task.clone();
-        [Some(msg), lead_msg, Some(answered)]
+        let mut events: Vec<_> = [Some(msg), lead_msg, Some(answered)]
             .into_iter()
             .flatten()
-            .map(checked)
-            .collect()
+            .collect();
+        // The questions this card passes on get the same answer, in the same transaction
+        // (#1750); a changed answer replaces the one they had from this card.
+        for id in &open.passes {
+            let question = match self.state.asks.get(id) {
+                Some(AskState::Passed(p)) if p.card == ask => &p.ask,
+                Some(AskState::Answered(a))
+                    if a.by.is_none() && prior.is_some_and(|old| old == a.answer) =>
+                {
+                    &a.ask
+                }
+                _ => continue,
+            };
+            let mut text = format!(
+                "the operator answered your question \"{}\", passed on by {}: {answer}",
+                question.question, open.by
+            );
+            if approve {
+                text = format!("{text} (approves: {})", open.question);
+            }
+            if let Some(old) = prior {
+                text = format!("{text} (replaces: {old})");
+            }
+            let msg = board_event(question, now, answer_tell(&question.by, id, "ANSWER", text));
+            let mut answered = board_event(
+                question,
+                now,
+                Known::AskAnswered(event::AskAnswered {
+                    avoidable: None,
+                    answer: answer.into(),
+                    approve: false,
+                    approves: None,
+                    msg: msg.id.clone(),
+                }),
+            )
+            .re(id);
+            answered.task = question.task.clone();
+            events.extend([msg, answered]);
+        }
+        events.into_iter().map(checked).collect()
     }
 
     /// Appends an answer's events together: the log has the answer and its tell, or neither.
@@ -1322,6 +1435,18 @@ fn board_operator() -> event::Actor {
 }
 
 /// An event the board's operator writes about the ask `open`.
+/// The doorbell that carries an answer about the ask `reference`.
+fn answer_tell(to: &str, reference: &str, kind: &str, text: String) -> Known {
+    Known::MsgSent(event::MsgSent {
+        to: to.into(),
+        kind: kind.into(),
+        reference: reference.into(),
+        text,
+        closes: Vec::new(),
+        group: None,
+    })
+}
+
 fn board_event(
     open: &crate::state::Ask,
     now: chrono::DateTime<chrono::Utc>,
@@ -5715,6 +5840,8 @@ console.log("ok");
                 recommendation: None,
                 context: None,
                 cause: None,
+                rung_lead: false,
+                rung_root: false,
                 since: now,
             }),
         );

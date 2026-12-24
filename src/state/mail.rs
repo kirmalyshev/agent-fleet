@@ -391,6 +391,13 @@ pub fn ask_note(id: &str) -> String {
     format!("[ask {id}: answer, then `agent-fleet ask withdraw {id} --reason answered`]")
 }
 
+/// What a tell that brings a question to a lead says of it (#1750).
+pub fn how_to_answer(id: &str) -> String {
+    format!(
+        "[ask {id}: `agent-fleet ask answer {id} \"<text>\"`; only the operator can decide it: `agent-fleet ask <task> \"<question>\" --passes {id} --rule <rule> --why <why>`]"
+    )
+}
+
 /// A tell whose recipient is not up this long after it was sent goes to the coordinator.
 pub const GONE_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 
