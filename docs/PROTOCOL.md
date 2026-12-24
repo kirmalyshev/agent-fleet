@@ -137,6 +137,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
+| | `merge.waiting` | why (`kind`: `self_update` {target}, `gate` {pr}, `other` {text}; a new reason is `other` until every reader has its own kind) — what holds the asked merge back, said when it appears or changes. Kept on the request while its gate has not started (`merge.started`, or `job.started`, with `re` = the request) and it has no result; after either it changes nothing. The waiting `merge` and `ps` print it. Read by every reader; no host writes it yet | re = the request | host |
+| | `merge.started` | — the gate of the asked merge started, so it waits no more. For a gate that is the host's child, which has no `job.started`. Read by every reader; no host writes it yet | re = the request | host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. One with no `commit` is of a PR found closed: its end is a close, not a merge, and `flow` counts no lead time for it (#1223). The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change. A merge is for good: a READY after it changes nothing | | agent, host |
 | | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`), at_head? — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment (it names the writer and, when the verdict rests on another agent's review logged at that sha, that reviewer, #1268); `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included) while the PR's author is known, the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule, or the reviewer a lead or root named before it (`review.named`); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work. While no implementer is bound, each lead or root that sent a READY tell on the PR is its author (`lead_authors`; not an agent spawned as its reviewer), so is whoever a successful handoff put in its place, and their verdicts are refused; once a worker's READY binds it as the implementer, a lead's READY tell only passes it on. A PR nobody sent a READY tell on has no known author: a lead's or root's rank does not count there, only the reviewer spawned or named for it, and the refusal says how to get one (#1265). Known limit: tells are the only evidence, so when another lead or a worker sends the READY tell, an author that sent none is not seen. A refused verdict is kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. The newest accepted verdict at the PR's live head decides. The hub reads that head with `gh` as it takes the event and writes `at_head` (true or false) itself, dropping any value the writer sent. When the lookup fails the hub refuses the verdict (409, `hub could not read the PR head: <cause>`); it is absent only on events logged before the field. A verdict at the live head replaces a kept one at another sha, and a verdict the hub saw was not at the live head never does. An unobserved one does not erase a kept verdict at the live head or at the newest READY's sha unless it names the sha of a newer READY. A `changes` at a sha is replaced by a `ready` at that sha only from the same writer, the root, or a reviewer spawned or named for the PR. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
@@ -855,6 +857,9 @@ note) when the hub is unreachable. `--force` goes before the text.
 
 `tell` refuses a `READY` that names no `<owner/repo>#<pr>` in its ref or text (`repo#12` lacks the
 owner): it would start no review and nobody would be told (#1268). The refusal gives the right form.
+So does it for a task of the sender's repository in place of the repository (`<project>/<issue>#<pr>`),
+and it refuses a repository GitHub does not know (#1611). The fold reads such a task in an older
+`READY` as the worker's own repository, from its spawn, so the record is the PR's and ends with it.
 It also refuses one that names an issue (#1215), and one whose text does not name the PR's head on
 GitHub, in full or by its first 7 or more digits; the refusal gives the head. The review starts at the
 text's last full sha, so `tell` adds the head at the end when the text names it short or names another
@@ -1205,10 +1210,12 @@ reported in the last week runs the hub's own commit (`host.health.commit`).
 The agent's host moves its own record of the pane, its saved session, its incarnation counters
 and the tells it is ringing to the new id in place, then renames the herdr pane (on Orca the
 terminal's `fleet:` title; on tmux the pane's `@fleet_name` and its window, the pane id kept). On
-herdr its own workspace follows (#795): a workspace with only this pane, still labelled with the old
-name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
-keeping that suffix; a shared or hand-relabelled workspace keeps its label,
-and a missing one is skipped. A herdr rename, of the pane or of that workspace, that fails is tried
+herdr its own workspace follows (#795): a workspace with no other agent in it, still labelled with the
+old name or with the old name and its issue (`name #12`, as its spawn labels it), is relabelled,
+keeping that suffix. A pane at a shell does not make it shared (#1503). A shared or hand-relabelled
+workspace keeps its label, and a missing one is skipped. `agent-fleet rename` says when a label stays
+and why, read from herdr just before the write; from another host, or outside herdr, it gives the
+rule instead, as it cannot read that workspace. A herdr rename, of the pane or of that workspace, that fails is tried
 again 5 minutes later. A re-listing of a pane the hub holds under the new id
 keeps it (and its counters), even while herdr still says the old name. An inventory that read the
 hub before a rename does not take the old id down while the pane holds its session under the new
@@ -3251,13 +3258,15 @@ which closes the pane, removes it too; and when its spawn fails.
 A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
 `.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
 disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The hold is
-renamed into place; when it cannot be written the retire refuses before any pane closes (#1482).
-An empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty
-hold only once every tree the agent's spawns name is gone. The retire
-that removes the tree stops what runs from the dir (#1440), then removes it; until then those
-processes are left with it; a new spawn under the name removes the hold first, so an
-older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
-the dir of an agent gone for good. Best effort — a pane that
+renamed into place; when it cannot be written the retire refuses before any pane closes (#1482). An
+empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty hold
+only once every tree the agent's spawns name is gone. The retire that removes the tree stops what runs
+from the dir (#1440), then removes it; until then those processes are left with it; a new spawn under
+the name removes the hold first, so an older retire no longer touches it. A renamed agent's dir keeps
+the name of its spawn (#711), so the hold, this removal and the floor's pass each look at the agent's
+name and at the free names it was renamed from, while the alias lasts (#1627). The host reads those
+names again directly before the hold, and refuses the retire when it cannot. Once the tree is gone by
+another way, the floor's pass takes the dir of an agent gone for good. Best effort — a pane that
 refuses the line, or a machine with no home directory, is logged, the spawn goes on. On a macOS
 host, in a worktree with a `Cargo.toml`, when no config cargo reads sets `split-debuginfo` (the
 worktree's `Cargo.toml`, each `.cargo/config(.toml)` from the worktree up to `/`, and

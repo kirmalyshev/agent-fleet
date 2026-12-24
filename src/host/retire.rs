@@ -3307,7 +3307,7 @@ mod tests {
             .map(|(wt, ws, _)| json!({ "path": wt, "label": "repo", "open_workspace_id": ws }))
             .into();
         *fake.workspaces.lock().unwrap() = windows
-            .map(|(_, ws, label)| (ws.to_string(), (label.to_string(), 1)))
+            .map(|(_, ws, label)| (ws.to_string(), label.to_string()))
             .into();
         let made: Vec<(PathBuf, String)> = [
             (&wt1, co1),

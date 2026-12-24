@@ -4454,6 +4454,7 @@ mod tests {
                     by: "agent:h/s/me".into(),
                     project: "p".into(),
                     result: None,
+                    run: Default::default(),
                     since: now,
                 },
             );

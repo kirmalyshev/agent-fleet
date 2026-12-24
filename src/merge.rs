@@ -2286,6 +2286,19 @@ pub fn done(repo: &str, pr: u64, m: Merged, skip_review: Option<&str>) -> crate:
 /// How long a `merge.requested` waits for its host: a gate takes minutes.
 pub(crate) const WAIT: Duration = Duration::from_secs(75 * 60);
 
+/// What holds `merge` back, when that is not what `said` holds already.
+fn news(
+    said: &mut Option<crate::event::MergeWait>,
+    merge: Option<&crate::state::Merge>,
+) -> Option<crate::event::MergeWait> {
+    let why = merge.and_then(crate::state::Merge::waiting).cloned();
+    if *said == why {
+        return None;
+    }
+    said.clone_from(&why);
+    why
+}
+
 /// Follows the hub until the request's `merge.result` arrives.
 pub async fn wait_result(
     client: &crate::client::Client,
@@ -2293,11 +2306,16 @@ pub async fn wait_result(
 ) -> Result<crate::event::MergeResult> {
     let deadline = tokio::time::Instant::now() + WAIT;
     let mut last: Option<String> = None;
+    let mut waits = None;
     loop {
         match client.state().await {
             Ok(s) => {
                 if let Some(r) = s.merges.get(id).and_then(|m| m.result.clone()) {
                     return Ok(r);
+                }
+                // Said when it appears and when it changes, not at each poll.
+                if let Some(why) = news(&mut waits, s.merges.get(id)) {
+                    eprintln!("waiting for the merge result: {why}");
                 }
                 last = None;
             }
@@ -2336,6 +2354,41 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_is_said_when_it_appears_and_when_it_changes() {
+        use crate::event::MergeWait;
+        let mut merge: crate::state::Merge = serde_json::from_value(serde_json::json!({
+            "request": {"repo": "o/r", "pr": 7, "sha": "abcdef1", "host": "box"},
+            "by": "a", "project": "p", "since": "2026-01-01T00:00:00Z",
+            "run": {"state": "requested", "why": {"kind": "gate", "pr": 6}}}))
+        .unwrap();
+        let mut said = None;
+        assert_eq!(
+            news(&mut said, Some(&merge)),
+            Some(MergeWait::Gate { pr: 6 })
+        );
+        assert_eq!(news(&mut said, Some(&merge)), None);
+        merge.run = crate::state::MergeRun::Requested {
+            why: Some(MergeWait::SelfUpdate {
+                target: "0123456789abcdef".into(),
+            }),
+        };
+        let why = news(&mut said, Some(&merge)).unwrap();
+        assert_eq!(
+            why.to_string(),
+            "a self-update of its host to 0123456789ab goes first"
+        );
+        let mut state = crate::state::State::default();
+        state.merges.insert("m".into(), merge.clone());
+        let ps = crate::ui::ps(&state, Utc::now(), &Default::default());
+        assert!(
+            ps.contains("merge o/r#7 on box waits: a self-update of its host"),
+            "{ps}"
+        );
+        merge.run = crate::state::MergeRun::Running;
+        assert_eq!(news(&mut said, Some(&merge)), None);
+    }
 
     /// `review_due` as the writer would see it: the worker's repository is connected on the
     /// worker's host and defines the same profiles as the PR's, unless a test sets it itself.
