@@ -3119,6 +3119,18 @@ mod tests {
         }
     }
 
+    /// A question to an agent is not one a person holds (#1750): the coordinator can act.
+    #[test]
+    fn a_question_to_an_agent_leaves_the_task_the_coordinators() {
+        let body = serde_json::json!({
+            "question": "which?", "options": [], "addressee": "coordinator",
+        });
+        let body = Known::AskRaised(serde_json::from_value(body).unwrap());
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        log.push(by("q", WORKER, Some(TASK), body));
+        assert_eq!(fold(&log).coordinator_work().len(), 1);
+    }
+
     /// #1779: the card of one set of tasks is raised once; another set raises it again.
     #[test]
     fn the_same_set_of_tasks_is_not_carded_twice() {

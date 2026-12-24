@@ -535,7 +535,10 @@ impl State {
                 }
                 let owner = t.owner_or_finisher();
                 let asked = self.asks.values().filter_map(|a| a.open()).any(|a| {
-                    a.task.as_deref() == Some(id) && (a.by == root || Some(a.by.as_str()) == owner)
+                    // A question addressed to an agent (#1750) is not one a person holds.
+                    a.addressee.is_none()
+                        && a.task.as_deref() == Some(id)
+                        && (a.by == root || Some(a.by.as_str()) == owner)
                 });
                 let led = owner
                     .filter(|o| *o != root)
