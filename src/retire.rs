@@ -1461,7 +1461,7 @@ async fn take_extra(
     }
     // `--force` below deletes every repository inside the tree, however laid out (#520).
     repos_pushed(x, plan.reviewer).map_err(|why| why.to_string())?;
-    let bytes = crate::tmpdir::size(x);
+    let bytes = crate::tmpdir::sizes(x).freed;
     let p = x.to_string_lossy();
     // Its own repository's: the tree may be a second clone's.
     let main = main_of(x).unwrap_or_else(|| plan.checkout.to_path_buf());
@@ -1821,14 +1821,20 @@ pub fn assess(plan: &Plan<'_>, wt: &str, decide: Option<Decide>) -> Ready {
     }
 }
 
+/// Follows a freed size that leaves out files a hard link outside what was removed still holds
+/// (#1343). A record without it was measured with those files counted.
+pub const UNSHARED: &str = "unshared";
+
 /// What a retire did besides its outcome: the retiring agent's own leftovers it stopped and
 /// the disk the tree freed. A kept or refused tree, or one already gone, reports neither.
 #[derive(Debug, Default)]
 pub struct Clean {
     /// `stop`'s line, e.g. "stopped 12 TERM, 34 KILL"; empty when nothing was stopped.
     pub stopped: String,
-    /// Bytes the tree held before removal, when `du` answered.
+    /// Bytes removing the tree freed: measured before, reported only once it is gone.
     pub freed: Option<u64>,
+    /// The tree that is still there after its removal answered success, and what it holds.
+    pub left: Option<(String, Option<u64>)>,
     /// Bytes in agent-named cache dirs removed with the tree.
     pub cache_freed: u64,
     /// Cache dirs left behind and why (`in use`, or the removal error).
@@ -1850,13 +1856,25 @@ impl Clean {
             if !out.is_empty() {
                 out += "; ";
             }
-            out += &format!("freed {}", crate::scan::bytes(b));
+            out += &format!("freed {} {UNSHARED}", crate::scan::bytes(b));
+        }
+        if let Some((path, held)) = &self.left {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &format!("tree still on disk after its removal: {path}");
+            if let Some(b) = held {
+                out += &format!(" ({})", crate::scan::bytes(*b));
+            }
         }
         if self.cache_freed > 0 {
             if !out.is_empty() {
                 out += "; ";
             }
-            out += &format!("cache freed {}", crate::scan::bytes(self.cache_freed));
+            out += &format!(
+                "cache freed {} {UNSHARED}",
+                crate::scan::bytes(self.cache_freed)
+            );
         }
         if !self.cache_notes.is_empty() {
             if !out.is_empty() {
@@ -1869,7 +1887,7 @@ impl Clean {
                 out += "; ";
             }
             out += &format!(
-                "worktrees taken: {} (freed {})",
+                "worktrees taken: {} (freed {} {UNSHARED})",
                 self.extra_taken.join(", "),
                 crate::scan::bytes(self.extra_freed)
             );
@@ -1885,7 +1903,7 @@ impl Clean {
                 out += "; ";
             }
             out += &format!(
-                "transcripts freed {}",
+                "transcripts freed {} {UNSHARED}",
                 crate::scan::bytes(self.transcripts_freed)
             );
         }
@@ -1895,6 +1913,7 @@ impl Clean {
     pub fn empty(&self) -> bool {
         self.stopped.is_empty()
             && self.freed.is_none()
+            && self.left.is_none()
             && self.cache_freed == 0
             && self.cache_notes.is_empty()
             && self.extra_taken.is_empty()
@@ -2045,8 +2064,14 @@ pub async fn finish(
             ));
         }
     }
-    clean.freed = crate::scan::dir_bytes_wait(tree).await;
+    let before = crate::scan::freeable_wait(tree).await;
     run_hook(plan.checkout, wt, plan.script, &extra, b, plan.reviewer).await?;
+    // A `retire` hook can answer success and leave the tree (#1343): only a tree that is gone
+    // freed anything.
+    match tree.try_exists() {
+        Ok(false) => clean.freed = before,
+        _ => clean.left = Some((wt.to_string(), before)),
+    }
     // Resolved before the extra trees go: a gone path no longer canonicalizes.
     let extra_real: Vec<String> = plan
         .extra
@@ -7306,8 +7331,24 @@ profile = "p"
         assert!(clean.freed.is_some_and(|b| b > 0), "{clean:?}");
         assert_eq!(
             clean.text(),
-            format!("freed {}", crate::scan::bytes(clean.freed.unwrap()))
+            format!(
+                "freed {} unshared",
+                crate::scan::bytes(clean.freed.unwrap())
+            )
         );
+    }
+
+    /// #1343: a `retire` hook that answers success and leaves the tree frees nothing.
+    #[tokio::test]
+    async fn a_tree_the_hook_leaves_is_named_and_not_counted_as_freed() {
+        let f = fx_hook("exit 0");
+        let (outcome, clean) = guarded(&f.plan(), f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        assert!(f.wt.exists());
+        assert_eq!(clean.freed, None, "{clean:?}");
+        let want = format!("tree still on disk after its removal: {} (", f.wt());
+        assert!(clean.text().starts_with(&want), "{}", clean.text());
+        assert!(!clean.text().contains("freed"), "{}", clean.text());
     }
 
     /// #1563: the shipped wait for a closed pane's processes.
