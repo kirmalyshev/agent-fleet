@@ -281,8 +281,10 @@ time, the running one is not cancelled, and GitHub replaces a waiting one with a
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did. One of the three builds the page from `web/` and fails if the committed file differs.
-On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (`npx playwright
-install --with-deps webkit`; without WebKit those tests are skipped), and `test` runs
+The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
+download two tries of 90 s each.
+On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same
+script, two tries of 150 s, not cached; without WebKit those tests are skipped), and `test` runs
 `tests/two_hosts.rs`.
 CI must be green before a PR merges.
 

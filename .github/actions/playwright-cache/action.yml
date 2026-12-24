@@ -1,0 +1,15 @@
+name: Playwright browser cache
+description: The test browser, kept by the Playwright version (#1488). Needs the checkout only.
+
+# About 4 s to download, so this saves little time: it is there so that a run does not depend on
+# the download host. One entry per version, small beside the Rust caches.
+runs:
+  using: composite
+  steps:
+  - id: playwright
+    shell: bash
+    run: echo "version=$(jq -er '.packages["node_modules/playwright-core"].version' web/package-lock.json)" >>"$GITHUB_OUTPUT"
+  - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: ~/.cache/ms-playwright
+      key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
