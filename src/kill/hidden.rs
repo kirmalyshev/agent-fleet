@@ -2,8 +2,8 @@
 //! `test_daemon` cannot read which data dir a throwaway one runs on. The kernel can: a host keeps
 //! its replica open, SQLite holds a POSIX lock on an open database, and `/proc/locks` names the
 //! holder's pid and the file, whatever the process hides. Nobody can write that for another
-//! process, a child does not inherit it, and it ends with the process. Linux only: nothing hides
-//! on macOS. Every doubt refuses.
+//! process, a child does not inherit it, and it ends with the process. The module is Linux
+//! only: nothing hides on macOS. Every doubt refuses.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -82,7 +82,6 @@ pub fn own_hidden_host(
 }
 
 /// Whether `pid` is this user's and its environment is closed to this user.
-#[cfg(target_os = "linux")]
 pub fn hides(pid: u32) -> bool {
     use std::io::ErrorKind::PermissionDenied;
     // SAFETY: getuid has no preconditions.
@@ -93,14 +92,8 @@ pub fn hides(pid: u32) -> bool {
             .is_err_and(|e| e.kind() == PermissionDenied)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn hides(_pid: u32) -> bool {
-    false
-}
-
 /// Whether the locks show `pid` on a replica in one of `grounds` and on no registered
 /// instance's database.
-#[cfg(target_os = "linux")]
 fn holds_own_replica(
     pid: u32,
     locks: &[Held],
@@ -153,19 +146,6 @@ fn holds_own_replica(
     })
 }
 
-#[cfg(not(target_os = "linux"))]
-fn holds_own_replica(
-    _: u32,
-    _: &[Held],
-    _: &[(String, String)],
-    _: &[String],
-    _: &[String],
-) -> bool {
-    let _ = (DATABASES, SEARCH);
-    false
-}
-
-#[cfg(target_os = "linux")]
 fn fd_number(fd: &std::os::fd::OwnedFd) -> i32 {
     std::os::fd::AsRawFd::as_raw_fd(fd)
 }
@@ -173,7 +153,6 @@ fn fd_number(fd: &std::os::fd::OwnedFd) -> i32 {
 /// The regular file at `path`: opened, what the kernel calls it, and its hard links, all of the
 /// one opened file. `O_PATH`: closing a readable descriptor of a database would drop the locks
 /// this process has on it.
-#[cfg(target_os = "linux")]
 fn open(path: &Path, follow: bool) -> std::io::Result<(std::os::fd::OwnedFd, File, u64)> {
     use rustix::fs::{FileType, Mode, OFlags};
     let mut flags = OFlags::PATH | OFlags::CLOEXEC;
@@ -195,7 +174,6 @@ fn open(path: &Path, follow: bool) -> std::io::Result<(std::os::fd::OwnedFd, Fil
 
 /// The files under `ground` named as a replica with the inode of one in `held`; no link is
 /// followed, what cannot be listed is passed over, and past `end` nothing more is found.
-#[cfg(target_os = "linux")]
 fn replicas(ground: &Path, held: &[File], end: Instant) -> Vec<PathBuf> {
     use std::os::unix::fs::DirEntryExt;
     let mut out = Vec::new();
@@ -251,7 +229,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     mod held {
         use super::super::*;
         use std::io::{BufRead, BufReader, Read};

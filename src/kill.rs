@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+#[cfg(target_os = "linux")]
 mod hidden;
 mod hook;
 mod limited;
 
+#[cfg(target_os = "linux")]
 pub(crate) use hidden::{hides, own_hidden_host};
 pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal};
 pub(crate) use limited::{limited, limited_cap, limited_filed, limited_in_group, limited_sync};
@@ -400,6 +402,23 @@ pub fn fleet_cli(p: &Proc) -> bool {
             .as_deref()
             .and_then(fleet_subcommand)
             .is_some_and(|c| c != "hub" && c != "host")
+}
+
+/// No process hides its environment here (`kill/hidden.rs` is Linux's).
+#[cfg(not(target_os = "linux"))]
+pub fn hides(_: u32) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn own_hidden_host(
+    _: u32,
+    _: &Proc,
+    _: &[(String, String)],
+    _: &[String],
+    _: &[String],
+) -> bool {
+    false
 }
 
 /// What a refusal of a process that hides its environment adds: the way to stop the next one.
