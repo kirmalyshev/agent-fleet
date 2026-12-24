@@ -723,15 +723,15 @@ by the lead after 2 rings and that ring's retransmit wait goes to the root as a 
 The host agent of the recipient's machine types it into the agent as
 
 ```
-[agent-fleet <from>→<to>] <TYPE> <ref>: <text> (event <id>; ack: agent-fleet read)
+[fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)
 ```
 
-A later release writes the shorter `[fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)` (#1562).
-Every reader of the line (the `prompt` signal of `hook signal`, the transcript proof of `hook
-unread`) takes both forms already; `agent-fleet read` still acknowledges, and no command takes
-the id.
+A tell rung again because it was not read ends `(ack <id>; run agent-fleet read)`: an agent that
+never saw a brief learns from it how to acknowledge. No command takes the id. Before #1562 the
+line was `[agent-fleet <from>→<to>] … (event <id>; ack: agent-fleet read)`; every reader of the
+line (the `prompt` signal of `hook signal`, the transcript proof of `hook unread`) takes both.
 
-The `[agent-fleet` or `[fleet` prefix marks the turn as machine-sent, so it is never mistaken for a human
+The `[fleet` prefix marks the turn as machine-sent, so it is never mistaken for a human
 instruction. The host agent rings an `idle` or `done` agent, never a blocked one, and writes `msg.delivered`
 only after it has itself observed and logged the agent turning `working` after the prompt: a prompt
 that was merely submitted proves nothing. A `working` blip can be only the typing's redraw: a wedged
@@ -794,7 +794,7 @@ holders' own agents, as one group. No `notify`, no broadcast.
 ### Read and retransmit
 
 A ring is not proof the agent saw it: Claude Code can drop queued input. So every tell goes
-**sent → delivered → read**. The doorbell ends `(event <id>; ack: agent-fleet read)`, and the
+**sent → delivered → read**. The doorbell ends `(ack <id>)`, and the
 recipient pulls its own mail with `agent-fleet read` at every turn start: it prints each tell sent
 to it (or to a role it holds) that it has not read and that has not expired, delivered or not, oldest first with the
 **original** sender and send time, then writes one `msg.read` per tell (`re` = the send). Only the

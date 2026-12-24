@@ -326,7 +326,7 @@ pub fn unread_output(
     }
     if !taken.is_empty() {
         lines.push(format!(
-            "{} tell(s) already delivered to you by agent-fleet, now marked read (event {})",
+            "{} tell(s) already delivered to you by agent-fleet, now marked read (ack {})",
             taken.len(),
             taken.join(", ")
         ));
