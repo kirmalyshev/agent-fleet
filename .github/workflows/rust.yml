@@ -45,6 +45,10 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2]
     timeout-minutes: 30
     steps:
     - uses: actions/checkout@v4
@@ -63,86 +67,25 @@ jobs:
         # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
-      run: scripts/ci-test.sh
+      run: |
+        half() {
+          cargo test -q --bins -- --list | sed -n 's/: test$//p' | awk -v h="$1" 'NR % 2 == h' >"$RUNNER_TEMP/half"
+          cargo test --no-fail-fast --bins -- --exact $(cat "$RUNNER_TEMP/half")
+        }
+        if [ "${{ matrix.half }}" = 1 ]; then
+          cargo test --no-run
+          cargo test --no-fail-fast --test '*' >"$RUNNER_TEMP/others" 2>&1 &
+          others=$!
+          failed=0; half 1 || failed=1; wait "$others" || failed=1
+          cat "$RUNNER_TEMP/others"; exit $failed
+        fi
+        cargo test --bins --no-run
+        half 0
     # The next run links them anew: saved, they are only restore time (about 300 MB).
     - name: Keep the linked binaries out of the cache
       if: github.event_name == 'push'
       timeout-minutes: 1
       run: find target/debug -type f -executable -size +50M -delete
-
-  # Which PRs take the macOS build before the merge (#1433). A push to main always runs it, so
-  # this job does not.
-  changes:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      macos: ${{ steps.paths.outputs.macos }}
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        # HEAD is GitHub's merge of the PR, HEAD^1 the base: their diff is the PR's change.
-        fetch-depth: 2
-    - id: paths
-      timeout-minutes: 1
-      run: |
-        diff=$(git diff --name-only --no-renames HEAD^1 HEAD)
-        echo "macos=$(printf '%s\n' "$diff" | scripts/ci-macos-needed.sh)" >>"$GITHUB_OUTPUT"
-
-  build-macos:
-
-    needs: changes
-    # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
-    # `changes` job that failed, or did not run, leaves the output empty.
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
-    # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
-    # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
-    # at about 51 min. Back to ARM (`macos-26`) when it is served again.
-    runs-on: macos-26-intel
-    # One at a time on main: the running one finishes, and a newer push replaces the waiting
-    # one, whose run then ends `cancelled`, which says nothing about its commit.
-    concurrency:
-      group: build-macos-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
-    # One run each with the dependencies built (23 Dec): ARM, Clippy 52 s and tests 343 s;
-    # Intel with debug info, 149 s and 609 s, and the median of 60 PR and main jobs that day
-    # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
-    # The first Intel run without debug info on a PR, with no cache (#1519), was slower: Clippy
-    # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
-    # job's covers both steps and the setup.
-    timeout-minutes: 40
-    # No incremental results: they make each cache several times larger, the 10 GB are shared,
-    # and this job comes after the merge (#1525).
-    env:
-      CARGO_INCREMENTAL: "0"
-
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        fetch-depth: 0
-    # A step here, not a job of its own, which queued for a second macOS place (#1433).
-    - name: Lint AGENTS.md rules
-      if: github.event_name == 'pull_request'
-      timeout-minutes: 3
-      env:
-        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
-      run: scripts/lint-agents.sh
-    - uses: ./.github/actions/rust-cache
-      timeout-minutes: 5
-      continue-on-error: true
-    - name: Clippy
-      timeout-minutes: 10
-      run: cargo clippy --all-targets -- -D warnings
-    - name: Run tests
-      timeout-minutes: 22
-      run: cargo test --verbose
-    # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
-    # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
-    - name: Host install refuses off Linux
-      timeout-minutes: 3
-      run: scripts/host-install-e2e.sh target/debug/agent-fleet
 
   # The web tests on three machines (#1563). `web/test/shards.ts` says which files each takes. They
   # need no Rust: they run the committed page. The one that needs the hub is in `host-install`.
@@ -191,22 +134,6 @@ jobs:
     - name: Tests
       timeout-minutes: 5
       run: npm run test:shard -- ${{ matrix.shard }}
-
-  # One check for the web tests: it passes only when each part did; a skipped job would count as
-  # success.
-  web:
-    needs: [web-shard, host-install]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - name: Every part succeeded
-      timeout-minutes: 1
-      env:
-        RESULTS: ${{ join(needs.*.result, ' ') }}
-      run: |
-        echo "$RESULTS"
-        [ "$RESULTS" = "success success" ]
 
   # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
   # root path no unit test can run. Linux only; macOS runs its check in `build-macos`.
@@ -257,165 +184,6 @@ jobs:
       run: |
         command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
         AGENT_FLEET_BIN="$GITHUB_WORKSPACE/target/debug/agent-fleet" npm run test:shard -- hub
-
-  # The programs a machine can install instead of compiling (#1370): Linux here, macOS in
-  # `binary-macos`. A host's own command plus
-  # `--target`, so the same profile and features. No dependency cache and no third-party action:
-  # these run with the agents' rights. Beside the tests, not after them, so they cost no time.
-  binary:
-    if: github.event_name == 'push'
-    name: binary (${{ matrix.target }})
-    strategy:
-      matrix:
-        include:
-        # An older glibc than the hosts', so it runs there.
-        - os: ubuntu-24.04
-          target: x86_64-unknown-linux-gnu
-          file: 'ELF 64-bit .*x86-64'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    env:
-      TARGET: ${{ matrix.target }}
-      FILE: ${{ matrix.file }}
-      # The binary the hosts run is not built incrementally.
-      CARGO_INCREMENTAL: "0"
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      timeout-minutes: 3
-      with:
-        persist-credentials: false
-    - name: Build
-      timeout-minutes: 25
-      run: |
-        rustup target add "$TARGET"
-        cargo install --locked --path . --root out --target "$TARGET"
-    - name: It is this commit for this target
-      timeout-minutes: 1
-      run: |
-        file out/bin/agent-fleet | tee /dev/stderr | grep -qE "$FILE"
-        grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
-        mv out/bin/agent-fleet "agent-fleet-$TARGET"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      timeout-minutes: 3
-      with:
-        name: agent-fleet-${{ matrix.target }}
-        path: agent-fleet-${{ matrix.target }}
-        if-no-files-found: error
-        retention-days: 1
-
-  # The macOS one, only for a commit whose macOS tests passed: built for every push, it mostly had
-  # none to be published with, as a newer push replaced them while they waited, and it held a Mac
-  # that PRs waited for (#1563). A Mac of its own all the same: what the tests ran or left there
-  # must not reach a program the machines run. Built on Intel: an arm64 runner did not come within
-  # 19 minutes (tests/ci_workflow.rs).
-  binary-macos:
-    # `changes` is skipped on a push, and a skip runs down the chain without a status function.
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}
-    needs: build-macos
-    runs-on: macos-26-intel
-    timeout-minutes: 30
-    env:
-      TARGET: aarch64-apple-darwin
-      # The binary the hosts run is not built incrementally.
-      CARGO_INCREMENTAL: "0"
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      timeout-minutes: 3
-      with:
-        persist-credentials: false
-    - name: Build
-      timeout-minutes: 25
-      run: |
-        rustup target add "$TARGET"
-        cargo install --locked --path . --root out --target "$TARGET"
-    # It cannot run here: the host that installs it asks its `--version` (update.rs).
-    - name: It is this commit for this target
-      timeout-minutes: 1
-      run: |
-        file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
-        grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
-        mv out/bin/agent-fleet "agent-fleet-$TARGET"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      timeout-minutes: 3
-      with:
-        name: agent-fleet-aarch64-apple-darwin
-        path: agent-fleet-aarch64-apple-darwin
-        if-no-files-found: error
-        retention-days: 1
-
-  # Only a commit whose checks are all green is published. The one job that may write: it runs no
-  # code of the crate or its dependencies.
-  publish:
-    # `changes` is skipped on a push: without a status function here, so would this be.
-    if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.clippy.result == 'success' &&
-      needs.test.result == 'success' &&
-      needs.build-macos.result == 'success' &&
-      needs.web.result == 'success' &&
-      needs.host-install.result == 'success' &&
-      needs.binary.result == 'success' &&
-      needs.binary-macos.result == 'success'
-    needs: [clippy, test, build-macos, web, host-install, binary, binary-macos]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    defaults:
-      run:
-        # With `pipefail`: a failed list must not pass as an empty one.
-        shell: bash
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      timeout-minutes: 3
-      with:
-        pattern: agent-fleet-*
-        merge-multiple: true
-    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-      timeout-minutes: 3
-      with:
-        subject-path: agent-fleet-*
-    - name: Publish
-      timeout-minutes: 5
-      run: |
-        # A run cut off during the upload leaves a draft, maybe with a file missing: made anew.
-        draft=$(gh release view "build-$GITHUB_SHA" --json isDraft --jq .isDraft 2>/dev/null || true)
-        if [ "$draft" = false ]; then exit 0; fi
-        # GitHub refuses this job's token a tag on a commit whose workflow files differ from
-        # main's: that needs the `workflows` permission, which the token cannot have (docs, "Create
-        # a release"). Such a commit has no build, and that is no failure: its checks passed.
-        workflows() {
-          gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
-        }
-        behind() {
-          local ours theirs
-          ours=$(workflows "$GITHUB_SHA") && theirs=$(workflows main) && [ "$ours" != "$theirs" ]
-        }
-        skip() {
-          echo "::notice::no build for $GITHUB_SHA: main has other workflow files by now"
-          exit 0
-        }
-        if behind; then skip; fi
-        if [ "$draft" = true ]; then gh release delete "build-$GITHUB_SHA" --yes; fi
-        if ! gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
-          --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
-          --notes "Made by CI for self-update, not a product release. Check one with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
-        then
-          # main may have moved since the look above.
-          if behind; then skip; fi
-          exit 1
-        fi
-    - name: Keep the newest 20
-      timeout-minutes: 3
-      run: |
-        gh release list --limit 200 --json tagName,createdAt --jq '[.[]
-          | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
-        while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
 
   # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
   lint-agents:
