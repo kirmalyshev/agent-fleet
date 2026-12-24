@@ -33,6 +33,9 @@ import {
 } from 'lucide-react';
 import {TABS, type Address, type Tab} from './address.ts';
 import {Alerts} from './Alerts.tsx';
+import {BoardKeys} from './BoardKeys.tsx';
+import {Hinted} from './KeyHint.tsx';
+import {keyFor} from './keys.ts';
 import {age, tabCounts} from './board.ts';
 import {useTaskTruth} from './GiveTask.tsx';
 import {StartNew} from './StartNew.tsx';
@@ -289,19 +292,21 @@ export function Frame({
             {TABS.filter(id => id !== 'more').map(id => {
               const count = counts[id];
               return (
-                <SideNavItem
-                  key={id}
-                  label={VIEWS[id].label}
-                  icon={VIEWS[id].icon}
-                  href={`#${id}`}
-                  isSelected={id === tab}
-                  endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'warning' : 'neutral'} />}
-                />
+                <Hinted key={id} label={VIEWS[id].label} of={keyFor('go', id)}>
+                  <SideNavItem
+                    label={VIEWS[id].label}
+                    icon={VIEWS[id].icon}
+                    href={`#${id}`}
+                    isSelected={id === tab}
+                    endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'warning' : 'neutral'} />}
+                  />
+                </Hinted>
               );
             })}
           </SideNavSection>
         </SideNav>
       }>
+      <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
       <Body
         tab={tab}
         card={address.card}

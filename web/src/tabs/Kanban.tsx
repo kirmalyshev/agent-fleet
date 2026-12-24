@@ -8,10 +8,8 @@ import {Grid} from '@astryxdesign/core/Grid';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {Search} from 'lucide-react';
 import {folded} from '../answers.ts';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
@@ -19,6 +17,7 @@ import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbo
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth} from './Inbox.tsx';
+import {Filter} from '../Filter.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const since = (at: string) => age(Date.now() - Date.parse(at));
@@ -229,7 +228,7 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
             </Text>
           </VStack>
         </StackItem>
-        <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={filter} onChange={setFilter} />
+        <Filter value={filter} onChange={setFilter} />
       </HStack>
       {!cards.length ? (
         filter.trim() ? (
