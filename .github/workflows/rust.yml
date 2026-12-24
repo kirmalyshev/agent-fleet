@@ -160,15 +160,15 @@ jobs:
       timeout-minutes: 3
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
 
-  # The web tests on two machines (#1563). `web/test/shards.ts` says which files each takes. They
-  # need no Rust: they run the committed page.
+  # The web tests on three machines (#1563). `web/test/shards.ts` says which files each takes. They
+  # need no Rust: they run the committed page. The one that needs the hub is in `host-install`.
   web-shard:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     defaults:
       run:
         working-directory: web
@@ -179,10 +179,18 @@ jobs:
       timeout-minutes: 5
       with:
         node-version: 22
-        cache: npm
-        cache-dependency-path: web/package-lock.json
-    - run: npm ci
+    # The installed packages as they are, for one lock file: restored, there is nothing to install.
+    - id: modules
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      timeout-minutes: 3
+      continue-on-error: true
+      with:
+        path: web/node_modules
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - name: Install the web packages
+      if: steps.modules.outputs.cache-hit != 'true'
       timeout-minutes: 5
+      run: npm ci
     # The committed page is what `web/` builds, so `cargo build` needs no Node (#1253).
     - name: Build
       if: matrix.shard == 1
@@ -200,46 +208,9 @@ jobs:
       timeout-minutes: 5
       run: npm run test:shard -- ${{ matrix.shard }}
 
-  # The Panes tab on tmux, against the built hub (#1500). The cache is `host-install`'s, which
-  # builds the same binary.
-  web-hub:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: web
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-    - uses: actions/setup-node@v4
-      timeout-minutes: 5
-      with:
-        node-version: 22
-        cache: npm
-        cache-dependency-path: web/package-lock.json
-    - run: npm ci
-      timeout-minutes: 5
-    - name: Install the test browser
-      timeout-minutes: 5
-      run: npx playwright install --only-shell chromium
-    - uses: ./.github/actions/rust-cache
-      timeout-minutes: 5
-      continue-on-error: true
-      with:
-        key: host-install
-    - name: Build the hub
-      timeout-minutes: 10
-      run: cargo build
-    - name: Install tmux
-      timeout-minutes: 5
-      run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
-    - name: Tests
-      timeout-minutes: 5
-      run: AGENT_FLEET_BIN="$GITHUB_WORKSPACE/target/debug/agent-fleet" npm run test:shard -- hub
-
   # The check the merge gate reads, as `build` is for Rust.
   web:
-    needs: [web-shard, web-hub]
+    needs: [web-shard, host-install]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -254,21 +225,53 @@ jobs:
 
   # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
   # root path no unit test can run. Linux only; macOS runs its check in `build-macos`.
+  # It builds the hub, so the one web test that needs it runs here too (#1563); `web` counts it.
   host-install:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+    - uses: actions/setup-node@v4
+      timeout-minutes: 5
+      with:
+        node-version: 22
+    # The installed packages as they are, for one lock file: restored, there is nothing to install.
+    - id: modules
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      timeout-minutes: 3
+      continue-on-error: true
+      with:
+        path: web/node_modules
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
-    - name: Build
+    # The web test's packages and browser install while the hub builds.
+    - id: build
+      name: Build the hub, and set up its web test
       timeout-minutes: 15
-      run: cargo build
+      env:
+        MODULES_CACHED: ${{ steps.modules.outputs.cache-hit }}
+      run: |
+        (
+          cd web
+          if [ "$MODULES_CACHED" != true ]; then npm ci; fi
+          npx playwright install --only-shell chromium
+        ) >"$RUNNER_TEMP/web-setup.log" 2>&1 &
+        cargo build
+        wait "$!" || { cat "$RUNNER_TEMP/web-setup.log"; exit 1; }
     - name: Install and launch the host as root
       timeout-minutes: 5
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
+    # Whatever became of the step above, so that each failure is named.
+    - name: "Web test: the Panes tab on tmux, against this hub"
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 5
+      working-directory: web
+      run: |
+        command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+        AGENT_FLEET_BIN="$GITHUB_WORKSPACE/target/debug/agent-fleet" npm run test:shard -- hub
 
   # The binaries a machine can install instead of compiling (#1370). A host's own command plus
   # `--target`, so the same profile and features. No dependency cache and no third-party action:
