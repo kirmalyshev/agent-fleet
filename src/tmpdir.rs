@@ -4,6 +4,7 @@
 //! Outside the worktree so a tool that walks the repository never meets the agent's mktemps.
 
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Where every agent's scratch dir on this machine lives: the platform cache dir's
@@ -166,9 +167,104 @@ pub fn size_known(d: &Path) -> (u64, bool) {
     .fold((0, true), |(b, ok), (x, k)| (b + x, ok && k))
 }
 
+/// The size of a tree that is about to be removed (#1343).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Sizes {
+    /// As `size` counts it: every file's length, every link of it. What a kept tree holds.
+    pub held: u64,
+    /// File lengths that removing the tree frees: each file once, and none that a hard link
+    /// outside the tree still holds (a package cache's).
+    pub freed: u64,
+    /// The same in disk blocks, directories and links included: `du`'s number less the shared.
+    pub disk: u64,
+    /// False when something under the tree could not be read: the numbers are lower bounds.
+    pub exact: bool,
+}
+
+/// `Sizes` of `d`, symlinks not followed; a missing `d` is read and holds nothing.
+pub fn sizes(d: &Path) -> Sizes {
+    let mut out = Sizes {
+        exact: true,
+        ..Sizes::default()
+    };
+    // Files with more than one link: (links seen under `d`, all links, length, blocks).
+    let mut linked: std::collections::HashMap<(u64, u64), (u64, u64, u64, u64)> =
+        Default::default();
+    let mut todo = vec![d.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) => {
+                out.exact &= p == d && e.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        let blocks = meta.blocks() * 512;
+        if meta.is_dir() {
+            out.disk += blocks;
+            match std::fs::read_dir(&p) {
+                Ok(rd) => {
+                    for e in rd {
+                        match e {
+                            Ok(e) => todo.push(e.path()),
+                            Err(_) => out.exact = false,
+                        }
+                    }
+                }
+                Err(_) => out.exact = false,
+            }
+            continue;
+        }
+        let len = if meta.is_file() { meta.len() } else { 0 };
+        out.held += len;
+        if meta.nlink() > 1 {
+            linked
+                .entry((meta.dev(), meta.ino()))
+                .or_insert((0, meta.nlink(), len, blocks))
+                .0 += 1;
+        } else {
+            out.freed += len;
+            out.disk += blocks;
+        }
+    }
+    for (seen, links, len, blocks) in linked.into_values() {
+        if seen >= links {
+            out.freed += len;
+            out.disk += blocks;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1343: a package cache's hard link keeps the file, so removing the tree frees none of it;
+    /// a file linked twice inside the tree goes, and counts once.
+    #[test]
+    fn sizes_leaves_out_what_a_link_outside_the_tree_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let (tree, cache) = (root.path().join("tree"), root.path().join("cache"));
+        std::fs::create_dir_all(tree.join("venv")).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(tree.join("own"), [1u8; 10_000]).unwrap();
+        std::fs::hard_link(tree.join("own"), tree.join("venv/again")).unwrap();
+        std::fs::write(cache.join("pkg"), [2u8; 70_000]).unwrap();
+        std::fs::hard_link(cache.join("pkg"), tree.join("venv/pkg")).unwrap();
+        let got = sizes(&tree);
+        assert_eq!(got.held, size(&tree));
+        assert_eq!(got.held, 90_000);
+        assert_eq!(got.freed, 10_000);
+        assert!(got.exact && (10_000..70_000).contains(&got.disk), "{got:?}");
+        assert_eq!(
+            sizes(&root.path().join("none")),
+            Sizes {
+                exact: true,
+                ..Sizes::default()
+            }
+        );
+    }
     use std::process::Command;
 
     /// #1444: a held scratch is kept while its tree is there; a respawn under the name releases

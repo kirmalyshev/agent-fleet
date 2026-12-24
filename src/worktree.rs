@@ -363,9 +363,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn git_within(dir: &Path, args: &[&str], limit: std::time::Duration) -> Option<String> {
-    let mut c = std::process::Command::new("git");
-    c.arg("-C").arg(dir).args(args);
-    let out = crate::kill::limited_sync(c, limit).ok()?;
+    let out = crate::kill::limited_sync(crate::git::command(dir, args), limit).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

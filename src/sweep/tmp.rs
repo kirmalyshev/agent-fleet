@@ -166,9 +166,10 @@ pub async fn sweep_tmp(
             Err((_, why)) => Some(why),
             Ok(()) => judge(&path, is_dir, &found, &clones, probe, pr_head).await,
         };
-        let bytes = super::measured_size(&path).await;
+        let size = super::measured_sizes(&path).await;
+        let bytes = size.freed;
         if let Some(why) = why {
-            rep.keep(path.display().to_string(), bytes, why);
+            rep.keep(path.display().to_string(), size.held, why);
             continue;
         }
         match remove(&path, is_dir, uid, probe, pr_head).await {
@@ -177,7 +178,7 @@ pub async fn sweep_tmp(
                 rep.removed
                     .push(format!("{} ({:.1} GB)", path.display(), bytes as f64 / 1e9));
             }
-            Err(why) => rep.keep(path.display().to_string(), bytes, why),
+            Err(why) => rep.keep(path.display().to_string(), size.held, why),
         }
     }
 }

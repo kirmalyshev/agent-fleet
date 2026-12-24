@@ -1508,37 +1508,18 @@ pub fn live_strays(
     strays_in(procs, before, trees, exclude, now, min, LIVE_WHY)
 }
 
-/// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
-/// `du` on a big tree blocks and can take a while: `dir_bytes_wait` runs it off the runtime
-/// under `BLOCK_MAX` — a retire reports the bytes only when `du` answered in time.
-pub async fn dir_bytes_wait(dir: &Path) -> Option<u64> {
+/// The disk that removing `dir` frees (`tmpdir::Sizes::disk`), measured off the runtime under
+/// `BLOCK_MAX`; `None` when part of it could not be read or it took too long.
+pub async fn freeable_wait(dir: &Path) -> Option<u64> {
     let d = dir.to_path_buf();
-    tokio::time::timeout(
+    let got = tokio::time::timeout(
         BLOCK_MAX,
-        tokio::task::spawn_blocking(move || dir_bytes(&d)),
+        tokio::task::spawn_blocking(move || crate::tmpdir::sizes(&d)),
     )
     .await
     .ok()?
-    .ok()?
-}
-
-/// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
-pub fn dir_bytes(dir: &Path) -> Option<u64> {
-    let out = std::process::Command::new("du")
-        .arg("-sk")
-        .arg(dir)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| {
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .next()
-                .and_then(|k| k.parse::<u64>().ok())
-                .map(|k| k * 1024)
-        })
-        .flatten()
+    .ok()?;
+    got.exact.then_some(got.disk)
 }
 
 /// A byte count in the unit that names it best: `3.6 GB`, `412 MB`, `8 KB`, `120 B`.
@@ -3192,14 +3173,5 @@ pub(crate) mod tests {
         assert_eq!(bytes(8_400), "8.4 KB");
         assert_eq!(bytes(412_000_000), "412.0 MB");
         assert_eq!(bytes(3_650_000_000), "3.6 GB");
-    }
-
-    #[test]
-    fn dir_bytes_counts_what_du_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("f"), [0u8; 4096]).unwrap();
-        let n = dir_bytes(dir.path()).unwrap();
-        assert!(n >= 4096, "{n}");
-        assert!(dir_bytes(&dir.path().join("none")).is_none());
     }
 }

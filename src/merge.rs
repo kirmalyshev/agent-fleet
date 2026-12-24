@@ -1085,19 +1085,8 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
 /// Environment that would point git at another repository or inject configuration. SSH and
 /// credential helpers stay inherited; these never do.
 fn scrub_git_env(cmd: &mut tokio::process::Command) {
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
+    crate::git::by_directory(cmd.as_std_mut());
+    for key in ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
         cmd.env_remove(key);
     }
     for (key, _) in std::env::vars_os() {
@@ -1110,11 +1099,8 @@ fn scrub_git_env(cmd: &mut tokio::process::Command) {
 
 /// `git -C dir args`: Ok(stdout) on exit 0, Err(stderr) otherwise.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(std::process::Stdio::null());
+    let mut cmd = crate::git::command_async(dir, args);
+    cmd.stdin(std::process::Stdio::null());
     scrub_git_env(&mut cmd);
     let out = cmd
         .kill_on_drop(true)
