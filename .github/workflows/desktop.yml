@@ -1,0 +1,47 @@
+name: Desktop app
+
+# The app is a workspace of its own (desktop/), which rust.yml never builds. Only what can change
+# it runs this. web/index.html: the app knows the board by its title.
+on:
+  push:
+    branches: [ "main" ]
+    paths: &paths
+      - 'desktop/**'
+      - 'web/index.html'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/desktop.yml'
+  pull_request:
+    branches: [ "main" ]
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - name: WebKitGTK and what Tauri links
+      timeout-minutes: 5
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+    - name: Format
+      timeout-minutes: 3
+      run: cargo fmt --check
+    - name: Clippy
+      timeout-minutes: 10
+      run: cargo clippy --locked --all-targets -- -D warnings
+    - name: Tests
+      timeout-minutes: 5
+      run: cargo test --locked

@@ -72,6 +72,8 @@ for PR states.
 ## Code map
 
 One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated JSON Schema.
+The desktop app is apart, in `desktop/` ([its README](desktop/README.md)): a Tauri window on the
+board, built and tested by `.github/workflows/desktop.yml`, not by the commands above.
 
 | File | What |
 |---|---|
