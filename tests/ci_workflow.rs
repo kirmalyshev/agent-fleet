@@ -491,3 +491,21 @@ fn web_passes_only_when_every_part_succeeded() {
     }
     assert!(job(&text, "web-hub").contains("        key: host-install\n"));
 }
+
+/// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.
+#[test]
+fn a_closed_pr_cancels_its_run_and_runs_no_job() {
+    let cancel = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/cancel-closed.yml"),
+    )
+    .unwrap();
+    let main = workflow();
+    assert!(main.starts_with("name: Rust\n"), "the group below names it");
+    assert!(main.contains("group: ${{ github.workflow }}-${{ github.event.pull_request.number ||"));
+    assert!(cancel.contains(
+        "  group: Rust-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n"
+    ));
+    let (on, jobs) = cancel.split_once("\njobs:\n").expect("jobs");
+    assert!(on.contains("  pull_request:\n    types: [closed]\n") && !on.contains("push:"));
+    assert!(jobs.contains("\n    if: false\n"), "{jobs}");
+}
