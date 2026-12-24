@@ -13,7 +13,7 @@ import type {Tab} from './address.ts';
 
 const BAR: {id: Tab; label: string; icon: LucideIcon}[] = [
   {id: 'inbox', label: 'Inbox', icon: Inbox},
-  {id: 'panes', label: 'Panes', icon: SquareTerminal},
+  {id: 'panes', label: 'Talk', icon: SquareTerminal},
   {id: 'agents', label: 'Agents', icon: Bot},
   {id: 'more', label: 'More', icon: Ellipsis},
 ];

@@ -19,6 +19,7 @@ import {TextArea} from '@astryxdesign/core/TextArea';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {PencilLine} from 'lucide-react';
+import {AnswerCard} from '../AnswerCard.tsx';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {CommandBlock} from '../CommandBlock.tsx';
@@ -490,7 +491,7 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions) => {
   };
 };
 
-function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
+export function AskCard({item, board, token, skew, kept, mine, isMarked, actions, isPhone}: {
   item: Item;
   board: Board;
   token: string;
@@ -499,6 +500,8 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
   mine?: Answer;
   isMarked: boolean;
   actions: Actions;
+  /** Answer controls a finger can hit, as on the phone's question screen. */
+  isPhone?: boolean;
 }) {
   const {id, ask, answer} = item;
   const task = ask.task ? (board.state.tasks[ask.task] as {url?: string | null} | undefined) : undefined;
@@ -542,7 +545,9 @@ function AskCard({item, board, token, skew, kept, mine, isMarked, actions}: {
               <Button label="Keep it" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
             </HStack>
           )}
-          {kept.note === undefined ? (
+          {isPhone ? (
+            <AnswerCard item={item} kept={kept} actions={actions} />
+          ) : kept.note === undefined ? (
             <>
               <Options item={item} current={answer?.answer} isDisabled={false} onChoose={option => actions.choose(item, option)} />
               <Reply item={item} kept={kept} actions={actions} />

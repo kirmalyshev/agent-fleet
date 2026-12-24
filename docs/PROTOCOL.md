@@ -2286,7 +2286,10 @@ refuses, killing nothing, when any pid is:
   caller's when `/proc/locks` shows it holding the lock on a `replica.db` in the caller's own
   worktree or fleet scratch dir, or that of an agent it leads. The file is compared by device and
   inode, with no link on the way, one hard link, and outside every registered data dir and every
-  tree recorded for another agent inside that ground. A lock on a registered instance's database,
+  tree recorded for another agent inside that ground. The kernel hands `/proc/locks` out a page
+  at a time, so one read of it can miss a held lock (#1636): `kill` reads it five times, takes the
+  lock that proves the host only when two reads have it, and refuses on a line that any one of
+  them has. A lock on a registered instance's database,
   such a database that cannot be examined, a lock table that does not read, and a lock without a
   named holder refuse. So does a host whose data dir is directly in `/tmp`: nothing says whose it
   is. A real instance that somebody put into an agent's worktree or scratch dir without
