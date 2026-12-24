@@ -179,6 +179,38 @@ test('the light theme colours the terminal for a light screen, and the dark one 
     assert.equal(await back(), 'rgb(22, 22, 26)');
   }));
 
+/** One more write at the pane's own size. */
+const writes = (text: string) => JSON.stringify({type: 'terminal.frame', width: 223, height: 30, bytes: Buffer.from(text).toString('base64')});
+
+// A program that prints what its terminal answered a colour query sets that colour (#1850).
+test('a colour the program sets is not taken: the theme keeps both, so text stays readable', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    const colours = () =>
+      page.locator('[data-pane]').evaluate(node => [getComputedStyle(node.querySelector('.xterm-scrollable-element')!).backgroundColor, getComputedStyle(node.querySelector('.xterm-rows')!).color]);
+    for (const theme of ['light', 'dark']) {
+      const other = page.getByRole('button', {name: `Switch to ${theme} mode`});
+      await page.getByRole('button', {name: /^Switch to (light|dark) mode$/}).waitFor();
+      if (await other.count()) await other.click();
+      await shows(page, count => count === 30);
+      const before = await colours();
+      pane.send(writes('\x1b]11;rgb:0000/0000/0000\x07\x1b]10;#000000\x07\x1b]4;7;#000000\x1b\\\x1b[1;1Hset'));
+      await page.locator('[data-pane] .xterm-rows').getByText('set').waitFor();
+      assert.deepEqual(await colours(), before, theme);
+    }
+  }));
+
+test('an emoji takes the two cells the program counts for it', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    // Placed at the third column: right after an emoji of two cells, one space after one of one.
+    pane.send(writes('\x1b[1;1H\x1b[2K🚀\x1b[1;3Hz✅\x1b[1;6Hz'));
+    await page.waitForFunction(() => document.querySelector('[data-pane] .xterm-rows > div')!.textContent!.includes('z'));
+    assert.equal((await rows(page).first().textContent())!.trimEnd(), '🚀z✅z');
+  }));
+
 test('a phone opens Panes on the list, and a row opens that agent without the bar', () =>
   hub.open('#tab=panes&token=good', PHONE, async page => {
     await page.routeWebSocket(/\/board\/pane\?/, () => {});
