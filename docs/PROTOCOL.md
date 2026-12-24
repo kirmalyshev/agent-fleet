@@ -1480,7 +1480,7 @@ how many worktrees may hold any of a set of resources at once.
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 2 hours, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 75 min after it was asked (the wait for another update's lock, 35 min, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
-| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
+| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long. A macOS host reports `behind_since` only once there is a newer published commit to take, or after 2 hours with none. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
@@ -3684,7 +3684,12 @@ first again 30 min later.
 has not answered it yet — or however old, when its `target` is the commit the binary already
 runs — in the clone its binary was built from: refuses a clone not on `main`
 or with uncommitted changes to tracked files, fetches `origin/main` and merges it with
-`git merge --ff-only`. When the pulled head is the commit it already runs — or the request's
+`git merge --ff-only`. A macOS host moves no further than a **published** commit (#1751): when
+the commits after its own change what the binary is built from, it merges and builds the newest
+first-parent commit of `origin/main` that has a `build-<commit>` tag on the remote, the tag of the
+release CI publishes once every check is green, the macOS one too. With no such commit after its
+own it answers `failed` and says so, and it refuses a clone already moved past that commit. Linux
+hosts take the head of `origin/main`. When the pulled head is the commit it already runs — or the request's
 `target` is — it answers `current` with that commit and does nothing else. Otherwise it compares the
 commit its binary reports with that head. When every changed path is outside `src/`, is not a
 root `Cargo.*` file and is not `rust-toolchain.toml` or `build.rs`, the update ends there: the clone has fast-forwarded, but the

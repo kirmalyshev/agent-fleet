@@ -2446,7 +2446,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                     "build",
                     *name,
                     format!(
-                        "runs {}, behind origin/main for {} (agent-fleet self-update)",
+                        "runs {}, behind origin/main for {} (agent-fleet self-update; a macOS host takes only a published build)",
                         short(h.commit.as_deref()),
                         ago(now, since)
                     ),
@@ -4472,7 +4472,7 @@ mod tests {
         assert_eq!(kinds(&f), vec![("build", "a"), ("build", "b")], "{f:#?}");
         assert_eq!(
             f[0].detail,
-            "runs 1111111, behind origin/main for 40m (agent-fleet self-update)"
+            "runs 1111111, behind origin/main for 40m (agent-fleet self-update; a macOS host takes only a published build)"
         );
         // #1468: held by a merge, it is said from 10 min on, and in place of that line.
         for name in ["a", "b"] {
