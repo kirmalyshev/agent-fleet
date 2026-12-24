@@ -911,6 +911,19 @@ async fn run_spawn(
             .with_context(|| format!("profile {:?}", r.profile))?;
     }
     check_mcp_kind(&r.profile, &prof.kind, &r.mcp)?;
+    if prof.kind == "cursor" {
+        // A test's spawn asks its own stand-in, never the machine's program.
+        let path = if cfg!(test) {
+            crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+        } else {
+            std::env::var_os("PATH")
+        };
+        if let Some(path) = path
+            && let Some(why) = crate::setup::cursor_is_grok(&path).await
+        {
+            bail!("profile {:?}: {why}", r.profile);
+        }
+    }
     if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
     }
@@ -6330,6 +6343,23 @@ profile = "devin"
 \x20                                              v2026.10.01-e373342\n\
 \x20                                              Press any key to log in...\n\
 \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+
+    #[tokio::test]
+    async fn a_cursor_profile_that_would_start_grok_is_refused_before_a_tree() {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("cursor-agent");
+        crate::write_script(&program, "#!/bin/sh\necho 'grok 2.0.25 (d45bc0d81417)'\n");
+        let (calls, r) = program_spawn("cursor", &[]).await;
+        std::fs::remove_file(&program).unwrap();
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok);
+        assert!(e.contains("is Grok Build"), "{e}");
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_signed_out_cursor_fails_the_spawn_without_a_key() {

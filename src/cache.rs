@@ -37,6 +37,7 @@ const NEVER_AN_AGENTS: &[&str] = &[
     "devin",
     "go-build",
     "google-chrome",
+    "grok",
     "huggingface",
     "ms-playwright",
     "node-gyp",

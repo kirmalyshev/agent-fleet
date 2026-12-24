@@ -2512,13 +2512,13 @@ blocks the tool call when it is there.
 
 Agents are pane processes: the fleet knows an agent only because herdr hosts it. Two guards
 enforce it. `agent-fleet hook bash` (the Claude Code / Devin CLI `PreToolUse` hook) refuses a
-shell command that starts `claude`, `devin`, `codex`, `agy`, `omp` or
-`cursor-agent` for a session — behind `sudo`, `nohup`,
+shell command that starts `claude`, `devin`, `codex`, `agy`, `omp`,
+`cursor-agent` or `grok` for a session — behind `sudo`, `nohup`,
 `xargs`, `timeout`, `sh -c`, `eval`, `env` or `&` — and points at `agent-fleet spawn` and `herdr
 agent start`; the read-only and admin forms (`--version`, `--help`, `auth status`, `doctor`,
 `models`, `mcp list`/`mcp get`, `update --check`; also `cursor-agent status`, `whoami`, `about`
-and `--list-models`) pass, and so do one-shot runs that answer and
-exit (`claude -p`, `codex exec`, `agy -p`, `cursor-agent -p`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
+and `--list-models`, and `grok whoami`, `usage`, `inspect` and `about`) pass, and so do one-shot runs that answer and
+exit (`claude -p`, `codex exec`, `agy -p`, `cursor-agent -p`, `grok -p`/`--single`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
 the caller's pane tree, so the host counts them as managed. And the host's process scan reports every
 agent-program process it finds outside all of herdr's pane trees as `agent.unmanaged` (a process
 is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, or on a tmux host the fleet's own tmux server (`agent-fleet-<instance>`, never a person's own tmux), the host's own process tree is excluded, and so is
@@ -2537,6 +2537,15 @@ Cursor's CLI (`cursor-agent`) runs on its own bundled node, so `ps` calls it `Ma
 Cursor's `index.js` (under `cursor-agent/versions/`, or started as `cursor-agent`), never by that
 name alone: a plain node process and the Cursor desktop app are not agents. Its `worker-server`
 child is no agent either; it is stopped like any other leftover.
+
+Grok Build is an agent too: the process is called by the link that started it. `grok` counts by
+name; `agent-host` (its own file, `agent-host-<version>-<os>`) counts as `grok`, and so does a
+process called `agent` whose file is that one. Its `agent-host` and `leader` daemons count with it,
+so `agent-fleet kill` refuses them; `grok leader kill` stops the leaders.
+
+Grok also installs itself as `cursor-agent`, so that name is no proof of Cursor's CLI. A `cursor`
+spawn and `coordinator cursor` run `cursor-agent --version` and refuse when the answer starts with
+`grok `, before any tree is made; `init` then writes no `cursor` profile.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
