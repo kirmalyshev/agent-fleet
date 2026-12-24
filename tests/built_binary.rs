@@ -2058,3 +2058,54 @@ fn an_offline_dep_add_is_refused_for_a_task_neither_replica_nor_spool_has() {
     assert!(err.contains("retry when the hub is back"), "{err}");
     assert!(!fleet.join("spool.jsonl").exists());
 }
+
+/// #1559: a host whose data dir is disposable does not take a multiplexer it was not given.
+/// Every start here is refused or ended at once, and its paths are all inside the temp dir.
+#[test]
+fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
+    use std::io::{BufRead as _, BufReader};
+    let t = tempfile::tempdir().unwrap();
+    let config = t.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    let sock = t.path().join("no-herdr.sock");
+    let host = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["host", "--session", "s"])
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", t.path())
+            .env("AGENT_FLEET_HOME", t.path().join("data"))
+            .env("AGENT_FLEET_CONFIG_DIR", &config)
+            .env("HERDR_SOCKET_PATH", &sock);
+        c
+    };
+    let refused = |mux: &str, names: &[&str]| {
+        std::fs::write(config.join("fleet.toml"), format!("mux = \"{mux}\"\n")).unwrap();
+        let out = host(&[]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("a scratch host"), "{err}");
+        for n in names {
+            assert!(err.contains(n), "{n}: {err}");
+        }
+    };
+    refused("herdr", &["HERDR_SOCKET_PATH", "--herdr-socket"]);
+    refused("tmux", &["TMUX_TMPDIR"]);
+    refused("orca", &["Orca"]);
+
+    std::fs::write(config.join("fleet.toml"), "mux = \"herdr\"\n").unwrap();
+    let mut child = host(&["--herdr-socket", sock.to_str().unwrap()])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Among its first lines, before it connects to anything.
+    let said = BufReader::new(child.stderr.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .take(3)
+        .any(|l| l.contains("SCRATCH host"));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(said);
+}

@@ -2962,6 +2962,7 @@ profile = "work"
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = Host::new(
             cfg,

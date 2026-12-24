@@ -381,7 +381,9 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
-A host started by hand stays down after an update. The hub follows a replaced binary by itself
+A host started by hand stays down after an update.
+(A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
+[scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
 (same pid), so it needs a supervisor only to start at login and to recover from a crash. The new hub
 binds its addresses before it refolds the log, so a request made during the refold waits for it
 instead of being refused; only the instant of the restart itself is not covered.

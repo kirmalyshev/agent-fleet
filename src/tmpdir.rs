@@ -17,7 +17,14 @@ pub fn base() -> Option<PathBuf> {
             std::env::temp_dir().join(format!("agent-fleet-test-{}-{t}", std::process::id())),
         );
     }
-    cache_base()
+    KEPT.get().cloned().or_else(cache_base)
+}
+
+static KEPT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// From now on this process's `base` is inside `data_dir` (a scratch host, #1559).
+pub fn keep_inside(data_dir: &std::path::Path) {
+    let _ = KEPT.set(data_dir.join("tmp"));
 }
 
 /// The real scratch root, also under `cfg(test)`.

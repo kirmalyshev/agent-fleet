@@ -3581,6 +3581,33 @@ the CLI writes it as `host:<this machine>`, but that is a schema rule, **not acc
 the hub has one shared token and an actor names itself, so anyone holding the token can still
 write it, as any other event. Treat the token as the right to restart the fleet.
 
+### Scratch hosts
+
+A **scratch host** is an `agent-fleet host` whose data dir is disposable (#1559): canonical,
+it lies inside `/tmp`, `/var/tmp`, `/var/folders` or the fleet's per-agent scratch base (of the
+process's `HOME` or of the user's own). `$TMPDIR` is not read, and a path that does not resolve
+is not disposable. No flag declares it. A data dir inside a worktree is not detected. This is
+not the rule `kill` uses for a test daemon, which asks whose a process is (#1589): there a
+bare temp root does not count and a worktree does.
+
+It says so in one line at start, and then:
+
+- **Multiplexer.** It does not start on one it was not given: herdr only with `--herdr-socket`
+  (not `HERDR_SOCKET_PATH`), tmux only with a `TMUX_TMPDIR` that is a disposable directory of
+  its own, T3Code only with a disposable config dir, Orca never.
+- **Repositories.** It connects only checkouts that are disposable too, so spawn, retire,
+  merge, review, chores and tree locks reach no other.
+- **Does not run:** the disk sweep (timed, on low disk, or asked: `sweep` is answered
+  `scratch host: nothing swept`), with its low-disk pass, `[sweep] clean` and stopping of
+  leaked processes; self-update (`update` is answered as failed); the stopping of orphans and
+  of what a retired agent left; the release of a dead `[[locks]]` holder; quota probes;
+  coordinator rotation; the close of orphan PRs.
+- **Agents' scratch folders** are inside its data dir, so a spawn or retire reaches no live
+  agent's folder.
+
+Its other loops write to its own hub and data dir or act on its own panes. A spawn in one of
+its repositories also writes what the agent program keeps in `HOME` (folder trust).
+
 **Automatic trigger.** Every 5 minutes a host fetches `origin/main` of its clone. When the commit
 its binary was built from is an ancestor of `origin/main`, not equal to it, and the difference
 touches `src/`, a root `Cargo.*` file, `rust-toolchain.toml` or `build.rs`, it writes `update.requested` with `host`
