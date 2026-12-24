@@ -38,7 +38,7 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
             if found.is_empty() {
                 println!(
                     "no agent program ({}) on PATH: every profile is in; keep the ones you use",
-                    setup::KINDS.join(", ")
+                    crate::program::offered().join(", ")
                 );
             } else {
                 println!("profiles: {}", found.join(", "));

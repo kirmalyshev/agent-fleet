@@ -11,9 +11,6 @@ use crate::fleet_config::{
 };
 use anyhow::{Context, Result, bail};
 
-/// The agent programs `init` looks for, as profile kinds.
-pub const KINDS: [&str; 6] = ["claude", "codex", "devin", "agy", "omp", "cursor"];
-
 /// Grok Build installs itself as `cursor-agent` too, so that name is no proof of Cursor's CLI.
 /// The first line of `--version` when it is proof of Grok; `None` when the program says anything
 /// else or cannot be asked.
@@ -91,10 +88,7 @@ fn refuse_grok(program: &Path, version: &str) -> String {
 
 /// The executable of a kind: its own name, but for Cursor's.
 fn executable(kind: &str) -> &str {
-    match kind {
-        "cursor" => crate::kill::CURSOR,
-        other => other,
-    }
+    crate::program::Program::of(kind).map_or(kind, |p| p.process)
 }
 
 /// The reference config is the template: what init writes is what the docs explain.
@@ -114,7 +108,7 @@ fn kinds_in(path: &std::ffi::OsStr) -> Vec<&'static str> {
     if let Some(why) = &grok {
         eprintln!("agent-fleet: no cursor profile: {why}");
     }
-    KINDS
+    crate::program::offered()
         .into_iter()
         .filter(|k| *k != "cursor" || grok.is_none())
         .filter(|k| {
@@ -1260,12 +1254,13 @@ digest_sec = 0
 
     #[test]
     fn init_writes_a_valid_fleet_toml_for_every_set_of_programs_on_path() {
-        for mask in 0..(1usize << KINDS.len()) {
-            let found: Vec<&str> = KINDS
-                .into_iter()
+        let kinds = crate::program::offered();
+        for mask in 0..(1usize << kinds.len()) {
+            let found: Vec<&str> = kinds
+                .iter()
                 .enumerate()
                 .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, k)| k)
+                .map(|(_, k)| *k)
                 .collect();
             let src = fleet_toml(&found);
             crate::fleet_config::FleetConfig::parse(&src)
