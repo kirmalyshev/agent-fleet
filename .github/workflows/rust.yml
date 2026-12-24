@@ -5,6 +5,8 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+    # `labeled`: so that adding `mac` starts the run that has the macOS job.
+    types: [opened, synchronize, reopened, labeled]
 
 env:
   CARGO_TERM_COLOR: always
@@ -72,32 +74,10 @@ jobs:
       timeout-minutes: 1
       run: find target/debug -type f -executable -size +50M -delete
 
-  # Which PRs take the macOS build before the merge (#1433). A push to main always runs it, so
-  # this job does not.
-  changes:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      macos: ${{ steps.paths.outputs.macos }}
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        # HEAD is GitHub's merge of the PR, HEAD^1 the base: their diff is the PR's change.
-        fetch-depth: 2
-    - id: paths
-      timeout-minutes: 1
-      run: |
-        diff=$(git diff --name-only --no-renames HEAD^1 HEAD)
-        echo "macos=$(printf '%s\n' "$diff" | scripts/ci-macos-needed.sh)" >>"$GITHUB_OUTPUT"
-
   build-macos:
-
-    needs: changes
-    # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
-    # `changes` job that failed, or did not run, leaves the output empty.
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    # Every push to main, and a PR only when it asks with the label `mac` (#1751): a Mac host
+    # takes only a published commit, and nothing is published unless this passed on it.
+    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')
     # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
@@ -360,7 +340,6 @@ jobs:
   # must not reach a program the machines run. Built on Intel: an arm64 runner did not come within
   # 19 minutes (tests/ci_workflow.rs).
   binary-macos:
-    # `changes` is skipped on a push, and a skip runs down the chain without a status function.
     if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}
     needs: build-macos
     runs-on: macos-26-intel
@@ -397,7 +376,6 @@ jobs:
   # Only a commit whose checks are all green is published. The one job that may write: it runs no
   # code of the crate or its dependencies.
   publish:
-    # `changes` is skipped on a push: without a status function here, so would this be.
     if: >-
       !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       needs.clippy.result == 'success' &&
