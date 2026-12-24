@@ -68,6 +68,7 @@ mod tell;
 mod tempscan;
 mod tick;
 mod tmpdir;
+mod tokens;
 mod top;
 mod transcripts;
 mod tree;
@@ -886,11 +887,11 @@ async fn main() -> Result<()> {
             let host_name = ctx.host_name();
             let plan = adopt::plan(&state, &host_name, &session, pane, name)
                 .map_err(anyhow::Error::msg)?;
-            let got = host::herdr_call(&sock, "agent.get", json!({ "target": pane })).await?;
-            if host::running_agent(&got).is_none() {
+            let got = mux::herdr_call(&sock, "agent.get", json!({ "target": pane })).await?;
+            if mux::running_agent(&got).is_none() {
                 bail!("pane {pane} holds no agent herdr knows");
             }
-            host::herdr_call(
+            mux::herdr_call(
                 &sock,
                 "agent.rename",
                 json!({ "target": pane, "name": name }),
@@ -1040,7 +1041,7 @@ async fn main() -> Result<()> {
                 std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
                 mux::session_here(|k| std::env::var(k).ok()),
             ) && let Ok(list) =
-                host::herdr_call(&mux::Mux::herdr(sock), "agent.list", json!({})).await
+                mux::herdr_call(&mux::Mux::herdr(sock), "agent.list", json!({})).await
             {
                 let panes: Vec<(String, Option<String>)> = list["agents"]
                     .as_array()

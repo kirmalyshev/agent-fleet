@@ -2386,7 +2386,7 @@ fn board_json(
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
         .iter()
-        .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
+        .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
     let inbox = s.inbox();
     let mut projected = s.board_projection(now, all_tasks);

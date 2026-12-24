@@ -17,13 +17,13 @@ use chrono::{DateTime, Duration, Utc};
 use crate::agent_id::agent_place;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
-use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
-pub(crate) use crate::state::{MADE, borrowed, made, made_parts, pr_of, sha_of, task_of};
-use crate::state::{State, TRUST_REF};
+use crate::spawn::{FleetConfig, load_in, name_problem, render};
+use crate::state::{
+    MADE, State, TRUST_REF, find_spawn, made, made_parts, pr_of, sha_of, task_of, task_project,
+};
 
 pub(crate) mod release;
 
-pub(crate) use crate::state::RECORDED_RETIRE_RULE;
 /// When the PR lifecycle recorded a review by `agent`, if it has. `Reviewed` exists only once
 /// that reviewer's spawn result landed, so a post still pending on that proof never answers this.
 /// The recording is durable evidence: a newer READY, a terminal merge or a reopen does not erase it.
@@ -3966,7 +3966,7 @@ mod tests {
         let mut by = |kind, id: &str, mut req: SpawnRequested, name: &str| {
             req.agent = format!("agent:h/s/{name}");
             apply(&mut s, kind, id, Known::SpawnRequested(Box::new(req)));
-            made(crate::spawn::find_spawn(&s, &format!("agent:h/s/{name}")).unwrap())
+            made(crate::state::find_spawn(&s, &format!("agent:h/s/{name}")).unwrap())
         };
         assert!(
             by(ActorKind::Host, "host:h", w.request.clone(), "a"),

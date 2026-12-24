@@ -6,11 +6,12 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 
+use crate::agent_id::short;
 use crate::event::*;
 use crate::host::Host;
 use crate::spawn::{
-    FleetConfig, brief_body, current_tasks, load_in, name_problem, no_checkout, render, short,
-    spawn_task, task_title,
+    FleetConfig, brief_body, current_tasks, load_in, name_problem, no_checkout, render, spawn_task,
+    task_title,
 };
 use crate::state::{Spawn, State};
 

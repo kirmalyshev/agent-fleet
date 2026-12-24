@@ -3,18 +3,16 @@
 // view of what an Inbox card does: the presses and the drafts are the Inbox's (`answers.ts`).
 import {useContext} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {IconButton} from '@astryxdesign/core/IconButton';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {ArrowUp} from 'lucide-react';
+import {Composer, FIELD} from './Attach.tsx';
+import {isUploading} from './attach.ts';
 import {ExtLink} from './ExtLink.tsx';
 import {currentIndex, deurl, needsNote, optParts, recommendedIndex, shortText, shortUrl, urlsIn, type Item} from './inbox.ts';
 import {setCard, type Card as Kept} from './inboxStore.ts';
 import {ManyRepos, NoteBox, sendFromField, type Actions} from './tabs/Inbox.tsx';
 
-function Options({item, onChoose}: {item: Item; onChoose: (option: string) => void}) {
+function Options({item, onChoose, isDisabled}: {item: Item; onChoose: (option: string) => void; isDisabled: boolean}) {
   const options = item.ask.options ?? [];
   const many = useContext(ManyRepos);
   const shown = (text: string) => shortText(deurl(text), many);
@@ -31,6 +29,7 @@ function Options({item, onChoose}: {item: Item; onChoose: (option: string) => vo
         return (
           <Button
             key={i}
+            isDisabled={isDisabled}
             variant={i === recommended ? 'primary' : 'secondary'}
             width="100%"
             label={[shown(label), marks, detail && shown(detail)].filter(Boolean).join(', ')}
@@ -70,20 +69,20 @@ function Field({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}
   const hasOptions = (item.ask.options?.length ?? 0) > 0;
   return (
     <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))}>
-      <HStack gap={2} vAlign="end" data-keep-seen="">
-        <StackItem size="fill" style={{minWidth: 0}}>
-          <TextArea
-            label={hasOptions ? 'A note with your pick, or a free answer' : 'Reply'}
-            isLabelHidden
-            placeholder={hasOptions ? 'A note, or your own answer' : 'Your answer'}
-            rows={draft ? 3 : 1}
-            width="100%"
-            value={draft}
-            onChange={value => setCard(item.id, {draft: value})}
-          />
-        </StackItem>
-        <IconButton label="Send" variant="secondary" icon={<Icon icon={ArrowUp} />} isDisabled={!draft.trim()} onClick={() => actions.send(item)} />
-      </HStack>
+      <div data-keep-seen="">
+        <Composer
+          field={item.id}
+          onSend={() => actions.send(item)}
+          text={{
+            'aria-label': hasOptions ? 'A note with your pick, or a free answer' : 'Reply',
+            placeholder: hasOptions ? 'A note, or your own answer' : 'Your answer',
+            rows: draft ? 3 : 1,
+            // It grows, and a phone's keyboard leaves little room.
+            style: {...FIELD, maxHeight: '5lh'},
+            onChange: event => setCard(item.id, {draft: event.target.value}),
+          }}
+        />
+      </div>
       {isConfirming ? (
         <VStack gap={2}>
           <Text type="supporting" color="secondary" wordBreak="break-word">{`Approve exactly: “${item.ask.question}”`}</Text>
@@ -103,7 +102,7 @@ export function AnswerCard({item, kept, actions}: {item: Item; kept: Kept; actio
   if (kept.note !== undefined) return <NoteBox item={item} kept={kept} actions={actions} />;
   return (
     <VStack gap={2}>
-      <Options item={item} onChoose={option => actions.choose(item, option)} />
+      <Options item={item} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
       <Field item={item} kept={kept} actions={actions} />
     </VStack>
   );
