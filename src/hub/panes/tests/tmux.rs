@@ -269,12 +269,52 @@ async fn fast_typing_with_pastes_and_control_keys_arrives_in_order() {
             want.push_str(&bytes);
         }
     }
-    until("all of it, in order", || fleet.rig.read("pay.got") == want).await;
+    arrives_in_order(&fleet, "pay.got", &want).await;
     assert_eq!(
         fleet.tmux.run(&["list-buffers"]),
         "",
         "no text stays behind"
     );
+}
+
+/// Waits for `want` in `file`. At each look what is there is a start of it, so a byte lost or
+/// out of order fails at once and names the place; else a failure says how much had arrived.
+async fn arrives_in_order(fleet: &Fleet, file: &str, want: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let got = fleet.rig.read(file);
+        let same = got
+            .bytes()
+            .zip(want.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let at = |s: &str| {
+            String::from_utf8_lossy(&s.as_bytes()[same..s.len().min(same + 20)]).into_owned()
+        };
+        assert!(
+            same == got.len(),
+            "lost or out of order at byte {same} of {}: sent {:?}, arrived {:?}",
+            want.len(),
+            at(want),
+            at(&got),
+        );
+        if started.elapsed().as_millis() % 1000 < 15 || got.len() == want.len() {
+            // Not `eprintln!`: the harness would keep it from a passing run's log.
+            use std::io::Write;
+            let now = started.elapsed();
+            let _ = writeln!(std::io::stderr(), "MEASURE {same}/{} {now:?}", want.len());
+        }
+        if got.len() == want.len() {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "in order but too slow: {same} of {} bytes in 20 s, next {:?}",
+            want.len(),
+            at(want),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
