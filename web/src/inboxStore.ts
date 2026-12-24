@@ -2,7 +2,7 @@
 // presses survive a reload.
 import {useSyncExternalStore} from 'react';
 import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
-import {TOKEN, load, save} from './storage.ts';
+import {TOKEN, load, save, TEAMS} from './storage.ts';
 import {askBoard} from './useBoard.ts';
 
 /** The task field's place among the presses and the drafts (#1496); an ask's id is never this. */
@@ -107,6 +107,7 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
 /** Signing out forgets all of it; what the hub saved stays saved. */
 export function forget() {
   answers.clear();
+  save(TEAMS, null);
   set({filter: '', cards: {}, open: {}});
 }
 

@@ -2375,8 +2375,8 @@ fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject>
         .map_err(|e| Reject::Internal(e.to_string()))
 }
 
-/// `/board` without its pictures and its `now`. `findings`, `worktree_of` and the Inbox are computed from
-/// the full state; `state` itself is only what the browser's views read.
+/// `/board` without its pictures and its `now`. `findings`, `worktree_of`, `under` and the Inbox are
+/// computed from the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
     all_tasks: bool,
@@ -2399,6 +2399,7 @@ fn board_json(
         &crate::doctor::findings(s, now),
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
+    put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(
