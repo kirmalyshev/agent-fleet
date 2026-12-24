@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, webUrl, type Item} from '../src/inbox.ts';
+import {breakLists, currentIndex, deurl, headingOf, inboxItems, isShort, layout, inboxOrder, listItem, linkify, linksIn, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, webUrl, revealed, splitCommands, type Item} from '../src/inbox.ts';
 
 test('an option that asks for a note needs one', () => {
   for (const option of [
@@ -215,4 +215,17 @@ test('an address the cut leaves unreadable stays as text and breaks nothing (#14
     assert.ok(!namesManyRepos([text]), text);
     assert.doesNotThrow(() => [linkify(text), shortText(text), linksIn(text)], text);
   }
+});
+
+test('the `$ ` lines of a context are its commands, and what a reader cannot see is written out (#1641)', () => {
+  assert.deepEqual(splitCommands("Facts.\n\n$ laptop: git commit -m 'a: b'\r\n$ echo a: b\n$5 a seat\n $ ls\n$ "), {
+    words: 'Facts.\n\n$5 a seat\n $ ls\n$ ',
+    commands: [{machine: 'laptop', command: "git commit -m 'a: b'"}, {machine: undefined, command: 'echo a: b'}],
+  });
+  assert.equal(revealed('ls -a é я'), 'ls -a é я');
+  // The characters `ask` refuses (`is_hidden_char` in `src/state/asks.rs`).
+  for (const hidden of ['\t', '\r', '\u001b', '\u00a0', '\u200b', '\u202e', '\u2028', '\u2066', '\u2800', '\ufe0f', '\ufeff', '\u{e0041}']) {
+    assert.match(revealed(`a${hidden}b`), /^a⟨U\+[0-9A-F]{4,}⟩b$/, hidden.codePointAt(0)!.toString(16));
+  }
+  assert.equal(shortText('see `curl https://example.com/a/b`'), 'see `curl https://example.com/a/b`');
 });
