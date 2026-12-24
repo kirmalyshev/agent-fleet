@@ -2373,8 +2373,12 @@ pub(crate) mod tests {
     fn argvs_of_answers_for_this_process_beside_a_gone_one() {
         let me = std::process::id();
         let program = std::env::args().next().unwrap();
-        // The second pid is above any system's largest.
-        for got in [argvs_of(&[me, 999_999_999]), ps_argvs(&[me, 999_999_999])] {
+        // The real case of a gone pid: a child that ended between the two reads. macOS `ps`
+        // refuses the whole list for a pid above its largest.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        for got in [argvs_of(&[me, gone]), ps_argvs(&[me, gone])] {
             let argv = &got.iter().find(|(p, _)| *p == me).expect("own pid").1;
             assert_eq!(argv.first(), Some(&program), "{got:?}");
             assert!(got.iter().all(|(p, a)| *p == me || a.is_empty()), "{got:?}");
