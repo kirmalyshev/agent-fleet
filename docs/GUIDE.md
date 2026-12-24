@@ -409,10 +409,17 @@ the total by the days from the first cleanup to today, empty days too. A file th
 outside the removed directory still holds is not counted. A sweep that freed under 0.1 GB and had
 nothing to tell sends no notice, so it is not counted either.
 
-**Not recorded** is what the log does not say, and nothing is guessed. A sweep's notice gives its
-size but names no repository and no kind, and a retire of a tree outside the usual worktree
-folders names no repository. A `disk.freed` record names both for the cleanup it belongs to; what
-was cleared without one stays "Not recorded".
+**Not recorded** is what the log does not say, and nothing is guessed. After a retire's answer or
+a sweep's notice the host writes `disk.freed` records: the bytes by kind, and the repository of a
+removed linked worktree. So "Not recorded" holds:
+
+- by repository, what no record and no retire's path gives one: for a sweep, all but the linked
+  worktrees it removed;
+- by kind, what a sweep removed with no record of its kind, such as what a repository's own
+  `clean` command or `docker prune` freed, and the sweeps from before these records;
+- by machine, nothing: every cleanup has its host.
+
+The line under the card says how much has no record of kinds.
 
 ## Per-worktree dev environments
 
