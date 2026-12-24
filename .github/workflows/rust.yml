@@ -63,6 +63,8 @@ jobs:
         # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
+        # `tests/two_hosts.rs` starts six real agents and takes 34 s: on main only (#1643).
+        AGENT_FLEET_SKIP_TWO_HOSTS: ${{ github.event_name == 'pull_request' && '1' || '' }}
       run: scripts/ci-test.sh
     # The next run links them anew: saved, they are only restore time (about 300 MB).
     - name: Keep the linked binaries out of the cache
@@ -110,8 +112,10 @@ jobs:
     # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
     # The first Intel run without debug info on a PR, with no cache (#1519), was slower: Clippy
     # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
-    # job's covers both steps and the setup.
-    timeout-minutes: 40
+    # job's covers both steps and the setup: 1.4x those 24 min. A frozen machine runs past a
+    # step's limit and only this one ends it, holding one of the few Macs until then: 15 of 381
+    # jobs did in 2 days (#1563).
+    timeout-minutes: 34
     # No incremental results: they make each cache several times larger, the 10 GB are shared,
     # and this job comes after the merge (#1525).
     env:
@@ -177,11 +181,11 @@ jobs:
       run: npm ci
     # The committed page is what `web/` builds, so `cargo build` needs no Node (#1253).
     - name: Build
-      if: matrix.shard == 1
+      if: matrix.shard == 3
       timeout-minutes: 3
       run: npm run build
     - name: The committed page is fresh
-      if: matrix.shard == 1
+      if: matrix.shard == 3
       timeout-minutes: 1
       run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md
     # No `--with-deps`: the runner has the browser's libraries; it would add only fonts.
@@ -191,6 +195,43 @@ jobs:
     - name: Tests
       timeout-minutes: 5
       run: npm run test:shard -- ${{ matrix.shard }}
+
+  # Start new on an iPhone (#1643), in WebKit, which no other job installs. On main only: the
+  # download is 23 s and the job 40 s (#1563 wants CI under a minute), and `web` does not count it.
+  web-webkit:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: actions/setup-node@v4
+      timeout-minutes: 5
+      with:
+        node-version: 22
+    - id: modules
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      timeout-minutes: 3
+      continue-on-error: true
+      with:
+        path: web/node_modules
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - name: Install the web packages
+      if: steps.modules.outputs.cache-hit != 'true'
+      timeout-minutes: 5
+      run: npm ci
+    # `--with-deps`: the runner lacks libraries WebKit needs.
+    - name: Install WebKit
+      timeout-minutes: 6
+      run: npx playwright install --with-deps webkit
+    - name: Tests
+      timeout-minutes: 3
+      env:
+        AGENT_FLEET_REQUIRE_WEBKIT: "1"
+      run: npm run test:shard -- webkit
 
   # One check for the web tests: it passes only when each part did; a skipped job would count as
   # success.

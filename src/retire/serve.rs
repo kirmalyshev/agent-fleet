@@ -1973,6 +1973,7 @@ mod tests {
                     renames: false,
                     succeeds: false,
                     scanned_at: None,
+                    heavy_running: None,
                     ts: now - chrono::Duration::minutes(ago),
                     started: None,
                 },

@@ -77,7 +77,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 40"),
+            .any(|line| line == "    timeout-minutes: 34"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -86,7 +86,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the Intel times without a cache measured in #1519; together they fit the job's 40.
+    // About 1.4x the Intel times without a cache measured in #1519; together they fit the job's 34.
     for (name, limit) in [("Clippy", 10), ("Run tests", 22)] {
         assert!(
             step(macos, name)

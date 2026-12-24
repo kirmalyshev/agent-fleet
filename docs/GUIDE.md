@@ -976,6 +976,9 @@ If the hub machine's address can change, give every address it may have, comma-s
 use the first that answers with their token, and look again when it fails. The token is sent to
 every address in the list, so list only addresses of your own hub.
 
+From another machine the commands fetch the fleet's state compressed, through a tunnel too. On the
+hub's own machine they fetch it plain, which is faster there.
+
 ### Run on Orca
 
 A host runs its agents in herdr by default. To run them in Orca instead, set `mux` at the top of

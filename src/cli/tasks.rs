@@ -1578,6 +1578,7 @@ mod tests {
                 renames: None,
                 succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
             })),
         ))
         .await
@@ -1697,6 +1698,7 @@ mod tests {
                 renames: None,
                 succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
             })),
         );
         report.ts = Utc::now() - chrono::Duration::minutes(30);

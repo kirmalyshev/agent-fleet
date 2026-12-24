@@ -673,6 +673,8 @@ trait Io {
     fn busy_work(&self) -> Vec<String>;
     /// The merge under way on this host, running or asked for: no update starts over it (#1285).
     async fn merging(&self) -> Option<String>;
+    /// The commit the due update is for, for a merge that waits for it to name.
+    fn due_for(&self, _target: Option<&str>) {}
     /// Says whether a due update goes before new merge gates (#1468).
     async fn order(&self, event: OrderEvent);
     /// The merge or gate running on this host now: a restart waits for it.
@@ -693,6 +695,10 @@ trait Io {
 struct HostIo(Arc<Host>);
 
 impl Io for HostIo {
+    fn due_for(&self, target: Option<&str>) {
+        *self.0.update_target.lock().unwrap() = target.map(str::to_string);
+    }
+
     fn overloaded(&self) -> Option<String> {
         overload(
             &crate::stats::machine_usage(),
@@ -977,6 +983,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             // From here to the restart no new gate starts (#1468), for at most
             // `run_mode::HOLD_MAX`. Before the look, so none starts between the two.
             let at = tokio::time::Instant::now();
+            io.due_for(p.target.as_deref());
             io.order(OrderEvent::Due { at }).await;
             if let Some(why) = io.merging().await {
                 if updates.held.insert(p.id.clone()) {
@@ -1199,6 +1206,7 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             // load is back under; a person's `agent-fleet update` is not held back.
             if let Some(why) = io.merging().await {
                 // Held by a merge: it goes before the next one (#1468).
+                io.due_for(Some(&target));
                 io.order(OrderEvent::Due { at: now }).await;
                 t.waiting = true;
                 io.note(format!(
@@ -3216,6 +3224,7 @@ chmod +x "$root/bin/agent-fleet"
                     renames: false,
                     succeeds: false,
                     scanned_at: None,
+                    heavy_running: None,
                     ts,
                     started: None,
                 },
