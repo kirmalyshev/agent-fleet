@@ -70,7 +70,7 @@ function Field({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}
   const hasOptions = (item.ask.options?.length ?? 0) > 0;
   return (
     <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))}>
-      <HStack gap={2} vAlign="end">
+      <HStack gap={2} vAlign="end" data-keep-seen="">
         <StackItem size="fill" style={{minWidth: 0}}>
           <TextArea
             label={hasOptions ? 'A note with your pick, or a free answer' : 'Reply'}

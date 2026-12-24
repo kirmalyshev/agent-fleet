@@ -17,6 +17,7 @@ import {age, type Board, type Given, type Started} from './board.ts';
 import type {Item} from './inbox.ts';
 import {NEW_TASK, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {ArrowRight} from 'lucide-react';
+import {useKeptInSight, useSeen} from './seen.ts';
 import {useSendKey} from './SendKey.tsx';
 import {agentSays, startedTree, taskSays, type Says} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
@@ -200,6 +201,9 @@ export function GiveTask({
   const {isMobile} = useAppShellMobile();
   const sendKey = useSendKey();
   const field = useRef<HTMLTextAreaElement>(null);
+  const scrolls = useRef<HTMLDivElement>(null);
+  const seen = useSeen();
+  useKeptInSight(scrolls, isDialog && isMobile ? seen : null);
   const hasField = isPrompt || isFocused;
   const pressed = useRef<string>(undefined);
   const isTaken = (mine?.phase === 'sent' && mine.press === pressed.current) || given.sent.some(g => g.press === pressed.current);
@@ -284,13 +288,13 @@ export function GiveTask({
 
   if (isDialog) {
     return (
-      <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)}>
-        <VStack gap={3} style={{padding: '8px 20px 16px'}}>
+      <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)} style={isMobile ? {minHeight: 0} : undefined}>
+        <VStack ref={scrolls} gap={3} style={{padding: '8px 20px 16px', ...(isMobile && {minHeight: 0, overflowY: 'auto'})}}>
           {input}
           {examples}
           {notes}
         </VStack>
-        <HStack gap={3} hAlign="between" vAlign="center" style={{padding: '12px 12px 12px 20px', borderTop: '1px solid var(--color-border)'}}>
+        <HStack gap={3} hAlign="between" vAlign="center" style={{padding: '12px 12px 12px 20px', borderTop: '1px solid var(--color-border)', flexShrink: 0}}>
           <StackItem size="fill" style={{minWidth: 0}}>
             {helper}
           </StackItem>

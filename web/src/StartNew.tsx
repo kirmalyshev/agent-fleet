@@ -14,6 +14,7 @@ import {GiveTask} from './GiveTask.tsx';
 import {Caps} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
 import {PANEL, useEntrance} from './overlay.ts';
+import {useSeen} from './seen.ts';
 
 const ASKS = 'What should the fleet do?';
 
@@ -49,6 +50,9 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
   const [isOpen, setOpen] = useState(false);
   const ref = useEntrance(isOpen);
   const toast = useToast();
+  // With a phone's keyboard up, the window has what is seen above it.
+  const covered = useSeen();
+  const seen = isMobile ? covered : null;
   useEffect(() => {
     // Where the page is the prompt, its field: a window over it would be a second one.
     opener = () => (isPromptPage ? document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')?.focus() : setOpen(true));
@@ -70,10 +74,12 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
       width={720}
       padding={0}
       // In the upper third. A phone's keyboard covers the lower half: at the top, Send in reach.
-      position={isMobile ? {top: 8, start: 16} : {top: '18vh', start: 'max(16px, calc(50vw - 360px))'}}
+      position={isMobile ? {top: (seen?.top ?? 0) + 8, start: 16} : {top: '18vh', start: 'max(16px, calc(50vw - 360px))'}}
+      maxHeight={seen ? seen.height - 16 : undefined}
       style={PANEL}>
-      <VStack gap={0}>
-        <HStack hAlign="between" vAlign="center" style={{padding: '12px 12px 0 20px'}}>
+      {/* On a phone the title and the footer stay, and what is between them scrolls. */}
+      <VStack gap={0} style={isMobile ? {minHeight: 0} : undefined}>
+        <HStack hAlign="between" vAlign="center" style={{padding: '12px 12px 0 20px', flexShrink: 0}}>
           <Text type="supporting" color="secondary">
             {ASKS}
           </Text>
