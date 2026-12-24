@@ -9,6 +9,10 @@ use serde::Deserialize;
 
 use crate::event::Level;
 
+mod machine;
+
+pub(crate) use machine::*;
+
 /// `brief` is required; `session` defaults to the caller's herdr session, `base` to `origin/main`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,46 +70,54 @@ pub struct FleetConfig {
     pub rules: Vec<Rule>,
     /// `[orphan_pr]`: which repos `doctor` looks at for PRs no live agent owns.
     #[serde(default)]
-    pub orphan_pr: crate::orphanpr::Config,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub orphan_pr: OrphanPrConfig,
     /// `[chores]`: the host's nudges, spawn queue and sweep command for this project.
     #[serde(default)]
     pub chores: crate::chores::Config,
     /// `[idle]`: when the host rings a lead about an idle agent, and whether it retires a
     /// finished one.
     #[serde(default)]
-    pub idle: crate::idle::Config,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub idle: IdleConfig,
     /// `[slow]`: when an open task outlives its expected duration.
     #[serde(default)]
     pub slow: crate::slow::Config,
     /// `[tells]`: host-wide doorbell delivery. Only the machine's fleet.toml sets it.
     #[serde(default)]
-    pub tells: crate::setup::TellsConfig,
-    /// `[hub]`: the hub's own switches (`setup::hub_config`). Only the machine's fleet.toml sets
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub tells: TellsConfig,
+    /// `[hub]`: the hub's own switches (`fleet_config::hub_config`). Only the machine's fleet.toml sets
     /// it; accepted and ignored in a checkout's.
     #[serde(default)]
     #[allow(dead_code)]
-    pub hub: crate::setup::HubConfig,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub hub: HubConfig,
     /// `[sweep]`: stale cargo target caches under disk pressure (the machine's fleet.toml only)
     /// and `clean`, a checkout's own cleanup argv, honored only from its committed file (#430).
     #[serde(default)]
     #[allow(dead_code)]
-    pub sweep: crate::setup::SweepConfig,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub sweep: SweepConfig,
     /// `[coordinator]`: the root coordinator's upkeep. Only the machine's fleet.toml sets it;
     /// a checkout's is parsed off but never read.
     #[serde(default)]
     #[allow(dead_code)]
-    pub coordinator: crate::setup::CoordinatorConfig,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub coordinator: CoordinatorConfig,
     /// `[coordinator_tick]`: the machine's scheduler-run coordinator probe. Ignored in a
     /// checkout's own fleet.toml, but accepted so the machine file remains a valid fleet config.
     #[serde(default)]
     #[allow(dead_code)]
-    pub coordinator_tick: crate::setup::TickConfig,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub coordinator_tick: TickConfig,
     /// `[doctor]`: the machine's `heavy` limits (`setup::heavy_limits`). Ignored in a checkout's
     /// own fleet.toml, but accepted so the machine file remains a valid fleet config.
     #[serde(default)]
     #[allow(dead_code)]
-    pub doctor: crate::setup::DoctorConfig,
-    /// `[heavy]`: the machine's heavy-job queue ceiling (`setup::heavy_config`). Read only from
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub doctor: DoctorConfig,
+    /// `[heavy]`: the machine's heavy-job queue ceiling (`fleet_config::heavy_config`). Read only from
     /// the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
     /// the machine file stays a valid `FleetConfig`.
     #[serde(default)]
@@ -113,18 +125,18 @@ pub struct FleetConfig {
     pub heavy: Option<crate::heavy::Config>,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
-    /// `setup::registered`, which needs no valid rules.
+    /// `fleet_config::registered`, which needs no valid rules.
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
-    /// `[watch_prs]` (`setup::watch_prs`). Read only from the machine's own fleet.toml; accepted
+    /// `[watch_prs]` (`fleet_config::watch_prs`). Read only from the machine's own fleet.toml; accepted
     /// and ignored in a checkout's, as `repos` is.
     #[serde(default)]
     #[allow(dead_code)]
     pub watch_prs: WatchPrs,
     /// `[leads."owner/repo"]`: the repository's standing lead (#1265). Read only from the
     /// machine's own fleet.toml: by its host (`standing::serve`), which declares it to the hub and
-    /// starts it when it is missing, and by `doctor` (`setup::leads`). Ignored in a checkout's.
+    /// starts it when it is missing, and by `doctor` (`fleet_config::leads`). Ignored in a checkout's.
     #[serde(default)]
     pub leads: BTreeMap<String, LeadDecl>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
@@ -132,18 +144,21 @@ pub struct FleetConfig {
     /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
     #[serde(default)]
     #[allow(dead_code)]
-    pub merge: crate::merge::Config,
-    /// `mux`: the multiplexer this machine's host runs agents in (`setup::mux_kind`). Read only
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub merge: MergeConfig,
+    /// `mux`: the multiplexer this machine's host runs agents in (`fleet_config::mux_kind`). Read only
     /// from the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
     /// the machine file stays a valid `FleetConfig`.
     #[serde(default)]
     #[allow(dead_code)]
-    pub mux: crate::setup::MuxKind,
-    /// `[t3code]`: where T3 Code is, for `mux = "t3code"` (`setup::t3code_config`). Read only
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub mux: MuxKind,
+    /// `[t3code]`: where T3 Code is, for `mux = "t3code"` (`fleet_config::t3code_config`). Read only
     /// from the machine's own fleet.toml, as `mux` is.
     #[serde(default)]
     #[allow(dead_code)]
-    pub t3code: Option<crate::setup::T3Config>,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub t3code: Option<T3Config>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
@@ -197,9 +212,112 @@ impl<'de> Deserialize<'de> for WatchPrs {
     }
 }
 
+/// fleet.toml's `[merge]`, read from the PR's base branch so a PR cannot change its own gate.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeConfig {
+    /// A script in the repository, run in this machine's checkout with the head sha as $1.
+    /// Absent: the repository's required CI checks decide.
+    #[serde(default)]
+    pub gate: Option<String>,
+    /// The fleet host that runs the merge (and so the gate). Absent: the host the CLI runs on.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Refuse a PR whose head does not contain the base's tip (#595). Set it only once every
+    /// host runs a binary that knows the key: an older one refuses the whole table.
+    #[serde(default)]
+    pub up_to_date: bool,
+    /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
+    /// in place of the machine-wide keys. A repository's file refuses it.
+    #[serde(default)]
+    pub repos: BTreeMap<String, MergeConfig>,
+}
+
+/// `[idle]` in fleet.toml.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct IdleConfig {
+    /// Minutes an agent may sit not working before its lead is rung `IDLE`/`HELD`; rung again
+    /// (`HELD` with unchanged text is never rung again, #456).
+    pub stale_min: u64,
+    /// The `task.ended` retire (#903): the fleet retires a finished agent once its pane sat
+    /// untouched `QUIET_BEFORE_RETIRE` (#1390). On by default; `false` turns it off. A repo
+    /// whose fleet.toml does not load counts as `false`.
+    pub auto_retire: bool,
+    /// Agents never rung or retired: a name, or the basename of the worktree they work in.
+    pub exempt: Vec<String>,
+    /// `[idle.repos]`: `auto_retire` per repository, over both the line above and the
+    /// repository's own fleet.toml. The host reads it from the machine's file only.
+    pub repos: IdleRepos,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            stale_min: 20,
+            auto_retire: true,
+            exempt: Vec::new(),
+            repos: Default::default(),
+        }
+    }
+}
+
+/// `[orphan_pr]` in fleet.toml.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanPrConfig {
+    /// `owner/repo` list to look at; absent = the repos connected on this machine
+    /// (`agent-fleet repo add`), filled in by `config_in`; empty = the check is off.
+    #[serde(default)]
+    pub repos: Option<Vec<String>>,
+    /// Quiet this many days before a PR is an orphan.
+    #[serde(default = "default_days")]
+    pub days: u32,
+    /// A PR touching one of these waits for a person. `dir/` is a prefix, anything else a file
+    /// name (at any depth) or exact path.
+    #[serde(default = "default_guarded")]
+    pub guarded: Vec<String>,
+    /// The host's watch loop runs the `doctor --apply` step itself (close superseded PRs, tell
+    /// the root coordinator of the rest). Off unless set.
+    #[serde(default)]
+    pub apply: bool,
+    /// The machine's `[watch_prs]`, filled in by `config_in`: no key of `[orphan_pr]`.
+    #[serde(skip)]
+    pub watch: WatchPrs,
+}
+
+fn default_days() -> u32 {
+    3
+}
+
+fn default_guarded() -> Vec<String> {
+    ["AGENTS.md", "CLAUDE.md", "README.md", "docs/", "schema/"]
+        .map(String::from)
+        .into()
+}
+
+impl OrphanPrConfig {
+    /// The repos to look at; none when unset and not yet filled in.
+    pub fn repos(&self) -> &[String] {
+        self.repos.as_deref().unwrap_or_default()
+    }
+}
+
+impl Default for OrphanPrConfig {
+    fn default() -> Self {
+        Self {
+            repos: None,
+            days: default_days(),
+            guarded: default_guarded(),
+            apply: false,
+            watch: WatchPrs::default(),
+        }
+    }
+}
+
 /// `[idle.repos]`: `owner/repo` or `owner/*` → `{ auto_retire = … }`, the machine's word on the
 /// `task.ended` retire of one repository (#1422). Read only from the machine's own fleet.toml
-/// (`setup::idle_repos`). Slugs compare without case.
+/// (`idle_repos`). Slugs compare without case.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdleRepos(BTreeMap<String, bool>);
 
@@ -948,7 +1066,7 @@ fn toplevel() -> Result<PathBuf> {
 }
 
 /// `found` with a session: fleet.toml's or `HERDR_SESSION`, else, on a herdr machine, the one
-/// herdr puts us in (`mux::session_here`, read by `var`).
+/// herdr puts us in (`agent_id::session_here`, read by `var`).
 fn with_session(
     mut found: (FleetConfig, PathBuf),
     machine: Option<&Path>,
@@ -956,10 +1074,10 @@ fn with_session(
 ) -> Result<(FleetConfig, PathBuf)> {
     if found.0.session.is_empty() {
         let herdr = match machine {
-            Some(dir) => crate::setup::mux_kind(dir)? == crate::setup::MuxKind::Herdr,
+            Some(dir) => mux_kind(dir)? == MuxKind::Herdr,
             None => true,
         };
-        match herdr.then(|| crate::mux::session_here(var)).flatten() {
+        match herdr.then(|| crate::agent_id::session_here(var)).flatten() {
             Some(session) => found.0.session = session,
             None => bail!(
                 "fleet.toml names no `session` and HERDR_SESSION is not set; run inside herdr or set `session`"
@@ -999,7 +1117,7 @@ pub fn checkout_for(
 pub(crate) fn config_for_repo_checkout(instance: &str, repo: &str) -> Result<Option<FleetConfig>> {
     let machine = machine_dir(instance);
     let registered = match &machine {
-        Some(m) => crate::setup::registered(m)?,
+        Some(m) => registered(m)?,
         None => BTreeMap::new(),
     };
     let checkout = match toplevel() {
@@ -1020,7 +1138,7 @@ pub fn find_for(instance: &str, repo: &str) -> Result<(FleetConfig, PathBuf)> {
     let top = toplevel()?;
     let machine = machine_dir(instance);
     let registered = match &machine {
-        Some(m) => crate::setup::registered(m)?,
+        Some(m) => registered(m)?,
         None => BTreeMap::new(),
     };
     let found = match checkout_for(repo, &registered, &top, slug_of(&top).as_deref()) {
@@ -1315,10 +1433,7 @@ default_expect = 30
 
     #[test]
     fn coordinator_config_defaults_parses_and_must_be_positive() {
-        assert_eq!(
-            cfg(CFG).unwrap().coordinator,
-            crate::setup::CoordinatorConfig::default()
-        );
+        assert_eq!(cfg(CFG).unwrap().coordinator, CoordinatorConfig::default());
         let ok = format!(
             "{CFG}
 [coordinator]
@@ -1345,10 +1460,7 @@ rotate_at_tokens = 0
 
     #[test]
     fn tells_config_defaults_parses_and_must_be_positive() {
-        assert_eq!(
-            cfg(CFG).unwrap().tells,
-            crate::setup::TellsConfig::default()
-        );
+        assert_eq!(cfg(CFG).unwrap().tells, TellsConfig::default());
         let ok = format!(
             "{CFG}
 [tells]

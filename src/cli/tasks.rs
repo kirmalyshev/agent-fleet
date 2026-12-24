@@ -301,7 +301,7 @@ async fn migrate_tasks(
         }
     }
     if let Some(dir) = cfg_dir
-        && let Ok(mine) = setup::registered(dir)
+        && let Ok(mine) = crate::fleet_config::registered(dir)
     {
         connected.extend(mine);
     }
@@ -1809,7 +1809,9 @@ mod tests {
         };
         repo_rm(&ctx, &cfg, "o/p").await.unwrap();
         assert!(
-            !setup::registered(&cfg).unwrap().contains_key("o/p"),
+            !crate::fleet_config::registered(&cfg)
+                .unwrap()
+                .contains_key("o/p"),
             "the checkout left the machine's config"
         );
         let s = seed.state().await.unwrap();
@@ -1908,7 +1910,11 @@ mod tests {
             paths: Paths { dir: data },
         };
         repo_rm(&ctx, &cfg, "o/p").await.unwrap();
-        assert!(!setup::registered(&cfg).unwrap().contains_key("o/p"));
+        assert!(
+            !crate::fleet_config::registered(&cfg)
+                .unwrap()
+                .contains_key("o/p")
+        );
         assert_eq!(
             seed.state().await.unwrap().tasks["task:p/1"].state(),
             TaskState::Working,

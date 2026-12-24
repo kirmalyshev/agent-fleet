@@ -1740,7 +1740,7 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
 async fn orphan_apply(
     host: &Arc<Host>,
     gh: &str,
-    cfgs: Vec<crate::orphanpr::Config>,
+    cfgs: Vec<crate::fleet_config::OrphanPrConfig>,
 ) -> anyhow::Result<()> {
     let view = host.view()?;
     let now = Utc::now();
@@ -5859,7 +5859,7 @@ esac
             }
             std::fs::write(&landed2, "x").unwrap();
         });
-        let cfg = crate::orphanpr::Config {
+        let cfg = crate::fleet_config::OrphanPrConfig {
             repos: Some(vec!["o/r".into()]),
             apply: true,
             ..Default::default()

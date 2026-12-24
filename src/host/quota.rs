@@ -254,7 +254,7 @@ impl Host {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
         };
-        let threshold = match crate::setup::coordinator_rotate_at_tokens(dir) {
+        let threshold = match crate::fleet_config::coordinator_rotate_at_tokens(dir) {
             Ok(t) => t,
             Err(err) => {
                 if !*cfg_warned {

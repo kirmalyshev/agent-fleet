@@ -392,7 +392,7 @@ fn request(
 /// file leaves out (one that only sets `mux` is no project config, #1456). `Err`: the file
 /// cannot be read, or declares leads and does not parse.
 fn leads_config(dir: &Path) -> anyhow::Result<Option<FleetConfig>> {
-    if crate::setup::leads(dir)?.is_empty() {
+    if crate::fleet_config::leads(dir)?.is_empty() {
         return Ok(None);
     }
     let src = std::fs::read_to_string(dir.join("fleet.toml")).context("read fleet.toml")?;

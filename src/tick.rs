@@ -1141,7 +1141,7 @@ pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
         let (Some(dir), Ok(view)) = (host.cfg.config_dir.as_deref(), host.view()) else {
             continue;
         };
-        let Ok(repos) = crate::setup::registered(dir) else {
+        let Ok(repos) = crate::fleet_config::registered(dir) else {
             continue;
         };
         let gh = crate::gh::bin();

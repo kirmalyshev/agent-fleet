@@ -486,7 +486,7 @@ struct SweepJob {
     repos: Vec<String>,
     scratch: PathBuf,
     why: Option<&'static str>,
-    target_cfg: Result<crate::setup::SweepConfig, String>,
+    target_cfg: Result<crate::fleet_config::SweepConfig, String>,
     /// The claude `projects` dirs the transcript sweep scans (#443): the default's plus each
     /// claude profile's resolved config dir across the served checkouts.
     transcript_dirs: Vec<PathBuf>,
@@ -774,8 +774,8 @@ impl Host {
         // A broken [sweep] never falls back to the defaults, which are the most eager settings:
         // the target-cache sweep is skipped and the notice says so.
         let target_cfg = match self.cfg.config_dir.as_deref() {
-            None => Ok(crate::setup::SweepConfig::default()),
-            Some(d) => crate::setup::sweep_config(d).map_err(|e| format!("{e:#}")),
+            None => Ok(crate::fleet_config::SweepConfig::default()),
+            Some(d) => crate::fleet_config::sweep_config(d).map_err(|e| format!("{e:#}")),
         };
         // Short on disk by the host's floor, or under the target caches' own, larger limit.
         let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
@@ -1256,7 +1256,7 @@ impl Host {
             // sets `[retire] transcripts = "delete"`; a bad `[retire]` is said by a kept
             // line, like a broken `[sweep]` above.
             let tdel = self.cfg.config_dir.as_deref().map_or(Ok(false), |d| {
-                crate::setup::retire_transcripts_delete(d).map_err(|e| format!("{e:#}"))
+                crate::fleet_config::retire_transcripts_delete(d).map_err(|e| format!("{e:#}"))
             });
             match tdel {
                 Ok(true) => {

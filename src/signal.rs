@@ -105,7 +105,7 @@ async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(S
     let (Some(pane), Some(sock)) = (var("HERDR_PANE_ID"), var("HERDR_SOCKET_PATH")) else {
         return None;
     };
-    let session = crate::mux::session_here(&var)?;
+    let session = crate::agent_id::session_here(&var)?;
     let got = herdr_call(
         &crate::mux::Mux::herdr(&sock),
         "agent.get",
