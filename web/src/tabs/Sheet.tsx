@@ -5,6 +5,7 @@ import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
+import {useGrowing} from '../useGrowing.ts';
 
 export type Cells = Record<string, unknown>;
 export type Column<T> = {key: string; header: string; width: number; cell: (row: T) => ReactNode; end?: boolean; isWideOnly?: boolean; isFirstOnPhone?: boolean; isPhoneOnly?: boolean; phoneWidth?: number};
@@ -36,6 +37,7 @@ export const Dim = ({children}: {children: ReactNode}) => <Text type="supporting
 /** `empty` is the tab's own two lines; a filter that matches nothing has its own. */
 export function Sheet<T extends {key: string}>({rows, columns, filter, empty}: {rows: T[]; columns: Column<T>[]; filter: string; empty?: [string, string]}) {
   const isNarrow = useMediaQuery('(max-width: 640px)');
+  const drawn = useGrowing(rows.length);
   if (!rows.length) {
     const [title, description] = filter.trim() ? ['Nothing matches the filter', 'Clear the filter to see everything.'] : (empty ?? ['Nothing here', '']);
     return <EmptyState headingLevel={2} isCompact title={title} description={description} />;
@@ -50,7 +52,7 @@ export function Sheet<T extends {key: string}>({rows, columns, filter, empty}: {
     });
   return (
     <Card padding={2}>
-      <Table<T & Cells> density="compact" verticalAlign="top" data={rows as (T & Cells)[]} idKey="key" columns={shown} />
+      <Table<T & Cells> density="compact" verticalAlign="top" data={rows.slice(0, drawn) as (T & Cells)[]} idKey="key" columns={shown} />
     </Card>
   );
 }

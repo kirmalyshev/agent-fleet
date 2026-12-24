@@ -726,7 +726,12 @@ The host agent of the recipient's machine types it into the agent as
 [agent-fleet <from>→<to>] <TYPE> <ref>: <text> (event <id>; ack: agent-fleet read)
 ```
 
-The `[fleet` prefix marks the turn as machine-sent, so it is never mistaken for a human
+A later release writes the shorter `[fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)` (#1562).
+Every reader of the line (the `prompt` signal of `hook signal`, the transcript proof of `hook
+unread`) takes both forms already; `agent-fleet read` still acknowledges, and no command takes
+the id.
+
+The `[agent-fleet` or `[fleet` prefix marks the turn as machine-sent, so it is never mistaken for a human
 instruction. The host agent rings an `idle` or `done` agent, never a blocked one, and writes `msg.delivered`
 only after it has itself observed and logged the agent turning `working` after the prompt: a prompt
 that was merely submitted proves nothing. A `working` blip can be only the typing's redraw: a wedged
