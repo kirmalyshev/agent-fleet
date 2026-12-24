@@ -203,7 +203,7 @@ pub struct State {
     /// The newest items disk sweeps kept (`sweep.kept`), oldest first, capped at `SWEEP_KEPT_CAP`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sweep_kept: Vec<sweeps::KeptItem>,
-    /// Tokens spent per task, or per agent with none (`tokens.used`), the last `TOKEN_DAYS` days.
+    /// Tokens spent per day, agent, task and host (`tokens.used`): the newest `TOKEN_DAYS` days.
     #[serde(default, skip_serializing_if = "tokens::Tokens::is_empty")]
     pub tokens: tokens::Tokens,
     /// Agent programs outside the fleet on each host, keyed `<host>:<pid>`.

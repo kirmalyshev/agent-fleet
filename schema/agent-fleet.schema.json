@@ -1679,18 +1679,54 @@
         },
         "ModelTokens": {
           "additionalProperties": false,
-          "description": "One model's share of a `tokens.used`.",
+          "description": "One model's share of a `tokens.used`, at one effort. An absent count is unknown: the program\ndoes not tell it.",
           "properties": {
-            "counts": {
-              "$ref": "#/$defs/TokenCounts"
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "effort": {
+              "description": "The reasoning effort the answers ran at; absent when the program does not say.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input": {
+              "description": "Input read for the first time: neither written to the cache nor read from it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "model": {
               "type": "string"
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
-            "model",
-            "counts"
+            "model"
           ],
           "type": "object"
         },
@@ -3348,45 +3384,6 @@
           },
           "type": "object"
         },
-        "TokenCounts": {
-          "description": "Tokens of one kind each. An absent one is unknown: the program does not tell it.",
-          "properties": {
-            "cache_read": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "cache_write": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "input": {
-              "description": "Input read for the first time: neither written to the cache nor read from it.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "output": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            }
-          },
-          "type": "object"
-        },
         "TokenGap": {
           "description": "Why a token count is partial.",
           "oneOf": [
@@ -3404,10 +3401,10 @@
         },
         "TokensUsed": {
           "additionalProperties": false,
-          "description": "The tokens a host counted for one task, or one agent with none, over the answers of one day:\nthe total so far, never what is new, so a report sent again adds nothing. The task is the\nenvelope's `task`. Only the host it names writes it; nothing writes it yet (readers first).",
+          "description": "The tokens a host counted for one agent, on one task or on none, over the answers of one day:\nthe total so far, never what is new, so a report sent again adds nothing. The task is the\nenvelope's `task`. Only the host it names writes it; nothing writes it yet (readers first).",
           "properties": {
             "agent": {
-              "description": "The agent whose answers were counted last.",
+              "description": "The agent whose answers these are.",
               "type": "string"
             },
             "day": {
@@ -11237,8 +11234,8 @@
             }
           ]
         },
-        "TokenCounts": {
-          "description": "Tokens of one kind each. An absent one is unknown: the program does not tell it.",
+        "TokenCount": {
+          "description": "One model's counts at one effort. A count that is absent is unknown, never zero.",
           "properties": {
             "cache_read": {
               "format": "uint64",
@@ -11256,14 +11253,22 @@
                 "null"
               ]
             },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "input": {
-              "description": "Input read for the first time: neither written to the cache nor read from it.",
               "format": "uint64",
               "minimum": 0,
               "type": [
                 "integer",
                 "null"
               ]
+            },
+            "model": {
+              "type": "string"
             },
             "output": {
               "format": "uint64",
@@ -11274,10 +11279,17 @@
               ]
             }
           },
+          "required": [
+            "model"
+          ],
           "type": "object"
         },
-        "TokenDay": {
+        "TokenEntry": {
+          "description": "What one agent spent on one task, or on none, as one host counted it.",
           "properties": {
+            "agent": {
+              "type": "string"
+            },
             "gaps": {
               "description": "Why the counts are partial, as of the newest report; empty when they are whole.",
               "items": {
@@ -11286,15 +11298,27 @@
               "type": "array",
               "uniqueItems": true
             },
+            "host": {
+              "type": "string"
+            },
             "models": {
-              "additionalProperties": {
-                "$ref": "#/$defs/TokenCounts"
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/TokenCount"
               },
-              "default": {},
-              "description": "By model name. A count that is absent is unknown, never zero.",
-              "type": "object"
+              "type": "array"
+            },
+            "task": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
+          "required": [
+            "agent",
+            "host"
+          ],
           "type": "object"
         },
         "TokenGap": {
@@ -11312,44 +11336,17 @@
             }
           ]
         },
-        "TokenOwner": {
+        "Tokens": {
+          "description": "`State.tokens`: the newest `TOKEN_DAYS` days of answers. Counted in days that hold\nsomething, not from a clock: a report from a wrong clock takes one place, no more.",
           "properties": {
-            "agent": {
-              "default": "",
-              "description": "The agent the newest report names; its lead chain says whose team spent this.",
-              "type": "string"
-            },
             "days": {
               "additionalProperties": {
-                "additionalProperties": {
-                  "$ref": "#/$defs/TokenDay"
+                "items": {
+                  "$ref": "#/$defs/TokenEntry"
                 },
-                "type": "object"
+                "type": "array"
               },
               "default": {},
-              "description": "By the day of the answers, then by the host that counted them.",
-              "type": "object"
-            }
-          },
-          "type": "object"
-        },
-        "Tokens": {
-          "description": "`State.tokens`.",
-          "properties": {
-            "from": {
-              "description": "Days before this one are dropped and no longer taken: a late report of a dropped day\nmust not start its count again.",
-              "format": "date",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "owners": {
-              "additionalProperties": {
-                "$ref": "#/$defs/TokenOwner"
-              },
-              "default": {},
-              "description": "By task id, or by agent id for what was spent with no task.",
               "type": "object"
             }
           },
@@ -12530,7 +12527,7 @@
         },
         "tokens": {
           "$ref": "#/$defs/Tokens",
-          "description": "Tokens spent per task, or per agent with none (`tokens.used`), the last `TOKEN_DAYS` days."
+          "description": "Tokens spent per day, agent, task and host (`tokens.used`): the newest `TOKEN_DAYS` days."
         },
         "told": {
           "additionalProperties": {

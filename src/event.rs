@@ -2360,14 +2360,14 @@ pub struct SweepKept {
     pub regenerable: Option<u64>,
 }
 
-/// The tokens a host counted for one task, or one agent with none, over the answers of one day:
+/// The tokens a host counted for one agent, on one task or on none, over the answers of one day:
 /// the total so far, never what is new, so a report sent again adds nothing. The task is the
 /// envelope's `task`. Only the host it names writes it; nothing writes it yet (readers first).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TokensUsed {
     pub host: String,
-    /// The agent whose answers were counted last.
+    /// The agent whose answers these are.
     pub agent: String,
     /// The day of the answers, UTC.
     pub day: chrono::NaiveDate,
@@ -2378,17 +2378,15 @@ pub struct TokensUsed {
     pub gaps: Vec<TokenGap>,
 }
 
-/// One model's share of a `tokens.used`.
+/// One model's share of a `tokens.used`, at one effort. An absent count is unknown: the program
+/// does not tell it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelTokens {
     pub model: String,
-    pub counts: TokenCounts,
-}
-
-/// Tokens of one kind each. An absent one is unknown: the program does not tell it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct TokenCounts {
+    /// The reasoning effort the answers ran at; absent when the program does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Input read for the first time: neither written to the cache nor read from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<u64>,

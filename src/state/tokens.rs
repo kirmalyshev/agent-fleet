@@ -1,90 +1,127 @@
-//! Tokens spent (#1721): per task, or per agent with none, per day and host, per model.
+//! Tokens spent (#1721): per day of the answers, one entry for each agent, task or none, and
+//! host, with its counts per model and effort. A task's or a team's sum is added up when read.
 //! A `tokens.used` event carries a total so far, so the fold keeps the larger number and a
 //! report sent again counts nothing twice.
 
 use super::*;
-use crate::event::{TokenCounts, TokenGap};
+use crate::event::{ModelTokens, TokenGap};
 use chrono::NaiveDate;
 
-/// How many days of answers the state holds. The log keeps every report.
-pub const TOKEN_DAYS: i64 = 90;
+/// How many days that hold something the state keeps. The log keeps every report.
+pub const TOKEN_DAYS: usize = 90;
 
-/// `State.tokens`.
+/// `State.tokens`: the newest `TOKEN_DAYS` days of answers. Counted in days that hold
+/// something, not from a clock: a report from a wrong clock takes one place, no more.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Tokens {
-    /// Days before this one are dropped and no longer taken: a late report of a dropped day
-    /// must not start its count again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<NaiveDate>,
-    /// By task id, or by agent id for what was spent with no task.
     #[serde(default)]
-    pub owners: BTreeMap<String, TokenOwner>,
+    pub days: BTreeMap<NaiveDate, Vec<TokenEntry>>,
 }
 
+/// What one agent spent on one task, or on none, as one host counted it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct TokenOwner {
-    /// The agent the newest report names; its lead chain says whose team spent this.
-    #[serde(default)]
+pub struct TokenEntry {
     pub agent: String,
-    /// By the day of the answers, then by the host that counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    pub host: String,
     #[serde(default)]
-    pub days: BTreeMap<NaiveDate, BTreeMap<String, TokenDay>>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct TokenDay {
-    /// By model name. A count that is absent is unknown, never zero.
-    #[serde(default)]
-    pub models: BTreeMap<String, TokenCounts>,
+    pub models: Vec<TokenCount>,
     /// Why the counts are partial, as of the newest report; empty when they are whole.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub gaps: BTreeSet<TokenGap>,
 }
 
-/// The larger of each count; a known one over an unknown one.
-fn keep_larger(have: &mut TokenCounts, new: &TokenCounts) {
-    have.input = have.input.max(new.input);
-    have.cache_write = have.cache_write.max(new.cache_write);
-    have.cache_read = have.cache_read.max(new.cache_read);
-    have.output = have.output.max(new.output);
+/// One model's counts at one effort. A count that is absent is unknown, never zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenCount {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+}
+
+impl From<&ModelTokens> for TokenCount {
+    fn from(m: &ModelTokens) -> Self {
+        Self {
+            model: m.model.clone(),
+            effort: m.effort.clone(),
+            input: m.input,
+            cache_write: m.cache_write,
+            cache_read: m.cache_read,
+            output: m.output,
+        }
+    }
+}
+
+impl TokenEntry {
+    /// Takes `new`'s counts: the larger of each, a known one over an unknown one.
+    fn keep_larger(&mut self, new: impl IntoIterator<Item = TokenCount>) {
+        for n in new {
+            let same = |c: &&mut TokenCount| c.model == n.model && c.effort == n.effort;
+            match self.models.iter_mut().find(same) {
+                Some(c) => {
+                    c.input = c.input.max(n.input);
+                    c.cache_write = c.cache_write.max(n.cache_write);
+                    c.cache_read = c.cache_read.max(n.cache_read);
+                    c.output = c.output.max(n.output);
+                }
+                None => self.models.push(n),
+            }
+        }
+    }
+}
+
+/// The entry of `day`'s list for this agent, task and host, made when it has none.
+fn entry<'a>(
+    day: &'a mut Vec<TokenEntry>,
+    agent: &str,
+    task: Option<&str>,
+    host: &str,
+) -> &'a mut TokenEntry {
+    let at = day
+        .iter()
+        .position(|e| e.agent == agent && e.task.as_deref() == task && e.host == host);
+    let at = at.unwrap_or_else(|| {
+        day.push(TokenEntry {
+            agent: agent.into(),
+            task: task.map(Into::into),
+            host: host.into(),
+            ..Default::default()
+        });
+        day.len() - 1
+    });
+    &mut day[at]
 }
 
 impl Tokens {
     pub(super) fn is_empty(&self) -> bool {
-        self.from.is_none() && self.owners.is_empty()
+        self.days.is_empty()
     }
 
-    /// Moves what `from` names to `to`: an owner's key and the agent an owner names. By hand,
-    /// as the generic swap would overwrite what `to` already holds.
+    /// Moves what names `from`, an agent or a task, to `to`. By hand, as the generic swap
+    /// would leave two entries of one key where `to` already has one.
     pub(super) fn rename(&mut self, from: &str, to: &str) {
-        if let Some(old) = self.owners.remove(from) {
-            let into = self.owners.entry(to.to_string()).or_default();
-            into.agent = old.agent;
-            for (day, hosts) in old.days {
-                for (host, d) in hosts {
-                    let have = into.days.entry(day).or_default().entry(host).or_default();
-                    have.gaps.extend(d.gaps);
-                    for (model, c) in d.models {
-                        keep_larger(have.models.entry(model).or_default(), &c);
-                    }
+        for day in self.days.values_mut() {
+            for mut old in std::mem::take(day) {
+                if old.agent == from {
+                    old.agent = to.into();
                 }
+                if old.task.as_deref() == Some(from) {
+                    old.task = Some(to.into());
+                }
+                let into = entry(day, &old.agent, old.task.as_deref(), &old.host);
+                into.gaps.extend(old.gaps);
+                into.keep_larger(old.models);
             }
         }
-        for o in self.owners.values_mut().filter(|o| o.agent == from) {
-            o.agent = to.to_string();
-        }
-    }
-
-    /// Drops the days older than `from`, once per day it advances.
-    fn drop_before(&mut self, from: NaiveDate) {
-        if self.from.is_some_and(|f| f >= from) {
-            return;
-        }
-        self.from = Some(from);
-        self.owners.retain(|_, o| {
-            o.days.retain(|day, _| *day >= from);
-            !o.days.is_empty()
-        });
     }
 }
 
@@ -98,26 +135,12 @@ impl State {
                 if e.actor.kind != crate::event::ActorKind::Host
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::TokensUsed(d) => {
-                let today = e.ts.date_naive();
-                self.tokens
-                    .drop_before(today - chrono::Duration::days(TOKEN_DAYS));
-                // A day further ahead than any clock's offset would outlive the age limit.
-                let too_old = self.tokens.from.is_some_and(|f| d.day < f);
-                if too_old || d.day > today + chrono::Duration::days(1) {
-                    return;
-                }
-                let owner = e.task.clone().unwrap_or_else(|| d.agent.clone());
-                let owner = self.tokens.owners.entry(owner).or_default();
-                owner.agent = d.agent.clone();
-                let day = owner
-                    .days
-                    .entry(d.day)
-                    .or_default()
-                    .entry(d.host.clone())
-                    .or_default();
-                day.gaps = d.gaps.iter().copied().collect();
-                for m in &d.models {
-                    keep_larger(day.models.entry(m.model.clone()).or_default(), &m.counts);
+                let day = self.tokens.days.entry(d.day).or_default();
+                let into = entry(day, &d.agent, e.task.as_deref(), &d.host);
+                into.gaps = d.gaps.iter().copied().collect();
+                into.keep_larger(d.models.iter().map(TokenCount::from));
+                while self.tokens.days.len() > TOKEN_DAYS {
+                    self.tokens.days.pop_first();
                 }
             }
             _ => {}
@@ -128,9 +151,16 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Actor, ActorKind, Envelope, ModelTokens, TokensUsed};
+    use crate::event::{Actor, ActorKind, Envelope, TokensUsed};
 
-    fn used(task: Option<&str>, day: &str, output: Option<u64>, gaps: &[TokenGap]) -> Event {
+    fn report(
+        agent: &str,
+        task: Option<&str>,
+        day: &str,
+        effort: Option<&str>,
+        output: Option<u64>,
+        gaps: &[TokenGap],
+    ) -> Event {
         let e = Envelope::new(
             Actor {
                 kind: ActorKind::Host,
@@ -139,77 +169,122 @@ mod tests {
             "p",
             Known::TokensUsed(TokensUsed {
                 host: "h".into(),
-                agent: "agent:h/s/a".into(),
+                agent: format!("agent:h/s/{agent}"),
                 day: day.parse().unwrap(),
                 models: vec![ModelTokens {
                     model: "m".into(),
-                    counts: TokenCounts {
-                        output,
-                        ..Default::default()
-                    },
+                    effort: effort.map(Into::into),
+                    input: None,
+                    cache_write: None,
+                    cache_read: None,
+                    output,
                 }],
                 gaps: gaps.to_vec(),
             }),
         );
-        let mut e = match task {
+        match task {
             Some(t) => e.task(t),
             None => e,
         }
-        .into_event();
-        e.ts = "2026-12-24T12:00:00Z".parse().unwrap();
-        e
+        .into_event()
     }
 
-    fn output(s: &State, owner: &str, day: &str) -> Option<u64> {
+    fn used(task: Option<&str>, day: &str, output: Option<u64>) -> Event {
+        report("a", task, day, None, output, &[])
+    }
+
+    /// `(agent, task, effort, output)`.
+    type Row = (String, Option<String>, Option<String>, Option<u64>);
+
+    /// Every count of a day.
+    fn counts(s: &State, day: &str) -> Vec<Row> {
         let day: NaiveDate = day.parse().unwrap();
-        s.tokens.owners.get(owner)?.days.get(&day)?["h"].models["m"].output
+        let mut out = vec![];
+        for e in s.tokens.days.get(&day).into_iter().flatten() {
+            let agent = e.agent.rsplit('/').next().unwrap();
+            for c in &e.models {
+                out.push((agent.into(), e.task.clone(), c.effort.clone(), c.output));
+            }
+        }
+        out
+    }
+
+    const D: &str = "2026-12-24";
+
+    fn row(agent: &str, task: Option<&str>, effort: Option<&str>, output: u64) -> Row {
+        (
+            agent.into(),
+            task.map(Into::into),
+            effort.map(Into::into),
+            Some(output),
+        )
     }
 
     #[test]
     fn a_total_never_goes_down_and_a_resend_adds_nothing() {
-        let d = "2026-12-24";
         let mut s = State::default();
         for n in [Some(10), Some(30), Some(30), Some(5), None] {
-            s.apply(&used(Some("task:p/1"), d, n, &[]));
+            s.apply(&used(Some("task:p/1"), D, n));
         }
-        assert_eq!(output(&s, "task:p/1", d), Some(30));
-        let c = &s.tokens.owners["task:p/1"].days[&d.parse().unwrap()]["h"].models["m"];
+        assert_eq!(counts(&s, D), [row("a", Some("task:p/1"), None, 30)]);
+        let c = &s.tokens.days[&D.parse().unwrap()][0].models[0];
         assert_eq!(c.input, None, "unknown stays unknown, not zero");
     }
 
     #[test]
-    fn without_a_task_the_agent_owns_it_and_the_newest_report_says_the_gaps() {
-        let d = "2026-12-24";
+    fn each_agent_and_each_effort_of_a_task_is_counted_apart() {
         let mut s = State::default();
-        s.apply(&used(None, d, Some(1), &[TokenGap::Unread]));
-        let gaps = |s: &State| {
-            s.tokens.owners["agent:h/s/a"].days[&d.parse().unwrap()]["h"]
-                .gaps
-                .clone()
-        };
+        let t = Some("task:p/1");
+        s.apply(&report("a", t, D, Some("high"), Some(5), &[]));
+        s.apply(&report("a", t, D, Some("low"), Some(2), &[]));
+        s.apply(&report("b", t, D, Some("high"), Some(3), &[]));
+        s.apply(&report("b", None, D, None, Some(1), &[]));
+        assert_eq!(
+            counts(&s, D),
+            [
+                row("a", t, Some("high"), 5),
+                row("a", t, Some("low"), 2),
+                row("b", t, Some("high"), 3),
+                row("b", None, None, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_newest_report_says_the_gaps() {
+        let mut s = State::default();
+        let gaps = |s: &State| s.tokens.days[&D.parse().unwrap()][0].gaps.clone();
+        s.apply(&report("a", None, D, None, Some(1), &[TokenGap::Unread]));
         assert_eq!(gaps(&s), BTreeSet::from([TokenGap::Unread]));
-        s.apply(&used(None, d, Some(2), &[]));
+        s.apply(&used(None, D, Some(2)));
         assert!(gaps(&s).is_empty());
     }
 
     #[test]
-    fn days_past_the_age_limit_go_and_do_not_come_back() {
+    fn the_newest_days_that_hold_something_stay_whatever_a_clock_says() {
         let mut s = State::default();
-        s.apply(&used(Some("task:p/1"), "2026-09-30", Some(7), &[]));
-        let mut later = used(Some("task:p/2"), "2026-12-30", Some(1), &[]);
-        later.ts = "2026-12-30T12:00:00Z".parse().unwrap();
-        s.apply(&later);
-        assert!(!s.tokens.owners.contains_key("task:p/1"));
-        // A late report with an older clock does not start the dropped day again.
-        s.apply(&used(Some("task:p/1"), "2026-09-30", Some(7), &[]));
-        // Nor is a day in the future taken.
-        s.apply(&used(Some("task:p/3"), "2027-01-30", Some(7), &[]));
-        assert_eq!(s.tokens.owners.len(), 1);
+        let first: NaiveDate = "2026-01-01".parse().unwrap();
+        let day = |n: u64| (first + chrono::Days::new(n)).to_string();
+        for n in 0..TOKEN_DAYS as u64 {
+            s.apply(&used(None, &day(n), Some(1)));
+        }
+        let mut wrong = used(None, "2030-01-01", Some(1));
+        wrong.ts = "2030-01-01T00:00:00Z".parse().unwrap();
+        s.apply(&wrong);
+        // It took one place: the oldest day, and no other.
+        assert_eq!(s.tokens.days.len(), TOKEN_DAYS);
+        assert!(counts(&s, &day(0)).is_empty());
+        assert_eq!(counts(&s, &day(1)).len(), 1);
+        // Right reports are still taken, and a dropped day does not come back.
+        s.apply(&used(None, &day(TOKEN_DAYS as u64), Some(1)));
+        assert_eq!(counts(&s, &day(TOKEN_DAYS as u64)).len(), 1);
+        s.apply(&used(None, &day(0), Some(1)));
+        assert!(counts(&s, &day(0)).is_empty());
     }
 
     #[test]
     fn only_the_host_it_names_is_folded() {
-        let mut e = used(None, "2026-12-24", Some(1), &[]);
+        let mut e = used(None, D, Some(1));
         e.actor.id = "host:other".into();
         let mut s = State::default();
         s.apply(&e);
@@ -218,15 +293,21 @@ mod tests {
 
     #[test]
     fn a_rename_moves_the_counts_and_keeps_what_the_new_id_holds() {
-        let d = "2026-12-24";
         let mut s = State::default();
-        s.apply(&used(Some("task:p/old"), d, Some(9), &[]));
-        s.apply(&used(Some("task:p/new"), d, Some(4), &[]));
+        s.apply(&used(Some("task:p/old"), D, Some(9)));
+        s.apply(&used(Some("task:p/new"), D, Some(4)));
         s.tokens.rename("task:p/old", "task:p/new");
         s.tokens.rename("agent:h/s/a", "agent:h/s/b");
-        assert_eq!(output(&s, "task:p/new", d), Some(9));
-        assert_eq!(s.tokens.owners.len(), 1);
-        assert_eq!(s.tokens.owners["task:p/new"].agent, "agent:h/s/b");
+        assert_eq!(counts(&s, D), [row("b", Some("task:p/new"), None, 9)]);
+    }
+
+    /// The wire rule: an unknown field in the event is refused, also inside its counts.
+    #[test]
+    fn a_count_with_an_unknown_field_is_refused() {
+        let ok = serde_json::json!({ "model": "m", "output": 1 });
+        assert!(serde_json::from_value::<ModelTokens>(ok).is_ok());
+        let extra = serde_json::json!({ "model": "m", "reasoning": 1 });
+        assert!(serde_json::from_value::<ModelTokens>(extra).is_err());
     }
 
     #[test]
