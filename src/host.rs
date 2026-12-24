@@ -180,6 +180,8 @@ pub(crate) struct Host {
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
     pub(crate) restarts: Mutex<restart::Runs>,
+    /// Guarded work a restart does not stop (a detached gate being followed, #1412).
+    parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
     pub(crate) quiet: Mutex<crate::idle::Quiet>,
     /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
@@ -216,6 +218,18 @@ pub(crate) struct Host {
     pub(crate) reject_rings: Mutex<HashSet<String>>,
     /// Spawns whose adoption answer the hub refused for good: never offered again (#755).
     pub(crate) adopt_refused: Mutex<HashSet<String>>,
+}
+
+/// While held, the drain does not wait for the guarded work named `what`.
+pub(crate) struct Parked<'a> {
+    parked: &'a Mutex<std::collections::BTreeSet<String>>,
+    what: String,
+}
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        self.parked.lock().unwrap().remove(&self.what);
+    }
 }
 
 /// Held while the host does work a restart would cut short.
@@ -511,6 +525,7 @@ impl Host {
             },
             wake: Notify::new(),
             restarts,
+            parked: Mutex::default(),
             typing: Default::default(),
             quiet: Default::default(),
             open_heads: Mutex::new(Arc::new(if cfg!(test) {
@@ -541,6 +556,23 @@ impl Host {
         let mut run = self.run.lock().unwrap();
         let id = run.guard(what.into())?;
         Some(Busy { run: &self.run, id })
+    }
+
+    /// Marks the guarded work `what` as one a restart does not stop.
+    pub(crate) fn park(&self, what: String) -> Parked<'_> {
+        self.parked.lock().unwrap().insert(what.clone());
+        Parked {
+            parked: &self.parked,
+            what,
+        }
+    }
+
+    /// What is in flight that a restart would cut short.
+    pub(crate) fn unparked_work(&self) -> Vec<String> {
+        let parked = self.parked.lock().unwrap().clone();
+        let mut work = self.busy_work();
+        work.retain(|w| !parked.contains(w));
+        work
     }
 
     /// Moves who goes first, a due update or a new merge gate (`run_mode::MergeOrder`), and the
@@ -2787,6 +2819,8 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         cfg.replica.display(),
         replica.len()?
     );
+    let scratch = crate::transcripts::scratch_root();
+    eprintln!("agent-fleet host: scratch root {}", scratch.display());
     let host = Arc::new(Host::new(cfg, client, replica));
     if let Err(why) = warm_up(&host, FOLD_STALL).await {
         // As the health watchdog: no `bail!`, which waits for the blocking fold (#1246).

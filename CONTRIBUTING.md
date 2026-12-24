@@ -5,7 +5,8 @@ the shape before you write it.
 
 ## Set up
 
-You need stable Rust. To run the fleet itself you also need the tools in the guide's
+You need Rust with rustup: `rust-toolchain.toml` pins the version, and rustup installs it on first
+use. To run the fleet itself you also need the tools in the guide's
 [Prerequisites](docs/GUIDE.md#prerequisites); the tests do not need herdr, `gh` or a running hub.
 
 ```sh
@@ -102,9 +103,10 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
+| `src/checkpoint.rs` | The hub's folded state saved beside its log, so a start folds only the events after it (#1374). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
-| `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, the `herdr terminal session observe` process of each socket (the one herdr-only read) and, only on a press, its `session control`; neither stays the hub's child, and input over the mux port, refused once the agent left its pane. |
+| `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
 | `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
@@ -119,6 +121,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca, tmux or T3 Code), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
 | `src/mux/herdr.rs` | The herdr side of the port: the socket transport, `herdr_call` and the subscribe every multiplexer answers, `NotTaken` and `mux_gone`. |
 | `src/mux/orca.rs` | The Orca side of the port: herdr's RPC vocabulary answered through Orca's CLI. |
+| `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a read-only control mode client, paste buffers, `resize-window`); neither's processes stay the hub's children. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |
 | `src/mux/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
@@ -180,6 +183,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
+| `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
@@ -248,15 +252,27 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 ## CI
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
-checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
+checks formatting and runs clippy with warnings as errors in one job and tests in another, and
+`build` passes only when both did; on macOS it runs
 clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
 forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
-build,
-not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
-the crate. A PR whose diff touches only paths that `scripts/ci-macos-needed.sh` lists (docs,
-`web/` and the built page) skips `build-macos`, which counts as success; a push to `main` always
-runs it. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
-newer push. The `web`
-job builds the page from `web/`, fails if the committed file differs, and runs its tests.
+build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
+the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
+beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
+which also downloads the pinned toolchain meanwhile); a pull request restores it. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
+touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops processes or updates
+the binary, code only macOS compiles, and that CI itself), and a push to `main` always runs it.
+While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
+whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
+macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
+time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The web tests
+run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
+the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
+did. One of the three builds the page from `web/` and fails if the committed file differs.
 CI must be green before a PR merges.
+
+On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
+arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
+two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
+A commit whose run was dropped or not green has no build, nor has one whose workflow files differ
+from `main`'s by the time it publishes (the job's token may not tag it); a later one holds its changes.

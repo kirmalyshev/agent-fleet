@@ -7,7 +7,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
-import {PHONE_KEYS, closed, fontFor, heard, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
+import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 
 const RETRY_MS = 2000;
 const LOOK = {fontFamily: "'JetBrains Mono Variable', monospace", theme: {background: '#16161a'}};
@@ -17,7 +17,19 @@ const ARROW_ICONS: Record<string, typeof ArrowUp> = {Up: ArrowUp, Down: ArrowDow
 const said = (link: Link) =>
   link.state === 'gone' ? `${link.why[0]?.toUpperCase()}${link.why.slice(1)}. Reconnecting.` : link.state === 'lost' ? 'Connection lost. Reconnecting.' : link.state === 'connecting' ? 'Connecting.' : null;
 
-/** herdr's recent output, read once and scrolled here; the live screen has no scrollback of its own. */
+/**
+ * A frame may be the program's own bytes. What it asks of its terminal is answered where it runs; an
+ * answer from here, and a mouse or focus report, would be typed into the pane.
+ */
+function answerNothing({parser}: Terminal) {
+  const swallow = () => true;
+  for (const id of [{final: 'c'}, {prefix: '>', final: 'c'}, {prefix: '=', final: 'c'}, {final: 'n'}, {prefix: '?', final: 'n'}, {intermediates: '$', final: 'p'}, {prefix: '?', intermediates: '$', final: 'p'}, {prefix: '>', final: 'q'}]) parser.registerCsiHandler(id, swallow);
+  for (const id of [{intermediates: '$', final: 'q'}, {intermediates: '+', final: 'q'}]) parser.registerDcsHandler(id, swallow);
+  for (const code of [4, 10, 11, 12]) parser.registerOscHandler(code, data => data.includes('?'));
+  parser.registerCsiHandler({prefix: '?', final: 'h'}, onlyReports);
+}
+
+/** The recent output, read once and scrolled here; the live screen has no scrollback of its own. */
 function History({text, cols, rows, fontSize}: {text: string; cols: number; rows: number; fontSize: number}) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -50,6 +62,7 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
   useEffect(() => {
     const term = new Terminal({...LOOK, cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
     term.open(host.current!);
+    answerNothing(term);
     let socket: WebSocket;
     let retry: ReturnType<typeof setTimeout>;
     let isOver = false;
@@ -145,7 +158,7 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
         {/* A phone has no room for the hint; the socket's state still shows. */}
         {(!isNarrow || note) && (
           <Text type="supporting" color="secondary">
-            {!isNarrow && (isFitted ? 'The pane has this size in herdr too, until you release it. ' : 'Fitting also changes the pane’s size in herdr. ')}
+            {!isNarrow && (isFitted ? 'The pane has this size on the machine too, until you release it. ' : 'Fitting also changes the pane’s size on the machine. ')}
             {note ?? (isFocused ? 'Typing goes to this pane.' : 'Watching. Click the terminal to type.')}
           </Text>
         )}

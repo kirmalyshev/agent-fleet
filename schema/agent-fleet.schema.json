@@ -11989,6 +11989,16 @@
           "description": "Agent programs outside the fleet on each host, keyed `<host>:<pid>`.",
           "type": "object"
         },
+        "up_in": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": "The one pane each agent id was ever up in; `null` once it was up in two, or in none herdr\nnamed. Kept for good: it proves whose the records under a name are (#1533).",
+          "type": "object"
+        },
         "updates": {
           "additionalProperties": {
             "$ref": "#/$defs/Update"
