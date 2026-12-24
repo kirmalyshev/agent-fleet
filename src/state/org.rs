@@ -576,7 +576,7 @@ impl State {
     }
 
     /// `id`'s lead in the tree: its declared role's lead, else its spawn record's
-    /// (`spawn::lead_of`, which falls back to `coordinator`). A requester pane that is
+    /// (`lead_of`, which falls back to `coordinator`). A requester pane that is
     /// itself outside the fleet — an agent id with no role and no spawn — acts for the
     /// coordinator: the spawn joins the tree under it.
     pub(crate) fn tree_lead(&self, id: &str) -> Option<String> {

@@ -196,7 +196,7 @@ impl Host {
                 }
                 let agent = &ask.request.agent;
                 let busy = r.runs.values().any(|x| x.agent == *agent);
-                let old = Utc::now() - ask.since > crate::spawn::REQUEST_MAX_AGE;
+                let old = Utc::now() - ask.since > crate::state::REQUEST_MAX_AGE;
                 let pane = self.pane_of(agent);
                 let phase = match () {
                     _ if old => Some("older than a request may be; ask again"),
@@ -403,7 +403,7 @@ impl Host {
         let spawn = self
             .view()
             .ok()
-            .and_then(|v| crate::spawn::find_spawn(&v.state, agent).cloned());
+            .and_then(|v| crate::state::find_spawn(&v.state, agent).cloned());
         let tree = spawn.as_ref().and_then(|s| s.result()?.worktree.clone());
         for dir in std::iter::once(&cwd).chain(&tree) {
             if !Path::new(dir).is_dir() {
@@ -516,7 +516,7 @@ impl Host {
         pane: &str,
         plan: &Plan,
     ) -> Result<(), Stop> {
-        let quote = crate::rotate::sh_quote;
+        let quote = crate::cmdline::sh_quote;
         let args: Vec<String> = plan.args.iter().map(|a| quote(a)).collect();
         // herdr starts it where the pane's shell is, so that shell goes there first.
         let recover = format!(

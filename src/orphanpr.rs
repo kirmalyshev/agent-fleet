@@ -424,7 +424,7 @@ pub fn live_branches_where(
     let mut set = BTreeSet::new();
     let mut unknown = false;
     for (_, a) in s.agents.iter().filter(|(id, _)| counts(id)) {
-        match crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.clone()) {
+        match crate::state::worktree_of(s, a).and_then(|(_, w)| w.state.branch.clone()) {
             Some(b) => {
                 set.insert(b);
             }

@@ -11,11 +11,12 @@ use std::sync::Arc;
 use chrono::{DateTime, Datelike, Duration, Utc};
 use serde_json::json;
 
+use crate::agent_id::agent_prefix;
 use crate::event::*;
-use crate::host::{Host, herdr_call};
+use crate::host::Host;
+use crate::mux::herdr_call;
 use crate::spawn::{
-    Profile, agent_prefix, hand_off, host_handoff_request, load_in, quota_kind, reached_working,
-    replacement_open, task_id,
+    Profile, hand_off, host_handoff_request, load_in, quota_kind, reached_working, replacement_open,
 };
 use crate::state::{Agent, Quota, Spawn, State};
 pub(crate) use crate::state::{QUOTA_WAIT, RL_DEFAULT, limited, recorded_reset, retry_in};
@@ -1134,7 +1135,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 cause.kind,
                 format!(
                     "{}: the {} act failed twice",
-                    crate::host::short(id),
+                    crate::agent_id::short(id),
                     cause.kind.name()
                 ),
             );
@@ -1187,7 +1188,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                     let text = if broke {
                         format!(
                             "{}: {NO_CREDIT} (no on_quota fallback took it)",
-                            crate::host::short(id)
+                            crate::agent_id::short(id)
                         )
                     } else if picker {
                         // A usage-limit notice above the picker names the reset (#393); the picker alone
@@ -1198,11 +1199,14 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                             .unwrap_or_default();
                         format!(
                             "{}: {}{reset} (no on_quota fallback)",
-                            crate::host::short(id),
+                            crate::agent_id::short(id),
                             cause.detail
                         )
                     } else {
-                        format!("{} is out of quota until {until}", crate::host::short(id))
+                        format!(
+                            "{} is out of quota until {until}",
+                            crate::agent_id::short(id)
+                        )
                     };
                     tell_or_fail(s, id, cause.kind, text, ep)
                 }
@@ -1217,7 +1221,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                     cause.kind,
                     format!(
                         "{} is rate limited until {}; its tells wait and it is told to continue then",
-                        crate::host::short(id),
+                        crate::agent_id::short(id),
                         crate::ui::at(now, u)
                     ),
                     ep,
@@ -1240,7 +1244,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                         s,
                         id,
                         cause.kind,
-                        format!("{} {}", crate::host::short(id), cause.detail),
+                        format!("{} {}", crate::agent_id::short(id), cause.detail),
                         ep,
                     )
                 } else {
@@ -1263,7 +1267,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             s,
             id,
             cause.kind,
-            format!("{}: {}{}", crate::host::short(id), cause.detail, c.hint),
+            format!("{}: {}{}", crate::agent_id::short(id), cause.detail, c.hint),
             ep,
         ),
     };
@@ -1499,7 +1503,7 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
         if a.host != host.cfg.host || a.kind.as_deref() != Some("agy") {
             continue;
         }
-        let path = crate::host::agy_log_path(&host.cfg.data_dir, crate::host::short(id));
+        let path = crate::host::agy_log_path(&host.cfg.data_dir, crate::agent_id::short(id));
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -2022,7 +2026,7 @@ pub async fn check(
                 s,
                 id,
                 cause.kind,
-                format!("{}: {why}", crate::host::short(id)),
+                format!("{}: {why}", crate::agent_id::short(id)),
             ) {
                 Some(act) => {
                     ep.begin(cause.kind);
@@ -2092,7 +2096,7 @@ fn downgrade(
     if act_ok && in_tree {
         return Some(act);
     }
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     let text = match act {
         Act::Tell { .. } => return Some(act),
         Act::Handoff { to, extra } => format!("{name} would be handed to {to} ({extra})"),
@@ -2118,7 +2122,7 @@ async fn run(
     cause: &Cause,
     act: &Act,
 ) -> bool {
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     match act {
         Act::Continue => {
             // The log is the dedupe across restarts: one `continue` per episode, like a tell.
@@ -2281,7 +2285,7 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
         e.actor.id == id
             && matches!(&e.body, Body::Known(Known::MsgSent(m))
                 if m.kind == "READY"
-                    && crate::review::pr_of(&m.reference, &m.text)
+                    && crate::state::pr_of(&m.reference, &m.text)
                         .is_some_and(|(slug, n)| s.pr_merged(&State::verdict_key(&slug, n))))
     })
 }
@@ -2290,7 +2294,7 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
 /// host does not: no `--stuck-act`, or its own handoff failed. `cmd` is the handoff command,
 /// named only when the host proved it builds (#743); without one, `why` says what stands in the way.
 pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> MsgSent {
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     let n = s.compactions.get(id).map_or(0, |c| c.count);
     MsgSent {
         to: crate::doctor::escalate(s, id)
@@ -2376,7 +2380,7 @@ pub fn account_resumes(
             if !fixed || sent {
                 return None;
             }
-            let name = crate::host::short(id);
+            let name = crate::agent_id::short(id);
             Some(if act {
                 MsgSent {
                     to: id.clone(),
@@ -2458,7 +2462,7 @@ pub fn account_notices(s: &State, events: &[Event], host: &str, prefix: &str) ->
             let new: Vec<String> = agents
                 .iter()
                 .filter(|(_, since)| last.is_none_or(|l| l < *since))
-                .map(|(id, _)| crate::host::short(id).to_string())
+                .map(|(id, _)| crate::agent_id::short(id).to_string())
                 .collect();
             if new.is_empty() {
                 return None;
@@ -2499,7 +2503,7 @@ fn never_started(
     let task_done = sp
         .request
         .issue
-        .map(|i| task_id(&sp.request.repo, i))
+        .map(|i| crate::state::task_id(&sp.request.repo, i))
         .and_then(|t| state.tasks.get(&t).map(|t| t.state()))
         .is_some_and(|st| st.is_terminal());
     if state
@@ -2605,7 +2609,7 @@ pub(crate) async fn handoffs(
         else {
             continue;
         };
-        let name = crate::host::short(id);
+        let name = crate::agent_id::short(id);
         let broke = cause == StuckCause::Quota
             && crate::spawn::quota_kind(prof).starts_with(crate::spawn::KEY_ACCOUNT);
         let mut text = match cause {
@@ -4969,7 +4973,7 @@ profile = "work"
         );
         // a completed task is never reported
         s.tasks.insert(
-            task_id("o/r", 7),
+            crate::state::task_id("o/r", 7),
             crate::state::task_for_test("r", "t", TaskState::Completed, None, Utc::now()),
         );
         assert_eq!(

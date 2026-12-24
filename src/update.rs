@@ -57,7 +57,7 @@ pub(crate) const BUILD: Duration = Duration::from_secs(30 * 60);
 const LEFTOVER: Duration = Duration::from_secs(45 * 60);
 /// How long a finished update waits for spawns and handoffs in flight before it exits anyway: a
 /// hung one must not keep the old binary running for good. Under the age at which a spawn
-/// request is answered `expired` (`spawn::REQUEST_MAX_AGE`): one that arrives when the drain
+/// request is answered `expired` (`state::REQUEST_MAX_AGE`): one that arrives when the drain
 /// starts must still be fresh for the new process.
 const DRAIN_MAX: Duration = Duration::from_secs(10 * 60);
 /// How long a finished update waits out a running merge gate, still serving, before the drain
@@ -540,17 +540,6 @@ fn keep_prev(exe: &Path, prev: &Path, link: bool) -> Result<()> {
     // Renaming a link onto a link of the same file does nothing and leaves `tmp` behind.
     let _ = std::fs::remove_file(&tmp);
     done.map_err(|e| anyhow!("keep the old binary as {}: {e}", prev.display()))
-}
-
-/// The running binary's path. Linux names a binary replaced under it `<path> (deleted)`.
-pub(crate) fn this_exe() -> Result<PathBuf> {
-    Ok(not_deleted(std::env::current_exe()?))
-}
-
-fn not_deleted(exe: PathBuf) -> PathBuf {
-    exe.to_str()
-        .and_then(|s| s.strip_suffix(" (deleted)"))
-        .map_or(exe.clone(), PathBuf::from)
 }
 
 /// The requests that ask `me` (or every host) and it has not answered: still fresh enough to
@@ -1266,7 +1255,7 @@ pub async fn update_loop(host: Arc<Host>) {
             refuse_updates(&io, &me, COMMIT).await;
         }
     }
-    let exe = this_exe();
+    let exe = crate::cmdline::this_exe();
     match &exe {
         Ok(exe) => {
             if let Some(dir) = exe.parent() {
@@ -2325,14 +2314,17 @@ chmod +x "$root/bin/agent-fleet"
     /// The host spawns while a replaced binary waits for a gate (#1285): from the file now there.
     #[test]
     fn the_host_starts_itself_from_the_path_of_a_replaced_binary() {
-        let path = |p: &str| not_deleted(PathBuf::from(p));
+        let path = |p: &str| crate::cmdline::not_deleted(PathBuf::from(p));
         assert_eq!(
             path("/x/agent-fleet (deleted)"),
             PathBuf::from("/x/agent-fleet")
         );
         assert_eq!(path("/x/agent-fleet"), PathBuf::from("/x/agent-fleet"));
         for src in [include_str!("queued.rs"), include_str!("chores.rs")] {
-            assert!(!src.contains("env::current_exe"), "use update::this_exe");
+            assert!(
+                !src.contains("env::current_exe"),
+                "use crate::cmdline::this_exe"
+            );
         }
     }
 
@@ -2416,7 +2408,7 @@ chmod +x "$root/bin/agent-fleet"
     #[test]
     fn the_drain_ends_before_a_spawn_request_that_arrived_with_it_expires() {
         let max = chrono::Duration::from_std(DRAIN_MAX).unwrap();
-        assert!(max < crate::spawn::REQUEST_MAX_AGE);
+        assert!(max < crate::state::REQUEST_MAX_AGE);
     }
 
     #[test]

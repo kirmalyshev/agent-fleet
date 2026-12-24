@@ -888,7 +888,7 @@ impl Tmux {
                             .filter_map(Value::as_str)
                             .map(str::to_string),
                     )
-                    .map(|a| crate::rotate::sh_quote(&a))
+                    .map(|a| crate::cmdline::sh_quote(&a))
                     .collect::<Vec<_>>()
                     .join(" ");
                 self.type_text(&r.id, &line).await?;

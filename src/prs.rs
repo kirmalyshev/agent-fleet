@@ -201,7 +201,7 @@ pub fn agents(
         "AGENT", "STATE", "SLOT", "BRANCH", "PR"
     );
     let mut any = false;
-    for (key, ids) in crate::doctor::workers(s) {
+    for (key, ids) in crate::state::workers(s) {
         let Some(w) = s.worktrees.get(&key).map(|w| &w.state) else {
             continue;
         };
@@ -219,7 +219,7 @@ pub fn agents(
             any = true;
             out += &format!(
                 "{:<24} {:<8} {slot:>4} {branch:<28} {} {}\n",
-                crate::host::short(&id),
+                crate::agent_id::short(&id),
                 agent_state(s, &id),
                 cell(pr, 14, colour),
                 w.path
@@ -241,7 +241,7 @@ pub fn prs(
     repos: &[(String, PathBuf, Result<Vec<OpenPr>>)],
     colour: bool,
 ) -> String {
-    let workers = crate::doctor::workers(s);
+    let workers = crate::state::workers(s);
     let mut out = String::new();
     for (slug, dir, prs) in repos {
         let prs = match prs {
@@ -274,7 +274,7 @@ pub fn prs(
             );
             on.sort_unstable();
             on.dedup();
-            let on: Vec<&str> = on.into_iter().map(crate::host::short).collect();
+            let on: Vec<&str> = on.into_iter().map(crate::agent_id::short).collect();
             let on = if on.is_empty() {
                 "-".into()
             } else {

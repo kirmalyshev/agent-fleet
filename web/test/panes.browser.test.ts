@@ -514,6 +514,34 @@ for (const [where, view] of [['1440', DESK], ['390', PHONE]] as const) {
     }));
 }
 
+test('a file picked at a terminal is uploaded and then pasted by its name', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.txt', name: 'n', marker: 'm'}}));
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    await page.locator('[data-talk] input[type=file]').first().setInputFiles({name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.from('words')});
+    await arrived(pane.said, 1);
+    assert.deepEqual(pane.said, [{type: 'file', file: 'f.txt'}]);
+    assert.equal(await page.locator('[data-attached]').count(), 0);
+  }));
+
+test('a picture pasted into the terminal goes as a file, and copied text still goes as text', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.png', name: 'n', marker: 'm'}}));
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    for (const isFile of [true, false]) {
+      await page.locator('[data-pane] textarea').evaluate((area, isFile) => {
+        const data = new DataTransfer();
+        if (isFile) data.items.add(new File(['bytes'], 'n.png', {type: 'text/plain'}));
+        else data.setData('text/plain', 'words');
+        area.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      }, isFile);
+      await arrived(pane.said, isFile ? 1 : 2);
+    }
+    assert.deepEqual(pane.said, [{type: 'file', file: 'f.png'}, {type: 'paste', text: 'words'}]);
+  }));
+
 /** Panes with three agents, each with a socket of its own that keeps what it was sent. */
 async function three(page: Page) {
   const panes = new Map<string, {said: unknown[]; isOpen: boolean}>();
@@ -728,5 +756,25 @@ test('two and three panes share the room evenly, after a turn and in a window ma
         const now = await parts();
         assert.ok(Math.abs(now[0] - dragged[0]) < 0.02, `at ${width} px: ${now} and ${dragged}`);
       }
+    }),
+  ));
+
+test('in a split the attach button is in the one row, and the chips take a row only while there are files', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      const pane = split(page, 'a-lead');
+      const above = () => pane.evaluate(node => node.querySelector('[data-pane]')!.parentElement!.getBoundingClientRect().top - node.getBoundingClientRect().top);
+      const before = await above();
+      assert.ok(before <= 48, `${before} px above the terminal`);
+      await pane.getByRole('button', {name: 'Add files'}).waitFor();
+      await pane.locator('input[type=file]').setInputFiles({name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.alloc(11_000_000, 'a')});
+      await page.getByText(/n.txt was not uploaded: a file is at most 10 MB/).first().waitFor();
+      // Its tile went with the toast, and the room it took.
+      assert.equal(await above(), before);
     }),
   ));

@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::event::{AgentState, Level};
 use crate::state::{Agent, Hold, State, Worktree};
-pub(crate) use crate::state::{workers, worktree_of};
+use crate::state::{workers, worktree_of};
 use crate::ui::{ago, at, dur, hold};
 use crate::update::short;
 
@@ -162,7 +162,7 @@ pub fn unknown_panes(
     session: &str,
     panes: &[(String, Option<String>)],
 ) -> Vec<Finding> {
-    let prefix = crate::spawn::agent_prefix(host, session);
+    let prefix = crate::agent_id::agent_prefix(host, session);
     panes
         .iter()
         // herdr's empty name is no name (the host takes it so)
@@ -201,7 +201,7 @@ pub fn name_mismatches(
     session: &str,
     panes: &[(String, Option<String>)],
 ) -> Vec<Finding> {
-    let prefix = crate::spawn::agent_prefix(host, session);
+    let prefix = crate::agent_id::agent_prefix(host, session);
     panes
         .iter()
         .filter_map(|(pane, name)| {
@@ -210,7 +210,7 @@ pub fn name_mismatches(
                 .agents
                 .iter()
                 .find(|(id, a)| id.starts_with(&prefix) && a.pane.as_deref() == Some(pane))?;
-            let ours = crate::spawn::short(id);
+            let ours = crate::agent_id::short(id);
             if ours == name {
                 return None;
             }
@@ -397,7 +397,7 @@ pub fn seat_idle(
     cfg: &crate::spawn::FleetConfig,
     now: DateTime<Utc>,
 ) -> Vec<SeatIdle> {
-    let project = crate::spawn::task_project(repo);
+    let project = crate::state::task_project(repo);
     let mut queued: Vec<String> = s
         .tasks
         .iter()
@@ -1436,7 +1436,7 @@ pub fn deaf(
             "{} {} from {} unread for {}m",
             m.kind,
             m.reference,
-            crate::host::short(&m.from),
+            crate::agent_id::short(&m.from),
             (now - m.since).num_minutes()
         ),
     ))
@@ -1797,8 +1797,8 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         // A lead spawned `--in-place`, or a domain lead or the root in its repository's main
         // checkout, shares it on purpose (#702, #775).
         if let Some((key, w)) = wt
-            && !crate::spawn::find_spawn(s, id)
-                .is_some_and(|sp| crate::review::borrowed(s, sp) || sp.request.in_place)
+            && !crate::state::find_spawn(s, id)
+                .is_some_and(|sp| crate::state::borrowed(s, sp) || sp.request.in_place)
             && !(w.state.path == w.state.repo
                 && s.roles
                     .get(id)
@@ -2173,11 +2173,11 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
                 h.command
                     .as_deref()
-                    .map_or("?".into(), crate::watch::short_cmd),
+                    .map_or("?".into(), crate::cmdline::short_cmd),
                 h.pid,
                 h.agent
                     .as_deref()
-                    .map(|a| format!(", {}", crate::host::short(a)))
+                    .map(|a| format!(", {}", crate::agent_id::short(a)))
                     .unwrap_or_default(),
                 h.since.map_or("?".into(), |t| ago(now, t)),
                 h.evidence.as_deref().unwrap_or("?"),
@@ -2331,7 +2331,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     // its host rang the lead (`UNMANAGED`), like `unanswered`.
     for (id, a) in &s.agents {
         if s.idle.get(id).is_some_and(|e| e.unmanaged.is_some())
-            && crate::spawn::find_spawn(s, id).is_none()
+            && crate::state::find_spawn(s, id).is_none()
         {
             let wt = worktree_of(s, a)
                 .map(|(_, w)| w.state.path.clone())
