@@ -1954,6 +1954,17 @@ digest_sec = 0
         );
     }
 
+    /// #1750: the shipped texts send an implementer's question to its lead, and have a lead or
+    /// the coordinator write "bring it to me" into what it hands on.
+    #[test]
+    fn the_shipped_texts_send_an_agents_question_to_its_lead() {
+        let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat(BRIEF).contains("`agent-fleet tell @@LEAD@@ QUESTION @@TASK@@"));
+        for text in [COORDINATOR, BRIEF] {
+            assert!(flat(text).contains("says \"bring it to me\", never \"ask the operator\""));
+        }
+    }
+
     /// #1538: the coordinator's file, the brief and `init`'s copies of them state the card rule in
     /// the same words, and a text written before it gets it once.
     #[test]
