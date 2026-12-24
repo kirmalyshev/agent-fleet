@@ -2579,9 +2579,26 @@ when the scratch does, since Grok loads permission rules from `$HOME/.claude/set
 `GROK_HOME`, the `XDG_*` folders, cargo's, rustup's, gh's and git's stay where they were. The
 guard is `.grok/hooks/agent-fleet.json` in the agent's tree (`failClosed`, kept out of git by
 `info/exclude`), so a person's own Grok never runs it. It runs `agent-fleet hook bash --grok`:
-Grok names its fields `toolName` and `toolInput`, so the plain hook would pass every call. With
-`--grok` a call whose tool is not Grok's shell tool, whose command cannot be read or was cut
-short is refused. The spawn fails unless `grok --trust
+Grok names its fields `toolName` and `toolInput`, so the plain hook would pass every call. The
+hook is listed twice, for `Bash` (proven live to reach the shell tool) and for `.*` (not yet),
+since Grok's file tools do not fire a `Bash` hook. With `--grok`:
+
+- a shell call passes to the guards every agent has;
+- `write`, `search_replace` and `Delete` are refused for anything under a `.grok` folder (the
+  hook itself, `GROK_HOME`), Claude's `settings*.json`, a `.claude` or any other folder, and a
+  path that cannot be followed through its symlinks; other files pass;
+- `read_file`, `list_dir`, `grep`, `glob`, `todo_write`, `search_tool`, `ask_user_question` and
+  `exit_plan_mode` pass;
+- any other tool (`use_tool` among them), a call that cannot be read and input cut short are
+  refused.
+
+Grok runs under `--sandbox agent-fleet`, a profile the fleet writes to the tree's
+`.grok/sandbox.toml`: Grok's `workspace` (the tree, `/tmp`, Grok's folders) plus the agent's own
+`TMPDIR` under its scratch, the fleet's data folder and cargo's. The kernel then keeps any shell
+or tool from rewriting or removing the hook file, Grok's trust and settings files and the agent's
+`HOME`. It does not keep a new file out of `.grok/hooks` or `.grok` from being renamed, so with
+`--grok` a shell line that names `.grok`, or `.claude` with `settings`, is refused too. That is a
+text match, not a full defence: a glob or a built-up name gets past it. The spawn fails unless `grok --trust
 inspect --json`, run with the agent's environment, shows no permission rule, the folder trusted
 and that hook on. It never works in place. Its signed-out screen is a blocking screen. The
 folder stays in Grok's `trusted_folders.toml`.
