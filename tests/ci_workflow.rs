@@ -217,7 +217,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 4, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
@@ -268,8 +268,10 @@ fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
 fn a_pr_checks_the_mac_target_on_linux() {
     let text = workflow();
     let job = job(&text, "clippy-mac");
-    assert!(job.contains("\n    if: github.event_name == 'pull_request'\n"));
-    assert!(job.contains("\n    runs-on: ubuntu-latest\n") && !job.contains("needs:"));
+    // No condition: a PR runs it, and main does to save the cache it restores.
+    assert!(!job.contains("\n    if:") && !job.contains("needs:"));
+    assert!(job.contains("\n    runs-on: ubuntu-latest\n"));
+    assert!(job.contains("uses: ./.github/actions/rust-cache\n"));
     assert!(job.contains("run: scripts/clippy-mac.sh\n"));
     let script = include_str!("../scripts/clippy-mac.sh");
     assert!(script.contains("cargo clippy --all-targets --target \"$target\" -- -D warnings\n"));
