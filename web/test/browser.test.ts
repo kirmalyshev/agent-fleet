@@ -343,10 +343,10 @@ test('Agents and Tasks show red only for what a person must act on', async () =>
   }
 });
 
-test('at 1440 and 2529 px every column of a table is in view', async () => {
+test('at 1440, 2529 and 2560 px every column of a table is in view', async () => {
   serve(TABLES);
   try {
-    for (const width of [1440, 2529]) {
+    for (const width of [1440, 2529, 2560]) {
       for (const hash of ['#tab=agents&token=good', '#tab=tasks&token=good']) {
         await open(hash, {viewport: {width, height: 900}}, async tab => {
           await tab.getByRole('table').first().waitFor();
