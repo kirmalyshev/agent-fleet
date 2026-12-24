@@ -1677,6 +1677,23 @@
           ],
           "type": "object"
         },
+        "ModelTokens": {
+          "additionalProperties": false,
+          "description": "One model's share of a `tokens.used`.",
+          "properties": {
+            "counts": {
+              "$ref": "#/$defs/TokenCounts"
+            },
+            "model": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "counts"
+          ],
+          "type": "object"
+        },
         "MsgDelivered": {
           "additionalProperties": false,
           "description": "The `msg.sent` named by `re` reached the agent, which then turned `observed`.",
@@ -3329,6 +3346,98 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "TokenCounts": {
+          "description": "Tokens of one kind each. An absent one is unknown: the program does not tell it.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "description": "Input read for the first time: neither written to the cache nor read from it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "TokenGap": {
+          "description": "Why a token count is partial.",
+          "oneOf": [
+            {
+              "const": "program",
+              "description": "A program that does not tell its counts did some of the work.",
+              "type": "string"
+            },
+            {
+              "const": "unread",
+              "description": "Some session file could not be read, or was gone.",
+              "type": "string"
+            }
+          ]
+        },
+        "TokensUsed": {
+          "additionalProperties": false,
+          "description": "The tokens a host counted for one task, or one agent with none, over the answers of one day:\nthe total so far, never what is new, so a report sent again adds nothing. The task is the\nenvelope's `task`. Only the host it names writes it; nothing writes it yet (readers first).",
+          "properties": {
+            "agent": {
+              "description": "The agent whose answers were counted last.",
+              "type": "string"
+            },
+            "day": {
+              "description": "The day of the answers, UTC.",
+              "format": "date",
+              "type": "string"
+            },
+            "gaps": {
+              "description": "Why the counts are partial; empty when they are whole.",
+              "items": {
+                "$ref": "#/$defs/TokenGap"
+              },
+              "type": "array"
+            },
+            "host": {
+              "type": "string"
+            },
+            "models": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/ModelTokens"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "host",
+            "agent",
+            "day"
+          ],
           "type": "object"
         },
         "TreeClaim": {
@@ -5118,6 +5227,22 @@
             },
             "type": {
               "const": "sweep.kept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TokensUsed"
+            },
+            "type": {
+              "const": "tokens.used",
               "type": "string"
             }
           },
@@ -11112,6 +11237,124 @@
             }
           ]
         },
+        "TokenCounts": {
+          "description": "Tokens of one kind each. An absent one is unknown: the program does not tell it.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "description": "Input read for the first time: neither written to the cache nor read from it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "TokenDay": {
+          "properties": {
+            "gaps": {
+              "description": "Why the counts are partial, as of the newest report; empty when they are whole.",
+              "items": {
+                "$ref": "#/$defs/TokenGap"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "models": {
+              "additionalProperties": {
+                "$ref": "#/$defs/TokenCounts"
+              },
+              "default": {},
+              "description": "By model name. A count that is absent is unknown, never zero.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "TokenGap": {
+          "description": "Why a token count is partial.",
+          "oneOf": [
+            {
+              "const": "program",
+              "description": "A program that does not tell its counts did some of the work.",
+              "type": "string"
+            },
+            {
+              "const": "unread",
+              "description": "Some session file could not be read, or was gone.",
+              "type": "string"
+            }
+          ]
+        },
+        "TokenOwner": {
+          "properties": {
+            "agent": {
+              "default": "",
+              "description": "The agent the newest report names; its lead chain says whose team spent this.",
+              "type": "string"
+            },
+            "days": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/TokenDay"
+                },
+                "type": "object"
+              },
+              "default": {},
+              "description": "By the day of the answers, then by the host that counted them.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "Tokens": {
+          "description": "`State.tokens`.",
+          "properties": {
+            "from": {
+              "description": "Days before this one are dropped and no longer taken: a late report of a dropped day\nmust not start its count again.",
+              "format": "date",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "owners": {
+              "additionalProperties": {
+                "$ref": "#/$defs/TokenOwner"
+              },
+              "default": {},
+              "description": "By task id, or by agent id for what was spent with no task.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
         "TreeClaimed": {
           "description": "A `tree.claim` fold: the agent that said a tree is its own.",
           "properties": {
@@ -12284,6 +12527,10 @@
             "$ref": "#/$defs/Task"
           },
           "type": "object"
+        },
+        "tokens": {
+          "$ref": "#/$defs/Tokens",
+          "description": "Tokens spent per task, or per agent with none (`tokens.used`), the last `TOKEN_DAYS` days."
         },
         "told": {
           "additionalProperties": {

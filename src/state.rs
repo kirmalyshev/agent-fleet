@@ -45,6 +45,7 @@ mod spawns;
 mod succession;
 mod sweeps;
 mod tasks;
+mod tokens;
 pub(crate) use asks::*;
 pub(crate) use episodes::*;
 pub(crate) use mail::*;
@@ -202,6 +203,9 @@ pub struct State {
     /// The newest items disk sweeps kept (`sweep.kept`), oldest first, capped at `SWEEP_KEPT_CAP`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sweep_kept: Vec<sweeps::KeptItem>,
+    /// Tokens spent per task, or per agent with none (`tokens.used`), the last `TOKEN_DAYS` days.
+    #[serde(default, skip_serializing_if = "tokens::Tokens::is_empty")]
+    pub tokens: tokens::Tokens,
     /// Agent programs outside the fleet on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
@@ -2686,6 +2690,7 @@ impl State {
                 );
             }
             Known::SweepKept(_) => self.fold_sweeps(e, k),
+            Known::TokensUsed(_) => self.fold_tokens(e, k),
             Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
                 self.fold_proofs(e, k)
             }
@@ -7911,6 +7916,7 @@ mod tests {
             include_str!("state/spawns.rs"),
             include_str!("state/sweeps.rs"),
             include_str!("state/tasks.rs"),
+            include_str!("state/tokens.rs"),
         ];
         assert_eq!(
             sent.len(),
