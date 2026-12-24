@@ -421,6 +421,19 @@ mod tests {
     use super::*;
     use crate::scan::alive;
 
+    /// The pid a shell writes into `file`, once its whole line is there: the shell makes the
+    /// file before it writes it (#1797).
+    async fn announced(file: &std::path::Path) -> u32 {
+        for _ in 0..20 {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            if let Some((pid, _)) = text.split_once('\n') {
+                return pid.parse().unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the group member did not announce itself");
+    }
+
     /// A real `run --detach`-style group: TERM takes it while the leader is the recorded
     /// process; a group whose leader is gone is never signalled — its pgid may be a
     /// stranger's.
@@ -602,15 +615,7 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let mut child = 0;
-        for _ in 0..20 {
-            if let Ok(n) = std::fs::read_to_string(&child_file) {
-                child = n.trim().parse().unwrap();
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_ne!(child, 0, "the group member announced itself");
+        let child = announced(&child_file).await;
         let procs = Procs::read();
         let started = procs.0.get(&pid).and_then(|p| p.started);
         let protect = |_: &Procs, p: u32| p == child;
@@ -660,15 +665,7 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let mut child = 0;
-        for _ in 0..20 {
-            if let Ok(n) = std::fs::read_to_string(&child_file) {
-                child = n.trim().parse().unwrap();
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_ne!(child, 0, "the group member announced itself");
+        let child = announced(&child_file).await;
         let procs = Procs::read();
         let started = procs.0.get(&pid).and_then(|p| p.started);
         stop_identified(
