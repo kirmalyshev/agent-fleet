@@ -2383,7 +2383,7 @@ pub struct SweepKept {
 
 /// The tokens a host counted for one agent, on one task or on none, over the answers of one day:
 /// the total so far, never what is new, so a report sent again adds nothing. The task is the
-/// envelope's `task`. Only the host it names writes it; nothing writes it yet (readers first).
+/// envelope's `task`. Only the host it names writes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TokensUsed {
