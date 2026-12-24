@@ -1156,8 +1156,9 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
             crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
             crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
         });
-        // The same set of tasks is not put before the operator twice (#1779).
-        let carded = key.starts_with("root-idle@") && s.carded_for == s.coordinator_work_ids();
+        // Tasks already put before the operator, or fewer of them, are no news (#1779).
+        let carded =
+            key.starts_with("root-idle@") && s.coordinator_work_ids().is_subset(&s.carded_for);
         let resets_soon = key.starts_with("quota:") && card.until.is_some_and(|u| u - now <= min);
         if now - since < min || settled || carded || resets_soon {
             continue;
@@ -3154,6 +3155,11 @@ mod tests {
         let mut s = fold(&log);
         s.agents.get_mut(ROOT).unwrap().since = at(40);
         assert!(escalations(&s, "h", at(90), &cfg).is_empty(), "same set");
+        s.carded_for.insert("task:r/done".into());
+        assert!(
+            escalations(&s, "h", at(90), &cfg).is_empty(),
+            "a smaller set"
+        );
         s.carded_for.clear();
         assert_eq!(escalations(&s, "h", at(90), &cfg).len(), 1);
     }

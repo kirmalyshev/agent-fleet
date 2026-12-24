@@ -1800,7 +1800,8 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   can act on (#1779), for this card and for the `WAKE` it gets: every open task but one with an
   open question to a person by it or the owner; one of a domain lead that is up, or of an agent
   under one; one whose owner declared `wait`; and one with an open blocker or an unfinished dep.
-  Both name only those, and neither says the same set twice (`State.woken_for`, `carded_for`). Once a card has held for `escalate_min` (default 15) the host writes one
+  Both name only those, and neither speaks again unless one of them was not in the set it last
+  named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
   agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
   clears it. It shows in the board's Inbox, and the root gets `DECISION` at once, not after

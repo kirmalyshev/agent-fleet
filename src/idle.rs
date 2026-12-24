@@ -446,11 +446,11 @@ pub fn due(
         // #212: the root has nobody above to ring. Idle past `stale_min` with open tasks, it is
         // woken itself with a turn naming them, once per idle stretch (the ring memory).
         if lead.is_none() && level == Some(Level::RootCoordinator) {
-            // Only the tasks it can act on now (#1779), and not the set it was last woken for.
+            // Only the tasks it can act on now (#1779), and only with one it was not woken for.
             let open = s.coordinator_work();
             if idle >= stale
                 && !open.is_empty()
-                && s.woken_for != s.coordinator_work_ids()
+                && !s.coordinator_work_ids().is_subset(&s.woken_for)
                 && s.idle.get(id).is_none_or(|e| e.ring().at().is_none())
             {
                 out.push((
@@ -3053,11 +3053,13 @@ mod tests {
         assert_eq!(text, "idle with 6 open task(s): t; n0; n1 and 3 more");
         rung(&mut s, root, t0() + Duration::minutes(30));
         assert!(wake(&s, 90).is_empty(), "once per idle stretch");
-        // A new stretch with the same tasks says nothing again; another set does (#1779).
+        // A new stretch says nothing for the same tasks or fewer; a new one does (#1779).
         s.idle.clear();
         s.woken_for = s.coordinator_work_ids();
         assert!(wake(&s, 90).is_empty(), "the same set");
-        s.tasks.remove("task:p/n0");
+        let gone = s.tasks.remove("task:p/n0").unwrap();
+        assert!(wake(&s, 90).is_empty(), "a smaller set is no news");
+        s.tasks.insert("task:p/new".into(), gone);
         assert_eq!(wake(&s, 90).len(), 1);
     }
 
