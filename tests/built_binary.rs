@@ -1484,7 +1484,10 @@ fn ask_without_a_rule_or_a_reason_raises_nothing_and_says_how_to_ask_again() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("nothing was raised"), "{err}");
         assert!(err.contains("ask task:p/1 'Ship it now?'"), "{err}");
-        assert!(err.contains("--rule \"<rule>\" --why"), "{err}");
+        assert!(
+            err.contains("--why '<one sentence>'") || given.contains(&"w"),
+            "{err}"
+        );
         assert!(err.contains("merge approval, "), "{err}");
     }
 }

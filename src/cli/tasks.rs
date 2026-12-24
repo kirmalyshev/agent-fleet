@@ -990,6 +990,44 @@ const RULE_NAMES: [&str; 10] = [
     "fleet settings or guards",
 ];
 
+/// The arguments of an `ask` with both flags: what was given of `--rule` and `--why` stays, an
+/// empty one goes, and a missing one comes with its placeholder, so the parser takes the line.
+fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut args = args.peekable();
+    let mut out = Vec::new();
+    let (mut rule, mut why) = (false, false);
+    while let Some(a) = args.next() {
+        let (flag, joined) = match a.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (a.as_str(), None),
+        };
+        let given = match flag {
+            "--rule" => &mut rule,
+            "--why" => &mut why,
+            _ => {
+                out.push(a);
+                continue;
+            }
+        };
+        let value = match joined {
+            Some(v) => Some(v.to_string()),
+            None => args.next_if(|v| !v.starts_with("--")),
+        };
+        if value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+            *given = true;
+            out.push(flag.to_string());
+            out.extend(value);
+        }
+    }
+    for (given, flag, placeholder) in [(rule, "--rule", "<rule>"), (why, "--why", "<one sentence>")]
+    {
+        if !given {
+            out.extend([flag.to_string(), placeholder.to_string()]);
+        }
+    }
+    out
+}
+
 /// What `ask` says when `--rule` or `--why` is missing (#1741): it raised nothing, and this is
 /// the command to run again. About the form only: no reason given is judged.
 fn without_rule(args: impl Iterator<Item = String>) -> String {
@@ -999,7 +1037,7 @@ fn without_rule(args: impl Iterator<Item = String>) -> String {
                 .all(|c| c.is_ascii_alphanumeric() || "-_./:=#@,".contains(c))
     };
     let mut again = String::from("agent-fleet");
-    for a in args {
+    for a in with_both(args) {
         again.push(' ');
         if plain(&a) {
             again.push_str(&a);
@@ -1008,7 +1046,7 @@ fn without_rule(args: impl Iterator<Item = String>) -> String {
         }
     }
     format!(
-        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again} --rule \"<rule>\" --why \"<one sentence>\"\n\nRules: {}; or name your own.",
+        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own.",
         RULE_NAMES.join(", ")
     )
 }
@@ -1114,6 +1152,35 @@ fn wall_of_text(context: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1741: the command to run again is one the parser takes, whatever was given of the two
+    /// flags.
+    #[test]
+    fn the_command_to_run_again_parses_with_each_flag_once() {
+        let base = ["ask", "task:p/1", "q", "--option", "a"];
+        for given in [
+            &[][..],
+            &["--rule", "money"],
+            &["--why", "w"],
+            &["--rule", "", "--why", "w"],
+            &["--rule= ", "--why=w"],
+            &["--rule", "--why", "w"],
+        ] {
+            let args = base.iter().chain(given).map(|a| a.to_string());
+            let again = with_both(args);
+            let line = std::iter::once("agent-fleet".to_string()).chain(again.clone());
+            let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{again:?}: {e}"));
+            let Cmd::Ask {
+                rule, why, options, ..
+            } = cli.cmd
+            else {
+                panic!("{again:?}");
+            };
+            assert!(rule.is_some_and(|r| !r.trim().is_empty()), "{again:?}");
+            assert!(why.is_some_and(|w| !w.trim().is_empty()), "{again:?}");
+            assert_eq!(options, ["a"]);
+        }
+    }
 
     /// #1498: a long line and two links on one line are refused; a list, and a long address
     /// inside a short line, are not.
