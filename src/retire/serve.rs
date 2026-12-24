@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{
-    Decide, Here, PathArgs, clones, done, lock_file, merged_head, run_here,
-    run_unrecorded_rechecked, sweep, unrecorded,
+    Decide, Here, PathArgs, clones, done, merged_head, run_here, run_unrecorded_rechecked, sweep,
+    unrecorded,
 };
 use crate::event::{Envelope, RetireOutcome, RetireResult};
 
@@ -104,7 +104,9 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
         // Two host agents (herdr sessions) on one machine both see the request: one machine
         // lock, and a request already answered when it is taken is left alone.
         let lock = std::env::temp_dir().join("agent-fleet-trees.lock");
-        let Ok(_held) = lock_file(&lock, Duration::ZERO, "another host agent's sweep").await else {
+        let Ok(_held) =
+            crate::lock::lock_file(&lock, Duration::ZERO, "another host agent's sweep").await
+        else {
             seen.remove(&id);
             continue;
         };
