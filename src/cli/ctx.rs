@@ -224,8 +224,8 @@ impl Ctx {
             std::env::var("HERDR_PANE_ID"),
             std::env::var("HERDR_SOCKET_PATH"),
         ) {
-            // herdr leaves HERDR_SESSION unset in its default session (#146).
-            let session = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+            let session = mux::session_here(|k| std::env::var(k).ok())
+                .context("this pane names no herdr session")?;
             // The pane id stands in only for an agent herdr knows to be unnamed, as `agent-fleet host`
             // does; a failed lookup must not quietly give this agent a second identity.
             let got = host::herdr_call(&mux::Mux::herdr(sock), "agent.get", json!({ "target": pane }))

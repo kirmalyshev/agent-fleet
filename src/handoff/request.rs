@@ -692,7 +692,11 @@ pub async fn host_handoff_request(
         .checkouts_now()?
         .remove(&sp.request.repo)
         .ok_or_else(|| no_checkout(&sp.request.repo))?;
-    let (cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    let (mut cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    // A host told its session by flag has none in its environment for fleet.toml to take.
+    if cfg.session.is_empty() {
+        cfg.session.clone_from(&host.cfg.session);
+    }
     let mut req = handoff_request(
         state,
         &cfg,
