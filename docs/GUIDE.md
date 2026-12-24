@@ -134,8 +134,10 @@ rotate it. Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a 
 ## Quick start
 
 [Start with the fleet](START.md#steps-for-the-agent) has every step from nothing to an open board
-with a coordinator. Inside a herdr pane `agent-fleet host` finds the session by itself. Elsewhere,
-take the name and the socket from `herdr session list`:
+with a coordinator. Inside a herdr pane, herdr's variables name the socket and the session (in
+herdr's default session it sets no `HERDR_SESSION`, which reads as `default`), so there
+`agent-fleet host` needs no flags. Elsewhere, take the name and the socket from
+`herdr session list`:
 
 ```sh
 agent-fleet host --herdr-socket <socket> --session <name>

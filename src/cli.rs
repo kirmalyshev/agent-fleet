@@ -86,8 +86,9 @@ pub(crate) enum Cmd {
         /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"` or `"tmux"`.
         #[arg(long, env = "HERDR_SOCKET_PATH")]
         herdr_socket: Option<PathBuf>,
+        /// The session's name. In a herdr pane it may be left out.
         #[arg(long, env = "HERDR_SESSION")]
-        session: String,
+        session: Option<String>,
         /// A repository whose worktrees to watch even when no agent works in it, as
         /// `<owner/repo>=<checkout>` also the checkout a `spawn.requested` runs against.
         /// Repeatable. Adds to the repos connected with `agent-fleet repo add` (re-read at each
