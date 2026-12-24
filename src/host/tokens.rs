@@ -44,17 +44,18 @@ impl Host {
 
     async fn tokens_pass(self: Arc<Self>, mut caught_up: bool) -> Result<bool> {
         let view = self.view()?;
+        let checkouts: Vec<PathBuf> = self
+            .cfg
+            .checkouts_now()?
+            .values()
+            .cloned()
+            .chain(self.cfg.repos.iter().map(PathBuf::from))
+            .collect();
+        let projects =
+            crate::transcripts::project_dirs_here(&checkouts, self.cfg.config_dir.as_deref());
         let host = self.clone();
         let (ledger, due, caught_up) = tokio::task::spawn_blocking(move || -> Result<_> {
             let cfg = &host.cfg;
-            let checkouts: Vec<PathBuf> = cfg
-                .checkouts_now()?
-                .values()
-                .cloned()
-                .chain(cfg.repos.iter().map(PathBuf::from))
-                .collect();
-            let projects =
-                crate::transcripts::project_dirs_here(&checkouts, cfg.config_dir.as_deref());
             let mut ledger = Ledger::open(&cfg.data_dir)?;
             let now = Utc::now();
             ledger.follow(&Store::open_readonly(&cfg.replica)?, &cfg.host)?;
@@ -86,5 +87,50 @@ impl Host {
             ledger.sent(&report, Utc::now())?;
         }
         Ok(caught_up)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::event::{Body, Known};
+    use crate::host::tests::fake_host;
+
+    /// The whole pass on a fake host: the log names the session, the transcript holds its
+    /// answer, the report lands in the fold, and the next pass sends nothing.
+    #[tokio::test]
+    async fn a_pass_reports_what_the_transcripts_hold_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "working", "claude", ("", false)).await;
+        // The test's own stand-in for the home directory.
+        let project = crate::tmpdir::base().unwrap().join(".claude/projects/p");
+        std::fs::create_dir_all(&project).unwrap();
+        let at = chrono::Utc::now() - chrono::Duration::hours(1);
+        let line = serde_json::json!({ "type": "assistant", "timestamp": at.to_rfc3339(),
+            "message": { "id": "m1", "model": "claude-x", "usage": { "output_tokens": 7 } } });
+        std::fs::write(project.join("s1.jsonl"), format!("{line}\n")).unwrap();
+        let usage = serde_json::json!({ "agent": "agent:h/s/a", "context_session": "s1" });
+        let usage = Known::AgentUsage(serde_json::from_value(usage).unwrap());
+        assert!(host.publish(host.presence(usage)).await);
+
+        assert!(host.clone().tokens_pass(false).await.unwrap());
+        let reported = || {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            all.into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Known(Known::TokensUsed(t)) => Some(t),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let sent = reported();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].agent, "agent:h/s/a");
+        assert_eq!(sent[0].models[0].output, Some(7));
+        let state = host.view().unwrap().state.clone();
+        assert_eq!(state.tokens.days.values().flatten().count(), 1);
+
+        host.clone().tokens_pass(true).await.unwrap();
+        assert_eq!(reported().len(), 1);
+        std::fs::remove_dir_all(crate::tmpdir::base().unwrap().join(".claude")).unwrap();
     }
 }

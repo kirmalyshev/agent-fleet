@@ -158,23 +158,33 @@ impl Ledger {
     /// Takes from the log which session and which tasks each agent of `host` had. Only what
     /// is new since the last look.
     pub fn follow(&mut self, log: &Store, host: &str) -> Result<()> {
-        let mut at = self.meta("cursor")?;
+        /// The events `follow_one` reads.
+        const TYPES: [&str; 9] = [
+            "agent.usage",
+            "agent.up",
+            "agent.renamed",
+            "spawn.requested",
+            "spawn.result",
+            "task.assigned",
+            "task.unassigned",
+            "task.state",
+            "task.renamed",
+        ];
         // A replaced replica knows nothing of the cursor: its log is taken from the start,
         // which adds nothing twice.
-        if let Some(id) = &at
-            && log.seq_of(id)?.is_none()
-        {
-            at = None;
-        }
+        let mut seq = match self.meta("cursor")? {
+            Some(id) => log.seq_of(&id)?.unwrap_or(0),
+            None => 0,
+        };
         let own = format!("agent:{host}/");
         loop {
-            let page = log.after(at.as_deref(), 5000)?;
-            let Some(last) = page.last() else {
+            let page = log.of_types(&TYPES, seq, "", 5000)?;
+            let Some((last_seq, last)) = page.last() else {
                 return Ok(());
             };
-            at = Some(last.id.clone());
+            seq = *last_seq;
             let tx = self.db.unchecked_transaction()?;
-            for e in &page {
+            for (_, e) in &page {
                 self.follow_one(e, &own)?;
             }
             self.set_meta("cursor", &last.id)?;
