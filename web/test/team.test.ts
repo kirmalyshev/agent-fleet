@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {AgentRow} from '../src/tables.ts';
-import {summary, teams} from '../src/team.ts';
+import {named, summary, teams} from '../src/team.ts';
 
 const row = (id: string, more: Partial<AgentRow> = {}): AgentRow => ({id, state: 'idle', since: '', tasks: [], role: '', lead: '', branch: '', host: 'h', findings: [], ...more});
 const all = [
@@ -40,4 +40,12 @@ test('an agent whose seat is not listed stands by itself', () => {
 
 test('a finding that needs the person is what is wrong when nothing is stuck', () => {
   assert.equal(summary([row('a/b/c', {findings: [{kind: 'bug', label: 'bug', details: [], needsYou: true}]})]).wrong, 'c: bug');
+});
+
+test('a card names the seat, and keeps the agent for its details; a gone agent stands under its task’s lead', () => {
+  const board = {under: {'a/s/worker': 'a/s/lead', 'a/s/impl-lead': 'a/s/lead'}, state: {agents: {'a/s/worker': {}, 'a/s/lead': {}, 'a/s/spare': {}}}};
+  assert.deepEqual(named(board, 'a/s/worker'), {head: 'lead', member: 'worker'});
+  assert.deepEqual(named(board, 'a/s/lead'), {head: 'lead', member: undefined});
+  assert.deepEqual(named(board, 'a/s/spare'), {head: 'spare', member: undefined});
+  assert.deepEqual(named(board, 'a/s/gone', 'a/s/impl-lead'), {head: 'lead', member: 'gone'});
 });

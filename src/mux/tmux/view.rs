@@ -5,12 +5,12 @@
 //! the same pane of the same server as at the start: a restarted server hands out `%0` again.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use tokio::io::{AsyncBufReadExt, BufReader, Split};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
-use super::{OPT_FLEET, OPT_NAME, Tmux, agent_in, key_name, scrubbed};
+use super::{OPT_FLEET, OPT_NAME, Tmux, agent_proc, key_name, scrubbed, still_under};
 use crate::mux::view::{DETACHED, Fit, Held, Output, base64};
 
 /// Runs a control client until the hub's pipe closes, then ends it: it can outlive its closed
@@ -126,6 +126,8 @@ pub(crate) struct View {
     name: String,
     server: u32,
     pid: u32,
+    /// The agent found in the pane, 0 before the first one: asked about first.
+    agent: Arc<AtomicU32>,
 }
 
 impl View {
@@ -148,6 +150,7 @@ impl View {
             name: name.into(),
             server: row.server,
             pid: row.pid,
+            agent: Arc::default(),
         })
     }
 
@@ -169,12 +172,16 @@ impl View {
         if row.synchronized {
             return Err("its window has synchronize-panes on".into());
         }
-        let table = tokio::task::spawn_blocking(crate::kill::table).await;
+        if still_under(row.pid, self.agent.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
+        let table = tokio::task::spawn_blocking(crate::kill::names).await;
         let table = table
             .ok()
             .and_then(Result::ok)
             .ok_or("the processes cannot be read")?;
-        agent_in(&table, row.pid).ok_or("the agent left the pane")?;
+        let (agent, _) = agent_proc(&table, row.pid).ok_or("the agent left the pane")?;
+        self.agent.store(agent, Ordering::Relaxed);
         Ok(())
     }
 
@@ -263,21 +270,16 @@ impl View {
             std::process::id(),
             BUFFERS.fetch_add(1, Ordering::Relaxed)
         );
-        let failed = "tmux did not take the input";
         let load = ["load-buffer", "-b", &buf, "-"];
-        self.tmux
-            .run_in(&load, Some(text))
-            .await
-            .map_err(|_| failed)?;
         // `-r`: no newline is turned into Enter's byte. `-p`: bracketed if the program asked.
         let mut paste = vec!["paste-buffer", "-d", "-r", "-b", &buf, "-t", &self.pane];
         if bracketed {
             paste.push("-p");
         }
-        if self.tmux.run(&paste).await.is_err() {
+        if self.tmux.run_then(&load, &paste, Some(text)).await.is_err() {
             // What was typed must not stay in the server.
             let _ = self.tmux.run(&["delete-buffer", "-b", &buf]).await;
-            return Err(failed.into());
+            return Err("tmux did not take the input".into());
         }
         Ok(())
     }
