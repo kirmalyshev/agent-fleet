@@ -175,6 +175,7 @@ pub async fn sweep_tmp(
         match remove(&path, is_dir, uid, probe, pr_head).await {
             Ok(()) => {
                 rep.freed += bytes;
+                rep.cleared.add(None, crate::cleared::TEMPORARY, bytes);
                 rep.removed
                     .push(format!("{} ({:.1} GB)", path.display(), bytes as f64 / 1e9));
             }

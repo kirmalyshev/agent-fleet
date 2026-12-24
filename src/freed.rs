@@ -8,7 +8,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{ActorKind, Body, Event, FreedKinds, Known};
-use crate::retire::UNSHARED;
+
+/// Follows a freed size that leaves out files a hard link outside what was removed still holds
+/// (#1343). A record without it was measured with those files counted.
+pub const UNSHARED: &str = "unshared";
 
 /// The event types a `Tally` reads: a reader of the log asks for these and no others.
 pub const TYPES: [&str; 3] = ["retire.result", "msg.sent", "disk.freed"];
@@ -20,6 +23,8 @@ pub struct Said {
     /// False for a record from before files held by a hard link elsewhere were left out: its
     /// number is a little too high.
     pub unshared: bool,
+    /// How far `bytes` may be from what was measured, by the digits the sizes are written with.
+    pub rounding: u64,
 }
 
 /// The one reader of the freed sizes written as text. A retire's answer names one size for each
@@ -33,6 +38,7 @@ fn said(text: &str, sweep: bool) -> Option<Said> {
         text
     };
     let mut bytes = 0;
+    let mut rounding = 0;
     let mut found = false;
     for after in text.split("freed ").skip(1) {
         let mut words = after.split([' ', ')', ';', ',', '\n']);
@@ -46,14 +52,27 @@ fn said(text: &str, sweep: bool) -> Option<Said> {
             "GB" => 1e9,
             _ => continue,
         };
+        let decimals = n.split_once('.').map_or(0, |(_, d)| d.len() as i32);
         let Ok(n) = n.parse::<f64>() else { continue };
+        rounding += (unit * 10f64.powi(-decimals) / 2.0).round() as u64;
         bytes += (n * unit).round() as u64;
         found = true;
     }
     found.then(|| Said {
         bytes,
         unshared: text.contains(UNSHARED),
+        rounding,
     })
+}
+
+/// What a sweep's notice says it freed; `None` for any other text.
+pub fn said_by_notice(text: &str) -> Option<u64> {
+    said(text, true).map(|s| s.bytes)
+}
+
+/// What a retire's answer says it freed.
+pub fn said_by_answer(text: &str) -> Option<u64> {
+    said(text, false).map(|s| s.bytes)
 }
 
 /// The record `e` carries, and whether it is a sweep's. Only a host's own words count: a tell
@@ -138,6 +157,10 @@ pub struct Cut {
     /// `sum.bytes` by kind, as far as `disk.freed` records name it: the rest is in none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kinds: BTreeMap<Kind, Sum>,
+    /// Of `sum.bytes`, what no `disk.freed` accounts for. What `kinds` leaves of a detailed
+    /// record within the rounding of its written size is not in it. Absent from a hub from before.
+    #[serde(default)]
+    pub unrecorded: Option<u64>,
 }
 
 /// The repository of the tree a retire's answer says it removed, by where the tree stood:
@@ -168,6 +191,16 @@ struct Record {
     swept: bool,
     said: Said,
 }
+
+/// What one record freed in one repository.
+#[derive(Debug, Default)]
+struct Part {
+    bytes: u64,
+    kinds: BTreeMap<Kind, u64>,
+    unrecorded: u64,
+}
+
+type Parts = BTreeMap<Option<String>, Part>;
 
 /// One `disk.freed`.
 #[derive(Debug, Clone, PartialEq)]
@@ -229,9 +262,9 @@ impl Tally {
 
     /// What `record` freed, by repository and kind. Its details never say more than the record
     /// did; what they leave is the record's own repository and no kind.
-    fn parts(&self, record: &Record) -> BTreeMap<Option<String>, (u64, BTreeMap<Kind, u64>)> {
+    fn parts(&self, record: &Record) -> Parts {
         let mut left = record.said.bytes;
-        let mut parts: BTreeMap<Option<String>, (u64, BTreeMap<Kind, u64>)> = BTreeMap::new();
+        let mut parts = Parts::new();
         let details = self.details.get(&record.id).into_iter().flatten();
         for detail in details.filter(|d| d.host == record.host) {
             let repo = detail.repo.clone().or_else(|| record.repo.clone());
@@ -242,12 +275,17 @@ impl Tally {
                 }
                 left -= bytes;
                 let part = parts.entry(repo.clone()).or_default();
-                part.0 += bytes;
-                *part.1.entry(kind).or_default() += bytes;
+                part.bytes += bytes;
+                *part.kinds.entry(kind).or_default() += bytes;
             }
         }
         if left > 0 {
-            parts.entry(record.repo.clone()).or_default().0 += left;
+            let rounded = !parts.is_empty() && left <= record.said.rounding;
+            let part = parts.entry(record.repo.clone()).or_default();
+            part.bytes += left;
+            if !rounded {
+                part.unrecorded += left;
+            }
         }
         parts
     }
@@ -268,7 +306,7 @@ impl Tally {
             if !record.said.unshared {
                 high += record.said.bytes;
             }
-            for (repo, (bytes, kinds)) in self.parts(record) {
+            for (repo, part) in self.parts(record) {
                 let key = (day, record.host.clone(), repo.clone(), record.swept);
                 let cut = cuts.entry(key).or_insert_with(|| Cut {
                     day,
@@ -277,9 +315,11 @@ impl Tally {
                     swept: record.swept,
                     sum: Sum::default(),
                     kinds: BTreeMap::new(),
+                    unrecorded: Some(0),
                 });
-                cut.sum.add(bytes);
-                for (kind, bytes) in kinds {
+                cut.sum.add(part.bytes);
+                *cut.unrecorded.get_or_insert(0) += part.unrecorded;
+                for (kind, bytes) in part.kinds {
                     cut.kinds.entry(kind).or_default().add(bytes);
                 }
             }
@@ -612,5 +652,40 @@ mod tests {
             render(&Tally::default().report(Utc::now())),
             "nothing on record: no retire or disk sweep has freed space yet\n"
         );
+    }
+
+    /// A detailed notice's rounding is not bytes without a record; what no detail covers is.
+    #[test]
+    fn unrecorded_leaves_out_the_rounding_of_a_detailed_notice() {
+        let notice = said("disk sweep (daily): freed 0.3 GB unshared", true).unwrap();
+        assert_eq!((notice.bytes, notice.rounding), (300_000_000, 50_000_000));
+        let answer = said("retired /w (freed 12 MB unshared)", false).unwrap();
+        assert_eq!(answer.rounding, 500_000);
+        let record = |id: &str, bytes| Record {
+            id: id.into(),
+            at: DateTime::UNIX_EPOCH,
+            host: "h".into(),
+            repo: None,
+            swept: true,
+            said: Said {
+                bytes,
+                unshared: true,
+                rounding: 50_000_000,
+            },
+        };
+        let detail = Detail {
+            host: "h".into(),
+            repo: None,
+            bytes: FreedKinds {
+                build_output: 260_000_000,
+                ..Default::default()
+            },
+        };
+        let tally = Tally {
+            records: vec![record("a", 300_000_000), record("b", 200_000_000)],
+            details: HashMap::from([("a".to_string(), vec![detail])]),
+        };
+        let cuts = tally.report(DateTime::UNIX_EPOCH).cuts;
+        assert_eq!(cuts[0].unrecorded, Some(200_000_000), "{cuts:?}");
     }
 }

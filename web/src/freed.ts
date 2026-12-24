@@ -4,6 +4,8 @@ export type Cut = Sum & {
   day: string; host: string; repo: string | null; swept: boolean;
   /** Of `bytes`, what a `disk.freed` record names a kind for. */
   kinds?: Record<string, Sum>;
+  /** Of `bytes`, what no `disk.freed` accounts for. Absent from a hub from before. */
+  unrecorded?: number | null;
 };
 export type Disk = {
   since?: string | null;
@@ -50,6 +52,13 @@ export const share = (bytes: number, total: number) => {
 /** A UTC day `YYYY-MM-DD` as a person reads it. */
 export const dayName = (day: string, year = true) =>
   new Date(`${day}T00:00:00Z`).toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: year ? 'numeric' : undefined, timeZone: 'UTC'});
+
+/** The bytes with no record of kinds: removed worktrees', and disk sweeps'. */
+export function unrecorded(cuts: Cut[]) {
+  const of = (swept: boolean) => cuts.filter(c => c.swept === swept)
+    .reduce((n, c) => n + (c.unrecorded ?? c.bytes - Object.values(c.kinds ?? {}).reduce((k, s) => k + s.bytes, 0)), 0);
+  return {retired: of(false), swept: of(true)};
+}
 
 /**
  * A cut's bytes under the names the split gives them. What a record does not say is "Not
