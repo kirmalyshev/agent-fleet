@@ -1238,6 +1238,9 @@ pub(crate) async fn screen(host: &Host, s: &State, id: &str) -> Option<String> {
     screen_of(host, &pane).await
 }
 
+/// What `HostStats.recent` says of a failed `agent.read`.
+const SCREEN_UNREAD: &str = "The screen of this pane could not be read.";
+
 /// As `screen`, for a herdr target: a pane id names one agent, a short name may be missing or
 /// shared. herdr answers `{type, read: {text, …}}`, as `pane.read` does (#393).
 /// A failed read counts as a herdr error; a reply without `read.text` is logged once, since
@@ -1250,10 +1253,9 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
         .and_then(|v| v["read"]["text"].as_str())
         .map(str::to_string);
     if text.is_some() {
-        host.recovered(Counted::Herdr, &format!("agent.read {target}"));
+        host.answered(&host.subject_of(target), SCREEN_UNREAD);
     } else {
-        let what = "The screen of this pane could not be read.";
-        host.failed(Counted::Herdr, format!("agent.read {target}"), what);
+        host.failed(Counted::Herdr, host.subject_of(target), SCREEN_UNREAD);
         if let Ok(v) = &got {
             static SHAPE: std::sync::Once = std::sync::Once::new();
             SHAPE.call_once(|| {
