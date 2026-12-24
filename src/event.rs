@@ -894,6 +894,11 @@ pub struct HostHealth {
     /// from an older host; no writer sends it yet (wire phase 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_at: Option<DateTime<Utc>>,
+    /// How many jobs of the machine's heavy queue run now (#1646); absent from an older host,
+    /// one with no `[heavy]` section, or one that could not count. No writer sends it yet (wire
+    /// phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_running: Option<u32>,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;
