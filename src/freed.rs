@@ -21,7 +21,7 @@ pub const TYPES: [&str; 3] = ["retire.result", "msg.sent", "disk.freed"];
 pub struct Said {
     pub bytes: u64,
     /// False for a record from before files held by a hard link elsewhere were left out: its
-    /// number is a little too high.
+    /// number counts them too, and less space was really freed.
     pub unshared: bool,
     /// How far `bytes` may be from what was measured, by the digits the sizes are written with.
     pub rounding: u64,
@@ -359,7 +359,7 @@ pub struct Report {
     pub retired: u64,
     /// Of `total`: removed by disk sweeps.
     pub swept: u64,
-    /// Of `total`: counted with files a hard link elsewhere still held, so a little too high.
+    /// Of `total`: counted with files a hard link elsewhere still held: the space really freed is lower.
     pub high: u64,
     pub cleanups: u64,
     pub per_cleanup: u64,
@@ -391,7 +391,7 @@ pub fn render(r: &Report) -> String {
     );
     if r.high > 0 {
         out.push_str(&format!(
-            "{} of it was counted with files a package cache still held: a little too high\n",
+            "{} of it was counted before files shared with a package cache were left out: it counts shared files too, so the real number is lower\n",
             size(r.high)
         ));
     }

@@ -206,7 +206,7 @@ export function DiskCard({disk}: {disk: Disk}) {
             {"Counted from the fleet's own log."}
             {whole.retired > 0 && ` ${size(whole.retired)} of removed worktrees has no record of kinds and counts as a whole.`}
             {whole.swept > 0 && ` ${size(whole.swept)} is from disk sweeps that recorded no repository and no kind of data.`}
-            {disk.high > 0 && ` ${size(disk.high)} was counted before files shared with a package cache were left out, so it is a little too high.`}
+            {disk.high > 0 && ` ${size(disk.high)} was counted before files shared with a package cache were left out: it counts shared files too, so the real number is lower.`}
           </Text>
         </VStack>
         <VisuallyHidden as="div">
