@@ -5,6 +5,7 @@
 //! process, a child does not inherit it, and it ends with the process. The module is Linux
 //! only: nothing hides on macOS. Every doubt refuses.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,9 +17,13 @@ const REPLICA: &str = "replica.db";
 const DATABASES: [&str; 4] = [REPLICA, "replica.db-shm", "hub.db", "hub.db-shm"];
 /// Longest the grounds are searched for the database.
 const SEARCH: Duration = Duration::from_secs(10);
+/// Reads of the lock table one judgement rests on (#1636). The kernel hands the table out a page
+/// at a time and resumes by position, so a lock taken or released between two pages moves the
+/// lines after it past the reader: a held lock can be missing from one read, or be in it twice.
+const READS: usize = 5;
 
 /// A file as the kernel names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct File {
     major: u32,
     minor: u32,
@@ -26,7 +31,7 @@ struct File {
 }
 
 /// One POSIX lock held. `pid` is 0 or -1 when the kernel cannot name the holder here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Held {
     pid: i64,
     file: File,
@@ -56,6 +61,28 @@ fn parse(body: &str) -> Option<Vec<Held>> {
     Some(out)
 }
 
+/// What `READS` reads showed. A line that refuses counts from any of them (`any`); one that
+/// speaks for the process only when two reads had it (`agreed`).
+#[derive(Debug, Default)]
+struct Seen {
+    any: HashSet<Held>,
+    agreed: HashSet<Held>,
+}
+
+/// `None` when one read fails or has a line that does not read.
+fn seen(mut read: impl FnMut() -> Option<String>) -> Option<Seen> {
+    let mut out = Seen::default();
+    for _ in 0..READS {
+        // A set first: a line that one read has twice is not two reads agreeing.
+        for held in parse(&read()?)?.into_iter().collect::<HashSet<_>>() {
+            if !out.any.insert(held.clone()) {
+                out.agreed.insert(held);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Whether `p`, the process `pid`, is a scratch host of the caller's that hides its environment. `grounds` are the caller's own, resolved: its worktree, its fleet scratch and that
 /// of the agents it leads. `others` are the trees recorded for other agents, resolved: one inside
 /// a ground is not the caller's. `registered` is `Paths::instance_dirs`.
@@ -75,9 +102,7 @@ pub fn own_hidden_host(
                 })
         });
     host && hides(pid)
-        && std::fs::read_to_string("/proc/locks")
-            .ok()
-            .and_then(|body| parse(&body))
+        && seen(|| std::fs::read_to_string("/proc/locks").ok())
             .is_some_and(|locks| holds_own_replica(pid, &locks, registered, grounds, others))
 }
 
@@ -96,13 +121,14 @@ pub fn hides(pid: u32) -> bool {
 /// instance's database.
 fn holds_own_replica(
     pid: u32,
-    locks: &[Held],
+    locks: &Seen,
     registered: &[(String, String)],
     grounds: &[String],
     others: &[String],
 ) -> bool {
     use std::io::ErrorKind::NotFound;
     let mine: Vec<File> = locks
+        .agreed
         .iter()
         .filter(|l| l.pid == i64::from(pid))
         .map(|l| l.file)
@@ -119,6 +145,7 @@ fn holds_own_replica(
             };
             // By inode alone: some file systems show another device number in the lock table.
             if locks
+                .any
                 .iter()
                 .any(|l| l.file.inode == file.inode && (l.pid == i64::from(pid) || l.pid <= 0))
             {
@@ -136,7 +163,7 @@ fn holds_own_replica(
             let at = std::fs::read_link(format!("/proc/self/fd/{}", fd_number(&fd)));
             links == 1
                 && mine.contains(&file)
-                && !locks.iter().any(|l| l.file == file && l.pid <= 0)
+                && !locks.any.iter().any(|l| l.file == file && l.pid <= 0)
                 && at.is_ok_and(|at| at == *path)
                 && !registered.iter().any(|(_, d)| path.starts_with(d))
                 && !others
@@ -399,8 +426,8 @@ mod tests {
             let host = Host::on(&[&b.join("mine/data/replica.db")], false);
             let pid = i64::from(host.0.id());
             let holds = || {
-                let body = std::fs::read_to_string("/proc/locks").unwrap();
-                parse(&body).unwrap().iter().any(|l| l.pid == pid)
+                let read = || std::fs::read_to_string("/proc/locks").ok();
+                seen(read).unwrap().any.iter().any(|l| l.pid == pid)
             };
             assert!(holds());
             drop(host);
@@ -429,6 +456,51 @@ mod tests {
             assert!(!open.mine(&[], &b.join("mine")), "its environment decides");
         }
 
+        /// The reads one judgement makes, as `/proc/locks` bodies: each a list of lines.
+        fn reads(bodies: [&[&str]; READS]) -> Option<Seen> {
+            let mut next = bodies.iter().map(|lines| lines.concat());
+            seen(|| next.next())
+        }
+
+        fn line(pid: i64, file: File) -> String {
+            let File {
+                major,
+                minor,
+                inode,
+            } = file;
+            format!("1: POSIX  ADVISORY  READ {pid} {major:02x}:{minor:02x}:{inode} 128 128\n")
+        }
+
+        #[test]
+        fn a_read_that_misses_a_line_neither_refuses_the_owner_nor_accepts_on_its_own() {
+            let (_tmp, b) = dirs();
+            let (mine, live) = (b.join("mine/data/replica.db"), b.join("live/hub.db"));
+            std::fs::write(&mine, "").unwrap();
+            std::fs::write(&live, "").unwrap();
+            let own = line(42, open(&mine, false).unwrap().1);
+            let theirs = line(42, open(&live, false).unwrap().1);
+            let (o, t) = (own.as_str(), theirs.as_str());
+            let ground = [b.join("mine").to_str().unwrap().to_string()];
+            let registered = [(
+                "live".to_string(),
+                b.join("live").to_str().unwrap().to_string(),
+            )];
+            let judged = |bodies: [&[&str]; READS]| {
+                reads(bodies).is_some_and(|l| holds_own_replica(42, &l, &registered, &ground, &[]))
+            };
+            assert!(judged([&[], &[o], &[], &[o], &[o]]), "missed by two reads");
+            assert!(!judged([&[o], &[], &[], &[], &[]]), "one read only");
+            assert!(!judged([&[o, o], &[], &[], &[], &[]]), "twice in one read");
+            // The line that refuses is in one read of five.
+            assert!(
+                !judged([&[o], &[o], &[o, t], &[o], &[o]]),
+                "a live database"
+            );
+            let unnamed = own.replace(" 42 ", " -1 ");
+            assert!(!judged([&[o], &[o], &[o], &[o, &unnamed], &[o]]));
+            assert!(!judged([&[o], &[o], &[o], &[o], &["1: POSIX\n"]]));
+        }
+
         #[test]
         fn a_lock_line_that_does_not_name_the_file_or_holder_proves_nothing() {
             let (_tmp, b) = dirs();
@@ -436,7 +508,14 @@ mod tests {
             std::fs::write(&db, "").unwrap();
             let (_, file, _) = open(&db, false).unwrap();
             let ground = [b.join("mine").to_str().unwrap().to_string()];
-            let own = |locks: &[Held]| holds_own_replica(42, locks, &[], &ground, &[]);
+            let own = |locks: &[Held]| {
+                let all: HashSet<Held> = locks.iter().cloned().collect();
+                let locks = Seen {
+                    any: all.clone(),
+                    agreed: all,
+                };
+                holds_own_replica(42, &locks, &[], &ground, &[])
+            };
             let held = |pid, file| Held { pid, file };
             assert!(own(&[held(42, file)]));
             assert!(!own(&[]), "no line");

@@ -2,6 +2,7 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago} from '../fleet.ts';
 import {Page} from '../Page.tsx';
+import {PlainWords} from '../PlainWords.tsx';
 import {hostRows, hubFacts, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
@@ -79,7 +80,7 @@ export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
       <VStack gap={4}>
         <Facts facts={hubFacts(stats)} />
         {/* A sentence with a command in it: a line of its own, not a narrow column's. */}
-        {rows.filter(h => h.cannotStart).map(h => <Dim key={h.key}>{`${h.key}: ${h.cannotStart}`}</Dim>)}
+        {rows.filter(h => h.cannotStart).map(h => <Dim key={h.key}><PlainWords text={`${h.key}: ${h.cannotStart}`} /></Dim>)}
         <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
       </VStack>
     </Page>

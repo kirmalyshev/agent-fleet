@@ -48,12 +48,12 @@ Say:
 
 > Open the agent-fleet web board for me, signed in.
 
-You need two tabs. **Inbox** holds the questions for you. **Panes** is where you talk to the
+You need two tabs. **Inbox** holds the questions for you. **Talk** is where you talk to the
 coordinator.
 
 ### 3. Give the coordinator the first task
 
-In **Panes**, open the coordinator. Say what should come out, what not to touch and what you
+In **Talk**, open the coordinator. Say what should come out, what not to touch and what you
 decide. For example:
 
 > Update the services page: add three packages with the prices from prices.md. Do not change the

@@ -112,7 +112,7 @@ const READABLE = 12;
 /** The font size at which `cols` × `rows` fit the box; below the smallest the box scrolls. */
 export function fontFor(box: {width: number; height: number}, cols: number, rows: number) {
   const fits = Math.min(box.width / (cols * CELL.width), box.height / (rows * CELL.height));
-  return Math.max(6, Math.min(15, Math.floor(fits * 2) / 2));
+  return Math.max(READABLE, Math.min(15, Math.floor(fits * 2) / 2));
 }
 
 /** The pane size that fills the box at a readable font. */
