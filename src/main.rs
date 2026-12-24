@@ -46,6 +46,7 @@ mod run_mode;
 mod scan;
 mod scorecard;
 mod setup;
+mod shipped;
 mod shown;
 mod signal;
 mod slow;
@@ -845,6 +846,9 @@ async fn main() -> Result<()> {
                     &ctx.cli.instance,
                     now,
                 ));
+            }
+            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+                f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));

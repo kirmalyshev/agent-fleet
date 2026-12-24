@@ -15,7 +15,7 @@ use crate::presence::Life;
 use crate::scan::Probe;
 use crate::state::State;
 
-pub(crate) use keep::{Class, Keep};
+pub(crate) use keep::{Class, EVIDENCE, Keep};
 
 mod keep;
 mod scratchpad;
@@ -971,7 +971,7 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
     // `--force` takes the tree's whole git admin dir, its submodules' git dirs with it: every
     // one of them, nested or deinited, must hold nothing that is not on a remote.
     let t = tree.to_path_buf();
-    tokio::task::spawn_blocking(move || crate::retire::repos_pushed(&t, false))
+    tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t))
         .await
         .map_err(Keep::unproven)?
         .map_err(Keep::refused)?;
@@ -1917,7 +1917,7 @@ async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
     }
     // And what retire asks before it takes a tree's submodules.
     let clone = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || crate::retire::repos_pushed(&clone, false))
+    tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&clone))
         .await
         .map_err(Keep::unproven)?
         .map_err(Keep::refused)
