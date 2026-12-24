@@ -334,7 +334,8 @@ pub fn repos(
     let reported = s.worktrees.values().filter(|w| w.state.host == host);
     for dir in reported.map(|w| PathBuf::from(&w.state.repo)).chain(here) {
         if seen.insert(real(&dir)) {
-            let slug = crate::spawn::slug_of(&dir).unwrap_or_else(|| dir.display().to_string());
+            let slug =
+                crate::fleet_config::slug_of(&dir).unwrap_or_else(|| dir.display().to_string());
             out.push((slug, dir));
         }
     }

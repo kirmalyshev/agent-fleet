@@ -77,7 +77,7 @@ fn fate_in(tail: &str, id: &str) -> Fate {
         };
         let added = &v["attachment"];
         if added["type"] == "hook_additional_context" {
-            let has = |c: &Value| c.as_str().is_some_and(|t| crate::host::names_tell(t, id));
+            let has = |c: &Value| c.as_str().is_some_and(|t| crate::tell::names_tell(t, id));
             let content = &added["content"];
             if has(content) || content.as_array().is_some_and(|a| a.iter().any(has)) {
                 return Fate::Shown;

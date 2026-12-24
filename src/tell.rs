@@ -415,6 +415,26 @@ pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
     )
 }
 
+/// A tell's line, as (how it opens, how its id opens): the form written before #1562, then the
+/// one written now. Text on a screen or in a session stays in the old form for days, and a host
+/// may be rolled back, so every reader takes both.
+const TELL_FORMS: [(&str, &str); 2] = [("[agent-fleet ", "(event "), ("[fleet ", "(ack ")];
+
+/// The event id in a tell's line typed as a prompt, `None` for any other prompt.
+pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
+    let line = prompt.trim_start();
+    let (_, mark) = TELL_FORMS.iter().find(|(open, _)| line.starts_with(open))?;
+    let (_, tail) = line.rsplit_once(mark)?;
+    tail.split([';', ')']).next().map(str::trim)
+}
+
+/// Whether `text` names the tell `id` as a printed tell (`mail_line`) ends.
+pub(crate) fn names_tell(text: &str, id: &str) -> bool {
+    TELL_FORMS
+        .iter()
+        .any(|(_, mark)| text.contains(&format!("{mark}{id})")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

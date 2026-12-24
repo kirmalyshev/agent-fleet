@@ -51,6 +51,39 @@ pub fn command_async(dir: &Path, args: &[&str]) -> tokio::process::Command {
     command(dir, args).into()
 }
 
+/// Environment that would point git at another repository or inject configuration. SSH and
+/// credential helpers stay inherited; these never do.
+pub(crate) fn scrub_git_env(cmd: &mut tokio::process::Command) {
+    by_directory(cmd.as_std_mut());
+    for key in ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
+            cmd.env_remove(key.as_ref());
+        }
+    }
+}
+
+/// `git -C dir args`: Ok(stdout) on exit 0, Err(stderr) otherwise.
+pub(crate) async fn answer(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = command_async(dir, args);
+    cmd.stdin(std::process::Stdio::null());
+    scrub_git_env(&mut cmd);
+    let out = cmd
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("run git: {e}"))?;
+    let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    if out.status.success() {
+        Ok(said(&out.stdout))
+    } else {
+        Err(said(&out.stderr))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

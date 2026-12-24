@@ -45,7 +45,7 @@ fn cli_under(home: &Path, var: Option<std::ffi::OsString>, default: &str) -> Pat
 /// was asked for, when its profile is `devin`'s and the tree was its own. None for an in-place
 /// spawn, whose directory is shared, or with no spawn: a session there may be a person's.
 pub fn sessions_of(
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     spawn: Option<&crate::state::Spawn>,
     wt: &str,
 ) -> Vec<String> {
@@ -199,7 +199,7 @@ mod tests {
             )
             .unwrap();
         }
-        let cfg = crate::spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.d]\nkind = \"devin\"\n\
              [profiles.c]\nkind = \"claude\"\n[[rules]]\nprofile = \"d\"\n",
         )

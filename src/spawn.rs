@@ -56,14 +56,11 @@ pub(crate) use pane::*;
 pub(crate) use programs::*;
 pub(crate) use routing::*;
 
-pub(crate) use crate::fleet_config::*;
+use crate::fleet_config::*;
 
-pub(crate) use crate::handoff::{
-    Tree, canonicalize_worktree_at_writer, hand_off, handed_tree_problem, handoff_moves,
-    handoff_request, handoff_tree, host_handoff_request, lead_name,
-};
 use crate::handoff::{
-    fresh_handoff_path, handoff_attempts, handoff_tell_result, name_pending_tell, scanned_tree,
+    fresh_handoff_path, handed_tree_problem, handoff_attempts, handoff_moves, handoff_tell_result,
+    name_pending_tell, scanned_tree,
 };
 
 // ---------- the brief ----------
@@ -3667,6 +3664,7 @@ pub(crate) mod tests {
     }
     use crate::client::Client;
     pub(crate) use crate::fleet_config::tests::{CFG, cfg};
+    use crate::handoff::{Tree, handoff_request, handoff_tree};
     use crate::host::Config;
     use crate::store::Store;
     use std::sync::Mutex;

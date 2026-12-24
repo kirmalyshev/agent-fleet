@@ -24,6 +24,7 @@ mod heavy;
 mod held;
 mod hog;
 mod host;
+mod host_loops;
 mod hostseal;
 mod hub;
 mod idle;
@@ -40,6 +41,7 @@ mod presence;
 mod proof;
 mod prs;
 mod queued;
+mod quiet;
 mod quota;
 mod recommend;
 mod red_main;
@@ -384,7 +386,7 @@ async fn main() -> Result<()> {
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
             // A broken fleet.toml never keeps the hub down: the switch is off then.
-            let open_asks = match spawn::machine_dir(&ctx.cli.instance)
+            let open_asks = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
                 .transpose()
             {
@@ -443,7 +445,7 @@ async fn main() -> Result<()> {
             stuck_act,
         } => {
             hostseal::adopt();
-            let config_dir = spawn::machine_dir(&ctx.cli.instance);
+            let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
                 Some(d) => crate::fleet_config::mux_kind(d)?,
                 None => crate::fleet_config::MuxKind::Herdr,
@@ -457,7 +459,7 @@ async fn main() -> Result<()> {
             // as `run --heavy` reads it.
             let mut lock_dirs = locks.clone();
             let mut heavy_root = None;
-            if let Some(d) = spawn::machine_dir(crate::client::DEFAULT_INSTANCE)
+            if let Some(d) = crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)
                 && crate::fleet_config::heavy_config(&d)?.is_some()
             {
                 let root = crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance);
@@ -525,7 +527,7 @@ async fn main() -> Result<()> {
                     .iter()
                     .filter_map(|(slug, d)| {
                         slug.clone()
-                            .or_else(|| spawn::slug_of(d))
+                            .or_else(|| crate::fleet_config::slug_of(d))
                             .map(|s| (s, d.clone()))
                     })
                     .collect(),
@@ -537,7 +539,7 @@ async fn main() -> Result<()> {
                 stuck_act: *stuck_act,
                 scratch,
             };
-            host::run(cfg, ctx.client()?).await?;
+            host_loops::run(cfg, ctx.client()?).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -559,7 +561,7 @@ async fn main() -> Result<()> {
                 }
             };
             let s = read.as_ref().map(|o| o.state.clone()).unwrap_or_default();
-            let registered = match spawn::machine_dir(&ctx.cli.instance) {
+            let registered = match crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 Some(d) => crate::fleet_config::registered(&d)?,
                 None => Default::default(),
             };
@@ -580,7 +582,7 @@ async fn main() -> Result<()> {
                     let Some(repo) = here else {
                         bail!("not in a git checkout");
                     };
-                    let slug = spawn::slug_of(&repo).ok_or_else(|| {
+                    let slug = crate::fleet_config::slug_of(&repo).ok_or_else(|| {
                         anyhow::anyhow!("{} has no origin remote", repo.display())
                     })?;
                     let prs = prs::open_prs(&slug, false).unwrap_or_else(|e| {
@@ -613,7 +615,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Ps => {
-            let checkouts = spawn::machine_dir(&ctx.cli.instance)
+            let checkouts = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .and_then(|d| crate::fleet_config::registered(&d).ok())
                 .unwrap_or_default();
             let mut s = ctx.state_to_show().await?;
@@ -746,7 +748,7 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 crate::slow::digest(&state, chrono::Utc::now(), &|_| {
-                    crate::slow::Config::default()
+                    crate::fleet_config::SlowConfig::default()
                 })
             );
         }
@@ -933,13 +935,13 @@ async fn main() -> Result<()> {
             // agent still owns was never recorded as killable (#449).
             let mut state = state;
             state.context = rotate::context_sizes(&state, &ctx.host_name(), &ctx.paths.dir, now);
-            let heavy = spawn::machine_dir(&ctx.cli.instance)
+            let heavy = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| setup::heavy_limits(&d))
                 .transpose()?
                 .unwrap_or_default();
             let mut f = doctor::findings_with(&state, now, heavy);
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
-            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
                     if merge::gate_running(&checkout).await {
                         doctor::waits_for_merge(&mut f, &state, &ctx.host_name(), now);
@@ -947,14 +949,14 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            if let Some(t) = spawn::machine_dir(&ctx.cli.instance).and_then(|d| {
+            if let Some(t) = crate::fleet_config::machine_dir(&ctx.cli.instance).and_then(|d| {
                 crate::fleet_config::coordinator_rotate_at_tokens(&d)
                     .ok()
                     .flatten()
             }) {
                 f.extend(doctor::context_findings(&state, t));
             }
-            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::idle_findings(&d));
                 f.extend(doctor::lead_findings(
                     &state,
@@ -968,13 +970,13 @@ async fn main() -> Result<()> {
                     now,
                 ));
             }
-            if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
-            let temp_min = spawn::machine_dir(&ctx.cli.instance)
+            let temp_min = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .and_then(|d| crate::fleet_config::temp_min_bytes(&d).ok())
                 .unwrap_or(tempscan::TEMP_MIN);
             f.extend(doctor::temp_findings(
@@ -992,12 +994,12 @@ async fn main() -> Result<()> {
                 )
                 .await,
             );
-            if let Some(d) = spawn::machine_dir(&ctx.cli.instance)
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 && let Ok(c) = crate::fleet_config::registered(&d)
             {
                 f.extend(doctor::stale_fleet_toml_findings(&c));
                 for repo in c.keys() {
-                    if let Ok((rc, _)) = spawn::find_for(&ctx.cli.instance, repo) {
+                    if let Ok((rc, _)) = crate::fleet_config::find_for(&ctx.cli.instance, repo) {
                         f.extend(doctor::review_capacity(&state, repo, &rc, Utc::now()));
                         f.extend(doctor::seat_findings(&state, repo, &rc, Utc::now()));
                     }
@@ -1189,7 +1191,7 @@ async fn main() -> Result<()> {
             // the section is read from the root config dir, not this instance's: an
             // instance without it would queue marks nobody else's waiters could see.
             let heavy_rule = if *heavy {
-                match spawn::machine_dir(crate::client::DEFAULT_INSTANCE) {
+                match crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE) {
                     Some(d) => crate::fleet_config::heavy_config(&d)?,
                     None => None,
                 }

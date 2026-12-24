@@ -518,7 +518,7 @@ pub(crate) async fn rm_repo(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
-    let dir = spawn::machine_dir(&ctx.cli.instance)
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     repo_rm(ctx, &dir, repo).await?;
     Ok(())
@@ -533,7 +533,7 @@ pub(crate) async fn migrate(ctx: &Ctx) -> Result<()> {
         ctx,
         &gh,
         *apply,
-        spawn::machine_dir(&ctx.cli.instance).as_deref(),
+        crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
     )
     .await?;
     Ok(())

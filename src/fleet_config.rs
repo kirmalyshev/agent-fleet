@@ -10,8 +10,10 @@ use serde::Deserialize;
 use crate::event::Level;
 
 mod machine;
+mod project;
 
 pub(crate) use machine::*;
+pub(crate) use project::*;
 
 /// `brief` is required; `session` defaults to the caller's herdr session, `base` to `origin/main`.
 #[derive(Debug, Clone, Deserialize)]
@@ -70,59 +72,54 @@ pub struct FleetConfig {
     pub rules: Vec<Rule>,
     /// `[orphan_pr]`: which repos `doctor` looks at for PRs no live agent owns.
     #[serde(default)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub orphan_pr: OrphanPrConfig,
     /// `[chores]`: the host's nudges, spawn queue and sweep command for this project.
     #[serde(default)]
-    pub chores: crate::chores::Config,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub chores: ChoresConfig,
     /// `[idle]`: when the host rings a lead about an idle agent, and whether it retires a
     /// finished one.
     #[serde(default)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub idle: IdleConfig,
     /// `[slow]`: when an open task outlives its expected duration.
     #[serde(default)]
-    pub slow: crate::slow::Config,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub slow: SlowConfig,
     /// `[tells]`: host-wide doorbell delivery. Only the machine's fleet.toml sets it.
     #[serde(default)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub tells: TellsConfig,
     /// `[hub]`: the hub's own switches (`fleet_config::hub_config`). Only the machine's fleet.toml sets
     /// it; accepted and ignored in a checkout's.
     #[serde(default)]
     #[allow(dead_code)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub hub: HubConfig,
     /// `[sweep]`: stale cargo target caches under disk pressure (the machine's fleet.toml only)
     /// and `clean`, a checkout's own cleanup argv, honored only from its committed file (#430).
     #[serde(default)]
     #[allow(dead_code)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub sweep: SweepConfig,
     /// `[coordinator]`: the root coordinator's upkeep. Only the machine's fleet.toml sets it;
     /// a checkout's is parsed off but never read.
     #[serde(default)]
     #[allow(dead_code)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub coordinator: CoordinatorConfig,
     /// `[coordinator_tick]`: the machine's scheduler-run coordinator probe. Ignored in a
     /// checkout's own fleet.toml, but accepted so the machine file remains a valid fleet config.
     #[serde(default)]
     #[allow(dead_code)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub coordinator_tick: TickConfig,
     /// `[doctor]`: the machine's `heavy` limits (`setup::heavy_limits`). Ignored in a checkout's
     /// own fleet.toml, but accepted so the machine file remains a valid fleet config.
     #[serde(default)]
     #[allow(dead_code)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub doctor: DoctorConfig,
     /// `[heavy]`: the machine's heavy-job queue ceiling (`fleet_config::heavy_config`). Read only from
     /// the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
     /// the machine file stays a valid `FleetConfig`.
     #[serde(default)]
     #[allow(dead_code)]
-    pub heavy: Option<crate::heavy::Config>,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub heavy: Option<HeavyConfig>,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
     /// `fleet_config::registered`, which needs no valid rules.
@@ -144,20 +141,17 @@ pub struct FleetConfig {
     /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
     #[serde(default)]
     #[allow(dead_code)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub merge: MergeConfig,
     /// `mux`: the multiplexer this machine's host runs agents in (`fleet_config::mux_kind`). Read only
     /// from the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
     /// the machine file stays a valid `FleetConfig`.
     #[serde(default)]
     #[allow(dead_code)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub mux: MuxKind,
     /// `[t3code]`: where T3 Code is, for `mux = "t3code"` (`fleet_config::t3code_config`). Read only
     /// from the machine's own fleet.toml, as `mux` is.
     #[serde(default)]
     #[allow(dead_code)]
-    // lint-allow(wire): an old key; only the path of its type changed.
     pub t3code: Option<T3Config>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
@@ -1391,7 +1385,7 @@ pub(crate) mod tests {
 
     #[test]
     fn slow_config_defaults_and_validation() {
-        assert_eq!(cfg(CFG).unwrap().slow, crate::slow::Config::default());
+        assert_eq!(cfg(CFG).unwrap().slow, SlowConfig::default());
         let ok = format!(
             "{CFG}
 [slow]

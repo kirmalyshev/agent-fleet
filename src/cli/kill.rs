@@ -88,9 +88,10 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             })
             .collect();
         // The `ios` preset as the host reads it, from this machine's connected repos.
-        let machine = spawn::machine_dir(&ctx.cli.instance);
+        let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
         let ios = machine.as_deref().is_some_and(|m| {
-            crate::fleet_config::registered(m).is_ok_and(|r| spawn::ios_on(&r, Some(m)))
+            crate::fleet_config::registered(m)
+                .is_ok_and(|r| crate::fleet_config::ios_on(&r, Some(m)))
         });
         let sample = watch::Sample::take(&claimed, waiting, ios).await;
         claimed

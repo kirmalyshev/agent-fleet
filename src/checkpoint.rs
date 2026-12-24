@@ -81,7 +81,7 @@ fn this_build() -> Result<String> {
     let exe = std::fs::read(crate::cmdline::this_exe()?)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&exe, &mut h);
-    let commit = crate::update::COMMIT.unwrap_or("unknown");
+    let commit = crate::cmdline::COMMIT.unwrap_or("unknown");
     Ok(format!("{commit} {:016x}", std::hash::Hasher::finish(&h)))
 }
 

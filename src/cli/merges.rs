@@ -21,7 +21,7 @@ fn git_toplevel() -> Result<String> {
 /// reviewer is owed because the profile has no `review`, or one is owed but not yet spawned.
 fn configured_review_cause(
     open: &crate::pr_lifecycle::OpenPr,
-    cfg: Option<&spawn::FleetConfig>,
+    cfg: Option<&crate::fleet_config::FleetConfig>,
 ) -> Option<String> {
     let profile = open.ready.as_ref()?.profile.as_deref()?;
     let cfg = cfg?;
@@ -42,7 +42,7 @@ fn configured_review_cause(
 fn review_refusal_cause(
     open: Option<&crate::pr_lifecycle::OpenPr>,
     sha: &str,
-    cfg: Option<&spawn::FleetConfig>,
+    cfg: Option<&crate::fleet_config::FleetConfig>,
 ) -> String {
     use crate::pr_lifecycle::same_sha;
     use crate::pr_lifecycle::short_sha;
@@ -72,7 +72,7 @@ fn review_refusal_cause(
 fn verdict_refusal_with_config(
     open: Option<&crate::pr_lifecycle::OpenPr>,
     why: &str,
-    cfg: Option<&spawn::FleetConfig>,
+    cfg: Option<&crate::fleet_config::FleetConfig>,
 ) -> String {
     const GENERIC: &str = "the lifecycle names no reviewer at this sha";
     if !why.contains(GENERIC) {
@@ -92,7 +92,7 @@ fn review_post_outcome(
     me: &str,
     sha: &str,
     findings: u64,
-    cfg: impl FnOnce() -> Option<spawn::FleetConfig>,
+    cfg: impl FnOnce() -> Option<crate::fleet_config::FleetConfig>,
 ) -> std::result::Result<Option<String>, String> {
     use crate::pr_lifecycle::{ReviewState, same_sha, short_sha};
     let review = open.map(|o| &o.review);
@@ -183,7 +183,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             .and_then(|open| open.ready.as_ref())
             .and_then(|ready| ready.repo.as_deref())
             .unwrap_or(&repo);
-        spawn::config_for_repo_checkout(&ctx.cli.instance, config_repo)
+        crate::fleet_config::config_for_repo_checkout(&ctx.cli.instance, config_repo)
             .ok()
             .flatten()
     };
@@ -366,7 +366,7 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
             .and_then(|open| open.ready.as_ref())
             .and_then(|ready| ready.repo.as_deref())
             .unwrap_or(&repo);
-        spawn::config_for_repo_checkout(&ctx.cli.instance, config_repo)
+        crate::fleet_config::config_for_repo_checkout(&ctx.cli.instance, config_repo)
             .ok()
             .flatten()
     }) {
@@ -394,7 +394,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         bail!("not <owner/repo>#<pr>: {target}");
     };
     let gh = crate::gh::bin();
-    let machine = spawn::machine_dir(&ctx.cli.instance);
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
     let cfg = merge::plan(&gh, &repo, pr, &machine_cfg).await?;
     let host = ctx.host_name();
@@ -682,7 +682,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let cfg = spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
@@ -700,7 +700,7 @@ mod tests {
             "{e}"
         );
 
-        let cfg = spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
@@ -740,7 +740,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let cfg = spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
@@ -750,7 +750,7 @@ mod tests {
             explained.contains("the lifecycle names none: no `review` profile is set for devin"),
             "{explained}"
         );
-        let cfg = spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
@@ -793,7 +793,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let cfg = spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();

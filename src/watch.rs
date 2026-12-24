@@ -2207,7 +2207,7 @@ pub(crate) async fn tell_seats(host: &Host, now: DateTime<Utc>) {
     let Ok(checkouts) = host.cfg.checkouts_now() else {
         return;
     };
-    let cfgs: Vec<(String, crate::spawn::FleetConfig)> = checkouts
+    let cfgs: Vec<(String, crate::fleet_config::FleetConfig)> = checkouts
         .iter()
         .filter_map(|(repo, dir)| {
             let (c, _) = crate::fleet_config::load_in(dir, host.cfg.config_dir.as_deref()).ok()?;
@@ -2225,7 +2225,7 @@ pub fn seat_tells(
     s: &State,
     events: &[Event],
     host: &str,
-    cfgs: &[(String, crate::spawn::FleetConfig)],
+    cfgs: &[(String, crate::fleet_config::FleetConfig)],
     now: DateTime<Utc>,
 ) -> Vec<MsgSent> {
     let mut out = Vec::new();

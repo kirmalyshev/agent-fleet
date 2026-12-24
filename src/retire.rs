@@ -515,7 +515,7 @@ const ONE_PASS: std::time::Duration = std::time::Duration::from_secs(600);
 /// `gh` that hangs is not waited for once per tree.
 fn merged_heads(tree: &Path, age: std::time::Duration) -> Result<Vec<String>, String> {
     let slug = git(tree, &["remote", "get-url", "origin"])
-        .and_then(|url| crate::spawn::slug_from_url(&url))
+        .and_then(|url| crate::fleet_config::slug_from_url(&url))
         .ok_or("its origin names no GitHub repository")?;
     static ANSWERS: std::sync::Mutex<Answers> = std::sync::Mutex::new(Answers::new());
     let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1055,7 +1055,7 @@ pub fn checkout_for(
         return Ok(c);
     }
     match here {
-        Some(h) if crate::spawn::slug_of(&h).as_deref() == Some(repo) => Ok(h),
+        Some(h) if crate::fleet_config::slug_of(&h).as_deref() == Some(repo) => Ok(h),
         Some(h) => bail!(
             "{} is not a checkout of {repo}, and {repo} is not connected (`agent-fleet repo add`)",
             h.display()
@@ -1227,7 +1227,7 @@ pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &st
 /// checkout the host's worktree reports name on `host` (a second clone a gate ran in) whose
 /// `origin` is the same repository.
 pub fn clones(s: &crate::state::State, host: &str, checkout: &Path) -> Vec<PathBuf> {
-    let slug = crate::spawn::slug_of(checkout);
+    let slug = crate::fleet_config::slug_of(checkout);
     let mut out = vec![checkout.to_path_buf()];
     let known: std::collections::BTreeSet<&str> = s
         .worktrees
@@ -1240,7 +1240,7 @@ pub fn clones(s: &crate::state::State, host: &str, checkout: &Path) -> Vec<PathB
         if crate::scan::real(repo) != crate::scan::real(&checkout.to_string_lossy())
             && p.exists()
             && slug.is_some()
-            && crate::spawn::slug_of(&p) == slug
+            && crate::fleet_config::slug_of(&p) == slug
         {
             out.push(p);
         }
@@ -3067,7 +3067,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         .transpose()?
         .and_then(|mut r| r.remove(&repo));
     let checkout = checkout_for(&repo, registered, h.cwd_checkout.clone())?;
-    let (cfg, _) = crate::spawn::load_in(&checkout, h.machine.as_deref())?;
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, h.machine.as_deref())?;
     let home = crate::tmpdir::home();
     let patches = patches_dir(cfg.retire_patches.as_deref(), home.as_deref(), h.data_dir)?;
     let cache = crate::cache::root()
@@ -3787,7 +3787,7 @@ pub(crate) fn attributed(
                 && w.state.herdr
                 && crate::scan::real(&w.state.repo) != wt
                 && !given
-                && crate::spawn::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
+                && crate::fleet_config::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
                     let prefix = format!("{}#", slug.to_ascii_lowercase());
                     // `gh` must name the very PR the log ended on this head — its number,
                     // branch and tip. A tree with none, a detached HEAD's missing branch,
@@ -3850,7 +3850,7 @@ async fn try_path(
                 Some((u, sock)) => {
                     let repo: Option<&Path> = $repo;
                     let merged = |sha: &str| {
-                        repo.and_then(crate::spawn::slug_of)
+                        repo.and_then(crate::fleet_config::slug_of)
                             .is_some_and(|s| merged_head(&s, sha))
                     };
                     return close_then_leave(&Leave {
@@ -4032,7 +4032,7 @@ async fn try_path(
             .as_deref()
             .is_some_and(|m| m.join("fleet.toml").exists())
     {
-        Some(crate::spawn::load_in(&repo, h.machine.as_deref())?.0)
+        Some(crate::fleet_config::load_in(&repo, h.machine.as_deref())?.0)
     } else {
         None
     };
@@ -4054,7 +4054,7 @@ async fn try_path(
     let extra = owner
         .map(|agent| extras(h.state, &clones(h.state, h.host, &repo), &wt, agent))
         .unwrap_or_default();
-    let slug = crate::spawn::slug_of(&repo);
+    let slug = crate::fleet_config::slug_of(&repo);
     let merged = |sha: &str| slug.as_deref().is_some_and(|r| merged_head(r, sha));
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
     // The spawn whose record names the tree, else the one its marker names: it is the

@@ -16,8 +16,9 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::agent_id::agent_place;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
+use crate::fleet_config::{FleetConfig, load_in};
 use crate::host::Host;
-use crate::spawn::{FleetConfig, load_in, name_problem, render};
+use crate::spawn::{name_problem, render};
 use crate::state::{
     MADE, State, TRUST_REF, find_spawn, made, made_parts, pr_of, sha_of, task_of, task_project,
 };
@@ -1646,7 +1647,7 @@ async fn serve_with(
         {
             continue;
         }
-        crate::spawn::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
+        crate::handoff::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let (agent, lead, why) = (

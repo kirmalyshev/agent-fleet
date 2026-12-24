@@ -469,7 +469,7 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
             dir.display()
         );
     };
-    match crate::spawn::slug_of(&top) {
+    match crate::fleet_config::slug_of(&top) {
         Some(o) if o.eq_ignore_ascii_case(slug) => {}
         Some(o) => bail!(
             "{}'s origin is {o}, not {slug}: the host would make {o}'s worktrees and branches for {slug}'s issues",
@@ -705,8 +705,8 @@ pub fn rm(cfg_dir: &Path, slug: &str) -> Result<()> {
         bail!("{slug} is not connected (agent-fleet repo ls)");
     }
     let new = set_repo(&src, slug, None).with_context(|| format!("{}", p.display()))?;
-    if crate::spawn::FleetConfig::parse(&src).is_ok() {
-        crate::spawn::FleetConfig::parse(&new)
+    if crate::fleet_config::FleetConfig::parse(&src).is_ok() {
+        crate::fleet_config::FleetConfig::parse(&new)
             .with_context(|| format!("{slug} stays connected; fix {} first", p.display()))?;
     }
     replace(&p, &new)
@@ -982,7 +982,7 @@ mod tests {
         let src = "brief = \"brief.md\"\n[hub]\nopen_asks = true\n";
         std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
         assert!(hub_config(dir.path()).unwrap().open_asks);
-        toml::from_str::<crate::spawn::FleetConfig>(src).unwrap();
+        toml::from_str::<crate::fleet_config::FleetConfig>(src).unwrap();
         std::fs::write(dir.path().join("fleet.toml"), "[hub]\nopen = true\n").unwrap();
         assert!(hub_config(dir.path()).is_err(), "an unknown key is refused");
     }
@@ -1002,13 +1002,13 @@ mod tests {
             rule.min_memory_free,
             crate::state::Limits::default().min_memory_free
         );
-        toml::from_str::<crate::spawn::FleetConfig>(src).unwrap();
+        toml::from_str::<crate::fleet_config::FleetConfig>(src).unwrap();
         // A bare `[heavy]` table takes the default ceiling — the queue's own, not the
         // spawn rule's.
         std::fs::write(dir.path().join("fleet.toml"), "[heavy]\n").unwrap();
         assert_eq!(
             heavy_config(dir.path()).unwrap().unwrap().max_load_per_core,
-            crate::heavy::DEFAULT_MAX_LOAD_PER_CORE
+            crate::fleet_config::DEFAULT_HEAVY_LOAD_PER_CORE
         );
         std::fs::write(
             dir.path().join("fleet.toml"),
@@ -1139,8 +1139,8 @@ digest_sec = 0
         toplevel(d.path()).unwrap()
     }
 
-    fn parsed(src: &str) -> crate::spawn::FleetConfig {
-        crate::spawn::FleetConfig::parse(src).unwrap()
+    fn parsed(src: &str) -> crate::fleet_config::FleetConfig {
+        crate::fleet_config::FleetConfig::parse(src).unwrap()
     }
 
     fn words(m: &[String]) -> Vec<&str> {
@@ -1249,7 +1249,7 @@ digest_sec = 0
                 .map(|(_, k)| k)
                 .collect();
             let src = fleet_toml(&found);
-            crate::spawn::FleetConfig::parse(&src)
+            crate::fleet_config::FleetConfig::parse(&src)
                 .unwrap_or_else(|e| panic!("{found:?}: {e}\n{src}"));
         }
     }
@@ -1323,7 +1323,7 @@ digest_sec = 0
         let wrote = init(&dir, &["codex", "devin"]).unwrap();
         assert!(wrote.iter().all(|(_, w)| *w), "{wrote:?}");
         let src = std::fs::read_to_string(dir.join("fleet.toml")).unwrap();
-        let cfg = crate::spawn::FleetConfig::parse(&src).unwrap();
+        let cfg = crate::fleet_config::FleetConfig::parse(&src).unwrap();
         assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["codex", "devin"]);
         assert_eq!(cfg.rules.last().unwrap().profile, ["devin", "codex"]);
         assert!(cfg.repos.is_empty());
@@ -1748,7 +1748,7 @@ digest_sec = 0
             registered(cfg.path()).unwrap(),
             BTreeMap::from([("o/r".into(), top(&co))])
         );
-        crate::spawn::FleetConfig::parse(&after).unwrap();
+        crate::fleet_config::FleetConfig::parse(&after).unwrap();
 
         assert!(
             !add(cfg.path(), "o/r", co.path()).unwrap().1,
@@ -1905,7 +1905,7 @@ digest_sec = 0
         let machine = tempfile::tempdir().unwrap();
         init(machine.path(), &["codex"]).unwrap();
         let co = tempfile::tempdir().unwrap();
-        let (cfg, dir) = crate::spawn::load_in(co.path(), Some(machine.path())).unwrap();
+        let (cfg, dir) = crate::fleet_config::load_in(co.path(), Some(machine.path())).unwrap();
         assert_eq!(dir, machine.path());
         assert!(cfg.profiles.contains_key("codex"));
 
@@ -1916,14 +1916,14 @@ digest_sec = 0
             "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n",
         )
         .unwrap();
-        let (cfg, dir) = crate::spawn::load_in(co.path(), Some(machine.path())).unwrap();
+        let (cfg, dir) = crate::fleet_config::load_in(co.path(), Some(machine.path())).unwrap();
         assert_eq!(dir, own);
         assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["p"]);
         // An error names the file that was read.
         std::fs::write(own.join("fleet.toml"), "nope = 1").unwrap();
         let e = format!(
             "{:#}",
-            crate::spawn::load_in(co.path(), Some(machine.path())).unwrap_err()
+            crate::fleet_config::load_in(co.path(), Some(machine.path())).unwrap_err()
         );
         assert!(
             e.contains(&own.join("fleet.toml").display().to_string()),
@@ -2090,7 +2090,7 @@ digest_sec = 0
             format!("{src}\n[coordinator_tick]\nprs = false\n[coordinator_tick.probes]\ndecisions = \"true\"\n"),
         )
         .unwrap();
-        crate::spawn::FleetConfig::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        crate::fleet_config::FleetConfig::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
     }
 
     #[test]
