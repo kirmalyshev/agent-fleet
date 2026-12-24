@@ -3042,7 +3042,7 @@ impl State {
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
         self.asks.retain(|_, a| match a {
-            AskState::Open(_) | AskState::Pending(_) => true,
+            AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => true,
             AskState::Answered(a) => e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT,
             AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
         });

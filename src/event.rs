@@ -1404,10 +1404,19 @@ pub struct AskRaised {
     /// One sentence: why the rule applies here (#1741). Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The agent this question is for (#1750), a lead's id or `coordinator`; absent: the
+    /// operator. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addressee: Option<String>,
+    /// The questions this card to the operator passes on (#1750), by their `ask.raised` ids.
+    /// Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<String>,
 }
 
-/// An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches
-/// the asker as the `msg.sent` named by `msg`, written in the same step.
+/// The answer to the `ask.raised` named by `re`: the operator's, given on the board, or, for a
+/// question with an `addressee`, that agent's or the root coordinator's (#1750). The answer
+/// reaches the asker as the `msg.sent` named by `msg`, written in the same step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AskAnswered {
@@ -2733,7 +2742,9 @@ impl Known {
             Self::PrState(_) => &[Agent, Host],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
-            Self::AskAnswered(_) | Self::AnswerHeld(_) | Self::AnswerUndone(_) => &[Human],
+            // An agent answers only a question for it: the hub and the fold check which (#1750).
+            Self::AskAnswered(_) => &[Human, Agent],
+            Self::AnswerHeld(_) | Self::AnswerUndone(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
             Self::AgentAdopted(_) => &[Agent, Host],
             Self::TaskRenamed(_) => &[Agent],
@@ -2982,6 +2993,21 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         return Err(Reject::BadRequest(
             "ask.raised `cause` is a host's escalation: only a host sets it".into(),
         ));
+    }
+    // A question is for one agent or for the operator; only an operator card passes others on.
+    if let Known::AskRaised(a) = &e.body
+        && let Some(to) = &a.addressee
+    {
+        if !is_agent_id(to) && to != COORDINATOR {
+            return Err(Reject::BadRequest(format!(
+                "addressee {to:?} is neither an agent id nor {COORDINATOR}"
+            )));
+        }
+        if a.cause.is_some() || !a.passes.is_empty() {
+            return Err(Reject::BadRequest(
+                "a host's escalation and a card that passes questions on are for the operator: no `addressee`".into(),
+            ));
+        }
     }
     // An agent's own `wait` (#254) is a blocker on no task and no owner.
     let wait = matches!(&e.body, Known::BlockerRaised(b) if b.owner.is_none())
@@ -3421,10 +3447,11 @@ mod tests {
             "not on POST /events"
         );
         assert!(parse_human(&v).is_ok());
-        // An agent cannot speak as the operator, and a human writes nothing else.
+        // An agent's `ask.answered` parses (#1750): which question it may answer is the hub's and
+        // the fold's to say. A human writes nothing else.
         let mut v2 = v.clone();
         v2["actor"] = json!({"kind": "agent", "id": "agent:h/s/a"});
-        assert!(matches!(parse_human(&v2), Err(Reject::Forbidden(_))));
+        assert!(parse_strict(&v2).is_ok());
         let down = Envelope::new(
             human,
             "p",

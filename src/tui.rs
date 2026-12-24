@@ -3133,6 +3133,8 @@ mod tests {
             ),
             ev(
                 Known::AskRaised(AskRaised {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
