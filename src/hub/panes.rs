@@ -475,7 +475,8 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
 /// on this machine, so the hub's own copy is the one it can open.
 fn uploaded(hub: &Shared, file: &str) -> Option<String> {
     let dir = hub.lock().unwrap().files.clone()?;
-    crate::files::here(&dir, file).then(|| crate::files::dropped(&dir.join(file)))
+    // The space keeps the next file, or the next word, apart.
+    crate::files::here(&dir, file).then(|| format!("{} ", crate::files::dropped(&dir.join(file))))
 }
 
 /// One message from the browser, typed into the pane; `Some` is what to answer.

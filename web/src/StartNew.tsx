@@ -13,6 +13,7 @@ import type {Board} from './board.ts';
 import {GiveTask} from './GiveTask.tsx';
 import {Caps} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
+import {openStartNew, setOpener} from './opener.ts';
 import {PANEL, useEntrance} from './overlay.ts';
 import {useSeen} from './seen.ts';
 
@@ -24,9 +25,7 @@ const ASKS = 'What should the fleet do?';
  */
 const TOAST_AFTER_MS = 400;
 
-let opener: (() => void) | undefined;
-/** Start new, for a click or a key press; nothing before the board is there. */
-export const openStartNew = () => opener?.();
+export {openStartNew};
 
 export function StartButton() {
   const {isMobile} = useAppShellMobile();
@@ -61,8 +60,8 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
   const seen = isMobile ? covered : null;
   useEffect(() => {
     // Where the page is the prompt, its field: a window over it would be a second one.
-    opener = () => (isPromptPage ? document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')?.focus() : setOpen(true));
-    return () => void (opener = undefined);
+    setOpener(() => (isPromptPage ? document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')?.focus() : setOpen(true)));
+    return () => setOpener(undefined);
   }, [isPromptPage]);
   // The window does not list what was sent: it goes, and says where the task went.
   const onSent = () => {

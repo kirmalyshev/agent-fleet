@@ -43,7 +43,7 @@ export const heading = ({key, seat}: Slot) => (key === 'coordinator' ? 'Coordina
 
 export const stateOf = ({seat, isGone}: Slot) => (isGone ? 'gone' : seat.reason ? 'no terminal' : seat.state);
 
-export type Input = {type: 'text'; text: string} | {type: 'paste'; text: string} | {type: 'key'; key: 'up' | 'down' | 'left' | 'right'} | {type: 'history'} | {type: 'fit'; cols: number; rows: number} | {type: 'release'};
+export type Input = {type: 'text'; text: string} | {type: 'paste'; text: string} | {type: 'key'; key: 'up' | 'down' | 'left' | 'right'} | {type: 'history'} | {type: 'fit'; cols: number; rows: number} | {type: 'release'} | {type: 'file'; file: string};
 
 const ARROWS = {A: 'up', B: 'down', C: 'right', D: 'left'} as const;
 
