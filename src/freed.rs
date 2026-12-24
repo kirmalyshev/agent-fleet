@@ -2,16 +2,16 @@
 //! the sweeps' one-line notices, which give their sizes as text. Pure, like the reducer: no I/O,
 //! no clock. A `Tally` only grows, so a reader adds what the log got since it last looked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{ActorKind, Body, Event, Known};
+use crate::event::{ActorKind, Body, Event, FreedKinds, Known};
 use crate::retire::UNSHARED;
 
 /// The event types a `Tally` reads: a reader of the log asks for these and no others.
-pub const TYPES: [&str; 2] = ["retire.result", "msg.sent"];
+pub const TYPES: [&str; 3] = ["retire.result", "msg.sent", "disk.freed"];
 
 /// What one record says it freed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,48 @@ pub struct Day {
     pub retired: u64,
     /// Bytes the disk sweeps removed.
     pub swept: u64,
+    /// The records that freed something; 0 from a hub from before.
+    #[serde(default)]
+    pub cleanups: u64,
+}
+
+/// What a `disk.freed` says the bytes were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    WorktreeFiles,
+    BuildOutput,
+    Packages,
+    Caches,
+    Temporary,
+    Transcripts,
+}
+
+fn by_kind(k: FreedKinds) -> [(Kind, u64); 6] {
+    [
+        (Kind::WorktreeFiles, k.worktree_files),
+        (Kind::BuildOutput, k.build_output),
+        (Kind::Packages, k.packages),
+        (Kind::Caches, k.caches),
+        (Kind::Temporary, k.temporary),
+        (Kind::Transcripts, k.transcripts),
+    ]
+}
+
+/// Bytes, how many cleanups they came from and the largest of them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sum {
+    pub bytes: u64,
+    pub cleanups: u64,
+    pub largest: u64,
+}
+
+impl Sum {
+    fn add(&mut self, bytes: u64) {
+        self.bytes += bytes;
+        self.cleanups += 1;
+        self.largest = self.largest.max(bytes);
+    }
 }
 
 /// What the cleanups of one day freed, for one machine, repository and way of cleaning.
@@ -84,14 +126,16 @@ pub struct Cut {
     pub day: NaiveDate,
     /// The host that wrote the records.
     pub host: String,
-    /// Read off the path a retire's answer names; absent where the record names none.
+    /// The one a `disk.freed` names, else the one read off the path a retire's answer names;
+    /// absent where neither names one.
     pub repo: Option<String>,
     /// True for a disk sweep's notice, false for a retire.
     pub swept: bool,
-    pub bytes: u64,
-    pub cleanups: u64,
-    /// The largest one cleanup among them.
-    pub largest: u64,
+    #[serde(flatten)]
+    pub sum: Sum,
+    /// `sum.bytes` by kind, as far as `disk.freed` records name it: the rest is in none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kinds: BTreeMap<Kind, Sum>,
 }
 
 /// The repository of the tree a retire's answer says it removed, by where the tree stood:
@@ -111,86 +155,154 @@ fn repo_of(text: &str) -> Option<&str> {
         .filter(|repo| !repo.is_empty())
 }
 
-type CutKey = (NaiveDate, String, Option<String>, bool);
+/// One record that freed something.
+#[derive(Debug, Clone, PartialEq)]
+struct Record {
+    id: String,
+    at: DateTime<Utc>,
+    host: String,
+    /// Off its own text.
+    repo: Option<String>,
+    swept: bool,
+    said: Said,
+}
+
+/// One `disk.freed`.
+#[derive(Debug, Clone, PartialEq)]
+struct Detail {
+    host: String,
+    repo: Option<String>,
+    bytes: FreedKinds,
+}
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Tally {
-    /// Bytes, cleanups and the largest one, by cut.
-    cuts: BTreeMap<CutKey, (u64, u64, u64)>,
-    since: Option<DateTime<Utc>>,
-    cleanups: u64,
-    high: u64,
+    records: Vec<Record>,
+    /// By the id of the record they detail; put together with it at each report, so the order
+    /// the two arrived in does not matter.
+    details: HashMap<String, Vec<Detail>>,
 }
 
 impl Tally {
     pub fn add(&mut self, e: &Event) {
-        let Some((said, sweep)) = record(e) else {
+        if let Body::Known(Known::DiskFreed(d)) = &e.body {
+            // Only the host it names details what it freed.
+            if e.actor.kind == ActorKind::Host
+                && e.actor.id == format!("host:{}", d.host)
+                && let Some(re) = &e.re
+            {
+                self.details.entry(re.clone()).or_default().push(Detail {
+                    host: d.host.clone(),
+                    repo: d.repo.clone(),
+                    bytes: d.bytes,
+                });
+            }
+            return;
+        }
+        let Some((said, swept)) = record(e) else {
             return;
         };
         // A cleanup is one that freed something.
         if said.bytes == 0 {
             return;
         }
-        self.since = Some(self.since.map_or(e.ts, |s| s.min(e.ts)));
-        self.cleanups += 1;
-        if !said.unshared {
-            self.high += said.bytes;
-        }
         let repo = match &e.body {
             Body::Known(Known::RetireResult(r)) => repo_of(&r.text).map(String::from),
             _ => None,
         };
-        let host = e
-            .actor
-            .id
-            .strip_prefix("host:")
-            .unwrap_or(&e.actor.id)
-            .to_string();
-        let key = (e.ts.date_naive(), host, repo, sweep);
-        let cut = self.cuts.entry(key).or_default();
-        cut.0 += said.bytes;
-        cut.1 += 1;
-        cut.2 = cut.2.max(said.bytes);
+        self.records.push(Record {
+            id: e.id.clone(),
+            at: e.ts,
+            host: e
+                .actor
+                .id
+                .strip_prefix("host:")
+                .unwrap_or(&e.actor.id)
+                .to_string(),
+            repo,
+            swept,
+            said,
+        });
+    }
+
+    /// What `record` freed, by repository and kind. Its details never say more than the record
+    /// did; what they leave is the record's own repository and no kind.
+    fn parts(&self, record: &Record) -> BTreeMap<Option<String>, (u64, BTreeMap<Kind, u64>)> {
+        let mut left = record.said.bytes;
+        let mut parts: BTreeMap<Option<String>, (u64, BTreeMap<Kind, u64>)> = BTreeMap::new();
+        let details = self.details.get(&record.id).into_iter().flatten();
+        for detail in details.filter(|d| d.host == record.host) {
+            let repo = detail.repo.clone().or_else(|| record.repo.clone());
+            for (kind, bytes) in by_kind(detail.bytes) {
+                let bytes = bytes.min(left);
+                if bytes == 0 {
+                    continue;
+                }
+                left -= bytes;
+                let part = parts.entry(repo.clone()).or_default();
+                part.0 += bytes;
+                *part.1.entry(kind).or_default() += bytes;
+            }
+        }
+        if left > 0 {
+            parts.entry(record.repo.clone()).or_default().0 += left;
+        }
+        parts
     }
 
     pub fn report(&self, now: DateTime<Utc>) -> Report {
         let mut by_day: BTreeMap<NaiveDate, Day> = BTreeMap::new();
-        let cuts: Vec<Cut> = self
-            .cuts
-            .iter()
-            .map(|((day, host, repo, swept), &(bytes, cleanups, largest))| {
-                let d = by_day.entry(*day).or_default();
-                *(if *swept { &mut d.swept } else { &mut d.retired }) += bytes;
-                Cut {
-                    day: *day,
-                    host: host.clone(),
-                    repo: repo.clone(),
-                    swept: *swept,
-                    bytes,
-                    cleanups,
-                    largest,
+        let mut cuts: BTreeMap<_, Cut> = BTreeMap::new();
+        let mut high = 0;
+        for record in &self.records {
+            let day = record.at.date_naive();
+            let total = by_day.entry(day).or_default();
+            *(if record.swept {
+                &mut total.swept
+            } else {
+                &mut total.retired
+            }) += record.said.bytes;
+            total.cleanups += 1;
+            if !record.said.unshared {
+                high += record.said.bytes;
+            }
+            for (repo, (bytes, kinds)) in self.parts(record) {
+                let key = (day, record.host.clone(), repo.clone(), record.swept);
+                let cut = cuts.entry(key).or_insert_with(|| Cut {
+                    day,
+                    host: record.host.clone(),
+                    repo,
+                    swept: record.swept,
+                    sum: Sum::default(),
+                    kinds: BTreeMap::new(),
+                });
+                cut.sum.add(bytes);
+                for (kind, bytes) in kinds {
+                    cut.kinds.entry(kind).or_default().add(bytes);
                 }
-            })
-            .collect();
+            }
+        }
+        let since = self.records.iter().map(|r| r.at).min();
+        let cleanups = self.records.len() as u64;
         let retired: u64 = by_day.values().map(|d| d.retired).sum();
         let swept: u64 = by_day.values().map(|d| d.swept).sum();
         let total = retired + swept;
         // Both ends count: what began today is one day.
-        let days = self.since.map_or(0, |s| {
+        let days = since.map_or(0, |s| {
             (now.date_naive() - s.date_naive()).num_days().max(0) as u64 + 1
         });
         Report {
-            since: self.since,
+            since,
             total,
             retired,
             swept,
-            high: self.high,
-            cleanups: self.cleanups,
-            per_cleanup: total.checked_div(self.cleanups).unwrap_or(0),
+            high,
+            cleanups,
+            per_cleanup: total.checked_div(cleanups).unwrap_or(0),
             days,
             per_day: total.checked_div(days).unwrap_or(0),
             by_day,
-            cuts,
+            cuts: cuts.into_values().collect(),
         }
     }
 }
@@ -352,6 +464,80 @@ mod tests {
         assert_eq!(repo_of("disk sweep (interval): freed 1.0 GB"), None);
     }
 
+    /// The details name the repository and kind of what the record says was freed, and no more.
+    #[test]
+    fn disk_freed_splits_its_record_and_never_adds_to_it() {
+        let detail = |host: &str, repo: Option<&str>, kinds: serde_json::Value, re: &str| {
+            let mut e = event(
+                &format!("host:{host}"),
+                "2026-03-02T23:00:01Z",
+                serde_json::json!({ "type": "disk.freed",
+                    "data": { "host": host, "repo": repo, "bytes": kinds } }),
+            );
+            e.re = Some(re.into());
+            e
+        };
+        let mut record = event(
+            "host:h",
+            "2026-03-02T23:00:00Z",
+            answer(true, "retired /w/.herdr/worktrees/shop/s-1 (freed 10.0 GB)"),
+        );
+        record.id = "r1".into();
+        let mut t = Tally::default();
+        // Before its record, from another host, and of another record.
+        t.add(&detail(
+            "h",
+            None,
+            serde_json::json!({"build_output": 6_000_000_000u64}),
+            "r1",
+        ));
+        t.add(&detail(
+            "g",
+            None,
+            serde_json::json!({"caches": 1_000_000_000u64}),
+            "r1",
+        ));
+        t.add(&detail(
+            "h",
+            None,
+            serde_json::json!({"caches": 1_000_000_000u64}),
+            "r2",
+        ));
+        t.add(&record);
+        t.add(&detail(
+            "h",
+            Some("docs"),
+            serde_json::json!({"packages": 9_000_000_000u64}),
+            "r1",
+        ));
+        let r = t.report("2026-03-02T23:30:00Z".parse().unwrap());
+        assert_eq!((r.total, r.cleanups), (10_000_000_000, 1));
+        let cuts: Vec<_> = r
+            .cuts
+            .iter()
+            .map(|c| {
+                let kinds: Vec<_> = c.kinds.iter().map(|(k, s)| (*k, s.bytes)).collect();
+                (c.repo.as_deref(), c.sum.bytes, kinds)
+            })
+            .collect();
+        assert_eq!(
+            cuts,
+            [
+                (
+                    Some("docs"),
+                    4_000_000_000,
+                    vec![(Kind::Packages, 4_000_000_000)]
+                ),
+                (
+                    Some("shop"),
+                    6_000_000_000,
+                    vec![(Kind::BuildOutput, 6_000_000_000)]
+                ),
+            ]
+        );
+        assert_eq!(r.by_day.values().next().unwrap().cleanups, 1);
+    }
+
     #[test]
     fn a_tally_counts_hosts_records_by_day_and_kind() {
         let mut t = Tally::default();
@@ -397,7 +583,15 @@ mod tests {
         let cuts: Vec<_> = r
             .cuts
             .iter()
-            .map(|c| (c.host.as_str(), c.swept, c.bytes, c.cleanups, c.largest))
+            .map(|c| {
+                (
+                    c.host.as_str(),
+                    c.swept,
+                    c.sum.bytes,
+                    c.sum.cleanups,
+                    c.sum.largest,
+                )
+            })
             .collect();
         assert_eq!(
             cuts,

@@ -12,7 +12,7 @@ import {Ship} from 'lucide-react';
 import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type FocusEvent} from 'react';
 import {dayColumns, dayName, groupFacts, groupsOf, NOT_RECORDED, share, size, SPLITS, squaresOf, type By, type Disk, type Group} from '../freed.ts';
 
-const COLORS = ['indigo', 'cyan', 'orange', 'teal', 'pink'].map(name => `var(--color-data-categorical-${name})`);
+const COLORS = ['indigo', 'cyan', 'orange', 'teal', 'pink', 'green', 'brown'].map(name => `var(--color-data-categorical-${name})`);
 const colorOf = (groups: Group[], i: number) => (groups[i].name === NOT_RECORDED ? 'var(--color-data-neutral)' : COLORS[i]);
 const RAIL = 'var(--color-background-muted)';
 const GREEN = 'light-dark(var(--color-data-shamrock-4), var(--color-data-shamrock-3))';
