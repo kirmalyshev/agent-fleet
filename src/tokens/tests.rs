@@ -240,19 +240,15 @@ fn a_folder_is_counted_before_it_is_removed_and_what_is_not_read_is_said() {
     let mut f = Fx::new();
     f.session(A, "s1");
     f.write("s1.jsonl", &[answer("m1", "10:00:00", 3)]);
-    f.ledger.before_delete(
-        &f.projects.join("p"),
-        at("10:05:00"),
-        Duration::from_secs(5),
-    );
+    let folder = f.projects.join("p");
+    count_within(&f.data, &folder, at("10:05:00"), Duration::from_secs(5));
     // lint-allow(proof): a test removes its own temp folder.
     std::fs::remove_dir_all(f.projects.join("p")).unwrap();
     assert_eq!(f.pass("11:00:00"), [row("", 3)]);
 
     // No time at all: the total says it is partial.
     f.write("s1.jsonl", &[answer("m2", "11:30:00", 3)]);
-    f.ledger
-        .before_delete(&f.projects.join("p"), at("11:40:00"), Duration::ZERO);
+    count_within(&f.data, &folder, at("11:40:00"), Duration::ZERO);
     // lint-allow(proof): a test removes its own temp folder.
     std::fs::remove_dir_all(f.projects.join("p")).unwrap();
     let got = f.pass("13:00:00");
@@ -336,4 +332,76 @@ fn a_session_the_log_never_named_is_its_trees_agents() {
         &[answer("m1", "08:00:00", 1), answer("m2", "10:00:00", 2)],
     );
     assert_eq!(f.pass("11:00:00"), [row("", 2)]);
+}
+
+#[test]
+fn a_rename_is_applied_once_when_the_log_is_taken_from_the_start_again() {
+    let mut f = Fx::new();
+    let b = "agent:h/s/b";
+    f.session(A, "s1");
+    f.write("s1.jsonl", &[answer("m1", "09:00:00", 1)]);
+    f.pass("09:10:00");
+    let renamed = serde_json::json!({ "agent": b, "from": A, "pane": "p", "rule": "rename" });
+    let renamed = serde_json::from_value(renamed).unwrap();
+    f.event("09:20:00", None, Known::AgentRenamed(renamed));
+    f.ledger.follow(&f.log, "h").unwrap();
+    // The name is free, and a new agent takes it.
+    f.session(A, "s2");
+    f.write("s2.jsonl", &[answer("m2", "10:00:00", 2)]);
+    f.pass("11:00:00");
+    // A replaced replica knows nothing of the cursor.
+    f.ledger.set_meta("cursor", "unknown").unwrap();
+    f.ledger.follow(&f.log, "h").unwrap();
+    let of = |agent: &str| -> i64 {
+        let q = "SELECT COALESCE(SUM(output), 0) FROM answers WHERE agent = ?1";
+        f.ledger.db.query_row(q, [agent], |r| r.get(0)).unwrap()
+    };
+    assert_eq!((of(A), of(b)), (2, 1));
+}
+
+fn gaps(f: &Fx) -> i64 {
+    let q = "SELECT COUNT(*) FROM answers WHERE gap IS NOT NULL";
+    f.ledger.db.query_row(q, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_busy_ledger_is_no_unread_transcript_and_the_next_pass_reads_it() {
+    let mut f = Fx::new();
+    f.write("s1.jsonl", &[answer("m1", "10:00:00", 1)]);
+    f.ledger.db.busy_timeout(Duration::from_millis(10)).unwrap();
+    let other = Connection::open(f.data.join("tokens.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let dirs = [f.projects.clone()];
+    assert!(f.ledger.read(&dirs, at("11:00:00"), u64::MAX).is_err());
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(f.ledger.read(&dirs, at("11:00:00"), u64::MAX).unwrap());
+    assert_eq!(gaps(&f), 0);
+}
+
+#[test]
+fn a_locked_ledger_holds_a_delete_for_the_limit_and_no_longer() {
+    let f = Fx::new();
+    for n in 0..20 {
+        f.write(&format!("s{n}.jsonl"), &[answer("m", "10:00:00", 1)]);
+    }
+    let other = Connection::open(f.data.join("tokens.db")).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let from = Instant::now();
+    let limit = Duration::from_millis(300);
+    count_within(&f.data, &f.projects.join("p"), at("10:05:00"), limit);
+    // Not a wait for each of the 20 files.
+    assert!(from.elapsed() < limit * 6, "{:?}", from.elapsed());
+    // A lock that goes away in time costs nothing: the files are read, none marked.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        other.execute_batch("ROLLBACK").unwrap();
+    });
+    count_within(
+        &f.data,
+        &f.projects.join("p"),
+        at("10:05:00"),
+        Duration::from_secs(5),
+    );
+    release.join().unwrap();
+    assert_eq!(gaps(&f), 0);
 }

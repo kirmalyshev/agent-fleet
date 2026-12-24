@@ -33,6 +33,10 @@ const EVERY: chrono::Duration = chrono::Duration::hours(1);
 const SETTLE: chrono::Duration = chrono::Duration::minutes(2);
 /// How long a delete waits for the count of the folder it takes.
 const BEFORE_DELETE: Duration = Duration::from_secs(20);
+/// How long one wait for a locked ledger lasts: in a pass, and before a delete, which has its
+/// own limit for the whole folder.
+const BUSY: Duration = Duration::from_secs(10);
+const BUSY_BEFORE_DELETE: Duration = Duration::from_secs(1);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, offset INTEGER NOT NULL);
@@ -52,6 +56,7 @@ CREATE TABLE IF NOT EXISTS trees (
     event TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL, folder TEXT,
     since INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS trees_folder ON trees (folder, since);
+CREATE TABLE IF NOT EXISTS renames (event TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS folders (session TEXT PRIMARY KEY, folder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kinds (agent TEXT PRIMARY KEY, kind TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dirty (agent TEXT, task TEXT, day TEXT, PRIMARY KEY (agent, task, day));
@@ -81,6 +86,19 @@ struct Transcript {
     session: String,
     /// The name of its directory under `projects`.
     folder: String,
+}
+
+/// Why a transcript was not read. Only the file's own fault leaves a gap; a ledger that is
+/// busy or broken is tried again.
+enum Unread {
+    File(std::io::Error),
+    Ledger(anyhow::Error),
+}
+
+impl From<rusqlite::Error> for Unread {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Ledger(e.into())
+    }
 }
 
 /// A model or effort name as it may leave the machine: short and plain, never prose.
@@ -138,8 +156,12 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn open(data_dir: &Path) -> Result<Self> {
+        Self::open_waiting(data_dir, BUSY)
+    }
+
+    fn open_waiting(data_dir: &Path, busy: Duration) -> Result<Self> {
         let db = Connection::open(data_dir.join("tokens.db"))?;
-        db.busy_timeout(Duration::from_secs(10))?;
+        db.busy_timeout(busy)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self { db })
     }
@@ -190,6 +212,13 @@ impl Ledger {
             self.set_meta("cursor", &last.id)?;
             tx.commit()?;
         }
+    }
+
+    /// Whether the rename `event` is not applied yet. A log taken from the start again holds
+    /// renames already applied, and a name one of them freed may be a new agent's by now.
+    fn first_time(&self, event: &str) -> Result<bool> {
+        let q = "INSERT OR IGNORE INTO renames VALUES (?1)";
+        Ok(self.db.execute(q, [event])? == 1)
     }
 
     fn follow_one(&self, e: &Event, own: &str) -> Result<()> {
@@ -278,12 +307,16 @@ impl Ledger {
                 }
             }
             Known::AgentRenamed(r) => {
-                if let Some(from) = &r.from {
+                if let Some(from) = &r.from
+                    && self.first_time(&e.id)?
+                {
                     rename("agent", from, &r.agent)?;
                 }
             }
             Known::TaskRenamed(r) => {
-                if let (Some(from), Some(to)) = (&e.task, &r.to) {
+                if let (Some(from), Some(to)) = (&e.task, &r.to)
+                    && self.first_time(&e.id)?
+                {
                     rename("task", from, to)?;
                 }
             }
@@ -328,10 +361,13 @@ impl Ledger {
                         return Ok(false);
                     }
                 }
-                Err(e) => {
-                    eprintln!("agent-fleet host: tokens: a transcript was not read: {e:#}");
-                    self.unread(&t, now)?;
+                // Gone since the listing: the count before its delete took it.
+                Err(Unread::File(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(Unread::File(e)) => {
+                    eprintln!("agent-fleet host: tokens: a transcript was not read: {e}");
+                    self.unread(&[&t], now)?;
                 }
+                Err(Unread::Ledger(e)) => return Err(e),
             }
         }
         Ok(true)
@@ -354,14 +390,14 @@ impl Ledger {
         now: DateTime<Utc>,
         budget: u64,
         deadline: Option<Instant>,
-    ) -> Result<(u64, bool)> {
-        let mut at = self.offset(&t.path)?;
-        let mut file = std::fs::File::open(&t.path)?;
+    ) -> Result<(u64, bool), Unread> {
+        let mut at = self.offset(&t.path).map_err(Unread::Ledger)?;
+        let mut file = std::fs::File::open(&t.path).map_err(Unread::File)?;
         // Shorter than what was read: rewritten. The answer ids keep it from counting twice.
-        if file.metadata()?.len() < at {
+        if file.metadata().map_err(Unread::File)?.len() < at {
             at = 0;
         }
-        file.seek(SeekFrom::Start(at))?;
+        file.seek(SeekFrom::Start(at)).map_err(Unread::File)?;
         let mut lines = BufReader::new(file);
         let oldest = now - chrono::Duration::days(KEEP_DAYS);
         let tx = self.db.unchecked_transaction()?;
@@ -372,14 +408,15 @@ impl Ledger {
         let (mut read, mut line, mut whole) = (0u64, Vec::new(), true);
         loop {
             line.clear();
-            let n = lines.read_until(b'\n', &mut line)?;
+            let n = lines.read_until(b'\n', &mut line).map_err(Unread::File)?;
             if n == 0 || line.last() != Some(&b'\n') {
                 break;
             }
             read += n as u64;
-            self.answer(&line, &t.session, oldest)?;
+            self.answer(&line, &t.session, oldest)
+                .map_err(Unread::Ledger)?;
             if read >= budget || deadline.is_some_and(|d| Instant::now() >= d) {
-                whole = lines.fill_buf()?.is_empty();
+                whole = lines.fill_buf().map_err(Unread::File)?.is_empty();
                 break;
             }
         }
@@ -440,38 +477,57 @@ impl Ledger {
         Ok(())
     }
 
-    /// Something of `t`'s session could not be read today: its total is partial.
-    fn unread(&self, t: &Transcript, now: DateTime<Utc>) -> Result<()> {
-        let session = &t.session;
-        self.db.execute(
-            "INSERT OR IGNORE INTO folders VALUES (?1, ?2)",
-            [session, &t.folder],
-        )?;
-        self.db.execute(
-            "INSERT OR IGNORE INTO answers (id, session, at, gap) VALUES (?1, ?2, ?3, 'unread')",
-            params![
-                format!("unread:{session}:{}", now.date_naive()),
-                session,
-                now.timestamp_millis()
-            ],
-        )?;
+    /// Something of these transcripts' sessions could not be read today: their totals are
+    /// partial. One mark a session, all in one write.
+    fn unread(&self, files: &[&Transcript], now: DateTime<Utc>) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for t in files {
+            self.db.execute(
+                "INSERT OR IGNORE INTO folders VALUES (?1, ?2)",
+                [&t.session, &t.folder],
+            )?;
+            self.db.execute(
+                "INSERT OR IGNORE INTO answers (id, session, at, gap) VALUES (?1, ?2, ?3, 'unread')",
+                params![
+                    format!("unread:{}:{}", t.session, now.date_naive()),
+                    t.session,
+                    now.timestamp_millis()
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Counts the transcripts of a projects folder that is about to be removed, within
-    /// `limit`. What was not read is marked unread; nothing here stops the removal.
-    pub fn before_delete(&mut self, folder: &Path, now: DateTime<Utc>, limit: Duration) {
-        let deadline = Instant::now() + limit;
-        let mut found = Vec::new();
-        in_folder(folder, &mut found);
-        for t in found {
-            let whole = Instant::now() < deadline
-                && self
-                    .read_file(&t, now, u64::MAX, Some(deadline))
-                    .is_ok_and(|(_, whole)| whole);
-            if !whole && let Err(e) = self.unread(&t, now) {
-                eprintln!("agent-fleet: tokens: {e:#}");
+    /// Counts the transcripts of a projects folder that is about to be removed, until
+    /// `deadline` for the whole of it. What was not counted by then is marked unread; nothing
+    /// here stops the removal.
+    fn before_delete(&mut self, files: &[Transcript], now: DateTime<Utc>, deadline: Instant) {
+        let mut missed = Vec::new();
+        for t in files {
+            loop {
+                if Instant::now() >= deadline {
+                    missed.push(t);
+                    break;
+                }
+                match self.read_file(t, now, u64::MAX, Some(deadline)) {
+                    Ok((_, true)) => break,
+                    Ok((_, false)) => missed.push(t),
+                    Err(Unread::File(e)) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(Unread::File(_)) => missed.push(t),
+                    // Busy: the file is still there to read a moment later.
+                    Err(Unread::Ledger(_)) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                }
+                break;
             }
+        }
+        if !missed.is_empty()
+            && let Err(e) = self.unread(&missed, now)
+        {
+            eprintln!("agent-fleet: tokens: a delete's uncounted transcripts: {e:#}");
         }
     }
 
@@ -708,11 +764,26 @@ impl Ledger {
     }
 }
 
-/// `before_delete` with the ledger of `data_dir`: what a removal of a claude folder calls.
+/// Counts a claude folder into the ledger of `data_dir` before it is removed: what a removal
+/// calls. Takes `BEFORE_DELETE` at most, give or take one wait for a locked ledger.
 pub fn count_before_delete(data_dir: &Path, folder: &Path) {
-    match Ledger::open(data_dir) {
-        Ok(mut l) => l.before_delete(folder, Utc::now(), BEFORE_DELETE),
-        Err(e) => eprintln!("agent-fleet: tokens: not counted before the delete: {e:#}"),
+    count_within(data_dir, folder, Utc::now(), BEFORE_DELETE)
+}
+
+fn count_within(data_dir: &Path, folder: &Path, now: DateTime<Utc>, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    let mut files = Vec::new();
+    in_folder(folder, &mut files);
+    let busy = BUSY_BEFORE_DELETE.min(limit.max(Duration::from_millis(10)));
+    loop {
+        match Ledger::open_waiting(data_dir, busy) {
+            Ok(mut l) => return l.before_delete(&files, now, deadline),
+            Err(e) if Instant::now() >= deadline => {
+                eprintln!("agent-fleet: tokens: not counted before the delete: {e:#}");
+                return;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
 }
 
