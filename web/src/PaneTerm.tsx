@@ -1,7 +1,7 @@
 // One pane as a terminal: xterm.js over the hub's WebSocket (#1397).
 import '@xterm/xterm/css/xterm.css';
 import {Terminal} from '@xterm/xterm';
-import {useEffect, useRef, useState} from 'react';
+import {useEffect, useRef, useState, type ReactNode} from 'react';
 import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp} from 'lucide-react';
 import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
@@ -52,7 +52,7 @@ function History({text, cols, rows, fontSize, mode}: {text: string; cols: number
   return <div ref={host} />;
 }
 
-export function PaneTerm({agent, token}: {agent: string; token: string}) {
+export function PaneTerm({agent, token, below}: {agent: string; token: string; /** Between the terminal and a phone's keys. */ below?: ReactNode}) {
   const box = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input) => void>(() => {});
@@ -188,6 +188,7 @@ export function PaneTerm({agent, token}: {agent: string; token: string}) {
         <div ref={host} data-pane={agent} style={{display: history === null ? 'block' : 'none'}} />
         {history !== null && <History text={history} {...size} mode={mode} />}
       </div>
+      {below}
       {isTouch && history === null && (
         // No press takes the focus from the terminal, so the on-screen keyboard stays open.
         <HStack gap={1} wrap="wrap" onMouseDown={event => event.preventDefault()}>

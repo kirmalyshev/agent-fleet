@@ -70,7 +70,7 @@ export function marker(): Mark {
       // A card's own Enter goes to its field, and its buttons answer or take back.
       if (!item.matches(ITEMS) || item.matches('[data-card]')) return false;
       // Only what shows more: no other button, so nothing here answers, stops or deletes.
-      const way = item.querySelector<HTMLElement>('a[href], [aria-expanded]');
+      const way = item.matches('a[href]') ? item : item.querySelector<HTMLElement>('a[href], [aria-expanded]');
       way?.click();
       return !!way;
     },
