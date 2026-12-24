@@ -45,6 +45,22 @@ jobs:
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
 
+  # What a Mac compiles, checked without one (#1751). Not required; a red one stops the merge queue.
+  # On main too, only so that its cache is saved there: without one the job is the slowest (95 s
+  # against 40).
+  clippy-mac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: ./.github/actions/rust-cache
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clippy for the Mac target
+      timeout-minutes: 7
+      run: scripts/clippy-mac.sh
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
