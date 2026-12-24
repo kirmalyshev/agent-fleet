@@ -675,17 +675,17 @@ impl Hub {
             let mut events: Vec<event::Event> = self
                 .state
                 .asks
-                .values()
-                .filter_map(|a| match a {
-                    AskState::Passed(p) if p.card == *card => Some(&p.ask),
+                .iter()
+                .filter_map(|(id, a)| match a {
+                    AskState::Passed(p) if p.card == *card => Some((id, &p.ask)),
                     _ => None,
                 })
-                .map(|q| {
+                .map(|(id, q)| {
                     let text = format!(
                         "the operator answered your question \"{}\" in chat, as {by} reports it: {answer}",
                         q.question
                     );
-                    let mut tell = board_event(q, now, answer_tell(&q.by, card, "ANSWER", text));
+                    let mut tell = board_event(q, now, answer_tell(&q.by, id, "ANSWER", text));
                     tell.actor = actor.clone();
                     checked(tell)
                 })
