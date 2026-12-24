@@ -2520,17 +2520,26 @@ mod tests {
                     |e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "STALLED"),
                 )
             };
-        let pass = async || {
-            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        // Each step waits until the loop has seen the screen as it then was: a slow answer to a
+        // fixed sleep left the readable screen unseen, and the held time rightly ran on (#1675).
+        let held = |n| host.stats().herdr_errors == n;
+        let next_pass = async || {
+            tokio::time::sleep(RETRY_AFTER).await;
             host.wake.notify_one();
-            tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        // The first pass holds it; the screen is readable for the next one.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        host.wake.notify_one();
+        assert!(until(|| held(1)).await, "held by the first dialog");
         *fake.unreadable.lock().unwrap() = false;
-        pass().await;
+        next_pass().await;
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "typed, so the screen was read clear"
+        );
         *fake.unreadable.lock().unwrap() = true;
-        pass().await;
+        next_pass().await;
+        assert!(until(|| held(2)).await, "held by the second dialog");
+        // The pass that counted the second hold sends its alert, if any, right after.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!alerted(), "held only since the second dialog");
     }
 
