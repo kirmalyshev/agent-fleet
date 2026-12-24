@@ -7050,6 +7050,14 @@
                 "null"
               ]
             },
+            "first": {
+              "description": "When the oldest record this one replaced was written; absent on a path reported once.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "host": {
               "type": "string"
             },

@@ -11,7 +11,7 @@ import {age} from '../board.ts';
 import {matches} from '../findings.ts';
 import {plural, type Fleet} from '../fleet.ts';
 import {size} from '../freed.ts';
-import {byReason, HELD, keptItems, total, type Item, type Kept, type Reason} from '../kept.ts';
+import {atCap, byReason, HELD, keptItems, total, type Item, type Kept, type Reason} from '../kept.ts';
 import {Path} from './marks.tsx';
 import {Dim} from './Sheet.tsx';
 
@@ -136,7 +136,7 @@ export function KeptList({kept, fleet, filter}: {kept: Kept[]; fleet: Fleet; fil
       <VStack gap={0.5}>
         <Heading level={2}>Not removed</Heading>
         <Dim>{`What cleanup left on the disks: ${plural(items.length, 'path')}.`}</Dim>
-        {kept.length >= HELD && <Dim>{`The hub holds the newest ${HELD} records, so this list may be short of some.`}</Dim>}
+        {atCap(kept) && <Dim>{`The hub holds ${HELD} paths a host and one is at that, so this list may be short of some.`}</Dim>}
       </VStack>
       <List title="Only you can decide" note="Work that may exist nowhere else, and no agent is on it." items={yours}>
         <Rows items={yours} page={FIRST}>{item => <Yours item={item} now={now} />}</Rows>

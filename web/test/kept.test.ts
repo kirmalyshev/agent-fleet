@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Fleet} from '../src/fleet.ts';
-import {byReason, keptItems, total, type Kept} from '../src/kept.ts';
+import {atCap, byReason, keptItems, total, type Kept} from '../src/kept.ts';
 import {keptRecords} from './keptFixture.ts';
 
 const NOW = Date.parse('2026-01-10T12:00:00Z');
@@ -49,4 +49,12 @@ test('what GitHub or a slow check did not answer is not the operator’s to deci
     const [item] = keptItems([record('/w', reason)], fleet, NOW);
     assert.deepEqual([item.where, item.why, item.look], ['left', why, undefined], reason);
   }
+});
+
+test('kept since is the first time the hub remembers, and the cap is a host’s own', () => {
+  const [item] = keptItems([{...record('/w', 'agent_up'), first: '2026-01-01T00:00:00Z'}], fleet, NOW);
+  assert.equal(item.since, '2026-01-01T00:00:00Z');
+  const of = (host: string, n: number) => Array.from({length: n}, (_, i) => ({...record(`/${i}`, 'agent_up'), host}));
+  assert.equal(atCap([...of('a', 499), ...of('b', 499)]), false);
+  assert.equal(atCap(of('a', 500)), true);
 });

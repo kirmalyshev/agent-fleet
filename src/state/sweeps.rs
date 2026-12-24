@@ -1,15 +1,23 @@
-//! What disk sweeps kept, as the reducer holds it: one record per `sweep.kept` event, newest
-//! `SWEEP_KEPT_CAP` of them.
+//! What disk sweeps kept, as the reducer holds it: the newest record of each host and path, for
+//! `SWEEP_KEPT_HOURS` and `SWEEP_KEPT_CAP` paths a host.
 
 use super::*;
 
-/// How many kept items the state holds; older ones fall off the front. The log keeps all.
+/// How many kept paths the state holds for one host; the longest unreported fall off first. A
+/// host's cap is its own, so a busy host pushes out no other's. The log keeps all.
 pub const SWEEP_KEPT_CAP: usize = 500;
+
+/// A path its host has not reported for this long is dropped, at that host's next report. The
+/// board shows a path for as long (`web/src/kept.ts`).
+pub const SWEEP_KEPT_HOURS: i64 = 48;
 
 /// One item a host's sweep kept.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeptItem {
     pub at: DateTime<Utc>,
+    /// When the oldest record this one replaced was written; absent on a path reported once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<DateTime<Utc>>,
     pub host: String,
     pub path: String,
     pub reason: String,
@@ -29,16 +37,36 @@ impl State {
                 if e.actor.kind != crate::event::ActorKind::Host
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::SweepKept(d) => {
+                // Age is counted by the reporting host's own records and clock only.
+                let stale = e.ts - chrono::Duration::hours(SWEEP_KEPT_HOURS);
+                let mut first: Option<DateTime<Utc>> = None;
+                self.sweep_kept.retain(|k| {
+                    if k.host != d.host {
+                        return true;
+                    }
+                    let same = k.path == d.path;
+                    if same && k.at >= stale {
+                        let since = k.first.unwrap_or(k.at);
+                        first = Some(first.map_or(since, |f| f.min(since)));
+                    }
+                    !same && k.at >= stale
+                });
                 self.sweep_kept.push(KeptItem {
                     at: e.ts,
+                    first,
                     host: d.host.clone(),
                     path: d.path.clone(),
                     reason: d.reason.clone(),
                     bytes: d.bytes,
                     regenerable: d.regenerable,
                 });
-                let over = self.sweep_kept.len().saturating_sub(SWEEP_KEPT_CAP);
-                self.sweep_kept.drain(..over);
+                let held = self.sweep_kept.iter().filter(|k| k.host == d.host);
+                let mut over = held.count().saturating_sub(SWEEP_KEPT_CAP);
+                self.sweep_kept.retain(|k| {
+                    let drop = over > 0 && k.host == d.host;
+                    over -= usize::from(drop);
+                    !drop
+                });
             }
             _ => {}
         }
@@ -85,6 +113,50 @@ mod tests {
         }
         assert_eq!(s.sweep_kept.len(), SWEEP_KEPT_CAP);
         assert_eq!(s.sweep_kept[0].path, "/t3");
+    }
+
+    fn at(path: &str, host: &str, hours: i64) -> Event {
+        let mut e = kept(&format!("host:{host}"), host, path);
+        e.ts = DateTime::UNIX_EPOCH + chrono::Duration::hours(hours);
+        e
+    }
+
+    #[test]
+    fn a_path_is_one_record_that_remembers_when_it_was_first_kept() {
+        let mut s = State::default();
+        for hours in [0, 25, 50] {
+            s.apply(&at("/a", "h", hours));
+        }
+        s.apply(&at("/a", "other", 50));
+        assert_eq!(s.sweep_kept.len(), 2);
+        let hours = |h| DateTime::UNIX_EPOCH + chrono::Duration::hours(h);
+        assert_eq!(s.sweep_kept[0].first, Some(hours(0)));
+        assert_eq!(s.sweep_kept[0].at, hours(50));
+        assert_eq!(s.sweep_kept[1].first, None);
+        // Reported again only after the path was gone from the list: the count starts over.
+        s.apply(&at("/a", "h", 99));
+        assert_eq!(s.sweep_kept.last().unwrap().first, None);
+    }
+
+    #[test]
+    fn a_hosts_report_drops_its_own_stale_paths_and_its_own_overflow_only() {
+        let mut s = State::default();
+        s.apply(&at("/quiet", "quiet", 0));
+        s.apply(&at("/old", "busy", 0));
+        s.apply(&at("/new", "busy", 49));
+        let paths = |s: &State| {
+            s.sweep_kept
+                .iter()
+                .map(|k| k.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&s), ["/quiet", "/new"]);
+        for i in 0..SWEEP_KEPT_CAP {
+            s.apply(&at(&format!("/t{i}"), "busy", 50));
+        }
+        assert_eq!(s.sweep_kept.len(), SWEEP_KEPT_CAP + 1);
+        assert_eq!(s.sweep_kept[0].path, "/quiet");
+        assert_eq!(s.sweep_kept[1].path, "/t0");
     }
 
     #[test]

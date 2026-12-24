@@ -2,7 +2,7 @@
 // operator can decide, the fleet removes it by itself later, and the fleet does not touch it.
 import type {Fleet} from './fleet.ts';
 
-export type Kept = {at: string; host: string; path: string; reason: string; bytes?: number | null};
+export type Kept = {at: string; first?: string | null; host: string; path: string; reason: string; bytes?: number | null};
 
 export type Where = 'yours' | 'later' | 'left';
 export type Item = {
@@ -23,8 +23,14 @@ export type Reason = {why: string; waits: string; items: Item[]; bytes: number; 
 
 /** A kept item is written again every day it is still kept; an older record is of one that went. */
 const FRESH_MS = 48 * 3_600_000;
-/** The hub holds this many records (`SWEEP_KEPT_CAP`): at it, the oldest have fallen off. */
+/** The hub holds this many paths a host (`SWEEP_KEPT_CAP`): at it, some have fallen off. */
 export const HELD = 500;
+
+export function atCap(kept: Kept[]): boolean {
+  const held = new Map<string, number>();
+  for (const {host} of kept) held.set(host, (held.get(host) ?? 0) + 1);
+  return [...held.values()].some(n => n >= HELD);
+}
 
 const LOG = 'log --oneline --branches --not --remotes';
 type Rule = [RegExp, Where, string, string, string?];
@@ -78,9 +84,10 @@ export function keptItems(kept: Kept[], fleet: Fleet, now = Date.now()): Item[] 
   for (const record of kept) {
     const key = `${record.host}:${record.path}`;
     const seen = latest.get(key);
+    const from = record.first ?? record.at;
     latest.set(key, {
       last: !seen || Date.parse(record.at) >= Date.parse(seen.last.at) ? record : seen.last,
-      since: !seen || Date.parse(record.at) < Date.parse(seen.since) ? record.at : seen.since,
+      since: !seen || Date.parse(from) < Date.parse(seen.since) ? from : seen.since,
     });
   }
   return [...latest]
