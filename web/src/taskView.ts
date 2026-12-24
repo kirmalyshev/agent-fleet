@@ -38,3 +38,12 @@ export function viewAddress(view: TaskView): string {
   const query = params.toString();
   return query ? `tasks/${query}` : 'tasks';
 }
+
+/** The last view looked at, for as long as the page lives: what the menu's Tasks link leads back to. */
+let kept = 'tasks';
+
+/** The text filter is left out: it is every tab's, and stays on its own. */
+export const keepView = (query: string | null) => void (kept = viewAddress({...readView(query), q: ''}));
+
+/** Where a link to a tab leads, without the `#`. */
+export const tabAddress = (tab: string) => (tab === 'tasks' ? kept : tab);

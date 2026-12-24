@@ -27,14 +27,14 @@ test('a held list keeps its order, and a newcomer goes last', () => {
 
 test('unread is a change since it was last shown', () => {
   const idle = fill([], [coordinator, seat('a')]);
-  const first = note({}, idle, [], 'coordinator', 1000);
+  const first = note({}, idle, [], ['coordinator'], 1000);
   assert.deepEqual(first['agent:studio/acme/a'], {sig: 'a idle ', at: null, isSeen: true});
   const done = fill(idle, [coordinator, seat('a', {state: 'done'})]);
-  const changed = note(first, done, [], 'coordinator', 2000);
+  const changed = note(first, done, [], ['coordinator'], 2000);
   assert.deepEqual(changed['agent:studio/acme/a'], {sig: 'a done ', at: 2000, isSeen: false});
-  assert.equal(note(changed, done, [], 'coordinator', 3000)['agent:studio/acme/a'].at, 2000);
-  assert.equal(note(changed, done, [], 'agent:studio/acme/a', 3000)['agent:studio/acme/a'].isSeen, true);
-  assert.equal(note(first, idle, [ask('a')], 'coordinator', 4000)['agent:studio/acme/a'].isSeen, false);
+  assert.equal(note(changed, done, [], ['coordinator'], 3000)['agent:studio/acme/a'].at, 2000);
+  assert.equal(note(changed, done, [], ['agent:studio/acme/a'], 3000)['agent:studio/acme/a'].isSeen, true);
+  assert.equal(note(first, idle, [ask('a')], ['coordinator'], 4000)['agent:studio/acme/a'].isSeen, false);
 });
 
 test('the next one that waits, going round', () => {
@@ -51,14 +51,16 @@ test('the board takes its own chords and no other', () => {
   assert.deepEqual(talkKey(press('KeyJ', {altKey: true}), false), {do: 'next'});
   assert.deepEqual(talkKey(press('KeyK', {metaKey: true}), true), {do: 'menu'});
   assert.deepEqual(talkKey(press('KeyK', {ctrlKey: true}), false), {do: 'menu'});
+  assert.deepEqual(talkKey(press('KeyD', {altKey: true}), true), {do: 'split', isStacked: false});
+  assert.deepEqual(talkKey(press('KeyD', {altKey: true, shiftKey: true}), false), {do: 'split', isStacked: true});
   // Ctrl+K on a Mac is the program's, as are Alt+B, AltGr and every bare key.
-  for (const other of [press('KeyK', {ctrlKey: true}), press('KeyB', {altKey: true}), press('Digit2', {altKey: true, ctrlKey: true}), press('KeyJ', {})]) assert.equal(talkKey(other, true), null);
+  for (const other of [press('KeyK', {ctrlKey: true}), press('KeyB', {altKey: true}), press('Digit2', {altKey: true, ctrlKey: true}), press('KeyJ', {}), press('KeyW', {altKey: true, shiftKey: true})]) assert.equal(talkKey(other, true), null);
 });
 
 test('every chord of Talk in the table of keys is one Talk takes', () => {
-  const code = (name: string) => (/^[0-9]$/.test(name) ? `Digit${name}` : /^[a-z]$/.test(name) ? `Key${name.toUpperCase()}` : name === '/' ? 'Slash' : 'Backquote');
+  const code = (name: string) => (/^[0-9]$/.test(name) ? `Digit${name}` : /^[a-z]$/.test(name) ? `Key${name.toUpperCase()}` : ({'/': 'Slash', '[': 'BracketLeft', ']': 'BracketRight', backquote: 'Backquote'})[name]!);
   for (const {press: [chord]} of KEYS.filter(k => k.place === 'talk')) {
-    const [modifier, name] = chord.split('+');
-    assert.ok(talkKey({code: code(name), altKey: modifier === 'alt', ctrlKey: false, metaKey: false, shiftKey: false}, false), chord);
+    const parts = chord.split('+');
+    assert.ok(talkKey({code: code(parts.at(-1)!), altKey: parts[0] === 'alt', ctrlKey: false, metaKey: false, shiftKey: parts.includes('shift')}, false), chord);
   }
 });

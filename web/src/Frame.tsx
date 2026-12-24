@@ -58,6 +58,7 @@ import {InboxTab} from './tabs/Inbox.tsx';
 import {KanbanTab} from './tabs/Kanban.tsx';
 import {PanesTab} from './tabs/Panes.tsx';
 import type {TabProps} from './tabs/tab.ts';
+import {tabAddress} from './taskView.ts';
 import {Tasks} from './tabs/Tasks.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 
@@ -320,7 +321,7 @@ export function Frame({
                   <SideNavItem
                     label={VIEWS[id].label}
                     icon={VIEWS[id].icon}
-                    href={`#${id}`}
+                    href={`#${tabAddress(id)}`}
                     isSelected={id === tab}
                     endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'warning' : 'neutral'} />}
                   />

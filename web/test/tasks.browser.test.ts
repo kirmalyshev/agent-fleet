@@ -115,7 +115,8 @@ test('a link opens filtered and ordered, and a text filter typed elsewhere joins
     await tab.getByRole('textbox', {name: 'Filter'}).fill('bet');
     await tab.getByRole('link', {name: /^Tasks\b/}).click();
     await reads(tab, 'beta');
-    await addressed(tab, '#tasks/q=bet');
+    // The menu leads back to the view, with the filter typed meanwhile.
+    await addressed(tab, '#tasks/state=working&state=submitted&q=bet&sort=title');
   });
 });
 
