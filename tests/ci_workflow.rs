@@ -394,8 +394,14 @@ fn build_passes_only_when_every_part_succeeded() {
 #[test]
 #[ignore] // TEMPORARY
 fn only_a_push_to_main_saves_the_rust_cache() {
-    let (top, _) = workflow().split_once("\njobs:\n").map(|(t, j)| (t.to_string(), j.len())).unwrap();
-    assert!(top.contains("  CARGO_INCREMENTAL: \"1\"\n"), "the cache keeps them for nothing");
+    let (top, _) = workflow()
+        .split_once("\njobs:\n")
+        .map(|(t, j)| (t.to_string(), j.len()))
+        .unwrap();
+    assert!(
+        top.contains("  CARGO_INCREMENTAL: \"1\"\n"),
+        "the cache keeps them for nothing"
+    );
     let action = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
     )
