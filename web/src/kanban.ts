@@ -99,11 +99,11 @@ export function column(cards: KCard[], col: Column): KCard[] {
   return col === 'done' ? sorted.reverse() : sorted;
 }
 
-export function matching(cards: KCard[], s: Fleet, filter: string): KCard[] {
+export function matching(cards: KCard[], s: Fleet, filter: string, under: Record<string, string> = {}): KCard[] {
   const wanted = filter.trim().toLowerCase();
   if (!wanted) return cards;
   return cards.filter(c =>
-    [c.id, c.task?.title, c.who, c.reason, c.ask?.question, c.spawn?.request.target, c.spawn?.request.host, c.who ? s.agents[c.who]?.host : undefined]
+    [c.id, c.task?.title, c.who, c.who ? under[c.who] : undefined, c.task?.lead, c.reason, c.ask?.question, c.spawn?.request.target, c.spawn?.request.host, c.who ? s.agents[c.who]?.host : undefined]
       .join(' ')
       .toLowerCase()
       .includes(wanted),

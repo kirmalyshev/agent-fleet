@@ -35,3 +35,25 @@ for (const width of [1440, 390])
       await member.waitFor();
       assert.deepEqual(await overflow(tab), []);
     }));
+
+const cards = {
+  ...board,
+  state: {...board.state, tasks: {'task:acme/shop#7': {title: 'The pay button is cut off', since: new Date().toISOString(), phase: {kind: 'owned', sub: 'working', owner: A('pay-button')}}}},
+};
+const kanban = fakeHub(path => (path === '/board' ? cards : undefined));
+
+for (const width of [1440, 390])
+  test(`a Kanban card names the lead; the agent is in its details, which a filter for it opens (${width})`, () =>
+    kanban.open('#tab=kanban&token=good', {viewport: {width, height: 900}}, async tab => {
+      const card = tab.locator('[data-row]', {hasText: 'acme/shop#7'});
+      await card.getByText('checkout-lead').waitFor();
+      const agent = card.getByText('agent pay-button');
+      assert.equal(await agent.isVisible(), false);
+      await tab.getByRole('textbox', {name: 'Filter'}).fill('pay-button');
+      await agent.waitFor();
+      await tab.getByRole('textbox', {name: 'Filter'}).fill('');
+      await agent.waitFor({state: 'hidden'});
+      await card.getByText('Details').click();
+      await agent.waitFor();
+      assert.deepEqual(await overflow(tab), []);
+    }));
