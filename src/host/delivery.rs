@@ -1227,8 +1227,8 @@ pub fn doorbell(
 mod tests {
     use super::*;
     use crate::host::tests::{
-        DIALOG, FakeHerdr, agent_info, break_writes, coordinator_role, devin_screen, fake_host,
-        host_on_fake, host_on_fake_msg, host_on_fake_prog, host_with_delivered,
+        DIALOG, FakeHerdr, agent_info, break_writes, caught_up, coordinator_role, devin_screen,
+        fake_host, host_on_fake, host_on_fake_msg, host_on_fake_prog, host_with_delivered,
         host_with_delivered_kind, observed, tell, types, until,
     };
 
@@ -2422,6 +2422,9 @@ mod tests {
     async fn an_idle_agent_whose_screen_cannot_be_read_is_not_rung() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        // The watcher reads an idle agent's screen too: only the ring's read counts below.
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
+        fake.reads.lock().unwrap().clear();
         *fake.unreadable.lock().unwrap() = true;
         host.replica
             .lock()
@@ -2501,6 +2504,9 @@ mod tests {
     async fn a_cleared_dialog_resets_the_held_time() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        // The watcher reads an idle agent's screen too, and under load only now: its failed read
+        // came within the same moment as the ring's, and was counted with it (#1675).
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
         *fake.unreadable.lock().unwrap() = true;
         // A readable screen then types nothing that lands, so the ring stays to be rung.
         *fake.refuse.lock().unwrap() = true;
@@ -2533,22 +2539,30 @@ mod tests {
             };
         // Each step waits until the loop has seen the screen as it then was: a slow answer to a
         // fixed sleep left the readable screen unseen, and the held time rightly ran on (#1675).
-        let held = |n| host.stats().herdr_errors == n;
+        let errors = || host.stats().herdr_errors;
         let next_pass = async || {
             tokio::time::sleep(RETRY_AFTER).await;
             host.wake.notify_one();
         };
+        let before = errors();
         host.wake.notify_one();
-        assert!(until(|| held(1)).await, "held by the first dialog");
+        assert!(
+            until(|| errors() > before).await,
+            "held by the first dialog"
+        );
         *fake.unreadable.lock().unwrap() = false;
         next_pass().await;
         assert!(
             until(|| !fake.prompts.lock().unwrap().is_empty()).await,
             "typed, so the screen was read clear"
         );
+        let before = errors();
         *fake.unreadable.lock().unwrap() = true;
         next_pass().await;
-        assert!(until(|| held(2)).await, "held by the second dialog");
+        assert!(
+            until(|| errors() > before).await,
+            "held by the second dialog"
+        );
         // The pass that counted the second hold sends its alert, if any, right after.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!alerted(), "held only since the second dialog");
