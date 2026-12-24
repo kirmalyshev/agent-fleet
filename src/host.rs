@@ -1175,7 +1175,7 @@ impl Host {
         let mut vanished = HashSet::new();
         loop {
             tokio::select! {
-                _ = vt.tick() => self.tell_vanished(&mut vanished).await,
+                _ = vt.tick() => self.watch_trees(&mut vanished).await,
                 _ = tick.tick() => {
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
@@ -1193,8 +1193,8 @@ impl Host {
         }
     }
 
-    /// A gone agent's git lock off the trees here (`treelock::release`, #1544).
-    async fn release_locks(
+    /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
+    async fn lock_trees(
         &self,
         view: &Arc<View>,
         repos: &[String],
@@ -1216,7 +1216,7 @@ impl Host {
         }
         let (view, repos) = (view.clone(), repos.to_vec());
         let done = tokio::task::spawn_blocking(move || {
-            crate::treelock::release(&view.state, &host, &repos, &trees, Utc::now())
+            crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
         });
         if let Err(e) = done.await {
             eprintln!("agent-fleet host: worktree locks: {e}");
@@ -1224,6 +1224,19 @@ impl Host {
     }
 
     /// Between scans: the lock on a new agent's tree, and the trees that vanished (#1544).
+    async fn watch_trees(&self, told: &mut HashSet<String>) {
+        if let Ok(view) = self.view() {
+            let host = self.cfg.host.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                crate::treelock::take_new(&view.state, &host, Utc::now())
+            });
+            if let Err(e) = done.await {
+                eprintln!("agent-fleet host: worktree locks: {e}");
+            }
+        }
+        self.tell_vanished(told).await;
+    }
+
     /// A tree of an agent that is up here, gone from disk and not by a retire: its lead is told
     /// once, and `worktree.gone` written, which takes the tree out of the next round (#1544).
     async fn tell_vanished(&self, told: &mut HashSet<String>) {
@@ -1333,7 +1346,7 @@ impl Host {
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
             self.dead_trees(state, known, mine, &all, &herdr, &unanswered);
-        self.release_locks(&view, &repo_list, &all, &owners).await;
+        self.lock_trees(&view, &repo_list, &all, &owners).await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
