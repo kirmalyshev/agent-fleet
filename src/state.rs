@@ -398,11 +398,13 @@ pub const NO_START: &str = "no agent can start here: ";
 /// words are only shown; a host of another version words them otherwise, and gets a sentence
 /// naming `session` instead. No entry, or no stats, says nothing.
 fn mux_down(d: &crate::event::HostHealth, session: &str) -> Option<String> {
+    // The newest of them: the list keeps one for each text, the latest last.
     let e = d
         .stats
         .as_ref()?
         .recent
         .iter()
+        .rev()
         .find(|e| e.kind == "herdr" && e.subject == MUX_SUBJECT && e.recovered_at.is_none())?;
     Some(if e.text.starts_with(NO_START) {
         e.text.clone()
@@ -6504,6 +6506,12 @@ mod tests {
         let got = got.unwrap();
         assert!(got.starts_with(NO_START), "{got}");
         assert!(got.contains(&format!("`{session}`")), "{got}");
+        // Two ways it went unreached are two entries: the newest is shown.
+        let newer = format!("{NO_START}a newer reason.");
+        let mut two = entry("herdr", MUX_SUBJECT, &own);
+        let second = entry("herdr", MUX_SUBJECT, &newer)[0].clone();
+        two.as_array_mut().unwrap().push(second);
+        assert_eq!(report(two).0.as_deref(), Some(newer.as_str()));
         let mut recovered = old;
         recovered[0]["recovered_at"] = serde_json::json!(Utc::now());
         for quiet in [

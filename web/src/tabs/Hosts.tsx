@@ -24,12 +24,7 @@ const Largest = ({all}: {all: string}) => (
 );
 
 const COLUMNS: Column<Row>[] = [
-  {key: 'host', header: 'Host', width: 110, phoneWidth: 105, cell: h => (
-    <VStack gap={0.5} hAlign="start">
-      <Words>{h.key}</Words>
-      {h.cannotStart && <Dim>{h.cannotStart}</Dim>}
-    </VStack>
-  )},
+  {key: 'host', header: 'Host', width: 110, phoneWidth: 105, cell: h => <Words>{h.key}</Words>},
   // Five columns do not fit a phone: what the tab is for stands in one, beside the name.
   {key: 'health', header: 'Load, disk, report', width: 240, isPhoneOnly: true, isFirstOnPhone: true, cell: h => (
     <VStack gap={0.5} hAlign="start">
@@ -78,11 +73,14 @@ const COLUMNS: Column<Row>[] = [
 export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
   const fleet = board as Rest;
   const stats = useAsked<Stats>('/stats?since=86400', token, 30_000);
+  const rows = hostRows(fleet, stats, filter);
   return (
     <Page title={title} summary="The machines of the fleet: load, memory, disk and when each last reported." filter={filter} onFilter={onFilter}>
       <VStack gap={4}>
         <Facts facts={hubFacts(stats)} />
-        <Sheet rows={hostRows(fleet, stats, filter)} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
+        {/* A sentence with a command in it: a line of its own, not a narrow column's. */}
+        {rows.filter(h => h.cannotStart).map(h => <Dim key={h.key}>{`${h.key}: ${h.cannotStart}`}</Dim>)}
+        <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
       </VStack>
     </Page>
   );

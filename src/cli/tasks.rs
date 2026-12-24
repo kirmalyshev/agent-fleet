@@ -837,6 +837,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         options,
         recommendation,
         context,
+        run,
+        run_on,
         images,
         lead,
         reference,
@@ -868,6 +870,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     hub::MAX_ASK_QUESTION
                 );
             }
+            let machine = run_on.clone().unwrap_or_else(|| ctx.host_name());
+            let context = with_commands(context.as_deref(), &machine, run)?;
             if let Some(why) = context.as_deref().and_then(wall_of_text) {
                 bail!("{why}");
             }
@@ -918,7 +922,7 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 question: question.clone(),
                 options: options.clone(),
                 recommendation: recommendation.clone(),
-                context: context.clone(),
+                context,
                 cause: None,
             });
             if pictures.is_empty() {
@@ -953,10 +957,62 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// `--context` with a command line for each `--run` under it (#1641). Every command line, one
+/// written by hand too, is checked: the operator copies it and runs what they read.
+fn with_commands(context: Option<&str>, machine: &str, run: &[String]) -> Result<Option<String>> {
+    if machine.is_empty() || machine.contains(|c: char| c == ':' || c.is_whitespace()) {
+        bail!("--run-on takes a machine's name, with no space or colon: {machine:?}");
+    }
+    let mut lines = Vec::new();
+    for command in run {
+        let command = command.trim_matches(' ');
+        // The mark is the card's to write, and never part of what is copied.
+        let command = command.strip_prefix("$ ").unwrap_or(command).trim_start();
+        if command.is_empty() {
+            bail!("--run takes a command");
+        }
+        refuse_hidden(command)?;
+        lines.push(crate::state::command_line(machine, command));
+    }
+    let context = context.map(str::trim_end).filter(|c| !c.is_empty());
+    let all = match (context, lines.is_empty()) {
+        (context, true) => context.map(String::from),
+        (None, false) => Some(lines.join("\n")),
+        (Some(context), false) => Some(format!("{context}\n\n{}", lines.join("\n"))),
+    };
+    for line in all.iter().flat_map(|c| c.lines()) {
+        if let Some((_, command)) = crate::state::parse_command_line(line) {
+            refuse_hidden(command)?;
+            let length = command.chars().count();
+            if length > hub::MAX_ASK_COMMAND {
+                bail!(
+                    "a command is {length} characters, at most {}; nothing was raised. Put it in a script and ask for that",
+                    hub::MAX_ASK_COMMAND
+                );
+            }
+        }
+    }
+    Ok(all)
+}
+
+fn refuse_hidden(command: &str) -> Result<()> {
+    if let Some(c) = command.chars().find(|c| crate::state::is_hidden_char(*c)) {
+        bail!(
+            "a command holds U+{:04X}, which a reader does not see or which reorders the text; nothing was raised. A command is one line: repeat --run for each",
+            u32::from(c)
+        );
+    }
+    Ok(())
+}
+
 /// Why `--context` reads as a wall of text on the card (#1498): a line too long to take in, or
 /// several links run together. `None` for text the board can draw as it stands.
 fn wall_of_text(context: &str) -> Option<String> {
     let why = context.lines().enumerate().find_map(|(at, line)| {
+        // A command has its own limit, and is no list of links.
+        if crate::state::parse_command_line(line).is_some() {
+            return None;
+        }
         let (mut length, mut links) = (0, 0);
         // A link runs to the next space, quote or angle bracket, as the board reads it.
         for piece in line
@@ -1024,6 +1080,54 @@ mod tests {
         assert!(wall_of_text(&format!("{} {long_url}", "x".repeat(280))).is_some());
         let why = wall_of_text("see https://example.com/1 (https://example.com/2)").unwrap();
         assert!(why.contains("line 1 has 2 links"), "{why}");
+    }
+
+    /// #1641: `--run` writes a line per command under the facts, and what would not be copied
+    /// as it reads is refused, however the line was written.
+    #[test]
+    fn ask_run_writes_command_lines_and_refuses_what_a_reader_cannot_see() {
+        let run = |context: Option<&str>, run: &[&str]| {
+            let run: Vec<String> = run.iter().map(|c| c.to_string()).collect();
+            with_commands(context, "laptop", &run)
+        };
+        assert_eq!(run(Some("Facts."), &[]).unwrap().unwrap(), "Facts.");
+        assert_eq!(run(None, &[]).unwrap(), None);
+        let long = format!("echo {}", "x".repeat(400));
+        let all = run(Some("Facts.\n"), &["kill 1 2", "$ ls -a ", &long])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            all,
+            format!("Facts.\n\n$ laptop: kill 1 2\n$ laptop: ls -a\n$ laptop: {long}")
+        );
+        assert_eq!(wall_of_text(&all), None);
+        assert_eq!(
+            run(None, &["curl https://a.example https://b.example"])
+                .unwrap()
+                .as_deref()
+                .and_then(wall_of_text),
+            None
+        );
+        for c in [
+            '\n',
+            '\t',
+            '\u{1b}',
+            '\u{a0}',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{2028}',
+            '\u{2066}',
+            '\u{feff}',
+            '\u{e0041}',
+        ] {
+            let why = run(None, &[&format!("rm{c}x")]).unwrap_err().to_string();
+            assert!(why.contains(&format!("U+{:04X}", u32::from(c))), "{why}");
+        }
+        assert!(run(Some("$ rm \u{202e}x"), &[]).is_err());
+        assert!(run(None, &["  "]).is_err());
+        assert!(run(None, &[&"x".repeat(1001)]).is_err());
+        assert!(run(None, &[&"я".repeat(1000)]).is_ok());
+        assert!(with_commands(None, "my laptop", &[]).is_err());
     }
 
     /// #1498: agents are shown the example the refusal shows.

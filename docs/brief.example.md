@@ -21,6 +21,8 @@ Rules:
   - owner/repo#102 two-way sync: users edit fields, the other side gets the change
   All are green and need one approval. This only asks for reviews; nothing merges.
   ```
+  A command for the operator goes into `--run "<command>"` (repeatable), never into the
+  question; the question says what it does in plain words.
 - Every question to the operator, small, follow-up and repeated ones and approvals to merge,
   close or deploy included, gets a card with `agent-fleet ask` in the same turn. You may also ask
   it in chat. Before you end the turn, check `agent-fleet ask ls`. An answer in chat: withdraw the
