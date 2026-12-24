@@ -1,15 +1,19 @@
 //! OpenAI's Codex CLI.
 
+use std::collections::BTreeSet;
+
+use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 
 use super::screen::{Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows};
-use super::{Compaction, Program};
+use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
+use super::{Compaction, Offer, Program};
 use crate::event::{AgentState, StuckCause};
 
 pub(super) const CODEX: Program = Program {
     kind: "codex",
     process: "codex",
-    offered: true,
+    offered: Offer::Rules,
     queues_input: false,
     compaction: Compaction::Before,
     cache_dir: Some("codex"),
@@ -21,6 +25,17 @@ pub(super) const CODEX: Program = Program {
         typed: Some(typed),
         box_closed: false,
         lines: &LINES,
+    },
+    start: Start {
+        setup: Setup::Codex,
+        home: Some(("CODEX_HOME", ".codex")),
+        before_brief: BeforeBrief::NoBlockingScreen,
+        args: Some(args),
+        log_flag: None,
+        resume: Some(resume),
+        resume_word: "resume",
+        coordinator: Coordinator::No,
+        t3code: Some("codex"),
     },
 };
 
@@ -230,6 +245,39 @@ pub(crate) fn limit_reset(
         .unwrap_or_default();
     let notice = notice.split_whitespace().collect::<Vec<_>>().join(" ");
     try_again_at(&notice, now, tz)
+}
+
+/// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
+/// worktree never is: the brief would land on the dialog. Trust the worktree for this run only;
+/// an inline table keys the path whole, where a dotted `-c` key splits it at its dots. The table
+/// replaces codex's own `projects` for the run, so the path is keyed as given and as resolved:
+/// codex looks up its cwd, which is the real path when the given one runs through a symlink.
+/// An outdated codex also asks to update before its prompt, and the brief would wait on that
+/// dialog until the spawn times out: the check is off for the run.
+fn args(at: &At<'_>) -> Result<Vec<String>> {
+    let keys: BTreeSet<String> = [at.tree.to_string(), at.real.clone()].into();
+    let table: Vec<String> = keys
+        .into_iter()
+        .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
+        .collect();
+    Ok(vec![
+        "-c".into(),
+        format!("projects={{{}}}", table.join(",")),
+        "-c".into(),
+        "check_for_update_on_startup=false".into(),
+    ])
+}
+
+/// `resume` is a word of its own there, before the arguments, with the session's id or `--last`.
+fn resume(session: &str, args: &[String]) -> Vec<String> {
+    let mut rest = args.iter().peekable();
+    if rest.next_if(|a| *a == "resume").is_some() {
+        rest.next_if(|a| !a.starts_with('-') || *a == "--last");
+    }
+    let rest: Vec<String> = rest.cloned().collect();
+    let mut out = vec!["resume".to_string(), session.to_string()];
+    out.extend(kept(&rest, |_| Old::Keep));
+    out
 }
 
 #[cfg(test)]

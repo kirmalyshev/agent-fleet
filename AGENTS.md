@@ -8,7 +8,7 @@
   `tests/module_pairs.rs` refuses a new pair and says what to do; a pair you undo leaves
   `tests/module_pairs.txt`.
 - What is true of one agent program is a field of `Program` (`src/program.rs`), answered in
-  `src/program/<kind>.rs`. Do not compare a kind with a name elsewhere: `tests/program_names.rs`
+  `src/program/<kind>.rs`; a new program starts as a copy of `src/program/template.rs`. Do not compare a kind with a name elsewhere: `tests/program_names.rs`
   counts the names and refuses more.
 - A new event type = a variant in `src/event.rs` (`Known`, `type_name`, `writers`) + a case in
   `State::apply` (`src/state.rs`) + a row in `docs/PROTOCOL.md` + `agent-fleet api schema >

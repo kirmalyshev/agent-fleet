@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::fleet_config::{Profile, load_in, profile_env_value};
+use crate::program::start::{Setup, claude_setup, setup_of};
 
 /// The lean-start flags for the root coordinator's claude (#1162), through the same
 /// `browser_off_args` every spawned claude uses: the fleet's hooks and status line in
@@ -212,18 +213,18 @@ pub(crate) fn agent_config(
 ) -> Option<PathBuf> {
     let dir =
         |var: &str| profile_env_value(profile_env, unset_env, home, var, &env).map(PathBuf::from);
-    match kind {
-        "claude" => Some(
+    match setup_of(kind) {
+        Setup::Claude => Some(
             dir("CLAUDE_CONFIG_DIR")
                 .unwrap_or_else(|| home.to_path_buf())
                 .join(".claude.json"),
         ),
-        "codex" => Some(
+        Setup::Codex => Some(
             dir("CODEX_HOME")
                 .unwrap_or_else(|| home.join(".codex"))
                 .join("config.toml"),
         ),
-        _ => None,
+        Setup::Untouched => None,
     }
 }
 
@@ -289,9 +290,9 @@ pub(crate) fn claude_untrusted(
                 .collect();
             cfg.profiles
                 .iter()
-                .filter(|(name, p)| p.kind == "claude" && reviewers.contains(name.as_str()))
+                .filter(|(name, p)| claude_setup(&p.kind) && reviewers.contains(name.as_str()))
                 .any(|(_, p)| {
-                    agent_config("claude", &p.unset_env, &p.env, home, &env)
+                    agent_config(&p.kind, &p.unset_env, &p.env, home, &env)
                         .is_some_and(|c| !claude_trusts(&c, dir))
                 })
         })
@@ -312,9 +313,10 @@ pub(crate) fn browser_launch(
 ) -> Result<Option<String>> {
     let args = browser_off_args_for(&prof.kind, config, wt, scratch, prof.browser, keep)?;
     prof.args.extend(args);
-    let dropped = match prof.kind.as_str() {
-        "claude" => dropped_servers(config, wt, keep)?,
-        _ => Vec::new(),
+    let dropped = if claude_setup(&prof.kind) {
+        dropped_servers(config, wt, keep)?
+    } else {
+        Vec::new()
     };
     let notes: Vec<String> = (!prof.browser)
         .then(|| BROWSER_OFF_NOTE.to_string())
@@ -513,8 +515,8 @@ fn browser_off_args_for(
             );
         }
     };
-    match kind {
-        "claude" => {
+    match setup_of(kind) {
+        Setup::Claude => {
             let cfg: Value = match text {
                 Some(s) => serde_json::from_str(&s).with_context(parse)?,
                 None => json!({}),
@@ -572,7 +574,7 @@ fn browser_off_args_for(
             args.push(file.to_string_lossy().into_owned());
             Ok(args)
         }
-        "codex" => {
+        Setup::Codex => {
             let cfg: toml::Table = match text {
                 Some(s) => toml::from_str(&s).with_context(parse)?,
                 None => toml::Table::new(),
@@ -605,7 +607,7 @@ fn browser_off_args_for(
                 .flat_map(|n| ["-c".into(), format!("mcp_servers.{n}.enabled=false")])
                 .collect())
         }
-        _ => bail!("no browser filter for {kind}"),
+        Setup::Untouched => bail!("no browser filter for {kind}"),
     }
 }
 

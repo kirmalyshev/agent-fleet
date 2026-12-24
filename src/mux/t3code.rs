@@ -26,6 +26,7 @@ use tokio::sync::watch;
 
 use crate::mux::NotTaken;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
+use crate::program::{PROGRAMS, Program};
 
 /// The title a fleet thread carries before its fleet name.
 const TITLE_PREFIX: &str = "fleet:";
@@ -704,15 +705,14 @@ impl T3Code {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let instance = match program.as_str() {
-            "claude" => "claudeAgent",
-            "codex" => "codex",
-            other => {
-                return Err(NotTaken(format!(
-                    "unsupported_program: t3code starts claude and codex, not {other}"
-                ))
-                .into());
-            }
+        let Some(instance) = Program::of(&program).and_then(|p| p.start.t3code) else {
+            let started = PROGRAMS.iter().filter(|p| p.start.t3code.is_some());
+            let started: Vec<&str> = started.map(|p| p.kind).collect();
+            return Err(NotTaken(format!(
+                "unsupported_program: t3code starts {}, not {program}",
+                started.join(" and ")
+            ))
+            .into());
         };
         if let Some(m) = args
             .windows(2)

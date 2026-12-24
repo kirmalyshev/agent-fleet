@@ -3,6 +3,7 @@
 //! over; what the old session knew travels in the handover file.
 
 use crate::mux::Mux;
+use crate::program::start::rotates;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -888,7 +889,7 @@ pub fn read_handover(cfg_dir: &Path, now: SystemTime) -> Result<String> {
 pub fn refuse_unless_coordinator(s: &State, me: &str) -> Result<()> {
     match s.coordinator() {
         Some(holder) if holder != me => bail!("{holder} holds the coordinator role, not {me}"),
-        Some(_) if s.agents[me].kind.as_deref() != Some("claude") => {
+        Some(_) if !rotates(s.agents[me].kind.as_deref()) => {
             bail!("coordinator rotate requires a Claude coordinator")
         }
         Some(_) => Ok(()),
@@ -1775,7 +1776,7 @@ pub fn due(
 ) -> Option<Due> {
     let coord = state.coordinator()?;
     let a = state.agents.get(coord)?;
-    if a.host != host || a.kind.as_deref() != Some("claude") {
+    if a.host != host || !rotates(a.kind.as_deref()) {
         return None;
     }
     let current_session = state.session_of(coord)?;

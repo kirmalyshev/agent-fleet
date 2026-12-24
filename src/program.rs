@@ -15,6 +15,9 @@ mod devin;
 pub(crate) mod grok;
 mod omp;
 pub(crate) mod screen;
+pub(crate) mod start;
+#[cfg(test)]
+mod template;
 
 pub(crate) use cursor::CURSOR;
 pub(crate) use grok::GROK;
@@ -24,8 +27,7 @@ pub(crate) struct Program {
     pub kind: &'static str,
     /// Its process's name, and its executable's on `PATH`. Unlike the kind for cursor alone.
     pub process: &'static str,
-    /// Whether `init` looks for it and writes it a profile.
-    pub offered: bool,
+    pub offered: Offer,
     /// Whether it takes a prompt typed mid-turn and reads it at the next turn boundary. Any
     /// other program is never typed into while busy.
     pub queues_input: bool,
@@ -38,6 +40,18 @@ pub(crate) struct Program {
     pub ends_turn_with: Option<StuckCause>,
     /// How its screen is read.
     pub screen: screen::ProgramScreen,
+    /// How it is started, resumed and made the coordinator.
+    pub start: start::Start,
+}
+
+/// Whether `init` looks for the program and writes it a profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offer {
+    No,
+    /// With a place in the example rules and their fallback chain.
+    Rules,
+    /// Outside that chain: its profile is the default only when no other program is there.
+    Alone,
 }
 
 /// Which hook tells that a program compacted its context.
@@ -58,7 +72,7 @@ impl Compaction {
 }
 
 /// In the order `init` lists them.
-pub(crate) const PROGRAMS: [&Program; 7] = [
+pub(crate) const PROGRAMS: &[&Program] = &[
     &claude::CLAUDE,
     &codex::CODEX,
     &devin::DEVIN,
@@ -81,19 +95,19 @@ pub(crate) const PROCESSES: [&str; PROGRAMS.len()] = {
 
 /// The kinds `init` looks for.
 pub(crate) fn offered() -> Vec<&'static str> {
-    let offered = PROGRAMS.into_iter().filter(|p| p.offered);
+    let offered = PROGRAMS.iter().copied().filter(|p| p.offered != Offer::No);
     offered.map(|p| p.kind).collect()
 }
 
 impl Program {
     pub fn of(kind: &str) -> Option<&'static Program> {
-        PROGRAMS.into_iter().find(|p| p.kind == kind)
+        PROGRAMS.iter().copied().find(|p| p.kind == kind)
     }
 
     /// The program a process of this name runs. Cursor's and Grok's processes get their name
     /// from `kill::name_program` first.
     pub fn of_process(name: &str) -> Option<&'static Program> {
-        PROGRAMS.into_iter().find(|p| p.process == name)
+        PROGRAMS.iter().copied().find(|p| p.process == name)
     }
 }
 

@@ -3,13 +3,15 @@
 use super::screen::{
     Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open, draft,
 };
-use super::{Compaction, Program};
-use crate::event::AgentState;
+use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
+use super::{Compaction, Offer, Program};
+use crate::event::{AgentState, Level};
+use anyhow::Result;
 
 pub(super) const CLAUDE: Program = Program {
     kind: "claude",
     process: "claude",
-    offered: true,
+    offered: Offer::Rules,
     queues_input: true,
     compaction: Compaction::Before,
     cache_dir: Some("claude"),
@@ -21,6 +23,17 @@ pub(super) const CLAUDE: Program = Program {
         typed: Some(typed),
         box_closed: true,
         lines: &LINES,
+    },
+    start: Start {
+        setup: Setup::Claude,
+        home: Some(("CLAUDE_CONFIG_DIR", ".claude")),
+        before_brief: BeforeBrief::InputBox,
+        args: Some(args),
+        log_flag: None,
+        resume: Some(resume),
+        resume_word: "--resume",
+        coordinator: Coordinator::PromptFile,
+        t3code: Some("claudeAgent"),
     },
 };
 
@@ -129,6 +142,31 @@ fn claude_context_pct(line: &str) -> Option<f64> {
         .trim_start()
         .starts_with('%')
         .then(|| digits.parse().ok())?
+}
+
+/// (#466) Every coordinator session is named `coordinator`, a spawned root's too, unless its
+/// profile already names the session.
+fn args(at: &At<'_>) -> Result<Vec<String>> {
+    let named = at
+        .args
+        .iter()
+        .any(|a| a == "-n" || a == "--name" || a.starts_with("--name="));
+    Ok(if at.level == Some(Level::RootCoordinator) && !named {
+        vec!["--name".into(), "coordinator".into()]
+    } else {
+        Vec::new()
+    })
+}
+
+fn resume(session: &str, args: &[String]) -> Vec<String> {
+    let mut out = vec!["--resume".to_string(), session.to_string()];
+    out.extend(kept(args, |a| match a {
+        "-c" => Old::Drop,
+        "--resume" | "-r" | "--session-id" | "--from-pr" => Old::DropWithValue,
+        a if a.starts_with("--resume=") || a.starts_with("--session-id=") => Old::Drop,
+        _ => Old::Keep,
+    }));
+    out
 }
 
 #[cfg(test)]

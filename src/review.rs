@@ -763,7 +763,7 @@ fn relieve(
 
 /// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
 pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
-    kind == "claude"
+    crate::program::start::claude_setup(kind)
         && s.hosts
             .get(host)
             .and_then(|x| x.claude_untrusted.as_ref())

@@ -425,9 +425,10 @@ pub fn handoff_request(
         takes_name,
         in_place: old.in_place,
         // The work still needs them; another program cannot take them by name.
-        mcp: match p.kind.as_str() {
-            "claude" => old.mcp.clone(),
-            _ => Vec::new(),
+        mcp: if crate::program::start::claude_setup(&p.kind) {
+            old.mcp.clone()
+        } else {
+            Vec::new()
         },
         why,
     })

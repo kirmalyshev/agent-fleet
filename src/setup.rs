@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use crate::fleet_config::{
     coordinator_config, coordinator_model, coordinator_rules, registered, repos_of,
 };
+use crate::program::start::Coordinator;
+use crate::program::{Offer, PROGRAMS, Program};
 use anyhow::{Context, Result, bail};
 
 /// Grok Build installs itself as `cursor-agent` too, so that name is no proof of Cursor's CLI.
@@ -88,7 +90,7 @@ fn refuse_grok(program: &Path, version: &str) -> String {
 
 /// The executable of a kind: its own name, but for Cursor's.
 fn executable(kind: &str) -> &str {
-    crate::program::Program::of(kind).map_or(kind, |p| p.process)
+    Program::of(kind).map_or(kind, |p| p.process)
 }
 
 /// The reference config is the template: what init writes is what the docs explain.
@@ -257,10 +259,11 @@ pub fn fleet_toml(found: &[&str]) -> String {
                 }
             }
             if resolved.is_empty() {
-                // Keep omp and cursor out of the fallback chain, even when another program runs
-                // out of quota. Only replace the default rule when its whole chain is absent:
+                // Keep these (omp and cursor) out of the fallback chain, even when another program
+                // runs out of quota. Only replace the default rule when its whole chain is absent:
                 // its profile line goes, its stale chain comments too, other keys stay.
-                let standalone = ["omp", "cursor"].into_iter().find(|p| kept(p));
+                let alone = PROGRAMS.iter().filter(|p| p.offered == Offer::Alone);
+                let standalone = alone.map(|p| p.kind).find(|p| kept(p));
                 if let Some(standalone) = standalone
                     && !block.iter().any(|l| l.starts_with("match = "))
                 {
@@ -616,33 +619,37 @@ pub fn coordinator_argv(
     prompt: String,
     pane: Option<(&str, &str)>,
 ) -> Result<Vec<String>> {
-    match program {
-        "claude" => Ok(claude_argv(
+    match Program::of(program).map(|p| p.start.coordinator) {
+        Some(Coordinator::PromptFile) => Ok(claude_argv(
             &write_prompt(cfg_dir, PROMPT_FILE, &with_rules(cfg_dir, prompt)?)?,
             pane,
             COORDINATOR_OPENING,
             coordinator_model(cfg_dir)?.as_deref(),
             &lean_args(cfg_dir)?,
         )),
-        "omp" | "cursor" if pane.is_some() => {
+        Some(Coordinator::Args(_)) if pane.is_some() => {
             bail!("coordinator {program}: --pane is not supported; run it in the current terminal")
         }
-        "omp" | "cursor" if prompt.len() >= ARG_STRLEN_MAX => bail!(
+        Some(Coordinator::Args(_)) if prompt.len() >= ARG_STRLEN_MAX => bail!(
             "coordinator {program}: the prompt is {} bytes; one argument may not exceed 128 KiB",
             prompt.len()
         ),
-        // cursor-agent has no flag for a system prompt: the rules open its first message.
-        "cursor" => Ok(vec![
-            executable(program).into(),
-            format!("{prompt}\n\n{COORDINATOR_OPENING}"),
-        ]),
-        "omp" => Ok(vec![
-            program.into(),
-            "--append-system-prompt".into(),
-            prompt,
-            COORDINATOR_OPENING.into(),
-        ]),
-        _ => bail!("coordinator: `{program}` is not supported; use `claude`, `omp` or `cursor`"),
+        Some(Coordinator::Args(args)) => {
+            let mut argv = vec![executable(program).to_string()];
+            argv.extend(args(prompt, COORDINATOR_OPENING));
+            Ok(argv)
+        }
+        Some(Coordinator::No) | None => {
+            let can = PROGRAMS
+                .iter()
+                .filter(|p| !matches!(p.start.coordinator, Coordinator::No));
+            let can: Vec<String> = can.map(|p| format!("`{}`", p.kind)).collect();
+            let (last, first) = can.split_last().expect("a program can coordinate");
+            bail!(
+                "coordinator: `{program}` is not supported; use {} or {last}",
+                first.join(", ")
+            )
+        }
     }
 }
 
@@ -743,21 +750,20 @@ fn skill_dirs_from(
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(dot)))
     };
-    [
-        ("claude", dir("CLAUDE_CONFIG_DIR", ".claude")),
-        ("codex", dir("CODEX_HOME", ".codex")),
-    ]
-    .into_iter()
-    .filter_map(|(k, d)| Some((k, d?.join("skills"))))
-    .collect()
+    PROGRAMS
+        .iter()
+        .filter_map(|p| p.start.home.map(|h| (p.kind, h)))
+        .filter_map(|(k, (var, dot))| Some((k, dir(var, dot)?.join("skills"))))
+        .collect()
 }
 
 /// A checkout's project-level skills dirs.
 pub fn project_skill_dirs(checkout: &Path) -> Vec<(&'static str, PathBuf)> {
-    vec![
-        ("claude", checkout.join(".claude/skills")),
-        ("codex", checkout.join(".codex/skills")),
-    ]
+    PROGRAMS
+        .iter()
+        .filter_map(|p| p.start.home.map(|(_, dot)| (p.kind, dot)))
+        .map(|(k, dot)| (k, checkout.join(dot).join("skills")))
+        .collect()
 }
 
 /// The `<dir>/<skill>/SKILL.md` files that name a terminal multiplexer: (program, file, word).

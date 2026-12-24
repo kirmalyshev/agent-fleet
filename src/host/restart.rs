@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use super::*;
 use crate::fleet_config::{Profile, host_profile, no_checkout};
 use crate::lean::{mcp_with, pane_config};
+use crate::program::Program;
+use crate::program::start::{BeforeBrief, before_brief, claude_setup};
 use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
 
 /// The runs not yet answered, so a host that restarts knows which panes were cut off.
@@ -378,7 +380,7 @@ impl Host {
         }
         let got = self.restart_agent(pane).await?;
         let kind = got["agent"].as_str().unwrap_or_default().to_string();
-        if !matches!(kind.as_str(), "claude" | "codex") {
+        if Program::of(&kind).is_none_or(|p| p.start.resume.is_none()) {
             return refuse(format!("a {kind} session cannot be resumed"));
         }
         let saved = self.sessions.lock().unwrap().get(agent).cloned();
@@ -389,7 +391,7 @@ impl Host {
         let herdr = named.is_some();
         let session = named
             .or_else(|| {
-                let view = self.view().ok().filter(|_| kind == "claude")?;
+                let view = self.view().ok().filter(|_| claude_setup(&kind))?;
                 crate::rotate::running_session(&view.state, &self.cfg.data_dir, agent, Utc::now())
             })
             .or_else(|| saved.filter(|s| s.kind == kind).map(|s| s.id))
@@ -419,7 +421,7 @@ impl Host {
             Err(e) => return refuse(format!("{e:#}")),
         };
         let settings = restart_settings(self, agent, args);
-        let Some(args) = crate::restart::resume_args(&kind, &session, args) else {
+        let Some(args) = crate::program::start::resume_args(&kind, &session, args) else {
             return refuse(format!("a {kind} session cannot be resumed"));
         };
         Ok(Plan {
@@ -638,7 +640,8 @@ impl Host {
                     } else {
                         let screen = crate::stuck::screen_of(self, pane).await;
                         let ready = screen.is_some_and(|s| {
-                            plan.kind != "claude" || crate::program::screen::claude_ready(&s)
+                            before_brief(&plan.kind) != BeforeBrief::InputBox
+                                || crate::program::screen::input_box_shows(&plan.kind, &s)
                         });
                         if resting(&got) && ready {
                             break;

@@ -988,10 +988,13 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
     logs.offsets.retain(|id, _| state.agents.contains_key(id));
     logs.reported.retain(|id, _| state.agents.contains_key(id));
     for (id, a) in &state.agents {
-        if a.host != host.cfg.host || a.kind.as_deref() != Some("agy") {
+        let Some(kind) = a.kind.as_deref().filter(|k| *k == "agy") else {
+            continue;
+        };
+        if a.host != host.cfg.host {
             continue;
         }
-        let path = crate::host::agy_log_path(&host.cfg.data_dir, crate::agent_id::short(id));
+        let path = crate::host::log_path(&host.cfg.data_dir, kind, crate::agent_id::short(id));
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
