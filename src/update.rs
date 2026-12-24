@@ -67,7 +67,7 @@ const GATE_DRAIN_MAX: Duration = Duration::from_secs(3 * 60 * 60);
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(35 * 60);
 /// A macOS host takes only a commit that CI published a build of (#1751): CI publishes once every
 /// check is green, the macOS one too, so no Mac runs code no Mac has tested.
-const PUBLISHED_ONLY: bool = cfg!(target_os = "macos");
+const PUBLISHED_ONLY: bool = crate::platform::FACTS.published_only;
 /// How long such a host is behind with no published build to take before it says so: a build
 /// takes the macOS job, which waits its turn.
 const PUBLISH_WAIT: chrono::Duration = chrono::Duration::hours(2);

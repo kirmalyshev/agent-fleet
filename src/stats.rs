@@ -317,9 +317,8 @@ pub fn compute(
     s
 }
 
-/// The machine's load average, online core count and memory use. Linux reads `/proc/meminfo`;
-/// macOS uses `sysctl` for total memory and `vm_stat` for the working set. A counter the
-/// platform cannot read is zero rather than a failed heartbeat.
+/// The machine's load average, online core count and memory use. A counter the platform cannot
+/// read is zero rather than a failed heartbeat.
 pub fn machine_usage() -> MachineStats {
     let mut loads = [0.0; 3];
     // SAFETY: getloadavg writes at most the array length it is given.
@@ -329,149 +328,17 @@ pub fn machine_usage() -> MachineStats {
     }
     // SAFETY: sysconf only reads configuration.
     let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32;
-    let (memory_used, memory_total, swap_used, swap_total) = memory_usage();
+    let memory = crate::platform::memory();
     MachineStats {
         load1: loads[0],
         load5: loads[1],
         load15: loads[2],
         cores,
-        memory_used,
-        memory_total,
-        swap_used,
-        swap_total,
+        memory_used: memory.used,
+        memory_total: memory.total,
+        swap_used: memory.swap_used,
+        swap_total: memory.swap_total,
     }
-}
-
-/// (Memory used, memory total, swap used, swap total) in bytes; a counter the platform
-/// cannot read is zero.
-#[cfg(target_os = "linux")]
-fn memory_usage() -> (u64, u64, u64, u64) {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| parse_meminfo(&s))
-        .unwrap_or((0, 0, 0, 0))
-}
-
-/// `/proc/meminfo` as (memory used, memory total, swap used, swap total) bytes.
-/// `MemAvailable` is the free measure that matters; without it fall back to the older
-/// free+buffers+cached approximation.
-#[cfg(any(target_os = "linux", test))]
-fn parse_meminfo(s: &str) -> Option<(u64, u64, u64, u64)> {
-    let (mut total, mut available) = (None, None);
-    let (mut free, mut buffers, mut cached) = (0, 0, 0);
-    let (mut swap_total, mut swap_free) = (None, None);
-    for line in s.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(key) = parts.next().map(|k| k.trim_end_matches(':')) else {
-            continue;
-        };
-        let Some(kb) = parts.next().and_then(|n| n.parse::<u64>().ok()) else {
-            continue;
-        };
-        let bytes = kb * 1024;
-        match key {
-            "MemTotal" => total = Some(bytes),
-            "MemAvailable" => available = Some(bytes),
-            "MemFree" => free = bytes,
-            "Buffers" => buffers = bytes,
-            "Cached" => cached = bytes,
-            "SwapTotal" => swap_total = Some(bytes),
-            "SwapFree" => swap_free = Some(bytes),
-            _ => {}
-        }
-    }
-    let total = total?;
-    let avail = available.unwrap_or(free + buffers + cached);
-    let swap_total = swap_total.unwrap_or(0);
-    let swap_used = swap_total.saturating_sub(swap_free.unwrap_or(0));
-    Some((total.saturating_sub(avail), total, swap_used, swap_total))
-}
-
-#[cfg(target_os = "macos")]
-fn memory_usage() -> (u64, u64, u64, u64) {
-    let total = sysctl_u64("hw.memsize").unwrap_or(0);
-    let used = std::process::Command::new("vm_stat")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_vm_stat(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or(0);
-    let (swap_used, swap_total) = std::process::Command::new("sysctl")
-        .args(["-n", "vm.swapusage"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_swapusage(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or((0, 0));
-    (used, total, swap_used, swap_total)
-}
-
-#[cfg(target_os = "macos")]
-fn sysctl_u64(name: &str) -> Option<u64> {
-    let c = std::ffi::CString::new(name).ok()?;
-    // SAFETY: sysctlbyname writes the value and length of the type passed here.
-    unsafe {
-        let mut value: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
-        (libc::sysctlbyname(
-            c.as_ptr(),
-            &mut value as *mut u64 as *mut libc::c_void,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        ) == 0)
-            .then_some(value)
-    }
-}
-
-/// `vm_stat` as bytes in use: active + wired + compressed pages. Free, inactive and speculative
-/// pages are cheaply reclaimable and do not count as used here.
-#[cfg(any(target_os = "macos", test))]
-fn parse_vm_stat(s: &str) -> Option<u64> {
-    let page = s.lines().next().and_then(|l| {
-        let start = l.find("page size of ")? + "page size of ".len();
-        l[start..].split_whitespace().next()?.parse::<u64>().ok()
-    })?;
-    let mut pages = std::collections::BTreeMap::new();
-    for line in s.lines().skip(1) {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        if let Ok(n) = value.trim().trim_end_matches('.').parse::<u64>() {
-            pages.insert(key.trim().to_string(), n);
-        }
-    }
-    let get = |k: &str| pages.get(k).copied().unwrap_or(0);
-    Some(
-        (get("Pages active") + get("Pages wired down") + get("Pages occupied by compressor"))
-            * page,
-    )
-}
-
-/// `sysctl -n vm.swapusage` as (used, total) bytes: `total = 2048.00M  used = 512.25M  free =
-/// 1535.75M  (encrypted)`. A line without the two numbers proves nothing.
-#[cfg(any(target_os = "macos", test))]
-fn parse_swapusage(s: &str) -> Option<(u64, u64)> {
-    let get = |name: &str| -> Option<u64> {
-        let v = s.split(&format!("{name} = ")).nth(1)?;
-        let token = v.split_whitespace().next()?;
-        let (n, unit) = token.split_at(token.len().checked_sub(1)?);
-        let n: f64 = n.parse().ok()?;
-        let mult: f64 = match unit {
-            "K" => 1e3,
-            "M" => 1e6,
-            "G" => 1e9,
-            "T" => 1e12,
-            _ => return None,
-        };
-        Some((n * mult) as u64)
-    };
-    Some((get("used")?, get("total")?))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn memory_usage() -> (u64, u64, u64, u64) {
-    (0, 0, 0, 0)
 }
 
 /// The direct children in one `dust -j -o b -d 1` report, as byte entries labelled with the
@@ -553,11 +420,7 @@ pub fn self_usage() -> (u64, u64) {
     };
     let cpu = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
     // Linux reports `ru_maxrss` in KiB, macOS in bytes.
-    let rss = if cfg!(target_os = "macos") {
-        u.ru_maxrss as u64 / 1024
-    } else {
-        u.ru_maxrss as u64
-    };
+    let rss = u.ru_maxrss as u64 * crate::platform::FACTS.maxrss_unit / 1024;
     (rss, cpu(u.ru_utime) + cpu(u.ru_stime))
 }
 
@@ -897,6 +760,8 @@ mod tests {
     }
     #[test]
     fn meminfo_and_vm_stat_parse_memory_used() {
+        use crate::platform::procfs::parse_meminfo;
+        use crate::platform::tools::{parse_swapusage, parse_vm_stat};
         let meminfo = "MemTotal:       16384 kB
 MemFree:         1024 kB
 MemAvailable:    4096 kB
@@ -907,7 +772,12 @@ SwapFree:         512 kB
 ";
         assert_eq!(
             parse_meminfo(meminfo),
-            Some((12 * 1024 * 1024, 16 * 1024 * 1024, 1536 * 1024, 2048 * 1024))
+            Some(crate::platform::Memory {
+                used: 12 * 1024 * 1024,
+                total: 16 * 1024 * 1024,
+                swap_used: 1536 * 1024,
+                swap_total: 2048 * 1024,
+            })
         );
         let swap = "total = 2048.00M  used = 512.25M  free = 1535.75M  (encrypted)";
         assert_eq!(parse_swapusage(swap), Some((512_250_000, 2_048_000_000)));

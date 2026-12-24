@@ -1,0 +1,219 @@
+//! macOS: `ps`, `lsof`, `launchctl` and the kernel's own calls.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+
+use super::tools::{
+    launchd_units, lsof_cwd, output, parse_lstart, parse_ps, parse_swapusage, parse_vm_stat,
+    ps_argv, ps_argvs,
+};
+use super::{BootStart, Facts, Glance, Memory, Proc, Services};
+
+pub(super) const FACTS: Facts = Facts {
+    expr: "/bin/expr",
+    opener: "open",
+    caches: "Library/Caches",
+    tmp: &["/tmp", "/private/tmp"],
+    tmpdir_is_apps: true,
+    apple_devices: true,
+    service_stops_all: false,
+    unpacked_debuginfo: true,
+    published_only: true,
+    maxrss_unit: 1,
+};
+
+/// One `ps` call for the whole table; `comm` gives no cwd, so `cwd`/`deleted` stay empty.
+/// `launchctl list` names the launchd jobs their pids belong to.
+pub fn processes() -> HashMap<u32, Proc> {
+    let mut all = output(
+        "ps",
+        &["-axo", "pid=,ppid=,pgid=,rss=,time=,lstart=,stat=,args="],
+    )
+    .map(|s| parse_ps(&s))
+    .unwrap_or_default();
+    for (pid, unit) in units() {
+        if let Some(p) = all.get_mut(&pid) {
+            p.service = Some(unit);
+        }
+    }
+    all
+}
+
+fn units() -> Services {
+    output("launchctl", &["list"])
+        .map(|s| launchd_units(&s))
+        .unwrap_or_default()
+}
+
+pub fn started(pid: u32) -> Option<DateTime<Utc>> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// Only for a process of the same user: `ps` may read any.
+pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
+    // SAFETY: `proc_pidinfo` writes at most `want` bytes into `info`, plain integers.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let want = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let got = libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            want,
+        );
+        if got != want {
+            return None;
+        }
+        DateTime::from_timestamp(
+            info.pbi_start_tvsec as i64,
+            (info.pbi_start_tvusec as u32).saturating_mul(1_000),
+        )
+    }
+}
+
+pub fn boot_start(_: u32) -> Option<BootStart> {
+    None
+}
+
+pub fn glance(_: u32) -> Option<Glance> {
+    None
+}
+
+pub fn argv(pid: u32) -> Vec<String> {
+    ps_argv(pid)
+}
+
+pub fn argvs(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
+    ps_argvs(pids)
+}
+
+pub fn cwd(pid: u32) -> Option<String> {
+    lsof_cwd(pid)
+}
+
+/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
+/// `argc` argv strings, then the environment to the blob's end.
+pub fn environ(pid: u32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+    let mut size = 0usize;
+    // SAFETY: sysctl with a null oldp only sizes the buffer; the second call fills it.
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?).max(0) as usize;
+    let mut rest = &buf[4..];
+    let e = rest.iter().position(|&b| b == 0)? + 1;
+    rest = &rest[e..];
+    while rest.first() == Some(&0) {
+        rest = &rest[1..];
+    }
+    for _ in 0..argc {
+        let e = rest.iter().position(|&b| b == 0)? + 1;
+        rest = &rest[e..];
+    }
+    Some(rest.to_vec())
+}
+
+pub fn program_file(_: u32) -> Option<(String, bool)> {
+    None
+}
+
+pub fn program_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+pub fn services(pids: &[u32]) -> Services {
+    let mut units = units();
+    units.retain(|pid, _| pids.contains(pid));
+    units
+}
+
+pub fn memory() -> Memory {
+    let used = output("vm_stat", &[]).and_then(|s| parse_vm_stat(&s));
+    let swap = output("sysctl", &["-n", "vm.swapusage"]).and_then(|s| parse_swapusage(&s));
+    let (swap_used, swap_total) = swap.unwrap_or((0, 0));
+    Memory {
+        used: used.unwrap_or(0),
+        total: sysctl_u64("hw.memsize").unwrap_or(0),
+        swap_used,
+        swap_total,
+    }
+}
+
+fn sysctl_u64(name: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: sysctlbyname writes the value and length of the type passed here.
+    unsafe {
+        let mut value: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        (libc::sysctlbyname(
+            c.as_ptr(),
+            &mut value as *mut u64 as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) == 0)
+            .then_some(value)
+    }
+}
+
+/// `getmntinfo(MNT_NOWAIT)` asks no filesystem anything.
+pub fn mounts() -> HashSet<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf: *mut libc::statfs = std::ptr::null_mut();
+    // SAFETY: on success `buf` points at `n` statfs records in libc's own buffer, valid
+    // until the next getmntinfo call; they are copied out before this returns.
+    let n = unsafe { libc::getmntinfo(&mut buf, libc::MNT_NOWAIT) };
+    if n <= 0 || buf.is_null() {
+        return HashSet::new();
+    }
+    let all = unsafe { std::slice::from_raw_parts(buf, n as usize) };
+    all.iter()
+        .map(|m| {
+            // SAFETY: f_mntonname is a NUL-terminated C string the kernel filled.
+            let c = unsafe { std::ffi::CStr::from_ptr(m.f_mntonname.as_ptr()) };
+            PathBuf::from(std::ffi::OsStr::from_bytes(c.to_bytes()))
+        })
+        .collect()
+}
+
+/// macOS keeps no temp dir in memory.
+pub fn in_memory(_: &Path) -> bool {
+    false
+}
+
+pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
+    Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
+}
