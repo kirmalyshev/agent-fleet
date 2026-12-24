@@ -3042,6 +3042,11 @@ impl State {
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn zz_measure_4() -> usize {
+    4
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
