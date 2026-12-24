@@ -2687,10 +2687,11 @@ async fn grok_prepare(
         std::fs::create_dir_all(scratch.join(dir)).context("grok: make the agent's folders")?;
     }
     let tree = Path::new(tree);
-    grok::write_hook(tree, &env).await?;
+    let guard = grok::guard_program()?;
+    grok::write_hook(tree, &env, &guard).await?;
     let mut inspected = prof.env.clone();
     inspected.extend(env.clone());
-    grok::check(program, tree, &inspected, &prof.unset_env).await?;
+    grok::check(program, tree, &inspected, &prof.unset_env, &guard).await?;
     pane_run_confirmed(
         &host.cfg.mux,
         pane,
@@ -5715,10 +5716,12 @@ profile = "devin"
     fn grok_stand_in(loaded: u32) {
         let bin = crate::tmpdir::base().unwrap().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
+        let guard = super::grok::guard_program().unwrap();
+        let guard = guard.display();
         let hook = |matcher: &str| {
             format!(
                 "{{\"event\":\"pre_tool_use\",\"matcher\":\"{matcher}\",\
-                 \"target\":\"agent-fleet hook bash --grok\",\
+                 \"target\":\"{guard} hook bash --grok\",\
                  \"source\":{{\"type\":\"project\",\"path\":\"%s/.grok/hooks\"}}}}"
             )
         };

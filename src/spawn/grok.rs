@@ -15,7 +15,11 @@ use serde_json::{Value, json};
 
 /// The hook's file in the agent's tree, kept out of git by the repository's `info/exclude`.
 const HOOK_FILE: &str = ".grok/hooks/agent-fleet.json";
-const HOOK_COMMAND: &str = "agent-fleet hook bash --grok";
+const HOOK_ARGS: &str = "hook bash --grok";
+/// Every `tell` takes this lock, on a read-only handle in the sandbox, so it must be there. The
+/// agent writes nothing in the fleet's data folder: while the hub is down a `tell` fails instead
+/// of queueing.
+const SPOOL_LOCK: &str = "spool.lock";
 /// `Bash` is proven live to reach the shell tool. `.*`, for the file tools and any other, is not,
 /// so it stands beside it rather than replacing it.
 const MATCHERS: [&str; 2] = ["Bash", ".*"];
@@ -112,7 +116,12 @@ pub(super) fn env(
         ("XDG_DATA_HOME", at("XDG_DATA_HOME", ".local/share")),
         ("XDG_STATE_HOME", at("XDG_STATE_HOME", ".local/state")),
         ("XDG_CACHE_HOME", at("XDG_CACHE_HOME", ".cache")),
-        ("CARGO_HOME", at("CARGO_HOME", ".cargo")),
+        // A cargo home of its own: the host's holds programs on every `PATH`, `agent-fleet`
+        // among them, and the sources the fleet builds itself from.
+        (
+            "CARGO_HOME",
+            scratch.join("tmp/cargo").display().to_string(),
+        ),
         ("RUSTUP_HOME", at("RUSTUP_HOME", ".rustup")),
         ("GH_CONFIG_DIR", gh),
         // Its own folder under the scratch: the sandbox writes this and not `home` beside it.
@@ -132,21 +141,60 @@ pub(super) fn env(
     env
 }
 
-fn hook_body() -> String {
-    let hook = json!({"type": "command", "command": HOOK_COMMAND, "failClosed": true,
+/// The file the hook starts: this binary, named by its full path so that nothing earlier on the
+/// agent's `PATH` can stand in for it.
+pub(super) fn guard_program() -> Result<PathBuf> {
+    // A test's spawn names a file every machine has, outside what the sandbox writes.
+    let exe = if cfg!(test) {
+        PathBuf::from("/usr/bin/env")
+    } else {
+        crate::cmdline::this_exe()?
+    };
+    exe.canonicalize()
+        .with_context(|| format!("find the guard's program {}", exe.display()))
+}
+
+fn hook_command(program: &Path) -> String {
+    let program = crate::cmdline::sh_quote(&program.to_string_lossy());
+    format!("{program} {HOOK_ARGS}")
+}
+
+/// Refuses a guard's program the agent could write, remove or replace: one in the tree, in a
+/// temp folder, in the agent's own or in Grok's.
+fn out_of_reach(program: &Path, tree: &Path, env: &BTreeMap<String, String>) -> Result<()> {
+    let written = ["TMPDIR", "GROK_HOME"]
+        .iter()
+        .filter_map(|k| env.get(*k).map(PathBuf::from));
+    let temps = ["/tmp", "/var/tmp", "/private/var/folders"].map(PathBuf::from);
+    for folder in written.chain(temps).chain([tree.to_path_buf()]) {
+        let real = folder.canonicalize().unwrap_or(folder);
+        if program.starts_with(&real) {
+            bail!(
+                "{} is under {}, which the agent writes: it could replace the guard. Run the \
+                 host from an installed agent-fleet",
+                program.display(),
+                real.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn hook_body(command: &str) -> String {
+    let hook = json!({"type": "command", "command": command, "failClosed": true,
                       "timeout": 20});
     let entries = MATCHERS.map(|matcher| json!({"matcher": matcher, "hooks": [hook.clone()]}));
     let body = json!({"hooks": {"PreToolUse": entries}});
     format!("{body:#}\n")
 }
 
-/// Beyond the tree, `/tmp` and Grok's own folders, the agent writes its temp folder, the fleet's
-/// data folder (its tells) and cargo's.
+/// Beyond the tree, `/tmp` and Grok's own folders, the agent writes its temp folder, cargo's
+/// home in it. A file listed here is ignored by Grok 2.0.25, so only folders are.
 fn sandbox_body(env: &BTreeMap<String, String>) -> String {
-    let write: Vec<String> = ["TMPDIR", "AGENT_FLEET_HOME", "CARGO_HOME"]
-        .iter()
-        .filter_map(|k| env.get(*k))
+    let write: Vec<String> = env
+        .get("TMPDIR")
         .map(|p| toml::Value::String(p.clone()).to_string())
+        .into_iter()
         .collect();
     format!(
         "{SANDBOX_MARK}\n[profiles.{SANDBOX}]\nextends = \"workspace\"\nread_write = [{}]\n",
@@ -156,7 +204,21 @@ fn sandbox_body(env: &BTreeMap<String, String>) -> String {
 
 /// Writes the fleet's hook and sandbox profile into `tree` and keeps them out of git. A symlink
 /// on the way is refused: a repository could commit one that leads to the person's own `~/.grok`.
-pub(super) async fn write_hook(tree: &Path, env: &BTreeMap<String, String>) -> Result<()> {
+pub(super) async fn write_hook(
+    tree: &Path,
+    env: &BTreeMap<String, String>,
+    program: &Path,
+) -> Result<()> {
+    out_of_reach(program, tree, env)?;
+    // The agent cannot make it.
+    if let Some(data) = env.get("AGENT_FLEET_HOME") {
+        let lock = Path::new(data).join(SPOOL_LOCK);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock)
+            .with_context(|| format!("make {}", lock.display()))?;
+    }
     for file in [HOOK_FILE, SANDBOX_FILE] {
         let mut path = tree.to_path_buf();
         for part in Path::new(file) {
@@ -169,7 +231,7 @@ pub(super) async fn write_hook(tree: &Path, env: &BTreeMap<String, String>) -> R
             }
         }
     }
-    let hook = hook_body();
+    let hook = hook_body(&hook_command(program));
     place(&tree.join(HOOK_FILE), &hook, |old| old == hook)?;
     // An earlier agent's profile, in a tree handed on, names that agent's folders.
     place(&tree.join(SANDBOX_FILE), &sandbox_body(env), |old| {
@@ -236,6 +298,7 @@ pub(super) async fn check(
     tree: &Path,
     env: &BTreeMap<String, String>,
     unset: &[String],
+    program: &Path,
 ) -> Result<()> {
     let mut c = tokio::process::Command::new(grok);
     c.args(["--trust", "inspect", "--json"]).current_dir(tree);
@@ -250,11 +313,11 @@ pub(super) async fn check(
         bail!("grok inspect exited {}", out.status);
     }
     let said: Value = serde_json::from_slice(&out.stdout).context("read grok inspect")?;
-    guarded(&said, tree)
+    guarded(&said, tree, &hook_command(program))
 }
 
 /// `Ok` only on proof: the folder trusted, the fleet's hook loaded and on, no permission rule.
-fn guarded(said: &Value, tree: &Path) -> Result<()> {
+fn guarded(said: &Value, tree: &Path, command: &str) -> Result<()> {
     let permissions = &said["permissions"];
     let sources = permissions["sources"].as_array();
     if permissions["loaded"].as_u64() != Some(0) || sources.is_none_or(|s| !s.is_empty()) {
@@ -277,7 +340,7 @@ fn guarded(said: &Value, tree: &Path) -> Result<()> {
             hooks.iter().any(|h| {
                 h["event"] == "pre_tool_use"
                     && h["matcher"] == matcher
-                    && h["target"] == HOOK_COMMAND
+                    && h["target"] == command
                     && h["source"]["type"] == "project"
                     && h["source"]["path"].as_str().is_some_and(same)
                     && h["disabled"].as_bool() != Some(true)
@@ -321,12 +384,13 @@ mod tests {
 
     #[test]
     fn the_agents_home_moves_and_its_tools_keep_theirs() {
-        let var = |k: &str| (k == "CARGO_HOME").then(|| "/c".to_string());
+        let var = |k: &str| (k == "CARGO_HOME" || k == "RUSTUP_HOME").then(|| "/c".to_string());
         let e = env(&var, Path::new("/h"), Path::new("/s"), Path::new("/d"));
         assert_eq!(e["HOME"], "/s/home");
         assert_eq!(e["GROK_HOME"], "/h/.grok");
-        assert_eq!(e["CARGO_HOME"], "/c");
+        assert_eq!(e["CARGO_HOME"], "/s/tmp/cargo");
         assert_eq!(e["GH_CONFIG_DIR"], "/h/.config/gh");
+        assert_eq!(e["RUSTUP_HOME"], "/c");
         assert_eq!(e["AGENT_FLEET_HOME"], "/d");
         assert_eq!(e["TMPDIR"], "/s/tmp");
         assert!(!e.contains_key("GIT_CONFIG_GLOBAL"));
@@ -337,7 +401,7 @@ mod tests {
     fn only_a_trusted_tree_with_our_hook_and_no_rule_is_guarded() {
         let tree = Path::new("/t");
         let entry = |matcher: &str| {
-            json!({"event": "pre_tool_use", "matcher": matcher, "target": HOOK_COMMAND,
+            json!({"event": "pre_tool_use", "matcher": matcher, "target": "/x hook bash --grok",
                    "source": {"type": "project", "path": "/t/.grok/hooks"}})
         };
         let good = json!({
@@ -345,7 +409,9 @@ mod tests {
             "permissions": {"loaded": 0, "sources": []},
             "hooks": MATCHERS.map(entry),
         });
-        guarded(&good, tree).unwrap();
+        let command = "/x hook bash --grok";
+        guarded(&good, tree, command).unwrap();
+        assert!(guarded(&good, tree, "agent-fleet hook bash --grok").is_err());
         for (at, value) in [
             ("/permissions/loaded", json!(1)),
             (
@@ -361,11 +427,11 @@ mod tests {
         ] {
             let mut bad = good.clone();
             *bad.pointer_mut(at).unwrap() = value;
-            assert!(guarded(&bad, tree).is_err(), "{at}: {bad}");
+            assert!(guarded(&bad, tree, command).is_err(), "{at}: {bad}");
         }
         let mut off = good.clone();
         off["hooks"][0]["disabled"] = json!(true);
-        assert!(guarded(&off, tree).is_err());
+        assert!(guarded(&off, tree, command).is_err());
     }
 
     #[test]
@@ -383,32 +449,80 @@ mod tests {
         assert!(exclude_hook(&unread, HOOK_FILE).is_err());
     }
 
+    #[test]
+    fn a_guards_program_the_agent_could_replace_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let tree = t.path().join("tree");
+        let scratch = t.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::os::unix::fs::symlink(&scratch, t.path().join("link")).unwrap();
+        let env = BTreeMap::from([
+            (
+                "TMPDIR".to_string(),
+                t.path().join("link").display().to_string(),
+            ),
+            ("GROK_HOME".to_string(), "/h/.grok".to_string()),
+        ]);
+        let at = |p: &str| out_of_reach(Path::new(p), &tree, &env);
+        at("/usr/local/bin/agent-fleet").unwrap();
+        at("/h/.cargo/bin/agent-fleet").unwrap();
+        let real = scratch.canonicalize().unwrap().join("agent-fleet");
+        for reached in [
+            real.display().to_string(),
+            tree.join("target/debug/agent-fleet").display().to_string(),
+            "/tmp/build/agent-fleet".to_string(),
+            "/h/.grok/bin/agent-fleet".to_string(),
+        ] {
+            let e = at(&reached).unwrap_err().to_string();
+            assert!(e.contains("replace the guard"), "{reached}: {e}");
+        }
+    }
+
     #[tokio::test]
     async fn the_hook_stays_out_of_git_and_is_never_written_through_a_link() {
         let t = tempfile::tempdir().unwrap();
         let tree = t.path().join("r");
         std::fs::create_dir(&tree).unwrap();
         crate::spawn::git(&tree, &["init", "-q"]).await.unwrap();
-        let env = |tmp: &str| BTreeMap::from([("TMPDIR".to_string(), tmp.to_string())]);
-        write_hook(&tree, &env("/a \"b\"")).await.unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let data = data.display().to_string();
+        let env = |tmp: &str| {
+            BTreeMap::from([
+                ("TMPDIR".to_string(), tmp.to_string()),
+                ("AGENT_FLEET_HOME".to_string(), data.clone()),
+            ])
+        };
+        let program = Path::new("/opt/a b/agent-fleet");
+        write_hook(&tree, &env("/a \"b\""), program).await.unwrap();
         // The next agent of the same tree gets its own folders.
-        write_hook(&tree, &env("/c")).await.unwrap();
+        write_hook(&tree, &env("/c"), program).await.unwrap();
         let profile = std::fs::read_to_string(tree.join(SANDBOX_FILE)).unwrap();
         let read: toml::Value = toml::from_str(&profile).unwrap();
         let ours = &read["profiles"][SANDBOX];
         assert_eq!(ours["extends"].as_str(), Some("workspace"));
+        let lock = format!("{data}/spool.lock");
+        assert!(Path::new(&lock).is_file());
         assert_eq!(ours["read_write"], toml::Value::from(vec!["/c"]));
+        let hook = std::fs::read_to_string(tree.join(HOOK_FILE)).unwrap();
+        assert!(
+            hook.contains("'/opt/a b/agent-fleet' hook bash --grok"),
+            "{hook}"
+        );
         let said = crate::spawn::git(&tree, &["status", "--porcelain", "-uall"])
             .await
             .unwrap();
         assert_eq!(said.trim(), "");
         std::fs::write(tree.join(SANDBOX_FILE), "[profiles.x]\n").unwrap();
-        assert!(write_hook(&tree, &env("/c")).await.is_err(), "not ours");
+        assert!(
+            write_hook(&tree, &env("/c"), program).await.is_err(),
+            "not ours"
+        );
         let outside = t.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::remove_dir_all(tree.join(".grok")).unwrap();
         std::os::unix::fs::symlink(&outside, tree.join(".grok")).unwrap();
-        assert!(write_hook(&tree, &env("/c")).await.is_err());
+        assert!(write_hook(&tree, &env("/c"), program).await.is_err());
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
     }
 }

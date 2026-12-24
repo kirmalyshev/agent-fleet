@@ -2576,9 +2576,10 @@ allow rule or a prompt, and nothing lifts the refusal but a later build. What a 
 the profile may pick the model and the reasoning effort only, and the fleet adds `--trust
 --permission-mode default`. The agent's `HOME` is `home` inside its scratch folder, so it goes
 when the scratch does, since Grok loads permission rules from `$HOME/.claude/settings.json`;
-`GROK_HOME`, the `XDG_*` folders, cargo's, rustup's, gh's and git's stay where they were. The
+`GROK_HOME`, the `XDG_*` folders, rustup's, gh's and git's stay where they were; `CARGO_HOME` is
+a folder of the agent's own, so it fetches its own crates. The
 guard is `.grok/hooks/agent-fleet.json` in the agent's tree (`failClosed`, kept out of git by
-`info/exclude`), so a person's own Grok never runs it. It runs `agent-fleet hook bash --grok`:
+`info/exclude`), so a person's own Grok never runs it. It runs `<agent-fleet's full path> hook bash --grok`:
 Grok names its fields `toolName` and `toolInput`, so the plain hook would pass every call. The
 hook is listed twice, for `Bash` (proven live to reach the shell tool) and for `.*` (not yet),
 since Grok's file tools do not fire a `Bash` hook. With `--grok`:
@@ -2594,7 +2595,10 @@ since Grok's file tools do not fire a `Bash` hook. With `--grok`:
 
 Grok runs under `--sandbox agent-fleet`, a profile the fleet writes to the tree's
 `.grok/sandbox.toml`: Grok's `workspace` (the tree, `/tmp`, Grok's folders) plus the agent's own
-`TMPDIR` under its scratch, the fleet's data folder and cargo's. The kernel then keeps any shell
+`TMPDIR` under its scratch (its cargo home in it). Nothing in the fleet's data folder is
+writable: a `tell` takes `spool.lock` on a read-only handle, and while the hub is down it fails
+instead of queueing. The spawn is refused when the guard's program lies in a folder the agent
+writes. The kernel then keeps any shell
 or tool from rewriting or removing the hook file, Grok's trust and settings files and the agent's
 `HOME`. It does not keep a new file out of `.grok/hooks` or `.grok` from being renamed, so with
 `--grok` a shell line that names `.grok`, or `.claude` with `settings`, is refused too. That is a

@@ -48,6 +48,16 @@ pub(crate) fn try_lock(path: &Path) -> Result<Option<Held>> {
     }
 }
 
+/// [`lock_blocking`] for a writer that may be kept from writing the folder, as a sandboxed
+/// agent is: a lock on a read-only handle excludes the same. The file must then be there; what
+/// the holder goes on to write still fails.
+pub(crate) fn lock_blocking_read_only_too(path: &Path) -> Result<Held> {
+    let f = open(path).or_else(|e| File::open(path).map_err(|_| e))?;
+    flock(&f, FlockOperation::LockExclusive)
+        .map_err(|e| anyhow!("lock {}: {e}", path.display()))?;
+    Ok(Held(f))
+}
+
 /// The lock on `path`, however long its holder keeps it: this thread waits. For a holder that
 /// only does local file work.
 pub(crate) fn lock_blocking(path: &Path) -> Result<Held> {
@@ -129,5 +139,20 @@ mod tests {
             try_lock(&dir.path().join("no/x.lock")).is_err(),
             "no such directory"
         );
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_written_still_excludes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("l");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let held = lock_blocking_read_only_too(&path).unwrap();
+        let other = File::open(&path).unwrap();
+        assert!(flock(&other, FlockOperation::NonBlockingLockExclusive).is_err());
+        drop(held);
+        flock(&other, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(lock_blocking_read_only_too(&d.path().join("none/l")).is_err());
     }
 }
