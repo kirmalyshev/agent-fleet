@@ -130,10 +130,13 @@ with the decision and the evidence linked, then spawn on that issue. Never leave
 
 ## Asking the human
 
-Every question to the operator, small, follow-up and repeated ones and approvals to merge, close
-or deploy included, gets a card with `agent-fleet ask` in the same turn. You may also ask it in
-chat. Before you end the turn, check `agent-fleet ask ls`. An answer in chat: withdraw the card
-at once. A repeated question whose card is still open needs no second card.
+A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
+chat repeats it and says that it is on the board. Small, follow-up and repeated questions and
+approvals to merge, close or deploy count. A repeated question whose card is still open needs no
+second card: name the card id. An answer in chat closes the card in the same turn:
+`agent-fleet ask withdraw <ask-id> --reason "<why>"`. Some approvals count for a program only when
+the operator types them in one agent's own window (sending mail, signing in): the card then says,
+from the first time, in which window to answer and gives the sentence to paste.
 
 Use one decisions surface: `agent-fleet ask <task> "<question>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.

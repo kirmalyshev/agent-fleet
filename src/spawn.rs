@@ -424,7 +424,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
             crate::retire::repos_pushed(Path::new(&tree), false)
         })
         .await
-        .unwrap_or_else(|e| Err(e.to_string()));
+        .unwrap_or_else(|e| Err(crate::sweep::Keep::plain(e.to_string())));
         if let Err(why) = proof {
             eprintln!("agent-fleet host: spawn: keeping the stale tree of {branch}: {why}");
             return false;
@@ -1361,9 +1361,14 @@ async fn run_spawn(
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
     let pane = made.pane.as_deref().unwrap_or_default();
+    // A coordinator or a lead (#1538), whichever brief file it was rendered from.
+    let brief = match r.level {
+        Some(Level::Implementer) | None => r.brief.clone(),
+        Some(_) => crate::setup::with_card_rule(r.brief.clone()),
+    };
     let brief = match note {
-        Some(n) => format!("{}\n\n{n}", r.brief),
-        None => r.brief.clone(),
+        Some(n) => format!("{brief}\n\n{n}"),
+        None => brief,
     };
     let brief = if shell {
         brief
@@ -5999,6 +6004,33 @@ profile = "devin"
             ]
         );
         assert!(result(&host).unwrap().ok);
+    }
+
+    /// #1538: a brief from a file older than the card rule still brings it to a lead.
+    #[tokio::test]
+    async fn a_spawned_lead_gets_the_card_rule_and_an_implementer_does_not() {
+        for (level, ruled) in [
+            (Level::RootCoordinator, true),
+            (Level::DomainLead, true),
+            (Level::ImplementationLead, true),
+            (Level::Implementer, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let wt = checkout(dir.path()).join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let made = vec![created(wt.to_str().unwrap())];
+            let (host, stub) = run(dir.path(), &[("worktree.create", made)]).await;
+            let mut r = req(None);
+            r.level = Some(level);
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            assert!(result(&host).unwrap().ok, "{level:?}");
+            let calls = stub.calls.lock().unwrap().clone();
+            let sent = calls.iter().find(|(m, _)| m == "agent.prompt").unwrap();
+            let text = sent.1["text"].as_str().unwrap();
+            assert!(text.contains("do it"), "{text}");
+            let rule = "A question to the operator is a card in the same turn";
+            assert_eq!(text.contains(rule), ruled, "{level:?}: {text}");
+        }
     }
 
     #[tokio::test]

@@ -126,7 +126,8 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     // `changes` is skipped on a push, and a skip runs down the whole chain unless the condition
     // has a status function; with one, each need's result has to be asked for by name.
     let needs = [
-        "build",
+        "clippy",
+        "test",
         "build-macos",
         "web",
         "host-install",
@@ -451,18 +452,17 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
     }
 }
 
-/// #1563: the merge gate reads `build`, and a skipped required job counts as success.
+/// #1563: the merge gate reads `clippy` and `test` themselves. A skipped required job counts as
+/// success, so neither may have a condition.
 #[test]
-fn build_passes_only_when_every_part_succeeded() {
+fn the_required_rust_jobs_run_on_every_pr() {
     let text = workflow();
-    let build = job(&text, "build");
-    for line in [
-        "    needs: [clippy, test]\n",
-        "    if: always()\n",
-        "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
-        "        [ \"$RESULTS\" = \"success success\" ]\n",
-    ] {
-        assert!(build.contains(line), "{line}");
+    for name in ["clippy", "test"] {
+        let job = job(&text, name);
+        assert!(
+            !job.contains("\n    if:") && !job.contains("\n    needs:"),
+            "{name}"
+        );
     }
     assert!(job(&text, "clippy").contains("cargo clippy --all-targets -- -D warnings\n"));
     assert!(job(&text, "test").contains("run: scripts/ci-test.sh\n"));
