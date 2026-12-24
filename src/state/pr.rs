@@ -4435,7 +4435,7 @@ mod tests {
                     agent: reviewer.clone(),
                     host: "h".into(),
                     decide: None,
-                    rule: Some(crate::review::RECORDED_RETIRE_RULE.into()),
+                    rule: Some(crate::state::RECORDED_RETIRE_RULE.into()),
                     replace_lead: None,
                 }),
             )
@@ -4447,7 +4447,7 @@ mod tests {
                 .values()
                 .filter(|r| {
                     r.request.agent == reviewer
-                        && r.request.rule.as_deref() == Some(crate::review::RECORDED_RETIRE_RULE)
+                        && r.request.rule.as_deref() == Some(crate::state::RECORDED_RETIRE_RULE)
                 })
                 .count()
         };

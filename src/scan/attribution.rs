@@ -650,7 +650,7 @@ pub fn attributed_strays(
         if idle || old {
             out.insert(
                 pid,
-                format!("its agent {} gone", crate::spawn::short(&owner)),
+                format!("its agent {} gone", crate::agent_id::short(&owner)),
             );
         }
     }
@@ -2213,7 +2213,10 @@ mod tests {
                     })
                     .map(|(pid, _)| {
                         let o = signal_mirror(*pid).unwrap();
-                        (*pid, format!("its agent {} gone", crate::spawn::short(&o)))
+                        (
+                            *pid,
+                            format!("its agent {} gone", crate::agent_id::short(&o)),
+                        )
                     })
                     .collect();
             assert_eq!(found, expected, "seed {seed}: flagged set");

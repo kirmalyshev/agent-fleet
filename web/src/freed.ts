@@ -12,10 +12,11 @@ export type Disk = {
 };
 
 export type By = 'repo' | 'kind' | 'host';
-export const SPLITS: {by: By; label: string}[] = [
-  {by: 'repo', label: 'Repository'},
-  {by: 'kind', label: 'Kind of data'},
-  {by: 'host', label: 'Machine'},
+/** `short` for a phone, where three long labels do not fit. */
+export const SPLITS: {by: By; label: string; short: string}[] = [
+  {by: 'repo', label: 'Repository', short: 'Repo'},
+  {by: 'kind', label: 'Kind of data', short: 'Kind'},
+  {by: 'host', label: 'Machine', short: 'Machine'},
 ];
 export const NOT_RECORDED = 'Not recorded';
 export const OTHER = 'Other';
