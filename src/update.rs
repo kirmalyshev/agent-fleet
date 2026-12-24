@@ -166,10 +166,7 @@ pub(crate) async fn can_follow(
     if running.starts_with(new.as_str()) {
         return Ok(());
     }
-    let mut c = tokio::process::Command::new("git");
-    c.arg("-C")
-        .arg(clone)
-        .args(["merge-base", "--is-ancestor", running, &new]);
+    let c = crate::git::command_async(clone, &["merge-base", "--is-ancestor", running, &new]);
     // 0: the running commit is an ancestor of the new one (newer); 1: not (older, or unrelated);
     // anything else (git missing, a timeout, a commit it has not fetched): cannot tell yet.
     let cannot = |why: String| {
@@ -241,10 +238,7 @@ async fn wants_batch_ssh(clone: &Path, env_set: bool) -> bool {
     if env_set {
         return false;
     }
-    let mut c = tokio::process::Command::new("git");
-    c.arg("-C")
-        .arg(clone)
-        .args(["config", "--get", "core.sshCommand"]);
+    let c = crate::git::command_async(clone, &["config", "--get", "core.sshCommand"]);
     match limited(c, GIT).await.map(|o| o.status.code()) {
         Ok(Some(1)) => true,
         Ok(Some(0)) => false,
@@ -259,8 +253,7 @@ async fn wants_batch_ssh(clone: &Path, env_set: bool) -> bool {
 
 /// `git -C <clone> <args>`, told not to prompt for ssh when no ssh command is configured.
 async fn git_command(clone: &Path, args: &[&str]) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new("git");
-    c.arg("-C").arg(clone).args(args);
+    let mut c = crate::git::command_async(clone, args);
     // git takes its ssh from GIT_SSH_COMMAND, then core.sshCommand, then GIT_SSH.
     let chosen =
         std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some();
@@ -373,10 +366,7 @@ async fn binary_differs(clone: &Path, from: &str, to: &str) -> Result<bool> {
 
 /// Whether `old` is an ancestor of `new` in `clone`.
 async fn ancestor(clone: &Path, old: &str, new: &str) -> Result<bool> {
-    let mut c = tokio::process::Command::new("git");
-    c.arg("-C")
-        .arg(clone)
-        .args(["merge-base", "--is-ancestor", old, new]);
+    let c = crate::git::command_async(clone, &["merge-base", "--is-ancestor", old, new]);
     let out = limited(c, GIT).await?;
     match out.status.code() {
         Some(0) => Ok(true),

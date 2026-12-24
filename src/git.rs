@@ -1,0 +1,137 @@
+//! How the fleet starts `git` on a repository it names: the one place that says what of the
+//! caller's environment reaches it (#1724). What a caller makes of the answer is its own.
+
+use std::path::Path;
+use std::process::Command;
+
+/// Set, these name another repository, index or object store, and git follows them over `-C`. A
+/// command run from a git hook has some of them.
+const ELSEWHERE: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
+/// `cmd`, and what it starts, finds its repository by its directory alone.
+pub fn by_directory(cmd: &mut Command) {
+    for key in ELSEWHERE {
+        cmd.env_remove(key);
+    }
+}
+
+/// `git -C dir args`, on the repository at `dir` and no other. It takes no optional lock: a
+/// `status` that refreshed the index would hold the lock an agent's own git may need there.
+pub fn command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    by_directory(&mut cmd);
+    cmd
+}
+
+/// `command`, to be awaited.
+pub fn command_async(dir: &Path, args: &[&str]) -> tokio::process::Command {
+    command(dir, args).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(dir: &Path) {
+        let git = |args: &[&str]| {
+            let out = command(dir, args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("f"), "one").unwrap();
+        git(&["add", "f"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "one",
+        ]);
+    }
+
+    #[tokio::test]
+    async fn a_status_in_an_agents_tree_takes_no_index_lock() {
+        let t = tempfile::tempdir().unwrap();
+        repo(t.path());
+        let index = || std::fs::read(t.path().join(".git/index")).unwrap();
+        // The same content with another time: git would like to note that in the index.
+        let touch = |ago: u64| {
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
+            let f = std::fs::File::options()
+                .write(true)
+                .open(t.path().join("f"));
+            f.unwrap().set_modified(at).unwrap();
+        };
+        touch(1000);
+        let before = index();
+        let args = ["status", "--porcelain"];
+        assert_eq!(crate::worktree::git(t.path(), &args).as_deref(), Some(""));
+        assert_eq!(crate::spawn::git(t.path(), &args).await.unwrap(), "");
+        assert_eq!(index(), before, "a status of the fleet wrote the index");
+        // git as it is does write it, so the lines above say something.
+        let plain = Command::new("git")
+            .arg("-C")
+            .arg(t.path())
+            .args(args)
+            .output();
+        assert!(plain.unwrap().status.success());
+        assert_ne!(index(), before);
+    }
+
+    /// The environment of a test cannot change under the others, so the test runs itself again
+    /// as a process that has `GIT_DIR` and the rest set.
+    #[tokio::test]
+    async fn a_set_git_dir_does_not_redirect_it() {
+        const TREE: &str = "AGENT_FLEET_TEST_GIT_TREE";
+        let head = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        if let Some(tree) = std::env::var_os(TREE) {
+            let tree = Path::new(&tree);
+            assert!(std::env::var_os("GIT_DIR").is_some());
+            let own = tree.join(".git").to_string_lossy().into_owned();
+            assert_eq!(crate::worktree::git(tree, &head), Some(own.clone()));
+            assert_eq!(crate::spawn::git(tree, &head).await.unwrap().trim(), own);
+            let status = crate::worktree::git(tree, &["status", "--porcelain"]);
+            assert_eq!(status.as_deref(), Some(""));
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (tree, other) = (root.join("tree"), root.join("other"));
+        for dir in [&tree, &other] {
+            std::fs::create_dir(dir).unwrap();
+            repo(dir);
+        }
+        let set = |cmd: &mut Command| {
+            cmd.env("GIT_DIR", other.join(".git"))
+                .env("GIT_WORK_TREE", &other)
+                .env("GIT_INDEX_FILE", other.join(".git/index"));
+        };
+        let mut again = Command::new(std::env::current_exe().unwrap());
+        again
+            .args(["--exact", "git::tests::a_set_git_dir_does_not_redirect_it"])
+            .env(TREE, &tree);
+        set(&mut again);
+        let out = again.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        // git as it is follows them, `-C` or not.
+        let mut plain = Command::new("git");
+        plain.arg("-C").arg(&tree).args(head);
+        set(&mut plain);
+        let said = String::from_utf8(plain.output().unwrap().stdout).unwrap();
+        assert_eq!(Path::new(said.trim()), other.join(".git"));
+    }
+}
