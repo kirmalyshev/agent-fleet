@@ -191,20 +191,8 @@ pub fn classify(
 }
 
 async fn gh(bin: &str, args: &[&str]) -> Result<Value> {
-    let out = tokio::process::Command::new(bin)
-        .args(args)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("run gh {}", args.join(" ")))?;
-    if !out.status.success() {
-        bail!(
-            "gh {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("gh {}: bad JSON", args.join(" ")))
+    let out = crate::gh::text(bin, args).await?;
+    serde_json::from_str(&out).with_context(|| format!("gh {}: bad JSON", args.join(" ")))
 }
 
 /// The issues in `repo` that `v` closes, and whether it closes any other.
@@ -416,25 +404,9 @@ where
     let comment = format!(
         "Closed by agent-fleet doctor: no live agent owns this branch, and {why}. The branch is kept."
     );
-    let out = tokio::process::Command::new(bin)
-        .args([
-            "pr",
-            "close",
-            &n.to_string(),
-            "-R",
-            repo,
-            "--comment",
-            &comment,
-        ])
-        .output()
-        .await
-        .context("run gh pr close")?;
-    if !out.status.success() {
-        bail!(
-            "gh pr close {n} -R {repo}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    let nn = n.to_string();
+    let args = ["pr", "close", &nn, "-R", repo, "--comment", &comment];
+    crate::gh::text(bin, &args).await?;
     Ok(CloseOut::Closed)
 }
 

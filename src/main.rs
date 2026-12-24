@@ -14,6 +14,7 @@ mod event;
 mod files;
 mod fleet_config;
 mod flow;
+mod gh;
 mod git;
 mod handoff;
 mod heavy;
