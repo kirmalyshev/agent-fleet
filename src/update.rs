@@ -2402,6 +2402,7 @@ chmod +x "$root/bin/agent-fleet"
                         ok: true,
                         text: String::new(),
                     }),
+                    run: Default::default(),
                     since: now - chrono::Duration::minutes(age_min),
                 },
             );
