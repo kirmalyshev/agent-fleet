@@ -828,12 +828,14 @@
           "description": "The disk sample `disk_free`/`disk_total` came from. Free space is statvfs, never a traversal;\n`breakdown` is the separate, cached `dust` answer to what uses the space.",
           "properties": {
             "breakdown": {
+              "description": "Empty with the `breakdown_at` of the report before: left out, and the fold keeps the\nlist it has (#1526). Empty with another `breakdown_at`: measured, and nothing found. No\nwriter leaves it out yet (wire phase 1).",
               "items": {
                 "$ref": "#/$defs/DiskEntry"
               },
               "type": "array"
             },
             "breakdown_at": {
+              "description": "When `breakdown` was measured.",
               "format": "date-time",
               "type": [
                 "string",
@@ -5814,12 +5816,14 @@
           "description": "The disk sample `disk_free`/`disk_total` came from. Free space is statvfs, never a traversal;\n`breakdown` is the separate, cached `dust` answer to what uses the space.",
           "properties": {
             "breakdown": {
+              "description": "Empty with the `breakdown_at` of the report before: left out, and the fold keeps the\nlist it has (#1526). Empty with another `breakdown_at`: measured, and nothing found. No\nwriter leaves it out yet (wire phase 1).",
               "items": {
                 "$ref": "#/$defs/DiskEntry"
               },
               "type": "array"
             },
             "breakdown_at": {
+              "description": "When `breakdown` was measured.",
               "format": "date-time",
               "type": [
                 "string",
