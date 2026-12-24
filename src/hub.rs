@@ -1097,8 +1097,7 @@ fn check_press(press: &str) -> Result<(), Reject> {
     Ok(())
 }
 
-/// The kind of the tell the board's task field sends, and the start of its `ref` (#1496).
-const BOARD_TASK: &str = "TASK";
+/// The start of the `ref` of the tell the board's task field sends (#1496).
 const PRESS_REF: &str = "press:";
 /// How many sent tasks the board lists.
 const GIVEN_SHOWN: usize = 3;

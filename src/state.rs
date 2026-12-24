@@ -21,6 +21,7 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
+pub use given::{BOARD_TASK, GivenWork, Linked, MAX_GIVEN_WORK, Outcome};
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -30,6 +31,7 @@ pub use restarts::Restart;
 mod asks;
 mod episodes;
 mod gates;
+mod given;
 mod jobs;
 mod leads;
 mod mail;
@@ -224,6 +226,10 @@ pub struct State {
     /// `MAX_KILLED`, oldest first out.
     #[serde(default)]
     pub killed: BTreeMap<String, KilledProc>,
+    /// What came of each task given on the board (#1535), keyed by the `TASK`'s event id; at
+    /// most `MAX_GIVEN_WORK`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub given_work: BTreeMap<String, GivenWork>,
     /// Hot process groups no agent or lock owns, keyed `<host>:<pgid>`.
     #[serde(default)]
     pub hogs: BTreeMap<String, Hog>,
@@ -2865,6 +2871,7 @@ impl State {
         }
         self.apply_pr_lifecycle(e, k, agent_down_counted);
         self.apply_leads(e, k, agent_down_counted, retire_was);
+        self.follow_given(e, k);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -2921,6 +2928,7 @@ impl State {
         });
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
+        self.prune_given();
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));
