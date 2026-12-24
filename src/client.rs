@@ -1079,9 +1079,16 @@ impl Client {
     /// The whole log, oldest first: `GET /events` pages (1000 at a time), so keep asking after the
     /// last id until a page comes back empty.
     pub async fn all_events(&self) -> Result<Vec<Event>> {
+        self.events_from(None).await
+    }
+
+    /// The log after the event `after`, oldest first; the whole log with `None`.
+    pub async fn events_from(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let mut all: Vec<Event> = Vec::new();
         loop {
-            let page = self.events_after(all.last().map(|e| e.id.as_str())).await?;
+            let page = self
+                .events_after(all.last().map_or(after, |e| Some(e.id.as_str())))
+                .await?;
             if page.is_empty() {
                 return Ok(all);
             }

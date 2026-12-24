@@ -41,6 +41,7 @@ mod restart;
 mod retire;
 mod retire_state;
 mod review;
+mod room;
 mod rotate;
 mod run_mode;
 mod scan;
@@ -586,6 +587,20 @@ async fn main() -> Result<()> {
                 }
             }
             print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
+        }
+        Cmd::Room => {
+            let client = ctx.client()?;
+            let state = client.state().await?;
+            let since = now - chrono::Duration::hours(24);
+            let events = match room::cursor(&state, since) {
+                Some(id) => client.events_from(Some(id)).await?,
+                None => client.all_events().await?,
+            };
+            let peaks = scorecard::resources(&events, now, now - since)
+                .into_iter()
+                .map(|r| (r.agent, (r.rss_peak_gb * (1u64 << 30) as f64) as u64))
+                .collect();
+            print!("{}", room::render(&room::room(&state, &peaks, now), &state));
         }
         Cmd::Top => print!(
             "{}",
