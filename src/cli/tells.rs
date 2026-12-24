@@ -89,8 +89,17 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     };
     let me = ctx.me().await?;
     ack_shown(ctx, &me).await?;
-    let state = ctx.state_to_show().await?;
+    let mut state = ctx.state_to_show().await?;
     let now = chrono::Utc::now();
+    let waiting = files::localize_mail(
+        &ctx.client()?,
+        &files::received(&ctx.paths.dir),
+        &mut state,
+        &me.id,
+        sweep::real_fs,
+        now,
+    )
+    .await;
     let mail = state.unread_for(&me.id, now);
     if mail.is_empty() {
         println!("no unread tells");
@@ -98,7 +107,11 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     for (id, m) in &mail {
         println!("{}", ui::mail_line(id, m));
     }
+    // One whose file is still to come stays unread: its ring brings the path.
     for ack in read_acks(&state, &me, &ctx.cli.project, now) {
+        if ack.re.as_ref().is_some_and(|id| waiting.contains(id)) {
+            continue;
+        }
         ctx.write(ack).await?;
     }
     Ok(())

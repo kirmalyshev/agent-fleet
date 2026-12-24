@@ -290,6 +290,14 @@ fn fleet_hooks(config_root: &Path) -> Value {
     })
 }
 
+/// Adds a rule to `settings` that lets claude read under `dir`, beside the operator's own.
+fn allow_read(settings: &mut Value, dir: &Path) {
+    let permissions = &mut settings["permissions"];
+    let mut allow = permissions["allow"].as_array().cloned().unwrap_or_default();
+    allow.push(format!("Read(/{}/**)", dir.display()).into());
+    permissions["allow"] = allow.into();
+}
+
 /// The seconds between runs of a lean claude's status line, whatever the operator's says: theirs
 /// is set for a pane they watch, and a fleet of agents at a few seconds costs cores; claude runs
 /// the line after each message too. The host reads the context size off it
@@ -575,6 +583,9 @@ pub(crate) struct Keep<'a> {
     pub mcp: &'a [String],
     /// The main checkout of the agent's worktree, whose local scope is searched too.
     pub checkout: Option<&'a Path>,
+    /// Where the operator's attached files land on this machine (#1713): the agent reads there
+    /// without asking, whatever its permission mode.
+    pub received: Option<&'a Path>,
     /// Leave `--strict-mcp-config` off: it is what drops the account's claude.ai connectors,
     /// and claude has no flag that keeps only those.
     pub connectors: bool,
@@ -749,6 +760,9 @@ fn browser_off_args_for(
             let mut settings = fleet_hooks(root);
             let (policy, herdr) = user_policy(root)?;
             settings.as_object_mut().unwrap().extend(policy);
+            if let Some(dir) = keep.received {
+                allow_read(&mut settings, dir);
+            }
             if !herdr.is_empty() {
                 settings["hooks"]["SessionStart"] = herdr.into();
             }
@@ -1031,6 +1045,7 @@ mod tests {
             mcp: &names,
             connectors: false,
             checkout: None,
+            received: None,
         };
         let args = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap();
         assert!(args.contains(&"--strict-mcp-config".to_string()));
@@ -1045,6 +1060,7 @@ mod tests {
             mcp: &["pdf".to_string()],
             connectors: false,
             checkout: None,
+            received: None,
         };
         let e = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap_err();
         assert!(format!("{e:#}").contains("`pdf`"), "{e:#}");
@@ -1053,6 +1069,7 @@ mod tests {
             mcp: &[],
             connectors: true,
             checkout: None,
+            received: None,
         };
         let with = lean_claude_args(&claude_cfg(&home), &scratch, &on).unwrap();
         let mut lean = lean_claude_args(&claude_cfg(&home), &scratch, &Keep::default()).unwrap();
@@ -1097,6 +1114,7 @@ mod tests {
             let keep = Keep {
                 mcp: &names,
                 checkout: Some(&checkout),
+                received: None,
                 connectors: false,
             };
             browser_off_args_for("claude", &config, "/wt", &scratch, true, &keep)
@@ -1349,6 +1367,7 @@ mod tests {
             let keep = Keep {
                 mcp: &mcp,
                 checkout: Some(Path::new("/other")),
+                received: None,
                 connectors: false,
             };
             browser_launch(&mut prof, config, "/wt", &home.path().join("s"), &keep).unwrap()
@@ -2021,5 +2040,21 @@ profile = "agy"
                 "{above}"
             );
         }
+    }
+
+    #[test]
+    fn the_received_files_are_read_beside_the_operators_own_rules() {
+        let mut none = json!({});
+        allow_read(&mut none, Path::new("/d/received"));
+        assert_eq!(
+            none["permissions"]["allow"],
+            json!(["Read(//d/received/**)"])
+        );
+        let mut own = json!({ "permissions": { "allow": ["Bash(ls)"], "defaultMode": "auto" } });
+        allow_read(&mut own, Path::new("/d/received"));
+        assert_eq!(
+            own["permissions"],
+            json!({ "allow": ["Bash(ls)", "Read(//d/received/**)"], "defaultMode": "auto" })
+        );
     }
 }

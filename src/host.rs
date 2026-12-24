@@ -30,6 +30,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 mod delivery;
 mod disk;
 mod failures;
+mod files;
 mod presence;
 mod quota;
 mod restart;
@@ -186,6 +187,8 @@ pub(crate) struct Host {
     pub(crate) probe: crate::sweep::Prober,
     /// Reads the other instances on this machine, for the idle-tree proof; a test has none.
     pub(crate) others: OthersReader,
+    /// The uploaded files not here yet (`files::Fetch`).
+    fetches: Mutex<HashMap<String, files::Fetch>>,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
@@ -585,6 +588,7 @@ impl Host {
                     })
                 }
             },
+            fetches: Default::default(),
             wake: Notify::new(),
             restarts,
             parked: Mutex::default(),
@@ -1123,9 +1127,11 @@ impl Host {
         // job goes `Idle` — never a flag stuck running (the bug the `Job` replaced).
         let mut dust: Job<()> = Job::default();
         let mut listed: Option<Listed> = None;
+        let mut files_pruned: Option<Instant> = None;
         loop {
             *self.health_step.lock().unwrap() = "waiting for its tick";
             tick.tick().await;
+            self.files_tick(&mut files_pruned).await;
             *self.health_step.lock().unwrap() = "sampling the disk";
             match rustix::fs::statvfs(&worktree_volume) {
                 Ok(s) => {

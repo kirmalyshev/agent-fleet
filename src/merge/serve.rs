@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use super::{
-    Ask, Config, Detach, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config,
-    merged_line, pr_view, run_detaching, terminal_done,
+    Ask, Config, Detach, Merged, NotOpen, Pr, checkout, head_matches, machine_config, merged_line,
+    pr_view, run_detaching, terminal_done,
 };
 use super::{GateStep, UpdateFirst, merge_work};
 use crate::event::{Envelope, Known, MergeStarted, MergeWait, MergeWaiting};
@@ -63,9 +63,7 @@ fn terminal_watch_due(state: &crate::state::State, host: &str) -> Vec<String> {
 /// terminal watch then writes its `merge.done`.
 async fn queued_answer(a: &Ask<'_>) -> Option<String> {
     let (owner, name) = a.repo.split_once('/')?;
-    let out = gh(
-        a.gh,
-        &[
+    let out = a.run_gh(&[
             "api",
             "graphql",
             "-f",
@@ -137,6 +135,7 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
         machine: &Config::default(),
         checkout: &none,
         tick: Duration::from_secs(1),
+        gh_limit: crate::gh::LIMIT,
     };
     follow_terminal(
         (&r.repo, r.pr, &r.sha, r.skip_review.as_deref()),
@@ -313,6 +312,7 @@ pub fn serve(
                 machine: &Config::default(),
                 checkout: &none,
                 tick: Duration::from_secs(1),
+                gh_limit: crate::gh::LIMIT,
             };
             let (ok, text, terminal) = match pr_view(&ask).await {
                 Ok(p) if p.state == "MERGED" && head_matches(&p.head, &r.sha).is_ok() => {
@@ -398,6 +398,7 @@ pub fn serve(
                 machine: &machine_merge,
                 checkout: &co,
                 tick: Duration::from_secs(1),
+                gh_limit: crate::gh::LIMIT,
             };
             // Published in the order they happen, and all of them before the answer.
             let (step, mut steps) = tokio::sync::mpsc::unbounded_channel::<GateStep>();
@@ -588,6 +589,7 @@ mod tests {
                 machine: &Config::default(),
                 checkout: &none,
                 tick: Duration::from_secs(1),
+                gh_limit: crate::gh::LIMIT,
             };
             assert_eq!(queued_answer(&ask).await.is_some(), want, "{queued} {head}");
         }

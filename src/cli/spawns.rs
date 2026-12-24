@@ -16,8 +16,7 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
     let sock = std::env::var_os("HERDR_SOCKET_PATH")
         .map(mux::Mux::herdr)
         .ok_or("this is no herdr pane: HERDR_SOCKET_PATH is unset")?;
-    // Without HERDR_SESSION the caller is in herdr's default session, as `kill` reads it (#762).
-    let here = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+    let here = mux::session_here(|k| std::env::var(k).ok()).ok_or("this is no herdr pane")?;
     if here != session {
         return Err(format!("it runs in herdr session {session}, not {here}"));
     }

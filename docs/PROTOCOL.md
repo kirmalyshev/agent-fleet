@@ -650,6 +650,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 |---|---|---|
 | `POST` | `/events` | append one event; `200 {"id", "duplicate"}`, or `400/401/403/409/413/415/422/500` with `{"error"}` |
 | `GET` | `/events?after=<id>&limit=<n>` | the log in arrival order after the given event, at most `limit` (default 1000); `410` if the cursor is not in the log |
+| `GET` | `/events?types=<a>,<b>` | the same, only the events of those types, through the index on the type (#1722). A hub from before answers every type, so the reader picks its own |
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state; gzip-encoded when the client accepts it. The CLI and the host ask for that unless the hub runs on their machine: its URL is written as loopback (`localhost`, `127.*`, `::1`) and the instance's own `hub.db` or its write-ahead log was written in the last 10 minutes. The near end of a tunnel has the address but no such log |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
@@ -658,9 +659,12 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
 | `POST` | `/board/task` | `{text, press}`: the operator gives the fleet work (#1496); shared token only. The hub writes `msg.sent` from `human:board` to `coordinator`, kind `TASK`, `ref` `press:<press>` (1 to 64 characters), `project` the coordinator's session: `200 {id, duplicate, now}`. The same `press` again writes nothing (`duplicate: true`; `id` is empty once the fold has dropped the tell). `400` for an empty text or an event over 64 KiB, `409` when no coordinator is up |
 | `GET` | `/board/panes` | `{panes: [{agent, role, domain, host, life, state, reason}]}`: the root coordinator, then the domain leads that are up, by declared role (#1397). `reason` says why one has no terminal (another host, no herdr session of that name here, an Orca terminal (`term_…`) that is closed or not titled `fleet:<name>`, or a tmux pane `%N` that is gone, is in no fleet window or no longer carries the agent's name), or is null; no pane id is sent. Shared token only |
-| `GET` | `/board/pane?agent=<id>` | a WebSocket onto that agent's pane (#1397). No `Authorization` header: the client offers the subprotocols `agent-fleet.pane` and `token.<the shared token in hex>`; the hub answers with the first. Refused before the upgrade: `403` without an `Origin` naming the request's own `Host`, `401` for a missing or wrong token, `403` for a scoped one or an agent `/board/panes` does not list, `409` with the reason for one with no terminal. Hub to client, JSON text: for an Orca pane first `{"type":"reads"}`, which says there is no history and no held size (both are refused); then `terminal.frame` messages (`bytes` in base64, `width` and `height` the pane's), herdr's own lines on herdr; on tmux the first is the screen as it is and the rest the program's own output, queries and mode switches included, which the client must not answer or act on for mouse and focus; on Orca each is the whole screen as `terminal read --screen` gives it (plain text without blank rows, the composer's `draft` put on the last prompt line, cursor hidden, at least 80 × 24), read about once a second and sent when it changed (the view ends on a read that says `terminal_not_found`, or after three failed reads in a row), `{"type":"history","text"}`, `{"type":"refused","reason"}` for input not typed, and `{"type":"gone","reason"}` before the close when the pane closed or the agent left it. Client to hub: `{"type":"text","text"}` (bytes as typed), `{"type":"paste","text"}`, `{"type":"key","key":"up"\|"down"\|"left"\|"right"}`, `{"type":"history"}` (the last 2000 lines), `{"type":"fit","cols","rows"}` (hold the pane at that size: `herdr terminal session control` without takeover, or tmux `resize-window`, whose window gets its size back when the hold ends; clamped to 20–500 and 5–200) and `{"type":"release"}`; anything else is ignored. The hub answers both with `{"type":"fit","on"}`, and sends `on: false` and a `refused` with the reason when the multiplexer ends the hold. The hold also ends with the socket. The hub pings every 30 s and ends a socket that leaves two pings unanswered; time before the first ping does not count. On Orca every write first checks that the terminal is titled `fleet:<name>` and `agent list` still has an agent in it; a paste is always bracketed and at most 100 000 bytes. Nothing typed or shown is logged |
+| `GET` | `/board/pane?agent=<id>` | a WebSocket onto that agent's pane (#1397). No `Authorization` header: the client offers the subprotocols `agent-fleet.pane` and `token.<the shared token in hex>`; the hub answers with the first. Refused before the upgrade: `403` without an `Origin` naming the request's own `Host`, `401` for a missing or wrong token, `403` for a scoped one or an agent `/board/panes` does not list, `409` with the reason for one with no terminal. Hub to client, JSON text: for an Orca pane first `{"type":"reads"}`, which says there is no history and no held size (both are refused); then `terminal.frame` messages (`bytes` in base64, `width` and `height` the pane's), herdr's own lines on herdr; on tmux the first is the screen as it is and the rest the program's own output, queries and mode switches included, which the client must not answer or act on for mouse and focus; on Orca each is the whole screen as `terminal read --screen` gives it (plain text without blank rows, the composer's `draft` put on the last prompt line, cursor hidden, at least 80 × 24), read about once a second and sent when it changed (the view ends on a read that says `terminal_not_found`, or after three failed reads in a row), `{"type":"history","text"}`, `{"type":"refused","reason"}` for input not typed, and `{"type":"gone","reason"}` before the close when the pane closed or the agent left it. Client to hub: `{"type":"text","text"}` (bytes as typed), `{"type":"paste","text"}`, `{"type":"file","file"}` (an uploaded file's path on the hub's machine, escaped as a dropped file is and pasted with no Enter), `{"type":"key","key":"up"\|"down"\|"left"\|"right"}`, `{"type":"history"}` (the last 2000 lines), `{"type":"fit","cols","rows"}` (hold the pane at that size: `herdr terminal session control` without takeover, or tmux `resize-window`, whose window gets its size back when the hold ends; clamped to 20–500 and 5–200) and `{"type":"release"}`; anything else is ignored. The hub answers both with `{"type":"fit","on"}`, and sends `on: false` and a `refused` with the reason when the multiplexer ends the hold. The hold also ends with the socket. The hub pings every 30 s and ends a socket that leaves two pings unanswered; time before the first ping does not count. On Orca every write first checks that the terminal is titled `fleet:<name>` and `agent list` still has an agent in it; a paste is always bracketed and at most 100 000 bytes. Nothing typed or shown is logged |
 | `POST` | `/asks/<ask>/images` | the raw bytes of one picture for an open Inbox ask; `200 {"name"}`, `400` (not a picture, not a canonical ask id, no such ask), `403` (a token that may not post as the asker, or an ask outside the Inbox), `409` (closed, already 8, or all pictures at 512 MiB), `413` (a body over 5 MiB) |
 | `GET` | `/asks/<ask>/images/<name>` | one stored picture with its own content type and `nosniff`; `404` for a name the hub did not store |
+| `POST` | `/files?name=<given name>` | the raw bytes of one file for a text to an agent; shared token and the hub's own page (`Origin`) only. `200 {file, name, marker}`; `400` (neither a picture nor UTF-8 text), `403`, `409` (the 512 MiB it shares with the asks' pictures is full, or the hub's disk floor), `413` (over 10 MiB). See Attached files |
+| `GET` | `/files?host=<host>` | a host says it brings attached files; its own token or the shared one |
+| `GET` | `/files/<file>` | one attached file, for any fleet token, as a picture or `text/plain` with `nosniff`; `404` for a name the hub does not have |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
@@ -3940,6 +3944,39 @@ tree: each repository, its worktrees with unpushed and dirty work, what they run
 findings, the agents in them with state, CPU and memory, and the tasks those agents hold with
 their blockers; then agents outside a known worktree, and open tasks with no agent up, by project.
 
+## Attached files
+
+The operator attaches pictures (PNG, JPEG, GIF, WebP) and text files (any UTF-8 without a NUL,
+kept as `.txt`) to what they write to an agent (#1713), at most 10 MiB each and 8 a message. The
+kind is read off the bytes. The hub keeps each as `files/<ulid>.<ext>` beside its log (directory
+0700, file 0600). The given name is only shown: control and direction characters are dropped,
+quotes and brackets replaced, 80 characters at most.
+
+No event carries a file. A text names one as `[file "<name>" af:<ulid>.<ext>]`, in the ordinary
+`msg.sent` or answer. Only that exact form is a file; anything else is plain text and never part
+of a path. A host or `agent-fleet` on the reader's machine swaps it for
+`[file "<name>" af:<ulid>.<ext> at <path>]`, the path in its own `received/` directory. The
+reference stays, so a tell that quotes it, from any agent, is swapped again for its own reader.
+
+- A host brings a tell's files before it types the tell, and a spawn's brief likewise. While one
+  is on its way the agent's other tells ring. After 5 tries 30 s apart, or at once when the hub
+  no longer has it, the text says `[file "<name>" did not arrive: <why>]`, and the host lists the
+  failure in its `host.health`. It keeps its own disk floor, and writes a `.part` file first.
+- `agent-fleet read` swaps the same way, bringing what is not there. `hook unread` brings
+  nothing: it prints the tells whose files are here and holds the others. A tell whose file has
+  not come stays unread, so its ring brings the path.
+- A host says every minute that it brings files (`GET /files?host=`). `/board/task` and
+  `/board/answer` refuse (`409`) a text with files for an agent whose host has not said so for 3
+  minutes: an older host would type the reference and no path. An older hub answers `404`, which a
+  host ignores. So hub and hosts update in either order.
+- A claude agent the fleet starts lean (spawned, or the coordinator) gets a `Read` allow rule
+  for `received/`, so a file there raises no permission dialog in any permission mode. An agent
+  started by hand reads it under its own settings; in `default` mode claude asks first.
+- A terminal's file (`/board/pane`) is the hub's own copy: the view reaches only its machine.
+- Files go 7 days after upload, by the time in their names: the hub and every host remove, at
+  start and hourly, the regular files in `files/` and `received/` named `<ulid>.<ext>` (or a
+  `.<pid>.<n>.part` of one), and nothing else.
+
 ## Instances
 
 One machine can run several fleets, one per project or product. `--instance <name>` (or
@@ -3973,7 +4010,7 @@ hub, with nothing set in their environment.
 Everything of an instance lives in one data directory: `AGENT_FLEET_HOME`, or the platform data
 directory (`directories` crate) for the default instance and `instances/<name>` under it for
 the others: `hub.db`, `hub.state.json` (the hub's saved state), `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
-`hub-tokens` (the hub's scoped tokens), `hub` (the
+`files/` (the hub's attached files) and `received/` (a host's copies), `hub-tokens` (the hub's scoped tokens), `hub` (the
 hub's URL, written by `agent-fleet hub` unless `--db` names another db), and the lock files `spool.lock` and `spool.flush`. `AGENT_FLEET_TOKEN_FILE` and `agent-fleet hub --db` move
 the token and the hub database elsewhere.
 
