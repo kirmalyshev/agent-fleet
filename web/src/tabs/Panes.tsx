@@ -18,6 +18,7 @@ import {age, type Board} from '../board.ts';
 import {offerTalk, openPanel} from '../BoardKeys.tsx';
 import {inboxItems, inboxOrder, type Item} from '../inbox.ts';
 import {cardOf, setCard, useAnswers, useKept} from '../inboxStore.ts';
+import {plain} from '../attach.ts';
 import {PaneTerm} from '../PaneTerm.tsx';
 import {PlainWords} from '../PlainWords.tsx';
 import {useKeptInSight, useSeen} from '../seen.ts';
@@ -84,7 +85,7 @@ function QuestionLine({item, isAnswered, isPhone, onOpen}: {item: Item; isAnswer
       </span>
       <StackItem size="fill" style={{minWidth: 0}}>
         <Text maxLines={1} hasTruncateTooltip="below">
-          {isAnswered ? `Answered: ${item.answer!.answer}` : <PlainWords text={item.ask.question} />}
+          {isAnswered ? `Answered: ${plain(item.answer!.answer)}` : <PlainWords text={item.ask.question} />}
         </Text>
       </StackItem>
       <Button size="sm" variant={isAnswered ? 'ghost' : 'primary'} label={isAnswered ? 'Change' : 'Answer'} data-answer={isAnswered ? undefined : ''} style={finger} onClick={onOpen} />

@@ -513,3 +513,31 @@ for (const [where, view] of [['1440', DESK], ['390', PHONE]] as const) {
       assert.ok((await menu()) < 60, 'kept over a reload');
     }));
 }
+
+test('a file picked at a terminal is uploaded and then pasted by its name', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.txt', name: 'n', marker: 'm'}}));
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    await page.locator('[data-talk] input[type=file]').first().setInputFiles({name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.from('words')});
+    await arrived(pane.said, 1);
+    assert.deepEqual(pane.said, [{type: 'file', file: 'f.txt'}]);
+    assert.equal(await page.locator('[data-attached]').count(), 0);
+  }));
+
+test('a picture pasted into the terminal goes as a file, and copied text still goes as text', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.png', name: 'n', marker: 'm'}}));
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    for (const isFile of [true, false]) {
+      await page.locator('[data-pane] textarea').evaluate((area, isFile) => {
+        const data = new DataTransfer();
+        if (isFile) data.items.add(new File(['bytes'], 'n.png', {type: 'text/plain'}));
+        else data.setData('text/plain', 'words');
+        area.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      }, isFile);
+      await arrived(pane.said, isFile ? 1 : 2);
+    }
+    assert.deepEqual(pane.said, [{type: 'file', file: 'f.png'}, {type: 'paste', text: 'words'}]);
+  }));

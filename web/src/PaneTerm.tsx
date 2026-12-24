@@ -8,9 +8,12 @@ import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {useTheme} from '@astryxdesign/core/theme';
+import {AttachButton, Chips, takesFiles} from './Attach.tsx';
+import {moved, type Attached, type Move} from './attach.ts';
 import {keyFor, spoken} from './keys.ts';
 import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
+import {attached, forgetFile, upload} from './upload.ts';
 
 const RETRY_MS = 2000;
 const FONT = "'JetBrains Mono Variable', monospace";
@@ -55,7 +58,7 @@ function History({text, cols, rows, fontSize, mode}: {text: string; cols: number
 export function PaneTerm({agent, token, below}: {agent: string; token: string; /** Between the terminal and a phone's keys. */ below?: ReactNode}) {
   const box = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
-  const send = useRef<(input: Input) => void>(() => {});
+  const send = useRef<(input: Input) => boolean>(() => false);
   const [link, setLink] = useState<Link>({state: 'connecting'});
   const [refused, setRefused] = useState<string | null>(null);
   const [history, setHistory] = useState<string | null>(null);
@@ -64,9 +67,51 @@ export function PaneTerm({agent, token, below}: {agent: string; token: string; /
   const [isFitted, setFitted] = useState(false);
   // The hub can only read this pane's screen (Orca): no history and no resize.
   const [onlyReads, setOnlyReads] = useState(false);
+  // This pane's own files on their way: up to three terminals are drawn at once.
+  const [files, setFiles] = useState<Attached[]>([]);
+  const waiting = useRef<Attached[]>([]);
+  const isDrawn = useRef(true);
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const isTouch = useMediaQuery('(any-pointer: coarse)');
   const mode: Mode = useTheme().mode === 'light' ? 'light' : 'dark';
+
+  const show = (next: Attached[]) => {
+    waiting.current = next;
+    if (isDrawn.current) setFiles(next);
+  };
+  const remove = (file: Attached) => {
+    forgetFile(file.key);
+    show(waiting.current.filter(f => f.key !== file.key));
+  };
+  // Uploaded, its path is pasted and its chip goes; a removed one, or one of a pane left, is not.
+  const move = (key: string) => (change: Move) => {
+    const file = waiting.current.find(f => f.key === key);
+    if (!file || !isDrawn.current) return;
+    const next = moved(file, change);
+    if (next.phase === 'done' && send.current({type: 'file', file: next.file!})) return remove(next);
+    const failed = next.phase === 'done' ? moved(file, {do: 'fail', error: 'the terminal is not connected'}) : next;
+    show(waiting.current.map(f => (f.key === key ? failed : f)));
+  };
+  const add = (some: File[]) => {
+    for (const file of some) {
+      const entry = attached(file, waiting.current);
+      show([...waiting.current, entry]);
+      upload(entry, move(entry.key));
+    }
+  };
+  const retry = (file: Attached) => {
+    show(waiting.current.map(f => (f.key === file.key ? moved(f, {do: 'retry'}) : f)));
+    upload(file, move(file.key));
+  };
+  const addNow = useRef(add);
+  addNow.current = add;
+  useEffect(() => {
+    isDrawn.current = true;
+    return () => {
+      isDrawn.current = false;
+      waiting.current.forEach(file => forgetFile(file.key));
+    };
+  }, []);
 
   useEffect(() => {
     const term = new Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
@@ -121,9 +166,10 @@ export function PaneTerm({agent, token, below}: {agent: string; token: string; /
     };
     // Nothing is kept to send later: what is typed at a pane that is not live goes nowhere.
     send.current = input => {
-      if (now.state !== 'live') return;
+      if (now.state !== 'live') return false;
       setRefused(null);
       socket.send(JSON.stringify(input));
+      return true;
     };
     term.onData(data => send.current(typed(data)));
     term.attachCustomKeyEventHandler(event => {
@@ -135,6 +181,9 @@ export function PaneTerm({agent, token, below}: {agent: string; token: string; /
     const paste = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      // A copied file or screenshot; a copied text has none.
+      const copied = [...(event.clipboardData?.files ?? [])];
+      if (copied.length) return addNow.current(copied);
       const text = event.clipboardData?.getData('text/plain');
       if (text) send.current(pasted(text));
     };
@@ -171,6 +220,7 @@ export function PaneTerm({agent, token, below}: {agent: string; token: string; /
           <Button size="sm" variant="secondary" label="Back to live" onClick={() => setHistory(null)} />
         )}
         {!onlyReads && <Button size="sm" variant={isFitted ? 'primary' : 'secondary'} label={isFitted ? 'Release size' : 'Fit to this screen'} isDisabled={link.state !== 'live'} onClick={fit} />}
+        {!onlyReads && <AttachButton add={add} isDisabled={link.state !== 'live'} />}
         {/* A phone has no room for the hint; the socket's state still shows. */}
         {(!isNarrow || note) && (
           <Text type="supporting" color="secondary">
@@ -180,8 +230,14 @@ export function PaneTerm({agent, token, below}: {agent: string; token: string; /
         )}
       </HStack>
       {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
+      <Chips files={files} onRemove={remove} onRetry={retry} />
+      <div aria-live="polite">
+        {files.some(f => f.phase === 'failed') && <Text type="supporting">{`Not pasted: ${files.filter(f => f.phase === 'failed').map(f => `${f.label} (${f.error})`).join(', ')}.`}</Text>}
+      </div>
       <div
         ref={box}
+        onDragOver={takesFiles(add).onDragOver}
+        onDrop={takesFiles(add).onDrop}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>

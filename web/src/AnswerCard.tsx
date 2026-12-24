@@ -9,6 +9,8 @@ import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {ArrowUp} from 'lucide-react';
+import {Attaching} from './Attach.tsx';
+import {waits} from './attach.ts';
 import {ExtLink} from './ExtLink.tsx';
 import {currentIndex, deurl, needsNote, optParts, recommendedIndex, shortText, shortUrl, urlsIn, type Item} from './inbox.ts';
 import {setCard, type Card as Kept} from './inboxStore.ts';
@@ -70,6 +72,7 @@ function Field({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}
   const hasOptions = (item.ask.options?.length ?? 0) > 0;
   return (
     <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))}>
+      <Attaching field={item.id}>
       <HStack gap={2} vAlign="end" data-keep-seen="">
         <StackItem size="fill" style={{minWidth: 0}}>
           <TextArea
@@ -82,8 +85,9 @@ function Field({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}
             onChange={value => setCard(item.id, {draft: value})}
           />
         </StackItem>
-        <IconButton label="Send" variant="secondary" icon={<Icon icon={ArrowUp} />} isDisabled={!draft.trim()} onClick={() => actions.send(item)} />
+        <IconButton label="Send" variant="secondary" icon={<Icon icon={ArrowUp} />} isDisabled={!draft.trim() || !!waits(draft, kept.files)} onClick={() => actions.send(item)} />
       </HStack>
+      </Attaching>
       {isConfirming ? (
         <VStack gap={2}>
           <Text type="supporting" color="secondary" wordBreak="break-word">{`Approve exactly: “${item.ask.question}”`}</Text>

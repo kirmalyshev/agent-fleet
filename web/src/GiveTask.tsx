@@ -13,6 +13,8 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
+import {Attaching} from './Attach.tsx';
+import {composed, plain, waits} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
 import type {Item} from './inbox.ts';
 import {NEW_TASK, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
@@ -195,13 +197,13 @@ export function GiveTask({
   /** The window's title row, drawn with what belongs in it: a phone's Send. */
   titleRow?: (send: ReactNode) => ReactNode;
 }) {
-  const draft = useKept().cards[NEW_TASK]?.draft ?? '';
+  const {draft = '', files} = useKept().cards[NEW_TASK] ?? {};
   const mine = useAnswers()[NEW_TASK];
   const {isFocused, onFocus, onBlur} = useHeldFocus();
-  const text = draft.trim();
+  const text = composed(draft, files).trim();
   const isSending = mine?.phase === 'saving';
   const isUp = given.coordinator !== null;
-  const canSend = text !== '' && isUp && !isSending;
+  const canSend = text !== '' && isUp && !isSending && !waits(draft, files);
   const {isMobile} = useAppShellMobile();
   const sendKey = useSendKey();
   const field = useRef<HTMLTextAreaElement>(null);
@@ -243,6 +245,7 @@ export function GiveTask({
   };
 
   const input = (
+    <Attaching field={NEW_TASK}>
     <textarea
       ref={field}
       aria-label={ASKS}
@@ -255,6 +258,7 @@ export function GiveTask({
       onChange={event => write(event.target.value)}
       style={isDialog ? WINDOW_FIELD : FIELD}
     />
+    </Attaching>
   );
   const helper = (
     <Text type="supporting" color="secondary">
@@ -327,13 +331,13 @@ export function GiveTask({
         <VStack gap={2} aria-live="polite">
           {/* Without the field above, the lines say what they are. */}
           {!hasField && <Heading level={5} accessibilityLevel={2} color="secondary">Sent to the coordinator</Heading>}
-          {onItsWay && <Sent state="sent" says={taskSays({state: 'sent'})} text={mine!.answer} said={onItsWay} />}
+          {onItsWay && <Sent state="sent" says={taskSays({state: 'sent'})} text={plain(mine!.answer)} said={onItsWay} />}
           {given.sent.map(g => (
             <Sent
               key={g.id}
               state={g.state}
               says={taskSays(g)}
-              text={g.text}
+              text={plain(g.text)}
               said={`${taskSays(g).word} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
               agents={g.agents}
               more={g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
