@@ -3571,7 +3571,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
    wholesale and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
-   is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
+   is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/`, with line tables as its only debug info, runs
    `cargo clippy --all-targets -- -D warnings` and `cargo test` (which builds the binary too; `tests/two_hosts.rs` runs beside the other test binaries, #1790), printing how long each
    took and each test binary of 10 s or more, skipping the tests named in
    `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; a failed cargo step also prints the failed tests and the start

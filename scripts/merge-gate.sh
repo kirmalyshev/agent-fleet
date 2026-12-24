@@ -28,6 +28,10 @@ tree="$(dirname "$(dirname "$common")")/merge-gate.result"
 logs="$(dirname "$tree")/merge-gate.logs"
 log="$logs/$n.log"
 
+# File and line in a panic or a backtrace, without the rest of the debug info: the test compile
+# takes about half as long (#1790).
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only
+
 step() { echo "merge gate: $*"; }
 now() { date +%s; }
 fail() { echo "MERGE GATE: $*" >&2; exit 1; }
