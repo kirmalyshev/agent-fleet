@@ -30,7 +30,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
-use crate::state::{AskState, State};
+use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -722,35 +722,82 @@ impl Hub {
     /// newest ones sent from the board (the fold keeps an ended tell for a day).
     fn given(&self, now: chrono::DateTime<chrono::Utc>) -> Value {
         use crate::tell::MailState as S;
-        let mut sent: Vec<_> = self
+        let mail: BTreeMap<&String, _> = self
             .state
             .mail
             .iter()
             .filter(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.kind == BOARD_TASK)
             .collect();
-        sent.sort_by(|a, b| (b.1.msg.since, b.0).cmp(&(a.1.msg.since, a.0)));
-        let sent: Vec<Value> = sent
+        // Listed while its tell is kept, and after that while its work is unfinished.
+        let mut ids: Vec<(chrono::DateTime<chrono::Utc>, &String)> =
+            mail.iter().map(|(id, m)| (m.msg.since, *id)).collect();
+        ids.extend(
+            self.state
+                .given_work
+                .iter()
+                .filter(|(id, _)| !mail.contains_key(id))
+                .map(|(id, w)| (w.since, id)),
+        );
+        ids.sort_by(|a, b| b.cmp(a));
+        let sent: Vec<Value> = ids
             .into_iter()
             .take(GIVEN_SHOWN)
-            .map(|(id, m)| {
-                let state = match m.state() {
-                    S::Sent if now - m.msg.since >= crate::doctor::UNDELIVERED => "late",
-                    S::Sent => "sent",
+            .map(|(since, id)| {
+                let m = mail.get(id);
+                let state = match m.map(|m| m.state()) {
+                    Some(S::Sent) if now - since >= crate::doctor::UNDELIVERED => "late",
+                    Some(S::Sent) => "sent",
                     // `Dropped`: rung by a host that asks for no `msg.read`.
-                    S::Delivered { .. } | S::Digested { .. } | S::Dropped { .. } => "delivered",
-                    S::Read { .. } => "read",
-                    S::DeadLettered { .. } => "dead",
+                    Some(S::Delivered { .. } | S::Digested { .. } | S::Dropped { .. }) => {
+                        "delivered"
+                    }
+                    // Agents linked to it: it was read before its tell was let go.
+                    Some(S::Read { .. }) | None => "read",
+                    Some(S::DeadLettered { .. }) => "dead",
                 };
+                let work = self.state.given_work.get(id);
+                let text = m.map(|m| m.msg.text.as_str());
                 json!({
                     "id": id,
-                    "press": m.msg.reference.strip_prefix(PRESS_REF),
-                    "text": m.msg.text,
-                    "since": m.msg.since,
+                    "press": m.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF)),
+                    "text": text.or_else(|| work.map(|w| w.text.as_str())),
+                    "since": since,
                     "state": state,
+                    "outcome": work.map(|w| self.state.outcome_of(w)),
+                    "agents": work.map(|w| self.started_for(w)).unwrap_or_default(),
                 })
             })
             .collect();
         json!({ "coordinator": self.state.coordinator(), "sent": sent })
+    }
+
+    /// The agents of one board task's work, each under the one that linked it.
+    fn started_for(&self, work: &crate::state::GivenWork) -> Vec<Value> {
+        work.agents
+            .iter()
+            .map(|(id, linked)| {
+                let agent = self.state.agents.get(id);
+                let host = id
+                    .strip_prefix("agent:")
+                    .and_then(|rest| rest.split('/').next());
+                let tasks: Vec<Value> = linked
+                    .tasks
+                    .iter()
+                    .filter_map(|t| {
+                        let task = self.state.tasks.get(t)?;
+                        Some(json!({ "id": t, "title": task.title, "state": task.state() }))
+                    })
+                    .collect();
+                json!({
+                    "id": id,
+                    "by": linked.by,
+                    "host": host,
+                    // Absent: the agent is not up, so queued, retired or gone.
+                    "state": agent.map(|a| a.state),
+                    "tasks": tasks,
+                })
+            })
+            .collect()
     }
 
     /// Whether the operator may answer `ask` with `answer` now; writes nothing.
@@ -6268,6 +6315,44 @@ console.log("ok");
         assert_eq!(given().await["sent"][0]["state"], "delivered");
         move_to(Known::MsgRead(event::MsgRead {}), agent(root));
         assert_eq!(given().await["sent"][0]["state"], "read");
+        assert_eq!(given().await["sent"][0]["outcome"], "unlinked");
+
+        // The coordinator passes it on: the agent shows under the task (#1535).
+        let worker = "agent:h/s/worker";
+        presence(
+            &mut shared.lock().unwrap(),
+            worker,
+            Some(AgentState::Working),
+        );
+        let go = Envelope::new(
+            agent(root),
+            "p",
+            Known::MsgSent(event::MsgSent {
+                to: worker.into(),
+                kind: "GO".into(),
+                reference: id.into(),
+                text: "fix it".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        {
+            let mut h = shared.lock().unwrap();
+            h.submit(&serde_json::to_value(go).unwrap()).unwrap();
+        }
+        let sent = given().await["sent"][0].clone();
+        assert_eq!(sent["outcome"], "working");
+        assert_eq!(
+            sent["agents"],
+            json!([{"id": worker, "by": root, "host": "h", "state": "working", "tasks": []}])
+        );
+        shared.lock().unwrap().state.mail.remove(id);
+        let kept = given().await["sent"][0].clone();
+        assert_eq!(
+            (&kept["text"], &kept["state"]),
+            (&json!("fix the login\nand test it"), &json!("read")),
+            "listed while its work is unfinished"
+        );
 
         // The fold drops an ended tell after a day: the log still refuses a second one.
         shared.lock().unwrap().state.mail.clear();

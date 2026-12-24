@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Event, State};
@@ -21,7 +22,7 @@ const PASSES: &str = "GO";
 pub const MAX_GIVEN_WORK: usize = 64;
 
 /// One task given on the board.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GivenWork {
     pub text: String,
     pub since: DateTime<Utc>,
@@ -29,7 +30,7 @@ pub struct GivenWork {
     pub agents: BTreeMap<String, Linked>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Linked {
     /// Who linked it: the sender of the tell, or the agent that spawned it.
     pub by: String,
@@ -172,7 +173,9 @@ impl State {
         let gone: Vec<String> = self
             .given_work
             .iter()
-            .filter(|(id, w)| !self.mail.contains_key(*id) && self.outcome_of(w) != Outcome::Working)
+            .filter(|(id, w)| {
+                !self.mail.contains_key(*id) && self.outcome_of(w) != Outcome::Working
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
@@ -189,5 +192,203 @@ impl State {
             };
             self.given_work.remove(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{
+        Actor, ActorKind, Envelope, Level, MsgSent, SpawnRequested, TaskAssigned, TaskStateChanged,
+    };
+    use crate::state::tests::role;
+
+    const ROOT: &str = "agent:h/s/root";
+    const LEAD: &str = "agent:h/s/lead";
+    const A: &str = "agent:h/s/a";
+    const B: &str = "agent:h/s/b";
+
+    fn ev(by: &str, body: Known) -> Envelope<Known> {
+        let kind = match by {
+            BOARD_ACTOR => ActorKind::Human,
+            _ => ActorKind::Agent,
+        };
+        Envelope::new(
+            Actor {
+                kind,
+                id: by.into(),
+            },
+            "p",
+            body,
+        )
+    }
+
+    fn tell(by: &str, to: &str, kind: &str, reference: &str) -> Event {
+        ev(
+            by,
+            Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: reference.into(),
+                text: "do it".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event()
+    }
+
+    /// A fleet with a root coordinator, and the id of a task given on the board.
+    fn given() -> (State, String) {
+        let mut s = State::fold(&[role(ROOT, Level::RootCoordinator)]);
+        let task = tell(BOARD_ACTOR, "coordinator", BOARD_TASK, "press:1");
+        s.apply(&task);
+        (s, task.id)
+    }
+
+    fn spawn(s: &mut State, by: &str, agent: &str) {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "x", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        s.apply(&ev(by, Known::SpawnRequested(Box::new(request))).into_event());
+    }
+
+    fn assign(s: &mut State, agent: &str, task: &str) -> String {
+        let e = ev(
+            agent,
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: agent.into(),
+                lead: None,
+            }),
+        )
+        .task(task)
+        .into_event();
+        s.apply(&e);
+        e.id
+    }
+
+    fn finish(s: &mut State, agent: &str, task: &str, attempt: &str, state: TaskState) {
+        let body = Known::TaskState(TaskStateChanged { state });
+        s.apply(&ev(agent, body).task(task).re(attempt).into_event());
+    }
+
+    fn outcome(s: &State, id: &str) -> Outcome {
+        s.outcome_of(&s.given_work[id])
+    }
+
+    fn agents<'a>(s: &'a State, id: &str) -> Vec<&'a str> {
+        s.given_work[id].agents.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_new_leads_agents_count_without_a_tell_and_done_needs_all_of_them() {
+        let (mut s, t) = given();
+        assert_eq!(outcome(&s, &t), Outcome::Unlinked, "nothing is known yet");
+        spawn(&mut s, ROOT, LEAD);
+        s.apply(&tell(ROOT, LEAD, "GO", &t));
+        spawn(&mut s, LEAD, A);
+        spawn(&mut s, LEAD, B);
+        assert_eq!(agents(&s, &t), [A, B, LEAD]);
+        let a = assign(&mut s, A, "task:o/r#1");
+        let b = assign(&mut s, B, "task:o/r#2");
+        finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
+        assert_eq!(outcome(&s, &t), Outcome::Working);
+        finish(&mut s, B, "task:o/r#2", &b, TaskState::Completed);
+        assert_eq!(outcome(&s, &t), Outcome::Done, "the lead only passed it on");
+    }
+
+    #[test]
+    fn a_task_assigned_before_the_go_counts_and_a_failed_one_says_so() {
+        let (mut s, t) = given();
+        spawn(&mut s, ROOT, A);
+        let a = assign(&mut s, A, "task:o/r#1");
+        s.apply(&tell(ROOT, A, "GO", &t));
+        assert_eq!(outcome(&s, &t), Outcome::Working);
+        finish(&mut s, A, "task:o/r#1", &a, TaskState::Failed);
+        assert_eq!(outcome(&s, &t), Outcome::Failed);
+    }
+
+    #[test]
+    fn a_lead_already_running_passes_it_on_by_tell_only() {
+        let (mut s, t) = given();
+        // Spawned before the task was given: not of this fold, so it has no new spawn.
+        assign(&mut s, LEAD, "task:o/r#9");
+        s.apply(&tell(ROOT, LEAD, "GO", &t));
+        spawn(&mut s, LEAD, B);
+        assert_eq!(agents(&s, &t), [LEAD], "what it spawns may be other work");
+        assert_eq!(outcome(&s, &t), Outcome::Working);
+        spawn(&mut s, LEAD, A);
+        s.apply(&tell(LEAD, A, "GO", &t));
+        assert_eq!(agents(&s, &t), [A, LEAD]);
+        assert!(
+            s.given_work[&t].agents[LEAD].tasks.is_empty(),
+            "its other task"
+        );
+        let a = assign(&mut s, A, "task:o/r#1");
+        finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
+        assert_eq!(outcome(&s, &t), Outcome::Done);
+    }
+
+    #[test]
+    fn a_tell_from_an_agent_not_linked_or_to_the_root_links_nothing() {
+        let (mut s, t) = given();
+        s.apply(&tell(LEAD, A, "GO", &t));
+        s.apply(&tell(ROOT, A, "FYI", &t));
+        spawn(&mut s, ROOT, B);
+        assert!(agents(&s, &t).is_empty());
+        s.apply(&tell(ROOT, A, "GO", &t));
+        s.apply(&tell(A, ROOT, "GO", &t));
+        assert_eq!(agents(&s, &t), [A]);
+    }
+
+    #[test]
+    fn a_retired_agent_with_unfinished_work_is_not_done() {
+        let (mut s, t) = given();
+        spawn(&mut s, ROOT, A);
+        let a = assign(&mut s, A, "task:o/r#1");
+        s.apply(&tell(ROOT, A, "GO", &t));
+        let down = crate::event::AgentDown {
+            agent: A.into(),
+            reason: None,
+            session: None,
+        };
+        s.apply(&ev(A, Known::AgentDown(down)).into_event());
+        assert_eq!(outcome(&s, &t), Outcome::Working);
+        assert_eq!(agents(&s, &t), [A], "still listed");
+        finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
+    }
+
+    #[test]
+    fn the_map_is_bounded_and_the_oldest_finished_goes_first() {
+        let (mut s, first) = given();
+        spawn(&mut s, ROOT, A);
+        assign(&mut s, A, "task:o/r#1");
+        s.apply(&tell(ROOT, A, "GO", &first));
+        let mut ids = Vec::new();
+        for i in 0..MAX_GIVEN_WORK {
+            let task = tell(
+                BOARD_ACTOR,
+                "coordinator",
+                BOARD_TASK,
+                &format!("press:{i}"),
+            );
+            s.apply(&task);
+            ids.push(task.id);
+        }
+        assert_eq!(s.given_work.len(), MAX_GIVEN_WORK);
+        assert!(s.given_work.contains_key(&first), "unfinished work stays");
+        assert!(!s.given_work.contains_key(&ids[0]));
+    }
+
+    #[test]
+    fn an_old_snapshot_without_the_field_loads() {
+        let mut json = serde_json::to_value(State::default()).unwrap();
+        assert!(json.get("given_work").is_none());
+        json["given_work"] = serde_json::json!({});
+        let s: State = serde_json::from_value(json).unwrap();
+        assert!(s.given_work.is_empty());
     }
 }
