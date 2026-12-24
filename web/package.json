@@ -9,7 +9,8 @@
   "scripts": {
     "dev": "vite",
     "build": "astryx theme build src/theme/fleetTheme.ts --out src/theme/fleet.css && tsc && vite build",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "test:shard": "node test/shards.ts"
   },
   "dependencies": {
     "@astryxdesign/core": "0.7.5",
