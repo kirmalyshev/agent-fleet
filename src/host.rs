@@ -83,7 +83,7 @@ impl Config {
     /// flags, which win on a conflict.
     pub fn checkouts_now(&self) -> Result<BTreeMap<String, PathBuf>> {
         let mut all = match &self.config_dir {
-            Some(d) => crate::setup::registered(d)?,
+            Some(d) => crate::fleet_config::registered(d)?,
             None => BTreeMap::new(),
         };
         all.extend(self.checkouts.clone());
@@ -2676,7 +2676,7 @@ impl Host {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
         };
-        let notify = match crate::setup::lock_notify(dir) {
+        let notify = match crate::fleet_config::lock_notify(dir) {
             Ok(mut n) => n.remove(name).unwrap_or_default(),
             Err(err) => {
                 eprintln!("agent-fleet host: [[locks]] notify: {err:#}");
@@ -2693,7 +2693,7 @@ impl Host {
                 return;
             }
         };
-        let checkouts = match crate::setup::registered(dir) {
+        let checkouts = match crate::fleet_config::registered(dir) {
             Ok(c) => c,
             Err(err) => {
                 eprintln!("agent-fleet host: [[locks]] notify {name}: {err:#}");

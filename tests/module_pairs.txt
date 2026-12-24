@@ -1,13 +1,9 @@
 # Modules that used each other on 24 Dec 2026 (#1720). Lines here are only ever deleted.
 chores spawn
 devin spawn
-doctor setup
 doctor ui
 event handoff
 event state
-fleet_config idle
-fleet_config orphanpr
-fleet_config setup
 fleet_config state
 handoff host
 handoff spawn
@@ -23,7 +19,6 @@ host update
 host watch
 idle recommend
 idle retire
-idle setup
 idle spawn
 idle stuck
 job merge

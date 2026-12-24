@@ -30,7 +30,7 @@ const ADMIT_EVERY_S: i64 = 60;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
 
-/// `[heavy]` in the machine's fleet.toml (`setup::heavy_config`): the admission ceiling. The
+/// `[heavy]` in the machine's fleet.toml (`fleet_config::heavy_config`): the admission ceiling. The
 /// section itself is the switch — absent, `run --heavy` runs at once and nothing queues.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]

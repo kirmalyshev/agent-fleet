@@ -2804,11 +2804,11 @@ pub(crate) async fn stuck(
     }
     // #458: a domain-lead past `rotate_at_tokens` is asked to hand itself over; idle at twice
     // that, or idle 4 h past it, its host hands it over.
-    let threshold = host
-        .cfg
-        .config_dir
-        .as_deref()
-        .and_then(|d| crate::setup::coordinator_rotate_at_tokens(d).ok().flatten());
+    let threshold = host.cfg.config_dir.as_deref().and_then(|d| {
+        crate::fleet_config::coordinator_rotate_at_tokens(d)
+            .ok()
+            .flatten()
+    });
     if let Some(threshold) = threshold {
         let now = chrono::Utc::now();
         let sizes = crate::rotate::context_sizes(state, &host.cfg.host, &host.cfg.data_dir, now);

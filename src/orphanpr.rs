@@ -1,69 +1,15 @@
 //! Pull requests no live agent owns: an open PR in a fleet repo whose head branch is no live
 //! agent's and that has sat untouched for `days`. `classify` is pure; `fetch` and `close` run `gh`.
 
-use crate::fleet_config::{Watch, WatchPrs};
+use crate::fleet_config::{OrphanPrConfig as Config, Watch};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `gh pr list` cuts `files` at this many; a PR at the cap may hide a guarded file.
 const FILES_CAP: usize = 100;
 const OPEN_LIMIT: usize = 100;
-
-/// `[orphan_pr]` in fleet.toml.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// `owner/repo` list to look at; absent = the repos connected on this machine
-    /// (`agent-fleet repo add`), filled in by `config_in`; empty = the check is off.
-    #[serde(default)]
-    pub repos: Option<Vec<String>>,
-    /// Quiet this many days before a PR is an orphan.
-    #[serde(default = "default_days")]
-    pub days: u32,
-    /// A PR touching one of these waits for a person. `dir/` is a prefix, anything else a file
-    /// name (at any depth) or exact path.
-    #[serde(default = "default_guarded")]
-    pub guarded: Vec<String>,
-    /// The host's watch loop runs the `doctor --apply` step itself (close superseded PRs, tell
-    /// the root coordinator of the rest). Off unless set.
-    #[serde(default)]
-    pub apply: bool,
-    /// The machine's `[watch_prs]`, filled in by `config_in`: no key of `[orphan_pr]`.
-    #[serde(skip)]
-    pub watch: WatchPrs,
-}
-
-fn default_days() -> u32 {
-    3
-}
-
-fn default_guarded() -> Vec<String> {
-    ["AGENTS.md", "CLAUDE.md", "README.md", "docs/", "schema/"]
-        .map(String::from)
-        .into()
-}
-
-impl Config {
-    /// The repos to look at; none when unset and not yet filled in.
-    pub fn repos(&self) -> &[String] {
-        self.repos.as_deref().unwrap_or_default()
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            repos: None,
-            days: default_days(),
-            guarded: default_guarded(),
-            apply: false,
-            watch: WatchPrs::default(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pr {
@@ -518,13 +464,13 @@ pub fn config_in(
         Ok((mut c, _)) => {
             if c.orphan_pr.repos.is_none() {
                 let connected = match machine {
-                    Some(m) => crate::setup::registered(m)?,
+                    Some(m) => crate::fleet_config::registered(m)?,
                     None => BTreeMap::new(),
                 };
                 c.orphan_pr.repos = Some(connected.into_keys().collect());
             }
             if let Some(m) = machine {
-                c.orphan_pr.watch = crate::setup::watch_prs(m)?;
+                c.orphan_pr.watch = crate::fleet_config::watch_prs(m)?;
             }
             Ok(Some(c.orphan_pr))
         }

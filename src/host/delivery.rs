@@ -152,16 +152,16 @@ impl Host {
                 .cfg
                 .config_dir
                 .as_deref()
-                .map(crate::setup::tell_digest_sec)
+                .map(crate::fleet_config::tell_digest_sec)
             {
-                None => crate::setup::DEFAULT_TELL_DIGEST_SEC,
+                None => crate::fleet_config::DEFAULT_TELL_DIGEST_SEC,
                 Some(Ok(sec)) => sec,
                 Some(Err(err)) => {
                     if !digest_cfg_warned {
                         eprintln!("agent-fleet host: [tells] digest_sec: {err:#}; using default");
                         digest_cfg_warned = true;
                     }
-                    crate::setup::DEFAULT_TELL_DIGEST_SEC
+                    crate::fleet_config::DEFAULT_TELL_DIGEST_SEC
                 }
             };
             let mut digest_plan = view.state.tell_digest(

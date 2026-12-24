@@ -118,24 +118,24 @@ fn refuse_pinned(cli: &Cli, pinned: bool) -> Result<()> {
 }
 
 /// The session `host` runs: the one given, else on a herdr machine the one herdr puts us in
-/// (`mux::session_here`, read by `var`). A `socket` other than the pane's own names none of
+/// (`agent_id::session_here`, read by `var`). A `socket` other than the pane's own names none of
 /// ours, so nothing is guessed for it.
 fn host_session(
     given: Option<String>,
-    kind: setup::MuxKind,
+    kind: crate::fleet_config::MuxKind,
     socket: Option<&std::path::Path>,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<String> {
     if let Some(session) = given {
         return Ok(session);
     }
-    if kind != setup::MuxKind::Herdr {
+    if kind != crate::fleet_config::MuxKind::Herdr {
         bail!("pass --session <name>: the session this host runs its agents in");
     }
     let own = var("HERDR_SOCKET_PATH");
     socket
         .is_none_or(|s| own.is_some_and(|o| s == std::path::Path::new(&o)))
-        .then(|| mux::session_here(var))
+        .then(|| agent_id::session_here(var))
         .flatten()
         .context(
             "which herdr session? Run this in a herdr pane, or pass --session <name> \
@@ -165,7 +165,7 @@ async fn main() -> Result<()> {
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
-        && let Some(session) = mux::session_here(|k| std::env::var(k).ok())
+        && let Some(session) = agent_id::session_here(|k| std::env::var(k).ok())
         && let Ok(base) = Paths::base()
         && let Some(name) = client::session_instance(&base, &session)
     {
@@ -385,7 +385,7 @@ async fn main() -> Result<()> {
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let open_asks = match spawn::machine_dir(&ctx.cli.instance)
-                .map(|d| setup::hub_config(&d))
+                .map(|d| crate::fleet_config::hub_config(&d))
                 .transpose()
             {
                 Ok(c) => c.is_some_and(|c| c.open_asks),
@@ -445,8 +445,8 @@ async fn main() -> Result<()> {
             hostseal::adopt();
             let config_dir = spawn::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
-                Some(d) => setup::mux_kind(d)?,
-                None => setup::MuxKind::Herdr,
+                Some(d) => crate::fleet_config::mux_kind(d)?,
+                None => crate::fleet_config::MuxKind::Herdr,
             };
             let session = host_session(session.clone(), kind, herdr_socket.as_deref(), |k| {
                 std::env::var(k).ok()
@@ -458,7 +458,7 @@ async fn main() -> Result<()> {
             let mut lock_dirs = locks.clone();
             let mut heavy_root = None;
             if let Some(d) = spawn::machine_dir(crate::client::DEFAULT_INSTANCE)
-                && setup::heavy_config(&d)?.is_some()
+                && crate::fleet_config::heavy_config(&d)?.is_some()
             {
                 let root = crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance);
                 let dir = crate::heavy::dir(&root);
@@ -504,8 +504,8 @@ async fn main() -> Result<()> {
                     &ctx.cli.instance,
                     &session,
                     match (&config_dir, kind) {
-                        (Some(d), setup::MuxKind::T3Code) => {
-                            setup::t3code_config(d)?.map(|c| mux::T3Settings {
+                        (Some(d), crate::fleet_config::MuxKind::T3Code) => {
+                            crate::fleet_config::t3code_config(d)?.map(|c| mux::T3Settings {
                                 url: c.url,
                                 token_file: c.token_file,
                                 project: c.project,
@@ -560,7 +560,7 @@ async fn main() -> Result<()> {
             };
             let s = read.as_ref().map(|o| o.state.clone()).unwrap_or_default();
             let registered = match spawn::machine_dir(&ctx.cli.instance) {
-                Some(d) => setup::registered(&d)?,
+                Some(d) => crate::fleet_config::registered(&d)?,
                 None => Default::default(),
             };
             let cwd = std::env::current_dir()?;
@@ -614,7 +614,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Ps => {
             let checkouts = spawn::machine_dir(&ctx.cli.instance)
-                .and_then(|d| setup::registered(&d).ok())
+                .and_then(|d| crate::fleet_config::registered(&d).ok())
                 .unwrap_or_default();
             let mut s = ctx.state_to_show().await?;
             s.context = rotate::context_sizes(&s, &ctx.host_name(), &ctx.paths.dir, now);
@@ -895,7 +895,7 @@ async fn main() -> Result<()> {
         Cmd::Adopt { pane, name } => {
             let (Some(sock), Some(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(mux::Mux::herdr),
-                mux::session_here(|k| std::env::var(k).ok()),
+                agent_id::session_here(|k| std::env::var(k).ok()),
             ) else {
                 bail!("run adopt in a herdr pane: HERDR_SOCKET_PATH is unset");
             };
@@ -940,21 +940,26 @@ async fn main() -> Result<()> {
             let mut f = doctor::findings_with(&state, now, heavy);
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
-                for checkout in setup::registered(&d)?.into_values() {
+                for checkout in crate::fleet_config::registered(&d)?.into_values() {
                     if merge::gate_running(&checkout).await {
                         doctor::waits_for_merge(&mut f, &state, &ctx.host_name(), now);
                         break;
                     }
                 }
             }
-            if let Some(t) = spawn::machine_dir(&ctx.cli.instance)
-                .and_then(|d| setup::coordinator_rotate_at_tokens(&d).ok().flatten())
-            {
+            if let Some(t) = spawn::machine_dir(&ctx.cli.instance).and_then(|d| {
+                crate::fleet_config::coordinator_rotate_at_tokens(&d)
+                    .ok()
+                    .flatten()
+            }) {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::idle_findings(&d));
-                f.extend(doctor::lead_findings(&state, &setup::leads(&d)?));
+                f.extend(doctor::lead_findings(
+                    &state,
+                    &crate::fleet_config::leads(&d)?,
+                ));
                 f.extend(doctor::tick_findings(
                     &state,
                     &ctx.host_name(),
@@ -970,7 +975,7 @@ async fn main() -> Result<()> {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
             let temp_min = spawn::machine_dir(&ctx.cli.instance)
-                .and_then(|d| setup::temp_min_bytes(&d).ok())
+                .and_then(|d| crate::fleet_config::temp_min_bytes(&d).ok())
                 .unwrap_or(tempscan::TEMP_MIN);
             f.extend(doctor::temp_findings(
                 &state,
@@ -988,7 +993,7 @@ async fn main() -> Result<()> {
                 .await,
             );
             if let Some(d) = spawn::machine_dir(&ctx.cli.instance)
-                && let Ok(c) = setup::registered(&d)
+                && let Ok(c) = crate::fleet_config::registered(&d)
             {
                 f.extend(doctor::stale_fleet_toml_findings(&c));
                 for repo in c.keys() {
@@ -1055,7 +1060,7 @@ async fn main() -> Result<()> {
             // Only from inside a herdr pane: that session's herdr is the one to compare with.
             if let (Some(sock), Some(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-                mux::session_here(|k| std::env::var(k).ok()),
+                agent_id::session_here(|k| std::env::var(k).ok()),
             ) && let Ok(list) =
                 mux::herdr_call(&mux::Mux::herdr(sock), "agent.list", json!({})).await
             {
@@ -1185,7 +1190,7 @@ async fn main() -> Result<()> {
             // instance without it would queue marks nobody else's waiters could see.
             let heavy_rule = if *heavy {
                 match spawn::machine_dir(crate::client::DEFAULT_INSTANCE) {
-                    Some(d) => setup::heavy_config(&d)?,
+                    Some(d) => crate::fleet_config::heavy_config(&d)?,
                     None => None,
                 }
             } else {
@@ -1429,7 +1434,7 @@ async fn workspace_note(host_name: &str, from: &str, new: &str, pane: &str) -> O
             return None;
         }
         let own = std::path::PathBuf::from(std::env::var_os("HERDR_SOCKET_PATH")?);
-        let own_session = mux::session_here(|k| std::env::var(k).ok())?;
+        let own_session = agent_id::session_here(|k| std::env::var(k).ok())?;
         let mux = mux::Mux::herdr(kill::session_socket(&own, &own_session, session)?);
         host::label_move(&mux, pane, old, new).await.ok()
     };
@@ -1521,7 +1526,7 @@ mod tests {
 
     #[test]
     fn host_takes_the_default_session_only_inside_herdr() {
-        use setup::MuxKind::{Herdr, Orca, Tmux};
+        use crate::fleet_config::MuxKind::{Herdr, Orca, Tmux};
         let pane = |k: &str| (k == "HERDR_SOCKET_PATH").then(|| "/h/herdr.sock".to_string());
         let outside = |_: &str| None;
         let sock = Some(std::path::Path::new("/h/herdr.sock"));

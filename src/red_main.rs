@@ -306,7 +306,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
 pub async fn read_gated(
     bin: &str,
     repo: &str,
-    machine: &crate::merge::Config,
+    machine: &crate::fleet_config::MergeConfig,
 ) -> Result<Option<(String, Ci)>> {
     let path = format!("repos/{repo}");
     let branch = crate::gh::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
@@ -591,11 +591,11 @@ esac
             ),
         );
         let gh = gh.to_str().unwrap();
-        let gated = crate::merge::Config {
+        let gated = crate::fleet_config::MergeConfig {
             gate: Some("gate.sh".into()),
             ..Default::default()
         };
-        let open = crate::merge::Config::default();
+        let open = crate::fleet_config::MergeConfig::default();
         assert_eq!(read_gated(gh, "o/r", &open).await.unwrap(), None);
         let (branch, ci) = read_gated(gh, "o/r", &gated).await.unwrap().unwrap();
         assert_eq!((branch.as_str(), ci.red.len()), ("main", 1));

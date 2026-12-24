@@ -3062,7 +3062,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     let registered = h
         .machine
         .as_deref()
-        .map(crate::setup::registered)
+        .map(crate::fleet_config::registered)
         .transpose()?
         .and_then(|mut r| r.remove(&repo));
     let checkout = checkout_for(&repo, registered, h.cwd_checkout.clone())?;

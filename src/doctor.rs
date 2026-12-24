@@ -867,7 +867,7 @@ pub fn lead_findings(
 /// `watch`: the machine's `[idle]` in `dir` does not load, so this host retires no agent for
 /// an ended task (#1422).
 pub fn idle_findings(dir: &std::path::Path) -> Option<Finding> {
-    let e = crate::setup::idle_repos(dir).err()?;
+    let e = crate::fleet_config::idle_repos(dir).err()?;
     Some(finding(
         "watch",
         dir.join("fleet.toml").display().to_string(),
