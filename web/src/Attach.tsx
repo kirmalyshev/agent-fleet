@@ -99,10 +99,10 @@ const kindOf = (name: string) => KINDS[name.slice(name.lastIndexOf('.') + 1).toL
 function FileTile({name, isLoading, onRemove}: {name: string; isLoading?: boolean; onRemove?: () => void}) {
   return (
     <div style={{position: 'relative'}}>
-      <Card padding={2} maxWidth={260} style={{border: '1px solid var(--color-border)'}}>
-        <HStack gap={2} vAlign="center" style={{minHeight: 46, ...(onRemove && {paddingInlineEnd: 24})}}>
-          <div style={{display: 'grid', placeItems: 'center', flexShrink: 0, width: 40, height: 40, borderRadius: 8, background: 'var(--color-icon-blue)', color: '#fff'}}>
-            {isLoading ? <Spinner size="sm" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} color="inherit" />}
+      <Card padding={2} maxWidth={260} height={64} style={{border: '1px solid var(--color-border)', boxSizing: 'border-box'}}>
+        <HStack gap={2} vAlign="center" style={{height: '100%', ...(onRemove && {paddingInlineEnd: 24})}}>
+          <div style={{display: 'grid', placeItems: 'center', flexShrink: 0, width: 40, height: 40, borderRadius: 8, background: '#3f48d6', color: '#fff'}}>
+            {isLoading ? <Spinner size="sm" shade="onMedia" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} color="inherit" />}
           </div>
           <VStack gap={0} style={{minWidth: 0}}>
             <Text weight="semibold" maxLines={1} hasTruncateTooltip="below">
@@ -132,13 +132,14 @@ function PictureTile({name, src, isLoading, onRemove}: {name: string; src?: stri
 }
 
 const Row = ({children}: {children: ReactNode}) => (
-  <HStack gap={2} wrap="wrap" vAlign="center" role="list" aria-label="Attached files">
+  // One line that scrolls sideways; the padding leaves room for a focus ring.
+  <HStack gap={2} wrap="nowrap" vAlign="start" role="list" aria-label="Attached files" style={{overflowX: 'auto', padding: 2}}>
     {children}
   </HStack>
 );
 
 const Item = ({phase, children}: {phase?: string; children: ReactNode}) => (
-  <div role="listitem" data-attached={phase} style={{minWidth: 0, maxWidth: '100%'}}>
+  <div role="listitem" data-attached={phase} style={{flexShrink: 0}}>
     {children}
   </div>
 );
@@ -265,7 +266,7 @@ export function PageDrop() {
   }, [isOver]);
   if (!isOver) return null;
   return (
-    <div ref={layer} popover="manual" data-drop-overlay="" style={{position: 'fixed', inset: 0, width: '100%', height: '100%', margin: 0, padding: 0, border: 0, background: 'transparent', pointerEvents: 'none'}}>
+    <div ref={layer} popover="manual" data-drop-overlay="" style={{position: 'fixed', inset: 0, width: '100%', height: '100%', margin: 0, padding: 0, border: 0, background: 'rgba(0, 0, 0, 0.8)', pointerEvents: 'none'}}>
       <Overlay
         isOpen
         align="center"
@@ -319,15 +320,18 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
         {...rest}
         style={FRAME}
         onSubmit={onSend}
-        // The box's own top row: the library's drawer is a panel behind the box, not inside it.
-        headerActions={
-          shown.length > 0 ? (
-            <Ringed>
-              <Tiles files={shown} onRemove={file => detachFile(field, file.key)} />
-            </Ringed>
-          ) : undefined
+        // In the input's own place, above the text: the library's header row grows with what is in
+        // it and so cannot scroll, and its drawer is a panel behind the box.
+        input={
+          <VStack gap={2} style={{minWidth: 0}}>
+            {shown.length > 0 && (
+              <Ringed>
+                <Tiles files={shown} onRemove={file => detachFile(field, file.key)} />
+              </Ringed>
+            )}
+            <textarea value={draft} style={FIELD} {...text} />
+          </VStack>
         }
-        input={<textarea value={draft} style={FIELD} {...text} />}
         footerActions={
           <Ringed>
             <PlusMenu add={add} />
