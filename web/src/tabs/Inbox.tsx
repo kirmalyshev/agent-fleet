@@ -707,7 +707,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
             <Heading level={1}>Inbox</Heading>
             {!isEmpty && (
               <Text color="secondary">
-                {waiting === 1 ? '1 question waits' : `${waiting} questions wait`} for your answer. What blocks work comes first.
+                {waiting === 1 ? '1 question waits' : `${waiting} questions wait`}, blockers first.
               </Text>
             )}
           </VStack>
