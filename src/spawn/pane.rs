@@ -42,6 +42,42 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
         })
 }
 
+/// Puts `bin` first on the pane's `PATH`.
+pub(super) fn path_first_line(bin: &Path) -> String {
+    let bin = crate::cmdline::sh_quote(&bin.to_string_lossy());
+    format!("export PATH={bin}:\"$PATH\"")
+}
+
+/// Arithmetic guard proving the pane's shell would start `file` for `name`: an alias, a function
+/// or another `PATH` entry in front of it fails the guard.
+pub(super) fn resolves_guard(name: &str, file: &Path) -> String {
+    output_guard(
+        &format!("command -v {name}"),
+        &format!("{}\n", file.display()),
+    )
+}
+
+/// Compares what `command` prints, as hex, with `said`; see [`env_arithmetic_guard`].
+fn output_guard(command: &str, said: &str) -> String {
+    #[cfg(target_os = "macos")]
+    let expr = "/bin/expr";
+    #[cfg(not(target_os = "macos"))]
+    let expr = "/usr/bin/expr";
+    let bytes = format!("x:{said}y");
+    let expected = format!(
+        "h{}",
+        bytes
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let probe = format!(
+        "printf h; {{ printf x:; {command}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
+    );
+    let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
+    format!("{g}{g}")
+}
+
 /// Arithmetic guards proving each exported variable is visible to a child process at its exact
 /// value. `printenv` is that child process: it sees only exported variables, without a shell
 /// rewriting shell-special names first. Its output is wrapped in `x:` and `y` sentinels (the final
@@ -50,19 +86,10 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
 /// string. `expr` prints `1` only when the output is exact and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
 /// reply can split the print off the export, but cannot make the print skip it.
 pub(super) fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
-    #[cfg(target_os = "macos")]
-    let expr = "/bin/expr";
-    #[cfg(not(target_os = "macos"))]
-    let expr = "/usr/bin/expr";
     env.iter()
-        .flat_map(|(name, value)| {
-            let bytes = format!("x:{}\ny", expand_tilde(value, home));
-            let expected = format!("h{}", bytes.bytes().map(|b| format!("{b:02x}")).collect::<String>());
-            let probe = format!(
-                "printf h; {{ printf x:; /usr/bin/printenv {name}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
-            );
-            let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
-            [g.clone(), g]
+        .map(|(name, value)| {
+            let said = format!("{}\n", expand_tilde(value, home));
+            output_guard(&format!("/usr/bin/printenv {name}"), &said)
         })
         .collect()
 }

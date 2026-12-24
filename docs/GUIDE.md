@@ -566,7 +566,8 @@ machine that is to run one:
 
 Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. The
 fleet does not start Grok Build yet (`kind = "grok"` is refused until its guard is proven on a
-live run): where `cursor-agent --version` answers `grok …`, a `cursor`
+live run). Other programs are called `grok` too: Grok Build's answers `grok --version` with
+`grok …`, and `grok login` is run with that one. Where `cursor-agent --version` answers `grok …`, a `cursor`
 spawn and `coordinator cursor` refuse, and `init` writes no `cursor` profile.
 
 Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for
