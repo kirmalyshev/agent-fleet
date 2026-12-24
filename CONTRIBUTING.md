@@ -185,7 +185,8 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/fleet_config.rs` | `fleet.toml`: its shape (`FleetConfig`, `Profile`, `Rule`), its validation, and which file a CLI or a host reads (`load_in`, `find_for`). A section's type lives here, not in the module that reads it. |
 | `src/fleet_config/machine.rs` | What only the machine's own `fleet.toml` sets: its sections (`[sweep]`, `[coordinator]`, `[doctor]`, `[repos]`, `mux`, …) and a reader for each. |
 | `src/fleet_config/project.rs` | What a project's `fleet.toml` sets for the work in it: `[slow]` and `[chores]`. |
-| `src/spawn.rs` | Briefs, and the host's spawn executor (`serve`, one pass over the requests). |
+| `src/brief.rs` | What a brief is made of: its template filled in, the issue it is about (`gh_issue`), and which task a spawn works on, by id and title. |
+| `src/spawn.rs` | The host's spawn executor (`serve`, one pass over the requests). |
 | `src/spawn/pane.rs` | Driving a spawn's pane: shell input and ctrl-c, the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`), reading the screen. |
 | `src/spawn/programs.rs` | What spawn knows about each agent program: claude's readiness and folder trust, codex's start arguments, agy's log, the browser MCP filter, the blocking startup screens, a profile's quota account. The executor, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs` still choose per kind. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |

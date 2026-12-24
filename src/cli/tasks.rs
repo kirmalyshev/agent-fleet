@@ -179,7 +179,7 @@ async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
         .tasks
         .iter()
         .filter(|(_, t)| {
-            !t.state().is_terminal() && spawn::names_repo(repo, &t.project, t.url.as_deref())
+            !t.state().is_terminal() && crate::brief::names_repo(repo, &t.project, t.url.as_deref())
         })
         .map(|(id, _)| id.clone())
         .collect();

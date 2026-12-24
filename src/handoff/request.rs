@@ -7,12 +7,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 
 use crate::agent_id::short;
+use crate::brief::{brief_body, current_tasks, render, spawn_task, task_title};
 use crate::event::*;
+use crate::fleet_config::no_checkout;
 use crate::fleet_config::{FleetConfig, load_in};
 use crate::host::Host;
-use crate::spawn::{
-    brief_body, current_tasks, name_problem, no_checkout, render, spawn_task, task_title,
-};
+use crate::state::name_problem;
 use crate::state::{Spawn, State};
 
 /// What a handoff can move, and what it must not mistake for a clean empty list.

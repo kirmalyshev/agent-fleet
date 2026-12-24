@@ -3,10 +3,11 @@
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 
-use super::{FleetConfig, quota_kind};
+use super::quota_kind;
+use crate::brief::Issue;
 use crate::event::*;
+use crate::fleet_config::{FleetConfig, SPAWN_DISK};
 use crate::state::State;
 pub(crate) use crate::state::quota_block_reason;
 
@@ -15,34 +16,6 @@ pub(crate) use crate::state::quota_block_reason;
 /// default; `--branch` is the opt-out.
 pub fn in_place(flag: bool, branch: &Option<String>, level: Level) -> bool {
     flag || (branch.is_none() && matches!(level, Level::DomainLead | Level::RootCoordinator))
-}
-
-/// What `gh issue view` brings: the title and labels the rules match on.
-#[derive(Debug, Clone)]
-pub struct Issue {
-    /// `owner/repo`: a profile's cap counts only this repo's agents.
-    pub repo: String,
-    pub title: String,
-    pub labels: Vec<String>,
-}
-
-/// `gh issue view <n> -R <owner/repo> --json title,labels`. `AGENT_FLEET_GH` names the binary.
-pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
-    let gh = crate::gh::bin();
-    let nn = n.to_string();
-    let args = ["issue", "view", &nn, "-R", repo, "--json", "title,labels"];
-    let out = crate::gh::text(&gh, &args).await?;
-    let v: Value = serde_json::from_str(&out).context("gh issue view: bad JSON")?;
-    Ok(Issue {
-        repo: repo.to_string(),
-        title: v["title"].as_str().unwrap_or_default().to_string(),
-        labels: v["labels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|l| l["name"].as_str().map(str::to_string))
-            .collect(),
-    })
 }
 
 /// `<owner/repo>#<issue>`.
@@ -61,23 +34,6 @@ pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
         })
         .transpose()?;
     Ok((repo.to_string(), n))
-}
-
-pub(crate) use crate::state::name_problem;
-/// An agent-name tail from a title: lowercase words joined by `-`, at most `max` characters.
-pub fn title_slug(title: &str, max: usize) -> String {
-    let mut out = String::new();
-    for c in title.chars() {
-        if out.len() >= max {
-            break;
-        }
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_end_matches('-').to_string()
 }
 
 /// `word` occurs in `text` case-insensitively and not as part of a longer word.
@@ -175,9 +131,6 @@ impl std::error::Error for CannotStart {}
 
 /// Load per core within which hosts count as equal, so spawns do not flip between them (#738).
 const LOAD_MARGIN: f64 = 0.1;
-
-/// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
-pub const SPAWN_DISK: u64 = 5_000_000_000;
 
 pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
     let Some(h) = state.hosts.get(host) else {
@@ -609,12 +562,12 @@ mod tests {
     #[test]
     fn a_name_herdr_would_refuse_is_refused_with_the_rule_and_an_example() {
         for ok in ["r-1154", "s-294", "a", "dv_303", &"x".repeat(32)] {
-            assert_eq!(super::name_problem(ok), None, "{ok}");
+            assert_eq!(crate::state::name_problem(ok), None, "{ok}");
         }
-        let why = super::name_problem("r-1.1.54").unwrap();
+        let why = crate::state::name_problem("r-1.1.54").unwrap();
         assert!(why.contains("r-1154, not r-1.1.54"), "{why}");
         for bad in ["", "R-1", "1-r", "-r", "r 1", "r/1", &"x".repeat(33)] {
-            assert!(super::name_problem(bad).is_some(), "{bad:?}");
+            assert!(crate::state::name_problem(bad).is_some(), "{bad:?}");
         }
     }
 
@@ -625,10 +578,13 @@ mod tests {
         assert!(parse_target("o/r#x").is_err());
         assert!(parse_target("just-a-name").is_err());
         assert_eq!(
-            title_slug("Directory: sort NEW options!", 30),
+            crate::brief::title_slug("Directory: sort NEW options!", 30),
             "directory-sort-new-options"
         );
-        assert_eq!(title_slug("Directory: sort new options", 10), "directory");
+        assert_eq!(
+            crate::brief::title_slug("Directory: sort new options", 10),
+            "directory"
+        );
     }
 
     #[test]

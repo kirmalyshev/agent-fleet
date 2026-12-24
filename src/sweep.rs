@@ -2612,7 +2612,7 @@ pub const FLOOR_DOWN: Duration = Duration::from_secs(10 * 60);
 pub fn floor_line() -> u64 {
     crate::state::Limits::default()
         .min_disk_free
-        .saturating_add(crate::spawn::SPAWN_DISK)
+        .saturating_add(crate::fleet_config::SPAWN_DISK)
 }
 
 /// The scratch dirs of `host`'s agents that are gone for good (#577), each with when its agent

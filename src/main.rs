@@ -2,6 +2,7 @@ mod adopt;
 mod agent_id;
 mod asklog;
 mod bench;
+mod brief;
 mod broadcast;
 mod cache;
 mod checkpoint;
@@ -853,7 +854,7 @@ async fn main() -> Result<()> {
             println!("claimed {host}:{tree}");
         }
         Cmd::Rename { agent, new_name } => {
-            if let Some(why) = spawn::name_problem(new_name) {
+            if let Some(why) = crate::state::name_problem(new_name) {
                 bail!(why);
             }
             // Decided against the hub's present and refused there, never spooled.

@@ -29,7 +29,7 @@ pub fn config_dir(
     home: &Path,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> PathBuf {
-    crate::spawn::profile_env_value(profile_env, unset_env, home, "CLAUDE_CONFIG_DIR", env)
+    crate::fleet_config::profile_env_value(profile_env, unset_env, home, "CLAUDE_CONFIG_DIR", env)
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"))
 }
