@@ -255,6 +255,6 @@ described above; the Alt chords in the table are the board's, and the pane gets 
 ## Screens
 
 Drawings of these screens, light and dark, beside Orca and the board as it was before step 1, are
-in [#1475](https://github.com/kirmalyshev/agent-fleet/pull/1475), closed unmerged: they stay on
-its branch `af-lead-1465-screens` (`docs/design/1465/screens/`). All rows in them are invented,
+in [#1475](https://github.com/kirmalyshev/agent-fleet/pull/1475), which is not to be merged:
+they stay on its branch `af-lead-1465-screens` (`docs/design/1465/screens/`). All rows in them are invented,
 and they use fallback fonts.
