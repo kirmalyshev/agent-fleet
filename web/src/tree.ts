@@ -1,6 +1,8 @@
 // The Tree tab's rows: repository, worktree, agent, task.
 import {matches, shortId} from './findings.ts';
 import {taskState} from './board.ts';
+import {agentRows} from './tables.ts';
+import {foldsUnder, summary, type Team} from './team.ts';
 import {branchName, indexes, isOpenTask, taskOwner, type Blocker, type Flag, type Fleet, type FleetTask, type Indexes, type Procs, type Usage, type Worktree} from './fleet.ts';
 
 export type TaskRow = {id: string; name: string; state: string; title: string; url?: string | null; since?: string; blockers: Blocker[]};
@@ -12,11 +14,14 @@ export type WorktreeRow = {
   key: string; worktree: Worktree; branch: string; isMain: boolean; weight: number; isOpen: boolean;
   procs?: Procs | null; flags: Flag[]; agents: AgentRow[];
 };
+/** A lead's team among some rows: folded, unless a filter found one of them. */
+export type TeamNode<T> = Team & {head: string; name: string; rows: T[]; findings: number; isFound: boolean};
 export type RepoRow = {
+  teams: TeamNode<WorktreeRow>[];
   key: string; name: string; host: string; worktrees: number; agents: number;
   working: number; unsaved: number; findings: number; active: WorktreeRow[]; quiet: WorktreeRow[];
 };
-export type Tree = {repos: RepoRow[]; loose: AgentRow[]; unowned: TaskRow[]};
+export type Tree = {repos: RepoRow[]; loose: AgentRow[]; looseTeams: TeamNode<AgentRow>[]; unowned: TaskRow[]};
 
 const QUIET = 4;
 
@@ -33,6 +38,31 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
       id, name: shortId(id), state: agent?.state ?? 'unknown', host: agent?.host ?? '', since: agent?.since, usage: agent?.usage,
       stuck: state.episodes?.[id], flags: ix.flags(id), tasks: (ix.tasksOf.get(id) ?? []).map(entry => taskRow(ix, entry)),
     };
+  };
+
+  const under = fleet.under ?? {};
+  const rows = new Map(agentRows(fleet, '').map(row => [row.id, row]));
+  const asks = state.asks as Record<string, {by: string}> | undefined;
+  /** The rows whose agents all stand under one seat, by seat, apart from those that stay. */
+  const byTeam = <T>(all: T[], agentsOf: (row: T) => string[], words: (row: T) => string, keyOf?: (row: T) => string) => {
+    const own: T[] = [];
+    const teams = new Map<string, T[]>();
+    for (const row of all) {
+      const head = foldsUnder(under, agentsOf(row));
+      if (!head) own.push(row);
+      else teams.set(head, [...(teams.get(head) ?? []), row]);
+    }
+    const nodes = [...teams].map(([head, members]): TeamNode<T> => {
+      const ids = members.flatMap(agentsOf);
+      return {
+        ...summary(ids.flatMap(id => rows.get(id) ?? []), asks),
+        head, name: shortId(head), rows: members,
+        // Counted as the repository's row counts them: the worktrees' and their agents'.
+        findings: [...(keyOf ? members.map(keyOf) : []), ...ids].reduce((n, subject) => n + ix.findingCount(subject), 0),
+        isFound: !!filter.trim() && members.some(row => matches(filter, words(row), ...agentsOf(row))),
+      };
+    });
+    return {own, teams: nodes.sort((a, b) => Number(!a.wrong) - Number(!b.wrong) || a.name.localeCompare(b.name))};
   };
 
   const repos = new Map<string, {host: string; repo: string; worktrees: [string, Worktree][]}>();
@@ -66,12 +96,14 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
     .map(([key, repo]): RepoRow => {
       const rows = repo.worktrees.map(worktreeRow).sort((a, b) => a.weight - b.weight || (a.worktree.branch ?? '').localeCompare(b.worktree.branch ?? ''));
       const agents = rows.flatMap(row => row.agents);
+      const {own, teams} = byTeam(rows.filter(row => row.weight < QUIET), row => row.agents.map(a => a.id), row => row.branch, row => row.key);
       return {
+        teams,
         key, name: last(repo.repo), host: repo.host, worktrees: rows.length, agents: agents.length,
         working: agents.filter(agent => agent.state === 'working').length,
         unsaved: rows.filter(row => row.worktree.unpushed || row.worktree.dirty).length,
         findings: rows.reduce((n, row) => n + ix.findingCount(row.key), 0) + agents.reduce((n, agent) => n + ix.findingCount(agent.id), 0),
-        active: rows.filter(row => row.weight < QUIET),
+        active: own,
         quiet: rows.filter(row => row.weight === QUIET),
       };
     });
@@ -84,5 +116,6 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
   const unowned = Object.entries(state.tasks)
     .filter(([id, task]) => isOpenTask(task) && !state.agents[taskOwner(task) ?? ''] && matches(filter, id, task.title))
     .map(entry => taskRow(ix, entry));
-  return {repos: shown, loose, unowned};
+  const free = byTeam(loose, agent => [agent.id], agent => agent.name);
+  return {repos: shown, loose: free.own, looseTeams: free.teams, unowned};
 }
