@@ -20,6 +20,9 @@ const NAMES: [&str; 8] = [
     "omp",
 ];
 
+/// The files of `src/program/` that are no one program's.
+const SHARED: [&str; 1] = ["screen"];
+
 /// How often each module names a program as a string of its own, `src/program/` left out.
 fn named(files: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
     products(files, |s| NAMES.contains(&s))
@@ -38,7 +41,10 @@ fn no_module_names_a_program_more_often() {
     // Each program has a file there; a new one is counted from its first day.
     let own = files.keys().filter_map(|p| p.strip_prefix("program/"));
     for program in own {
-        assert!(NAMES.contains(&program), "add {program:?} to NAMES");
+        assert!(
+            NAMES.contains(&program) || SHARED.contains(&program),
+            "add {program:?} to NAMES, or to SHARED if it is no program"
+        );
     }
     let now = named(&files);
     let list = std::fs::read_to_string(root.join("tests/program_names.txt")).unwrap();

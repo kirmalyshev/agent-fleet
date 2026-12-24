@@ -5,13 +5,16 @@
 //! In events, state and fleet.toml a program is its `kind`, a string. An unknown kind is allowed
 //! there and has no `Program`: the caller says what holds for it.
 
+use crate::event::StuckCause;
+
 mod agy;
 mod claude;
 mod codex;
-mod cursor;
+pub(crate) mod cursor;
 mod devin;
-mod grok;
+pub(crate) mod grok;
 mod omp;
+pub(crate) mod screen;
 
 pub(crate) use cursor::CURSOR;
 pub(crate) use grok::GROK;
@@ -30,6 +33,11 @@ pub(crate) struct Program {
     pub compaction: Compaction,
     /// Its own directory in the user's cache dir, which no agent owns, whatever its name.
     pub cache_dir: Option<&'static str>,
+    /// The limit its own notice ends a turn with, for good or for longer than the stall grace:
+    /// waiting that out would only leave the work parked.
+    pub ends_turn_with: Option<StuckCause>,
+    /// How its screen is read.
+    pub screen: screen::ProgramScreen,
 }
 
 /// Which hook tells that a program compacted its context.

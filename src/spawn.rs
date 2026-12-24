@@ -37,9 +37,9 @@ use crate::brief::*;
 use crate::fleet_config::*;
 use crate::git::text as git;
 use crate::lean::*;
+use crate::program::screen::*;
 use crate::rejects::*;
 use crate::retire::retire_in;
-use crate::screens::*;
 
 use crate::handoff::{
     fresh_handoff_path, handed_tree_problem, handoff_attempts, handoff_moves, handoff_tell_result,
@@ -2863,6 +2863,7 @@ pub(crate) mod tests {
     }
 
     use super::*;
+    use crate::program::{cursor::CURSOR_LOGIN_CAUSE, grok::GROK_SIGNIN_CAUSE};
     use crate::retire::run_retire;
     use std::collections::BTreeMap;
 

@@ -13,6 +13,7 @@ use crate::fleet_config::IdleConfig as Config;
 use crate::fleet_config::load_in;
 use crate::host::Host;
 use crate::idle_state::Ring;
+use crate::program::screen::{through_box, typed};
 use crate::quiet::Pane;
 pub(crate) use crate::state::AUTO_RETIRE_RULE;
 use crate::state::State;
@@ -22,46 +23,6 @@ use crate::ui::ago;
 /// The stale bound an `idle.auto_retire` ask still open is judged on (`retire::serve::stale`);
 /// the task.ended rule needs no timer.
 pub const RETIRE_AFTER: Duration = Duration::minutes(10);
-
-/// Whether `kind`'s input box on `ansi` holds typed, unsent text. `None`: no box found, or a
-/// program whose box the fleet cannot read.
-fn typed(kind: &str, ansi: &str) -> Option<bool> {
-    let plain = crate::restart::plain(ansi);
-    match kind {
-        // Several queued messages read as an empty text: the hint says they are there.
-        "devin" => crate::stuck::queued_text(&plain)
-            .map(|t| !t.is_empty() || plain.contains("Press Enter to send queued")),
-        "agy" => agy_typed(&plain),
-        _ => crate::restart::draft(kind, ansi),
-    }
-}
-
-/// agy's box: `>` between two rules, empty or holding what was typed.
-fn agy_typed(plain: &str) -> Option<bool> {
-    let lines: Vec<&str> = plain.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let at = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
-        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
-    })?;
-    Some(lines[at].trim() != ">")
-}
-
-/// The screen as the quiet clock compares it: through the input box's lower rule, so a status
-/// line that ticks under the box is not input. Codex's box has no rule under it, so all of its
-/// screen counts.
-fn through_box(kind: &str, ansi: &str) -> String {
-    let plain = crate::restart::plain(ansi);
-    if !matches!(kind, "claude" | "devin" | "agy") {
-        return plain;
-    }
-    let lines: Vec<&str> = plain.lines().collect();
-    let rule = "─".repeat(10);
-    let end = lines
-        .iter()
-        .rposition(|l| l.trim_start().starts_with(&rule))
-        .map_or(lines.len(), |i| i + 1);
-    lines[..end].join("\n")
-}
 
 /// The pane's visible screen with its styles, which tell typed text from a placeholder.
 async fn ansi_screen(host: &Host, s: &State, id: &str) -> Option<String> {
@@ -3494,49 +3455,6 @@ mod tests {
             assert_eq!(retire_asks(&host).is_empty(), held);
             assert_eq!(idle_rings(&host, &reviewer), usize::from(held));
         }
-    }
-
-    #[test]
-    fn typed_reads_each_programs_box() {
-        let rule = "─".repeat(40);
-        let claude = |line: &str| format!("out\n{rule}\n{line}\n{rule}\n  footer\n");
-        assert_eq!(typed("claude", &claude("❯ ")), Some(false));
-        assert_eq!(typed("claude", &claude("❯ half a thought")), Some(true));
-        assert_eq!(
-            typed("codex", "› \x1b[2mAsk anything\x1b[0m\n\n  x"),
-            Some(false)
-        );
-        assert_eq!(typed("codex", "› fix it\n\n  x"), Some(true));
-        let devin = |input: &str| {
-            format!("out\n{rule}\n❭ {input}\n{rule}\nSWE · bypass   Context: 1k / 2k tokens\n")
-        };
-        assert_eq!(typed("devin", &devin("")), Some(false));
-        assert_eq!(typed("devin", &devin("also this")), Some(true));
-        assert_eq!(
-            typed("devin", &devin("Press Enter to send queued")),
-            Some(true)
-        );
-        let agy = |line: &str| format!("out\n{rule}\n{line}\n{rule}\n  footer\n");
-        assert_eq!(typed("agy", &agy(">")), Some(false));
-        assert_eq!(typed("agy", &agy("> one more")), Some(true));
-        for kind in ["claude", "codex", "devin", "agy", "other"] {
-            assert_eq!(typed(kind, "no box here"), None, "{kind}");
-        }
-    }
-
-    /// Codex has no rule under its prompt: a rule in its transcript cuts nothing off.
-    #[test]
-    fn a_rule_in_a_codex_transcript_hides_nothing_below_it() {
-        let rule = "─".repeat(40);
-        let screen = |below: &str| format!("{rule}\n{below}\n› \n");
-        assert_ne!(
-            through_box("codex", &screen("a")),
-            through_box("codex", &screen("b"))
-        );
-        assert_eq!(
-            through_box("claude", &screen("a")),
-            through_box("claude", &screen("b"))
-        );
     }
 
     /// #1390: one rule retire at a time, however many are ready.

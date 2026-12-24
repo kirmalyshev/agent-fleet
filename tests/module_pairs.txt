@@ -15,7 +15,6 @@ kill mux
 kill scan
 merge red_main
 merge update
-mux stuck
 orphanpr watch
 presence state
 proof scan

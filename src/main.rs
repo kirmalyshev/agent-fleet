@@ -61,7 +61,6 @@ mod run_mode;
 mod scan;
 mod scorecard;
 mod scratch_host;
-mod screens;
 mod setup;
 mod shipped;
 mod shown;
