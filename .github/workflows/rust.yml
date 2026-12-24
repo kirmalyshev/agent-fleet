@@ -34,23 +34,46 @@ jobs:
       # Leaves runners for the pull requests of others.
       max-parallel: 8
       matrix:
-        part: [today, halfA, halfB]
-        front: [1, 4]
-        change: [none, leaf, wide]
-        run: [1, 2, 3]
         include:
-        - { part: today, front: 1, change: real, run: 1 }
-        - { part: today, front: 1, change: real, run: 2 }
-        - { part: today, front: 1, change: real, run: 3 }
-        - { part: today, front: 2, change: real, run: 1 }
-        - { part: today, front: 2, change: real, run: 2 }
-        - { part: today, front: 2, change: real, run: 3 }
-        - { part: today, front: 4, change: real, run: 1 }
-        - { part: today, front: 4, change: real, run: 2 }
-        - { part: today, front: 4, change: real, run: 3 }
+        - { part: today, front: 4, change: none, run: 1 }
+        - { part: today, front: 4, change: none, run: 2 }
+        - { part: today, front: 4, change: none, run: 3 }
+        - { part: today, front: 4, change: leaf, run: 1 }
+        - { part: today, front: 4, change: leaf, run: 2 }
+        - { part: today, front: 4, change: leaf, run: 3 }
+        - { part: today, front: 4, change: wide, run: 1 }
+        - { part: today, front: 4, change: wide, run: 2 }
+        - { part: today, front: 4, change: wide, run: 3 }
+        - { part: halfA, front: 4, change: none, run: 1 }
+        - { part: halfA, front: 4, change: none, run: 2 }
+        - { part: halfA, front: 4, change: none, run: 3 }
+        - { part: halfA, front: 4, change: leaf, run: 1 }
+        - { part: halfA, front: 4, change: leaf, run: 2 }
+        - { part: halfA, front: 4, change: leaf, run: 3 }
+        - { part: halfA, front: 4, change: wide, run: 1 }
+        - { part: halfA, front: 4, change: wide, run: 2 }
+        - { part: halfA, front: 4, change: wide, run: 3 }
+        - { part: halfB, front: 4, change: none, run: 1 }
+        - { part: halfB, front: 4, change: none, run: 2 }
+        - { part: halfB, front: 4, change: none, run: 3 }
+        - { part: halfB, front: 4, change: leaf, run: 1 }
+        - { part: halfB, front: 4, change: leaf, run: 2 }
+        - { part: halfB, front: 4, change: leaf, run: 3 }
+        - { part: halfB, front: 4, change: wide, run: 1 }
+        - { part: halfB, front: 4, change: wide, run: 2 }
+        - { part: halfB, front: 4, change: wide, run: 3 }
         - { part: today, front: 2, change: wide, run: 1 }
+        - { part: today, front: 1, change: real, run: 1 }
+        - { part: today, front: 2, change: real, run: 1 }
+        - { part: today, front: 4, change: real, run: 1 }
         - { part: today, front: 2, change: wide, run: 2 }
+        - { part: today, front: 1, change: real, run: 2 }
+        - { part: today, front: 2, change: real, run: 2 }
+        - { part: today, front: 4, change: real, run: 2 }
         - { part: today, front: 2, change: wide, run: 3 }
+        - { part: today, front: 1, change: real, run: 3 }
+        - { part: today, front: 2, change: real, run: 3 }
+        - { part: today, front: 4, change: real, run: 3 }
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -72,6 +95,30 @@ jobs:
         key: rust-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
         restore-keys: |
           rust-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+    - name: The front end's threads
+      if: matrix.front != 1
+      timeout-minutes: 1
+      run: |
+        # A wrapper, so that only our crate gets the flag: cargo's fingerprints stay, and with
+        # them the restored dependencies and incremental results.
+        cat >"$RUNNER_TEMP/wrap.sh" <<'W'
+        #!/bin/bash
+        # bash: sh drops the variables with a hyphen, as CARGO_BIN_EXE_agent-fleet.
+        rustc=$1; shift
+        case " $* " in *" --crate-name agent_fleet "*) echo "wrapped" >>"$RUNNER_TEMP/wrapped"; RUSTC_BOOTSTRAP=1 exec "$rustc" "$@" -Zthreads="$FRONT" ;; esac
+        exec "$rustc" "$@"
+        W
+        chmod +x "$RUNNER_TEMP/wrap.sh"
+        echo "RUSTC_WRAPPER=$RUNNER_TEMP/wrap.sh" >>"$GITHUB_ENV"
+        echo "FRONT=${{ matrix.front }}" >>"$GITHUB_ENV"
+    # main's cache was built without the flag and is not reused with it: so build the base with
+    # the flag first. The real diff starts from its own parent.
+    - name: Warm
+      if: matrix.front != 1 || matrix.change == 'real'
+      timeout-minutes: 10
+      run: |
+        if [ "${{ matrix.change }}" = real ]; then git checkout -q 664dba5d^; fi
+        cargo test --no-run
     - name: Change
       timeout-minutes: 1
       run: |
@@ -80,25 +127,12 @@ jobs:
             sed -i 's|^    /// Id of the last event folded in.|    #[serde(default)]\n    pub ci_measure: u32,\n&|' src/state.rs
             sed -i 's|^            hosts: self.hosts.clone(),|            ci_measure: self.ci_measure,\n&|' src/state.rs ;;
           leaf) printf '\n#[allow(dead_code)]\nfn ci_measure() -> u32 {\n    1563\n}\n' >>src/top.rs ;;
-          # The source change of #1586 (625 lines), taken back out.
-          real) git diff 664dba5d^ 664dba5d -- src | git apply -R ;;
+          # #1586 (#1638), 682 lines, from its parent commit (the warm step) to itself.
+          real) git checkout -q 664dba5d ;;
         esac
-        git diff --stat | tail -1
-    - name: The front end's threads
-      if: matrix.front != 1
-      timeout-minutes: 1
-      run: |
-        # A wrapper, so that only our crate gets the flag: cargo's fingerprints stay, and with
-        # them the restored dependencies and incremental results.
-        cat >"$RUNNER_TEMP/wrap.sh" <<'W'
-        #!/bin/sh
-        rustc=$1; shift
-        case " $* " in *" --crate-name agent_fleet "*) echo "wrapped" >>"$RUNNER_TEMP/wrapped"; RUSTC_BOOTSTRAP=1 exec "$rustc" "$@" -Zthreads="$FRONT" ;; esac
-        exec "$rustc" "$@"
-        W
-        chmod +x "$RUNNER_TEMP/wrap.sh"
-        echo "RUSTC_WRAPPER=$RUNNER_TEMP/wrap.sh" >>"$GITHUB_ENV"
-        echo "FRONT=${{ matrix.front }}" >>"$GITHUB_ENV"
+        # Fresh mtimes, as a checkout gives them.
+        find src tests -name '*.rs' -exec touch {} +
+        git diff --stat HEAD | tail -1
     - name: Run tests
       timeout-minutes: 20
       env:
