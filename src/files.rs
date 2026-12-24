@@ -9,6 +9,7 @@
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -244,12 +245,17 @@ pub fn write_private(dir: &Path, file: &str, bytes: &[u8]) -> std::io::Result<Pa
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    let part = dir.join(format!("{file}.part"));
+    // Each write has a part of its own: `read` and the host bring the same file at once.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let part = dir.join(format!(
+        "{file}.{}.{}.part",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
     let path = dir.join(file);
     let written = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&part)
         .and_then(|mut f| f.write_all(bytes))
@@ -263,8 +269,16 @@ pub fn write_private(dir: &Path, file: &str, bytes: &[u8]) -> std::io::Result<Pa
     written.map(|()| path)
 }
 
+/// The file a `write_private` part `<file>.<pid>.<n>.part` is of.
+fn part_of(name: &str) -> Option<&str> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut it = name.strip_suffix(".part")?.rsplitn(3, '.');
+    let (n, pid, file) = (it.next()?, it.next()?, it.next()?);
+    (digits(n) && digits(pid)).then_some(file)
+}
+
 /// Removes the files in `dir` older than `KEEP`, by the time in their names: only regular files
-/// named as `new_name` names them (or their `.part`), never a directory or a link (#902).
+/// named as `new_name` names them (or a part of one), never a directory or a link (#902).
 /// Returns how many.
 pub fn prune(dir: &Path, now: DateTime<Utc>) -> usize {
     let entries = match std::fs::read_dir(dir) {
@@ -279,8 +293,7 @@ pub fn prune(dir: &Path, now: DateTime<Utc>) -> usize {
     let old = entries.flatten().filter(|e| {
         let name = e.file_name();
         let name = name.to_str().unwrap_or_default();
-        expired(name.strip_suffix(".part").unwrap_or(name), now)
-            && e.file_type().is_ok_and(|t| t.is_file())
+        expired(part_of(name).unwrap_or(name), now) && e.file_type().is_ok_and(|t| t.is_file())
     });
     old.filter(|e| match std::fs::remove_file(e.path()) {
         Ok(()) => true,
@@ -336,6 +349,33 @@ pub async fn localized(
     (text, !waits)
 }
 
+/// The unread tells of `me` that name a file, by id.
+fn mail_with_files(state: &State, me: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
+    state
+        .unread_for(me, now)
+        .into_iter()
+        .filter(|(_, m)| !found(&m.text).is_empty())
+        .map(|(id, m)| (id.clone(), m.text.clone()))
+        .collect()
+}
+
+/// As `localize_mail`, bringing nothing: the tells whose files are all here (or too old to come)
+/// are named, and the ids of the others are returned.
+pub fn name_mail(dir: &Path, state: &mut State, me: &str, now: DateTime<Utc>) -> Vec<String> {
+    let mut waiting = Vec::new();
+    for (id, text) in mail_with_files(state, me, now) {
+        if found(&text)
+            .iter()
+            .any(|f| !here(dir, f.file) && !expired(f.file, now))
+        {
+            waiting.push(id);
+        } else if let Some(mail) = state.mail.get_mut(&id) {
+            mail.msg.text = swap(&text, |f| said(dir, f, None, now));
+        }
+    }
+    waiting
+}
+
 /// `me`'s unread tells with their files named on this machine. Returns the ids of the tells whose
 /// files are still to come: they are not to be marked read, so their ring brings the path.
 pub async fn localize_mail(
@@ -346,14 +386,8 @@ pub async fn localize_mail(
     fs: FsReader,
     now: DateTime<Utc>,
 ) -> Vec<String> {
-    let with_files: Vec<(String, String)> = state
-        .unread_for(me, now)
-        .into_iter()
-        .filter(|(_, m)| !found(&m.text).is_empty())
-        .map(|(id, m)| (id.clone(), m.text.clone()))
-        .collect();
     let mut waiting = Vec::new();
-    for (id, text) in with_files {
+    for (id, text) in mail_with_files(state, me, now) {
         let (text, whole) = localized(client, dir, &text, fs, now).await;
         if let Some(mail) = state.mail.get_mut(&id) {
             mail.msg.text = text;
@@ -466,7 +500,8 @@ mod tests {
         write_private(&root, &fresh, b"x").unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&root), mode(&root.join(&old))), (0o700, 0o600));
-        std::fs::write(root.join(format!("{ID}.txt.part")), "x").unwrap();
+        std::fs::write(root.join(format!("{ID}.txt.12.0.part")), "x").unwrap();
+        std::fs::write(root.join(format!("{ID}.txt.mine.part")), "x").unwrap();
         std::fs::write(root.join("notes.txt"), "x").unwrap();
         std::fs::create_dir(root.join(format!("{ID}.jpg"))).unwrap();
         std::fs::write(dir.path().join("kept"), "x").unwrap();
@@ -476,6 +511,20 @@ mod tests {
         assert!(here(&root, &fresh) && root.join("notes.txt").exists());
         assert!(root.join(format!("{ID}.jpg")).is_dir() && dir.path().join("kept").exists());
         assert!(!root.join(&old).exists());
+    }
+
+    #[test]
+    fn two_writes_of_one_file_leave_it_whole_and_no_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!("{ID}.txt");
+        let bytes = vec![b'a'; 1 << 20];
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| write_private(dir.path(), &file, &bytes).unwrap());
+            }
+        });
+        assert_eq!(std::fs::read(dir.path().join(&file)).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

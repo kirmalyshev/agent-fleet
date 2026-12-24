@@ -3960,8 +3960,9 @@ reference stays, so a tell that quotes it, from any agent, is swapped again for 
   is on its way the agent's other tells ring. After 5 tries 30 s apart, or at once when the hub
   no longer has it, the text says `[file "<name>" did not arrive: <why>]`, and the host lists the
   failure in its `host.health`. It keeps its own disk floor, and writes a `.part` file first.
-- `agent-fleet read` and `hook unread` swap the same way, bringing what is not there. A tell
-  whose file has not come stays unread, so its ring brings the path.
+- `agent-fleet read` swaps the same way, bringing what is not there. `hook unread` brings
+  nothing: it prints the tells whose files are here and holds the others. A tell whose file has
+  not come stays unread, so its ring brings the path.
 - A host says every minute that it brings files (`GET /files?host=`). `/board/task` and
   `/board/answer` refuse (`409`) a text with files for an agent whose host has not said so for 3
   minutes: an older host would type the reference and no path. An older hub answers `404`, which a
@@ -3971,8 +3972,8 @@ reference stays, so a tell that quotes it, from any agent, is swapped again for 
   started by hand reads it under its own settings; in `default` mode claude asks first.
 - A terminal's file (`/board/pane`) is the hub's own copy: the view reaches only its machine.
 - Files go 7 days after upload, by the time in their names: the hub and every host remove, at
-  start and hourly, the regular files in `files/` and `received/` named `<ulid>.<ext>` (or its
-  `.part`), and nothing else.
+  start and hourly, the regular files in `files/` and `received/` named `<ulid>.<ext>` (or a
+  `.<pid>.<n>.part` of one), and nothing else.
 
 ## Instances
 

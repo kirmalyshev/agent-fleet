@@ -2,6 +2,7 @@
 //! typed, on tasks of their own so one slow file holds no other tell, and removed after 7 days.
 
 use super::*;
+use crate::client::Refused;
 use crate::files::{self, Miss};
 
 /// The tries at a file that has not come before its tell rings without it.
@@ -116,7 +117,14 @@ impl Host {
 
     /// Every health tick: says this host brings files, and once an hour removes the old copies.
     pub(super) async fn files_tick(&self, pruned: &mut Option<Instant>) {
-        if let Err(e) = self.client.brings_files(&self.cfg.host).await {
+        // A hub from before files answers 404: nothing to say about it.
+        let old_hub = |e: &anyhow::Error| {
+            e.downcast_ref::<Refused>()
+                .is_some_and(|r| r.status.as_u16() == 404)
+        };
+        if let Err(e) = self.client.brings_files(&self.cfg.host).await
+            && !old_hub(&e)
+        {
             eprintln!("agent-fleet host: the hub did not hear that this host takes files: {e:#}");
         }
         if pruned.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {

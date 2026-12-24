@@ -374,17 +374,10 @@ pub async fn unread_with(
         .ok()?;
     let now = chrono::Utc::now();
     let (mut seen, mut hold, mut keep, mut lost) = (vec![], vec![], vec![], vec![]);
-    // A tell whose file is not here within the budget is held: not printed with no path.
+    // The host brings the files; the hook only names what is here, and holds the rest, so a slow
+    // file keeps no other tell from the agent.
     let received = crate::files::received(handed.parent().unwrap_or(handed));
-    let brought = crate::files::localize_mail(
-        client,
-        &received,
-        &mut state,
-        &me.id,
-        crate::sweep::real_fs,
-        now,
-    );
-    hold.extend(tokio::time::timeout(HOOK_BUDGET, brought).await.ok()?);
+    hold.extend(crate::files::name_mail(&received, &mut state, &me.id, now));
     let mut given_up: Vec<String> = vec![];
     for h in shown::load(handed) {
         match h.fate(now) {
@@ -1309,6 +1302,27 @@ mod tests {
         c.write(&up).await.unwrap();
         c.write(&es[0]).await.unwrap();
         (c, b)
+    }
+
+    /// #1713: a file still on its way holds its own tell and no other.
+    #[tokio::test]
+    async fn a_tell_whose_file_has_not_come_hides_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = crate::files::new_name("png");
+        let text = format!("LOOK {}", crate::files::marker("shot", &file));
+        let (c, b) = hub_with_a_tell(dir.path(), &text).await;
+        let (_, _, es) = tell_to_b("the other one");
+        c.write(&es[0]).await.unwrap();
+        let out = unread(&c, &b, dir.path()).await.expect("the other tell");
+        assert!(
+            out.contains("the other one") && !out.contains("LOOK"),
+            "{out}"
+        );
+        // Once the host has brought it, it is printed with its path.
+        let received = crate::files::received(dir.path());
+        let path = crate::files::write_private(&received, &file, b"x").unwrap();
+        let out = unread(&c, &b, dir.path()).await.expect("the held tell");
+        assert!(out.contains(path.to_str().unwrap()), "{out}");
     }
 
     #[tokio::test]
