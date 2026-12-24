@@ -246,6 +246,73 @@ async fn a_tmux_pane_is_shown_typed_into_and_read_back() {
 }
 
 #[tokio::test]
+async fn fast_typing_with_pastes_and_control_keys_arrives_in_order() {
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let (mut socket, _) = fleet.lead().await;
+    let mut want = String::new();
+    // Sent without waiting, as keys held down are. Few rounds: each key is two `tmux` processes,
+    // and a CI runner busy with the whole suite types only some 30 keys a second.
+    for i in 0..20 {
+        for (input, bytes) in [
+            (
+                json!({"type": "text", "text": format!("{i};")}),
+                format!("{i};"),
+            ),
+            (json!({"type": "text", "text": "k"}), "k".into()),
+            (json!({"type": "text", "text": "\u{3}"}), "\u{3}".into()),
+            (json!({"type": "paste", "text": "p;"}), "p;".into()),
+            (json!({"type": "key", "key": "left"}), "\u{1b}[D".into()),
+            (json!({"type": "text", "text": "\r"}), "\r".into()),
+        ] {
+            say(&mut socket, input).await;
+            want.push_str(&bytes);
+        }
+    }
+    arrives_in_order(&fleet, "pay.got", &want).await;
+    assert_eq!(
+        fleet.tmux.run(&["list-buffers"]),
+        "",
+        "no text stays behind"
+    );
+}
+
+/// Waits for `want` in `file`. At each look what is there is a start of it, so a byte lost or
+/// out of order fails at once and names the place; else a failure says how much had arrived.
+async fn arrives_in_order(fleet: &Fleet, file: &str, want: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let got = fleet.rig.read(file);
+        let same = got
+            .bytes()
+            .zip(want.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let at = |s: &str| {
+            String::from_utf8_lossy(&s.as_bytes()[same..s.len().min(same + 20)]).into_owned()
+        };
+        assert!(
+            same == got.len(),
+            "lost or out of order at byte {same} of {}: sent {:?}, arrived {:?}",
+            want.len(),
+            at(want),
+            at(&got),
+        );
+        if got.len() == want.len() {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "in order but too slow: {same} of {} bytes in 20 s, next {:?}",
+            want.len(),
+            at(want),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
 async fn only_the_fleets_own_pane_with_its_agent_is_opened_or_typed_into() {
     let Some(fleet) = Fleet::start().await else {
         return;

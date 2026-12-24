@@ -265,8 +265,10 @@ pub(crate) const GROK: &str = "grok";
 /// Terminal multiplexers whose panes hold agents.
 const MUX: &[&str] = &["herdr"];
 
-/// `ps -A -o pid= -o ppid= -o comm=`, on Linux and macOS alike.
-pub fn table() -> Result<Table> {
+/// `ps -A -o pid= -o ppid= -o comm=`, on Linux and macOS alike: who runs under whom, by
+/// name. Two processes at most, so a key typed into a pane can wait for it (#1748); `table`
+/// also asks for each process's service and the fleet's own argv.
+pub fn names() -> Result<Table> {
     let out = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
         .output()
@@ -275,6 +277,22 @@ pub fn table() -> Result<Table> {
         bail!("ps failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let mut t = parse_ps(&String::from_utf8_lossy(&out.stdout));
+    let candidates: Vec<u32> = t
+        .iter()
+        .filter(|(_, p)| may_be_renamed(&p.name))
+        .map(|(&pid, _)| pid)
+        .collect();
+    for (pid, argv) in crate::scan::argvs_of(&candidates) {
+        if let Some(p) = t.get_mut(&pid) {
+            name_program(pid, &mut p.name, || argv);
+        }
+    }
+    Ok(t)
+}
+
+/// `names`, with what a refusal to kill reads besides.
+pub fn table() -> Result<Table> {
+    let mut t = names()?;
     #[cfg(target_os = "linux")]
     {
         // The unit this command itself runs in never exempts a pid from refusal's
@@ -307,16 +325,6 @@ pub fn table() -> Result<Table> {
     for (&pid, p) in t.iter_mut() {
         if p.name == "agent-fleet" {
             p.args = crate::scan::args_of(pid).ok().flatten();
-        }
-    }
-    let candidates: Vec<u32> = t
-        .iter()
-        .filter(|(_, p)| may_be_renamed(&p.name))
-        .map(|(&pid, _)| pid)
-        .collect();
-    for (pid, argv) in crate::scan::argvs_of(&candidates) {
-        if let Some(p) = t.get_mut(&pid) {
-            name_program(pid, &mut p.name, || argv);
         }
     }
     Ok(t)

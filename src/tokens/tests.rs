@@ -378,6 +378,58 @@ fn a_busy_ledger_is_no_unread_transcript_and_the_next_pass_reads_it() {
     assert_eq!(gaps(&f), 0);
 }
 
+/// sqlite's count of commits, from the database's header.
+fn commits(f: &Fx) -> u32 {
+    let header = std::fs::read(f.data.join("tokens.db")).unwrap();
+    u32::from_be_bytes(header[24..28].try_into().unwrap())
+}
+
+/// #1760: the count before a delete waits for the disk once, not once a transcript.
+#[test]
+fn a_delete_counts_its_whole_folder_in_one_commit() {
+    let f = Fx::new();
+    for n in 0..20 {
+        let id = format!("m{n}");
+        f.write(&format!("s{n}.jsonl"), &[answer(&id, "10:00:00", 1)]);
+    }
+    // The tables are made by whoever opens the ledger first: not this count's commits.
+    Ledger::open(&f.data).unwrap();
+    let before = commits(&f);
+    count_within(
+        &f.data,
+        &f.projects.join("p"),
+        at("10:05:00"),
+        Duration::from_secs(5),
+    );
+    // Not one for each of the 20: a machine slow enough to need two or three still passes.
+    assert!(commits(&f) - before < 5, "{}", commits(&f) - before);
+    assert_eq!(gaps(&f), 0);
+}
+
+#[test]
+fn a_file_longer_than_a_batch_is_counted_whole_over_several_commits() {
+    let f = Fx::new();
+    let lines: Vec<_> = (0..5)
+        .map(|n| answer(&format!("m{n}"), "10:00:00", 1))
+        .collect();
+    f.write("s.jsonl", &lines);
+    let mut files = Vec::new();
+    in_folder(&f.projects.join("p"), &mut files);
+    let mut l = Ledger::open(&f.data).unwrap();
+    let before = commits(&f);
+    // A batch of no time holds one line.
+    l.before_delete(
+        &files,
+        at("10:05:00"),
+        Instant::now() + Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    assert!(commits(&f) - before >= 5);
+    let q = "SELECT COUNT(*) FROM answers WHERE gap IS NULL";
+    let counted: i64 = l.db.query_row(q, [], |r| r.get(0)).unwrap();
+    assert_eq!((counted, gaps(&f)), (5, 0));
+}
+
 #[test]
 fn a_locked_ledger_holds_a_delete_for_the_limit_and_no_longer() {
     let f = Fx::new();

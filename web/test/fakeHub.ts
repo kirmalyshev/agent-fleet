@@ -91,7 +91,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   const deliver = (id: string, held: string) => {
     const item = find(id);
     if (item.pending?.held !== held) return;
-    item.answer = {answer: item.pending.answer, approve: item.pending.approve, acked: null};
+    item.answer = {answer: item.pending.answer, approve: item.pending.approve, avoidable: item.pending.avoidable, acked: null};
     delivered.push({ask: id, answer: item.pending.answer});
     item.pending = null;
     version += 1;
@@ -156,7 +156,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     if (item.answer && item.answer.answer !== body.replaces) return json(409, {error: 'This question was answered elsewhere.'});
     const held = `h${++holds}`;
     const until = new Date(now() + holdMs).toISOString();
-    item.pending = {answer: body.answer, approve: body.approve, held, until};
+    item.pending = {answer: body.answer, approve: body.approve, avoidable: body.avoidable, held, until};
     version += 1;
     // Unref: a press that lands after `close` (a test failed with it on its way) must not keep the run alive for the hold.
     if (frozen === null) timers.add(setTimeout(deliver, holdMs, item.id, held).unref());

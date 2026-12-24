@@ -3,7 +3,8 @@
 import type {Item, Pending} from './inbox.ts';
 
 /** `press` is made once per press and sent again on a retry, so the hub takes it once. */
-export type Press = {ask: string; press: string; answer: string; approve: boolean; replaces?: string};
+/** `avoidable` is the card's tick as it stood at the press; left out where none was shown (#1741). */
+export type Press = {ask: string; press: string; answer: string; approve: boolean; replaces?: string; avoidable?: boolean};
 
 /** `crypto.randomUUID` needs https; a hub is often plain http. */
 export const pressId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
@@ -105,7 +106,7 @@ export function answerStore({post, undo, keep, kept = {}, now = Date.now}: Deps)
           if (born !== generation) return;
           if (reply.kind === 'sent') make(press.ask, 'sent', {}, attempt);
           else if (reply.kind === 'held') make(press.ask, 'held', {held: reply.held, until: reply.until}, attempt);
-          else make(press.ask, 'held', {...reply.pending, approve: false, isOthers: reply.pending.answer !== press.answer}, attempt);
+          else make(press.ask, 'held', {...reply.pending, avoidable: reply.pending.avoidable ?? undefined, approve: false, isOthers: reply.pending.answer !== press.answer}, attempt);
         },
         (error: unknown) => {
           if (born === generation) make(press.ask, 'fail', {error: said(error)}, attempt);

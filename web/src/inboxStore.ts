@@ -3,7 +3,7 @@
 import {useSyncExternalStore} from 'react';
 import {MAX_FILES, composed, moved, type Attached, type Move} from './attach.ts';
 import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
-import {TOKEN, load, save} from './storage.ts';
+import {TOKEN, TEAMS, load, save} from './storage.ts';
 import {attached, forgetFile, upload} from './upload.ts';
 import {askBoard} from './useBoard.ts';
 
@@ -70,7 +70,7 @@ async function undo(ask: string, held: string): Promise<Undone> {
 export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), keep: unsaved => write(UNSAVED, unsaved)});
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean};
+export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean; avoidable?: boolean};
 /** `open` holds which columns and questions a person opened or closed. */
 type Kept = {filter: string; cards: Readonly<Record<string, Card>>; open: Readonly<Record<string, boolean>>};
 
@@ -148,6 +148,7 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
 export function forget() {
   Object.values(kept.cards).forEach(card => card.files?.forEach(file => forgetFile(file.key)));
   answers.clear();
+  save(TEAMS, null);
   set({filter: '', cards: {}, open: {}});
 }
 

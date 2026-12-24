@@ -10,7 +10,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
-use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -241,17 +240,6 @@ pub fn write_new_token(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// Holds an flock until dropped, then unlocks it outright. Closing the file is not enough: a
-/// child that another thread forked meanwhile shares the open file and keeps the lock until it
-/// execs, so the next flush would wrongly see a replay in progress.
-pub(crate) struct Held(pub(crate) File);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
-    }
-}
-
 /// Appends `line` and syncs it. A writer killed mid-line leaves a tail with no newline; start
 /// on a fresh line so this one is not glued onto it.
 fn append_line(path: &Path, line: &str) -> Result<()> {
@@ -458,6 +446,50 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Reads the hub's state each `poll` until `pick` takes an answer from it, for `limit`. A hub that
+/// refuses the read ends the wait. One that does not answer is asked again, and why is said once
+/// per reason. `Err` inside is the time limit: the hub's last error for the caller's message, or
+/// nothing when the hub answered to the end.
+pub(crate) async fn follow<T, Fut>(
+    fetch: impl Fn() -> Fut,
+    what: &str,
+    poll: Duration,
+    limit: Duration,
+    mut pick: impl FnMut(State) -> Option<T>,
+) -> Result<std::result::Result<T, String>>
+where
+    Fut: Future<Output = Result<State>>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut last: Option<String> = None;
+    loop {
+        match fetch().await {
+            Ok(s) => {
+                if let Some(answer) = pick(s) {
+                    return Ok(Ok(answer));
+                }
+                last = None;
+            }
+            Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                bail!("waiting for the {what}: {e:#}");
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if last.as_deref() != Some(e.as_str()) {
+                    eprintln!("waiting for the {what}: the hub did not answer: {e}");
+                }
+                last = Some(e);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Err(last
+                .map(|e| format!("; the hub's last error: {e}"))
+                .unwrap_or_default()));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
 
 #[derive(Clone)]
 enum Post {
@@ -806,12 +838,7 @@ impl Client {
 
     /// Runs `f` holding the spool lock. Held only for local file work, never across a request.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.spool.with_extension("lock"))?;
-        flock(&lock, FlockOperation::LockExclusive)?;
-        let _held = Held(lock);
+        let _held = crate::lock::lock_blocking(&self.spool.with_extension("lock"))?;
         f()
     }
 
@@ -907,29 +934,18 @@ impl Client {
             if pending == 0 {
                 return Ok((0, None));
             }
-            let flusher = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.spool.with_extension("flush"))?;
-            match flock(&flusher, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    if let Some(line) = &line {
-                        append_line(&self.spool, line)?;
-                    }
-                    Ok((pending, Some(Held(flusher))))
+            // The line goes to the spool either way: this flush sends it, or the one that runs.
+            let flusher = crate::lock::try_lock(&self.spool.with_extension("flush"))?;
+            if let Some(line) = &line {
+                #[cfg(test)]
+                if let Some(hook) = &self.before_spool_append
+                    && flusher.is_none()
+                {
+                    hook();
                 }
-                Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                    if let Some(line) = &line {
-                        #[cfg(test)]
-                        if let Some(hook) = &self.before_spool_append {
-                            hook();
-                        }
-                        append_line(&self.spool, line)?;
-                    }
-                    Ok((pending, None))
-                }
-                Err(e) => Err(e.into()),
+                append_line(&self.spool, line)?;
             }
+            Ok((pending, flusher))
         })?;
         if pending == 0 {
             return Ok((Flushed::default(), None));
@@ -1260,6 +1276,59 @@ mod tests {
     use crate::event::*;
     use crate::hub::{Hub, router};
     use axum::response::IntoResponse;
+
+    /// One wait for every command that follows a request: found, refused, and out of time with
+    /// and without a hub that answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_followed_answer_is_taken_refused_or_out_of_time() {
+        let asked = std::cell::Cell::new(0);
+        let sec = Duration::from_secs(1);
+        let run = |answers: fn(u32) -> Result<State>, found: u32| {
+            asked.set(0);
+            let asked = &asked;
+            let fetch = move || {
+                asked.set(asked.get() + 1);
+                std::future::ready(answers(asked.get()))
+            };
+            async move {
+                let pick = |_: State| (asked.get() == found).then_some(found);
+                follow(fetch, "test result", sec, 5 * sec, pick).await
+            }
+        };
+        let up = |_| Ok(State::default());
+        // A hub that restarts is asked again.
+        let back = |n| {
+            if n < 3 {
+                Err(anyhow!("down"))
+            } else {
+                Ok(State::default())
+            }
+        };
+        assert_eq!(run(back, 4).await.unwrap(), Ok(4));
+        assert_eq!(run(up, 99).await.unwrap(), Err(String::new()));
+        assert_eq!(
+            asked.get(),
+            6,
+            "asked once more at the limit, then no longer"
+        );
+        let down = |_| Err(anyhow!("down"));
+        let silent = run(down, 99).await.unwrap().unwrap_err();
+        assert_eq!(silent, "; the hub's last error: down");
+        // An error the hub got over is not why the answer is missing.
+        assert_eq!(run(back, 99).await.unwrap(), Err(String::new()));
+        let refused = |_| {
+            Err(anyhow!(Refused {
+                status: StatusCode::UNAUTHORIZED,
+                message: "no token".into(),
+            }))
+        };
+        let why = run(refused, 1).await.unwrap_err().to_string();
+        assert!(
+            why.starts_with("waiting for the test result: hub refused"),
+            "{why}"
+        );
+        assert_eq!(asked.get(), 1, "a refusal is not asked again");
+    }
 
     #[test]
     fn named_instances_live_under_instances() {
@@ -2214,20 +2283,8 @@ mod tests {
 
         // Check the lock while the first POST is still paused: on the old path GO has not
         // locked it yet, while the fixed path holds it through the append. No timing guess.
-        let probe = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(spool.with_extension("lock"))
-            .unwrap();
-        let replay_can_finish_before_go =
-            match flock(&probe, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    flock(&probe, FlockOperation::Unlock).unwrap();
-                    true
-                }
-                Err(rustix::io::Errno::WOULDBLOCK) => false,
-                Err(err) => panic!("spool lock probe failed: {err}"),
-            };
+        let probe = crate::lock::try_lock(&spool.with_extension("lock")).unwrap();
+        let replay_can_finish_before_go = probe.is_some();
         drop(probe);
         release.notify_one();
         if replay_can_finish_before_go {

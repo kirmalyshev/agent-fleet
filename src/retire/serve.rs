@@ -2,15 +2,15 @@
 //! journal (the spool), and `trees.requested`, asked of the other hosts after a retire to take
 //! the trees the agent left there. The guarded retire itself is `super`'s.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{
-    Decide, Here, PathArgs, clones, done, lock_file, merged_head, run_here,
-    run_unrecorded_rechecked, sweep, unrecorded,
+    Decide, Here, PathArgs, clones, done, merged_head, run_here, run_unrecorded_rechecked, sweep,
+    unrecorded,
 };
 use crate::event::{Envelope, RetireOutcome, RetireResult};
 
@@ -104,7 +104,9 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
         // Two host agents (herdr sessions) on one machine both see the request: one machine
         // lock, and a request already answered when it is taken is left alone.
         let lock = std::env::temp_dir().join("agent-fleet-trees.lock");
-        let Ok(_held) = lock_file(&lock, Duration::ZERO, "another host agent's sweep").await else {
+        let Ok(_held) =
+            crate::lock::lock_file(&lock, Duration::ZERO, "another host agent's sweep").await
+        else {
             seen.remove(&id);
             continue;
         };
@@ -162,29 +164,20 @@ const RESULT_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Follows the hub until the request's `retire.result` arrives, for `RESULT_WAIT`: a retire
 /// waits on locks (90 s) and the repository's hook.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<RetireResult> {
-    let deadline = tokio::time::Instant::now() + RESULT_WAIT;
-    loop {
-        match client.state().await {
-            Ok(s) => {
-                if let Some(r) = s.retire(id)
-                    && let Some((outcome, text)) = r.closed()
-                {
-                    let agent = r.request.agent.clone();
-                    return Ok(RetireResult::new(agent, outcome, text.to_string()));
-                }
-            }
-            Err(e) if e.downcast_ref::<crate::client::Refused>().is_some() => {
-                bail!("waiting for the retire result: {e:#}");
-            }
-            Err(_) => {}
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "no retire.result for {id} within 5 min; it stays queued: read it with `agent-fleet retire --result {id}`. If none ever comes, the agent's host may be down or too old: check `agent-fleet doctor`"
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    let result = |s: crate::state::State| {
+        let r = s.retire(id)?;
+        let (outcome, text) = r.closed()?;
+        let agent = r.request.agent.clone();
+        Some(RetireResult::new(agent, outcome, text.to_string()))
+    };
+    let (poll, limit) = (Duration::from_secs(1), RESULT_WAIT);
+    let done =
+        crate::client::follow(|| client.state(), "retire result", poll, limit, result).await?;
+    done.map_err(|last| {
+        anyhow!(
+            "no retire.result for {id} within 5 min; it stays queued: read it with `agent-fleet retire --result {id}`. If none ever comes, the agent's host may be down or too old: check `agent-fleet doctor`{last}"
+        )
+    })
 }
 
 /// Why an open request must not run any more: the agent it was asked of is not the one there

@@ -9,7 +9,7 @@ import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import {worktreeRows, type Group, type Row} from '../worktrees.ts';
-import {Flags, Hint, Path, TaskList} from './marks.tsx';
+import {Flags, Hint, Members, Path, TaskList} from './marks.tsx';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -23,7 +23,12 @@ const COLUMNS: Column<Row>[] = [
       <TaskList tasks={row.tasks} />
     </VStack>
   )},
-  {key: 'agents', header: 'Agent', width: 130, cell: row => <Words>{row.agents.join(', ')}</Words>},
+  {key: 'agents', header: 'Agent', width: 130, cell: row => (
+    <VStack gap={0.5}>
+      <Words>{row.agents.join(', ')}</Words>
+      <Members id={row.key} names={row.members} />
+    </VStack>
+  )},
   {key: 'unpushed', header: 'Unpushed', width: 90, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.unpushed} />},
   {key: 'dirty', header: 'Dirty', width: 70, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.dirty} />},
   {key: 'runs', header: 'Runs', width: 90, end: true, cell: row => {

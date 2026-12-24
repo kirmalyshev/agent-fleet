@@ -1,22 +1,28 @@
-//! Whether CI on a base branch is red (#1433). Most PRs take their macOS check after the merge,
+//! Whether CI on a base branch is red (#1433). PRs take their macOS check after the merge,
 //! so a red branch is told to the leads and the coordinator, and `agent-fleet merge` takes only
-//! its fix. Read from GitHub each time: nothing is stored, and the next green run clears it.
+//! its fix. Read from GitHub each time: nothing is stored. A failed job is cleared by the same
+//! job passing on a newer commit, or by a whole green run.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::event::{Level, MsgSent};
 
-/// One workflow whose newest finished push run on the branch failed.
+/// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Debug, PartialEq)]
 pub struct Red {
     pub workflow: String,
     /// The newest green run's commit; `None` when none of the runs read is green.
     pub green: Option<String>,
-    /// The commits that failed since, newest first; never empty.
+    /// The commits whose failure still stands, newest first; never empty.
     pub failed: Vec<String>,
-    /// The newest failed run.
+    /// The newest of those runs.
     pub run: u64,
+    /// The jobs waited for. Empty: a run whose failed jobs are not known, so only a whole green
+    /// run clears it.
+    pub jobs: Vec<String>,
 }
 
 fn short(sha: &str) -> &str {
@@ -24,14 +30,25 @@ fn short(sha: &str) -> &str {
 }
 
 impl Red {
-    /// What failed and since when; `told` finds an episode again by `since`.
+    /// What failed, what is waited for and since when; `told` finds an episode again by
+    /// `first` and `since`.
     pub fn says(&self) -> String {
+        let waits = match self.jobs.as_slice() {
+            [] => "a green run".to_string(),
+            jobs => format!("job `{}` to pass", jobs.join("`, `")),
+        };
         format!(
-            "{} failed at {}, {}",
+            "{} failed at {}, waiting for {waits}, {}, {}",
             self.workflow,
             short(&self.failed[0]),
+            self.first(),
             self.since()
         )
+    }
+
+    fn first(&self) -> String {
+        let oldest = self.failed.last().map_or("", |s| short(s));
+        format!("first failed at {oldest}")
     }
 
     fn since(&self) -> String {
@@ -86,39 +103,92 @@ fn no_job_failed(v: &Value) -> bool {
         && bad.all(crate::merge::never_ran)
 }
 
-/// `push` is the branch's push runs, newest first; `pulls` some `pull_request` runs. Only a
-/// workflow that also checks PRs counts: a failed deploy does not stop merges. A run still
-/// going, cancelled or skipped says nothing.
-pub fn judge(push: &Value, pulls: &Value) -> Vec<Red> {
+/// The jobs of one run, when all of them are listed.
+fn listed(v: &Value) -> Option<&Vec<Value>> {
+    let jobs = v["jobs"].as_array()?;
+    (v["total_count"].as_u64() == Some(jobs.len() as u64)).then_some(jobs)
+}
+
+fn name_of(run: &Value) -> &str {
+    run["workflowName"].as_str().unwrap_or_default()
+}
+
+fn id_of(run: &Value) -> u64 {
+    run["databaseId"].as_u64().unwrap_or_default()
+}
+
+/// The workflow's runs newer than its newest green one, newest first, and that one's commit.
+fn since_green<'a>(push: &'a [Value], workflow: &str) -> (Vec<&'a Value>, Option<String>) {
+    let mut newer = Vec::new();
+    for r in push.iter().filter(|r| name_of(r) == workflow) {
+        if r["conclusion"] == "success" {
+            return (newer, r["headSha"].as_str().map(String::from));
+        }
+        newer.push(r);
+    }
+    (newer, None)
+}
+
+/// `push` is the branch's push runs, newest first; `pulls` some `pull_request` runs; `jobs` what
+/// could be read of the runs' jobs (`GET repos/<repo>/actions/runs/<id>/jobs`), by run. Only a
+/// workflow that also checks PRs counts: a failed deploy does not stop merges.
+///
+/// A job that failed stands until the job of that name passed in a newer run, which may still be
+/// going; cancelled, skipped or running proves nothing either way. A failed run whose jobs do
+/// not say what failed stands until a whole run is green.
+pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Red> {
     let list = |v: &'_ Value| v.as_array().cloned().unwrap_or_default();
-    let name = |r: &Value| r["workflowName"].as_str().unwrap_or_default().to_string();
-    let checks_prs: std::collections::BTreeSet<String> = list(pulls).iter().map(name).collect();
+    let checks_prs: BTreeSet<String> = list(pulls).iter().map(|r| name_of(r).to_string()).collect();
     let runs = list(push);
     let mut out = Vec::new();
     for workflow in checks_prs {
-        let mut red: Option<Red> = None;
-        for r in runs.iter().filter(|r| name(r) == workflow) {
-            let sha = r["headSha"].as_str().unwrap_or_default().to_string();
-            match r["conclusion"].as_str() {
-                _ if failed(r) => red
-                    .get_or_insert_with(|| Red {
-                        workflow: workflow.clone(),
-                        green: None,
-                        failed: Vec::new(),
-                        run: r["databaseId"].as_u64().unwrap_or_default(),
-                    })
-                    .failed
-                    .push(sha),
-                Some("success") => {
-                    if let Some(red) = &mut red {
-                        red.green = Some(sha);
-                    }
-                    break;
+        let (newer, green) = since_green(&runs, &workflow);
+        let mut passed = BTreeSet::new();
+        let mut owed = BTreeSet::new();
+        let mut unknown = false;
+        let mut stands = Vec::new();
+        let mut run = 0;
+        for r in newer {
+            let found = jobs.get(&id_of(r));
+            let all = found.and_then(listed);
+            let name = |j: &Value| j["name"].as_str().unwrap_or_default().to_string();
+            let bad: Vec<String> = all
+                .into_iter()
+                .flatten()
+                .filter(|j| failed(j) && !crate::merge::never_ran(j))
+                .map(name)
+                .collect();
+            let still: Vec<&String> = bad.iter().filter(|j| !passed.contains(*j)).collect();
+            // A run that failed with nothing to say what did: as if it could not be read.
+            let dark = failed(r) && bad.is_empty() && !found.is_some_and(no_job_failed);
+            if dark || !still.is_empty() {
+                if stands.is_empty() {
+                    run = id_of(r);
                 }
-                _ => {}
+                stands.push(r["headSha"].as_str().unwrap_or_default().to_string());
             }
+            unknown |= dark;
+            owed.extend(still.into_iter().cloned());
+            passed.extend(
+                all.into_iter()
+                    .flatten()
+                    .filter(|j| j["conclusion"] == "success")
+                    .map(name),
+            );
         }
-        out.extend(red);
+        if !stands.is_empty() {
+            out.push(Red {
+                workflow,
+                green,
+                failed: stands,
+                run,
+                jobs: if unknown {
+                    Vec::new()
+                } else {
+                    owed.into_iter().collect()
+                },
+            });
+        }
     }
     out
 }
@@ -146,8 +216,9 @@ async fn requires_checks(bin: &str, repo: &str, branch: &str) -> Result<bool> {
 
 /// What CI says of `repo`'s `branch`, for a repository with a `[merge] gate`: nothing when the
 /// branch requires no status check, for then the gate alone decides. The jobs are read only for
-/// failed runs, newest first, down to the first that really failed; jobs that cannot be read
-/// leave the run failed.
+/// a workflow with a failed run since its last green one, and then of every run since: a
+/// running or cancelled run may hold the pass, or the next failure. Jobs that cannot be read
+/// leave a failed run failed.
 pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
     let runs = |args: &'static [&'static str], extra: Vec<String>| async move {
         let mut all = vec!["run", "list", "-R", repo, "--limit", "50"];
@@ -156,7 +227,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
         let out = crate::gh::text(bin, &all).await?;
         serde_json::from_str::<Value>(&out).context("gh run list: bad JSON")
     };
-    let mut push = runs(
+    let push = runs(
         &[
             "--event",
             "push",
@@ -182,41 +253,50 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
         Vec::new(),
     )
     .await?;
-    let mut dropped = Vec::new();
-    let mut decided = std::collections::HashSet::new();
-    let checks_prs: std::collections::HashSet<&str> = pulls
+    let runs = push.as_array().map(Vec::as_slice).unwrap_or_default();
+    let checks_prs: BTreeSet<&str> = pulls
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|r| r["workflowName"].as_str())
+        .map(name_of)
         .collect();
-    for r in push.as_array_mut().into_iter().flatten() {
-        let workflow = r["workflowName"].as_str().unwrap_or_default().to_string();
-        if !checks_prs.contains(workflow.as_str()) || decided.contains(&workflow) {
+    let mut dropped = Vec::new();
+    let mut jobs = BTreeMap::new();
+    for workflow in checks_prs {
+        let (newer, _) = since_green(runs, workflow);
+        if !newer.iter().any(|r| failed(r)) {
             continue;
         }
-        if r["conclusion"] == "success" {
-            decided.insert(workflow);
-        } else if failed(r) {
-            let run = r["databaseId"].as_u64().unwrap_or_default();
+        let mut decided = false;
+        for r in newer {
+            let run = id_of(r);
             let path = format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100");
-            let jobs = crate::gh::text(bin, &["api", &path]).await.ok();
-            let jobs = jobs.and_then(|o| serde_json::from_str::<Value>(&o).ok());
-            if let Some(j) = jobs.filter(no_job_failed) {
-                // A re-run would help a cancelled job, not a refused one: only it is told.
-                let cancelled = |a: &Vec<Value>| a.iter().any(crate::merge::cancelled_unrun);
-                if j["jobs"].as_array().is_some_and(cancelled) {
-                    let sha = r["headSha"].as_str().unwrap_or_default().to_string();
-                    dropped.push(Dropped { workflow, sha, run });
+            let found = crate::gh::text(bin, &["api", &path]).await.ok();
+            let found = found.and_then(|o| serde_json::from_str::<Value>(&o).ok());
+            if failed(r) && !decided {
+                match found.as_ref().filter(|j| no_job_failed(j)) {
+                    // A re-run would help a cancelled job, not a refused one: only it is told.
+                    Some(j) => {
+                        let cancelled =
+                            |a: &Vec<Value>| a.iter().any(crate::merge::cancelled_unrun);
+                        if j["jobs"].as_array().is_some_and(cancelled) {
+                            dropped.push(Dropped {
+                                workflow: workflow.to_string(),
+                                sha: r["headSha"].as_str().unwrap_or_default().to_string(),
+                                run,
+                            });
+                        }
+                    }
+                    None => decided = true,
                 }
-                r["conclusion"] = "cancelled".into();
-            } else {
-                decided.insert(workflow);
+            }
+            if let Some(j) = found {
+                jobs.insert(run, j);
             }
         }
     }
     Ok(Ci {
-        red: judge(&push, &pulls),
+        red: judge(&push, &pulls, &jobs),
         dropped,
     })
 }
@@ -351,9 +431,10 @@ pub fn rings(
             red.says(),
             short(&red.failed[0])
         );
-        let (workflow, since) = (format!(" {} failed at ", red.workflow), red.since());
+        let workflow = format!(" {} failed at ", red.workflow);
+        let (first, since) = (red.first(), red.since());
         for to in &to {
-            if !told(s, spooled, to, &reference, &[&workflow, &since]) {
+            if !told(s, spooled, to, &reference, &[&workflow, &first, &since]) {
                 out.push(checks(to, &reference, text.clone()));
             }
         }
@@ -377,7 +458,7 @@ mod tests {
 
     #[test]
     fn the_newest_finished_run_of_a_pr_workflow_decides() {
-        let red = |push: Value| judge(&push, &pulls());
+        let red = |push: Value| judge(&push, &pulls(), &BTreeMap::new());
         // Running and cancelled runs say nothing; a deploy that checks no PR does not count.
         let push = json!([
             run("ci", "", "eeeeeeeeee", 5),
@@ -394,6 +475,7 @@ mod tests {
                 green: Some("aaaaaaaaaa".into()),
                 failed: vec!["cccccccccc".into(), "bbbbbbbbbb".into()],
                 run: 3,
+                jobs: Vec::new(),
             }]
         );
         let cleared = json!([
@@ -414,6 +496,7 @@ mod tests {
             green: Some("aaaaaaaaaa".into()),
             failed: vec!["cccccccccc".into()],
             run: 3,
+            jobs: vec!["test".into()],
         }]
     }
 
@@ -476,6 +559,14 @@ mod tests {
         );
         again[0].green = Some("eeeeeeeeee".into());
         assert_eq!(rings(&s, "o/r", "main", &again, &got).len(), 2, "a new one");
+        // A job can clear a failure with no green run between: the next one is told again.
+        let mut next = reds();
+        next[0].failed = vec!["ffffffffff".into()];
+        assert_eq!(
+            rings(&s, "o/r", "main", &next, &got).len(),
+            2,
+            "after a job passed"
+        );
     }
 
     #[tokio::test]
@@ -550,6 +641,117 @@ esac
         assert_eq!(read(bin, "o/r", "main").await.unwrap().red.len(), 1);
         crate::write_script(&gh, &script("exit 1"));
         assert!(read(bin, "o/r", "main").await.is_err());
+    }
+
+    /// A run's jobs as `name`, `conclusion` pairs; each ran a step.
+    fn ran(of: &[(&str, &str)]) -> Value {
+        let of: Vec<Value> = of
+            .iter()
+            .map(|(name, c)| {
+                let steps = json!([{"name": "Run tests", "conclusion": c}]);
+                json!({"name": name, "conclusion": c, "runner_name": "r", "steps": steps})
+            })
+            .collect();
+        jobs(&of)
+    }
+
+    /// The verdict on runs listed newest first as `conclusion`, `sha`, jobs.
+    fn judged(runs: &[(&str, &str, Option<Value>)]) -> Vec<Red> {
+        let mut push = Vec::new();
+        let mut jobs = BTreeMap::new();
+        for (i, (conclusion, sha, of)) in runs.iter().enumerate() {
+            let id = (runs.len() - i) as u64;
+            push.push(run("ci", conclusion, sha, id));
+            jobs.extend(of.clone().map(|j| (id, j)));
+        }
+        judge(&json!(push), &pulls(), &jobs)
+    }
+
+    #[test]
+    fn a_failed_job_stands_until_that_job_passed_on_a_newer_commit() {
+        let test_red = || ran(&[("test", "failure"), ("mac", "success")]);
+        let both_red = || ran(&[("test", "failure"), ("mac", "failure")]);
+        let waits = |runs: &[(&str, &str, Option<Value>)]| {
+            let red = judged(runs);
+            red.first().map(|r| (r.failed[0].clone(), r.jobs.join(",")))
+        };
+        let at = |sha: &str, jobs: &str| Some((sha.to_string(), jobs.to_string()));
+
+        // Passed at B while B's Mac job is still going.
+        let going = ran(&[("test", "success"), ("mac", "")]);
+        let got = waits(&[("", "b", Some(going)), ("failure", "a", Some(test_red()))]);
+        assert_eq!(got, None);
+        // B fails a job of its own, running or finished.
+        for conclusion in ["", "failure", "cancelled"] {
+            let b = ran(&[("test", "success"), ("mac", "failure")]);
+            let got = waits(&[
+                (conclusion, "b", Some(b)),
+                ("failure", "a", Some(test_red())),
+            ]);
+            assert_eq!(got, at("b", "mac"), "{conclusion}");
+        }
+        // Cancelled, skipped, running and absent prove nothing.
+        for other in ["cancelled", "skipped", "", "neutral"] {
+            let b = ran(&[("test", other)]);
+            let got = waits(&[("", "b", Some(b)), ("failure", "a", Some(test_red()))]);
+            assert_eq!(got, at("a", "test"), "{other}");
+        }
+        let got = waits(&[("", "b", None), ("failure", "a", Some(test_red()))]);
+        assert_eq!(got, at("a", "test"));
+        // A pass older than the failure does not count.
+        let fine = ran(&[("test", "success")]);
+        let got = waits(&[
+            ("failure", "b", Some(test_red())),
+            ("cancelled", "a", Some(fine)),
+        ]);
+        assert_eq!(got, at("b", "test"));
+        // Every failed job must have passed: one is not enough, two runs may share the work.
+        let b = ran(&[("test", "success"), ("mac", "")]);
+        let got = waits(&[
+            ("", "b", Some(b.clone())),
+            ("failure", "a", Some(both_red())),
+        ]);
+        assert_eq!(got, at("a", "mac"));
+        let c = ran(&[("test", ""), ("mac", "success")]);
+        let got = waits(&[
+            ("", "c", Some(c)),
+            ("", "b", Some(b)),
+            ("failure", "a", Some(both_red())),
+        ]);
+        assert_eq!(got, None);
+        // An older failed Mac job is still owed after a newer run failed elsewhere.
+        let older = ran(&[("test", "success"), ("mac", "failure")]);
+        let newer = ran(&[("test", "failure"), ("mac", "cancelled")]);
+        let fixed = ran(&[("test", "success")]);
+        let red = judged(&[
+            ("", "c", Some(fixed)),
+            ("failure", "b", Some(newer)),
+            ("failure", "a", Some(older)),
+        ]);
+        assert_eq!(red[0].failed, ["a"]);
+        assert_eq!(red[0].run, 1);
+        assert_eq!(red[0].jobs, ["mac"]);
+        assert!(red[0].says().contains("waiting for job `mac` to pass"));
+    }
+
+    #[test]
+    fn a_failure_that_cannot_be_read_waits_for_a_green_run() {
+        let passed = || ran(&[("test", "success"), ("mac", "success")]);
+        let cut = json!({"total_count": 2, "jobs": [{"name": "test", "conclusion": "failure"}]});
+        // Cancelled after a step ran: the run failed, no job of it says why.
+        let odd = jobs(&[job("cancelled", &["success"])]);
+        for (why, of) in [
+            ("unread", None),
+            ("cut short", Some(cut)),
+            ("none failed", Some(odd)),
+        ] {
+            let red = judged(&[("", "b", Some(passed())), ("failure", "a", of)]);
+            assert_eq!(red[0].failed, ["a"], "{why}");
+            assert!(red[0].jobs.is_empty(), "{why}");
+            assert!(red[0].says().contains("waiting for a green run"), "{why}");
+        }
+        let green = judged(&[("success", "b", None), ("failure", "a", None)]);
+        assert!(green.is_empty());
     }
 
     fn job(conclusion: &str, steps: &[&str]) -> Value {

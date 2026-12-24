@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 
-use crate::client::{Client, Refused};
+use crate::client::Client;
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
@@ -66,6 +66,12 @@ const DRAIN_MAX: Duration = Duration::from_secs(10 * 60);
 const GATE_DRAIN_MAX: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long an update waits for another update in its clone (a build may take `BUILD`).
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(35 * 60);
+/// A macOS host takes only a commit that CI published a build of (#1751): CI publishes once every
+/// check is green, the macOS one too, so no Mac runs code no Mac has tested.
+const PUBLISHED_ONLY: bool = cfg!(target_os = "macos");
+/// How long such a host is behind with no published build to take before it says so: a build
+/// takes the macOS job, which waits its turn.
+const PUBLISH_WAIT: chrono::Duration = chrono::Duration::hours(2);
 /// How often a host looks whether it is behind `origin/main`.
 const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often a finished update looks for the work in flight to end.
@@ -287,7 +293,7 @@ async fn fetch_main(clone: &Path) -> Result<()> {
 /// One update at a time per clone: the lock lives in the clone's git dir, so two hosts of one
 /// machine never race on `git pull` or both build. An update waits for it (`wait`), the timer's
 /// fetch does not. The file is only held, never read: dropping it releases the lock.
-struct Lock(#[allow(dead_code)] crate::client::Held);
+struct Lock(#[allow(dead_code)] crate::lock::Held);
 
 /// Takes the lock at once or fails.
 async fn lock(clone: &Path) -> Result<Lock> {
@@ -296,27 +302,11 @@ async fn lock(clone: &Path) -> Result<Lock> {
 
 /// Takes the lock, waiting up to `wait` for another update in the clone to end.
 async fn lock_for(clone: &Path, wait: Duration) -> Result<Lock> {
-    use rustix::fs::{FlockOperation, flock};
     let dir = git_in(clone, &["rev-parse", "--absolute-git-dir"], GIT).await?;
     let path = PathBuf::from(dir).join("agent-fleet-update.lock");
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        match flock(&f, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(Lock(crate::client::Held(f))),
-            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("another update is running in {}", clone.display());
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Err(e) => bail!("lock {}: {e}", path.display()),
-        }
+    match crate::lock::lock_within(&path, wait, crate::lock::POLL).await? {
+        Some(held) => Ok(Lock(held)),
+        None => bail!("another update is running in {}", clone.display()),
     }
 }
 
@@ -395,8 +385,11 @@ async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
 /// already its head, builds it and renames the build over `exe`. A pull whose commits touch none
 /// of `src/`, root `Cargo.*`, `rust-toolchain.toml` or `build.rs` fast-forwards the clone but does not build. The old
 /// binary stays as `<exe>.prev`: to roll back, rename it over `exe` and restart.
-pub async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outcome> {
-    update_waiting(clone, exe, running, LOCK_WAIT).await
+/// With `published_only` the clone moves, and builds, no further than the newest published
+/// commit (`newest_published`).
+#[cfg(test)]
+async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outcome> {
+    update_waiting(clone, exe, running, LOCK_WAIT, false).await
 }
 
 async fn update_waiting(
@@ -404,6 +397,7 @@ async fn update_waiting(
     exe: &Path,
     running: Option<&str>,
     wait: Duration,
+    published_only: bool,
 ) -> Result<Outcome> {
     // First: the checks below must hold while this update pulls. Another host of this machine
     // may be building in the same clone: wait for it rather than fail, or this host would
@@ -432,9 +426,32 @@ async fn update_waiting(
         bail!("{} has uncommitted changes", clone.display());
     }
     fetch_main(clone).await?;
-    let target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
+    let mut target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
+    // Commits that change nothing the binary is built from need no build, so no published one.
+    let builds = published_only
+        && match running {
+            Some(running) => binary_change(clone, running, &target).await,
+            None => true,
+        };
+    if builds {
+        target = newest_published(clone, running).await?.with_context(|| {
+            format!(
+                "CI has published no build of a commit of main after {}: a macOS host takes only such a commit",
+                short(running)
+            )
+        })?;
+    }
     git_in(clone, &["merge", "--ff-only", &target], GIT).await?;
     let head = git_in(clone, &["rev-parse", "HEAD"], GIT).await?;
+    // The build is of the clone's HEAD, which someone may have moved further by hand.
+    if builds && binary_change(clone, &target, &head).await {
+        bail!(
+            "{} is at {}, past {}, the newest commit with a published build",
+            clone.display(),
+            short(Some(&head)),
+            short(Some(&target))
+        );
+    }
     if running == Some(head.as_str()) {
         return Ok(Outcome::Current(head));
     }
@@ -917,6 +934,9 @@ struct Timer {
     /// Since when the fetch has found `origin/main` ahead of this binary's commit; `host.health`
     /// reports it, so `doctor` sees a fleet that agrees on an old commit.
     behind_since: Option<chrono::DateTime<Utc>>,
+    /// Since when there has been a commit to take. The same as `behind_since`, except on a host
+    /// that takes only published ones.
+    due_since: Option<chrono::DateTime<Utc>>,
     /// The last look found an update held by a merge: look again as soon as it ends.
     waiting: bool,
 }
@@ -934,6 +954,17 @@ struct Ctx<'a> {
     gate_drain_max: Duration,
     /// How often the timer looks at `origin/main`.
     check_every: Duration,
+    /// Takes only a commit with a published build (`PUBLISHED_ONLY`).
+    published_only: bool,
+}
+
+impl Timer {
+    /// What `host.health` reports: a wait for CI's build is no fault until `PUBLISH_WAIT`.
+    fn reported(&self, now: chrono::DateTime<Utc>) -> Option<chrono::DateTime<Utc>> {
+        self.due_since.or(self
+            .behind_since
+            .filter(|since| now - *since >= PUBLISH_WAIT))
+    }
 }
 
 /// Executes each request this host has not answered and answers `update.result`. Once the binary
@@ -981,7 +1012,9 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             (Some(target), _) if Some(target) == c.running => {
                 Ok(Outcome::Current(target.to_string()))
             }
-            (_, Ok(exe)) => update(c.clone, exe, c.running).await,
+            (_, Ok(exe)) => {
+                update_waiting(c.clone, exe, c.running, LOCK_WAIT, c.published_only).await
+            }
             (_, Err(err)) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
         };
         let (outcome, replaced) = match done {
@@ -1122,6 +1155,31 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
     }
 }
 
+/// The newest commit of `origin/main` that has a published build and comes after `running`:
+/// `publish` in CI releases it as `build-<commit>`, a tag on that commit (a draft has none).
+/// Read from the remote, so that a deleted build no longer counts.
+async fn newest_published(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
+    let tags = git_in(
+        clone,
+        &["ls-remote", "--tags", "origin", "refs/tags/build-*"],
+        GIT,
+    )
+    .await?;
+    let built: HashSet<&str> = tags
+        .lines()
+        .filter_map(|l| l.split_once("\trefs/tags/build-"))
+        .filter_map(|(commit, named)| (commit == named).then_some(commit))
+        .collect();
+    let main = git_in(clone, &["rev-list", "--first-parent", "origin/main"], GIT).await?;
+    let Some(newest) = main.lines().find(|c| built.contains(c)) else {
+        return Ok(None);
+    };
+    Ok(match running {
+        Some(running) if running == newest || !ancestor(clone, running, newest).await? => None,
+        _ => Some(newest.to_string()),
+    })
+}
+
 /// `origin/main` when this binary's commit is an ancestor of it and not it: the host is behind.
 /// The caller holds the clone's lock for the fetch.
 async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
@@ -1172,6 +1230,20 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
         Ok(Some(target)) => {
             t.behind_since.get_or_insert_with(Utc::now);
             t.waiting = false;
+            let target = if c.published_only {
+                match newest_published(c.clone, c.running).await {
+                    Ok(Some(published)) => published,
+                    // Nothing to take yet: nothing is asked, and merges have nothing to wait for.
+                    Ok(None) => {
+                        t.due_since = None;
+                        return io.order(OrderEvent::Clear).await;
+                    }
+                    Err(e) => return eprintln!("agent-fleet host: update check: {e:#}"),
+                }
+            } else {
+                target
+            };
+            t.due_since.get_or_insert_with(Utc::now);
             // A target this host is done with (it answered ok, or failed `UPDATE_TRIES` times) is
             // not asked for again until `origin/main` moves, and holds no merge. A failed one is
             // asked again, and so is one never answered. A replica read error asks nothing.
@@ -1189,7 +1261,7 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                 io.order(OrderEvent::Due { at: now }).await;
                 t.waiting = true;
                 io.note(format!(
-                    "update: origin/main is {}; {why}: no new merge gate starts until this host has updated, at most {} min",
+                    "update: origin/main has {}; {why}: no new merge gate starts until this host has updated, at most {} min",
                     short(Some(&target)),
                     HOLD_MAX.as_secs() / 60
                 ));
@@ -1199,14 +1271,14 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                 // Nothing is asked for, so merges have nothing to wait for.
                 io.order(OrderEvent::Clear).await;
                 io.note(format!(
-                    "update: origin/main is {}; not asking while {why}",
+                    "update: origin/main has {}; not asking while {why}",
                     short(Some(&target))
                 ));
                 return;
             }
             if io.ask(&target).await {
                 io.note(format!(
-                    "update: running {}, origin/main is {}; asked this host to update",
+                    "update: running {}, origin/main has {}; asked this host to update",
                     short(c.running),
                     short(Some(&target))
                 ));
@@ -1214,6 +1286,7 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
         }
         Ok(None) => {
             t.behind_since = None;
+            t.due_since = None;
             t.waiting = false;
             io.order(OrderEvent::Clear).await;
         }
@@ -1288,10 +1361,11 @@ pub async fn update_loop(host: Arc<Host>) {
             drain_max: DRAIN_MAX,
             gate_drain_max: GATE_DRAIN_MAX,
             check_every: CHECK_EVERY,
+            published_only: PUBLISHED_ONLY,
         };
         tick(&io, &c, &mut updates).await;
         timer(&io, &c, &mut timer_state).await;
-        host.set_behind(timer_state.behind_since);
+        host.set_behind(timer_state.reported(Utc::now()));
     }
 }
 
@@ -1312,70 +1386,48 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<State>>,
 {
-    let deadline = tokio::time::Instant::now() + limit;
     // host → whether it got there
     let mut done: BTreeMap<&str, bool> = BTreeMap::new();
     let mut last = None;
-    let mut last_err: Option<String> = None;
-    loop {
-        match fetch().await {
-            Ok(s) => {
-                for h in hosts {
-                    if done.contains_key(h.as_str()) {
-                        continue;
-                    }
-                    let Some(r) = s.updates.get(id).and_then(|u| u.results.get(h)) else {
-                        continue;
-                    };
-                    let runs = s.hosts.get(h).and_then(|x| x.commit.as_deref());
-                    if !r.ok() {
-                        println!("{h}  refused: {}", r.error().unwrap_or("?"));
-                        done.insert(h, false);
-                    } else if runs == r.commit() {
-                        println!("{h}  runs {}", short(runs));
-                        done.insert(h, true);
-                    }
-                }
-                last = Some(s);
+    let all = |s: State| {
+        for h in hosts {
+            if done.contains_key(h.as_str()) {
+                continue;
             }
-            Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                bail!("waiting for the update results: {e:#}");
-            }
-            Err(e) => {
-                let e = format!("{e:#}");
-                if last_err.as_deref() != Some(e.as_str()) {
-                    eprintln!("waiting: the hub did not answer: {e}");
-                    last_err = Some(e);
-                }
+            let Some(r) = s.updates.get(id).and_then(|u| u.results.get(h)) else {
+                continue;
+            };
+            let runs = s.hosts.get(h).and_then(|x| x.commit.as_deref());
+            if !r.ok() {
+                println!("{h}  refused: {}", r.error().unwrap_or("?"));
+                done.insert(h, false);
+            } else if runs == r.commit() {
+                println!("{h}  runs {}", short(runs));
+                done.insert(h, true);
             }
         }
-        if done.len() == hosts.len() {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            for h in hosts.iter().filter(|h| !done.contains_key(h.as_str())) {
-                let s = last.as_ref();
-                let runs = s
-                    .and_then(|s| s.hosts.get(h))
-                    .and_then(|x| x.commit.as_deref());
-                match s.and_then(|s| s.updates.get(id)?.results.get(h)) {
-                    None => println!("{h}  no answer (still runs {})", short(runs)),
-                    Some(r) => println!(
-                        "{h}  built {} but still runs {} — it restarts after a merge gate running on it (at most 3 h); with none, did its supervisor restart it?",
-                        short(r.commit()),
-                        short(runs)
-                    ),
-                }
+        last = Some(s);
+        (done.len() == hosts.len()).then_some(())
+    };
+    if let Err(why) = crate::client::follow(fetch, "update results", poll, limit, all).await? {
+        for h in hosts.iter().filter(|h| !done.contains_key(h.as_str())) {
+            let s = last.as_ref();
+            let runs = s
+                .and_then(|s| s.hosts.get(h))
+                .and_then(|x| x.commit.as_deref());
+            match s.and_then(|s| s.updates.get(id)?.results.get(h)) {
+                None => println!("{h}  no answer (still runs {})", short(runs)),
+                Some(r) => println!(
+                    "{h}  built {} but still runs {} — it restarts after a merge gate running on it (at most 3 h); with none, did its supervisor restart it?",
+                    short(r.commit()),
+                    short(runs)
+                ),
             }
-            bail!(
-                "not every host runs its new build after {} min{}",
-                limit.as_secs() / 60,
-                last_err
-                    .map(|e| format!(" (the hub's last error: {e})"))
-                    .unwrap_or_default()
-            );
         }
-        tokio::time::sleep(poll).await;
+        bail!(
+            "not every host runs its new build after {} min{why}",
+            limit.as_secs() / 60
+        );
     }
     if done.values().any(|ok| !ok) {
         bail!("some hosts refused the update");
@@ -1780,7 +1832,7 @@ chmod +x "$root/bin/agent-fleet"
         let (_t, origin, clone, exe) = fixture();
         newer(&origin);
         let held = lock(&clone).await.unwrap();
-        let err = update_waiting(&clone, &exe, None, Duration::from_millis(300))
+        let err = update_waiting(&clone, &exe, None, Duration::from_millis(300), false)
             .await
             .unwrap_err();
         assert!(
@@ -1798,7 +1850,7 @@ chmod +x "$root/bin/agent-fleet"
         newer(&origin);
         let held = lock(&clone).await.unwrap();
         let (done, _) = tokio::join!(
-            update_waiting(&clone, &exe, None, Duration::from_secs(10)),
+            update_waiting(&clone, &exe, None, Duration::from_secs(10), false),
             async {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 drop(held);
@@ -2002,6 +2054,7 @@ chmod +x "$root/bin/agent-fleet"
             drain_max: Duration::from_secs(30),
             gate_drain_max: Duration::from_secs(60),
             check_every: Duration::ZERO,
+            published_only: false,
         }
     }
 
@@ -2017,6 +2070,103 @@ chmod +x "$root/bin/agent-fleet"
 
     fn newer(origin: &Path) {
         commit_file(origin, "src/main.rs", "fn main() {}\n", "two");
+    }
+
+    /// What `publish` in CI leaves of `origin`'s head: the tag its release makes.
+    fn publish(origin: &Path) -> String {
+        let head = sh(origin, &["rev-parse", "HEAD"]);
+        sh(origin, &["tag", &format!("build-{head}")]);
+        head
+    }
+
+    async fn mac_update(clone: &Path, exe: &Path, running: &str) -> Result<Outcome> {
+        update_waiting(clone, exe, Some(running), LOCK_WAIT, true).await
+    }
+
+    #[tokio::test]
+    async fn a_macos_host_does_not_take_a_commit_without_a_published_build() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = publish(&origin);
+        newer(&origin);
+        // A tag under another commit's name, and one that is not CI's, publish nothing.
+        sh(&origin, &["tag", &format!("build-{first}x")]);
+        sh(&origin, &["tag", "v1"]);
+        for running in [Some(first.as_str()), None] {
+            let done = update_waiting(&clone, &exe, running, LOCK_WAIT, true).await;
+            // A host that does not know its commit takes the newest published one.
+            match (running, done) {
+                (Some(_), Err(e)) => {
+                    assert!(format!("{e:#}").contains("published no build"), "{e:#}")
+                }
+                (None, Ok(Outcome::Replaced(commit))) => assert_eq!(commit, first),
+                (_, other) => panic!("{running:?}: {other:?}"),
+            }
+            assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), first);
+        }
+        // The same commit on a Linux host: taken.
+        let second = sh(&origin, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            update(&clone, &exe, Some(&first)).await.unwrap(),
+            Outcome::Replaced(second)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_macos_host_stops_at_the_newest_published_commit() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let built = publish(&origin);
+        commit_file(&origin, "src/other.rs", "\n", "three");
+        assert_eq!(
+            mac_update(&clone, &exe, &first).await.unwrap(),
+            Outcome::Replaced(built.clone())
+        );
+        assert!(std::fs::read_to_string(&exe).unwrap().contains(&built));
+        assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), built);
+        let err = mac_update(&clone, &exe, &built).await.unwrap_err();
+        assert!(format!("{err:#}").contains("published no build"), "{err:#}");
+        // Someone moved the clone on by hand: its head is not what was tested.
+        sh(&clone, &["pull", "-q", "--ff-only"]);
+        let err = mac_update(&clone, &exe, &first).await.unwrap_err();
+        assert!(format!("{err:#}").contains("past"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_macos_host_needs_no_published_build_for_what_it_does_not_build() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        commit_file(&origin, "README.md", "docs\n", "docs");
+        assert!(matches!(
+            mac_update(&clone, &exe, &first).await.unwrap(),
+            Outcome::Skipped { .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    }
+
+    #[tokio::test]
+    async fn the_timer_of_a_macos_host_asks_only_for_a_published_commit() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        let c = Ctx {
+            published_only: true,
+            ..ctx(&clone, &exe, Some(&first))
+        };
+        let mut t = Timer::default();
+        timer(&io, &c, &mut t).await;
+        assert!(io.asked_targets.borrow().is_empty());
+        let since = t.behind_since.expect("behind all the same");
+        assert_eq!(t.reported(since), None, "CI is still at work");
+        assert_eq!(t.reported(since + PUBLISH_WAIT), Some(since));
+        let built = publish(&origin);
+        commit_file(&origin, "src/other.rs", "\n", "three");
+        t.last = None;
+        timer(&io, &c, &mut t).await;
+        assert_eq!(*io.asked_targets.borrow(), [built]);
+        assert!(t.reported(Utc::now()).is_some(), "there is one to take");
     }
 
     #[tokio::test]
@@ -2109,7 +2259,7 @@ chmod +x "$root/bin/agent-fleet"
         let io = HostIo(host.clone());
         // A gate run by hand: it holds its checkout's lock and nothing else.
         let lock = clone.join(".git/agent-fleet-merge.lock");
-        let first = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+        let first = crate::lock::lock_file(&lock, Duration::ZERO, "test")
             .await
             .unwrap();
         let fake = Fake::default();
@@ -2131,7 +2281,7 @@ chmod +x "$root/bin/agent-fleet"
         let taken = |lock: &Path| {
             let lock = lock.to_path_buf();
             async move {
-                crate::retire::lock_file(&lock, Duration::ZERO, "test")
+                crate::lock::lock_file(&lock, Duration::ZERO, "test")
                     .await
                     .is_err()
             }

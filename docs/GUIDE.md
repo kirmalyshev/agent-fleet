@@ -407,6 +407,11 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
+A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
+has tested: it follows a merge later than a Linux host (CI publishes about one build in five
+merges on a busy day, typically more than an hour after the merge, so wait for that too between the
+two steps of a wire change), and `doctor` names it after 2 hours with no
+build to take. In a fork whose CI publishes no builds, a Mac does not update.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
@@ -690,10 +695,10 @@ repository (`[watch_prs]`, above), and the shell probes configured in `[coordina
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
 one line and no model turn. An agent that ended its turn waiting on CI gets one `CHECKS` tell
 when its PR's checks at that head end, green or red, unless it already sent READY there.
-A repository with a `[merge] gate` whose default branch is red (a workflow that also runs on PRs failed its newest
-push run; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
+A repository with a `[merge] gate` whose default branch is red (a job of a workflow that also runs on PRs failed in a
+push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
-whose body has `Fixes-main: <failed sha>` until a run there is green.
+whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -960,6 +965,11 @@ the label, the recommended one highlighted), and any pictures the asker attached
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
+Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
+--why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
+without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
+and a host's own escalation has none. It changes nothing in who decides what. When the answer came
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
@@ -1418,6 +1428,11 @@ reports the agent as not come back.
 
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
+
+An implementer's question goes to its lead (`agent-fleet tell <lead> QUESTION <ref> "<text>"`),
+which answers it or asks the operator in its own name; only the leads and the coordinator ask the
+operator. The example brief and the coordinator's rules say so. `agent-fleet ask` and an `ASK` or
+`BLOCKED` tell still put an implementer's question before the operator (#1750).
 
 ### Standing leads
 

@@ -212,7 +212,7 @@ pub(crate) struct Host {
     /// behind its one lock, so a mode change and a guard's registration cannot slip apart.
     run: Mutex<crate::run_mode::Run>,
     /// The `merge::update_lock`s held now (`sync_gate_holds`).
-    gate_holds: tokio::sync::Mutex<BTreeMap<PathBuf, crate::client::Held>>,
+    gate_holds: tokio::sync::Mutex<BTreeMap<PathBuf, crate::lock::Held>>,
     /// The commit the due self-update is for (`update_target`).
     pub(crate) update_target: Mutex<Option<String>>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
@@ -672,7 +672,7 @@ impl Host {
             }
             // A waiting gate's probe is momentary. One not taken now is tried again.
             let wait = Duration::from_secs(1);
-            if let Ok(h) = crate::retire::lock_file(&lock, wait, "a self-update").await {
+            if let Ok(h) = crate::lock::lock_file(&lock, wait, "a self-update").await {
                 held.insert(lock, h);
             }
         }

@@ -128,6 +128,14 @@ and store submissions stay with the person or agent the project's rules name.
 An approved research result is not done. In the same step, open an implementation issue for it,
 with the decision and the evidence linked, then spawn on that issue. Never leave only a report.
 
+## Questions from your agents
+
+An agent brings a question to its lead, and one with no lead to you. Answer it from the task, the
+rules and the code, with `agent-fleet tell <agent> ANSWER <ref> "<text>"`. Ask the human only for
+what none of them settles, in your own name. A task, a scope or a brief you write says "bring it to
+me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
+bring them yourself, several in one card where you can.
+
 ## Asking the human
 
 A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
@@ -138,8 +146,14 @@ second card: name the card id. An answer in chat closes the card in the same tur
 the operator types them in one agent's own window (sending mail, signing in): the card then says,
 from the first time, in which window to answer and gives the sentence to paste.
 
-Use one decisions surface: `agent-fleet ask <task> "<question>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
+Use one decisions surface: `agent-fleet ask <task> "<question>" --rule "<rule>" --why "<one sentence>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
+`--rule` names the rule that makes this the operator's decision and `--why` says in one sentence
+why it applies here; without both nothing is raised. Use one of these names when it fits: merge
+approval, deploy or shared environment, money, deleting or irreversible, sending or publishing
+outside, access or login, personal or customer data, product choice, fleet settings or guards,
+or, for a question your lead cannot decide, my lead cannot decide this.
+A question no rule makes theirs is yours or your lead's to settle.
 A command for the operator goes into `--run "<command>"` (repeatable), never into the question;
 the question says what it does in plain words.
 In `--context`, write one item per line with `- `, the link inside its item, and the consequence on

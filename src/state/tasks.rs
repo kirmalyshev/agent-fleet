@@ -470,6 +470,117 @@ pub struct Blocker {
     pub since: DateTime<Utc>,
 }
 
+/// How long after a declared wait the agent may still be seen working before the wait counts as
+/// over: the turn that raised it is still ending.
+const WAIT_GRACE: chrono::Duration = chrono::Duration::minutes(2);
+
+/// The start of the `WAKE` that tells an idle coordinator which tasks it can act on (#1779).
+pub const IDLE_WITH: &str = "idle with ";
+
+/// The 3 oldest of `tasks` by title, then how many more: one line, to type into a pane.
+pub fn named_tasks(tasks: &[(&str, &Task)]) -> String {
+    let shown: Vec<_> = tasks
+        .iter()
+        .take(3)
+        .map(|(_, t)| t.title.as_str())
+        .collect();
+    match tasks.len().saturating_sub(3) {
+        0 => shown.join("; "),
+        more => format!("{} and {more} more", shown.join("; ")),
+    }
+}
+
+impl State {
+    /// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
+    /// recipient) is answered once the lead told it something since; that is no hold.
+    pub(crate) fn blocker_answered(&self, id: &str, b: &Blocker) -> bool {
+        b.by == id
+            && b.owner.as_deref().is_some_and(|o| self.is_lead_of(o, id))
+            && self.told.get(id).is_some_and(|t| *t > b.since)
+    }
+
+    /// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the
+    /// agent itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
+    pub(crate) fn wait_of(&self, id: &str) -> Option<&Blocker> {
+        let worked = self.agents.get(id).and_then(|a| a.worked);
+        self.blockers
+            .values()
+            .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
+            .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
+            .max_by_key(|b| b.since)
+    }
+
+    /// The open tasks the coordinator can act on now (#1779), oldest first: what its `WAKE`
+    /// and the `root-idle` card are about. Left out: a task with an open question to a person
+    /// by the coordinator or its owner; one of a domain lead that is up, or of an agent under
+    /// one; and one whose owner declared a wait, or that has an open blocker or unfinished dep.
+    pub fn coordinator_work(&self) -> Vec<(&str, &Task)> {
+        let Some(root) = self.coordinator() else {
+            return Vec::new();
+        };
+        let lead_up = |id: &str| {
+            self.agents.contains_key(id)
+                && self
+                    .roles
+                    .get(id)
+                    .is_some_and(|r| r.level == crate::event::Level::DomainLead)
+        };
+        let mut out: Vec<(&str, &Task)> = self
+            .tasks
+            .iter()
+            .map(|(id, t)| (id.as_str(), t))
+            .filter(|(id, t)| {
+                if t.state().is_terminal() {
+                    return false;
+                }
+                let owner = t.owner_or_finisher();
+                let asked = self.asks.values().filter_map(|a| a.open()).any(|a| {
+                    // A question addressed to an agent (#1750) is not one a person holds.
+                    a.addressee.is_none()
+                        && a.task.as_deref() == Some(id)
+                        && (a.by == root || Some(a.by.as_str()) == owner)
+                });
+                let led = owner
+                    .filter(|o| *o != root)
+                    .is_some_and(|o| lead_up(o) || self.chain(o).into_iter().any(lead_up));
+                let blocked = self.blockers.values().any(|b| {
+                    b.task.as_deref() == Some(id)
+                        && !owner.is_some_and(|o| self.blocker_answered(o, b))
+                });
+                let dep = t
+                    .blocked_by
+                    .iter()
+                    .any(|d| self.tasks.get(d).is_none_or(|d| !d.state().is_terminal()));
+                let waits = owner.is_some_and(|o| self.wait_of(o).is_some());
+                !(asked || led || blocked || dep || waits)
+            })
+            .collect();
+        out.sort_by_key(|(_, t)| t.since);
+        out
+    }
+
+    /// Takes what is held back now out of what the coordinator was told (#1779): once its
+    /// blocker, question, dependency or wait ends, it is news again. A task that ended goes too,
+    /// and leaves the rest a smaller set.
+    pub(super) fn forget_held(&mut self) {
+        if self.coordinator().is_none() || (self.woken_for.is_empty() && self.carded_for.is_empty())
+        {
+            return;
+        }
+        let work = self.coordinator_work_ids();
+        self.woken_for.retain(|t| work.contains(t));
+        self.carded_for.retain(|t| work.contains(t));
+    }
+
+    /// [`State::coordinator_work`] by id, as it is remembered once told.
+    pub fn coordinator_work_ids(&self) -> BTreeSet<String> {
+        self.coordinator_work()
+            .into_iter()
+            .map(|(id, _)| id.to_string())
+            .collect()
+    }
+}
+
 impl State {
     /// Why the hub refuses `task` to `agent` when `by` assigns it: one implementer, one PR
     /// (#457), unless its lead says otherwise. An implementer that already sent a `READY` this

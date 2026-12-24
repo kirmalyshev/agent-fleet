@@ -1219,15 +1219,6 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         })
 }
 
-/// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
-/// recipient) is answered once the lead told it something since; that is no hold, so the lead is
-/// not rung HELD with the question it already answered.
-pub(crate) fn answered(s: &State, id: &str, b: &crate::state::Blocker) -> bool {
-    b.by == id
-        && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
-        && s.told.get(id).is_some_and(|t| *t > b.since)
-}
-
 /// The intentional hold on an agent's open task: an open blocker, else an unfinished dep.
 /// `None` when no open task of its is held.
 pub fn held(s: &State, id: &str) -> Option<String> {
@@ -1236,7 +1227,7 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             continue;
         }
         for b in s.blockers.values() {
-            if b.task.as_deref() == Some(tid) && !answered(s, id, b) {
+            if b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b) {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
@@ -1258,20 +1249,9 @@ pub fn held(s: &State, id: &str) -> Option<String> {
     declared_wait(s, id)
 }
 
-/// How long after a declared wait the agent may still be seen working before the wait counts as
-/// over: the turn that raised it is still ending.
-const WAIT_GRACE: Duration = Duration::minutes(2);
-
-/// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the agent
-/// itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
+/// An agent's own `agent-fleet wait` ([`State::wait_of`]), as `held` says it.
 pub fn declared_wait(s: &State, id: &str) -> Option<String> {
-    let worked = s.agents.get(id).and_then(|a| a.worked);
-    let b = s
-        .blockers
-        .values()
-        .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
-        .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
-        .max_by_key(|b| b.since)?;
+    let b = s.wait_of(id)?;
     Some(match &b.unblocks_when {
         Some(w) => format!("held: {} · until {w}", b.what),
         None => format!("held: {}", b.what),
@@ -2411,48 +2391,42 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             out.push(finding("host", name, why.clone()));
         }
     }
-    // Hosts that reported lately but run different builds: one of them missed an update.
+    // Hosts that reported lately and missed an update they could take. That they run different
+    // builds says nothing by itself: a macOS host follows only published ones (#1751), and
+    // reports `behind_since` once it has one to take, or has waited too long for one.
     let hosts: Vec<_> = s
         .hosts
         .iter()
         .filter(|(_, h)| host_live(h.ts, now))
         .collect();
-    let live: Vec<(&String, Option<&str>)> = hosts
-        .iter()
-        .map(|(n, h)| (*n, h.commit.as_deref()))
-        .collect();
-    if live.iter().any(|(_, c)| *c != live[0].1) {
-        for (name, commit) in &live {
-            let others: Vec<String> = live
+    let differ = hosts.iter().any(|(_, h)| h.commit != hosts[0].1.commit);
+    for (name, h) in &hosts {
+        let others = || {
+            let others: Vec<String> = hosts
                 .iter()
                 .filter(|(n, _)| n != name)
-                .map(|(n, c)| format!("{n} {}", short(*c)))
+                .map(|(n, h)| format!("{n} {}", short(h.commit.as_deref())))
                 .collect();
-            out.push(finding(
-                "build",
-                *name,
-                format!(
-                    "runs {}; {} (agent-fleet self-update)",
-                    short(*commit),
-                    others.join(", ")
-                ),
-            ));
-        }
-    } else {
-        // They agree, on a commit `origin/main` has moved past.
-        for (name, h) in &hosts {
-            if let Some(since) = h.behind_since.filter(|t| now - *t >= BEHIND) {
-                out.push(finding(
-                    "build",
-                    *name,
-                    format!(
-                        "runs {}, behind origin/main for {} (agent-fleet self-update)",
-                        short(h.commit.as_deref()),
-                        ago(now, since)
-                    ),
-                ));
+            others.join(", ")
+        };
+        let runs = short(h.commit.as_deref());
+        let detail = match h.behind_since.filter(|t| now - *t >= BEHIND) {
+            Some(since) => format!(
+                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build)",
+                ago(now, since),
+                if differ {
+                    format!("; {}", others())
+                } else {
+                    String::new()
+                }
+            ),
+            // No commit: nothing tells what it runs, so nothing would ever call it behind.
+            None if differ && h.commit.is_none() => {
+                format!("runs {runs}; {} (agent-fleet self-update)", others())
             }
-        }
+            None => continue,
+        };
+        out.push(finding("build", *name, detail));
     }
     // In place of the line above: what the update waits for, whether or not the hosts agree.
     for (name, _) in &hosts {
@@ -4382,6 +4356,53 @@ mod tests {
         assert!(findings(&s, now).is_empty(), "inside the grace");
     }
 
+    /// #1751: a macOS host that waits for CI's build differs from the Linux ones for an hour at a
+    /// time, and is no finding until it says it is behind.
+    #[test]
+    fn a_host_waiting_for_a_published_build_is_no_finding_until_it_says_it_is_behind() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let host = |s: &mut State, name: &str, commit: Option<&str>, since: Option<i64>| {
+            let h = crate::state::Host {
+                disk_free: 50_000_000_000,
+                disk_total: 100_000_000_000,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: Vec::new(),
+                mux_down: None,
+                claude_untrusted: None,
+                commit: commit.map(str::to_string),
+                behind_since: since.map(|m| now - Duration::minutes(m)),
+                renames: false,
+                succeeds: false,
+                scanned_at: None,
+                heavy_running: None,
+                ts: now,
+                started: None,
+            };
+            s.hosts.insert(name.into(), h);
+        };
+        host(&mut s, "linux", Some("2222222bbbb"), None);
+        host(&mut s, "mac", Some("1111111aaaa"), None);
+        assert!(findings(&s, now).is_empty(), "the ordinary wait");
+        host(&mut s, "mac", Some("1111111aaaa"), Some(120));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "mac")], "{f:#?}");
+        assert_eq!(
+            f[0].detail,
+            "runs 1111111, behind origin/main for 2h00m; linux 2222222 (agent-fleet self-update; a macOS host takes only a published build)"
+        );
+        // A host that does not say what it runs can never be called behind.
+        host(&mut s, "mac", None, None);
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "mac")], "{f:#?}");
+        assert_eq!(
+            f[0].detail,
+            "runs unknown; linux 2222222 (agent-fleet self-update)"
+        );
+    }
+
     #[test]
     fn hosts_running_different_builds_are_a_finding() {
         let now = Utc::now();
@@ -4417,20 +4438,18 @@ mod tests {
         // At exactly `HOST_LIVE` a host is live for every finding (#1541).
         let mut edge = s.clone();
         host(&mut edge, "edge", Some("2222222"), HOST_LIVE.num_minutes());
-        edge.hosts.get_mut("edge").unwrap().mux_down = Some("no answer".into());
+        let e = edge.hosts.get_mut("edge").unwrap();
+        e.mux_down = Some("no answer".into());
+        e.behind_since = Some(now - BEHIND);
         let f = findings(&edge, now);
         for kind in ["host", "build"] {
             assert!(kinds(&f).contains(&(kind, "edge")), "{kind}: {f:#?}");
         }
         host(&mut s, "c", None, 0);
         let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "c")], "{f:#?}");
         assert_eq!(
-            kinds(&f),
-            vec![("build", "a"), ("build", "b"), ("build", "c")],
-            "{f:#?}"
-        );
-        assert_eq!(
-            f[2].detail,
+            f[0].detail,
             "runs unknown; a 1111111, b 1111111 (agent-fleet self-update)"
         );
     }
@@ -4472,7 +4491,7 @@ mod tests {
         assert_eq!(kinds(&f), vec![("build", "a"), ("build", "b")], "{f:#?}");
         assert_eq!(
             f[0].detail,
-            "runs 1111111, behind origin/main for 40m (agent-fleet self-update)"
+            "runs 1111111, behind origin/main for 40m (agent-fleet self-update; a macOS host takes only a published build)"
         );
         // #1468: held by a merge, it is said from 10 min on, and in place of that line.
         for name in ["a", "b"] {

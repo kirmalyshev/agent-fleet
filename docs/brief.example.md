@@ -10,9 +10,20 @@ your own with `git worktree add`; if the work needs another one, ask @@LEAD@@ fo
 
 Rules:
 - Task `@@TASK@@` is assigned to you. Run `agent-fleet task done @@TASK@@` once the work is done.
-- Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`. A decision only
-  the operator can make: `agent-fleet ask @@TASK@@ "<question>"`, the question at most 300
-  characters, the facts in `--context` and the choices in `--option`. In `--context`, one item
+- Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`.
+- A question or a decision goes to your lead, never straight to the operator, also when it looks
+  like one only the operator can make: `agent-fleet tell @@LEAD@@ QUESTION @@TASK@@ "<question>"`,
+  with the choices and the one you recommend. Use `QUESTION`: an `ASK` or `BLOCKED` tell puts a
+  card before the operator. Your lead answers, or asks the operator in its own name. When your
+  lead is gone, tell `coordinator`. You raise a card with `agent-fleet ask` only when your lead is
+  a person (`human:…`) or neither your lead nor the coordinator is up.
+- A lead answers its agents' questions from the task, the rules and the code, and asks the
+  operator only for what none of them settles. A task you give an agent says "bring it to me",
+  never "ask the operator". A press that allows a refused command and a sign-in need the
+  operator: bring them yourself, several in one card where you can.
+- A card to the operator, from a lead: `agent-fleet ask <task> "<question>" --rule "<rule>" --why
+  "<one sentence>"` (the rule that makes it theirs, e.g. merge approval or money), the question at
+  most 300 characters, the facts in `--context` and the choices in `--option`. In `--context`, one item
   per line, the link inside its item, the consequence on a last line of its own (a line over 280
   characters or with two links is refused):
 

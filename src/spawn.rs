@@ -203,33 +203,22 @@ pub fn cargo_debuginfo_line(
 
 /// Follows the hub until the request's `spawn.result` arrives (10 min); fails on !ok.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        match client.state().await {
-            Ok(s) => {
-                if let Some(r) = s.spawns.get(id).and_then(|s| s.result().cloned()) {
-                    if r.ok {
-                        println!(
-                            "{} is up (pane {}, {})",
-                            r.agent,
-                            r.pane.as_deref().unwrap_or("-"),
-                            r.worktree.as_deref().unwrap_or("-")
-                        );
-                        return Ok(());
-                    }
-                    bail!("spawn failed: {}", r.error.unwrap_or_default());
-                }
-            }
-            Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                bail!("waiting for the spawn result: {e:#}");
-            }
-            Err(_) => {}
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!("no spawn.result for {id} within 10 min — the host may be down");
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    let result = |s: State| s.spawns.get(id).and_then(|s| s.result().cloned());
+    let poll = Duration::from_secs(2);
+    let done = crate::client::follow(|| client.state(), "spawn result", poll, WAIT, result).await?;
+    let r = done.map_err(|last| {
+        anyhow!("no spawn.result for {id} within 10 min — the host may be down{last}")
+    })?;
+    if !r.ok {
+        bail!("spawn failed: {}", r.error.unwrap_or_default());
     }
+    println!(
+        "{} is up (pane {}, {})",
+        r.agent,
+        r.pane.as_deref().unwrap_or("-"),
+        r.worktree.as_deref().unwrap_or("-")
+    );
+    Ok(())
 }
 
 // ---------- the host executes ----------
