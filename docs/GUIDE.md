@@ -384,6 +384,36 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### What the cleanups freed
+
+The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
+the total, the days and the averages in a terminal.
+
+<img width="600" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March, a square for every 5 GB, a split by repository with recipes-app the largest at 160.7 GB, a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+
+The card splits the same total three ways:
+
+- **Repository:** whose data it was.
+- **Kind of data:** worktree files, build output, packages, caches, temporary folders or
+  transcripts. A removed worktree with no record of its kinds is listed whole, as "Removed
+  worktrees".
+- **Machine:** the host that cleared it.
+
+Past seven names, the smallest are one row, "Other". A square stands for 5 GB, more when the total
+needs over 400 squares. The columns are UTC days, the last 60 of them. Pointing at, focusing or
+tapping a square, a row or a day shows its details.
+
+A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
+notice of one disk sweep on one machine. "Per cleanup" is the total by their number; "per day" is
+the total by the days from the first cleanup to today, empty days too. A file that a hard link
+outside the removed directory still holds is not counted. A sweep that freed under 0.1 GB and had
+nothing to tell sends no notice, so it is not counted either.
+
+**Not recorded** is what the log does not say, and nothing is guessed. A sweep's notice gives its
+size but names no repository and no kind, and a retire of a tree outside the usual worktree
+folders names no repository. A `disk.freed` record names both for the cleanup it belongs to; what
+was cleared without one stays "Not recorded".
+
 ## Per-worktree dev environments
 
 A repository with an `.agent-fleet/dev.toml` gets a dev environment per worktree: each worktree

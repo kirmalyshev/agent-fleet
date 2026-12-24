@@ -42,6 +42,11 @@ The same board works on a phone.
 
 <img width="260" alt="The Inbox on a phone" src="docs/images/board-inbox-phone.png">
 
+The Hosts tab also shows how much disk space the fleet cleared: in total, by repository, kind of
+data and machine, and by day ([what it counts](docs/GUIDE.md#what-the-cleanups-freed)).
+
+<img width="600" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March, a square for every 5 GB, a split by repository with recipes-app the largest at 160.7 GB, a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="docs/images/disk-card.png">
+
 The terminal version is `agent-fleet tui`
 ([guide](docs/GUIDE.md#watch-and-steer-the-fleet-agent-fleet-tui)).
 

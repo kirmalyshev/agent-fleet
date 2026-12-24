@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {dayColumns, groupFacts, groupsOf, share, size, squaresOf, type Cut, type Disk} from '../src/freed.ts';
+import {diskOf, TODAY} from './diskFixture.ts';
 
 const cut = (day: string, repo: string | null, bytes: number, swept = false): Cut =>
   ({day, host: 'studio', repo, swept, bytes, cleanups: 1, largest: bytes});
@@ -45,4 +46,18 @@ test('sizes and facts as the board writes them', () => {
   assert.deepEqual([3.14e9, 218_600_000, 9000].map(size), ['3.1 GB', '219 MB', '9 KB']);
   assert.deepEqual([share(1, 1000), share(1, 3)], ['<1%', '33%']);
   assert.deepEqual(groupFacts(groupsOf(cuts, 'repo')[0], 55e9).map(f => f[1]), ['20.0 GB', '36%', '1', '20.0 GB', '20.0 GB', '1 Jan, 20.0 GB']);
+});
+
+test("the README picture's data agrees with itself and records every repository and kind", () => {
+  const picture = diskOf();
+  const sum = (ns: number[]) => ns.reduce((n, m) => n + m, 0);
+  for (const by of ['repo', 'kind', 'host'] as const) {
+    const groups = groupsOf(picture.cuts!, by);
+    assert.equal(sum(groups.map(g => g.bytes)), picture.total);
+    assert.ok(!groups.some(g => g.name === 'Not recorded' || g.name === 'Removed worktrees'), by);
+    const columns = dayColumns(picture, groups, Date.parse(`${TODAY}T18:00:00Z`));
+    assert.deepEqual([columns.length, sum(columns.map(d => d.bytes)), sum(columns.map(d => d.cleanups))], [picture.days, picture.total, picture.cleanups]);
+  }
+  // As the pictured rows read them: the rounded shares are 100 too.
+  assert.equal(sum(groupsOf(picture.cuts!, 'repo').map(g => Number.parseInt(share(g.bytes, picture.total)))), 100);
 });
