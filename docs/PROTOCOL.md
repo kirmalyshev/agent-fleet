@@ -2239,6 +2239,19 @@ first message as a positional argument, with no Claude settings; `--pane` is ref
 `coordinator rotate` requires the up role holder's reported kind to be `claude`: it never
 replaces a different program with Claude.
 
+`[coordinator] cwd` in the machine's fleet.toml (#1828), absolute, is the folder both
+`coordinator` with a program and `coordinator rotate` start the session in; absent, it starts where
+the shell stands. With `--pane` and in a rotation `cd` is typed into the pane's shell, and the start
+waits until the OS says the shell stands there. A folder that is missing, no folder or untrusted by
+claude, and a pane whose shell cannot be read, are refused, a rotation before its `/exit`. A `cd`
+that fails after `/exit` starts the replacement where the shell stands, adds that to its prompt and
+sends one `BLOCKED` tell (`coordinator-rotate`) to the coordinator. A root coordinator whose first
+folder contains worktrees of its host and lies in none has no assigned worktree.
+
+Rollout of the machine fleet.toml key `cwd` (#1828): `CoordinatorConfig` refuses unknown keys, so a
+binary from before refuses a fleet.toml that sets it, `[repos]` included. Set it only once every
+`agent-fleet` on the machine (CLI, hub, host) knows it, and remove it before a rollback.
+
 Rollout of the machine fleet.toml keys `[coordinator] mcp`, `connectors` and `rules` (#1162):
 `CoordinatorConfig` refuses unknown keys, so a host rolled back to a binary without them fails to
 read a fleet.toml that sets them. Set them only once the new binary runs on every host that
