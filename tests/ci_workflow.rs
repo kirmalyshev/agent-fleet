@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -123,8 +122,7 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
 fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     let text = workflow();
     let publish = job(&text, "publish");
-    // `changes` is skipped on a push, and a skip runs down the whole chain unless the condition
-    // has a status function; with one, each need's result has to be asked for by name.
+    // With a status function in the condition, each need's result has to be asked for by name.
     let needs = [
         "clippy",
         "test",
@@ -251,184 +249,18 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     assert!(macos_job(&text).contains("fetch-depth: 0"));
 }
 
+/// #1751: no PR waits for a Mac unless it asks. The label starts a run, and `main` always runs.
 #[test]
-fn only_an_explicit_false_skips_the_macos_build() {
+fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     let text = workflow();
     let macos = macos_job(&text);
-    for line in [
-        "    needs: changes\n",
-        "    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}\n",
-    ] {
-        assert!(macos.contains(line), "{line}");
-    }
-    assert!(text.contains("  changes:\n    if: github.event_name == 'pull_request'\n"));
-}
-
-fn macos_needed(paths: &[&str]) -> String {
-    macos_needed_in(Path::new(env!("CARGO_MANIFEST_DIR")), paths)
-}
-
-/// The script run from `root` as the checkout.
-fn macos_needed_in(root: &Path, paths: &[&str]) -> String {
-    let mut child =
-        Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-macos-needed.sh"))
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(paths.join("\n").as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{paths:?}");
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
-}
-
-#[test]
-fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
-    let after_merge = [
-        "README.md",
-        "Cargo.lock",
-        "web/src/findings.ts",
-        "src/state.rs",
-        "src/event.rs",
-        "src/state/mail.rs",
-        "src/host.rs",
-        "tests/ci_workflow.rs",
-        "a/new/thing",
-    ];
-    assert_eq!(macos_needed(&after_merge), "false");
-    for path in [
-        "src/kill.rs",
-        "src/kill/groups.rs",
-        "src/mux/tmux.rs",
-        "src/scan/stop.rs",
-        "src/worktree.rs",
-        "src/update.rs",
-        "src/merge.rs",
-        "src/host/disk.rs",
-        "src/cli/teardown.rs",
-        // Code under a macOS `cfg`, outside the list.
-        "src/stats.rs",
-        ".github/workflows/rust.yml",
-        "scripts/ci-macos-needed.sh",
-    ] {
-        assert_eq!(macos_needed(&["README.md", path]), "true", "{path}");
-    }
-    assert_eq!(macos_needed(&[]), "true", "an empty diff proves nothing");
-}
-
-/// The lines of `text` that delete or signal, outside its test modules.
-fn deletes_or_signals(text: &str) -> usize {
-    let mut lines = text.lines().peekable();
-    let mut found = 0;
-    while let Some(line) = lines.next() {
-        let module = |l: &&str| l.starts_with("mod ") || l.starts_with("pub(crate) mod ");
-        if line.ends_with("#[cfg(test)]") && lines.peek().is_some_and(module) {
-            // `mod x;` is that line; `mod x {` ends at the `}` in column 0.
-            if lines.next().is_some_and(|m| m.ends_with('{')) {
-                lines.by_ref().find(|l| l.starts_with('}'));
-            }
-            continue;
-        }
-        let calls = [
-            "remove_dir",
-            "remove_file",
-            "libc::kill",
-            "killpg",
-            ".kill()",
-            "start_kill",
-            "\"worktree\", \"remove\"",
-        ];
-        if !line.trim_start().starts_with("//") && calls.iter().any(|c| line.contains(c)) {
-            found += 1;
-        }
-    }
-    found
-}
-
-/// Every file with code outside tests: a `tests.rs` or a `tests` folder is a test module.
-fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() && !path.ends_with("tests") {
-            sources(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
-            out.push(path);
-        }
-    }
-}
-
-/// Whatever file of src/ deletes or signals takes the macOS build: listed by name, or found by
-/// the script's own read of it.
-#[test]
-fn every_file_that_deletes_or_signals_takes_the_macos_build() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    sources(&root.join("src"), &mut files);
-    let mut read = 0;
-    for file in files {
-        if deletes_or_signals(&std::fs::read_to_string(&file).unwrap()) > 0 {
-            let path = file.strip_prefix(root).unwrap().to_str().unwrap();
-            assert_eq!(macos_needed(&[path]), "true", "{path}");
-            read += 1;
-        }
-    }
-    assert!(read > 10, "found only {read} such files");
-}
-
-/// The script reads the changed file itself, from the checkout's root: a call in the product code
-/// counts, one in a comment or in the test module does not.
-#[test]
-fn a_changed_file_is_read_for_a_delete_or_a_signal() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("src")).unwrap();
-    let needed = |text: &str| {
-        std::fs::write(dir.path().join("src/new.rs"), text).unwrap();
-        macos_needed_in(dir.path(), &["src/new.rs"])
-    };
-    for call in [
-        "std::fs::remove_dir_all(p)",
-        "std::fs::remove_file(p)",
-        "libc::kill(pid, 0)",
-        "libc::killpg(pid, 0)",
-        "child.kill()",
-        "child.start_kill()",
-        "git(&[\"worktree\", \"remove\", p])",
-    ] {
-        assert_eq!(
-            needed(&format!("fn f() {{\n    {call};\n}}\n")),
-            "true",
-            "{call}"
-        );
-    }
-    assert_eq!(
-        needed("#[cfg(test)]\nfn helper() {}\nfn f() {\n    std::fs::remove_file(p);\n}\n"),
-        "true"
-    );
-    assert_eq!(
-        needed(
-            "// remove_file\n#[cfg(test)]\nmod tests {\n    fn f() {\n        child.kill();\n    }\n}\n"
-        ),
-        "false"
-    );
-    // What follows a test module is product code again, whichever way the module is written.
-    for module in ["mod tests;\n", "mod tests {\n    fn f() {}\n}\n"] {
-        let text = format!("#[cfg(test)]\n{module}fn f() {{\n    child.kill();\n}}\n");
-        assert_eq!(needed(&text), "true", "{module}");
-        assert_eq!(deletes_or_signals(&text), 1, "{module}");
-    }
-    // A file that cannot be read proves nothing. (Root reads it anyway.)
-    use std::os::unix::fs::PermissionsExt;
-    let new = dir.path().join("src/new.rs");
-    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o0)).unwrap();
-    if std::fs::read(&new).is_err() {
-        assert_eq!(macos_needed_in(dir.path(), &["src/new.rs"]), "true");
-    }
+    assert!(macos.contains(
+        "\n    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')\n"
+    ));
+    assert!(!macos.contains("\n    needs:"));
+    assert!(text.contains(
+        "  pull_request:\n    branches: [ \"main\" ]\n    # `labeled`: so that adding `mac` starts the run that has the macOS job.\n    types: [opened, synchronize, reopened, labeled]\n"
+    ));
 }
 
 /// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).

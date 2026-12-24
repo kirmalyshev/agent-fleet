@@ -1,4 +1,4 @@
-//! Whether CI on a base branch is red (#1433). Most PRs take their macOS check after the merge,
+//! Whether CI on a base branch is red (#1433). PRs take their macOS check after the merge,
 //! so a red branch is told to the leads and the coordinator, and `agent-fleet merge` takes only
 //! its fix. Read from GitHub each time: nothing is stored, and the next green run clears it.
 
