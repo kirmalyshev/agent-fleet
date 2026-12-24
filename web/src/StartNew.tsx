@@ -10,7 +10,7 @@ import type {Board} from './board.ts';
 import {GiveTask} from './GiveTask.tsx';
 
 /** The title in the body's face, as the heading over the prompt in an empty Inbox is. */
-const TITLE_FACE = {'--font-family-heading': 'var(--font-family-body)'} as CSSProperties;
+const TITLE_FACE = {'--font-family-heading': 'var(--font-family-body)', textWrap: 'balance'} as CSSProperties;
 
 let opener: (() => void) | undefined;
 /** Opens Start new's window, for a key press; nothing before the board is there. */
