@@ -26,10 +26,26 @@ const MAX_NAME: usize = 80;
 const EXTS: [&str; 5] = ["png", "jpg", "gif", "webp", "txt"];
 const OPEN: &str = "[file \"";
 
+/// A picture's file extension, read off its first bytes: PNG, JPEG, GIF or WebP, never SVG or
+/// anything else a browser could run as a page.
+pub fn image_kind(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if b.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
 /// The extension of a file the fleet takes, read off its bytes and never its name: a picture, or
 /// `txt` for any UTF-8 text without a NUL. So an SVG or HTML page is kept and served as text.
 pub fn kind(b: &[u8]) -> Option<&'static str> {
-    crate::hub::image_kind(b).or_else(|| {
+    image_kind(b).or_else(|| {
         (!b.is_empty() && !b.contains(&0) && std::str::from_utf8(b).is_ok()).then_some("txt")
     })
 }

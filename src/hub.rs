@@ -116,21 +116,7 @@ All are green and need one approval. This only asks for reviews; nothing merges.
 pub const MAX_ASK_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 5 << 20;
 
-/// A picture's file extension, read off its first bytes: PNG, JPEG, GIF or WebP, never SVG or
-/// anything else a browser could run as a page.
-pub fn image_kind(b: &[u8]) -> Option<&'static str> {
-    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if b.starts_with(b"\xff\xd8\xff") {
-        Some("jpg")
-    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
-        Some("gif")
-    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
-        Some("webp")
-    } else {
-        None
-    }
-}
+pub use crate::files::image_kind;
 
 /// The most bytes all asks' pictures together may take; past it the hub refuses another (#767
 /// prunes them).
