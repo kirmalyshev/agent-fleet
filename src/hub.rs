@@ -2683,14 +2683,24 @@ async fn post_event(
 struct Cursor {
     after: Option<String>,
     limit: Option<usize>,
+    /// Comma-separated event types: only these (#1722). A hub from before ignores it and
+    /// answers every type, so a reader still picks its own.
+    types: Option<String>,
 }
 
 async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Response {
-    let events = hub
-        .lock()
-        .unwrap()
-        .store
-        .after(q.after.as_deref(), q.limit.unwrap_or(1000));
+    let limit = q.limit.unwrap_or(1000);
+    let events = {
+        let h = hub.lock().unwrap();
+        match &q.types {
+            None => h.store.after(q.after.as_deref(), limit),
+            Some(types) => h.store.position(q.after.as_deref()).and_then(|seq| {
+                let types: Vec<&str> = types.split(',').collect();
+                let got = h.store.of_types(&types, seq, "", limit)?;
+                Ok(got.into_iter().map(|(_, e)| e).collect())
+            }),
+        }
+    };
     match events {
         Ok(v) => Json(v).into_response(),
         Err(e) => read_error(e),
@@ -2812,10 +2822,12 @@ async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
             (h.db.clone(), h.state.clone())
         };
         let min = flow::window_start_id(now);
+        let read = |s: &Store| s.of_types(&flow::TYPES, 0, &min, usize::MAX);
         let events = match db {
-            Some(db) => Store::open_readonly(&db)?.since_id(&min)?,
-            None => hub.lock().unwrap().store.since_id(&min)?,
+            Some(db) => read(&Store::open_readonly(&db)?)?,
+            None => read(&hub.lock().unwrap().store)?,
         };
+        let events: Vec<_> = events.into_iter().map(|(_, e)| e).collect();
         let v = Arc::new(json!(flow::compute(&events, &state, now)));
         *last = Some((Instant::now(), 0, v.clone()));
         Ok::<_, anyhow::Error>(v)
@@ -4704,6 +4716,43 @@ mod tests {
             1,
             "two callers in flight must run one fold"
         );
+    }
+
+    /// #1722: `types` narrows the read, and its cursor works on an event of any type.
+    #[tokio::test]
+    async fn events_of_reads_only_the_asked_types_after_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let ev = |n: u32, ty: &str, data: Value| -> Event {
+            serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z", "actor": {"kind": "host", "id": "host:h"},
+                "project": "p", "type": ty, "data": data
+            }))
+            .unwrap()
+        };
+        let down = || json!({"agent": "agent:h/s/a"});
+        let read = || json!({});
+        for (n, ty, data) in [
+            (1, "agent.down", down()),
+            (2, "msg.read", read()),
+            (3, "agent.down", down()),
+        ] {
+            store.append(&ev(n, ty, data)).unwrap();
+        }
+        let app = router(Hub::new(store).unwrap(), "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
+        let ids = |v: Vec<Event>| -> Vec<String> {
+            v.into_iter().map(|e| e.id[25..].to_string()).collect()
+        };
+        let got = client.events_of(&["agent.down"], None).await.unwrap();
+        assert_eq!(ids(got), ["1", "3"]);
+        let after = ev(2, "msg.read", read()).id;
+        let got = client.events_of(&["agent.down"], Some(&after)).await;
+        assert_eq!(ids(got.unwrap()), ["3"]);
     }
 
     /// #774: `/board` carries the first paint; a write must still show on the very next read.

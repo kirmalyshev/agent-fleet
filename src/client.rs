@@ -1155,6 +1155,28 @@ impl Client {
         }
     }
 
+    /// The events of `types` after the event `after`, oldest first; a hub that does not filter
+    /// sends every type, and they are dropped here.
+    pub async fn events_of(&self, types: &[&str], after: Option<&str>) -> Result<Vec<Event>> {
+        let query = format!("/events?types={}", types.join(","));
+        let mut all: Vec<Event> = Vec::new();
+        let mut cursor = after.map(str::to_string);
+        loop {
+            let path = match &cursor {
+                Some(id) => format!("{query}&after={id}"),
+                None => query.clone(),
+            };
+            let page: Vec<Event> = self.get(&path).await?.json().await?;
+            let Some(last) = page.last() else {
+                return Ok(all);
+            };
+            cursor = Some(last.id.clone());
+            all.extend(page.into_iter().filter(|e| {
+                matches!(&e.body, crate::event::Body::Known(k) if types.contains(&k.type_name()))
+            }));
+        }
+    }
+
     /// Follows `GET /events/stream` from `after`, calling `f` for each event until the stream ends.
     pub async fn follow(
         &self,

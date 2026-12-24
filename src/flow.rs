@@ -13,6 +13,17 @@ use crate::pr_lifecycle::{PrLifecycle, ReviewState};
 use crate::state::State;
 use crate::stats::Dist;
 
+/// The event types `compute` reads: the hub asks the log for these and no others (#1722). A new
+/// arm there adds its type here.
+pub const TYPES: [&str; 6] = [
+    "spawn.requested",
+    "msg.sent",
+    "merge.done",
+    "agent.up",
+    "agent.state",
+    "agent.down",
+];
+
 /// The window READY→merged lead time is measured over.
 pub const LEAD_WINDOW_DAYS: i64 = 7;
 

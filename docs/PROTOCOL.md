@@ -649,6 +649,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 |---|---|---|
 | `POST` | `/events` | append one event; `200 {"id", "duplicate"}`, or `400/401/403/409/413/415/422/500` with `{"error"}` |
 | `GET` | `/events?after=<id>&limit=<n>` | the log in arrival order after the given event, at most `limit` (default 1000); `410` if the cursor is not in the log |
+| `GET` | `/events?types=<a>,<b>` | the same, only the events of those types, through the index on the type (#1722). A hub from before answers every type, so the reader picks its own |
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state; gzip-encoded when the client accepts it. The CLI and the host ask for that unless the hub runs on their machine: its URL is written as loopback (`localhost`, `127.*`, `::1`) and the instance's own `hub.db` or its write-ahead log was written in the last 10 minutes. The near end of a tunnel has the address but no such log |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
