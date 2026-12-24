@@ -5,7 +5,8 @@ the shape before you write it.
 
 ## Set up
 
-You need stable Rust. To run the fleet itself you also need the tools in the guide's
+You need Rust with rustup: `rust-toolchain.toml` pins the version, and rustup installs it on first
+use. To run the fleet itself you also need the tools in the guide's
 [Prerequisites](docs/GUIDE.md#prerequisites); the tests do not need herdr, `gh` or a running hub.
 
 ```sh
@@ -250,12 +251,13 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 ## CI
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
-checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
+checks formatting and runs clippy with warnings as errors in one job and tests in another, and
+`build` passes only when both did; on macOS it runs
 clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
 forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
-build,
-not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
-the crate. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
+build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
+the crate. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`); a pull
+request restores it. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
 touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops processes or updates
 the binary, code only macOS compiles, and that CI itself), and a push to `main` always runs it.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
