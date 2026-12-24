@@ -1847,8 +1847,7 @@ async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Ke
             .is_some_and(|p| ["target/", "node_modules/", ".venv/"].contains(&p));
         if !regenerable {
             return Err(if l.starts_with("!! ") {
-                // Work at risk, yet told as plain bytes: #1620.
-                Keep::plain("has ignored files")
+                Keep::work("has ignored files")
             } else {
                 Keep::work(changed.text())
             });
@@ -1940,8 +1939,7 @@ async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, 
         .filter(|g| modules.is_some_and(|m| g.starts_with(m)))
         .ok_or_else(|| Keep::plain("its git dir is not under the clone's modules"))?;
     if scratchpad::in_progress(&gitdir) {
-        // Work at risk, yet told as plain bytes: #1620.
-        return Err(Keep::plain(Phrase::Rebase.text()));
+        return Err(Keep::work(Phrase::Rebase.text()));
     }
     only_build_output_ignored(sub, Phrase::Uncommitted).await?;
     let on = ask(sub, &["branch", "-r", "--contains", "HEAD"]).await?;
@@ -1949,7 +1947,7 @@ async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, 
         return Err(Keep::work(Phrase::Unpushed.text()));
     }
     if !ask(sub, &["stash", "list"]).await?.trim().is_empty() {
-        return Err(Keep::plain("has a stash"));
+        return Err(Keep::work("has a stash"));
     }
     let ahead = [
         "rev-list",
@@ -2002,8 +2000,7 @@ fn module_gitdirs(modules: &Path) -> Result<Vec<PathBuf>, Keep> {
 /// the pad, a detached scratch merge is no work, and a commit only a reflog holds is.
 async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<String, Keep> {
     if scratchpad::in_progress(&dir.join(".git")) {
-        // Work at risk, yet told as plain bytes, as is a stash: #1620.
-        return Err(Keep::plain(
+        return Err(Keep::work(
             "a rebase, merge, cherry-pick, revert or bisect in progress",
         ));
     }
@@ -2011,7 +2008,7 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
     judge_submodules(dir).await?;
     only_build_output_ignored(dir, Phrase::Dirty).await?;
     if !ask(dir, &["stash", "list"]).await?.trim().is_empty() {
-        return Err(Keep::plain("has a stash"));
+        return Err(Keep::work("has a stash"));
     }
     let wt = ask(dir, &["worktree", "list", "--porcelain"]).await?;
     // The first one listed is the clone itself.
@@ -2641,12 +2638,21 @@ pub fn retired_tmp_since(
         // A renamed agent's scratch dir keeps the name it was spawned with (#711).
         .flat_map(|a| {
             let olds = s.renamed.iter().filter(move |(_, now)| *now == a);
-            std::iter::once(a).chain(olds.map(|(old, _)| old.as_str()))
+            std::iter::once(a)
+                .chain(olds.map(|(old, _)| old.as_str()))
+                .map(move |dir_of| (a, dir_of))
         })
-        .filter_map(|a| Some((crate::tmpdir::dir(a)?, s.agents.away_since(a))))
         // A retire of it did not remove its tree: its scratch may be all that is left of the
         // run (#1444).
-        .filter(|(d, _)| !crate::tmpdir::held(d))
+        .filter_map(|(a, dir_of)| {
+            let d = crate::tmpdir::dir(dir_of)?;
+            let trees = s
+                .spawns
+                .values()
+                .filter(|sp| sp.request.host == host && sp.request.agent == a)
+                .flat_map(|sp| sp.trees());
+            (!crate::tmpdir::held_over(&d, trees)).then(|| (d, s.agents.away_since(dir_of)))
+        })
         .collect();
     d.sort();
     d.dedup();
@@ -5370,6 +5376,20 @@ mod tests {
             assert!(d.exists(), "{}", d.display());
         }
         assert!(!built.exists(), "only build output is ignored: {rep:?}");
+        // Work that may exist nowhere else is told however small the clone is (#1620).
+        let told = |d: &Path| {
+            let path = d.display().to_string();
+            let kept = rep.kept.iter().filter(|k| k.0 == path).cloned().collect();
+            let rep = Report {
+                kept,
+                ..Report::default()
+            };
+            select_told(&rep, &HashSet::new()).info.kept.len()
+        };
+        for d in [&dirty, &stash, &unpushed, &ignored, &merging] {
+            assert_eq!(told(d), 1, "{}: {rep:?}", d.display());
+        }
+        assert_eq!(told(&linked) + told(&lender), 0, "{rep:?}");
         // A closed PR's head proves the local commit.
         sweep_scratch_clones(&root, idle_probe(), a_pr, &mut rep).await;
         assert!(!merged.exists() && !unpushed.exists(), "{rep:?}");
@@ -6308,7 +6328,7 @@ mod tests {
         s.spawns.insert("e".into(), spawn);
         s.agents.insert_away(id.into(), now);
         assert_eq!(retired_tmp_dirs(&s, "h"), std::slice::from_ref(&scratch));
-        crate::tmpdir::hold(id, tree.to_str().unwrap());
+        crate::tmpdir::hold(id, tree.to_str().unwrap()).unwrap();
         assert!(retired_tmp_dirs(&s, "h").is_empty());
         crate::tmpdir::remove(&scratch).unwrap();
     }

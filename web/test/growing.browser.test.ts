@@ -8,7 +8,9 @@ const since = '2026-01-01T00:00:00Z';
 const tasks = Object.fromEntries(Array.from({length: 200}, (_, i) => [`task:acme/shop#${i}`, {phase: {kind: 'queued'}, title: `Invented task number ${i}`, since, blocked_by: []}]));
 const inbox = Array.from({length: 30}, (_, i) => ({id: `q${String(i).padStart(2, '0')}`, ask: {by: 'agent:studio/acme/cart', question: `Ship part ${i}?`, since: new Date(Date.parse(since) + i * 60_000).toISOString()}}));
 const maps = Object.fromEntries(['agents', 'asks', 'blockers', 'episodes', 'gates', 'hosts', 'mail', 'resources', 'roles', 'worktrees'].map(name => [name, {}]));
-const board = {state: {...maps, tasks}, findings: [], inbox};
+// One repository with its worktrees open in the tree: each has work nobody pushed.
+const worktrees = Object.fromEntries(Array.from({length: 120}, (_, i) => [`w${i}`, {state: {host: 'studio', repo: '/work/shop', path: `/work/shop/.worktrees/part-${i}`, branch: `part-${i}`, unpushed: 1}}]));
+const board = {state: {...maps, tasks, worktrees}, findings: [], inbox};
 let served = board;
 const {open} = fakeHub(path => (path === '/board' ? served : undefined));
 
@@ -35,7 +37,7 @@ const scrollDown = async (page: Page) => {
   return at;
 };
 
-for (const [tab, selector, total] of [['tasks', 'tbody tr', 200], ['inbox', '[data-card]', 30]] as const) {
+for (const [tab, selector, total] of [['tasks', 'tbody tr', 200], ['inbox', '[data-card]', 30], ['tree', '[role=treeitem] [data-node^="w:"]', 120]] as const) {
   test(`the ${tab} tab draws a screenful first, then all of them`, () =>
     open('#tab=findings&token=good', {}, async page => {
       await page.getByRole('heading', {level: 1, name: 'Findings'}).waitFor();

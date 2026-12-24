@@ -307,9 +307,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
       await undo.waitFor();
       // The hub's deadline passes before the page hears of it.
-      const item = hub.item('first');
-      item.answer = {answer: item.pending!.answer, acked: null};
-      item.pending = null;
+      hub.send('first');
       await undo.click();
       await card(page, 'first').getByText(/Undo came too late/).waitFor();
     }));

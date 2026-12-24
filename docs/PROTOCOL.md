@@ -625,7 +625,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag names the hub process and current minute, so time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag is of the body without its `now`, so an event that changes nothing on the board leaves it; time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it. `?wait=<seconds>` (at most 20) with the board's `ETag` is kept until the board is another one (`200`) or the time is over (`304`); a kept request builds the board at most once a second, for all of them together. An answer says `Board-Wait: 20` when the hub keeps requests; it says nothing on a `wait` refused at once: 32 are kept already, or the hub is about to replace itself |
 | `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
 | `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
 | `POST` | `/board/task` | `{text, press}`: the operator gives the fleet work (#1496); shared token only. The hub writes `msg.sent` from `human:board` to `coordinator`, kind `TASK`, `ref` `press:<press>` (1 to 64 characters), `project` the coordinator's session: `200 {id, duplicate, now}`. The same `press` again writes nothing (`duplicate: true`; `id` is empty once the fold has dropped the tell). `400` for an empty text or an event over 64 KiB, `409` when no coordinator is up |
@@ -1963,8 +1963,9 @@ the host re-reads it each minute.
   branch holds. A recipient's INFO tell is one line: `freed X GB` plus at most the three
   largest fresh kept items selected for a tell, each with the stable reason it stayed. Plain
   kept bytes of at most 0.1 GB are never
-  selected; uncommitted or unpushed work, a stopped rebase and commits no branch or remote
-  protects are selected whatever their size. A
+  selected; uncommitted or unpushed work, a stash, ignored files that are no known build
+  output, a stopped rebase, merge or bisect, and commits no branch or remote protects are
+  selected whatever their size. A
   tree kept because a live agent holds it, or only because its dead-tree dwell has not passed
   yet, is never in it. The INFO goes out when the sweep freed at least 0.1 GB or it has such
   a keep to name. A broken sweep or retire configuration, a failed repo clean or cache prune,
@@ -3210,7 +3211,10 @@ the agent only leaves its pane, nor when a pane it left closes later), so `agent
 which closes the pane, removes it too; and when its spawn fails.
 A retire that still has a tree to remove holds it (#1444): before it closes the pane it writes
 `.retire-hold` (the tree's path) into the dir, and while that tree exists neither the close nor the
-disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The retire
+disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps it. The hold is
+renamed into place; when it cannot be written the retire refuses before any pane closes (#1482).
+An empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty
+hold only once every tree the agent's spawns name is gone. The retire
 that removes the tree stops what runs from the dir (#1440), then removes it; until then those
 processes are left with it; a new spawn under the name removes the hold first, so an
 older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
@@ -3582,10 +3586,14 @@ its binary was built from is an ancestor of `origin/main`, not equal to it, and 
 touches `src/`, a root `Cargo.*` file, `rust-toolchain.toml` or `build.rs`, it writes `update.requested` with `host`
 set to itself and `target` to that `origin/main` head, so no other host runs it; it runs like
 any other request. A target without such a
-change is not behind and does not start `behind_since`. It asks once per `origin/main` commit: a
-build that failed is not asked for again until `origin/main` moves, but a request for that
-`target` that stays unanswered past 15 min is asked again (the answer may have been lost to a
-restart). It asks nothing while a
+change is not behind and does not start `behind_since`. It asks once per `origin/main` commit,
+except that a failed update is asked again at the next check, until that commit has 3 failed
+requests in the fold (each may be a whole build); then it waits until `origin/main` moves. A
+request for that `target` that stays unanswered past 15 min is asked again too (the answer may
+have been lost to a restart). A fetch of the update or of the merge path that fails only because
+another fetch moved or locked the ref first (`cannot lock ref`,
+`incorrect old value provided`, `reference already exists`)
+is run up to 4 times with a short pause. It asks nothing while a
 request for this host waits, while an update holds
 the clone's lock, or when its commit is not an ancestor of `origin/main` (a build from
 elsewhere) or unknown. From the first fetch that finds it behind until one finds it is not, its
