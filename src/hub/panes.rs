@@ -53,7 +53,7 @@ pub struct Local {
     pub orca: String,
     /// The columns and rows of the terminal `shell_pid` runs on.
     pub size: fn(u32) -> Option<(u16, u16)>,
-    /// How often a socket is pinged; one silent for two of these is ended.
+    /// How often a socket is pinged; one that answers two pings with nothing is ended.
     pub ping: Duration,
 }
 
@@ -521,6 +521,10 @@ async fn show(
     let mut check = tokio::time::interval(CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ping = tokio::time::interval_at((Instant::now() + local.ping).into(), local.ping);
+    // Never two pings back to back: each has an interval to be answered.
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Only the pings sent count, so a slow start is not the browser's silence (#1564).
+    let (mut pinged, mut unanswered) = (Instant::now(), 0);
     let mut fit: Option<Fit> = None;
     let send = async |text: String| {
         out.send_timeout(Message::Text(text.into()), STALLED)
@@ -575,10 +579,13 @@ async fn show(
                 }
                 // A phone that left the network sends no close, and a still pane writes nothing.
                 _ = ping.tick() => {
-                    let silent = heard.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
-                    if silent > local.ping * 2 {
+                    if *heard.lock().unwrap_or_else(|e| e.into_inner()) > pinged {
+                        unanswered = 0;
+                    }
+                    if unanswered == 2 {
                         return None;
                     }
+                    (pinged, unanswered) = (Instant::now(), unanswered + 1);
                     out.send_timeout(Message::Ping(Default::default()), STALLED).await.ok()?;
                 }
                 () = out.closed() => return None,

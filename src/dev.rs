@@ -28,6 +28,17 @@ const SHARED: &str = "/var/tmp/agent-fleet-dev";
 const INFRA_TIMEOUT: Duration = Duration::from_secs(120);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_GRACE: Duration = Duration::from_secs(10);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_STOP_GRACE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn stop_grace() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_STOP_GRACE.get() {
+        return short;
+    }
+    STOP_GRACE
+}
 const LOG_LINES: usize = 20;
 
 #[derive(clap::Subcommand)]
@@ -901,7 +912,7 @@ fn stop(g: &Group) {
     // SAFETY: kill only sends a signal; the negative pid is the group `ours` just verified.
     unsafe { libc::kill(-g.pid, libc::SIGTERM) };
     let t = Instant::now();
-    while alive(g.pid) && t.elapsed() < STOP_GRACE {
+    while alive(g.pid) && t.elapsed() < stop_grace() {
         std::thread::sleep(Duration::from_millis(100));
     }
     if ours(g, &Procs::read()) {
@@ -2234,8 +2245,16 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         pid
     }
 
+    /// #1563: the shipped grace between TERM and KILL.
+    #[test]
+    fn a_group_has_ten_seconds_between_term_and_kill() {
+        assert_eq!(STOP_GRACE, Duration::from_secs(10));
+    }
+
     #[test]
     fn a_group_that_ignores_term_is_killed_after_the_grace() {
+        // This group never leaves on TERM: the stop waits the whole grace.
+        SHORT_STOP_GRACE.set(Some(Duration::from_secs(2)));
         let mut child = Command::new("sh")
             .args(["-c", "trap '' TERM; sleep 60"])
             .process_group(0)
@@ -2248,11 +2267,16 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             .get(&pid)
             .and_then(|p| p.started)
             .expect("this host reports starts");
+        let t = Instant::now();
         stop(&Group {
             pid: pid as i32,
             started,
             env: BTreeMap::new(),
         });
+        assert!(
+            t.elapsed() >= stop_grace(),
+            "killed before the grace was over"
+        );
         // The reaper thread takes a beat to wait() the dead leader.
         let t = Instant::now();
         while alive(pid as i32) && t.elapsed() < Duration::from_secs(2) {

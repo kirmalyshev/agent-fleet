@@ -14,7 +14,7 @@ use crate::mux::CALL_TIMEOUT;
 use crate::mux::view::{Held, KILLED, Output, base64};
 
 /// The pause between two reads.
-const EVERY: &str = if cfg!(test) { "0.05" } else { "1" };
+const EVERY: &str = "1";
 /// The smallest screen drawn: the reads name no size.
 pub(crate) const SIZE: (u16, u16) = (80, 24);
 /// The longest paste: it travels as one argument of `orca`, which the system caps near 128 KiB.
