@@ -402,7 +402,25 @@ fn build_passes_only_when_every_part_succeeded() {
         assert!(build.contains(line), "{line}");
     }
     assert!(job(&text, "clippy").contains("cargo clippy --all-targets -- -D warnings\n"));
-    assert!(job(&text, "test").contains("run: cargo test --verbose\n"));
+    assert!(job(&text, "test").contains("run: scripts/ci-test.sh\n"));
+    let script =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
+            .unwrap();
+    for part in [
+        "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
+        "cargo test --no-fail-fast --bins || failed=1\n",
+        "wait \"$others\" || failed=1\n",
+        "exit \"$failed\"\n",
+    ] {
+        assert!(script.contains(part), "ci-test.sh lacks {part}");
+    }
+    // `--bins` and `--test '*'` are all the tests only while the crate has no other target.
+    for other in ["src/lib.rs", "examples", "benches"] {
+        assert!(
+            !Path::new(env!("CARGO_MANIFEST_DIR")).join(other).exists(),
+            "scripts/ci-test.sh does not run the tests of {other}"
+        );
+    }
 }
 
 /// #1563: what a pull request built must never be what `main` restores.
@@ -422,8 +440,21 @@ fn only_a_push_to_main_saves_the_rust_cache() {
     .unwrap();
     let main = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
     let other = "github.event_name != 'push' || github.ref != 'refs/heads/main'";
-    let steps: Vec<&str> = action.split("\n  - ").skip(1).collect();
-    assert_eq!(steps.len(), 2);
+    let all: Vec<&str> = action.split("\n  - ").skip(1).collect();
+    assert_eq!(all.len(), 4);
+    // The toolchain downloads beside the restore, and is waited for even when that failed.
+    assert!(
+        all[0].contains("rustup toolchain install; touch \"$RUNNER_TEMP/rustup.done\""),
+        "{}",
+        all[0]
+    );
+    assert!(
+        all[3].starts_with("if: always()\n")
+            && all[3].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        "{}",
+        all[3]
+    );
+    let steps = &all[1..3];
     for (step, (condition, uses)) in steps.iter().zip([
         (main, "uses: actions/cache@"),
         (other, "uses: actions/cache/restore@"),
