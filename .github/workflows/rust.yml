@@ -135,8 +135,18 @@ jobs:
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
+    # For the live tmux tests (#1528), which otherwise skip and pass. No bottle for Intel macOS:
+    # Homebrew builds it from source.
+    - name: Install tmux
+      timeout-minutes: 8
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: command -v tmux || brew install tmux
     - name: Run tests
       timeout-minutes: 22
+      env:
+        AGENT_FLEET_REQUIRE_TMUX: "1"
       run: cargo test --verbose
     # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
     # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.

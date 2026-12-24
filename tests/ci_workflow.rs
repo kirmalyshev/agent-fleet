@@ -98,7 +98,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
 }
 
 #[test]
-fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
+fn both_systems_install_tmux_and_require_it_for_the_live_tmux_tests() {
     let text = workflow();
     let linux = &text[..text.find("\n  build-macos:\n").expect("build-macos job")];
     // A missing tmux fails the live tmux tests there (`src/mux/tmux.rs`, `Server::start`).
@@ -114,8 +114,10 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
         linux.contains("        RUST_TEST_THREADS: \"32\"\n"),
         "the tests mostly wait: one a core takes three times as long"
     );
-    // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
-    assert!(!macos_job(&text).contains("tmux"));
+    // #1528: macOS has another `sh`, `ps` and tmux build, and a skipped test passes.
+    let macos = macos_job(&text);
+    assert!(step(macos, "Install tmux").contains("brew install tmux\n"));
+    assert!(step(macos, "Run tests").contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""));
 }
 
 /// #1370: a machine runs the published binary with its agents' rights.
