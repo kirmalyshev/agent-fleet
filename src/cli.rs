@@ -132,6 +132,9 @@ pub(crate) enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// What a host starts to run one merge gate apart from itself (#1412).
+    #[command(hide = true)]
+    JobRun { dir: PathBuf },
     /// Report a release gate run to the hub: `started` (prints `gate.started <run>`), one `lane`
     /// per lane, `finished` with the verdict, so a release is a state the board shows. A red
     /// `finished` also opens one unowned root-cause task for the run.
@@ -579,7 +582,8 @@ pub(crate) enum Cmd {
     /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
     /// domain's lead or the root coordinator may; a name already up or still named by a record,
     /// one herdr refuses, or an agent on a host too old to follow renames is refused. A name only
-    /// earlier sessions of the same job left is taken over with its records.
+    /// earlier sessions of the same job left is taken over with its records. So is one only this
+    /// same session's own tells name, from a time its herdr pane alone was called so.
     Rename {
         /// The agent: its short name or full id, old or new.
         agent: String,
@@ -645,11 +649,13 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "REASON")]
         skip_review: Option<String>,
     },
-    /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
+    /// Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`.
     /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
     /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text,
     /// and the PR's head sha in the text.
+    /// One that does not move the PR, as another agent is its implementer, is sent with a note
+    /// on stderr of what is missing.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.

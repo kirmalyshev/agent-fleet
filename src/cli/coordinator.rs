@@ -35,6 +35,9 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
                 let what = if wrote { "wrote" } else { "kept the existing" };
                 println!("{what} {}", p.display());
             }
+            for stale in crate::shipped::stale(&dir) {
+                println!("{}", stale.line(instance));
+            }
             if found.is_empty() {
                 println!(
                     "no agent program ({}) on PATH: every profile is in; keep the ones you use",
@@ -78,6 +81,9 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
         }
         Cmd::Coordinator { program, pane, .. } => {
             let prompt = setup::coordinator_prompt(&dir)?;
+            for stale in crate::shipped::stale(&dir) {
+                eprintln!("agent-fleet: {}", stale.line(instance));
+            }
             let Some(program) = program else {
                 print!("{prompt}");
                 return Ok(());
@@ -501,7 +507,35 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             }
         }
         observed = listed.observations(&state);
-        rings = tick::checks_rings(&state, results, &tick::spooled_tells(&ctx.paths.spool()));
+        let spooled = tick::spooled_tells(&ctx.paths.spool());
+        rings = tick::checks_rings(&state, results, &spooled);
+        // #1433: a red default branch, asked for all repositories at once.
+        let reds = futures_util::future::join_all(results.iter().map(|(slug, _)| {
+            let (gh, dir) = (&gh, &dir);
+            async move {
+                let read = async {
+                    let machine = merge::machine_config(Some(dir), slug)?;
+                    red_main::read_gated(gh, slug, &machine).await
+                };
+                (slug, read.await)
+            }
+        }))
+        .await;
+        for (slug, read) in reds {
+            match read {
+                Ok(Some((branch, ci))) => {
+                    rings.extend(red_main::rings(&state, slug, &branch, &ci.red, &spooled));
+                    let dropped = &ci.dropped;
+                    rings.extend(red_main::dropped_rings(
+                        &state, slug, &branch, dropped, &spooled,
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("agent-fleet: tick: CI of {slug}'s default branch unknown: {e:#}");
+                }
+            }
+        }
     }
     // #454: no `gh` needed; the host tells the implementer a veto or a gate refusal itself.
     rings.extend(tick::changes_rings(
@@ -566,10 +600,16 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     }
     reported = tick::reported_or_raw(reported, &snap, read_failed || write_failed);
     // The wake first: it never waits on the PR lookups and writes below.
+    // #1469: told once for each shipped text, with the changes and like one.
+    let stale = crate::shipped::untold(&dir);
+    let said: Vec<String> = stale.iter().map(|s| s.line(&ctx.cli.instance)).collect();
     let woke = async {
         let changes = reported.diff(&before);
         if *dry_run {
-            if changes.is_empty() {
+            for line in &said {
+                println!("{line}");
+            }
+            if changes.is_empty() && said.is_empty() {
                 println!("coordinator tick: no change");
             } else {
                 println!("{}", tick::render_changes(&changes));
@@ -584,18 +624,23 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             );
             return Ok(());
         }
-        if changes.is_empty() {
+        if changes.is_empty() && said.is_empty() {
             println!("coordinator tick: no change");
             return Ok(());
         }
+        let count = changes.len() + said.len();
         let pending = tick::has_pending_tick(&state);
-        let plan = tick::TickPlan::plan(changes.len(), state.coordinator().is_some(), pending);
+        let plan = tick::TickPlan::plan(count, state.coordinator().is_some(), pending);
         if plan == tick::TickPlan::Wake {
             let body = Known::MsgSent(MsgSent {
                 to: COORDINATOR.into(),
                 kind: tick::TICK_KIND.into(),
                 reference: tick::TICK_REF.into(),
-                text: tick::wake_prompt(&changes, &reported),
+                text: [tick::wake_prompt(&changes, &reported)]
+                    .into_iter()
+                    .chain(said.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
                 closes: Vec::new(),
                 group: None,
             });
@@ -604,6 +649,9 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                 id: format!("host:{}", ctx.host_name()),
             };
             ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+            if let Err(e) = crate::shipped::mark_told(&dir, &stale) {
+                eprintln!("agent-fleet: tick: what was told is not kept: {e}");
+            }
         }
         // The tell goes first: a snapshot write failure repeats a wake, while the opposite
         // order could lose one. Without a sent wake the snapshot is deliberately not written:
@@ -615,10 +663,9 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             tick::write_snapshot(&path, &reported)?;
         }
         match plan {
-            tick::TickPlan::Wake => println!(
-                "coordinator tick: woke the coordinator ({} changes)",
-                changes.len()
-            ),
+            tick::TickPlan::Wake => {
+                println!("coordinator tick: woke the coordinator ({count} changes)")
+            }
             tick::TickPlan::WithholdPending => {
                 println!("coordinator tick: change withheld; a wake is already pending")
             }

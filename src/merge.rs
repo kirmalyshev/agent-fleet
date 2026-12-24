@@ -13,8 +13,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::agent_id::agent_place;
 
 mod rebuild;
 mod serve;
@@ -229,9 +232,22 @@ pub fn job_of(link: &str) -> Option<&str> {
     Some(job).filter(|j| !j.is_empty() && j.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) was cancelled before any step of its
-/// own finished: in the runner queue, or while the runner set up (#320). It proved nothing.
+/// Whether a job (`GET repos/<repo>/actions/jobs/<id>`) never ran, so it proved nothing:
+/// cancelled before any step of its own finished, in the runner queue or while the runner set
+/// up (#320), or refused (`refused`).
 pub fn never_ran(job: &Value) -> bool {
+    refused(job) || cancelled_unrun(job)
+}
+
+/// A job GitHub failed without giving it a runner or a step: what it does when the account's
+/// Actions billing refuses the job (#1433). A re-run is refused the same way.
+fn refused(job: &Value) -> bool {
+    job["conclusion"] == "failure"
+        && job["runner_name"] == ""
+        && job["steps"].as_array().is_some_and(Vec::is_empty)
+}
+
+pub(crate) fn cancelled_unrun(job: &Value) -> bool {
     job["conclusion"] == "cancelled"
         && job["steps"].as_array().into_iter().flatten().all(|st| {
             st["name"] == "Set up job"
@@ -550,12 +566,17 @@ enum ReviewDue {
     Reviewed { sha: String, findings: u64 },
 }
 
-/// `agent:<host>/<session>/<name>`'s host and session.
-fn worker_place(agent: &str) -> Option<(&str, &str)> {
-    let mut parts = agent.strip_prefix("agent:")?.split('/');
-    let host = parts.next()?;
-    let session = parts.next()?;
-    (!host.is_empty() && !session.is_empty()).then_some((host, session))
+/// Whether nobody on `host` can write any more at `now`: its last report is older than
+/// `HOST_LIVE`. A host with no record may have just started and not reported yet, so its silence
+/// counts from `since`.
+fn silent(
+    state: &crate::state::State,
+    host: &str,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let last = state.hosts.get(host).map_or(since, |h| h.ts);
+    now - last > crate::doctor::HOST_LIVE
 }
 
 /// The reviewer a READY whose spawn is not folded yet will become, or why none can start. The
@@ -568,23 +589,19 @@ fn reviewer_candidate(
     sha: &str,
     worker: &str,
     since: DateTime<Utc>,
-    worker_repo: Option<&str>,
+    worker_repo: &str,
     reviewer_profile: &str,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
 ) -> ReviewDue {
-    let Some((worker_host, session)) = worker_place(worker) else {
+    let Some((worker_host, session)) = agent_place(worker) else {
         return ReviewDue::Gone {
             sha: sha.into(),
             why: format!("the worker id {worker} does not name its host and session"),
         };
     };
     let host = state.hosts.get(worker_host);
-    let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
-    // A missing record may be a host that has just started and not reported yet. Past one liveness
-    // window, though, there is no writer left that can owe this spawn.
-    let missing = host.is_none() && now - since > crate::doctor::HOST_LIVE;
-    if stale || missing {
+    if silent(state, worker_host, since, now) {
         return ReviewDue::Gone {
             sha: sha.into(),
             why: format!(
@@ -592,25 +609,6 @@ fn reviewer_candidate(
             ),
         };
     }
-    // The tree is the worker spawn's answered one, when there is one. Whether its absence is
-    // fatal is placement-specific: a borrowed review — the worker's tree or a submodule
-    // checkout inside it — needs it; a fresh one does not.
-    let sp = crate::spawn::find_spawn(state, worker);
-    let worker_repo = sp
-        .map(|sp| sp.request.repo.as_str())
-        .or(worker_repo)
-        .unwrap_or(repo);
-    let tree = sp.and_then(|sp| {
-        (!sp.request.in_place).then_some(())?;
-        sp.result()
-            .filter(|r| r.ok)
-            .and_then(|r| r.worktree.as_deref())
-    });
-    // review::want borrows a proven initialized submodule checkout for a cross-repository PR
-    // (#617). Otherwise it makes a fresh tree in the PR's repository when the host that will run
-    // it connects one and its fleet.toml knows the reviewer profile, or in the worker's
-    // repository fetching the PR there. Claude's trust question is about the checkout the
-    // reviewer actually opens, so the gate mirrors that choice.
     // `review::route` is the one resolver of the reviewer's checkout and profile; what the
     // writer has loaded is what the PR's and the worker's fleet.toml, read here, define for the
     // repositories its host reports connected. A repository whose file could not be read here
@@ -668,17 +666,14 @@ fn reviewer_candidate(
         };
     }
     let checkout_repo = route.repo.as_str();
-    let borrowable_tree = if worker_repo.eq_ignore_ascii_case(repo) {
-        tree.is_some()
-    } else {
-        false
-    };
     match crate::review::reviewer_place(
         state,
         (route.profile.kind.as_str(), pin),
         worker_host,
         checkout_repo,
-        borrowable_tree,
+        // Whether it borrows the worker's tree decides where on the host it works, never which
+        // host, and the gate predicts only the host.
+        false,
     ) {
         Ok(place) => ReviewDue::Waiting {
             agent: format!("agent:{}/{session}/{name}", place.host),
@@ -732,18 +727,13 @@ fn review_due(
             since,
             ..
         } if same_sha(at, &ready.sha) => {
-            if let Some((reviewer_host, _)) = worker_place(reviewer) {
-                let host = state.hosts.get(reviewer_host);
-                let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
-                // A missing record may be a host that has just started and not reported yet.
-                // Past one liveness window, though, there is no live writer behind this reviewer.
-                let missing = host.is_none() && now - *since > crate::doctor::HOST_LIVE;
-                if stale || missing {
-                    return Some(ReviewDue::Gone {
-                        sha: at.clone(),
-                        why: format!("its host {reviewer_host} is not live"),
-                    });
-                }
+            if let Some((host, _)) = agent_place(reviewer)
+                && silent(state, host, *since, now)
+            {
+                return Some(ReviewDue::Gone {
+                    sha: at.clone(),
+                    why: format!("its host {host} is not live"),
+                });
             }
             let down_since = match &open.review {
                 ReviewState::Requested { down_since, .. }
@@ -766,9 +756,8 @@ fn review_due(
             })
         }
         _ => {
-            let profile = ready.profile.as_deref().or_else(|| {
-                crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
-            })?;
+            let sp = crate::spawn::find_spawn(state, &ready.worker);
+            let profile = crate::review::worker_profile(sp, ready)?;
             let wr = worker_repo_of(state, repo, ready);
             if let Some(why) = cfg.unreadable.get(&wr) {
                 return Some(ReviewDue::Misplaced {
@@ -784,7 +773,7 @@ fn review_due(
                 &ready.sha,
                 &ready.worker,
                 ready.at,
-                Some(&wr),
+                &wr,
                 reviewer_profile,
                 cfg,
                 now,
@@ -793,17 +782,16 @@ fn review_due(
     }
 }
 
-/// The repository the READY's worker was spawned in: its spawn record's, else the READY's own,
-/// else the PR's.
+/// The repository the READY's worker was spawned in (`review::worker_repo`), else the PR's.
 fn worker_repo_of(
     state: &crate::state::State,
     repo: &str,
     ready: &crate::pr_lifecycle::Ready,
 ) -> String {
-    crate::spawn::find_spawn(state, &ready.worker)
-        .map(|sp| sp.request.repo.clone())
-        .or_else(|| ready.repo.clone())
-        .unwrap_or_else(|| repo.to_string())
+    let sp = crate::spawn::find_spawn(state, &ready.worker);
+    crate::review::worker_repo(sp, ready)
+        .unwrap_or(repo)
+        .to_string()
 }
 
 /// `7m`, `1h2m` or `45s`: how long a review has run, compact enough for a refusal line.
@@ -850,7 +838,7 @@ async fn review_gate(
     let owed_by = state
         .open_pr(a.repo, a.pr)
         .and_then(|open| open.ready.as_ref())
-        .and_then(|ready| worker_place(&ready.worker))
+        .and_then(|ready| agent_place(&ready.worker))
         .map(|(host, _)| host);
     match review_due(state, a.repo, a.pr, cfg, now) {
         None => Ok(()),
@@ -929,18 +917,12 @@ async fn carried(
     };
     let co = (a.checkout)().map_err(|e| no(format!("no checkout to prove it: {e:#}")))?;
     let remote = format!("refs/remotes/origin/{base}");
-    git(
-        &co,
-        &[
-            "fetch",
-            "-q",
-            "origin",
-            &format!("+refs/heads/{base}:{remote}"),
-            &format!("pull/{n}/head"),
-        ],
-    )
-    .await
-    .map_err(|e| no(format!("git fetch in {}: {e}", co.display())))?;
+    let refspec = format!("+refs/heads/{base}:{remote}");
+    let pull = format!("pull/{n}/head");
+    let args = ["fetch", "-q", "origin", &refspec, &pull];
+    crate::update::retry_fetch(|| git(&co, &args))
+        .await
+        .map_err(|e| no(format!("git fetch in {}: {e}", co.display())))?;
     if git(&co, &["cat-file", "-e", &format!("{x}^{{commit}}")])
         .await
         .is_err()
@@ -1248,17 +1230,11 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
 /// by construction. Ok is the tree and the short commit the gate script comes from.
 async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree, String)> {
     let remote = format!("refs/remotes/origin/{base}");
-    git(
-        checkout,
-        &[
-            "fetch",
-            "-q",
-            "origin",
-            &format!("+refs/heads/{base}:{remote}"),
-        ],
-    )
-    .await
-    .map_err(|e| anyhow!("git fetch origin {base} in {}: {e}", checkout.display()))?;
+    let refspec = format!("+refs/heads/{base}:{remote}");
+    let args = ["fetch", "-q", "origin", &refspec];
+    crate::update::retry_fetch(|| git(checkout, &args))
+        .await
+        .map_err(|e| anyhow!("git fetch origin {base} in {}: {e}", checkout.display()))?;
     reap_scratch(checkout).await?;
     let branch = git(checkout, &["symbolic-ref", "-q", "--short", "HEAD"])
         .await
@@ -1374,7 +1350,7 @@ async fn grouped(
                 _ = &mut read => Ok::<_, std::io::Error>((child.wait().await?, true)),
                 status = child.wait() => {
                     let status = status?;
-                    Ok((status, tokio::time::timeout(DRAIN, &mut read).await.is_ok()))
+                    Ok((status, tokio::time::timeout(drain(), &mut read).await.is_ok()))
                 }
             }
         })
@@ -1418,7 +1394,7 @@ async fn grouped(
         };
         say(format!(
             "#{pr}: {what} ended, but {who} still held its output after {} s; {}",
-            DRAIN.as_secs(),
+            drain().as_secs(),
             if ours {
                 "its process group was killed"
             } else {
@@ -1435,6 +1411,17 @@ async fn grouped(
 
 /// How long a command's output is read once the command itself has ended.
 const DRAIN: Duration = Duration::from_secs(5);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_DRAIN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn drain() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_DRAIN.get() {
+        return short;
+    }
+    DRAIN
+}
 
 /// The `pipe:[inode]` `/proc` calls the pipe behind `end`; `None` where there is no `/proc`.
 fn pipe_name(end: &impl std::os::fd::AsRawFd) -> Option<PathBuf> {
@@ -1571,6 +1558,86 @@ async fn run_gate(
     Ok(())
 }
 
+/// The gate of one `agent-fleet job-run` (#1412).
+pub(crate) async fn gate_job(s: &crate::job::Spec) -> Result<()> {
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let checkout = || Ok(s.checkout.clone());
+    let ask = Ask {
+        gh: &gh,
+        repo: &s.repo,
+        pr: s.pr,
+        sha: &s.head,
+        allow_pin_rewind: s.allow_pin_rewind.as_deref(),
+        skip_review: None,
+        caller: None,
+        hub: None,
+        hub_now: None,
+        machine: &Config::default(),
+        checkout: &checkout,
+        tick: Duration::from_secs(1),
+    };
+    run_gate(&ask, &s.gate, &s.base, &s.head, &|l| println!("{l}")).await
+}
+
+/// Where the host runs a gate apart from itself: its data dir and the request it serves.
+pub(crate) struct Detach<'a> {
+    pub host: &'a crate::host::Host,
+    pub request: &'a str,
+}
+
+impl Detach<'_> {
+    async fn run_gate(
+        &self,
+        a: &Ask<'_>,
+        gate: &str,
+        base: &str,
+        head: &str,
+        say: &(dyn Fn(String) + Sync),
+    ) -> Result<()> {
+        let checkout = (a.checkout)()?;
+        let checkout = checkout
+            .canonicalize()
+            .with_context(|| format!("canonicalize {}", checkout.display()))?;
+        let survives = crate::job::can_survive().await;
+        let spec = crate::job::Spec {
+            request: self.request.to_string(),
+            checkout,
+            repo: a.repo.to_string(),
+            pr: a.pr,
+            base: base.to_string(),
+            gate: gate.to_string(),
+            head: head.to_string(),
+            allow_pin_rewind: a.allow_pin_rewind.map(str::to_string),
+            survives,
+        };
+        // The same label `serve` guards this merge with.
+        let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
+        let update = update_lock(&spec.checkout).await?;
+        // Asked only for a new job: a running one is followed over a due update.
+        let start = |dir: &Path| {
+            if update_held(&update) {
+                return Err(UpdateFirst(update.clone()).into());
+            }
+            crate::job::start(dir, survives)
+        };
+        crate::job::run(
+            &self.host.cfg.data_dir,
+            &spec,
+            &start,
+            say,
+            Duration::from_secs(1),
+        )
+        .await
+    }
+}
+
+/// How the busy label of a merge the host runs starts: the update knows a merge by it.
+pub(crate) const MERGE_WORK: &str = "merge of ";
+
+pub(crate) fn merge_work(repo: &str, pr: u64) -> String {
+    format!("{MERGE_WORK}{repo}#{pr}")
+}
+
 /// The lock a gate run holds, in its checkout's git common dir.
 const GATE_LOCK: &str = "agent-fleet-merge.lock";
 
@@ -1589,7 +1656,7 @@ pub(crate) async fn update_lock(checkout: &Path) -> Result<PathBuf> {
 
 /// A gate not started because a host holds `UPDATE_LOCK` at this path.
 #[derive(Debug)]
-pub struct UpdateFirst(PathBuf);
+pub struct UpdateFirst(pub(crate) PathBuf);
 
 impl std::fmt::Display for UpdateFirst {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1623,15 +1690,46 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
     let Ok(common) = git(checkout, &args).await else {
         return false;
     };
-    let lock = PathBuf::from(common).join(GATE_LOCK);
-    lock.exists()
-        && crate::retire::lock_file(&lock, Duration::ZERO, "a merge gate")
-            .await
-            .is_err()
+    // Only a held lock is a running gate: one that cannot be opened names none (#1413).
+    std::fs::File::open(PathBuf::from(common).join(GATE_LOCK)).is_ok_and(|f| {
+        flock(&f, FlockOperation::NonBlockingLockExclusive) == Err(rustix::io::Errno::WOULDBLOCK)
+    })
 }
 
 /// How long a gate may run, and wait for another gate on this machine.
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// While `base` is red only its fix merges (#1433); CI that cannot be read proves nothing.
+/// Asked only for a repository with a `[merge] gate`: there a merge goes ahead on the gate and
+/// CI it did not wait for runs on the base after.
+async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+    let n = a.pr;
+    let reds = crate::red_main::read(a.gh, a.repo, base)
+        .await
+        .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?
+        .red;
+    let Some(red) = reds.first() else {
+        return Ok(());
+    };
+    let pr = n.to_string();
+    let args = [
+        "pr", "view", &pr, "-R", a.repo, "--json", "body", "--jq", ".body",
+    ];
+    let body = gh(a.gh, &args, &[])
+        .await
+        .with_context(|| format!("#{n}: {base} is red and the PR body is unreadable"))?;
+    if crate::red_main::fix_named(&body, &reds) {
+        say(format!("#{n}: {base} is red; merging as its fix"));
+        return Ok(());
+    }
+    bail!(
+        "#{n}: {base} is red: {}; only its fix merges: add a line `Fixes-main: {}` to that PR's body, or, for a flake, `gh run rerun {} --failed -R {}`",
+        red.says(),
+        short(&red.failed[0]),
+        red.run,
+        a.repo
+    )
+}
 
 /// The required checks, waited on while they run.
 ///
@@ -1906,6 +2004,15 @@ impl std::error::Error for NotOpen {}
 
 /// Every check, then `gh pr merge`. Err is the refusal, as `agent-fleet merge` prints it.
 pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
+    run_detaching(a, None, say).await
+}
+
+/// `run`, with the gate run as a job of its own when `detach` says where (#1412).
+pub(crate) async fn run_detaching(
+    a: &Ask<'_>,
+    detach: Option<&Detach<'_>>,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<Merged> {
     let n = a.pr;
     let pr = pr_view(a).await?;
     // A repeated request (a host restarted before its answer went out) finds its own merge.
@@ -1965,6 +2072,10 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     let approved_sha = approved(a, a.hub, &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
+    let gated = cfg.merge.gate.is_some();
+    if gated {
+        main_gate(a, &pr.base, say).await?;
+    }
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
         if mergeable != "UNKNOWN" {
@@ -1980,9 +2091,11 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     }
     // The gate adds to the head's required checks and does not replace them (#1051).
     if let Some(g) = &cfg.merge.gate {
-        run_gate(a, g, &pr.base, &head, say)
-            .await
-            .map_err(|e| with_retry(e, a, pushed, &head))?;
+        match detach {
+            Some(d) => d.run_gate(a, g, &pr.base, &head, say).await,
+            None => run_gate(a, g, &pr.base, &head, say).await,
+        }
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
     required_checks(a, cfg.merge.gate.is_some(), pushed, say)
         .await
@@ -2027,6 +2140,9 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     };
     let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
+    if gated {
+        main_gate(a, &pr.base, say).await?;
+    }
     let nn = n.to_string();
     gh(
         a.gh,
@@ -2170,6 +2286,19 @@ pub fn done(repo: &str, pr: u64, m: Merged, skip_review: Option<&str>) -> crate:
 /// How long a `merge.requested` waits for its host: a gate takes minutes.
 pub(crate) const WAIT: Duration = Duration::from_secs(75 * 60);
 
+/// What holds `merge` back, when that is not what `said` holds already.
+fn news(
+    said: &mut Option<crate::event::MergeWait>,
+    merge: Option<&crate::state::Merge>,
+) -> Option<crate::event::MergeWait> {
+    let why = merge.and_then(crate::state::Merge::waiting).cloned();
+    if *said == why {
+        return None;
+    }
+    said.clone_from(&why);
+    why
+}
+
 /// Follows the hub until the request's `merge.result` arrives.
 pub async fn wait_result(
     client: &crate::client::Client,
@@ -2177,11 +2306,16 @@ pub async fn wait_result(
 ) -> Result<crate::event::MergeResult> {
     let deadline = tokio::time::Instant::now() + WAIT;
     let mut last: Option<String> = None;
+    let mut waits = None;
     loop {
         match client.state().await {
             Ok(s) => {
                 if let Some(r) = s.merges.get(id).and_then(|m| m.result.clone()) {
                     return Ok(r);
+                }
+                // Said when it appears and when it changes, not at each poll.
+                if let Some(why) = news(&mut waits, s.merges.get(id)) {
+                    eprintln!("waiting for the merge result: {why}");
                 }
                 last = None;
             }
@@ -2221,6 +2355,41 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_wait_is_said_when_it_appears_and_when_it_changes() {
+        use crate::event::MergeWait;
+        let mut merge: crate::state::Merge = serde_json::from_value(serde_json::json!({
+            "request": {"repo": "o/r", "pr": 7, "sha": "abcdef1", "host": "box"},
+            "by": "a", "project": "p", "since": "2026-01-01T00:00:00Z",
+            "run": {"state": "requested", "why": {"kind": "gate", "pr": 6}}}))
+        .unwrap();
+        let mut said = None;
+        assert_eq!(
+            news(&mut said, Some(&merge)),
+            Some(MergeWait::Gate { pr: 6 })
+        );
+        assert_eq!(news(&mut said, Some(&merge)), None);
+        merge.run = crate::state::MergeRun::Requested {
+            why: Some(MergeWait::SelfUpdate {
+                target: "0123456789abcdef".into(),
+            }),
+        };
+        let why = news(&mut said, Some(&merge)).unwrap();
+        assert_eq!(
+            why.to_string(),
+            "a self-update of its host to 0123456789ab goes first"
+        );
+        let mut state = crate::state::State::default();
+        state.merges.insert("m".into(), merge.clone());
+        let ps = crate::ui::ps(&state, Utc::now(), &Default::default());
+        assert!(
+            ps.contains("merge o/r#7 on box waits: a self-update of its host"),
+            "{ps}"
+        );
+        merge.run = crate::state::MergeRun::Running;
+        assert_eq!(news(&mut said, Some(&merge)), None);
+    }
+
     /// `review_due` as the writer would see it: the worker's repository is connected on the
     /// worker's host and defines the same profiles as the PR's, unless a test sets it itself.
     fn due_t(
@@ -2237,7 +2406,7 @@ mod tests {
             if !wr.eq_ignore_ascii_case(repo) && cfg.of(repo, &wr).is_none() {
                 cfg.others.insert(wr.clone(), cfg.profiles.clone());
             }
-            if let Some((wh, _)) = worker_place(&ready.worker)
+            if let Some((wh, _)) = agent_place(&ready.worker)
                 && let Some(h) = state.hosts.get_mut(wh)
                 && !h.repos.iter().any(|r| r.eq_ignore_ascii_case(&wr))
             {
@@ -2289,6 +2458,11 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
+  "api repos/o/r/branches/main") cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
+  "api repos/o/r/rules/branches/main") echo '[]' ;;
+  "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
+  "run list -R o/r --limit 50 --event pull_request "*) echo '[{{"workflowName":"ci"}}]' ;;
+  "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
   "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
   "api -X POST repos/o/r/issues/7/comments"*) echo "$*" >> $d/comment_posts; echo '{{}}' ;;
   "pr merge 7"*) touch $d/merged; echo merged ;;
@@ -2324,6 +2498,9 @@ esac
         }
         pub(super) fn put(&self, name: &str, body: &str) {
             std::fs::write(self.dir.path().join(name), body).unwrap();
+        }
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(name)).unwrap()
         }
         pub(super) fn calls(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
@@ -2694,6 +2871,8 @@ esac
     /// Merges with a gate that leaves `start` running with its output and exits `exit`; returns
     /// that process, the merge's result and the line that names it.
     async fn merge_past_a_leftover(start: &str, exit: u8) -> (Left, Result<Merged>, String) {
+        // What the gate leaves never lets go of its output: the merge waits the whole bound.
+        SHORT_DRAIN.set(Some(Duration::from_secs(2)));
         let mut f = Fake::new();
         f.machine = config_of("[merge]\ngate = \"gate.sh\"\n").unwrap();
         let co = f.dir.path().join("checkout");
@@ -2712,12 +2891,19 @@ esac
         let t = std::time::Instant::now();
         let (r, said) = f.run(H, None).await;
         assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
+        assert!(t.elapsed() >= drain(), "the output was not read out");
         let pid = std::fs::read_to_string(&left).unwrap();
         let left = Left(pid.trim().parse().unwrap());
         assert!(said.iter().any(|l| l == "said"), "{said:?}");
         let named = said.iter().find(|l| l.contains("still held its output"));
         let named = named.unwrap_or_else(|| panic!("{said:?}")).clone();
         (left, r, named)
+    }
+
+    /// #1563: the shipped wait for an ended command's output.
+    #[test]
+    fn a_gates_output_is_read_for_five_seconds_after_it_ended() {
+        assert_eq!(DRAIN, Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -2766,6 +2952,63 @@ esac
         sh(co, &["add", "gate.sh"]);
         sh(co, &["commit", "-qm", "gate"]);
         sh(co, &["remote", "add", "origin", co.to_str().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn a_red_base_stops_every_merge_but_its_fix_where_a_gate_is_set() {
+        let run = |c: &str, sha: &str| {
+            format!(
+                r#"{{"workflowName":"ci","conclusion":"{c}","headSha":"{sha}","databaseId":9}}"#
+            )
+        };
+        let red = format!(
+            "[{},{}]",
+            run("failure", "cccccccccc"),
+            run("success", "aaaaaaaaaa")
+        );
+        // No gate: the merge waited for its checks, so the base's runs are not even read.
+        let f = Fake::new();
+        f.put("push_runs", &red);
+        let (out, _) = f.run(H, None).await;
+        out.unwrap();
+        assert!(!f.calls().contains("run list"), "{}", f.calls());
+
+        let f = Fake::new();
+        f.put(
+            "fleet.toml",
+            &format!("[merge]\ngate = \"gate.sh\"\n{}", f.read("fleet.toml")),
+        );
+        f.put("push_runs", &red);
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(
+            e.contains("main is red: ci failed at cccccccc, green last at aaaaaaaa"),
+            "{e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        // A branch that requires no check is judged by the gate alone, whatever its runs say.
+        f.put(
+            "branch",
+            r#"{"protection":{"required_status_checks":{"enforcement_level":"off","contexts":[]}}}"#,
+        );
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        std::fs::remove_file(f.dir.path().join("branch")).unwrap();
+        f.put("push_runs", "not json");
+        let (out, _) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(e.contains("cannot tell whether main is red"), "{e}");
+        // The fix gets past to the gate, which has no checkout here.
+        f.put("push_runs", &red);
+        f.put("body", "Fixes-main: cccccccc\n");
+        let (out, said) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        assert!(
+            said.iter().any(|l| l.contains("merging as its fix")),
+            "{said:?}"
+        );
     }
 
     #[tokio::test]
@@ -4158,7 +4401,28 @@ prefix = \"s-\"
             r#"[{"name":"test","conclusion":"failure"}]"#
         )));
         let failed: Value = serde_json::from_str(r#"{"conclusion":"failure","steps":[]}"#).unwrap();
-        assert!(!never_ran(&failed), "only a cancelled job");
+        assert!(
+            !never_ran(&failed),
+            "a failed job with no word on its runner ran"
+        );
+        // As the API gives a job that billing refused (#1433).
+        let billing = r#"{"status":"completed","conclusion":"failure",
+            "started_at":"2026-01-01T21:13:31Z","completed_at":"2026-01-01T21:13:39Z",
+            "steps":[],"runner_id":0,"runner_name":"","runner_group_name":""}"#;
+        let billing: Value = serde_json::from_str(billing).unwrap();
+        assert!(never_ran(&billing));
+        for (key, value) in [
+            ("runner_name", serde_json::json!("ubuntu-1")),
+            (
+                "steps",
+                serde_json::json!([{"name":"test","conclusion":"failure"}]),
+            ),
+            ("conclusion", serde_json::json!("timed_out")),
+        ] {
+            let mut ran = billing.clone();
+            ran[key] = value;
+            assert!(!never_ran(&ran), "{key}");
+        }
         assert_eq!(
             job_of("https://github.com/o/r/actions/runs/8/job/9"),
             Some("9")
@@ -4166,7 +4430,6 @@ prefix = \"s-\"
         assert_eq!(job_of("https://example.com/status/1"), None);
     }
 
-    /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.
     /// #1285: a gate is running exactly while its lock is held.
     #[tokio::test]
     async fn a_gate_runs_while_its_checkouts_lock_is_held() {
@@ -4180,8 +4443,15 @@ prefix = \"s-\"
         assert!(gate_running(dir.path()).await);
         drop(held);
         assert!(!gate_running(dir.path()).await, "the file stays, unheld");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(
+            !gate_running(dir.path()).await,
+            "no lock to hold is no gate"
+        );
     }
 
+    /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.
     fn sh(dir: &Path, args: &[&str]) -> String {
         let o = std::process::Command::new("git")
             .arg("-C")

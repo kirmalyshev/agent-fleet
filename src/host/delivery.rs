@@ -11,8 +11,27 @@ const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 
 const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// A ring held by a dialog or an unreadable screen this long alerts the recipient's lead (#832).
 const HELD_ALERT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
+/// How long a ring waits for herdr to show the agent `working` again. A test that expects none
+/// sits it out; one that expects it is woken by the event.
+const SAW_WORKING: Duration = Duration::from_secs(20);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_SAW_WORKING: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn saw_working_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_SAW_WORKING.get() {
+        return short;
+    }
+    SAW_WORKING
+}
 /// How long after a queued ring the host waits before it looks for the text on the screen.
-const QUEUE_CHECK: Duration = Duration::from_secs(2);
+const QUEUE_CHECK_SHIPPED: Duration = Duration::from_secs(2);
+const QUEUE_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    QUEUE_CHECK_SHIPPED
+};
 
 impl Host {
     /// Rings doorbells for this host's agents. `msg.delivered` is written only after this host
@@ -338,6 +357,7 @@ impl Host {
                             // The mailbox file was read at a tool call: the text is in context.
                             taken: true,
                         };
+                        self.recovered(Counted::Ring, crate::host::short(to));
                         let how = format!("{} to {} at a tool call", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
                         continue;
@@ -374,8 +394,15 @@ impl Host {
                     _ => {}
                 }
                 if let Some(file) = mailbox {
-                    let text =
-                        doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                    let text = doorbell(
+                        &msg.from,
+                        &msg.to,
+                        &msg.kind,
+                        &msg.reference,
+                        &msg.text,
+                        id,
+                        again,
+                    );
                     match post_mail(&file, &text) {
                         Ok(()) => {
                             let at = chrono::Utc::now();
@@ -489,7 +516,15 @@ impl Host {
                 }
                 let devin =
                     view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
-                let text = doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                let text = doorbell(
+                    &msg.from,
+                    &msg.to,
+                    &msg.kind,
+                    &msg.reference,
+                    &msg.text,
+                    id,
+                    again,
+                );
                 // A queued ring is already `working`: there is no new turn to wait for.
                 let params = if queue {
                     json!({ "target": pane, "text": text })
@@ -555,7 +590,8 @@ impl Host {
                             && !again
                             && self.queued_visible(&pane, id).await != Some(true) =>
                     {
-                        bump(&self.n.ring_failures);
+                        let what = "The doorbell was typed into a busy pane and did not show there. It is not typed again.";
+                        self.failed(Counted::Ring, crate::host::short(to), what);
                         eprintln!(
                             "agent-fleet host: ALERT {id} to {}: typed into a busy pane, not seen in its input after {}s (or its screen was unreadable); left pending, not typed again",
                             msg.to,
@@ -579,7 +615,8 @@ impl Host {
                             AgentState::Working
                         } else {
                             no_turn.insert(to.to_string());
-                            bump(&self.n.ring_failures);
+                            let what = "The doorbell was typed, but the agent's program started no turn on it.";
+                            self.failed(Counted::Ring, crate::host::short(to), what);
                             eprintln!(
                                 "agent-fleet host: {id} to {}: `working` seen but no `prompt` from its program in {}s; recorded as done",
                                 msg.to,
@@ -590,6 +627,7 @@ impl Host {
                         // Replaced while the ring was being confirmed: what was seen is
                         // the new program's, and it is rung itself.
                         if !self.still(&key) {
+                            self.forget_failures(to);
                             continue;
                         }
                         // Proven taken only for a ring typed into a pane that was not busy and
@@ -606,19 +644,31 @@ impl Host {
                             session: None,
                             taken,
                         };
+                        // A queued retransmit is only counted as rung: nothing shows it arrived.
+                        if observed == AgentState::Working && !(queue && again) {
+                            self.recovered(Counted::Ring, crate::host::short(to));
+                        }
                         let how = format!("{} to {}", how(cycle), msg.to);
-                        self.deliver(ring, id, key, cycle, delivered, &how).await;
+                        self.deliver(ring, id, key.clone(), cycle, delivered, &how)
+                            .await;
                         self.save_unseen(&rings, &mut saved);
                     }
                     Ok(_) => {
-                        bump(&self.n.ring_failures);
+                        let what = "The doorbell was typed, but the agent was not seen to start on it. It is tried again.";
+                        self.failed(Counted::Ring, crate::host::short(to), what);
                         eprintln!(
                             "agent-fleet host: {id}: prompted, but no `working` seen; will retry"
                         )
                     }
                     Err(err) => {
-                        bump(&self.n.ring_failures);
-                        if queue && err.downcast_ref::<NotTaken>().is_none() {
+                        let unsure = queue && err.downcast_ref::<NotTaken>().is_none();
+                        let what = if unsure {
+                            "The typing into the pane ended in an error. The doorbell may be there, so it is not typed again."
+                        } else {
+                            "The doorbell could not be typed into the pane. It is tried again."
+                        };
+                        self.failed(Counted::Ring, crate::host::short(to), what);
+                        if unsure {
                             eprintln!(
                                 "agent-fleet host: {id}: {err}; herdr may have it, not typed again"
                             );
@@ -631,6 +681,10 @@ impl Host {
                         }
                     }
                 }
+                // Gone while herdr was asked: the failure just listed is no one's to act on.
+                if !self.still(&key) {
+                    self.forget_failures(to);
+                }
             }
             self.save_unseen(&rings, &mut saved);
         }
@@ -642,6 +696,8 @@ impl Host {
         *inc.life.entry(agent.to_string()).or_default() += 1;
         // What herdr was asked before this is about the program that left.
         inc.asked.insert(agent.to_string(), Instant::now());
+        drop(inc);
+        self.forget_failures(agent);
     }
 
     /// The attempt key of `to` as it is now.
@@ -812,6 +868,7 @@ impl Host {
             session: None,
             taken: false,
         };
+        self.recovered(Counted::Ring, crate::host::short(&key.to));
         let how = format!("delivered to {to} (seen queued)");
         self.deliver(ring, id, key, cycle, delivered, &how).await;
     }
@@ -884,7 +941,7 @@ impl Host {
 
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + saw_working_wait();
         loop {
             let next = self.seen.notified();
             let now = self.panes.read().running(pane).map(|l| l.working);
@@ -1115,10 +1172,41 @@ fn typed_taken(queue: bool, observed: AgentState, proven: bool) -> bool {
     !queue && observed == AgentState::Working && proven
 }
 
-/// The text typed into the agent. The `[agent-fleet …]` prefix marks it as machine-sent, never a human turn.
-pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, id: &str) -> String {
+/// A tell's line, as (how it opens, how its id opens): the form written before #1562, then the
+/// one written now. Text on a screen or in a session stays in the old form for days, and a host
+/// may be rolled back, so every reader takes both.
+const TELL_FORMS: [(&str, &str); 2] = [("[agent-fleet ", "(event "), ("[fleet ", "(ack ")];
+
+/// The event id in a tell's line typed as a prompt, `None` for any other prompt.
+pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
+    let line = prompt.trim_start();
+    let (_, mark) = TELL_FORMS.iter().find(|(open, _)| line.starts_with(open))?;
+    let (_, tail) = line.rsplit_once(mark)?;
+    tail.split([';', ')']).next().map(str::trim)
+}
+
+/// Whether `text` names the tell `id` as a printed tell (`ui::mail_line`) ends.
+pub(crate) fn names_tell(text: &str, id: &str) -> bool {
+    TELL_FORMS
+        .iter()
+        .any(|(_, mark)| text.contains(&format!("{mark}{id})")))
+}
+
+/// The text typed into the agent. The `[fleet …]` prefix marks it as machine-sent, never a human
+/// turn. `again`: it rang before and was not read, so it says how to acknowledge, for an agent
+/// that never saw a brief.
+pub fn doorbell(
+    from: &str,
+    to: &str,
+    kind: &str,
+    reference: &str,
+    text: &str,
+    id: &str,
+    again: bool,
+) -> String {
+    let how = if again { "; run agent-fleet read" } else { "" };
     format!(
-        "[agent-fleet {}→{}] {kind} {reference}: {text} (event {id}; ack: agent-fleet read)",
+        "[fleet {}→{}] {kind} {reference}: {text} (ack {id}{how})",
         short(from),
         short(to)
     )
@@ -1142,11 +1230,35 @@ mod tests {
             "task:p/7",
             "please look",
             "01ABC",
+            false,
         );
         assert_eq!(
             d,
-            "[agent-fleet lead→impl] REVIEW task:p/7: please look (event 01ABC; ack: agent-fleet read)"
+            "[fleet lead→impl] REVIEW task:p/7: please look (ack 01ABC)"
         );
+        let again = doorbell("a", "b", "GO", "r#1", "x", "01ABC", true);
+        assert_eq!(
+            again,
+            "[fleet a→b] GO r#1: x (ack 01ABC; run agent-fleet read)"
+        );
+        assert_eq!(doorbell_id(&again), Some("01ABC"));
+    }
+
+    #[test]
+    fn a_tells_line_is_read_in_the_old_and_the_new_form() {
+        for line in [
+            "[agent-fleet a→b] GO r#1: do (ack 9) (event 01ABC; ack: agent-fleet read)",
+            "[fleet a→b] GO r#1: do (event 9) (ack 01ABC)",
+        ] {
+            assert_eq!(doorbell_id(line), Some("01ABC"), "{line}");
+        }
+        // As `agent-fleet read` and `hook unread` print it: the id closes the line.
+        for line in ["x (event 01ABC)", "x (ack 01ABC)"] {
+            assert!(names_tell(line, "01ABC"), "{line}");
+            assert!(!names_tell(line, "01AB"), "{line}");
+        }
+        assert_eq!(doorbell_id("[fleet a→b] quoted (event 01ABC)"), None);
+        assert_eq!(doorbell_id("my own prompt (ack 01ABC)"), None);
     }
 
     /// A relayed tell to `coordinator`, as another agent writes it, timestamped `at`.
@@ -1183,13 +1295,25 @@ mod tests {
         host_with_delivered_kind(dir, status, ago_min, rings, read, program, managed, "ASK").await
     }
 
+    /// The ring was typed, and the check that reads the screen after it is over.
+    async fn rung_and_checked(fake: &FakeHerdr) {
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
+    }
+
+    /// #1563: a test build reads sooner; the product waits two seconds.
+    #[test]
+    fn a_queued_ring_is_read_back_after_two_seconds() {
+        assert_eq!(QUEUE_CHECK_SHIPPED, Duration::from_secs(2));
+    }
+
     /// #504: a tell typed once into an agent that then restarts is rung to the new one.
     #[tokio::test]
     async fn an_unseen_ring_is_typed_again_to_a_restarted_agent() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         host.agent_down("w:1", "agent left the pane").await;
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
@@ -1210,14 +1334,14 @@ mod tests {
             .unwrap();
         let first = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         first.abort();
         let _ = first.await;
         fake.set("idle").await;
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
     }
 
@@ -1240,7 +1364,7 @@ mod tests {
         fake.set("idle").await;
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
     }
 
@@ -1301,7 +1425,7 @@ mod tests {
         let first = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         // One more pass, which saves what the loop holds now.
         host.wake.notify_one();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1707,7 +1831,10 @@ mod tests {
         }
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(prompts[0].contains("agent-fleet read"), "{prompts:?}");
+        assert!(
+            prompts[0].contains("; run agent-fleet read)"),
+            "{prompts:?}"
+        );
         assert_eq!(
             delivered_count(&host),
             2,
@@ -1877,7 +2004,7 @@ mod tests {
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1);
         assert!(
-            prompts[0].starts_with("[agent-fleet lead→a] FYI x: hi"),
+            prompts[0].starts_with("[fleet lead→a] FYI x: hi"),
             "{prompts:?}"
         );
     }
@@ -2435,7 +2562,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "it was typed once");
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
     }
@@ -2445,7 +2572,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
         // Past RETRY_AFTER, still unseen: no second typing.
@@ -2458,6 +2585,8 @@ mod tests {
             if types(&host).contains(&"msg.delivered".to_string()) {
                 break;
             }
+            // The loop looks again when woken, not only on its own 10 s tick.
+            host.wake.notify_one();
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(types(&host).contains(&"msg.delivered".to_string()));
@@ -2469,10 +2598,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         fake.set("idle").await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(
             fake.prompts.lock().unwrap().len(),
             1,
@@ -2487,6 +2616,8 @@ mod tests {
         let idle = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&idle, true)).await;
+        // This ring waits out the `working` that never comes.
+        SHORT_SAW_WORKING.set(Some(Duration::from_secs(3)));
         host.program_screens(&host.view().unwrap().state).await;
         host.wake.notify_one();
         let delivered = || types(&host).contains(&"msg.delivered".to_string());
@@ -2500,6 +2631,12 @@ mod tests {
         }
         assert!(ok, "delivered off the transcript");
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
+    }
+
+    /// #1563: the shipped bound.
+    #[test]
+    fn a_ring_waits_twenty_seconds_for_working() {
+        assert_eq!(SAW_WORKING, Duration::from_secs(20));
     }
 
     #[tokio::test]
@@ -2528,7 +2665,7 @@ mod tests {
         // `hook mail` at the agent's next tool call takes it: that is the delivery.
         let got = take_mail(&mailbox).unwrap();
         assert!(
-            got.contains("[agent-fleet lead→a] OK x: hi") && got.contains("ack: agent-fleet read"),
+            got.contains("[fleet lead→a] OK x: hi") && got.contains("(ack "),
             "{got}"
         );
         assert!(take_mail(&mailbox).is_none(), "taken once");

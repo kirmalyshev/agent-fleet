@@ -5,7 +5,8 @@ the shape before you write it.
 
 ## Set up
 
-You need stable Rust. To run the fleet itself you also need the tools in the guide's
+You need Rust with rustup: `rust-toolchain.toml` pins the version, and rustup installs it on first
+use. To run the fleet itself you also need the tools in the guide's
 [Prerequisites](docs/GUIDE.md#prerequisites); the tests do not need herdr, `gh` or a running hub.
 
 ```sh
@@ -89,7 +90,10 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/agent_id.rs` | Agent ids, `agent:<host>/<session>/<name>`: `short` (the part after the last `/`, or the whole id when it has none), `agent_host` (the part between `agent:` and the first `/`; `None` without the `agent:` prefix) and `agent_prefix` (`agent:<host>/<session>/`, the prefix of one session's ids). A leaf: pure fns that use no crate module. `spawn`, `host`, `cli::ctx` and `state` re-export what each held before. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table (a held answer and its Undo too), its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
+| `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
+| `src/state/jobs.rs` | The reducer's jobs (#1412): long work a host detached from itself, its transition table, and which finished ones are dropped. |
 | `src/state/leads.rs` | The reducer's standing leads (#1265): one slot per declared lead (holder, last starts, phase) and its transition table, `LeadPhase::next`, moved by declarations, the host's starts, the holder's up and down, handoffs, renames, `retire --replace-lead` with its result, and `lead.stopped`; and which up lead already leads a repository (`other_lead`). |
+| `src/state/given.rs` | What came of a task given on the board (#1535): the agents linked to it by the `ref` of a `GO` or by a new agent's spawn, their tasks, and the outcome. |
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
 | `src/state/org.rs` | The reducer's org chart and renames: lead chains, the root and the coordinator role, where a report or an outcome goes, the fleet tree, and `agent.renamed` with its aliases. |
 | `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), the implementer, reviewer and verdict checks, the PR and sha a tell names (`pr_of`, `sha_of`), and what a reviewer spawn's `why` carries (`made`, `made_parts`, `task_of`). |
@@ -104,13 +108,16 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/store.rs` | The append-only SQLite log. |
 | `src/checkpoint.rs` | The hub's folded state saved beside its log, so a start folds only the events after it (#1374). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
+| `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
+| `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
 | `src/hostseal.rs` | The host's token kept from its agents on Linux (#547): `host-install`, the root launcher `host-launch` (token into a possessor-only session keyring, drop to the user, exec), and the host's one-time `adopt`. |
 | `src/host/delivery.rs` | The host's tell delivery: the delivery loop and each tell's ring, the rings kept across a restart (`unseen-rings.json`), the pane mailbox and `hook mail`, retransmits (`MAX_RINGS`, `retransmit_after`), dead-letter ids, the doorbell text. |
 | `src/host/disk.rs` | The host's disk breakdown: the roots it measures (worktrees and declared caches, never the rest of home, never a root on another mount than home), `dust` over them within one budget (`DUST_TIMEOUT`), the order roots are measured in, and the split of cache use into each agent's own dirs; and the disk sweep: `sweep_once` (attribution; a sweep when asked, daily, or short on disk), the job it runs off the scan loop (`run_sweep`, `SweepJob`, `SweepDone`), a repo's own `[sweep] clean` (`run_repo_cleans`), and what it keeps between scans (`Sweeps`). |
+| `src/host/failures.rs` | What stands behind the host's three failure counts: the one function that counts a failed ring, herdr call or write and lists it in `HostStats.recent` (the last 10, one for each kind and subject), and the recovery of an entry. |
 | `src/host/presence.rs` | The host's presence: each herdr pane's agent coming up (`agent_up`, a birth or a resume), listed, back at its shell (and its lead told), adopted, renamed (`RENAME_RETRY`) and going down, with its hand-over; the sessions each agent ran (`sessions.json`); and the inventory, the pane watch, `observe` and the presence loop that feed them. |
 | `src/host/quota.rs` | The host's quota: each program's usage read on the quota tick (`QUOTA_EVERY`; `devin auth status` at most every `DEVIN_STATUS_EVERY`; agy's `/usage` probe, run off the loop, at most every `AGY_PROBE_EVERY`, keeping a killed probe's partial output; each profile's Claude account, `claude_account_sources`) and published when it changed (`Quotas`); and the coordinator's rotation on the same tick (`rotate_once`: the nudge, a dead child's finish, a failure the record never heard). |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
@@ -119,7 +126,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca, tmux or T3 Code), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
 | `src/mux/herdr.rs` | The herdr side of the port: the socket transport, `herdr_call` and the subscribe every multiplexer answers, `NotTaken` and `mux_gone`. |
 | `src/mux/orca.rs` | The Orca side of the port: herdr's RPC vocabulary answered through Orca's CLI. |
-| `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a read-only control mode client, paste buffers, `resize-window`); neither's processes stay the hub's children. |
+| `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a read-only control mode client, paste buffers, `resize-window`), Orca's `src/mux/orca/view.rs` (the screen read once a second). No process they hold stays the hub's child. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |
 | `src/mux/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
@@ -146,7 +153,9 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/stall.rs` | One up agent's folded stall push/escalation ladder (`Classified -> Pushed -> Escalated`) and never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or `Started`), keyed by full agent id and session. |
 | `src/cache.rs` | Legacy agent-named cache dirs under `~/.cache`: spawn-proof attribution, sizing and removal only when no process has one open. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
-| `src/tree.rs` | A worktree's ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
+| `src/sweep/keep.rs` | Why a sweep keeps something, as a value: its class (who hears of it), the reason its dedupe key names, and the text. |
+| `src/tree.rs` | Who owns a worktree (`owners`), and its ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
+| `src/treelock.rs` | The fleet's git lock on a worktree an agent has (#1544): the host scan puts it on and takes off a gone agent's where no removal would, every removal of the fleet's lifts it after its proofs (`lift`, back on if the tree stays). |
 | `src/top.rs` | `top`: this host's process table by owner and kind (agent CLI, MCP server by name, browser, dev server, tests, build, other), resident memory summed; unowned processes last. Read locally, nothing on the wire (#245). |
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
@@ -155,6 +164,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/devin.rs` | Devin's leftovers: the sessions a retire deletes and the old installed versions the sweep removes. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
+| `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). |
 | `src/quota.rs` | Each agent program's usage quota and `hook statusline`. |
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
@@ -168,7 +178,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |
 | `agents/coordinator.md` | The generic coordinator agent `init` installs. Public: no project, host or person names. |
 | `src/dev.rs` | `agent-fleet dev`: per-worktree slots and services from `.agent-fleet/dev.toml`. |
-| `src/kill.rs` | `agent-fleet kill`: the process table and the kill policy. |
+| `src/kill.rs` | `agent-fleet kill`: the process table and the kill policy. `src/kill/hidden.rs`: a scratch host that hides its environment, proven by the database it holds open. |
 | `src/kill/hook.rs` | `hook bash`: reading a shell line, and the refusals of raw kills, agents started outside herdr, herdr writes into another agent's pane and HEAD moves in a repository's own checkout. |
 | `src/kill/limited.rs` | `limited` — the process-group-timeout runner every timed hook and command goes through. |
 | `src/idle_state.rs` | One up agent's idle episode: the ring (quiet / idle / held n), asked-once, unmanaged; its transition table and old wire shape |
@@ -181,6 +191,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
+| `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
@@ -190,7 +201,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
 | `src/ui.rs` | Text views. |
-| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useBoard.ts` polls the hub, `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` a state's dot), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the field for a new task (#1496), `src/inbox.ts` its pure logic, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. The Panes: `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket. |
+| `web/`, `src/board-next.html` | The browser board (#1253), served at `/`: React and Astryx sources, and the one file built from them. `src/address.ts` reads the page's address, `src/useGrowing.ts` draws a long list a screen at a time, `src/useBoard.ts` asks the hub for the board, waiting for news where the hub keeps a request (its first request is sent by `index.html` before the script loads), `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` a state's dot), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/keys.ts` the one table of keys (`src/BoardKeys.tsx` handles them, `src/CommandMenu.tsx` with `src/commands.ts` is Cmd/Ctrl+K, `src/KeyList.tsx` the `?` list, `src/mark.ts` the mark J and K move), `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the prompt for a new task and the tasks sent (#1496), `src/StartNew.tsx` the button on every tab's title line and the window it opens (#1535), `src/inbox.ts` its pure logic, `src/started.ts` the agents under a sent task, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. The Kanban: `src/kanban.ts` which column each card goes in. The Panes: `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket. |
 | `src/tui.rs` | The operator's screen. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
@@ -249,20 +260,28 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 ## CI
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
-checks formatting, runs clippy with warnings as errors, builds and tests; on macOS it runs
+checks formatting and runs clippy with warnings as errors in one job and tests in another, and
+`build` passes only when both did; on macOS it runs
 clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
 forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
-build,
-not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
-the crate. A PR whose diff touches only paths that `scripts/ci-macos-needed.sh` lists (docs,
-`web/` and the built page) skips `build-macos`, which counts as success; a push to `main` always
-runs it. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
-newer push. The `web`
-job builds the page from `web/`, fails if the committed file differs, and runs its tests.
+build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
+the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
+beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
+which also downloads the pinned toolchain meanwhile); a pull request restores it. The macOS check comes after the merge: a PR takes `build-macos` before it only when its diff
+touches what `scripts/ci-macos-needed.sh` lists (code that deletes data, stops processes or updates
+the binary, code only macOS compiles, and that CI itself) or a `.rs` file whose code outside tests
+it finds deleting or signalling, and a push to `main` always runs it.
+While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
+whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
+macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
+time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The web tests
+run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
+the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
+did. One of the three builds the page from `web/` and fails if the committed file differs.
 CI must be green before a PR merges.
 
-On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
-arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
+On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
+by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
-A commit whose run was dropped or not green has no build; a later one holds its changes.
+A commit whose run was dropped or not green has no build, nor has one whose workflow files differ
+from `main`'s by the time it publishes (the job's token may not tag it); a later one holds its changes.

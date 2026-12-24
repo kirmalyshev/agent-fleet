@@ -8,7 +8,8 @@ use std::path::Path;
 
 use chrono::Utc;
 
-use super::{Repo, agent_place, find_spawn, lead_of, pr_of};
+use super::{Repo, find_spawn, lead_of, pr_of};
+use crate::agent_id::agent_place;
 use crate::event::AgentState;
 use crate::fleet_config::Release;
 use crate::handoff::Why;

@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Split};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::{OPT_FLEET, OPT_NAME, Tmux, agent_in, key_name, scrubbed};
-use crate::mux::view::{DETACHED, Fit, Held, Output};
+use crate::mux::view::{DETACHED, Fit, Held, Output, base64};
 
 /// Runs a control client until the hub's pipe closes, then ends it: it can outlive its closed
 /// pipes while output waits in it. A tmux client hands its stdin to the server, which makes it
@@ -462,24 +462,6 @@ fn frame(cols: u16, rows: u16, bytes: &[u8]) -> String {
         "type": "terminal.frame", "width": cols, "height": rows, "bytes": base64(bytes),
     })
     .to_string()
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (0..3).fold(0u32, |n, i| {
-            n << 8 | u32::from(chunk.get(i).copied().unwrap_or(0))
-        });
-        for i in 0..4 {
-            out.push(if i <= chunk.len() {
-                char::from(ABC[(n >> (18 - 6 * i) & 63) as usize])
-            } else {
-                '='
-            });
-        }
-    }
-    out
 }
 
 #[cfg(test)]

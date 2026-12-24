@@ -4,6 +4,7 @@ import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
 import {BOARD} from './fixture.ts';
 import {fakeHub} from './harness.ts';
+import {arrived} from './fakeHub.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes: [seat]} : undefined));
@@ -127,13 +128,17 @@ test('the key row sends what typed keys send, is 44 px high, and leaves the focu
       {type: 'text', text: '\t'},
       ...['up', 'down', 'left', 'right'].map(key => ({type: 'key', key})),
     ];
+    await arrived(pane.said, sent.length);
     assert.deepEqual(pane.said, sent);
     // The keyboard's own say the same, after a Fit too: the reset there takes no mode herdr had sent.
     await page.getByRole('button', {name: 'Fit to this screen'}).tap();
     await shows(page, count => count > 30);
     await page.locator('[data-pane]').tap();
+    // The Fit's own message too, or it lands in the emptied list.
+    await arrived(pane.said, sent.length + 1);
     pane.said.length = 0;
     for (const key of ['Escape', 'Control+c', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) await page.keyboard.press(key);
+    await arrived(pane.said, sent.length);
     assert.deepEqual(pane.said, sent);
     // The input line, the pane's last row, and the keys under it are on the screen.
     assert.ok((await rows(page).last().boundingBox())!.y < 844);
@@ -149,7 +154,7 @@ test('a screen without touch has no key row, and keeps the intro and the hint', 
     await page.getByText('Only panes on the hub’s machine.').waitFor();
     assert.equal(await page.getByText('No mouse.').count(), 0);
     await page.getByRole('button', {name: 'Limits'}).click();
-    await page.getByText('an Orca pane has no terminal yet').waitFor();
+    await page.getByText('an Orca pane is only its screen').waitFor();
     await page.getByText('Fitting also changes').waitFor();
   }));
 
@@ -162,4 +167,14 @@ test('a phone hides the intro and the hint, not a refusal or a lost connection',
     await page.getByText('Not typed: another agent is in the pane.').waitFor();
     pane.send(JSON.stringify({type: 'gone', reason: 'the agent left the pane'}));
     await page.getByText('The agent left the pane. Reconnecting.').waitFor();
+  }));
+
+test('a pane that is only read says so, and offers no history or resize', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    pane.send(JSON.stringify({type: 'reads'}));
+    await page.getByText('Orca: the screen is read about once a second.').waitFor();
+    for (const name of ['History', 'Fit to this screen']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
+    assert.equal(await page.getByText('Fitting also changes').count(), 0);
   }));

@@ -15,7 +15,7 @@ use crate::state::{Agent, State, Usage};
 const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
 
 /// How long an away agent is remembered.
-const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
+pub(crate) const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
 /// Where an agent's latest incarnation is in its life, judged against its latest spawn:
 /// derived here and only here; callers match on it instead of re-deriving (#502, #534).

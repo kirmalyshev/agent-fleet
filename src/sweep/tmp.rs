@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::scratchpad::{Found, KEEP, lends, prove, remove_trees, walk};
-use super::{Phrase, PrHead, Prober, Report};
+use super::{Keep, Phrase, PrHead, Prober, Report};
 
 const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
 
@@ -16,6 +16,15 @@ const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
 pub fn tmp_roots() -> Vec<PathBuf> {
     if cfg!(test) {
         // A test's host sweep never reads, much less removes from, the real `/tmp`.
+        return Vec::new();
+    }
+    roots_unless_moved(std::env::var_os("AGENT_FLEET_SCRATCH_ROOT"))
+}
+
+/// None for a host whose scratch root is moved (`transcripts::scratch_root`): a throwaway host
+/// sweeps no real `/tmp` either.
+fn roots_unless_moved(scratch: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    if scratch.is_some_and(|r| !r.is_empty()) {
         return Vec::new();
     }
     let mut out: Vec<PathBuf> = roots_in(cfg!(target_os = "macos"), &std::env::temp_dir())
@@ -159,7 +168,7 @@ pub async fn sweep_tmp(
         };
         let bytes = super::measured_size(&path).await;
         if let Some(why) = why {
-            rep.kept.push((path.display().to_string(), bytes, why));
+            rep.keep(path.display().to_string(), bytes, why);
             continue;
         }
         match remove(&path, is_dir, uid, probe, pr_head).await {
@@ -168,7 +177,7 @@ pub async fn sweep_tmp(
                 rep.removed
                     .push(format!("{} ({:.1} GB)", path.display(), bytes as f64 / 1e9));
             }
-            Err(why) => rep.kept.push((path.display().to_string(), bytes, why)),
+            Err(why) => rep.keep(path.display().to_string(), bytes, why),
         }
     }
 }
@@ -187,23 +196,23 @@ async fn judge(
     clones: &[PathBuf],
     probe: Prober,
     pr_head: PrHead,
-) -> Option<String> {
+) -> Option<Keep> {
     if is_dir && !matches!(path.join(KEEP).try_exists(), Ok(false)) {
-        return Some(Phrase::KeptByName.to_string());
+        return Some(Keep::quiet(Phrase::KeptByName.text()));
     }
     if !old(found) {
-        return Some("written in the last 4 days".into());
+        return Some(Keep::plain("written in the last 4 days"));
     }
     if !agent_work(path, found) {
-        return Some("nothing marks it as an agent's work".into());
+        return Some(Keep::plain("nothing marks it as an agent's work"));
     }
     match probe(path).await {
-        Err(e) => return Some(format!("unproven: {e}")),
-        Ok(p) if !p.holders.is_empty() => return Some("in use".into()),
+        Err(e) => return Some(Keep::unproven(e)),
+        Ok(p) if !p.holders.is_empty() => return Some(Keep::plain("in use")),
         Ok(_) => {}
     }
-    if is_dir && lends(path, clones) {
-        return Some("another clone borrows its objects".into());
+    if is_dir && let Some(why) = lends(path, clones) {
+        return Some(why);
     }
     prove(path, found, pr_head).await.err().map(|(_, why)| why)
 }
@@ -215,21 +224,21 @@ async fn remove(
     uid: u32,
     probe: Prober,
     pr_head: PrHead,
-) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("remove failed: {e}");
+) -> Result<(), Keep> {
+    let failed = |e: std::io::Error| Keep::plain(format!("remove failed: {e}"));
     if !is_dir {
         // The same guards a folder has: a name lsof can show, and both proofs read again.
         if !crate::cache::plain_path(path) {
-            return Err("unproven: not plain ASCII".into());
+            return Err(Keep::unproven("not plain ASCII"));
         }
-        if !probe(path).await?.holders.is_empty() {
-            return Err("in use".into());
+        if !probe(path).await.map_err(Keep::plain)?.holders.is_empty() {
+            return Err(Keep::plain("in use"));
         }
         let meta = std::fs::symlink_metadata(path).map_err(failed)?;
         let mut again = Found::new(uid);
         again.newest = meta.modified().ok();
         if !meta.is_file() || meta.uid() != uid || !old(&again) {
-            return Err("changed since the proof".into());
+            return Err(Keep::plain("changed since the proof"));
         }
         return std::fs::remove_file(path).map_err(failed);
     }
@@ -239,7 +248,7 @@ async fn remove(
         || !old(&again)
         || prove(path, &again, pr_head).await.is_err()
     {
-        return Err("changed since the proof".into());
+        return Err(Keep::plain("changed since the proof"));
     }
     // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
     remove_trees(&again.trees, pr_head, &mut Report::default())
@@ -250,8 +259,8 @@ async fn remove(
     }
     match crate::cache::remove_unused_with(path, probe).await {
         Ok(Some(_)) => Ok(()),
-        Ok(None) => Err("in use".into()),
-        Err(e) => Err(format!("unproven: {e}")),
+        Ok(None) => Err(Keep::plain("in use")),
+        Err(e) => Err(Keep::unproven(e)),
     }
 }
 
@@ -259,6 +268,15 @@ async fn remove(
 mod tests {
     use super::*;
     use crate::scan::Probe;
+
+    #[test]
+    fn a_host_with_a_moved_scratch_root_sweeps_no_real_tmp() {
+        // Names the roots only: nothing in them is read.
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        assert!(roots_unless_moved(Some("/elsewhere".into())).is_empty());
+        assert!(roots_unless_moved(None).contains(&tmp));
+        assert!(roots_unless_moved(Some("".into())).contains(&tmp));
+    }
 
     fn sh(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
@@ -328,6 +346,23 @@ mod tests {
         let roots = [root.to_path_buf()];
         sweep_tmp(&roots, uid, protected, &[], probe, no_pr, &mut rep).await;
         rep
+    }
+
+    #[tokio::test]
+    async fn a_clone_another_clones_submodule_borrows_from_stays() {
+        let (_tmp, root, uid) = root();
+        let remotes = tempfile::tempdir().unwrap();
+        let (lender, borrower) = (root.join("a"), root.join("b"));
+        crate::sweep::scratchpad::tests::borrowing_submodule(remotes.path(), &lender, &borrower);
+        age(&root);
+        let rep = run(&root, uid, &[], idle()).await;
+        assert!(lender.exists(), "{rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|k| k.2 == "another clone borrows its objects"),
+            "{rep:?}"
+        );
     }
 
     #[tokio::test]

@@ -99,7 +99,7 @@ pub fn title_slug(title: &str, max: usize) -> String {
 }
 
 /// `owner/repo` from a git remote URL, or `None` when it isn't a GitHub remote.
-fn slug_from_url(url: &str) -> Option<String> {
+pub(crate) fn slug_from_url(url: &str) -> Option<String> {
     let rest = url.trim().strip_suffix(".git").unwrap_or(url.trim());
     let rest = rest
         .strip_prefix("git@github.com:")

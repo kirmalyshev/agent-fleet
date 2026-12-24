@@ -8,17 +8,18 @@ import {Grid} from '@astryxdesign/core/Grid';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {Search} from 'lucide-react';
 import {folded} from '../answers.ts';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbox.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
+import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth} from './Inbox.tsx';
+import {Filter} from '../Filter.tsx';
+import {TitleStart} from '../StartNew.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const since = (at: string) => age(Date.now() - Date.parse(at));
@@ -61,7 +62,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
   if (spawn) {
     const tries = spawn.phase?.tries || spawn.phase?.attempt || 0;
     return (
-      <Card padding={3}>
+      <Card padding={3} data-row="">
         <VStack gap={1}>
           <Head name={spawn.request.target} at={card.since} />
           <Small>{[spawn.request.host, `asked by ${who}`, tries > 1 && `try ${tries}`].filter(Boolean).join(' · ')}</Small>
@@ -76,7 +77,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
   const where = task ? (who ? (agent?.host ?? 'gone') : null) : agent?.host;
   const outcome = card.col === 'done' && task ? taskState(task) : undefined;
   return (
-    <Card padding={3}>
+    <Card padding={3} data-row="">
       <VStack gap={1}>
         <Head name={name} url={task?.url} at={card.since} />
         {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
@@ -119,7 +120,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
   const pictures = board.images?.[id]?.length ?? 0;
   return (
     <ManyRepos value={many}>
-      <Card padding={3}>
+      <Card padding={3} data-row="">
         <Collapsible isOpen={isOpen} onOpenChange={open => setOpen(`ask:${id}`, open)} trigger={
           // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
           <VStack gap={1} style={{contain: 'inline-size'}}>
@@ -177,6 +178,7 @@ function Group({id, label, cards, isOpenAtFirst, yours, card}: {id: string; labe
   const {open} = useKept();
   const isOpen = open[id] ?? isOpenAtFirst;
   const shown = open[`all:${id}`] ? cards : cards.slice(0, COLUMN_CAP);
+  const drawn = useGrowing(shown.length, 6);
   return (
     <Card variant="muted" padding={3}>
       <Collapsible chevronPosition="start" isOpen={isOpen} onOpenChange={next => setOpen(id, next)} trigger={
@@ -187,7 +189,7 @@ function Group({id, label, cards, isOpenAtFirst, yours, card}: {id: string; labe
       }>
         {isOpen && (
           <VStack gap={2} paddingBlockStart={3}>
-            {shown.map(card)}
+            {shown.slice(0, drawn).map(card)}
             {!cards.length && <Small>–</Small>}
             {cards.length > shown.length && <Button label={`show all ${cards.length}`} variant="ghost" onClick={() => setOpen(`all:${id}`, true)} />}
           </VStack>
@@ -220,8 +222,8 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
   const idle = column(cards, 'idle');
   return (
     <VStack gap={6}>
-      <HStack gap={3} vAlign="center" wrap="wrap">
-        <StackItem size="fill">
+      <HStack gap={3} vAlign="start" wrap="wrap">
+        <StackItem size="fill" style={{flexBasis: 0, minWidth: 180}}>
           <VStack gap={1}>
             <Heading level={1}>Kanban</Heading>
             <Text color="secondary">
@@ -229,7 +231,8 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
             </Text>
           </VStack>
         </StackItem>
-        <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={filter} onChange={setFilter} />
+        <Filter value={filter} onChange={setFilter} />
+        <TitleStart />
       </HStack>
       {!cards.length ? (
         filter.trim() ? (
