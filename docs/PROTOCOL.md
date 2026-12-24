@@ -2608,7 +2608,8 @@ text match, not a full defence: a glob or a built-up name gets past it. The spaw
 inspect --json`, run with the agent's environment, shows no permission rule, the folder trusted
 and that hook on. It never works in place. Its signed-out screen is a blocking screen. The
 folder stays in Grok's `trusted_folders.toml`. Grok's sandbox leaves an empty locked file and
-folder in `GROK_HOME` for each process (`sandbox-blocked[-dir].<pid>`); the host removes those of
+folder in `GROK_HOME` for each run (`sandbox-blocked[-dir].<pid>`, the pid of the `bwrap` that
+wraps Grok, in the host's pid namespace); the host removes those of
 ended processes when it removes an agent's scratch and before a grok spawn.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see

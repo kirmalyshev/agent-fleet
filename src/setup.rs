@@ -74,20 +74,33 @@ pub(crate) async fn grok_build(path: &std::ffi::OsStr) -> Result<PathBuf> {
     Ok(program)
 }
 
-/// `path`'s `grok` and its `--version` line, for a command a person runs and waits for. The
-/// line is `None` for another program of that name.
+/// [`ask_version`] for a command a person runs and waits for, within `limit`. `None`: no answer.
+fn version_line_now(program: &Path, limit: std::time::Duration) -> Option<String> {
+    let out = crate::kill::limited_sync(version_of(program), limit).ok()?;
+    grok_line(&out.stdout)
+}
+
+const VERSION_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `path`'s `grok` and its `--version` line. The line is `None` for another program of that
+/// name, and for one that does not answer.
 pub(crate) fn grok_here(path: &std::ffi::OsStr) -> Option<(PathBuf, Option<String>)> {
+    grok_here_within(path, VERSION_LIMIT)
+}
+
+fn grok_here_within(
+    path: &std::ffi::OsStr,
+    limit: std::time::Duration,
+) -> Option<(PathBuf, Option<String>)> {
     let program = on(path, crate::kill::GROK)?;
-    let out = version_of(&program).output().ok()?;
-    let line = grok_line(&out.stdout);
+    let line = version_line_now(&program, limit);
     Some((program, line))
 }
 
 /// [`cursor_is_grok`] for a command a person runs and waits for.
 pub(crate) fn cursor_is_grok_now(path: &std::ffi::OsStr) -> Option<String> {
     let program = on(path, crate::kill::CURSOR)?;
-    let out = version_of(&program).output().ok()?;
-    grok_line(&out.stdout).map(|v| refuse_grok(&program, &v))
+    version_line_now(&program, VERSION_LIMIT).map(|v| refuse_grok(&program, &v))
 }
 
 fn refuse_grok(program: &Path, version: &str) -> String {
@@ -124,7 +137,7 @@ fn kinds_in(path: &std::ffi::OsStr) -> Vec<&'static str> {
     let not_build = grok_here(path).filter(|(_, line)| line.is_none());
     if let Some((program, _)) = &not_build {
         eprintln!(
-            "agent-fleet: no grok profile: {} is not Grok Build",
+            "agent-fleet: no grok profile: {} does not answer as Grok Build",
             program.display()
         );
     }
@@ -2244,5 +2257,16 @@ digest_sec = 0
             // The host's `[repos]` does not depend on this setting.
             registered(dir.path()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_grok_that_never_answers_is_not_waited_for() {
+        let t = tempfile::tempdir().unwrap();
+        crate::write_script(&t.path().join("grok"), "#!/bin/sh\nsleep 60\n");
+        let path = std::env::join_paths([t.path(), Path::new("/usr/bin"), Path::new("/bin")]);
+        let started = std::time::Instant::now();
+        let got = grok_here_within(&path.unwrap(), std::time::Duration::from_millis(200));
+        assert!(matches!(got, Some((_, None))), "{got:?}");
+        assert!(started.elapsed().as_secs() < 30);
     }
 }

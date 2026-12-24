@@ -491,8 +491,10 @@ pub fn alive(pid: u32) -> bool {
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
-/// What Grok Build's sandbox leaves in its own folder for every process it wraps, named by that
-/// process's id: an empty locked file and an empty locked folder. Those of ended processes go.
+/// What Grok Build's sandbox leaves in its own folder for every run: an empty locked file and an
+/// empty locked folder, named by the host pid of the `bwrap` around that Grok. Those of ended
+/// processes go. Even a run that still had them mounted would keep its denials
+/// (`scripts/grok-live-proof.sh`).
 /// Only an empty one can: a file with bytes is kept, and a folder is removed with `rmdir`.
 pub fn remove_sandbox_leftovers(grok_home: &Path) {
     let Ok(entries) = std::fs::read_dir(grok_home) else {
