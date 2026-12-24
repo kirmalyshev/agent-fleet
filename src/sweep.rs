@@ -2181,27 +2181,52 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
     Ok(head)
 }
 
-/// The clones among `clones` that another of them borrows objects from (`objects/info/alternates`):
-/// deleting one would corrupt the borrower.
-fn lent(clones: &[PathBuf]) -> BTreeSet<PathBuf> {
+/// The object stores the clone at `dir` borrows from: the alternates of its own objects and of
+/// every git dir under its `modules/`, since a submodule borrows on its own. `Err` when that
+/// cannot be read: what it borrows is unknown.
+fn borrowed(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let git = dir.join(".git");
+    let unproven = |p: &Path, e: std::io::Error| format!("unproven: {}: {e}", p.display());
+    let modules = git.join("modules");
+    let mut gitdirs = match modules.try_exists() {
+        Ok(true) => module_gitdirs(&modules)?,
+        Ok(false) => Vec::new(),
+        Err(e) => return Err(unproven(&modules, e)),
+    };
+    gitdirs.push(git);
+    let mut out = Vec::new();
+    for gitdir in gitdirs {
+        let objects = gitdir.join("objects");
+        let list = objects.join("info/alternates");
+        let text = match std::fs::read_to_string(&list) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unproven(&list, e)),
+        };
+        out.extend(
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| std::fs::canonicalize(objects.join(l.trim())).ok()),
+        );
+    }
+    Ok(out)
+}
+
+/// The clones among `clones` that another of them borrows objects from (`borrowed`): deleting
+/// one would corrupt the borrower. `Err` when one of them cannot say what it borrows.
+fn lent(clones: &[PathBuf]) -> Result<BTreeSet<PathBuf>, String> {
     let mut out = BTreeSet::new();
     for c in clones {
-        let objects = c.join(".git/objects");
-        let Ok(t) = std::fs::read_to_string(objects.join("info/alternates")) else {
-            continue;
-        };
-        for l in t.lines().filter(|l| !l.starts_with('#')) {
-            if let Ok(a) = std::fs::canonicalize(objects.join(l.trim())) {
-                out.extend(
-                    clones
-                        .iter()
-                        .filter(|o| a.starts_with(o.join(".git")))
-                        .cloned(),
-                );
-            }
+        for a in borrowed(c)? {
+            out.extend(
+                clones
+                    .iter()
+                    .filter(|o| a.starts_with(o.join(".git")))
+                    .cloned(),
+            );
         }
     }
-    out
+    Ok(out)
 }
 
 /// The newest mtime of a clone's root and its `.git`'s HEAD, index and reflog.
@@ -2240,12 +2265,14 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
     let lent = lent(&clones);
     for c in clones.into_iter().filter(|c| !kept_by_name(c)) {
         let path = c.display().to_string();
-        if lent.contains(&c) {
-            rep.kept.push((
-                path,
-                measured_size(&c).await,
-                "another clone borrows its objects".into(),
-            ));
+        let why = match &lent {
+            Ok(l) => l
+                .contains(&c)
+                .then(|| "another clone borrows its objects".to_string()),
+            Err(why) => Some(why.clone()),
+        };
+        if let Some(why) = why {
+            rep.kept.push((path, measured_size(&c).await, why));
             continue;
         }
         let Some(touched) = clone_touch(&c) else {

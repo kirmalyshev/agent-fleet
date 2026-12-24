@@ -101,16 +101,19 @@ fn submodule_of_walked(dir: &Path, top: &Path) -> bool {
         .any(|a| gitdir.starts_with(a.join(".git/modules")))
 }
 
-/// Whether a clone among `others` outside `pad` borrows objects from inside it.
-pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> bool {
-    others.iter().filter(|c| !c.starts_with(pad)).any(|c| {
-        let objects = c.join(".git/objects");
-        std::fs::read_to_string(objects.join("info/alternates")).is_ok_and(|t| {
-            t.lines().filter(|l| !l.starts_with('#')).any(|l| {
-                std::fs::canonicalize(objects.join(l.trim())).is_ok_and(|a| a.starts_with(pad))
-            })
+/// Why a clone among `others` outside `pad` keeps it: it borrows objects from inside it, or
+/// what it borrows cannot be read.
+pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> Option<String> {
+    others
+        .iter()
+        .filter(|c| !c.starts_with(pad))
+        .find_map(|c| match super::borrowed(c) {
+            Ok(from) => from
+                .iter()
+                .any(|a| a.starts_with(pad))
+                .then(|| "another clone borrows its objects".to_string()),
+            Err(why) => Some(why),
         })
-    })
 }
 
 /// Every repository of `found` proven to hold no unique work, or the first one that is not.
@@ -279,8 +282,8 @@ pub async fn sweep_scratchpads(
             }
             Ok(_) => {}
         }
-        if lends(&pad, &clones) {
-            keep(rep, &pad, "another clone borrows its objects".into());
+        if let Some(why) = lends(&pad, &clones) {
+            keep(rep, &pad, why);
             continue;
         }
         if let Err((at, why)) = prove(&pad, &found, pr_head).await {
@@ -326,7 +329,7 @@ pub async fn sweep_scratchpads(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::scan::Probe;
 
@@ -702,6 +705,84 @@ mod tests {
         let into = ["clone", "-q", "--recurse-submodules", &from, "super"];
         sh(&r.pad, &[&["-c", allow][..], &into].concat());
         clone
+    }
+
+    /// `borrower`, a clone whose submodule borrows from the submodule of the clone `lender`,
+    /// and whose own objects borrow nothing.
+    pub(in crate::sweep) fn borrowing_submodule(remotes: &Path, lender: &Path, borrower: &Path) {
+        let (lib, app) = (remotes.join("lib"), remotes.join("app"));
+        clone_at(&lib);
+        clone_at(&app);
+        let allow = "protocol.file.allow=always";
+        let add = ["submodule", "add", "-q", lib.to_str().unwrap(), "s"];
+        sh(&app, &[&["-c", allow][..], &add].concat());
+        sh(&app, &["commit", "-qm", "sub"]);
+        for (at, reference) in [
+            (lender, None),
+            (borrower, Some(lender.join(".git/modules/s"))),
+        ] {
+            let clone = ["clone", "-q", app.to_str().unwrap(), at.to_str().unwrap()];
+            sh(remotes, &clone);
+            let mut update = vec!["-c", allow, "submodule", "update", "-q", "--init"];
+            let reference = reference.map(|r| r.to_str().unwrap().to_string());
+            if let Some(r) = &reference {
+                update.extend(["--reference", r]);
+            }
+            sh(at, &update);
+        }
+        assert!(!borrower.join(".git/objects/info/alternates").exists());
+    }
+
+    #[tokio::test]
+    async fn a_clone_another_clones_submodule_borrows_from_stays() {
+        // Both sweeps, the borrower inside the lender's root and outside its pad.
+        let r = rig();
+        let lender = r.pad.join("a");
+        let b = r.root.join("s/111122223333/scratchpad/b");
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        borrowing_submodule(r.root.parent().unwrap(), &lender, &b);
+        age(&r.pad);
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(lender.exists(), "{rep:?}");
+        let why = |rep: &Report| {
+            let lender = lender.display().to_string();
+            rep.kept
+                .iter()
+                .any(|k| lender.starts_with(&k.0) && k.2 == "another clone borrows its objects")
+        };
+        assert!(why(&rep), "{rep:?}");
+
+        let r = rig();
+        let lender = r.pad.join("a");
+        let other = r.root.join("s/111122223333/scratchpad");
+        std::fs::create_dir_all(&other).unwrap();
+        borrowing_submodule(r.root.parent().unwrap(), &lender, &other.join("b"));
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert!(lender.exists(), "{rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|k| k.2 == "another clone borrows its objects"),
+            "{rep:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clone_stays_while_what_another_borrows_cannot_be_read() {
+        let r = rig();
+        let a = r.pad.join("a");
+        let b = r.root.join("s/111122223333/scratchpad/b");
+        clone_at(&a);
+        clone_at(&b);
+        std::fs::create_dir_all(b.join(".git/modules")).unwrap();
+        std::fs::write(b.join(".git/modules/stray"), "x").unwrap();
+        age(&r.pad);
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(a.exists(), "{rep:?}");
+        assert!(rep.kept[0].2.starts_with("unproven"), "{rep:?}");
     }
 
     #[tokio::test]
