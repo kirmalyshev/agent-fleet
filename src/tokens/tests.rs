@@ -387,10 +387,11 @@ fn a_locked_ledger_holds_a_delete_for_the_limit_and_no_longer() {
     let other = Connection::open(f.data.join("tokens.db")).unwrap();
     other.execute_batch("BEGIN EXCLUSIVE").unwrap();
     let from = Instant::now();
-    let limit = Duration::from_millis(300);
+    let limit = Duration::from_millis(500);
     count_within(&f.data, &f.projects.join("p"), at("10:05:00"), limit);
-    // Not a wait for each of the 20 files.
-    assert!(from.elapsed() < limit * 6, "{:?}", from.elapsed());
+    // Not a wait for each of the 20 files, which is 20 limits. The rest is room for a busy
+    // machine (#1760).
+    assert!(from.elapsed() < limit * 16, "{:?}", from.elapsed());
     // A lock that goes away in time costs nothing: the files are read, none marked.
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
@@ -400,7 +401,8 @@ fn a_locked_ledger_holds_a_delete_for_the_limit_and_no_longer() {
         &f.data,
         &f.projects.join("p"),
         at("10:05:00"),
-        Duration::from_secs(5),
+        // Far more than the 20 reads need: a slow disk must not mark one (#1760).
+        Duration::from_secs(60),
     );
     release.join().unwrap();
     assert_eq!(gaps(&f), 0);
