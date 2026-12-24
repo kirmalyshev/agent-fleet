@@ -9,9 +9,14 @@
 set -eu
 calls='remove_dir|remove_file|libc::kill|killpg|\.kill\(\)|start_kill|"worktree", "remove"'
 
-# The lines of $1 outside its test module and its comment lines.
+# The lines of $1 outside its test modules and its comment lines. A test module is one line
+# (`mod x;`) or ends at the `}` in column 0.
 product() {
-  awk 'held { if ($0 ~ /^(pub\(crate\) )?mod /) exit; print held; held = "" }
+  awk 'inside { if (/^}/) inside = 0; next }
+       held != "" {
+         if (/^(pub\(crate\) )?mod /) { held = ""; inside = /\{$/; next }
+         print held; held = ""
+       }
        /#\[cfg\(test\)\]$/ { held = $0; next }
        !/^[[:space:]]*\/\// { print }' "$1"
 }
@@ -39,7 +44,16 @@ while IFS= read -r path || [ -n "$path" ]; do
       fi
       case $path in
         tests/* | */tests/* | */tests.rs) ;;
-        *) if [ -f "$path" ] && product "$path" | grep -qE "$calls"; then needed=true; fi ;;
+        *)
+          # A file that cannot be read proves nothing.
+          if [ -f "$path" ]; then
+            if ! code=$(product "$path"); then
+              needed=true
+            elif printf '%s\n' "$code" | grep -qE "$calls"; then
+              needed=true
+            fi
+          fi
+          ;;
       esac
       ;;
   esac

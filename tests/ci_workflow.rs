@@ -303,32 +303,33 @@ fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
     assert_eq!(macos_needed(&[]), "true", "an empty diff proves nothing");
 }
 
-/// The lines of `text` that delete or signal, outside its test module.
+/// The lines of `text` that delete or signal, outside its test modules.
 fn deletes_or_signals(text: &str) -> usize {
-    let tests = text
-        .match_indices("#[cfg(test)]\n")
-        .find(|(i, m)| {
-            let next = &text[i + m.len()..];
-            next.starts_with("mod ") || next.starts_with("pub(crate) mod ")
-        })
-        .map_or(text.len(), |(i, _)| i);
-    text[..tests]
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .filter(|l| {
-            [
-                "remove_dir",
-                "remove_file",
-                "libc::kill",
-                "killpg",
-                ".kill()",
-                "start_kill",
-                "\"worktree\", \"remove\"",
-            ]
-            .iter()
-            .any(|call| l.contains(call))
-        })
-        .count()
+    let mut lines = text.lines().peekable();
+    let mut found = 0;
+    while let Some(line) = lines.next() {
+        let module = |l: &&str| l.starts_with("mod ") || l.starts_with("pub(crate) mod ");
+        if line.ends_with("#[cfg(test)]") && lines.peek().is_some_and(module) {
+            // `mod x;` is that line; `mod x {` ends at the `}` in column 0.
+            if lines.next().is_some_and(|m| m.ends_with('{')) {
+                lines.by_ref().find(|l| l.starts_with('}'));
+            }
+            continue;
+        }
+        let calls = [
+            "remove_dir",
+            "remove_file",
+            "libc::kill",
+            "killpg",
+            ".kill()",
+            "start_kill",
+            "\"worktree\", \"remove\"",
+        ];
+        if !line.trim_start().starts_with("//") && calls.iter().any(|c| line.contains(c)) {
+            found += 1;
+        }
+    }
+    found
 }
 
 /// Every file with code outside tests: a `tests.rs` or a `tests` folder is a test module.
@@ -396,6 +397,19 @@ fn a_changed_file_is_read_for_a_delete_or_a_signal() {
         ),
         "false"
     );
+    // What follows a test module is product code again, whichever way the module is written.
+    for module in ["mod tests;\n", "mod tests {\n    fn f() {}\n}\n"] {
+        let text = format!("#[cfg(test)]\n{module}fn f() {{\n    child.kill();\n}}\n");
+        assert_eq!(needed(&text), "true", "{module}");
+        assert_eq!(deletes_or_signals(&text), 1, "{module}");
+    }
+    // A file that cannot be read proves nothing. (Root reads it anyway.)
+    use std::os::unix::fs::PermissionsExt;
+    let new = dir.path().join("src/new.rs");
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o0)).unwrap();
+    if std::fs::read(&new).is_err() {
+        assert_eq!(macos_needed_in(dir.path(), &["src/new.rs"]), "true");
+    }
 }
 
 /// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).
