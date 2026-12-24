@@ -151,6 +151,10 @@ pub(crate) enum Cmd {
     Ps,
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
+    /// How many more agents each host has room for, heavy and light, from its last health
+    /// report and what its agents held in the last day; the line names what gave none. It
+    /// changes nothing.
+    Room,
     /// Every host that is up pulls `main` in the clone its binary was built from, rebuilds and
     /// restarts when the pulled commits change the binary, and prints the commit each one then
     /// runs. A dirty clone or one not on `main` refuses. A host with a merge under way is
