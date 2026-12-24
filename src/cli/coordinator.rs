@@ -1055,7 +1055,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         .with_context(|| format!("open {}", log_path.display()))?;
     // Its own process group: the old session's exit must not take the swap with it.
     use std::os::unix::process::CommandExt;
-    let child = std::process::Command::new(std::env::current_exe()?)
+    let child = std::process::Command::new(crate::cmdline::this_exe()?)
         .args(["--instance", &ctx.cli.instance, "coordinator", "rotate"])
         .args(["--finish", &pane])
         .stdin(std::process::Stdio::null())

@@ -441,6 +441,15 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 
 ## Run the hub and host as services
 
+**A Homebrew install** (#1834) has no clone and builds nothing: `brew upgrade agent-fleet` is its
+update. It changes no file of Homebrew's, `self-update` answers with that command, and `doctor`
+names a Homebrew host whose build differs from the others'. After the upgrade a running hub and
+host go on to the new version by themselves, in the same process; a sealed host exits for its
+supervisor instead. Only a higher version (or the same commit) is followed: after a downgrade,
+restart them by hand. In a service file name `$(brew --prefix)/opt/agent-fleet/bin/agent-fleet`,
+never a `Cellar` path. Run one release on every machine: a host older than the hub skips the
+events it cannot read, and a hub older than a host refuses them; the host's log says which.
+
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.

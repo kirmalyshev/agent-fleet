@@ -1,7 +1,7 @@
 //! Command lines: one word quoted for a shell, a line or an output cut for a notice, the path
 //! of this program to start it again and the commit it was built from. Uses no other module, so every module may use it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -24,8 +24,39 @@ pub(crate) fn short_cmd(c: &str) -> String {
 }
 
 /// The running binary's path. Linux names a binary replaced under it `<path> (deleted)`.
-pub(crate) fn this_exe() -> Result<PathBuf> {
+pub(crate) fn running_exe() -> Result<PathBuf> {
     Ok(not_deleted(std::env::current_exe()?))
+}
+
+/// The path that starts this program, to run now or to write into a file: the running binary's,
+/// but for a Homebrew install the one that stays across upgrades. `brew upgrade` removes the
+/// versioned folder a process runs from.
+pub(crate) fn this_exe() -> Result<PathBuf> {
+    let exe = running_exe()?;
+    Ok(homebrew_opt(&exe).unwrap_or(exe))
+}
+
+/// What a Homebrew install says in place of updating itself (#1834).
+pub(crate) const HOMEBREW_UPDATE: &str = "installed with Homebrew: `brew upgrade agent-fleet`";
+
+/// The stable path of this program, when Homebrew installed it.
+pub(crate) fn homebrew() -> Option<PathBuf> {
+    homebrew_opt(&running_exe().ok()?)
+}
+
+/// `<prefix>/opt/agent-fleet/bin/<file>` for a binary at, or linked to,
+/// `<prefix>/Cellar/agent-fleet/<version>/bin/<file>`; `None` for every other.
+pub(crate) fn homebrew_opt(exe: &Path) -> Option<PathBuf> {
+    // macOS names the link that was run, Linux what it points at. Gone already: as named.
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let bin = real.parent()?;
+    let formula = bin.parent()?.parent()?;
+    let cellar = formula.parent()?;
+    let named = |p: &Path, n: &str| p.file_name().is_some_and(|f| f == n);
+    (named(bin, "bin") && named(formula, "agent-fleet") && named(cellar, "Cellar")).then(|| {
+        let opt = cellar.with_file_name("opt").join("agent-fleet/bin");
+        opt.join(real.file_name().unwrap_or_default())
+    })
 }
 
 pub(crate) fn not_deleted(exe: PathBuf) -> PathBuf {
@@ -64,3 +95,39 @@ pub(crate) fn has_word(text: &str, word: &str) -> bool {
 
 /// The commit this binary was built from (`build.rs`); `None` outside a git checkout.
 pub const COMMIT: Option<&str> = option_env!("AGENT_FLEET_COMMIT");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_homebrew_binary_is_started_by_the_path_that_stays_across_upgrades() {
+        let t = tempfile::tempdir().unwrap();
+        let prefix = t.path().canonicalize().unwrap();
+        let cellar = prefix.join("Cellar/agent-fleet/0.2.0/bin");
+        std::fs::create_dir_all(&cellar).unwrap();
+        std::fs::write(cellar.join("agent-fleet"), "x").unwrap();
+        let link = prefix.join("agent-fleet");
+        std::os::unix::fs::symlink(cellar.join("agent-fleet"), &link).unwrap();
+        let stable = prefix.join("opt/agent-fleet/bin/agent-fleet");
+        for exe in [cellar.join("agent-fleet"), link] {
+            assert_eq!(
+                homebrew_opt(&exe),
+                Some(stable.clone()),
+                "{}",
+                exe.display()
+            );
+        }
+        // Removed by `brew cleanup` while it runs: told from the path alone.
+        std::fs::remove_dir_all(prefix.join("Cellar")).unwrap();
+        assert_eq!(homebrew_opt(&cellar.join("agent-fleet")), Some(stable));
+        for other in [
+            "/h/.cargo/bin/agent-fleet",
+            "/p/Cellar/other/1.0.0/bin/agent-fleet",
+            "/p/agent-fleet/1.0.0/bin/agent-fleet",
+            "agent-fleet",
+        ] {
+            assert_eq!(homebrew_opt(Path::new(other)), None, "{other}");
+        }
+    }
+}
