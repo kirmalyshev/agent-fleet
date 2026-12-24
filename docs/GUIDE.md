@@ -964,6 +964,11 @@ the label, the recommended one highlighted), and any pictures the asker attached
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
+Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
+--why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
+without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
+and a host's own escalation has none. It changes nothing in who decides what. When the answer came
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.

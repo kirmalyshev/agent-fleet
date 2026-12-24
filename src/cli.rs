@@ -351,6 +351,13 @@ pub(crate) enum Cmd {
         task: Option<String>,
         /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
+        /// The rule by which this is the operator's decision, e.g. "merge approval"; the card
+        /// shows it and the record groups on it. Required to raise an ask.
+        #[arg(long)]
+        rule: Option<String>,
+        /// One sentence: why the rule applies here. Required to raise an ask.
+        #[arg(long)]
+        why: Option<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
         /// question. "label — one-line detail" puts the detail under the label on the card,
@@ -1015,6 +1022,10 @@ pub(crate) enum AskCmd {
         /// Why the ask no longer needs an answer.
         #[arg(long)]
         reason: String,
+        /// What the operator answered in chat, when that is why. It is kept in the record and
+        /// decides nothing by itself.
+        #[arg(long)]
+        answer: Option<String>,
     },
 }
 
@@ -1399,7 +1410,7 @@ mod tests {
         .cmd
         {
             Cmd::Ask {
-                cmd: Some(AskCmd::Withdraw { ask, reason }),
+                cmd: Some(AskCmd::Withdraw { ask, reason, .. }),
                 ..
             } => {
                 assert_eq!(ask, "task:p/1");
