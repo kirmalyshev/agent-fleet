@@ -1,6 +1,7 @@
 # Start with the fleet
 
-You use one AI coding program, or several. Here that program sets up agent-fleet for you.
+You use one AI coding program, or several. Here that program sets up agent-fleet for you. Does a
+fleet already run? Read [Use a fleet that already runs](USE.md).
 
 ## 1. Copy this
 
