@@ -8,7 +8,6 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::event::Level;
-use crate::spawn::slug_of;
 
 /// `brief` is required; `session` defaults to the caller's herdr session, `base` to `origin/main`.
 #[derive(Debug, Clone, Deserialize)]
@@ -1046,6 +1045,34 @@ pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option
         .map(String::as_str)
 }
 
+/// `owner/repo` from a git remote URL, or `None` when it isn't a GitHub remote.
+pub(crate) fn slug_from_url(url: &str) -> Option<String> {
+    let rest = url.trim().strip_suffix(".git").unwrap_or(url.trim());
+    let rest = rest
+        .strip_prefix("git@github.com:")
+        .or_else(|| rest.strip_prefix("https://github.com/"))
+        .or_else(|| rest.strip_prefix("http://github.com/"))
+        .or_else(|| rest.strip_prefix("ssh://git@github.com/"))?;
+    let mut parts = rest.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// The `owner/repo` slug of a checkout's `origin` remote, for `--repo <dir>` without `slug=`.
+pub fn slug_of(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| slug_from_url(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1597,5 +1624,19 @@ profile = "devin"
         let keep = cfg(&format!("{base}release = \"keep\"\n")).unwrap();
         assert_eq!(keep.review.release, Release::Keep);
         assert!(cfg(&format!("{base}release = \"always\"\n")).is_err());
+    }
+
+    #[test]
+    fn slug_from_remote_urls() {
+        for url in [
+            "git@github.com:acme/thing.git",
+            "https://github.com/acme/thing.git",
+            "https://github.com/acme/thing",
+            "ssh://git@github.com/acme/thing",
+        ] {
+            assert_eq!(slug_from_url(url).as_deref(), Some("acme/thing"), "{url}");
+        }
+        assert_eq!(slug_from_url("git@example.org:acme/thing"), None);
+        assert_eq!(slug_from_url("/local/path"), None);
     }
 }
