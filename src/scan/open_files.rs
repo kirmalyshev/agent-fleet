@@ -158,7 +158,7 @@ fn blob_names_dir(blob: &[u8], dir: &str) -> bool {
 /// Whether a `/proc/*/status` body names `uid` as real and effective owner: ours may hold
 /// our dirs, a setuid binary runs as its owner. No `Uid:` line fails closed as ours (#438).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn uid_owned(status: &str, uid: &str) -> bool {
+pub(crate) fn uid_owned(status: &str, uid: &str) -> bool {
     status
         .lines()
         .find_map(|l| l.strip_prefix("Uid:"))
