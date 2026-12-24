@@ -36,6 +36,7 @@ mod quota;
 mod restart;
 mod retire;
 mod succession;
+mod tokens;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -3013,6 +3014,7 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
+        r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(crate::spawn::spawn_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),

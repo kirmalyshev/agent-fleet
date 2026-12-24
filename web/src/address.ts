@@ -7,7 +7,8 @@ const isTab = (value: string | null | undefined): value is Tab => TABS.includes(
 export type Address = {tab: Tab; card: string | null; token: string | null; replace: string | null};
 
 /**
- * Every tab has its address, `#tree` (and `#more`, the phone's page of the rest), and every Inbox card, `#inbox/<ask id>`. `agent-fleet ui`
+ * Every tab has its address, `#tree` (and `#more`, the phone's page of the rest), every Inbox card, `#inbox/<ask id>`,
+ * and the Tasks tab's filters and order, `#tasks/state=working&sort=-since` (`taskView.ts`). `agent-fleet ui`
  * opens `#token=…` and the hub's new-ask link is `#tab=inbox&token=…`: a token is read once and
  * replaced, so it never stays in an address, a copied link or a history entry. `saved` is the tab
  * shown last, Inbox in a browser that has shown none; an address that names no tab, or a damaged one, opens Inbox.
@@ -30,5 +31,7 @@ export function readAddress(hash: string, saved: string | null): Address {
   }
   const [tab, ...card] = text.split('/');
   if (!isTab(tab)) return {tab: 'inbox', card: null, token: null, replace: '#inbox'};
-  return {tab, card: card.join('/') || null, token: null, replace: null};
+  // The Tasks tab's is a query, which decodes its own values: an encoded `&` must stay one.
+  const rest = tab === 'tasks' ? raw.split('/').slice(1) : card;
+  return {tab, card: rest.join('/') || null, token: null, replace: null};
 }

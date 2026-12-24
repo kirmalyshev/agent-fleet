@@ -275,6 +275,16 @@ pub fn exists(name: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && decodes_in(Path::new("/"), rest))
 }
 
+type BeforeRemove = Box<dyn Fn(&Path) + Send + Sync>;
+
+static BEFORE_REMOVE: std::sync::OnceLock<BeforeRemove> = std::sync::OnceLock::new();
+
+/// What runs on a folder `remove_dead` is about to take, set once by the host: the count of
+/// its transcripts' tokens (#1721). It stops no removal.
+pub fn before_remove(f: impl Fn(&Path) + Send + Sync + 'static) {
+    let _ = BEFORE_REMOVE.set(Box::new(f));
+}
+
 /// The folder `dir` — an exact `<root>/<enc>` — removed, returning the bytes it held; `None`
 /// when it is absent or a path the name encodes still exists (a main checkout, a dash-named
 /// sibling, a live agent's tree).
@@ -282,6 +292,9 @@ pub fn remove_dead(dir: &Path) -> Option<u64> {
     let name = dir.file_name()?.to_string_lossy().into_owned();
     if !dir.is_dir() || exists(&name) {
         return None;
+    }
+    if let Some(f) = BEFORE_REMOVE.get() {
+        f(dir);
     }
     let bytes = crate::tmpdir::sizes(dir).freed;
     std::fs::remove_dir_all(dir).ok().map(|_| bytes)

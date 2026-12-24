@@ -114,6 +114,12 @@ impl Msg {
             && ["ANSWER", "APPROVED"].contains(&self.kind.as_str())
     }
 
+    /// Whether this doorbell carries the answer `a`: the operator's, or the answering agent's
+    /// own tell (#1750).
+    pub fn carries_answer_of(&self, a: &super::Answered) -> bool {
+        self.carries_answer() || (self.kind == "ANSWER" && a.by.as_deref() == Some(&self.from))
+    }
+
     /// Why ringing this doorbell now would be a false alarm, if it would: a status report that
     /// waited out a host reconnect. Questions and instructions (`ASK`, `BLOCKED`, ...) never go
     /// stale; past `MSG_EXPIRE` a tell goes to the coordinator (`dead_letters`) or, a quiet
@@ -3156,6 +3162,8 @@ mod tests {
         };
         let ask = |q: &str, context: Option<&str>| {
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

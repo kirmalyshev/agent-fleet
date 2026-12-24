@@ -106,12 +106,9 @@ pub struct Seat {
 
 /// The root coordinator, then the domain leads that are up, by declared role and never by name.
 pub fn seats(state: &State) -> Vec<Seat> {
-    let root = state.coordinator();
-    let leads = state.roles.iter().filter_map(|(id, r)| {
-        (r.level == Level::DomainLead && Some(id.as_str()) != root).then_some(id.as_str())
-    });
-    root.into_iter()
-        .chain(leads)
+    state
+        .board_seats()
+        .into_iter()
         .filter_map(|id| {
             let a = state.agents.get(id)?;
             let r = state.roles.get(id)?;
@@ -478,7 +475,8 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
 /// on this machine, so the hub's own copy is the one it can open.
 fn uploaded(hub: &Shared, file: &str) -> Option<String> {
     let dir = hub.lock().unwrap().files.clone()?;
-    crate::files::here(&dir, file).then(|| crate::files::dropped(&dir.join(file)))
+    // The space keeps the next file, or the next word, apart.
+    crate::files::here(&dir, file).then(|| format!("{} ", crate::files::dropped(&dir.join(file))))
 }
 
 /// One message from the browser, typed into the pane; `Some` is what to answer.

@@ -516,7 +516,7 @@ impl Host {
         pane: &str,
         plan: &Plan,
     ) -> Result<(), Stop> {
-        let quote = crate::rotate::sh_quote;
+        let quote = crate::cmdline::sh_quote;
         let args: Vec<String> = plan.args.iter().map(|a| quote(a)).collect();
         // herdr starts it where the pane's shell is, so that shell goes there first.
         let recover = format!(

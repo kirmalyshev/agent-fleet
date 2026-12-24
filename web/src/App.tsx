@@ -3,6 +3,7 @@ import {readAddress, type Address} from './address.ts';
 import {Frame} from './Frame.tsx';
 import {forget} from './inboxStore.ts';
 import {SignIn} from './SignIn.tsx';
+import {keepView} from './taskView.ts';
 import {LAST_TAB, TOKEN, load, save} from './storage.ts';
 
 /** The hash as `takeAddress` last left it. */
@@ -14,6 +15,7 @@ function takeAddress(): Address {
   if (address.token) save(TOKEN, address.token);
   if (address.replace) history.replaceState(null, '', location.pathname + location.search + address.replace);
   save(LAST_TAB, address.tab);
+  if (address.tab === 'tasks') keepView(address.card);
   taken = location.hash;
   return address;
 }
@@ -62,6 +64,7 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
   const signOut = useCallback(() => {
     save(TOKEN, null);
     forget();
+    keepView(null);
     setToken(null);
   }, []);
   const onRefused = useCallback(() => {

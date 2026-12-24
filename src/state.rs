@@ -56,6 +56,7 @@ pub(crate) use retire::*;
 pub(crate) use spawns::*;
 pub(crate) use succession::*;
 pub(crate) use tasks::*;
+pub use tokens::TOKEN_DAYS;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
@@ -3042,7 +3043,7 @@ impl State {
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
         self.asks.retain(|_, a| match a {
-            AskState::Open(_) | AskState::Pending(_) => true,
+            AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => true,
             AskState::Answered(a) => e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT,
             AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
         });

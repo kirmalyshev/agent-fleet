@@ -10,6 +10,7 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {Bot, ChevronRight, Ellipsis, Inbox, LogOut, SquareTerminal, type LucideIcon} from 'lucide-react';
 import type {ReactNode} from 'react';
 import type {Tab} from './address.ts';
+import {tabAddress} from './taskView.ts';
 
 const BAR: {id: Tab; label: string; icon: LucideIcon}[] = [
   {id: 'inbox', label: 'Inbox', icon: Inbox},
@@ -35,7 +36,7 @@ export function TabBar({tab, waiting}: {tab: Tab; waiting: number}) {
           <BarTab
             key={id}
             value={id}
-            href={`#${id}`}
+            href={`#${tabAddress(id)}`}
             label={label}
             // The count is drawn on the icon; said, it follows the word.
             aria-label={id === 'inbox' && waiting > 0 ? `${label}: ${waiting} waiting` : undefined}
@@ -81,7 +82,7 @@ export function More({
               {group.tabs.map(id => (
                 <ListItem
                   key={id}
-                  href={`#${id}`}
+                  href={`#${tabAddress(id)}`}
                   label={views[id].label}
                   startContent={<Icon icon={views[id].icon} color="secondary" />}
                   endContent={
