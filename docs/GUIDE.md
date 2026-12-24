@@ -148,9 +148,10 @@ herdr session list                     # the name and socket of your herdr sessi
 agent-fleet host --herdr-socket <socket> --session <name> &
 ```
 
-Inside a herdr pane, `HERDR_SOCKET_PATH` and `HERDR_SESSION` are set, so there `agent-fleet host`
-needs no flags. Open the web board, where you answer agents' questions and talk to the
-coordinator (the TUI, `agent-fleet tui`, is the terminal view of the same fleet):
+Inside a herdr pane, herdr's variables name the socket and the session (in herdr's default session
+it sets no `HERDR_SESSION`, which reads as `default`), so there `agent-fleet host` needs no flags.
+Open the web board, where you answer agents' questions and talk to the coordinator (the TUI,
+`agent-fleet tui`, is the terminal view of the same fleet):
 
 ```sh
 agent-fleet ui                         # signs you in; `agent-fleet ui --url` prints the address

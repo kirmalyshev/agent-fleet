@@ -1400,7 +1400,7 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
     }
     // A pane id is herdr's per session: another session's agent is not this socket's pane.
     let session = id.strip_prefix("agent:").and_then(|r| r.split('/').nth(1));
-    if let (Some(s), Ok(here)) = (session, std::env::var("HERDR_SESSION"))
+    if let (Some(s), Some(here)) = (session, crate::mux::session_here(|k| std::env::var(k).ok()))
         && s != here
     {
         return format!(

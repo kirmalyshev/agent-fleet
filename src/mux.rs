@@ -23,7 +23,7 @@ mod tmux;
 pub(crate) mod view;
 
 pub(crate) use herdr::{
-    HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
+    HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent, session_here,
 };
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 pub(crate) use t3code::{Settings as T3Settings, T3Code};
