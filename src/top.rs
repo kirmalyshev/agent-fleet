@@ -275,3 +275,8 @@ mod tests {
         );
     }
 }
+
+#[allow(dead_code)]
+fn zz_measure() -> usize {
+    1
+}
