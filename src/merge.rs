@@ -727,13 +727,13 @@ fn review_due(
             since,
             ..
         } if same_sha(at, &ready.sha) => {
-            if let Some((reviewer_host, _)) = agent_place(reviewer) {
-                if silent(state, reviewer_host, *since, now) {
-                    return Some(ReviewDue::Gone {
-                        sha: at.clone(),
-                        why: format!("its host {reviewer_host} is not live"),
-                    });
-                }
+            if let Some((host, _)) = agent_place(reviewer)
+                && silent(state, host, *since, now)
+            {
+                return Some(ReviewDue::Gone {
+                    sha: at.clone(),
+                    why: format!("its host {host} is not live"),
+                });
             }
             let down_since = match &open.review {
                 ReviewState::Requested { down_since, .. }
