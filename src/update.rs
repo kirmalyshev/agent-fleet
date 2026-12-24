@@ -71,6 +71,47 @@ const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often a finished update looks for the work in flight to end.
 const DRAIN_POLL: Duration = Duration::from_secs(1);
 
+/// How many times a fetch that lost a ref race is run, and the pause before each new try (times
+/// the tries so far).
+const FETCH_TRIES: u32 = 4;
+const FETCH_PAUSE: Duration = Duration::from_millis(500);
+/// How many failed updates to one `origin/main` commit end the asking: each may be a whole
+/// build, which holds merge gates.
+const UPDATE_TRIES: usize = 3;
+
+/// Git's words when another fetch in a repository sharing the refs moved or locked one first.
+fn lost_ref_race(why: &str) -> bool {
+    // The last two are how a batched ref update (git 2.5x) words the same loss; a held ref lock
+    // reads "reference already exists".
+    [
+        "cannot lock ref",
+        "incorrect old value provided",
+        "reference already exists",
+    ]
+    .iter()
+    .any(|m| why.contains(m))
+}
+
+/// Runs `fetch`, again after a short pause while it fails only for having lost a ref race.
+pub(crate) async fn retry_fetch<T, E, F, Fut>(mut fetch: F) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut tries = 1;
+    loop {
+        match fetch().await {
+            Err(e) if tries < FETCH_TRIES && lost_ref_race(&format!("{e:#}")) => {
+                eprintln!("agent-fleet: fetch lost a ref race, trying again: {e:#}");
+                tokio::time::sleep(FETCH_PAUSE * tries).await;
+                tries += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Runs `c` to the end, or kills its whole process group after `limit` (cargo and git start
 /// children of their own). No git prompt (the environment applies to cargo too): under a
 /// supervisor nobody can answer.
@@ -245,6 +286,11 @@ async fn git_in(clone: &Path, args: &[&str], limit: Duration) -> Result<String> 
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+async fn fetch_main(clone: &Path) -> Result<()> {
+    retry_fetch(|| git_in(clone, &["fetch", "--quiet", "origin", "main"], PULL)).await?;
+    Ok(())
+}
+
 /// One update at a time per clone: the lock lives in the clone's git dir, so two hosts of one
 /// machine never race on `git pull` or both build. An update waits for it (`wait`), the timer's
 /// fetch does not. The file is only held, never read: dropping it releases the lock.
@@ -395,7 +441,7 @@ async fn update_waiting(
     {
         bail!("{} has uncommitted changes", clone.display());
     }
-    git_in(clone, &["fetch", "--quiet", "origin", "main"], PULL).await?;
+    fetch_main(clone).await?;
     let target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
     git_in(clone, &["merge", "--ff-only", &target], GIT).await?;
     let head = git_in(clone, &["rev-parse", "HEAD"], GIT).await?;
@@ -592,14 +638,31 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
         .collect()
 }
 
+/// Whether nothing is left to ask for a target, from each request for it: its time and, when
+/// this host answered, whether that answer was ok. The newest must be answered (else it went
+/// stale or was lost), and ok, or the `UPDATE_TRIES`th failure.
+fn settled(requests: impl Iterator<Item = (chrono::DateTime<Utc>, Option<bool>)>) -> bool {
+    let (mut newest, mut failed) = (None, 0);
+    for (since, ok) in requests {
+        failed += usize::from(ok == Some(false));
+        if newest.is_none_or(|(t, _)| since >= t) {
+            newest = Some((since, ok));
+        }
+    }
+    match newest {
+        Some((_, Some(ok))) => ok || failed >= UPDATE_TRIES,
+        _ => false,
+    }
+}
+
 /// What a tick needs from its host, so the tick is testable with fakes.
 trait Io {
     /// Requests not yet answered by this host, still fresh or already satisfied by `running`.
     /// `None` is a replica read error: it says nothing about the requests, so no local answer state may change on it.
     fn pending(&self) -> Option<Vec<Pending>>;
-    /// Whether the newest request for `target` that asks this host carries its answer: the
-    /// fold's memory of what was already asked. `None` is a replica read error.
-    fn answered(&self, target: &str) -> Option<bool>;
+    /// Whether the requests for `target` that ask this host leave nothing to ask (`settled`):
+    /// the fold's memory of what was already asked. `None` is a replica read error.
+    fn settled(&self, target: &str) -> Option<bool>;
     /// Whether the answer was written.
     async fn publish(&self, id: &str, r: UpdateResult) -> bool;
     /// Writes an `update.requested` that asks this host only, for `target`; whether it was written.
@@ -680,20 +743,20 @@ impl Io for HostIo {
         }
     }
 
-    fn answered(&self, target: &str) -> Option<bool> {
+    fn settled(&self, target: &str) -> Option<bool> {
         match self.0.view() {
             Ok(v) => {
                 let me = self.0.cfg.host.as_str();
-                let newest = v
-                    .state
-                    .updates
-                    .values()
-                    .filter(|u| {
-                        u.target.as_deref() == Some(target)
-                            && u.host.as_deref().is_none_or(|h| h == me)
-                    })
-                    .max_by_key(|u| u.since);
-                Some(newest.is_some_and(|u| u.results.contains_key(me)))
+                Some(settled(
+                    v.state
+                        .updates
+                        .values()
+                        .filter(|u| {
+                            u.target.as_deref() == Some(target)
+                                && u.host.as_deref().is_none_or(|h| h == me)
+                        })
+                        .map(|u| (u.since, u.results.get(me).map(|r| r.ok()))),
+                ))
             }
             Err(err) => {
                 eprintln!("agent-fleet host: replica: {err}");
@@ -1079,7 +1142,7 @@ async fn behind(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
     let Some(running) = running else {
         return Ok(None);
     };
-    git_in(clone, &["fetch", "--quiet", "origin", "main"], PULL).await?;
+    fetch_main(clone).await?;
     let target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
     if target == running {
         return Ok(None);
@@ -1123,10 +1186,10 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
         Ok(Some(target)) => {
             t.behind_since.get_or_insert_with(Utc::now);
             t.waiting = false;
-            // A target this host already answered — a failed build included — is not asked for
-            // again until `origin/main` moves, and holds no merge. One it was asked for and never
-            // answered went stale and is asked again. A replica read error asks nothing.
-            match io.answered(&target) {
+            // A target this host is done with (it answered ok, or failed `UPDATE_TRIES` times) is
+            // not asked for again until `origin/main` moves, and holds no merge. A failed one is
+            // asked again, and so is one never answered. A replica read error asks nothing.
+            match io.settled(&target) {
                 Some(false) => {}
                 Some(true) => return io.order(OrderEvent::Clear).await,
                 None => return,
@@ -1779,6 +1842,7 @@ chmod +x "$root/bin/agent-fleet"
     struct Fake {
         requests: std::cell::RefCell<Vec<Pending>>,
         answered_ids: std::cell::RefCell<std::collections::HashSet<String>>,
+        failed_ids: std::cell::RefCell<std::collections::HashSet<String>>,
         asked_targets: std::cell::RefCell<Vec<String>>,
         /// The commit the binary runs, mirroring `Ctx::running`.
         running: std::cell::RefCell<Option<String>>,
@@ -1849,18 +1913,21 @@ chmod +x "$root/bin/agent-fleet"
                     .collect(),
             )
         }
-        fn answered(&self, target: &str) -> Option<bool> {
+        fn settled(&self, target: &str) -> Option<bool> {
             if self.replica_error.get() {
                 return None;
             }
-            let newest = self
-                .requests
-                .borrow()
-                .iter()
-                .filter(|p| p.target.as_deref() == Some(target))
-                .max_by_key(|p| p.since)
-                .map(|p| p.id.clone());
-            Some(newest.is_some_and(|id| self.answered_ids.borrow().contains(&id)))
+            let (answered, failed) = (self.answered_ids.borrow(), self.failed_ids.borrow());
+            Some(settled(
+                self.requests
+                    .borrow()
+                    .iter()
+                    .filter(|p| p.target.as_deref() == Some(target))
+                    .map(|p| {
+                        let ok = answered.contains(&p.id).then(|| !failed.contains(&p.id));
+                        (p.since, ok)
+                    }),
+            ))
         }
         async fn publish(&self, id: &str, r: UpdateResult) -> bool {
             self.log
@@ -1868,6 +1935,9 @@ chmod +x "$root/bin/agent-fleet"
                 .push(format!("publish {id} ok={}", r.ok()));
             self.results.borrow_mut().push(r);
             if !self.drop_publish.get() {
+                if self.results.borrow().last().is_some_and(|r| !r.ok()) {
+                    self.failed_ids.borrow_mut().insert(id.to_string());
+                }
                 self.answered_ids.borrow_mut().insert(id.to_string());
             }
             !self.drop_publish.get()
@@ -2718,6 +2788,77 @@ chmod +x "$root/bin/agent-fleet"
         assert!(behind(&clone, Some(&"0".repeat(40))).await.is_err());
     }
 
+    /// A clone behind its origin whose first `n` fetches find `origin/main` locked, by a real
+    /// git: the remote's `upload-pack` takes the lock as another fetch would, and each run of it
+    /// is a line in the returned file.
+    fn losing_fetches(n: usize) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let (t, origin, clone, exe) = fixture();
+        newer(&origin);
+        let runs = t.path().join("runs");
+        let pack = t.path().join("upload-pack");
+        let lock = clone.join(".git/refs/remotes/origin/main.lock");
+        crate::write_script(
+            &pack,
+            &format!(
+                "#!/bin/sh\necho x >> '{runs}'\nmkdir -p \"$(dirname '{lock}')\"\n\
+                 if [ $(wc -l < '{runs}') -le {n} ]; then : > '{lock}'; else rm -f '{lock}'; fi\n\
+                 exec git-upload-pack \"$@\"\n",
+                runs = runs.display(),
+                lock = lock.display(),
+            ),
+        );
+        sh(
+            &clone,
+            &["config", "remote.origin.uploadpack", pack.to_str().unwrap()],
+        );
+        (t, clone, exe, runs)
+    }
+
+    fn lines(f: &Path) -> usize {
+        std::fs::read_to_string(f).unwrap().lines().count()
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_loses_the_ref_race_once_is_run_again() {
+        let (_t, clone, _exe, runs) = losing_fetches(1);
+        let head = sh(&clone, &["rev-parse", "HEAD"]);
+        assert!(behind(&clone, Some(&head)).await.unwrap().is_some());
+        assert_eq!(lines(&runs), 2);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_always_loses_the_ref_race_gives_up() {
+        let (_t, clone, _exe, runs) = losing_fetches(100);
+        let head = sh(&clone, &["rev-parse", "HEAD"]);
+        let err = behind(&clone, Some(&head)).await.unwrap_err();
+        assert!(lost_ref_race(&format!("{err:#}")), "{err:#}");
+        assert_eq!(lines(&runs), FETCH_TRIES as usize);
+    }
+
+    #[tokio::test]
+    async fn only_a_lost_ref_race_is_tried_again() {
+        for (why, runs) in [
+            (
+                "error: fetching ref refs/remotes/origin/main failed: incorrect old value provided",
+                2,
+            ),
+            ("fatal: could not read from remote repository", 1),
+        ] {
+            let mut ran = 0;
+            let got = retry_fetch(|| {
+                ran += 1;
+                let out = if ran == 1 {
+                    Err(why.to_string())
+                } else {
+                    Ok(())
+                };
+                async move { out }
+            })
+            .await;
+            assert_eq!((ran, got.is_ok()), (runs, runs == 2), "{why}");
+        }
+    }
+
     #[tokio::test]
     async fn a_request_that_was_not_written_is_asked_again_next_interval() {
         let (_t, origin, clone, exe) = fixture();
@@ -2816,7 +2957,7 @@ chmod +x "$root/bin/agent-fleet"
     }
 
     #[tokio::test]
-    async fn a_target_that_failed_to_build_is_not_asked_for_again_until_main_moves() {
+    async fn a_failed_update_is_asked_again_a_few_times_per_target() {
         let t = tempfile::tempdir().unwrap();
         let builds = t.path().join("builds");
         let (_f, origin, clone, exe) = fixture_with(&format!(
@@ -2829,17 +2970,16 @@ chmod +x "$root/bin/agent-fleet"
         let io = Fake::default();
         let (mut seen, mut tm) = (HostUpdates::default(), Timer::default());
         let c = ctx(&clone, &exe, Some(&first));
-        for _ in 0..3 {
+        for _ in 0..UPDATE_TRIES + 2 {
             timer(&io, &c, &mut tm).await;
             tick(&io, &c, &mut seen).await;
         }
-        let built = |n| std::fs::read_to_string(&builds).unwrap().lines().count() == n;
-        assert!(built(1), "built once");
-        assert_eq!(io.log.borrow().iter().filter(|l| *l == "ask").count(), 1);
+        assert_eq!(lines(&builds), UPDATE_TRIES, "then no more");
+        assert_eq!(io.asked.get(), UPDATE_TRIES);
         sh(&origin, &["commit", "-q", "--allow-empty", "-m", "three"]);
         timer(&io, &c, &mut tm).await;
         tick(&io, &c, &mut seen).await;
-        assert!(built(2), "origin/main moved: tried again");
+        assert_eq!(lines(&builds), UPDATE_TRIES + 1, "origin/main moved");
     }
 
     #[test]

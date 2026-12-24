@@ -3582,10 +3582,14 @@ its binary was built from is an ancestor of `origin/main`, not equal to it, and 
 touches `src/`, a root `Cargo.*` file, `rust-toolchain.toml` or `build.rs`, it writes `update.requested` with `host`
 set to itself and `target` to that `origin/main` head, so no other host runs it; it runs like
 any other request. A target without such a
-change is not behind and does not start `behind_since`. It asks once per `origin/main` commit: a
-build that failed is not asked for again until `origin/main` moves, but a request for that
-`target` that stays unanswered past 15 min is asked again (the answer may have been lost to a
-restart). It asks nothing while a
+change is not behind and does not start `behind_since`. It asks once per `origin/main` commit,
+except that a failed update is asked again at the next check, until that commit has 3 failed
+requests in the fold (each may be a whole build); then it waits until `origin/main` moves. A
+request for that `target` that stays unanswered past 15 min is asked again too (the answer may
+have been lost to a restart). A fetch of the update or of the merge path that fails only because
+another fetch moved or locked the ref first (`cannot lock ref`,
+`incorrect old value provided`, `reference already exists`)
+is run up to 4 times with a short pause. It asks nothing while a
 request for this host waits, while an update holds
 the clone's lock, or when its commit is not an ancestor of `origin/main` (a build from
 elsewhere) or unknown. From the first fetch that finds it behind until one finds it is not, its
