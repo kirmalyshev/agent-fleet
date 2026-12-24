@@ -474,7 +474,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             }
             Act::Start(req) => {
                 let (repo, why) = (req.repo.clone(), req.why.clone());
-                let project = crate::spawn::task_project(&repo).to_string();
+                let project = crate::state::task_project(&repo).to_string();
                 let e = Envelope::new(host.actor(), project, Known::SpawnRequested(req));
                 match host.publish_outcome(e).await {
                     PublishOutcome::Written { .. } => eprintln!("agent-fleet host: leads: {why}"),

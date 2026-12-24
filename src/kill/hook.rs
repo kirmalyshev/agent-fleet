@@ -613,11 +613,11 @@ async fn agent_pane_env(env: &impl Fn(&str) -> Option<String>) -> bool {
 /// Whether herdr at `sock` says a running agent holds `pane` — a second to answer, no hub.
 async fn pane_is_agents(sock: &std::path::Path, pane: &str) -> bool {
     let mux = crate::mux::Mux::herdr(sock.to_path_buf());
-    let call = crate::host::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
+    let call = crate::mux::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
     let Ok(Ok(got)) = tokio::time::timeout(std::time::Duration::from_secs(1), call).await else {
         return false;
     };
-    crate::host::running_agent(&got).is_some()
+    crate::mux::running_agent(&got).is_some()
 }
 
 /// The first `Bash`/`exec` `command` in the payload that would move the HEAD of a
@@ -808,7 +808,7 @@ pub(super) fn pane_holder(
     w: &HerdrWrite,
     got: &serde_json::Value,
 ) -> Option<(String, String)> {
-    let a = crate::host::running_agent(got)?;
+    let a = crate::mux::running_agent(got)?;
     let pane = a["pane_id"].as_str()?;
     let mine = me.is_some_and(|(session, own)| {
         own == pane && w.session.as_deref().is_none_or(|s| s == session)
@@ -859,7 +859,7 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
             };
             let params = serde_json::json!({ "target": w.target });
             let Ok(got) =
-                crate::host::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
+                crate::mux::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
             else {
                 continue;
             };

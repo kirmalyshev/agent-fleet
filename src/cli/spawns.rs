@@ -20,7 +20,7 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
     if here != session {
         return Err(format!("it runs in herdr session {session}, not {here}"));
     }
-    let info = host::herdr_call(&sock, "pane.process_info", json!({ "pane_id": pane }))
+    let info = mux::herdr_call(&sock, "pane.process_info", json!({ "pane_id": pane }))
         .await
         .map_err(|e| format!("{e:#}"))?;
     let shell = info["process_info"]["shell_pid"]
@@ -329,7 +329,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 reason: reason.clone(),
             });
             let id = ctx
-                .write(Envelope::new(me, spawn::task_project(&repo), body))
+                .write(Envelope::new(me, state::task_project(&repo), body))
                 .await?;
             let place = ctx
                 .client()?
@@ -489,7 +489,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if !state.tasks.contains_key(&task) {
         let created = Envelope::new(
             me.clone(),
-            spawn::task_project(&repo),
+            state::task_project(&repo),
             Known::TaskCreated(TaskCreated {
                 title: issue.title.clone(),
                 url: issue_n.map(|n| format!("https://github.com/{repo}/issues/{n}")),
@@ -500,7 +500,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     // What the waiting CLI may still need to assign with (a host older than #376).
     let assign = Envelope::new(
         me.clone(),
-        spawn::task_project(&repo),
+        state::task_project(&repo),
         Known::TaskAssigned(TaskAssigned {
             expect: Some(expect),
             agent: agent.clone(),
@@ -646,7 +646,7 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     };
     let state = ctx.state().await?;
     let Some((_, sp)) =
-        spawn::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
+        state::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
     else {
         bail!("{agent} has no spawn record; it was not spawned by the fleet");
     };

@@ -592,7 +592,7 @@ impl Host {
             .roles
             .get(agent)
             .and_then(|r| r.lead.clone())
-            .or_else(|| crate::spawn::find_spawn(s, agent).map(crate::spawn::lead_of));
+            .or_else(|| crate::state::find_spawn(s, agent).map(crate::state::lead_of));
         vec![lead.unwrap_or_else(|| COORDINATOR.into())]
     }
 
@@ -648,7 +648,7 @@ impl Host {
         {
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 agent: old,
-                reason: Some(format!("adopted as {}", crate::spawn::short(&new))),
+                reason: Some(format!("adopted as {}", crate::agent_id::short(&new))),
                 session,
             })))
             .await;
@@ -692,7 +692,7 @@ impl Host {
             };
             let report = self.next_report.fetch_add(1, Ordering::Relaxed);
             let mut write = self.panes.write().await;
-            let name = crate::spawn::short(new);
+            let name = crate::agent_id::short(new);
             // Done once the record has the new id and herdr the new name.
             let Some(mut l) = write.running(&pane).filter(|l| {
                 l.agent == *old || (l.agent == *new && l.name.as_deref() != Some(name))
@@ -709,7 +709,7 @@ impl Host {
             failed.remove(&pane);
             {
                 let params = json!({ "target": pane, "name": name });
-                let old_name = crate::spawn::short(old);
+                let old_name = crate::agent_id::short(old);
                 // The pane and then its own workspace (#795).
                 let call = async {
                     herdr_call(&self.cfg.mux, "agent.rename", params).await?;

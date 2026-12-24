@@ -15,10 +15,12 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::agent_id::short;
 use crate::event::{
     AgentState, BlockerResolved, Envelope, Known, MsgSent, TaskState, TaskStateChanged,
 };
-use crate::host::{Host, herdr_call, short};
+use crate::host::Host;
+use crate::mux::herdr_call;
 use crate::state::State;
 pub(crate) use crate::state::{Record, record_of};
 
@@ -361,7 +363,7 @@ pub fn cooling(s: &State, now: DateTime<Utc>) -> HashSet<String> {
         .filter(|sp| match (sp.result(), sp.answered()) {
             (Some(_), Some(t)) => now - t < COOLDOWN,
             (None, _) if !s.spawn_pending(sp, now) => {
-                let over = now - (sp.since + crate::spawn::REQUEST_MAX_AGE);
+                let over = now - (sp.since + crate::state::REQUEST_MAX_AGE);
                 over >= Duration::zero() && over < COOLDOWN
             }
             _ => false,
@@ -428,7 +430,7 @@ pub fn next(cur: Option<&Slot>, mv: &Move, now: DateTime<Utc>) -> Option<Next> {
             Some(if ok { Next::Done } else { cool(at) })
         }
         (Some(Slot::Requested { at, .. }), Move::Tick) => {
-            let expired = *at + crate::spawn::REQUEST_MAX_AGE;
+            let expired = *at + crate::state::REQUEST_MAX_AGE;
             (now >= expired).then(|| cool(expired))
         }
         (Some(Slot::Cooling { until }), Move::Tick) => (now >= *until).then_some(Next::Slot(None)),
@@ -844,7 +846,7 @@ pub(crate) async fn nudge(
     seen: &mut Seen,
     now: DateTime<Utc>,
 ) {
-    let prefix = crate::spawn::agent_prefix(&host.cfg.host, &host.cfg.session);
+    let prefix = crate::agent_id::agent_prefix(&host.cfg.host, &host.cfg.session);
     seen.nudgers
         .retain(|(id, session), _| s.agents.get(id).is_some_and(|a| a.session == *session));
     for (id, a) in &s.agents {

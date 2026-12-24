@@ -57,7 +57,7 @@ pub(crate) const BUILD: Duration = Duration::from_secs(30 * 60);
 const LEFTOVER: Duration = Duration::from_secs(45 * 60);
 /// How long a finished update waits for spawns and handoffs in flight before it exits anyway: a
 /// hung one must not keep the old binary running for good. Under the age at which a spawn
-/// request is answered `expired` (`spawn::REQUEST_MAX_AGE`): one that arrives when the drain
+/// request is answered `expired` (`state::REQUEST_MAX_AGE`): one that arrives when the drain
 /// starts must still be fresh for the new process.
 const DRAIN_MAX: Duration = Duration::from_secs(10 * 60);
 /// How long a finished update waits out a running merge gate, still serving, before the drain
@@ -2416,7 +2416,7 @@ chmod +x "$root/bin/agent-fleet"
     #[test]
     fn the_drain_ends_before_a_spawn_request_that_arrived_with_it_expires() {
         let max = chrono::Duration::from_std(DRAIN_MAX).unwrap();
-        assert!(max < crate::spawn::REQUEST_MAX_AGE);
+        assert!(max < crate::state::REQUEST_MAX_AGE);
     }
 
     #[test]

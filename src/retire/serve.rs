@@ -198,7 +198,7 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
         ));
     }
     let idle_rule = r.request.rule.as_deref() == Some(crate::idle::AUTO_RETIRE_RULE);
-    let review_rule = r.request.rule.as_deref() == Some(crate::review::RECORDED_RETIRE_RULE);
+    let review_rule = r.request.rule.as_deref() == Some(crate::state::RECORDED_RETIRE_RULE);
     let ended_rule = r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE);
     // Judged over the whole idle stretch the rule relied on, not from `r.since`: work can
     // arrive between the decision and the request. The task.ended ask is re-judged on the
@@ -289,7 +289,7 @@ fn kept_by_pr(
 }
 
 fn expired(r: &crate::retire_state::Retire, now: chrono::DateTime<chrono::Utc>) -> bool {
-    now - r.since > crate::spawn::REQUEST_MAX_AGE
+    now - r.since > crate::state::REQUEST_MAX_AGE
 }
 
 /// The open `retire.requested` ids this host should answer: its own, not seen before. One
@@ -312,8 +312,8 @@ pub fn due(
                 // Much later any session may answer `expired`: that touches no pane, and the
                 // agent's session or spawn record may be gone. Not at once: the owner may still
                 // be running a retire it took just before the request expired.
-                && (now - r.since > crate::spawn::REQUEST_MAX_AGE * 2
-                    || crate::spawn::find_spawn(state, &r.request.agent)
+                && (now - r.since > crate::state::REQUEST_MAX_AGE * 2
+                    || crate::state::find_spawn(state, &r.request.agent)
                         .is_some_and(|sp| sp.request.session == session)
                     // The record may have aged out: the full agent id still names its herdr
                     // session (`agent:<host>/<session>/<name>`).
@@ -539,7 +539,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
         // without even that local write it is refused rather than run untracked.
         let interrupted = served.interrupted(&id);
         let journaled = interrupted.clone().flatten();
-        let found = match crate::spawn::find_spawn(state, &req.request.agent) {
+        let found = match crate::state::find_spawn(state, &req.request.agent) {
             Some(_) => None,
             None => unrecorded(state, &req.request.agent, &host.cfg.host)
                 .ok()
@@ -563,7 +563,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     let next = tree
                         .clone()
                         .or_else(|| {
-                            crate::spawn::find_spawn(state, &req.request.agent)?
+                            crate::state::find_spawn(state, &req.request.agent)?
                                 .result()?
                                 .worktree
                                 .clone()
@@ -585,7 +585,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
         } else {
             stale(state, req).map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
         };
-        let (done, project) = match crate::spawn::find_spawn(state, &req.request.agent) {
+        let (done, project) = match crate::state::find_spawn(state, &req.request.agent) {
             _ if refusal.is_some() => (refusal.expect("checked"), req.project.clone()),
             None => {
                 let decide = req
@@ -709,7 +709,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             ));
         }
         // Without a spawn record there is no repository to look for on other hosts.
-        if let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent) {
+        if let Some(sp) = crate::state::find_spawn(state, &req.request.agent) {
             for r in sweep_requests(
                 state,
                 &req.request.agent,
@@ -728,9 +728,9 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
         if done.outcome.removed()
             && matches!(
                 req.request.rule.as_deref(),
-                Some(crate::state::TASK_ENDED_RULE | crate::review::RECORDED_RETIRE_RULE)
+                Some(crate::state::TASK_ENDED_RULE | crate::state::RECORDED_RETIRE_RULE)
             )
-            && let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent)
+            && let Some(sp) = crate::state::find_spawn(state, &req.request.agent)
         {
             send.push(Envelope::new(
                 host.actor(),
@@ -774,7 +774,7 @@ mod tests {
                 agent: id.into(),
                 host: "h".into(),
                 decide: None,
-                rule: Some(crate::review::RECORDED_RETIRE_RULE.into()),
+                rule: Some(crate::state::RECORDED_RETIRE_RULE.into()),
                 replace_lead: None,
             },
             "host:h".into(),
@@ -836,7 +836,7 @@ mod tests {
             "old",
             "me",
             Some("gone"),
-            now - crate::spawn::REQUEST_MAX_AGE - chrono::Duration::seconds(1),
+            now - crate::state::REQUEST_MAX_AGE - chrono::Duration::seconds(1),
         );
         let mut seen = std::collections::HashSet::new();
         let mut ids: Vec<_> = super::due_sweeps(&s, "me", &mut seen, now)
@@ -960,7 +960,7 @@ mod tests {
         assert!(stale(&s, &asked(None, Some("up-1"))).is_none());
         s.agents.get_mut(id).unwrap().worked = None;
         // The review rule is stale on work since its own ask too (#712).
-        let review = Some(crate::review::RECORDED_RETIRE_RULE);
+        let review = Some(crate::state::RECORDED_RETIRE_RULE);
         assert!(stale(&s, &asked(review, Some("up-1"))).is_none());
         s.agents.get_mut(id).unwrap().worked = Some(now + chrono::Duration::seconds(1));
         assert!(stale(&s, &asked(review, Some("up-1"))).is_some());
@@ -1040,7 +1040,7 @@ mod tests {
         let down = |_: &str| anyhow::bail!("gh is down");
         for (rule, refused) in [
             (Some(crate::state::TASK_ENDED_RULE), true),
-            (Some(crate::review::RECORDED_RETIRE_RULE), false),
+            (Some(crate::state::RECORDED_RETIRE_RULE), false),
             (None, false),
         ] {
             let mut s = crate::state::State::default();
@@ -1197,7 +1197,7 @@ mod tests {
     async fn serve_tells_the_lead_what_a_rules_retire_did() {
         for rule in [
             crate::state::TASK_ENDED_RULE,
-            crate::review::RECORDED_RETIRE_RULE,
+            crate::state::RECORDED_RETIRE_RULE,
         ] {
             let f = fx();
             configure(&f);
