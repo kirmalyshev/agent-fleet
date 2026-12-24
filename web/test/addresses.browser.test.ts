@@ -78,6 +78,15 @@ test('every old address lands on its tab, with a token and without, keeps it, an
     }
   }));
 
+test('an address changed before the page has drawn is not lost', () =>
+  open(async (page, root) => {
+    // Runs after the page's script has read the address, and before its first draw.
+    await page.addInitScript(() => addEventListener('DOMContentLoaded', () => (location.hash = '#tree')));
+    await page.goto(`${root}/#token=good`);
+    await heading(page, 'Tree');
+    assert.equal(at(page), '#tree');
+  }));
+
 test('an old address typed into an open page keeps the filter', () =>
   open(async (page, root) => {
     await signIn(page, root);
