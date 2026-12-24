@@ -79,24 +79,33 @@ stays the real herdr terminal (#1397).
 
 ## The frame
 
-The Panes tab becomes **Talk**: the coordinator and the leads on the left, one large pane on the
-right. The board's own navigation folds to icons on this tab.
+The tab is **Panes** (#1714; step 1 called it Talk and put the agents in a list on the left). On a
+computer the coordinator and the leads are **tabs above the terminal**, one large pane under them.
+The board's own menu stays as the person left it: opening this tab folds nothing, and folding is
+one choice for all tabs, kept over a reload. A phone keeps its list.
 
 ```
-┌──┬────────────────┬───────────────────────────────────────────┐
-│▢ │ Agents      ⌘K │ pricing-lead · storefront · blocked   ⋯   │
-│▢ │ ◌ Coordinator  │ ┌───────────────────────────────────────┐ │
-│▢ │ ● pricing-lead │ │ real terminal                         │ │
-│▢ │   Which plan…  │ │                                       │ │
-│▢ │ ○ storage-lead │ └───────────────────────────────────────┘ │
-│▢ │ ✓ release-lead │ ┌ question card (when it asks) ─────────┐ │
-│▢ │ – search-lead  │ └───────────────────────────────────────┘ │
-│  │                │ ┌ composer ─────────────────────── Send ┐ │
-└──┴────────────────┴─└───────────────────────────────────────┘─┘
+┌──────┬────────────────────────────────────────────────────────────────┐
+│ menu │ Panes  ◌ Coordinator  ● pricing-lead 4m  ○ storage-lead     ⓘ │
+│      │ pricing-lead · storefront · blocked                            │
+│      │ ┌────────────────────────────────────────────────────────────┐ │
+│      │ │ real terminal                                              │ │
+│      │ └────────────────────────────────────────────────────────────┘ │
+│      │ ● Which plan should the page show…      Answer  Open in Inbox  │
+└──────┴────────────────────────────────────────────────────────────────┘
 ```
 
-**Row.** State mark, name, time in this state. Second line: the open question's text, else
-`domain · host`. There is no "last message" line: the hub does not send one.
+**Tab.** State mark, unread mark, name; the time only when the agent waits for you; the host only
+when it is not the hub's own. One row: too many for the width scroll sideways, the open one in
+view. The limits note is behind the ⓘ at its end.
+
+**The question** of the shown agent is one line under the terminal (above a phone's key row): its
+mark, its text cut to one line, **Answer** and **Open in Inbox**. Answer opens the Inbox's own card
+in place; it closes after the answer or with Escape. The terminal keeps its height until then. An
+answer on its way is a small card with its Undo; a given one is the line, with **Change**.
+
+**Row** (the phone's list). State mark, name, time in this state. Second line: the open question's
+text, else `domain · host`. There is no "last message" line: the hub does not send one.
 
 **States** are the hub's: `working`, `blocked`, `done`, `idle`, `unknown`, plus `no terminal` and
 `gone`. An open question by that agent shows the question mark whatever the state is.
@@ -104,7 +113,7 @@ right. The board's own navigation folds to icons on this tab.
 **Unread** is kept per browser: the pane changed state or asked something since you last showed
 it. Another device has its own marks.
 
-**Order.** The coordinator first, always. Then leads: asking or blocked, unread done, working,
+**Order.** Of the tabs, the list and the number keys. The coordinator first, always. Then leads: asking or blocked, unread done, working,
 the rest. A row does not move while the pointer or keyboard focus is in the list.
 
 **Splits.** Up to three panes, stacked or side by side, with a draggable divider. Splitting

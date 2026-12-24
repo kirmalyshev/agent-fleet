@@ -854,6 +854,7 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
                     reason: reason.clone(),
                 }),
             );
@@ -917,6 +918,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let body = Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead,
                 reference,
                 question: question.clone(),

@@ -143,18 +143,16 @@ test('the key row sends what typed keys send, is 44 px high, and leaves the focu
     assert.ok(key.y + key.height <= 844, `the key row ends at ${key.y + key.height}`);
   }));
 
-test('a screen without touch has no key row, and keeps the hint', () =>
+test('a screen without touch has no key row, and the limits are behind one button', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     await live(page);
     await shows(page, count => count === 30);
     assert.equal(await page.getByRole('button', {name: 'Esc'}).count(), 0);
-    await page.getByText('Only panes on the hub’s machine.').waitFor();
-    assert.equal(await page.getByText('No mouse.').count(), 0);
+    assert.equal(await page.getByText('Only panes on the hub’s machine').count(), 0);
+    for (const name of ['Keys', 'Jump']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
     await page.getByRole('button', {name: 'Limits'}).click();
     await page.getByText('an Orca pane is only its screen').waitFor();
     await page.getByText('Fitting also changes').waitFor();
-    // The menu is folded here: no room for the words beside the dot.
-    assert.equal(await page.getByText(/^Live · /).count(), 0);
   }));
 
 test('a phone hides the hint, not a refusal or a lost connection', () =>
@@ -181,10 +179,10 @@ test('the light theme colours the terminal for a light screen, and the dark one 
     assert.equal(await back(), 'rgb(22, 22, 26)');
   }));
 
-test('a phone opens Talk on the list, and a row opens that agent without the bar', () =>
+test('a phone opens Panes on the list, and a row opens that agent without the bar', () =>
   hub.open('#tab=panes&token=good', PHONE, async page => {
     await page.routeWebSocket(/\/board\/pane\?/, () => {});
-    await page.getByRole('heading', {name: 'Talk'}).waitFor();
+    await page.getByRole('heading', {name: 'Panes'}).waitFor();
     await page.getByRole('link', {name: /^Coordinator/}).click();
     await page.getByRole('button', {name: 'Back'}).waitFor();
     assert.equal(await page.getByRole('link', {name: /^Agents/}).count(), 0);
@@ -212,10 +210,12 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
       await run(page);
     });
   const card = (page: Page) => page.locator('[data-talk] [data-card="q9"]');
+  const answer = (page: Page) => page.getByRole('button', {name: 'Answer', exact: true}).click();
 
   test(`on ${where} a long question shows its text and context under the terminal`, () =>
     asking({ask: {...ask, question: LONG_QUESTION, context: 'Context: the month closes on Friday.'}, gone: {why: 'down', at: '2026-01-01T00:00:00Z'}}, () =>
       onAgent(async page => {
+        await answer(page);
         await card(page).getByText('the invoices need one of them').waitFor();
         await card(page).getByText('the month closes on Friday').waitFor();
         const option = (await card(page).getByRole('button', {name: /Yes/}).boundingBox())!;
@@ -226,6 +226,7 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
   test(`on ${where} a command to run has its block with Copy under the terminal`, () =>
     asking({ask: {...ask, question: 'Run `make release`?', context: '$ studio: make release'}}, () =>
       onAgent(async page => {
+        await answer(page);
         await card(page).locator('[data-command]').getByRole('button', {name: 'Copy'}).waitFor();
         await card(page).getByText('make release', {exact: true}).first().waitFor();
         if (where === 'a phone') return;
@@ -234,7 +235,7 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
         await page.keyboard.press('y');
         await card(page).getByRole('button', {name: 'Copied'}).waitFor();
         // The row in the list reads the question as words.
-        assert.equal(await page.locator('[data-talk] [role="navigation"]').getByText('`').count(), 0);
+        assert.equal(await page.locator('[data-talk] [data-ask-line]').count(), 0, 'the card stands for the line');
       }),
     ));
 
@@ -246,9 +247,10 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
           posts.push(route.request().postDataJSON());
           return route.fulfill({json: {}});
         });
-        await card(page).getByText('Answered: Yes.').waitFor();
-        assert.equal(await card(page).getByRole('button', {name: /No/}).count(), 0);
-        await card(page).getByRole('button', {name: 'Change'}).click();
+        const line = page.locator('[data-talk] [data-ask-line="q9"]');
+        await line.getByText('Answered: Yes').waitFor();
+        assert.equal(await card(page).count(), 0);
+        await line.getByRole('button', {name: 'Change'}).click();
         // No answer is taken for half a second after the card moved.
         await page.waitForTimeout(600);
         await card(page).getByRole('button', {name: /No/}).click();
@@ -286,7 +288,7 @@ test('a board chord pressed in the terminal stays on the board, and another one 
 
 test('after a jump by name the list again puts who needs you first', async () => {
   const lead = (name: string) => ({...seat, agent: `agent:studio/acme/${name}`, role: 'domain-lead'});
-  const names = (page: Page) => page.locator('[data-talk] [role="navigation"] li').allInnerTexts().then(texts => texts.map(t => t.split('\n').find(line => /-lead|Coordinator/.test(line))));
+  const names = (page: Page) => page.locator('[data-talk] nav a').allInnerTexts().then(texts => texts.map(t => /[ab]-lead|Coordinator/.exec(t)?.[0]));
   panes = [seat, lead('a-lead'), lead('b-lead')];
   try {
     await hub.open('#tab=kanban&token=good', DESK, async page => {
@@ -295,10 +297,15 @@ test('after a jump by name the list again puts who needs you first', async () =>
       await page.keyboard.press(MOD_K);
       await page.getByPlaceholder(/Go to a tab/).fill('a-lead');
       await page.getByRole('option', {name: /a-lead/}).first().waitFor();
+      // Enter takes the highlighted one, which the menu sets after it has drawn the list.
+      await page.waitForFunction(() => {
+        const at = document.querySelector('dialog[open] [aria-activedescendant]')?.getAttribute('aria-activedescendant');
+        return !!at && document.getElementById(at)?.textContent?.includes('a-lead');
+      });
       await page.keyboard.press('Enter');
       await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
       panes = [seat, lead('a-lead'), {...lead('b-lead'), state: 'blocked'}];
-      await page.waitForFunction(() => document.querySelectorAll('[data-talk] [role="navigation"] li')[1]?.textContent?.includes('b-lead'), null, {timeout: 8000});
+      await page.waitForFunction(() => document.querySelectorAll('[data-talk] nav a')[1]?.textContent?.includes('b-lead'), null, {timeout: 8000});
       assert.deepEqual(await names(page), ['Coordinator', 'b-lead', 'a-lead']);
     });
   } finally {
@@ -338,7 +345,7 @@ test('a pane that is only read says so, and offers no history or resize', () =>
     assert.equal(await page.getByText('Fitting also changes').count(), 0);
   }));
 
-test('Talk keeps Start new, and J, K and Enter open a row of its list', async () => {
+test('Panes keeps Start new, and J, K and Enter open a tab', async () => {
   const lead = {...seat, agent: 'agent:studio/acme/a-lead', role: 'domain-lead'};
   panes = [seat, lead];
   board = {...BOARD, given: {coordinator: null, sent: []}} as typeof BOARD;
@@ -392,6 +399,7 @@ test('with a phone keyboard up the terminal keeps its input line and keys in sig
       await shows(page, count => count === 30);
       const card = page.locator('[data-talk] [data-card="q9"]');
       const key = page.getByRole('button', {name: 'Esc'});
+      await page.getByRole('button', {name: 'Answer', exact: true}).tap();
       for (const top of [0, 60]) {
         await page.locator('[data-pane]').tap();
         await keyboard(page, 420, top);
@@ -431,6 +439,7 @@ test('with a phone keyboard up the note that grows as it is typed keeps its Send
       await live(page);
       await shows(page, count => count === 30);
       const card = page.locator('[data-talk] [data-card="q9"]');
+      await page.getByRole('button', {name: 'Answer', exact: true}).tap();
       const note = card.getByRole('textbox');
       const send = card.getByRole('button', {name: 'Send', exact: true});
       await note.focus();
@@ -444,3 +453,63 @@ test('with a phone keyboard up the note that grows as it is typed keeps its Send
       await inSight(page, send, 420);
     }),
   ));
+
+for (const [where, view] of [['1440', DESK], ['390', PHONE]] as const) {
+  test(`at ${where} px a question is one line, and Answer opens its card until Escape or the answer`, () =>
+    asking({ask: {...ask, question: LONG_QUESTION}}, () =>
+      hub.open('#tab=kanban&token=good', view, async page => {
+        await live(page);
+        await shows(page, count => count === 30);
+        const line = page.locator('[data-talk] [data-ask-line="q9"]');
+        const card = page.locator('[data-talk] [data-card="q9"]');
+        const terminal = () => page.locator('[data-pane]').locator('..').boundingBox().then(box => box!);
+        await line.waitFor();
+        assert.equal(await card.count(), 0, 'no card unasked');
+        const closed = await terminal();
+        const row = (await line.boundingBox())!;
+        assert.ok(row.height <= 52, `the line is ${row.height} px high`);
+        for (const name of ['Answer', 'Open in Inbox']) {
+          const cut = await line.getByRole(name === 'Answer' ? 'button' : 'link', {name, exact: true}).evaluate(node => [node, ...node.querySelectorAll('*')].some(n => n.scrollWidth > n.clientWidth && getComputedStyle(n).overflowX === 'hidden'));
+          assert.equal(cut, false, `${name} is whole`);
+        }
+        assert.ok(row.y >= closed.y + closed.height, 'under the terminal');
+        if (where === '390') assert.ok(row.y + row.height <= (await page.getByRole('button', {name: 'Esc'}).boundingBox())!.y, 'above the keys');
+        assert.equal(await line.getByRole('link', {name: 'Open in Inbox'}).getAttribute('href'), '#inbox/q9');
+        await line.getByRole('button', {name: 'Answer', exact: true}).click();
+        await card.waitFor();
+        assert.equal(await line.count(), 0);
+        assert.ok((await terminal()).height < closed.height);
+        await page.keyboard.press('Escape');
+        await card.waitFor({state: 'detached'});
+        await line.waitFor();
+        await page.waitForFunction(height => document.querySelector('[data-pane]')!.parentElement!.getBoundingClientRect().height === height, closed.height);
+        // After the answer only what is on its way is left, with its Undo.
+        await page.route('**/board/answer', route => route.fulfill({json: {}}));
+        await line.getByRole('button', {name: 'Answer', exact: true}).click();
+        await page.waitForTimeout(600);
+        await card.getByRole('button', {name: /Yes/}).click();
+        await page.waitForFunction(() => !document.querySelector('[data-talk] [data-card][data-open]'));
+      }),
+    ));
+
+  test(`at ${where} px the menu and the tabs are as the person left them`, () =>
+    hub.open('#tab=kanban&token=good', view, async page => {
+      await live(page);
+      await shows(page, count => count === 30);
+      if (where === '390') return void (await page.getByRole('link', {name: /^Panes/}).waitFor({state: 'detached'}));
+      const menu = () => page.getByRole('link', {name: /^Kanban/}).boundingBox().then(box => box!.width);
+      const open = await menu();
+      assert.ok(open > 150, `opening Panes folded nothing: ${open} px`);
+      await page.getByText(/^Live · /).waitFor();
+      const tab = (await page.getByRole('navigation', {name: 'Agents'}).getByRole('link', {name: /Coordinator/}).boundingBox())!;
+      assert.ok(tab.y + tab.height <= (await page.locator('[data-pane]').boundingBox())!.y, 'the agents are above the terminal');
+      await page.getByRole('button', {name: /Collapse|Expand/}).click();
+      await page.waitForFunction(() => document.querySelector('a[href="#kanban"]')!.getBoundingClientRect().width < 60);
+      await page.evaluate(() => void (location.hash = 'kanban'));
+      await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
+      assert.ok((await menu()) < 60, 'one choice for every tab');
+      await page.reload();
+      await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
+      assert.ok((await menu()) < 60, 'kept over a reload');
+    }));
+}

@@ -740,6 +740,10 @@ pub(crate) enum Cmd {
         /// idle seat-hours today.
         #[arg(long, conflicts_with_all = ["log", "wakes"])]
         flow: bool,
+        /// The disk space the fleet cleared: total, since when, by day and by kind, how many
+        /// cleanups and the averages. All of the log, not a window.
+        #[arg(long, conflicts_with_all = ["log", "flow", "wakes", "since"])]
+        disk: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -1515,6 +1519,8 @@ mod tests {
             scorecard::By::Kind
         );
         assert!(Cli::try_parse_from(["agent-fleet", "stats", "--by", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--disk", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--disk", "--since", "7d"]).is_err());
     }
 
     #[test]

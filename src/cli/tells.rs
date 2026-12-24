@@ -457,6 +457,8 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
+                        rule: None,
+                        why: None,
                         lead,
                         reference,
                         question: said.clone(),

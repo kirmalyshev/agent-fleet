@@ -1380,6 +1380,8 @@ mod tests {
             crate::state::AskState::Open(Ask {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 project: "p".into(),
@@ -1419,6 +1421,8 @@ mod tests {
                 crate::state::AskState::Open(crate::state::Ask {
                     note_options: vec![],
                     not_urgent: false,
+                    rule: None,
+                    why: None,
                     lead: None,
                     reference: None,
                     project: "p".into(),
@@ -1438,9 +1442,12 @@ mod tests {
         s.asks.insert(
             "a0".into(),
             crate::state::AskState::Withdrawn(crate::state::Withdrawn {
+                answer: None,
                 ask: crate::state::Ask {
                     note_options: vec![],
                     not_urgent: false,
+                    rule: None,
+                    why: None,
                     lead: None,
                     reference: None,
                     project: "p".into(),

@@ -1269,6 +1269,8 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
                     note_options: vec![],
                     not_urgent: false,
+                    rule: None,
+                    why: None,
                     lead: None,
                     reference: None,
                     question,
@@ -1281,8 +1283,11 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
             }
             crate::slow::Step::Withdraw { ask, reason } => {
                 host.publish(
-                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn { reason }))
-                        .re(ask),
+                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn {
+                        answer: None,
+                        reason,
+                    }))
+                    .re(ask),
                 )
                 .await;
             }
@@ -2164,6 +2169,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "ship it?".into(),
@@ -2759,6 +2766,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: question.clone(),
@@ -3242,6 +3251,8 @@ mod tests {
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),
@@ -3351,6 +3362,7 @@ mod tests {
             20,
             "s",
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "on it".into(),
                 approve: false,
                 approves: None,
@@ -3367,6 +3379,7 @@ mod tests {
             71,
             "s",
             Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
                 reason: "cleared".into(),
             }),
         );

@@ -863,18 +863,20 @@ task or a question by name, switches light and dark, and signs out. `G` then a l
 `C` is Start new, `/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
 question, card or row, and `Enter` opens it. No key answers or approves on its own, and
 while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
-terminal. **Talk** has a few chords of its own, below.
+terminal. **Panes** has a few chords of its own, below.
 
-The board's **Talk** tab (#1397, #1465) shows the root coordinator's and the domain leads' panes
+The board's **Panes** tab (#1397, #1465) shows the root coordinator's and the domain leads' panes
 as real terminals: give the coordinator a task there and it spreads it across the leads. The
-agents are a list on the left, one large pane on the right, and the board's own menu folds to
-icons. Click the terminal to type into it.
+agents are tabs above one large pane (a phone has them as a list), and the board's menu stays as
+you left it, folded or not. Click the terminal to type into it.
 
-A row has a state mark, the name, how long ago this browser saw it change, and its open question,
-or its domain and host. Unread (bold, a blue dot) is a change since this browser last showed that
-agent. The coordinator is first, then who needs you, unread done, working and the rest; rows keep
-their places while the pointer or focus is in the list. A question that agent asked is under its
-terminal, the Inbox's own card with its Undo.
+A tab has a state mark and the name, how long ago this browser saw it change when it waits for
+you, and its host when that is not the hub's machine. A row of the phone's list has its open
+question, or its domain and host. Unread (bold, a blue dot) is a change since this browser last showed that
+agent. The coordinator is first, then who needs you, unread done, working and the rest; they keep
+their places while the pointer or focus is on them. A question that agent asked is one line under
+its terminal: **Answer** opens the Inbox's own card there, with its Undo, and Escape or your
+answer closes it; **Open in Inbox** goes to it.
 
 | Keys | Does |
 |---|---|
@@ -969,7 +971,7 @@ Tree; with all their tasks done it says so. A day after it was read, with no wor
 it leaves the list. One not delivered in 10 minutes says so. With
 no coordinator up the prompt says so and keeps your text.
 
-On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Talk, Agents and
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
 dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
 greys, the system font and larger controls.
@@ -1497,7 +1499,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks. The root gets the same text once a day as `DIGEST` |
-| `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today |
+| `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
