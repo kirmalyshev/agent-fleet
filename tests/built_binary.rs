@@ -1401,6 +1401,7 @@ fn ask_refuses_a_question_over_300_characters() {
         let out = cmd
             .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
             .args(["ask", "task:p/1", question, "--image", "no-such-file"])
+            .args(["--rule", "money", "--why", "It costs money."])
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path().join("data"))
             .env("XDG_CONFIG_HOME", home.path().join("config"))
@@ -1434,6 +1435,7 @@ fn ask_refuses_a_wall_of_text_in_context() {
         let out = cmd
             .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
             .args(["ask", "task:p/1", "Ship it?", "--context", context])
+            .args(["--rule", "money", "--why", "It costs money."])
             .args(["--image", "no-such-file"])
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path().join("data"))
@@ -1452,6 +1454,42 @@ fn ask_refuses_a_wall_of_text_in_context() {
     // A list passes on, to the picture that is not there.
     let err = ask("- https://example.com/1 one\n- https://example.com/2 two");
     assert!(err.contains("read no-such-file"), "{err}");
+}
+
+/// #1741: without `--rule` and `--why` nothing is raised or spooled, and the answer is the
+/// command to run again with both.
+#[test]
+fn ask_without_a_rule_or_a_reason_raises_nothing_and_says_how_to_ask_again() {
+    let home = tempfile::tempdir().unwrap();
+    for given in [
+        &[][..],
+        &["--rule", "money"],
+        &["--why", "w", "--rule", " "],
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
+            cmd.env_remove(k);
+        }
+        let out = cmd
+            .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
+            .args(["ask", "task:p/1", "Ship it now?"])
+            .args(given)
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", home.path().join("fleet"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{given:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("nothing was raised"), "{err}");
+        assert!(err.contains("ask task:p/1 'Ship it now?'"), "{err}");
+        assert!(
+            err.contains("--why '<one sentence>'") || given.contains(&"w"),
+            "{err}"
+        );
+        assert!(err.contains("merge approval, "), "{err}");
+    }
 }
 
 /// #761: `ask --image` reads and checks every picture before it raises anything, so a wrong file
@@ -1475,6 +1513,10 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
             "ask",
             "task:p/1",
             "which one?",
+            "--rule",
+            "money",
+            "--why",
+            "It costs money.",
             "--image",
             file.to_str().unwrap(),
         ])
