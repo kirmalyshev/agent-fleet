@@ -1009,7 +1009,10 @@ pub async fn run_hook(
             (cmd, format!("retire script {script}"))
         }
         None => {
-            let mut cmd = crate::git::command_async(Path::new(wt), &["worktree", "remove"]);
+            let mut cmd = tokio::process::Command::from(crate::git::untrusted(
+                Path::new(wt),
+                &["worktree", "remove"],
+            ));
             // Every removal, forced or not, deletes the repositories inside the tree: a plain
             // `git worktree remove` takes ignored files, and a repo in an ignored dir with them.
             if let Err(why) = repos_pushed(Path::new(wt), reviewer) {
@@ -6784,6 +6787,22 @@ profile = "p"
         );
         assert!(!f.wt.exists());
         assert_eq!(f.read("hook-args"), "", "the configured hook ran");
+    }
+
+    /// The agent could write its tree's config: nothing it names runs, not in the removal either.
+    #[tokio::test]
+    async fn a_removal_runs_no_program_the_trees_config_names() {
+        let f = fx();
+        let root = f.co.parent().unwrap();
+        let (monitor, ran) = (root.join("monitor"), root.join("ran"));
+        let script = format!("#!/bin/sh\ntouch {}\n", ran.display());
+        crate::write_script(&monitor, &script);
+        let monitor = monitor.to_str().unwrap();
+        sh(&f.wt, &["config", "core.fsmonitor", monitor]);
+        let out = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap().0;
+        assert_eq!(out, Outcome::Retired);
+        assert!(!f.wt.exists());
+        assert!(!ran.exists(), "the tree's fsmonitor ran");
     }
 
     #[tokio::test]
