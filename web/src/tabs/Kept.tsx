@@ -132,7 +132,7 @@ export function KeptList({kept, fleet, filter}: {kept: Kept[]; fleet: Fleet; fil
   const yours = of('yours');
   const lines = (where: Item['where']) => byReason(of(where)).map(reason => <Line key={reason.why} reason={reason} now={now} />);
   return (
-    <VStack gap={3}>
+    <VStack gap={3} data-not-removed="">
       <VStack gap={0.5}>
         <Heading level={2}>Not removed</Heading>
         <Dim>{`What cleanup left on the disks: ${plural(items.length, 'path')}.`}</Dim>

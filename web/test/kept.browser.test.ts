@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {rest} from './fleetFixture.ts';
-import {cutTables, fakeHub, overflow, shortened} from './harness.ts';
+import {cutTables, fakeHub, overflow} from './harness.ts';
 import {keptRecords} from './keptFixture.ts';
 
 const {open} = fakeHub(path => ({'/board': rest(), '/kept': keptRecords()})[path]);
@@ -29,7 +29,14 @@ for (const width of [390, 1440])
       await tab.getByRole('button', {name: 'Show 20 more of 82'}).press('Enter');
       assert.equal(await tab.locator('[data-kept]').count(), 45);
       assert.deepEqual(await overflow(tab), []);
-      assert.deepEqual(await tab.evaluate(shortened), []);
+      // Only the block: the trees' tables under it shorten their own headers on a phone. With
+      // letters wider than this machine's, as on a machine with other fonts.
+      await tab.evaluate(() => { document.body.style.letterSpacing = '0.06em'; });
+      assert.deepEqual(await tab.locator('[data-not-removed]').evaluate(block =>
+        [...block.querySelectorAll('*')]
+          .filter(node => getComputedStyle(node).textOverflow === 'ellipsis' && node.scrollWidth > node.clientWidth)
+          .map(node => node.textContent!.slice(0, 80))), []);
+      await tab.evaluate(() => { document.body.style.letterSpacing = ''; });
       assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       if (width > 390) assert.equal(await tab.evaluate(cutTables), 0);
     }));
