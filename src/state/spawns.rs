@@ -650,9 +650,7 @@ impl State {
     pub fn refuses_provenance(&self, e: &Event, own: Option<&str>) -> Option<String> {
         let own = own?;
         let who = e.actor.id.as_str();
-        fn host_of(agent: &str) -> Option<&str> {
-            agent.strip_prefix("agent:")?.split('/').next()
-        }
+        use crate::agent_id::agent_host as host_of;
         let own_host = who.strip_prefix("host:") == Some(own);
         let root = self.is_root(who);
         let crate::event::Body::Known(k) = &e.body else {

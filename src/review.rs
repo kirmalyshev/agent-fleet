@@ -14,6 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration, Utc};
 
+use crate::agent_id::agent_place;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
 use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
@@ -319,12 +320,26 @@ struct WorkerFacts {
     force_light: bool,
 }
 
-/// `agent:<host>/<session>/<name>`'s host and session.
-fn agent_place(agent: &str) -> Option<(&str, &str)> {
-    let mut parts = agent.strip_prefix("agent:")?.split('/');
-    let host = parts.next()?;
-    let session = parts.next()?;
-    (!host.is_empty() && !session.is_empty()).then_some((host, session))
+/// The repository the worker of `ready` was spawned in: its spawn's (`sp`), since the tree is the
+/// spawn's too, else the READY's own copy, kept because the spawn record prunes first. The host
+/// that owes the reviewer and the merge gate that predicts it both ask here.
+pub(crate) fn worker_repo<'a>(
+    sp: Option<&'a crate::state::Spawn>,
+    ready: &'a crate::pr_lifecycle::Ready,
+) -> Option<&'a str> {
+    sp.map(|sp| sp.request.repo.as_str())
+        .or(ready.repo.as_deref())
+}
+
+/// The profile the worker of `ready` runs: the one its READY recorded, else its spawn's (`sp`).
+pub(crate) fn worker_profile<'a>(
+    sp: Option<&'a crate::state::Spawn>,
+    ready: &'a crate::pr_lifecycle::Ready,
+) -> Option<&'a str> {
+    ready
+        .profile
+        .as_deref()
+        .or_else(|| sp.map(|sp| sp.request.profile.as_str()))
 }
 
 /// A connected repository's fleet.toml and its `review_brief` template, read.
@@ -425,12 +440,7 @@ pub fn due(
                 key: None,
             })
         };
-        // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
-        // `reviewer_candidate`: both judge the same tree.
-        let Some(worker_repo) = sp
-            .map(|sp| sp.request.repo.clone())
-            .or_else(|| ready.repo.clone())
-        else {
+        let Some(worker_repo) = worker_repo(sp, ready).map(str::to_string) else {
             out.push(owed(format!("{worker}'s repository is unknown")));
             continue;
         };
@@ -438,11 +448,7 @@ pub fn due(
             out.push(owed(format!("{worker_repo} is not connected on {host}")));
             continue;
         };
-        let Some(profile) = ready
-            .profile
-            .clone()
-            .or_else(|| sp.map(|sp| sp.request.profile.clone()))
-        else {
+        let Some(profile) = worker_profile(sp, ready).map(str::to_string) else {
             continue;
         };
         let Some(rvs) = repo

@@ -17,6 +17,8 @@ use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::agent_id::agent_place;
+
 mod rebuild;
 mod serve;
 
@@ -564,12 +566,17 @@ enum ReviewDue {
     Reviewed { sha: String, findings: u64 },
 }
 
-/// `agent:<host>/<session>/<name>`'s host and session.
-fn worker_place(agent: &str) -> Option<(&str, &str)> {
-    let mut parts = agent.strip_prefix("agent:")?.split('/');
-    let host = parts.next()?;
-    let session = parts.next()?;
-    (!host.is_empty() && !session.is_empty()).then_some((host, session))
+/// Whether nobody on `host` can write any more at `now`: its last report is older than
+/// `HOST_LIVE`. A host with no record may have just started and not reported yet, so its silence
+/// counts from `since`.
+fn silent(
+    state: &crate::state::State,
+    host: &str,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let last = state.hosts.get(host).map_or(since, |h| h.ts);
+    now - last > crate::doctor::HOST_LIVE
 }
 
 /// The reviewer a READY whose spawn is not folded yet will become, or why none can start. The
@@ -582,23 +589,19 @@ fn reviewer_candidate(
     sha: &str,
     worker: &str,
     since: DateTime<Utc>,
-    worker_repo: Option<&str>,
+    worker_repo: &str,
     reviewer_profile: &str,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
 ) -> ReviewDue {
-    let Some((worker_host, session)) = worker_place(worker) else {
+    let Some((worker_host, session)) = agent_place(worker) else {
         return ReviewDue::Gone {
             sha: sha.into(),
             why: format!("the worker id {worker} does not name its host and session"),
         };
     };
     let host = state.hosts.get(worker_host);
-    let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
-    // A missing record may be a host that has just started and not reported yet. Past one liveness
-    // window, though, there is no writer left that can owe this spawn.
-    let missing = host.is_none() && now - since > crate::doctor::HOST_LIVE;
-    if stale || missing {
+    if silent(state, worker_host, since, now) {
         return ReviewDue::Gone {
             sha: sha.into(),
             why: format!(
@@ -606,25 +609,6 @@ fn reviewer_candidate(
             ),
         };
     }
-    // The tree is the worker spawn's answered one, when there is one. Whether its absence is
-    // fatal is placement-specific: a borrowed review — the worker's tree or a submodule
-    // checkout inside it — needs it; a fresh one does not.
-    let sp = crate::spawn::find_spawn(state, worker);
-    let worker_repo = sp
-        .map(|sp| sp.request.repo.as_str())
-        .or(worker_repo)
-        .unwrap_or(repo);
-    let tree = sp.and_then(|sp| {
-        (!sp.request.in_place).then_some(())?;
-        sp.result()
-            .filter(|r| r.ok)
-            .and_then(|r| r.worktree.as_deref())
-    });
-    // review::want borrows a proven initialized submodule checkout for a cross-repository PR
-    // (#617). Otherwise it makes a fresh tree in the PR's repository when the host that will run
-    // it connects one and its fleet.toml knows the reviewer profile, or in the worker's
-    // repository fetching the PR there. Claude's trust question is about the checkout the
-    // reviewer actually opens, so the gate mirrors that choice.
     // `review::route` is the one resolver of the reviewer's checkout and profile; what the
     // writer has loaded is what the PR's and the worker's fleet.toml, read here, define for the
     // repositories its host reports connected. A repository whose file could not be read here
@@ -682,17 +666,14 @@ fn reviewer_candidate(
         };
     }
     let checkout_repo = route.repo.as_str();
-    let borrowable_tree = if worker_repo.eq_ignore_ascii_case(repo) {
-        tree.is_some()
-    } else {
-        false
-    };
     match crate::review::reviewer_place(
         state,
         (route.profile.kind.as_str(), pin),
         worker_host,
         checkout_repo,
-        borrowable_tree,
+        // Whether it borrows the worker's tree decides where on the host it works, never which
+        // host, and the gate predicts only the host.
+        false,
     ) {
         Ok(place) => ReviewDue::Waiting {
             agent: format!("agent:{}/{session}/{name}", place.host),
@@ -746,18 +727,13 @@ fn review_due(
             since,
             ..
         } if same_sha(at, &ready.sha) => {
-            if let Some((reviewer_host, _)) = worker_place(reviewer) {
-                let host = state.hosts.get(reviewer_host);
-                let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
-                // A missing record may be a host that has just started and not reported yet.
-                // Past one liveness window, though, there is no live writer behind this reviewer.
-                let missing = host.is_none() && now - *since > crate::doctor::HOST_LIVE;
-                if stale || missing {
-                    return Some(ReviewDue::Gone {
-                        sha: at.clone(),
-                        why: format!("its host {reviewer_host} is not live"),
-                    });
-                }
+            if let Some((host, _)) = agent_place(reviewer)
+                && silent(state, host, *since, now)
+            {
+                return Some(ReviewDue::Gone {
+                    sha: at.clone(),
+                    why: format!("its host {host} is not live"),
+                });
             }
             let down_since = match &open.review {
                 ReviewState::Requested { down_since, .. }
@@ -780,9 +756,8 @@ fn review_due(
             })
         }
         _ => {
-            let profile = ready.profile.as_deref().or_else(|| {
-                crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
-            })?;
+            let sp = crate::spawn::find_spawn(state, &ready.worker);
+            let profile = crate::review::worker_profile(sp, ready)?;
             let wr = worker_repo_of(state, repo, ready);
             if let Some(why) = cfg.unreadable.get(&wr) {
                 return Some(ReviewDue::Misplaced {
@@ -798,7 +773,7 @@ fn review_due(
                 &ready.sha,
                 &ready.worker,
                 ready.at,
-                Some(&wr),
+                &wr,
                 reviewer_profile,
                 cfg,
                 now,
@@ -807,17 +782,16 @@ fn review_due(
     }
 }
 
-/// The repository the READY's worker was spawned in: its spawn record's, else the READY's own,
-/// else the PR's.
+/// The repository the READY's worker was spawned in (`review::worker_repo`), else the PR's.
 fn worker_repo_of(
     state: &crate::state::State,
     repo: &str,
     ready: &crate::pr_lifecycle::Ready,
 ) -> String {
-    crate::spawn::find_spawn(state, &ready.worker)
-        .map(|sp| sp.request.repo.clone())
-        .or_else(|| ready.repo.clone())
-        .unwrap_or_else(|| repo.to_string())
+    let sp = crate::spawn::find_spawn(state, &ready.worker);
+    crate::review::worker_repo(sp, ready)
+        .unwrap_or(repo)
+        .to_string()
 }
 
 /// `7m`, `1h2m` or `45s`: how long a review has run, compact enough for a refusal line.
@@ -864,7 +838,7 @@ async fn review_gate(
     let owed_by = state
         .open_pr(a.repo, a.pr)
         .and_then(|open| open.ready.as_ref())
-        .and_then(|ready| worker_place(&ready.worker))
+        .and_then(|ready| agent_place(&ready.worker))
         .map(|(host, _)| host);
     match review_due(state, a.repo, a.pr, cfg, now) {
         None => Ok(()),
@@ -2379,7 +2353,7 @@ mod tests {
             if !wr.eq_ignore_ascii_case(repo) && cfg.of(repo, &wr).is_none() {
                 cfg.others.insert(wr.clone(), cfg.profiles.clone());
             }
-            if let Some((wh, _)) = worker_place(&ready.worker)
+            if let Some((wh, _)) = agent_place(&ready.worker)
                 && let Some(h) = state.hosts.get_mut(wh)
                 && !h.repos.iter().any(|r| r.eq_ignore_ascii_case(&wr))
             {
