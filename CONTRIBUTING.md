@@ -251,8 +251,8 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 ## CI
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
-checks formatting and runs clippy with warnings as errors in one job and tests in another, and
-`build` passes only when both did; on macOS it runs
+checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
+(`test`), both required of a PR; on macOS it runs
 clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
 forty minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles

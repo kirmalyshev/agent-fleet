@@ -70,22 +70,6 @@ jobs:
       timeout-minutes: 1
       run: find target/debug -type f -executable -size +50M -delete
 
-  # The check the merge gate reads. It runs whatever became of its parts and passes only when each
-  # succeeded: a skipped job would count as success.
-  build:
-    needs: [clippy, test]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - name: Every part succeeded
-      timeout-minutes: 1
-      env:
-        RESULTS: ${{ join(needs.*.result, ' ') }}
-      run: |
-        echo "$RESULTS"
-        [ "$RESULTS" = "success success" ]
-
   # Which PRs take the macOS build before the merge (#1433). A push to main always runs it, so
   # this job does not.
   changes:
@@ -208,7 +192,8 @@ jobs:
       timeout-minutes: 5
       run: npm run test:shard -- ${{ matrix.shard }}
 
-  # The check the merge gate reads, as `build` is for Rust.
+  # One check for the web tests: it passes only when each part did; a skipped job would count as
+  # success.
   web:
     needs: [web-shard, host-install]
     if: always()
@@ -328,12 +313,13 @@ jobs:
     # `changes` is skipped on a push: without a status function here, so would this be.
     if: >-
       !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.build.result == 'success' &&
+      needs.clippy.result == 'success' &&
+      needs.test.result == 'success' &&
       needs.build-macos.result == 'success' &&
       needs.web.result == 'success' &&
       needs.host-install.result == 'success' &&
       needs.binary.result == 'success'
-    needs: [build, build-macos, web, host-install, binary]
+    needs: [clippy, test, build-macos, web, host-install, binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
