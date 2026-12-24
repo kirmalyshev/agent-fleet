@@ -1,5 +1,6 @@
 // The Worktrees tab's rows.
-import {matches, shortId} from './findings.ts';
+import {matches} from './findings.ts';
+import {named} from './team.ts';
 import {branchName, indexes, taskRef, type TaskRef, type Flag, type Fleet, type Procs, type Worktree} from './fleet.ts';
 
 export type Row = {
@@ -7,7 +8,9 @@ export type Row = {
   /** Absent for processes left by a worktree that was deleted. */
   worktree?: Worktree;
   branch: string;
+  /** Whom the row names (#1718): a lead for its team's agents, who are in `members`. */
   agents: string[];
+  members: string[];
   /** The open tasks of the agents in it. */
   tasks: TaskRef[];
   host: string;
@@ -36,9 +39,10 @@ export function worktreeRows(fleet: Fleet, filter: string): Group[] {
       .sort(([, a], [, b]) => Date.parse(b.since ?? '') - Date.parse(a.since ?? ''))
       .map(([id, task]) => taskRef(id, task));
     const repo = worktree?.repo.split('/').pop() ?? '';
-    if (!matches(filter, key, repo, worktree?.branch, agents.join(' '), tasks.map(t => `${t.name} ${t.title}`).join(' '))) continue;
+    const who = agents.map(id => named(fleet, id));
+    if (!matches(filter, key, repo, worktree?.branch, agents.join(' '), who.map(w => w.head).join(' '), tasks.map(t => `${t.name} ${t.title}`).join(' '))) continue;
     const row: Row = {
-      key, worktree, branch: worktree ? branchName(worktree) : 'worktree deleted', agents: agents.map(shortId), tasks,
+      key, worktree, branch: worktree ? branchName(worktree) : 'worktree deleted', agents: [...new Set(who.map(w => w.head))], members: who.flatMap(w => w.member ?? []), tasks,
       host: worktree?.host ?? running?.host ?? '', path: worktree?.path ?? running?.path ?? '', procs: running, flags: ix.flags(key),
     };
     const isQuiet = worktree && worktree.in_main && !worktree.unpushed && !worktree.dirty

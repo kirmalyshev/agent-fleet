@@ -459,6 +459,50 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Reads the hub's state each `poll` until `pick` takes an answer from it, for `limit`. A hub that
+/// refuses the read ends the wait. One that does not answer is asked again, and why is said once
+/// per reason. `Err` inside is the time limit: the hub's last error for the caller's message, or
+/// nothing when the hub answered to the end.
+pub(crate) async fn follow<T, Fut>(
+    fetch: impl Fn() -> Fut,
+    what: &str,
+    poll: Duration,
+    limit: Duration,
+    mut pick: impl FnMut(State) -> Option<T>,
+) -> Result<std::result::Result<T, String>>
+where
+    Fut: Future<Output = Result<State>>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut last: Option<String> = None;
+    loop {
+        match fetch().await {
+            Ok(s) => {
+                if let Some(answer) = pick(s) {
+                    return Ok(Ok(answer));
+                }
+                last = None;
+            }
+            Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                bail!("waiting for the {what}: {e:#}");
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if last.as_deref() != Some(e.as_str()) {
+                    eprintln!("waiting for the {what}: the hub did not answer: {e}");
+                }
+                last = Some(e);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Err(last
+                .map(|e| format!("; the hub's last error: {e}"))
+                .unwrap_or_default()));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 #[derive(Clone)]
 enum Post {
     Ok {
@@ -1260,6 +1304,59 @@ mod tests {
     use crate::event::*;
     use crate::hub::{Hub, router};
     use axum::response::IntoResponse;
+
+    /// One wait for every command that follows a request: found, refused, and out of time with
+    /// and without a hub that answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_followed_answer_is_taken_refused_or_out_of_time() {
+        let asked = std::cell::Cell::new(0);
+        let sec = Duration::from_secs(1);
+        let run = |answers: fn(u32) -> Result<State>, found: u32| {
+            asked.set(0);
+            let asked = &asked;
+            let fetch = move || {
+                asked.set(asked.get() + 1);
+                std::future::ready(answers(asked.get()))
+            };
+            async move {
+                let pick = |_: State| (asked.get() == found).then_some(found);
+                follow(fetch, "test result", sec, 5 * sec, pick).await
+            }
+        };
+        let up = |_| Ok(State::default());
+        // A hub that restarts is asked again.
+        let back = |n| {
+            if n < 3 {
+                Err(anyhow!("down"))
+            } else {
+                Ok(State::default())
+            }
+        };
+        assert_eq!(run(back, 4).await.unwrap(), Ok(4));
+        assert_eq!(run(up, 99).await.unwrap(), Err(String::new()));
+        assert_eq!(
+            asked.get(),
+            6,
+            "asked once more at the limit, then no longer"
+        );
+        let down = |_| Err(anyhow!("down"));
+        let silent = run(down, 99).await.unwrap().unwrap_err();
+        assert_eq!(silent, "; the hub's last error: down");
+        // An error the hub got over is not why the answer is missing.
+        assert_eq!(run(back, 99).await.unwrap(), Err(String::new()));
+        let refused = |_| {
+            Err(anyhow!(Refused {
+                status: StatusCode::UNAUTHORIZED,
+                message: "no token".into(),
+            }))
+        };
+        let why = run(refused, 1).await.unwrap_err().to_string();
+        assert!(
+            why.starts_with("waiting for the test result: hub refused"),
+            "{why}"
+        );
+        assert_eq!(asked.get(), 1, "a refusal is not asked again");
+    }
 
     #[test]
     fn named_instances_live_under_instances() {

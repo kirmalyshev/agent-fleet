@@ -55,10 +55,10 @@ export const dur = (ms: number | null | undefined) =>
   : ms < 60000 ? `${(ms / 1000).toFixed(1)} s`
   : `${Math.floor(ms / 60000)}m ${String(Math.round(ms / 1000) % 60).padStart(2, '0')}s`;
 
-export function resourceRows({state}: Rest, filter: string) {
+export function resourceRows({state, under = {}}: Rest, filter: string) {
   const resources = Object.entries(state.resources)
     .map(([key, r]) => ({key, holder: r.holder, waiting: r.waiting ?? []}))
-    .filter(r => matches(filter, r.key, r.holder?.scope, r.holder?.cwd, ...r.waiting.map(w => w.scope)));
+    .filter(r => matches(filter, r.key, r.holder?.scope, r.holder?.cwd, ...r.waiting.map(w => w.scope), ...[r.holder, ...r.waiting].map(h => under[h?.scope ?? ''])));
   const limits = Object.entries(state.limits ?? {}).map(([key, limit]) => ({key, ...limit}));
   const quotas = Object.entries(state.quotas ?? {})
     .filter(([key, q]) => matches(filter, key, q.plan, q.kind))

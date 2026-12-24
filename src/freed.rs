@@ -131,6 +131,8 @@ pub struct Cut {
     pub repo: Option<String>,
     /// True for a disk sweep's notice, false for a retire.
     pub swept: bool,
+    // lint-allow(wire): `Report` is read without `deny_unknown_fields`, and the three fields
+    // flattened here are the same names a hub from before wrote on the cut itself.
     #[serde(flatten)]
     pub sum: Sum,
     /// `sum.bytes` by kind, as far as `disk.freed` records name it: the rest is in none.
