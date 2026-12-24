@@ -1,5 +1,6 @@
 //! Oh My Pi.
 
+use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Compaction, Offer, Program};
@@ -30,6 +31,14 @@ pub(super) const OMP: Program = Program {
         resume_word: "--resume",
         coordinator: Coordinator::Args(coordinator),
         t3code: None,
+    },
+    account: Account {
+        quota: Quota::Unread,
+        gate: Gate::Spent,
+        shared_rate_limit: false,
+        account_per_home: false,
+        endpoint: None,
+        sessions: Sessions::Unknown,
     },
 };
 

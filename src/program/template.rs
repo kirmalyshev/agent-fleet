@@ -3,6 +3,7 @@
 //! is the careful one, the same an unknown kind gets, so each may stay until a live run of the
 //! program shows better. Compiled in tests only: no build of the fleet holds it.
 
+use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Compaction, Offer, Program};
@@ -57,12 +58,29 @@ pub(super) const PROGRAM: Program = Program {
         coordinator: Coordinator::No,
         t3code: None,
     },
+    account: Account {
+        // A file it writes, or a run of it that prints its limits. Until then only its screen says
+        // that it is out.
+        quota: Quota::Unread,
+        // `Floors` when a session may drain what is left and strand the others on the host.
+        gate: Gate::Spent,
+        // `true` when one agent at a rate limit means that all on the host are.
+        shared_rate_limit: false,
+        // `true` when `start.home`'s variable holds another login.
+        account_per_home: false,
+        // Lets the fleet see the balance of a key, for a provider in `src/provider.rs`.
+        endpoint: None,
+        // For one that writes another program's files; a format of its own is a new variant, and
+        // a reader beside `transcripts.rs`.
+        sessions: Sessions::Unknown,
+    },
 };
 
 /// Each answer above is the one the fleet gives a kind it has never heard of. A question added to
 /// `Program` or its parts does not compile here until it is answered.
 #[test]
 fn the_template_answers_as_an_unknown_program_does() {
+    use super::account::{floors, own_account, sessions_of, shares_rate_limit};
     use super::screen::{Lines, input_box_shows};
     use super::start::{before_brief, resume_args, resume_command, setup_of};
     let none = "no-such-program";
@@ -76,6 +94,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         ends_turn_with,
         screen,
         start,
+        account,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input);
@@ -135,4 +154,18 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(resume.is_none() && resume_args(none, "s", &[]).is_none());
     assert_eq!(resume_command(none, "s"), format!("{none} {resume_word} s"));
     assert!(matches!(coordinator, Coordinator::No));
+
+    let Account {
+        quota,
+        gate,
+        shared_rate_limit,
+        account_per_home,
+        endpoint,
+        sessions,
+    } = account;
+    assert!(matches!(quota, Quota::Unread) && endpoint.is_none());
+    assert!(matches!(gate, Gate::Spent) && floors(none).is_none());
+    assert_eq!(shared_rate_limit, shares_rate_limit(none));
+    assert!(!account_per_home && own_account(none, &Default::default()).is_none());
+    assert!(sessions == sessions_of(none));
 }

@@ -1,25 +1,16 @@
 //! The host's quota: each agent program's usage read on the quota tick (agy's `/usage` probe
-//! among them) and published when it changed, and the coordinator's rotation nudge that runs on
-//! the same tick.
+//! among them, `Account::quota`) and published when it changed, and the coordinator's rotation
+//! nudge that runs on the same tick.
 
 use super::*;
+use crate::program::account::{Quota, QuotaProbe, own_account};
+use crate::program::{PROGRAMS, Program};
+use crate::provider::Provider;
 
 /// How often a key's balance is asked for.
 const BALANCE_EVERY: Duration = Duration::from_secs(300);
 /// How often the host reads each agent program's usage quota.
 pub(super) const QUOTA_EVERY: Duration = Duration::from_secs(60);
-
-/// `devin auth status` refreshes devin's cached quota; run at most this often.
-const DEVIN_STATUS_EVERY: Duration = Duration::from_secs(15 * 60);
-
-/// agy's `/usage` probe starts a CLI process; five minutes is fresh enough for the ten-minute
-/// spawn gate without multiplying its logs or process churn. The probe's own log goes to the
-/// null device, so it does not write one `cli-*.log` per read.
-const AGY_PROBE_EVERY: Duration = Duration::from_secs(5 * 60);
-#[cfg(not(windows))]
-const NULL_DEVICE: &str = "/dev/null";
-#[cfg(windows)]
-const NULL_DEVICE: &str = "NUL";
 
 /// What the quota sampler remembers between reads.
 #[derive(Default)]
@@ -28,10 +19,10 @@ pub(super) struct Quotas {
     published: HashMap<String, AgentQuota>,
     /// Sources already reported missing this run.
     missing: HashSet<String>,
-    /// When `devin auth status` last ran.
-    devin_status: Option<Instant>,
-    /// The asynchronous `agy /usage` probe; joining it never blocks the scan loop.
-    agy_probe: Job<Option<AgentQuota>>,
+    /// When each program was last run to write its file anew.
+    refreshed: HashMap<&'static str, Instant>,
+    /// The probe of each program, asynchronous: joining one never blocks the scan loop.
+    probes: HashMap<&'static str, Job<Option<AgentQuota>>>,
     balances: Job<Vec<(String, Result<AgentQuota, String>)>>,
 }
 
@@ -102,19 +93,12 @@ async fn command_output_partial(
     })
 }
 
-/// Reads each key's file as a spawn does and asks OpenRouter what it may still spend.
-async fn balances(
-    host: String,
-    keys: BTreeMap<String, (String, String)>,
-    home: PathBuf,
-) -> Vec<(String, Result<AgentQuota, String>)> {
+/// Reads each key's file as a spawn does and asks its provider what it may still spend.
+async fn balances(host: String, keys: Keys, home: PathBuf) -> Vec<(String, Balance)> {
     let mut out = Vec::new();
-    for (kind, (var, path)) in keys {
+    for (kind, (provider, var, path)) in keys {
         let read = match crate::fleet_config::read_env_file(&var, &path, &home) {
-            Ok(key) => {
-                let base = crate::quota::OPENROUTER;
-                crate::quota::openrouter_balance(base, &host, &kind, &key).await
-            }
+            Ok(key) => provider.balance_of(&host, &kind, &key).await,
             Err(e) => Err(format!("{e:#}")),
         };
         out.push((kind, read));
@@ -122,20 +106,16 @@ async fn balances(
     out
 }
 
-/// One `agy -p "/usage"` probe. stdin is /dev/null because a logged-out CLI otherwise waits for
-/// an authentication code; the timeout kills the process rather than letting it hold the host's
-/// quota loop.
-async fn agy_probe(host: String) -> Option<AgentQuota> {
-    agy_probe_cmd(
-        Path::new("agy"),
-        host,
-        tokio::time::sleep(Duration::from_secs(20)),
-    )
-    .await
-}
+/// By quota account: whose key it is, and the variable and file that hold it.
+type Keys = BTreeMap<String, (&'static Provider, String, String)>;
+type Balance = Result<AgentQuota, String>;
 
-async fn agy_probe_cmd(
+/// One probe of `program`. stdin is /dev/null because a logged-out CLI (agy) otherwise waits for
+/// an authentication code; `stop` kills the process rather than letting it hold the host's quota
+/// loop.
+async fn probe_once(
     program: &Path,
+    probe: &QuotaProbe,
     host: String,
     stop: impl std::future::Future<Output = ()>,
 ) -> Option<AgentQuota> {
@@ -144,23 +124,14 @@ async fn agy_probe_cmd(
     let read_at = Utc::now();
     let mut command = tokio::process::Command::new(program);
     command
-        .args([
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--log-file",
-            NULL_DEVICE,
-        ])
+        .args(probe.run.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let out = command_output_partial(command, stop).await?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    crate::quota::agy_output(&host, &stdout, read_at)
-        .or_else(|| crate::quota::agy_output(&host, &stderr, read_at))
+    let read = |bytes: &[u8]| (probe.read)(&host, &String::from_utf8_lossy(bytes), read_at);
+    read(&out.stdout).or_else(|| read(&out.stderr))
 }
 
 impl Host {
@@ -499,14 +470,14 @@ impl Host {
         (out, complete)
     }
 
-    /// The balance of each OpenRouter key this host's profiles name (#1694), by quota account:
-    /// the `env_file` entry that holds it.
-    fn openrouter_keys(&self) -> BTreeMap<String, (String, String)> {
+    /// Each key this host's profiles name that a known provider can be asked about (#1694).
+    fn provider_keys(&self) -> Keys {
         let mut out = BTreeMap::new();
         for profile in self.every_profile().0 {
-            if let Some(var) = crate::quota::openrouter_var(&profile) {
+            if let Some((provider, var)) = crate::provider::of(&profile) {
                 let path = profile.env_file[&var].clone();
-                out.insert(crate::fleet_config::quota_kind(&profile), (var, path));
+                let account = crate::fleet_config::quota_kind(&profile);
+                out.insert(account, (provider, var, path));
             }
         }
         out
@@ -526,13 +497,11 @@ impl Host {
         for profile in profiles {
             // Any claude profile with a config dir of its own writes its own file, whatever
             // account it is counted under.
-            let Some(raw) = profile.env.get("CLAUDE_CONFIG_DIR") else {
+            let Some(raw) = own_account(&profile.kind, &profile.env) else {
                 continue;
             };
-            if profile.kind != "claude"
-                || raw.is_empty()
-                || Path::new(raw) == Path::new("~/.claude")
-            {
+            let program = Program::of(&profile.kind);
+            if !program.is_some_and(|p| matches!(p.account.quota, Quota::StatusLine)) {
                 continue;
             }
             out.insert((
@@ -547,30 +516,26 @@ impl Host {
     /// anything but `read_at` changed — and once at start. A source that is not there is
     /// skipped; each is logged as missing at most once per host start.
     pub(super) async fn quota_once(&self, q: &mut Quotas) {
-        // The devin CLI refreshes its own cache when a Devin starts; nudge it otherwise.
-        if q.devin_status
-            .is_none_or(|t| t.elapsed() >= DEVIN_STATUS_EVERY)
-            && on_path("devin")
-        {
-            q.devin_status = Some(Instant::now());
-            tokio::spawn(async {
-                let mut c = tokio::process::Command::new("devin");
-                c.args(["auth", "status"]);
-                let _ = crate::kill::limited(c, Duration::from_secs(30)).await;
-            });
-        }
         let host = &self.cfg.host;
-        for (kind, read) in [
-            (
-                "codex",
-                crate::quota::codex_sessions().map(|d| crate::quota::codex(host, &d)),
-            ),
-            (
-                "devin",
-                crate::quota::devin_cache().map(|d| crate::quota::devin(host, &d)),
-            ),
-        ] {
-            self.publish_quota(q, kind, read.flatten(), false).await;
+        for p in PROGRAMS {
+            let Quota::File(file) = &p.account.quota else {
+                continue;
+            };
+            if let Some(run) = &file.refresh
+                && q.refreshed
+                    .get(p.kind)
+                    .is_none_or(|t| t.elapsed() >= run.every)
+                && on_path(p.process)
+            {
+                q.refreshed.insert(p.kind, Instant::now());
+                tokio::spawn(async {
+                    let mut c = tokio::process::Command::new(p.process);
+                    c.args(run.args);
+                    let _ = crate::kill::limited(c, run.limit).await;
+                });
+            }
+            let read = (file.dir)().and_then(|d| crate::quota::from_file(host, &d, file));
+            self.publish_quota(q, p.kind, read, false).await;
         }
         let home = crate::tmpdir::home();
         let (sources, complete) = self.claude_account_sources();
@@ -604,7 +569,7 @@ impl Host {
                 .last()
                 .is_none_or(|t| t.elapsed() >= BALANCE_EVERY)
         {
-            let keys = self.openrouter_keys();
+            let keys = self.provider_keys();
             if let (false, Some(home)) = (keys.is_empty(), home) {
                 q.balances.start(balances(host.clone(), keys, home));
             }
@@ -620,20 +585,25 @@ impl Host {
                 self.publish_quota(q, &kind, read.ok(), true).await;
             }
         }
-        if !q.agy_probe.running()
-            && q.agy_probe
-                .last()
-                .is_none_or(|t| t.elapsed() >= AGY_PROBE_EVERY)
-            && on_path("agy")
-        {
-            q.agy_probe.start(agy_probe(host.clone()));
-        }
-        if let Some(res) = q.agy_probe.take_finished().await {
-            let read = res.ok().flatten();
-            // Unlike the file/cache readers, this probe's `read_at` is the only freshness fact
-            // the fleet has. Publish it even when the buckets are unchanged; a suppressed
-            // heartbeat would look exactly like a dead probe ten minutes later.
-            self.publish_quota(q, "agy", read, true).await;
+        for p in PROGRAMS {
+            let Quota::Probe(probe) = &p.account.quota else {
+                continue;
+            };
+            let job = q.probes.entry(p.kind).or_default();
+            if !job.running()
+                && job.last().is_none_or(|t| t.elapsed() >= probe.run.every)
+                && on_path(p.process)
+            {
+                let stop = tokio::time::sleep(probe.run.limit);
+                job.start(probe_once(Path::new(p.process), probe, host.clone(), stop));
+            }
+            if let Some(res) = job.take_finished().await {
+                let read = res.ok().flatten();
+                // Unlike the file/cache readers, this probe's `read_at` is the only freshness fact
+                // the fleet has. Publish it even when the buckets are unchanged; a suppressed
+                // heartbeat would look exactly like a dead probe ten minutes later.
+                self.publish_quota(q, p.kind, read, true).await;
+            }
         }
     }
 }
@@ -645,6 +615,13 @@ mod tests {
 
     /// Above every platform's pid_max (macOS 99999, Linux 4194304), so never a live process.
     const DEAD_PID: u32 = 999_999_999;
+
+    fn agy() -> &'static QuotaProbe {
+        match &Program::of("agy").unwrap().account.quota {
+            Quota::Probe(probe) => probe,
+            _ => panic!("agy's quota is its own answer"),
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -667,7 +644,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        let q = agy_probe_cmd(&program, "h".into(), stop).await.unwrap();
+        let q = probe_once(&program, agy(), "h".into(), stop).await.unwrap();
         assert!(
             q.exhausted && q.windows.is_empty(),
             "the partial output still proves the host is logged out"
@@ -694,7 +671,11 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        assert!(agy_probe_cmd(&program, "h".into(), stop).await.is_some());
+        assert!(
+            probe_once(&program, agy(), "h".into(), stop)
+                .await
+                .is_some()
+        );
         let pid: i32 = std::fs::read_to_string(&helper)
             .unwrap()
             .trim()

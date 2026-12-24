@@ -10,8 +10,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::program::account::{Sessions, sessions_of};
+
 /// Claude's truncation length: at it the folder name picks up a hash we cannot decode.
 const MAX_NAME: usize = 200;
+
+/// Whether an agent of `profile` leaves what this file reads.
+fn claudes(profile: &crate::fleet_config::Profile) -> bool {
+    sessions_of(&profile.kind) == Sessions::Claude
+}
 
 /// The folder name for `path` under `<config dir>/projects/` and the scratch root: every char
 /// that is not an ASCII letter or digit a `-`.
@@ -317,7 +324,7 @@ pub fn for_agent(
     let Some(prof) = profile.and_then(|p| cfg.profiles.get(p)) else {
         return Vec::new();
     };
-    if prof.kind != "claude" {
+    if !claudes(prof) {
         return Vec::new();
     }
     let name = encode(&crate::scan::real(wt));
@@ -370,7 +377,7 @@ pub fn project_dirs<'a>(
         let Ok((cfg, _)) = crate::fleet_config::load_in(c, machine) else {
             continue;
         };
-        for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
+        for p in cfg.profiles.values().filter(|p| claudes(p)) {
             dirs.insert(config_dir(&p.unset_env, &p.env, home, &env));
         }
     }
@@ -422,7 +429,7 @@ pub fn config_dirs(
             continue;
         }
         let (cfg, _) = crate::fleet_config::load_in(&c, machine).map_err(|e| format!("{e:#}"))?;
-        for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
+        for p in cfg.profiles.values().filter(|p| claudes(p)) {
             dirs.insert(config_dir(&p.unset_env, &p.env, home, &env));
         }
     }

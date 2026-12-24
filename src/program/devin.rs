@@ -1,14 +1,18 @@
 //! Devin's CLI.
 
-use chrono::{DateTime, Duration, Utc};
+use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Duration, Utc};
+use serde_json::Value;
+
+use super::account::{Account, Gate, Quota, QuotaFile, Run, Sessions};
 use super::screen::{
     Lines, ProgramScreen, RL_DEFAULT, Screen, StateReader, alert_icon, last_said, notice_text,
     plain, retry_in,
 };
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Compaction, Offer, Program};
-use crate::event::{AgentState, StuckCause};
+use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const DEVIN: Program = Program {
     kind: "devin",
@@ -36,6 +40,25 @@ pub(super) const DEVIN: Program = Program {
         resume_word: "--resume",
         coordinator: Coordinator::No,
         t3code: None,
+    },
+    account: Account {
+        quota: Quota::File(QuotaFile {
+            dir: cache_dir,
+            name: ("user_status.", "bin"),
+            last: None,
+            read: quota,
+            // It writes the file anew when one starts, too.
+            refresh: Some(Run {
+                args: &["auth", "status"],
+                every: std::time::Duration::from_secs(15 * 60),
+                limit: std::time::Duration::from_secs(30),
+            }),
+        }),
+        gate: Gate::Spent,
+        shared_rate_limit: true,
+        account_per_home: false,
+        endpoint: None,
+        sessions: Sessions::Devin,
     },
 };
 
@@ -250,10 +273,175 @@ fn devin_context_pct(line: &str) -> Option<f64> {
     rest[p..].split('%').next()?.trim().parse().ok()
 }
 
+/// Devin's `cli` data dir.
+pub(crate) fn cli_dir() -> Option<PathBuf> {
+    xdg("XDG_DATA_HOME", ".local/share", "devin-cli")
+}
+
+/// Devin's `cli` cache dir.
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    xdg("XDG_CACHE_HOME", ".cache", "devin-cache")
+}
+
+fn xdg(var: &str, default: &str, test: &str) -> Option<PathBuf> {
+    if cfg!(test) {
+        // A test never reads, much less deletes from, a real Devin.
+        return crate::tmpdir::base().map(|t| t.join(test));
+    }
+    let home = crate::tmpdir::home()?;
+    Some(cli_under(&home, std::env::var_os(var), default))
+}
+
+/// Devin follows the XDG layout on macOS too, never `~/Library`: `$<var>`, else
+/// `~/<default>`, then `devin/cli`.
+pub(crate) fn cli_under(home: &Path, var: Option<std::ffi::OsString>, default: &str) -> PathBuf {
+    var.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(default))
+        .join("devin/cli")
+}
+
+/// The `devin auth status` answer the CLI cached.
+fn quota(host: &str, file: &str) -> Option<AgentQuota> {
+    let v: Value = serde_json::from_str(file).ok()?;
+    let read_at = DateTime::from_timestamp(v["fetched_at_secs"].as_i64()?, 0)?;
+    let raw = b64(v["payload"].as_str()?)?;
+    let plan = bytes_at(&raw, 13)?;
+    // The plan name ("Pro") is a string under field 1's sub-message, field 2.
+    let plan_name = bytes_at(plan, 1)
+        .and_then(|b| bytes_at(b, 2))
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == ' '))
+        .map(str::to_string);
+    let remaining = |n| varint_at(plan, n).unwrap_or(0); // proto3 omits zeros
+    let (day, week) = (remaining(14), remaining(15));
+    let used = |r: u64| (100.0 - r as f64).clamp(0.0, 100.0);
+    let resets = |n| varint_at(plan, n).and_then(|s| DateTime::from_timestamp(s as i64, 0));
+    Some(AgentQuota {
+        host: host.into(),
+        kind: "devin".into(),
+        windows: vec![
+            QuotaWindow {
+                name: "day".into(),
+                used_pct: used(day),
+                resets_at: resets(17),
+            },
+            QuotaWindow {
+                name: "week".into(),
+                used_pct: used(week),
+                resets_at: resets(18),
+            },
+        ],
+        plan: plan_name,
+        exhausted: day == 0 || week == 0,
+        read_at,
+    })
+}
+
+/// A decoded protobuf field value.
+enum Pb<'a> {
+    V(u64),
+    B(&'a [u8]),
+}
+
+fn varint_at(b: &[u8], want: u64) -> Option<u64> {
+    match find(b, want)? {
+        Pb::V(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn bytes_at(b: &[u8], want: u64) -> Option<&[u8]> {
+    match find(b, want)? {
+        Pb::B(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// Field `want`'s value in the protobuf message `b`.
+fn find<'a>(b: &'a [u8], want: u64) -> Option<Pb<'a>> {
+    let mut at = 0;
+    while at < b.len() {
+        let tag = varint(b, &mut at)?;
+        let (num, wire) = (tag >> 3, tag & 7);
+        match wire {
+            0 => {
+                let v = varint(b, &mut at)?;
+                if num == want {
+                    return Some(Pb::V(v));
+                }
+            }
+            2 => {
+                let n = varint(b, &mut at)? as usize;
+                let end = at.checked_add(n)?;
+                let s = b.get(at..end)?;
+                if num == want {
+                    return Some(Pb::B(s));
+                }
+                at = end;
+            }
+            1 | 5 => {
+                at = at.checked_add(if wire == 1 { 8 } else { 4 })?;
+                if at > b.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
+    let mut v = 0;
+    for i in 0..10 {
+        let byte = *b.get(*at)?;
+        *at += 1;
+        v |= ((byte & 0x7f) as u64) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Standard base64, padding optional; no crate for a few lines.
+fn b64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = s
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() == 1 {
+            return None;
+        }
+        let n = chunk
+            .iter()
+            .try_fold(0u32, |n, &c| Some((n << 6) | val(c)? as u32))?
+            << (6 * (4 - chunk.len()));
+        for i in 0..chunk.len() - 1 {
+            out.push((n >> (16 - 8 * i)) as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stuck::tests::{LIMIT, devin, utc};
+    use serde_json::json;
 
     #[test]
     fn a_devin_rate_limit_above_its_working_directory_line_is_blocked() {
@@ -374,5 +562,102 @@ mod tests {
         let empty = "──────────────\n❭ Guide Devin while it works\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
         assert_eq!(queued_text(empty).as_deref(), Some(""));
         assert!(queued_text("no box here").is_none());
+    }
+
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn b64e(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for c in bytes.chunks(3) {
+            let n = c.iter().fold(0u32, |n, &b| (n << 8) | b as u32) << (8 * (3 - c.len()));
+            for i in 0..=c.len() {
+                s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            }
+            s.extend(std::iter::repeat_n('=', 3 - c.len()));
+        }
+        s
+    }
+
+    #[test]
+    fn devin_walks_the_protobuf() {
+        let mut inner = Vec::new();
+        // field 1: {2: "Pro"} — the plan name
+        let mut sub = Vec::new();
+        varint(2 << 3 | 2, &mut sub);
+        varint(3, &mut sub);
+        sub.extend(b"Pro");
+        varint(1 << 3 | 2, &mut inner);
+        varint(sub.len() as u64, &mut inner);
+        inner.extend(&sub);
+        for (n, v) in [
+            (14, 30),             // daily remaining %
+            (15, 80),             // weekly remaining %
+            (16, (-5i64) as u64), // overage micros: a negative int64, 10-byte varint
+            (17, 1_800_000_000),
+            (18, 1_800_500_000),
+        ] {
+            varint(n << 3, &mut inner);
+            varint(v, &mut inner);
+        }
+        let mut msg = Vec::new();
+        varint(13 << 3 | 2, &mut msg);
+        varint(inner.len() as u64, &mut msg);
+        msg.extend(&inner);
+        let file = json!({ "version": 1, "identity_digest": "x",
+            "fetched_at_secs": 1_799_000_000, "payload": b64e(&msg) })
+        .to_string();
+        let q = quota("h", &file).unwrap();
+        assert_eq!(q.kind, "devin");
+        assert!(!q.exhausted);
+        assert_eq!(q.plan.as_deref(), Some("Pro"));
+        assert_eq!(
+            q.read_at,
+            DateTime::from_timestamp(1_799_000_000, 0).unwrap()
+        );
+        assert_eq!(
+            q.windows
+                .iter()
+                .map(|w| (w.name.as_str(), w.used_pct as u32, w.resets_at.is_some()))
+                .collect::<Vec<_>>(),
+            [("day", 70, true), ("week", 20, true)]
+        );
+    }
+
+    #[test]
+    fn devin_an_absent_remaining_percent_is_exhausted() {
+        let mut inner = Vec::new();
+        varint(15 << 3, &mut inner);
+        varint(50, &mut inner); // only the weekly field is present
+        let mut msg = Vec::new();
+        varint(13 << 3 | 2, &mut msg);
+        varint(inner.len() as u64, &mut msg);
+        msg.extend(&inner);
+        let file = json!({ "fetched_at_secs": 1, "payload": b64e(&msg) }).to_string();
+        let q = quota("h", &file).unwrap();
+        assert!(q.exhausted, "no daily field = 0 remaining");
+        assert_eq!(q.windows[0].used_pct, 100.0);
+        assert_eq!(q.windows[1].used_pct, 50.0);
+        assert_eq!(q.plan, None);
+    }
+
+    #[test]
+    fn b64_decodes_what_it_encoded() {
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(b64(&b64e(&bytes)).unwrap(), bytes);
+        assert_eq!(b64("aGk").unwrap(), b"hi");
+        assert_eq!(b64("aGk=").unwrap(), b"hi");
+        assert!(b64("!bad").is_none());
+        assert!(b64("a").is_none());
     }
 }

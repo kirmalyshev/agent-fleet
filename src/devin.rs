@@ -7,39 +7,14 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 
+use crate::program::account::{Sessions, sessions_of as sessions_kept};
+pub(crate) use crate::program::devin::cli_dir;
+
 /// How long one `devin rm` may run.
 const RM_LIMIT: Duration = Duration::from_secs(30);
 
 /// A version younger than this may be an update that `current` does not point to yet.
 const SETTLED: Duration = Duration::from_secs(3600);
-
-/// Devin's `cli` data dir.
-pub fn cli_dir() -> Option<PathBuf> {
-    xdg("XDG_DATA_HOME", ".local/share", "devin-cli")
-}
-
-/// Devin's `cli` cache dir.
-pub fn cache_dir() -> Option<PathBuf> {
-    xdg("XDG_CACHE_HOME", ".cache", "devin-cache")
-}
-
-fn xdg(var: &str, default: &str, test: &str) -> Option<PathBuf> {
-    if cfg!(test) {
-        // A test never reads, much less deletes from, a real Devin.
-        return crate::tmpdir::base().map(|t| t.join(test));
-    }
-    let home = crate::tmpdir::home()?;
-    Some(cli_under(&home, std::env::var_os(var), default))
-}
-
-/// Devin follows the XDG layout on macOS too, never `~/Library`: `$<var>`, else
-/// `~/<default>`, then `devin/cli`.
-fn cli_under(home: &Path, var: Option<std::ffi::OsString>, default: &str) -> PathBuf {
-    var.map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join(default))
-        .join("devin/cli")
-}
 
 /// The Devin sessions a retire of `wt` deletes: those the agent of `spawn` ran there since it
 /// was asked for, when its profile is `devin`'s and the tree was its own. None for an in-place
@@ -55,7 +30,7 @@ pub fn sessions_of(
     let devin = cfg
         .profiles
         .get(&sp.request.profile)
-        .is_some_and(|p| p.kind == "devin");
+        .is_some_and(|p| sessions_kept(&p.kind) == Sessions::Devin);
     let (true, Some(cli)) = (devin, cli_dir()) else {
         return Vec::new();
     };
@@ -172,6 +147,7 @@ pub async fn sweep_versions(cli: &Path, now: SystemTime, rep: &mut crate::sweep:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::devin::cli_under;
 
     #[test]
     fn only_a_devin_profiles_sessions_of_its_tree_since_the_spawn() {
@@ -239,7 +215,6 @@ mod tests {
         // #1467: the logs and the quota cache are read from there.
         let logs = cli_dir().map(|d| d.join("logs"));
         assert_eq!(crate::quota::devin_logs(), logs);
-        assert_eq!(crate::quota::devin_cache(), cache_dir());
     }
 
     #[test]
