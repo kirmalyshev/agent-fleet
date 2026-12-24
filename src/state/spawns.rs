@@ -1543,6 +1543,17 @@ pub fn lead_of(sp: &Spawn) -> String {
         .unwrap_or_else(|| COORDINATOR.into())
 }
 
+/// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
+/// (#743), else the spawn's (`lead_of`).
+pub fn lead_now(state: &State, sp: &Spawn) -> String {
+    state
+        .roles
+        .get(&sp.request.agent)
+        .and_then(|r| r.lead.clone())
+        .filter(|l| is_agent_id(l))
+        .unwrap_or_else(|| lead_of(sp))
+}
+
 /// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
 /// session.
 pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {

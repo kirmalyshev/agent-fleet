@@ -889,7 +889,7 @@ impl Host {
             .map(|a| {
                 let lead = crate::state::find_spawn(state, a).map_or_else(
                     || crate::event::COORDINATOR.into(),
-                    |sp| crate::spawn::lead_now(state, sp),
+                    |sp| crate::state::lead_now(state, sp),
                 );
                 (a.clone(), lead)
             })

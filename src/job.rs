@@ -164,7 +164,7 @@ fn prune(data_dir: &Path) {
 
 fn tail(dir: &Path) -> String {
     let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
-    crate::spawn::tail(String::from_utf8_lossy(&log).trim())
+    crate::cmdline::tail(String::from_utf8_lossy(&log).trim())
 }
 
 /// Find the job of `spec`, or start it, and wait for its result: Err is the gate's own

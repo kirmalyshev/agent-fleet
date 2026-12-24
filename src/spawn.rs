@@ -61,19 +61,9 @@ use crate::handoff::{
     name_pending_tell, scanned_tree,
 };
 
-use crate::state::{lead_of, name_problem, task_project};
-/// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
-/// (#743), else the spawn's (`lead_of`).
-pub fn lead_now(state: &State, sp: &Spawn) -> String {
-    state
-        .roles
-        .get(&sp.request.agent)
-        .and_then(|r| r.lead.clone())
-        .filter(|l| is_agent_id(l))
-        .unwrap_or_else(|| lead_of(sp))
-}
-
+use crate::cmdline::tail;
 use crate::state::find_spawn;
+use crate::state::{name_problem, task_project};
 
 /// The worktree `agent`'s latest spawn answered ok put it in (`find_spawn`'s "latest"
 /// rule): where its branch lives while it is down or being spawned again.
@@ -1819,20 +1809,6 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
         }
     }
     closed
-}
-
-/// The last 4 KiB of `s`, on a char boundary: herdr or script spew stays a one-line finding.
-pub(crate) fn tail(s: &str) -> String {
-    tail_bytes(s, 4096)
-}
-
-/// The last `n` bytes of `s`, on a char boundary.
-fn tail_bytes(s: &str, n: usize) -> String {
-    let mut i = s.len().saturating_sub(n);
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    s[i..].to_string()
 }
 
 /// Answers request `id` with a failed `spawn.result`, unless its attempt state is cooling or

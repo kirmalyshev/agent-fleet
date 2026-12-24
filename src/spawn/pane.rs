@@ -10,7 +10,6 @@ use serde_json::json;
 
 use super::{
     Profile, blocking_screen, claude_ready, claude_ready_wait, expand_tilde, input_box_shows,
-    tail_bytes,
 };
 use crate::event::*;
 use crate::host::Host;
@@ -572,7 +571,7 @@ pub(super) async fn screen_tail(sock: &Mux, pane: &str) -> String {
             if screen.len() <= BYTES {
                 return screen;
             }
-            format!("…{}", tail_bytes(&screen, BYTES))
+            format!("…{}", crate::cmdline::tail_bytes(&screen, BYTES))
         }
         Err(e) => format!("(unreadable: {e:#})"),
     }
