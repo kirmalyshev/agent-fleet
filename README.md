@@ -9,7 +9,9 @@ on that person.
 
 <img width="500" alt="Without a fleet, Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, OpenCode and Devin each wait in their own terminal with a question, a reached limit or a permission prompt, and their questions pile up on you. With agent-fleet, Claude Code, Codex, Antigravity, Devin and Oh My Pi agents report to leads, leads to a coordinator; they answer most questions, and fewer reach you." src="docs/images/bottleneck.gif">
 
-New here? [Start with your first day](docs/FIRST-DAY.md).
+**Start here: [one text to paste into your agent program](docs/START.md)**, whichever you use. It
+sets up the fleet for you. [Your first day](docs/FIRST-DAY.md) shows when you need it and what to
+say.
 
 ## How the team is set up
 
@@ -44,48 +46,20 @@ The terminal version is `agent-fleet tui`
 
 ## Install
 
-Needs Linux or macOS, Rust, [herdr](https://herdr.dev), git, a signed-in
-[gh](https://cli.github.com) and lsof. Keep the clone on `main` for `self-update`.
+Paste the text from [Start with the fleet](docs/START.md) into Claude Code, Codex or another agent
+program. The same page has a table of what works with which program, and
+[the steps](docs/START.md#steps-for-the-agent) one by one, if you want to do them yourself.
 
-```sh
-git clone https://github.com/kirmalyshev/agent-fleet
-cd agent-fleet
-cargo install --locked --path .        # puts agent-fleet in ~/.cargo/bin
-agent-fleet init                       # this machine's fleet.toml, brief.md and coordinator.md
-```
-
-## If an agent installs this for you
-
-After [Install](#install), run the hub and host as in the quick start. Then:
-
-- Start a coordinator: `agent-fleet coordinator claude --pane <herdr pane at a shell prompt>`.
-  If Cursor is their only agent program, `agent-fleet coordinator cursor` in this terminal
-  instead; [Cursor agents](docs/GUIDE.md#cursor-agents) says what each machine needs.
-- Give your person the address `agent-fleet ui --url` prints and the lines `agent-fleet init` ends
-  with.
-- If the hub is on another machine than theirs, give them the steps under
-  [The hub on your own server](#the-hub-on-your-own-server); they run them, not you.
-- Do not open the TUI unless they ask. Never print the token into your chat.
+It needs Linux or macOS, Rust, [herdr](https://herdr.dev), git, a signed-in
+[gh](https://cli.github.com) and lsof. The **hub** keeps the fleet's log, and a **host** on each
+machine watches that machine's agents.
 
 ## Quick start
 
-With herdr running. The **hub** keeps the fleet's log, and a **host** on each machine watches that
-machine's agents.
+Tell the coordinator what you want. To start an agent yourself, use a terminal:
 
 ```sh
-agent-fleet hub &                      # first start writes a token file
-agent-fleet host &                     # in a herdr pane; elsewhere add --herdr-socket and --session
-agent-fleet ui                         # the web board, in your browser
-export AGENT_FLEET_AGENT=agent:laptop/main/me   # outside an agent pane: who you are
-cd <checkout of owner/repo>
-agent-fleet repo add owner/repo        # connect the repository
-agent-fleet coordinator claude         # a coordinator to talk to; run it in a herdr pane
-```
-
-Tell the coordinator what you want. To start an agent yourself, use a second terminal:
-
-```sh
-export AGENT_FLEET_AGENT=agent:laptop/main/me   # again: who you are
+export AGENT_FLEET_AGENT=agent:laptop/main/me   # who you are
 cd <checkout of owner/repo>
 agent-fleet spawn owner/repo#123       # an agent on issue 123
 agent-fleet ps                         # what every agent is doing

@@ -1,7 +1,8 @@
 # docs
 
-- [FIRST-DAY.md](FIRST-DAY.md): start here if you are new. When you need the fleet, what to say
-  to it and where you decide.
+- [START.md](START.md): start here. One text to paste into your agent program, the steps it follows,
+  and what works with which program.
+- [FIRST-DAY.md](FIRST-DAY.md): when you need the fleet, what to say to it and where you decide.
 - [GUIDE.md](GUIDE.md): the whole manual. Setup, services, wiring the agents, the TUI,
   configuration, how the fleet works, roles, the glossary and every command.
 - [PROTOCOL.md](PROTOCOL.md): the fleet protocol, v1. The events, the rules the hub enforces,
