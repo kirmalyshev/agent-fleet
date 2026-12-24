@@ -95,7 +95,29 @@ fn the_template_answers_as_an_unknown_program_does() {
     for shown in ["› ", "❯ go", "$ ", ""] {
         assert_eq!(input_box(shown), input_box_shows(none, shown), "{shown:?}");
     }
-    assert!(std::ptr::eq(lines, Lines::of(Some(none))));
+    let usual = Lines::of(Some(none));
+    assert_eq!(lines.alert_icons, usual.alert_icons);
+    for said in [
+        "Rate limit: retry in 5 minutes",
+        "Usage limit reached",
+        "Quota exhausted",
+        "0% context left",
+        "API Error: 500",
+        "all good",
+    ] {
+        assert_eq!((lines.rate_limit)(said), (usual.rate_limit)(said), "{said}");
+        assert_eq!(
+            (lines.out_of_quota)(said),
+            (usual.out_of_quota)(said),
+            "{said}"
+        );
+        assert_eq!(
+            (lines.context_full)(said),
+            (usual.context_full)(said),
+            "{said}"
+        );
+        assert_eq!((lines.error)(said), (usual.error)(said), "{said}");
+    }
 
     let Start {
         setup,

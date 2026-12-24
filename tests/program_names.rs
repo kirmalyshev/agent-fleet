@@ -9,23 +9,20 @@ use std::path::Path;
 
 use source::{products, sources};
 
-const NAMES: [&str; 8] = [
-    "agy",
-    "claude",
-    "codex",
-    "cursor",
-    "cursor-agent",
-    "devin",
-    "grok",
-    "omp",
-];
-
 /// The files of `src/program/` that are no one program's.
 const SHARED: [&str; 3] = ["screen", "start", "template"];
 
+/// Whether `s` names a program: a file of its own in `src/program/`, or Cursor's executable.
+fn is_program(root: &Path, s: &str) -> bool {
+    let named = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let own = || root.join("src/program").join(format!("{s}.rs")).is_file();
+    s == "cursor-agent" || named && !SHARED.contains(&s) && own()
+}
+
 /// How often each module names a program as a string of its own, `src/program/` left out.
 fn named(files: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
-    products(files, |s| NAMES.contains(&s))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    products(files, |s| is_program(root, s))
         .into_iter()
         .filter(|(path, _)| *path != "program" && !path.starts_with("program/"))
         .map(|(path, code)| (path.clone(), code.matches('"').count() / 2))
@@ -38,14 +35,6 @@ fn no_module_names_a_program_more_often() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = BTreeMap::new();
     sources(&root.join("src"), "", &mut files);
-    // Each program has a file there; a new one is counted from its first day.
-    let own = files.keys().filter_map(|p| p.strip_prefix("program/"));
-    for program in own {
-        assert!(
-            NAMES.contains(&program) || SHARED.contains(&program),
-            "add {program:?} to NAMES, or to SHARED if it is no program"
-        );
-    }
     let now = named(&files);
     let list = std::fs::read_to_string(root.join("tests/program_names.txt")).unwrap();
     let known: BTreeMap<String, usize> = list
