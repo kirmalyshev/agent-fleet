@@ -2,6 +2,8 @@
 
 - [START.md](START.md): start here. One text to paste into your agent program, the steps it follows,
   and what works with which program.
+- [USE.md](USE.md): a fleet already runs. One text to paste into Cursor or any other program so that
+  it can use it, on this machine or over ssh.
 - [FIRST-DAY.md](FIRST-DAY.md): when you need the fleet, what to say to it and where you decide.
 - [GUIDE.md](GUIDE.md): the whole manual. Setup, services, wiring the agents, the TUI,
   configuration, how the fleet works, roles, the glossary and every command.

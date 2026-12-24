@@ -343,12 +343,12 @@ async fn migrate_tasks(
                 }
             }
             None => {
-                if let Some((p, _)) = spawn::issue_of(id) {
+                if let Some((p, _)) = state::issue_of(id) {
                     // A record no connected repository resolves: gone, or ambiguous between
                     // two of the same name — which stays, as it does for the hosts' check.
                     match connected
                         .keys()
-                        .filter(|r| spawn::task_project(r) == p)
+                        .filter(|r| state::task_project(r) == p)
                         .count()
                     {
                         0 if owner_gone => repo_gone.push(id.clone()),
@@ -358,7 +358,7 @@ async fn migrate_tasks(
                     stay += 1;
                 } else if !connected
                     .keys()
-                    .any(|r| spawn::task_project(r) == t.project)
+                    .any(|r| state::task_project(r) == t.project)
                 {
                     repo_gone.push(id.clone());
                 } else {
@@ -1118,7 +1118,7 @@ fn without_rule(args: impl Iterator<Item = String>) -> String {
         if plain(&a) {
             again.push_str(&a);
         } else {
-            again.push_str(&crate::rotate::sh_quote(&a));
+            again.push_str(&crate::cmdline::sh_quote(&a));
         }
     }
     format!(

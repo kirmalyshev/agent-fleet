@@ -8,7 +8,7 @@ import {webUrl} from '../inbox.ts';
 import {Name} from '../Name.tsx';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
-import {treeRows, type AgentRow, type RepoRow, type TaskRow, type WorktreeRow} from '../tree.ts';
+import {treeRows, type AgentRow, type RepoRow, type TaskRow, type TeamNode, type WorktreeRow} from '../tree.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {Flags, Hint, Path, State} from './marks.tsx';
 import type {TabProps} from './tab.ts';
@@ -85,6 +85,19 @@ function worktreeItem(make: Make, row: WorktreeRow): TreeListItemData {
   );
 }
 
+/** `under` is the node the team stands in: two repositories can have a team of one lead. */
+function teamItem<T>(make: Make, under: string, team: TeamNode<T>, unsaved: number, items: () => TreeListItemData[]): TreeListItemData {
+  const id = `t:${under} ${team.head}`;
+  return make(id, team.isFound,
+    <Row id={id} facts={team.words}>
+      <Name color="primary">{`${team.name}’s team`}</Name>
+      {!!unsaved && <Hint color="orange" label={`${unsaved} unsaved`} />}
+      {!!team.findings && <Hint label={plural(team.findings, 'finding')} />}
+      {team.wrong && <Hint color="orange" label={team.wrong} />}
+    </Row>,
+    items);
+}
+
 function repoItem(make: Make, repo: RepoRow): TreeListItemData {
   const id = `r:${repo.key}`;
   const quiet = `q:${repo.key}`;
@@ -98,6 +111,8 @@ function repoItem(make: Make, repo: RepoRow): TreeListItemData {
   );
   return make(id, true, label, () => [
     ...repo.active.map(row => worktreeItem(make, row)),
+    ...repo.teams.map(team =>
+      teamItem(make, repo.key, team, team.rows.filter(row => row.worktree.unpushed || row.worktree.dirty).length, () => team.rows.map(row => worktreeItem(make, row)))),
     ...(repo.quiet.length
       ? [make(quiet, false,
           <Row id={quiet} facts="no agent, nothing unsaved, no findings">
@@ -155,7 +170,7 @@ function useKeepOpened(given: Map<string, boolean>) {
 
 export function TreeTab({title, board, filter, onFilter}: TabProps) {
   const fleet = board as Fleet;
-  const {repos, loose, unowned} = treeRows(fleet, filter);
+  const {repos, loose, looseTeams, unowned} = treeRows(fleet, filter);
   const given = new Map<string, boolean>();
   const make: Make = (id, open, label, children) => {
     const isExpanded = opened.get(id) ?? open;
@@ -164,12 +179,15 @@ export function TreeTab({title, board, filter, onFilter}: TabProps) {
   };
   const items = [
     ...repos.map(repo => repoItem(make, repo)),
-    ...(loose.length
+    ...(loose.length + looseTeams.length
       ? [make('loose', true,
-          <Row id="loose" facts={`${plural(loose.length, 'agent')} · their host has not placed them yet`}>
+          <Row id="loose" facts={`${plural(looseTeams.reduce((n, t) => n + t.rows.length, loose.length), 'agent')} · their host has not placed them yet`}>
             <Text weight="semibold">Outside a known worktree</Text>
           </Row>,
-          () => loose.map(agent => agentItem(make, 'loose', agent)))]
+          () => [
+            ...loose.map(agent => agentItem(make, 'loose', agent)),
+            ...looseTeams.map(team => teamItem(make, 'loose', team, 0, () => team.rows.map(agent => agentItem(make, 'loose', agent)))),
+          ])]
       : []),
     ...(unowned.length
       ? [make('unowned', false,

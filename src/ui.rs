@@ -41,20 +41,6 @@ pub fn hold(now: DateTime<Utc>, h: &Hold) -> String {
     out
 }
 
-/// Each held or queued-for resource, then the capacity rules.
-/// One tell as `agent-fleet read` prints it: its original sender and time, never the reader's.
-pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
-    format!(
-        "{}  [fleet {}→{}] {} {}: {} (ack {id})",
-        m.since.format("%Y-%m-%d %H:%M:%SZ"),
-        crate::host::short(&m.from),
-        crate::host::short(&m.to),
-        m.kind,
-        m.reference,
-        m.text
-    )
-}
-
 /// `agent-fleet sent`: each of `me`'s tells, its recipient and where it is.
 pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     use crate::state::MailStatus;
@@ -78,6 +64,7 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     out
 }
 
+/// Each held or queued-for resource, then the capacity rules.
 pub fn resources(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
     for (key, r) in &s.resources {
@@ -914,7 +901,7 @@ mod tests {
             since: now - chrono::Duration::hours(h),
         };
         assert_eq!(
-            mail_line("01A", &m("agent:h/s/a", 3)),
+            crate::tell::mail_line("01A", &m("agent:h/s/a", 3)),
             "2026-11-19 19:00:00Z  [fleet lead→a] ASK x#1: which? (ack 01A)"
         );
         let mut s = State::default();

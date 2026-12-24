@@ -744,8 +744,8 @@ impl Host {
             pid: None,
             started: None,
         });
-        let env = Envelope::new(self.actor(), crate::spawn::task_project(repo), b)
-            .task(crate::spawn::task_id(repo, issue));
+        let env = Envelope::new(self.actor(), crate::state::task_project(repo), b)
+            .task(crate::state::task_id(repo, issue));
         if !self.publish(env).await {
             eprintln!("agent-fleet host: the blocker for {wt} was not written");
         }
@@ -1125,7 +1125,7 @@ impl Host {
                     .any(|l| wants.contains(l))
                     .then_some(ws)
             });
-        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::spawn::short(o)).collect();
+        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::agent_id::short(o)).collect();
         // An idle shell counts only in a pane tied to a dead owner — the pane-name
         // memory, or the worktree's label on the workspace it sits in. A shell in any
         // other pane is a stranger's: the tree stays.
@@ -1252,7 +1252,7 @@ impl Host {
             .spawns
             .values()
             .filter(|s| {
-                !crate::review::borrowed(cx.state, s)
+                !crate::state::borrowed(cx.state, s)
                     && s.result()
                         .and_then(|r| r.worktree.as_deref())
                         .is_some_and(|w| scan::real(w) == t)
@@ -1262,20 +1262,20 @@ impl Host {
                 claim
                     .marked
                     .as_deref()
-                    .and_then(|a| crate::spawn::find_spawn(cx.state, a))
+                    .and_then(|a| crate::state::find_spawn(cx.state, a))
             })
-            .is_some_and(crate::review::made);
+            .is_some_and(crate::state::made);
         let decide_cmd = format!("agent-fleet retire --worktree {t}");
         // The tree's owner's claude leftovers (#443): the profile its spawn record names.
         let transcripts = cfg.as_ref().map_or_else(Vec::new, |c| {
             crate::transcripts::for_agent_here(
                 c,
-                crate::spawn::find_spawn(cx.state, &agent).map(|s| s.request.profile.as_str()),
+                crate::state::find_spawn(cx.state, &agent).map(|s| s.request.profile.as_str()),
                 t,
             )
         });
         let devin = cfg.as_ref().map_or_else(Vec::new, |c| {
-            crate::devin::sessions_of(c, crate::spawn::find_spawn(cx.state, &agent), t)
+            crate::devin::sessions_of(c, crate::state::find_spawn(cx.state, &agent), t)
         });
         let plan = crate::retire::Plan {
             checkout: Path::new(repo),
@@ -1538,7 +1538,7 @@ impl Host {
             // mark a reset log forgot, names an owner this log can never prove dead:
             // the tree is never this sweep's (#903).
             if marked.as_deref().is_some_and(|a| {
-                !a.starts_with(&crate::spawn::agent_prefix(
+                !a.starts_with(&crate::agent_id::agent_prefix(
                     &self.cfg.host,
                     &self.cfg.session,
                 ))
@@ -1614,7 +1614,7 @@ impl Host {
                 let lead = os
                     .iter()
                     .find_map(|o| {
-                        crate::spawn::find_spawn(&state, o)
+                        crate::state::find_spawn(&state, o)
                             .map(|sp| crate::spawn::lead_now(&state, sp))
                     })
                     .unwrap_or_else(|| crate::event::COORDINATOR.into());
@@ -1726,7 +1726,7 @@ impl Host {
                 .os
                 .iter()
                 .find_map(|o| {
-                    crate::spawn::find_spawn(&state, o).map(|sp| crate::spawn::lead_now(&state, sp))
+                    crate::state::find_spawn(&state, o).map(|sp| crate::spawn::lead_now(&state, sp))
                 })
                 .unwrap_or_else(|| crate::event::COORDINATOR.into());
             let rep = reps.entry(lead).or_default();

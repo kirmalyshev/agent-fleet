@@ -407,6 +407,11 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
+A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
+has tested: it follows a merge later than a Linux host (CI publishes about one build in five
+merges on a busy day, typically more than an hour after the merge, so wait for that too between the
+two steps of a wire change), and `doctor` names it after 2 hours with no
+build to take. In a fork whose CI publishes no builds, a Mac does not update.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
@@ -558,6 +563,10 @@ machine that is to run one:
 2. Sign in there once, yourself: `cursor-agent login`. The fleet never signs in and reads no key.
 3. `herdr integration install cursor`.
 4. Add the `cursor` profile to `fleet.toml` if `init` did not (see `docs/fleet.example.toml`).
+
+Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. The
+fleet cannot drive Grok Build yet: where `cursor-agent --version` answers `grok …`, a `cursor`
+spawn and `coordinator cursor` refuse, and `init` writes no `cursor` profile.
 
 Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for
 another machine. A spawn on a machine that is signed out fails and says so, without typing
@@ -1418,6 +1427,11 @@ reports the agent as not come back.
 
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
+
+An implementer's question goes to its lead (`agent-fleet tell <lead> QUESTION <ref> "<text>"`),
+which answers it or asks the operator in its own name; only the leads and the coordinator ask the
+operator. The example brief and the coordinator's rules say so. `agent-fleet ask` and an `ASK` or
+`BLOCKED` tell still put an implementer's question before the operator (#1750).
 
 ### Standing leads
 

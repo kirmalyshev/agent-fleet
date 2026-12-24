@@ -340,7 +340,7 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
         // down on record nothing says a pane ever held it: deletion needs that proof.
         Life::Gone { .. } => {
             s.agents.away_since(agent).is_some()
-                && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result().is_some())
+                && crate::state::find_spawn(s, agent).is_some_and(|sp| sp.result().is_some())
         }
         Life::Unknown | Life::Requested { .. } | Life::Up | Life::Retiring | Life::Down { .. } => {
             false
@@ -819,7 +819,7 @@ where
 pub(crate) fn unreadable_ask(tree: &str, why: &str) -> String {
     format!(
         "{tree} cannot be swept: {why}. A retire hook in the repo's `.agent-fleet/fleet.toml` that tears down what owns it (containers and volumes), or the path's owner removing it, lets the fleet take the tree; `agent-fleet retire --worktree {}` then decides it.",
-        crate::rotate::sh_quote(tree)
+        crate::cmdline::sh_quote(tree)
     )
 }
 

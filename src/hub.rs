@@ -1013,10 +1013,13 @@ impl Hub {
                     .and_then(|r| r.lead.as_deref())
             })
             .flatten();
-        let to: Vec<&str> = [Some(open.by.as_str()), lead]
-            .into_iter()
-            .flatten()
-            .collect();
+        // A host's escalation goes to whoever is the coordinator then; with none up there is
+        // no machine to ask about files.
+        let asker = match host_of(open) {
+            Some(_) => self.state.recipient(event::COORDINATOR),
+            None => Some(open.by.as_str()),
+        };
+        let to: Vec<&str> = [asker, lead].into_iter().flatten().collect();
         self.check_files(answer, &to)?;
         Ok(Answerable::New {
             open: Box::new(open.clone()),
@@ -1065,7 +1068,19 @@ impl Hub {
         if let Some(old) = prior {
             text = format!("{text} (replaces: {old})");
         }
-        let msg = tell(&open.by, if approve { "APPROVED" } else { "ANSWER" }, text);
+        // A host has no inbox and acts on no free text: the coordinator hears the answer to its
+        // escalation, with the question, which says nothing of who asked (#1758).
+        let to = match host_of(open) {
+            Some(host) => {
+                text = format!(
+                    "{text} [the operator's answer to the escalation of host {host}; see to it. Question: \"{}\"]",
+                    open.question
+                );
+                event::COORDINATOR
+            }
+            None => open.by.as_str(),
+        };
+        let msg = tell(to, if approve { "APPROVED" } else { "ANSWER" }, text);
         // The implementer's lead hears what the operator told it.
         let lead_msg = self
             .is_implementer(&open.by)
@@ -1307,7 +1322,10 @@ impl Hub {
             .asks
             .iter()
             .filter_map(|(ask, state)| match state {
-                AskState::Answered(a) if a.acked.is_none() => Some((ask, a)),
+                // A host's escalation is answered to the coordinator: nobody stands above.
+                AskState::Answered(a) if a.acked.is_none() && host_of(&a.ask).is_none() => {
+                    Some((ask, a))
+                }
                 _ => None,
             })
             .filter_map(|(ask, a)| {
@@ -1349,6 +1367,11 @@ impl Hub {
             }
         }
     }
+}
+
+/// The host that raised `ask` as its escalation.
+fn host_of(ask: &crate::state::Ask) -> Option<&str> {
+    ask.by.strip_prefix("host:")
 }
 
 /// How long a held answer waits for an Undo before the hub sends it (#1269). The page keeps an
@@ -1988,7 +2011,7 @@ pub async fn serve(
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
     }
     // Taken before the log loads, which can take a while: a replacement meanwhile is noticed.
-    let exe = crate::update::this_exe();
+    let exe = crate::cmdline::this_exe();
     let started_as = exe.as_ref().ok().and_then(|e| file_id(e));
     // Bound before the log loads (#789): a client meanwhile waits in the accept queue instead of
     // being refused. A restarted hub takes the sockets its predecessor handed over.
@@ -2579,8 +2602,8 @@ fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject>
         .map_err(|e| Reject::Internal(e.to_string()))
 }
 
-/// `/board` without its pictures and its `now`. `findings`, `worktree_of` and the Inbox are computed from
-/// the full state; `state` itself is only what the browser's views read.
+/// `/board` without its pictures and its `now`. `findings`, `worktree_of`, `under` and the Inbox are
+/// computed from the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
     all_tasks: bool,
@@ -2590,7 +2613,7 @@ fn board_json(
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
         .iter()
-        .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
+        .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
     let inbox = s.inbox();
     let mut projected = s.board_projection(now, all_tasks);
@@ -2603,6 +2626,7 @@ fn board_json(
         &crate::doctor::findings(s, now),
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
+    put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(
@@ -3071,7 +3095,6 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     }
 }
 
-/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
 /// that can carry a size, off the runtime; each later one only what was appended since.
 async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
@@ -3100,6 +3123,7 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
     }
 }
 
+/// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
 async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
     let gate = hub.lock().unwrap().flow_gate.clone();
@@ -4812,7 +4836,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                assert!(body.len() < 560_000, "{} bytes on the wire", body.len());
+                // 560 000 until the Tasks tab got the library's multi-select filters (#1749). The next
+                // time this is reached, load the terminal code separately instead of raising it.
+                assert!(body.len() < 600_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),
@@ -6041,6 +6067,125 @@ console.log("ok");
         let id = ask.id.clone();
         h.submit(&serde_json::to_value(ask).unwrap()).unwrap();
         id
+    }
+
+    /// A host's escalation of a stall, as the host writes it.
+    fn host_escalates(h: &mut Hub) -> String {
+        let actor = event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let ask = Envelope::new(
+            actor,
+            "p",
+            Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
+                rule: None,
+                why: None,
+                lead: None,
+                reference: None,
+                addressee: None,
+                passes: vec![],
+                question: "who signs in?".into(),
+                options: vec!["done".into()],
+                recommendation: None,
+                context: None,
+                cause: Some("quota:x@h".into()),
+            }),
+        );
+        let id = ask.id.clone();
+        h.submit(&serde_json::to_value(ask).unwrap()).unwrap();
+        id
+    }
+
+    /// (to, kind, text) of the tells about `ask`, oldest first.
+    fn told(h: &Hub, ask: &str) -> Vec<(String, String, String)> {
+        let msgs = h.state.msgs();
+        let mut m: Vec<_> = msgs.iter().filter(|(_, m)| m.reference == ask).collect();
+        m.sort_by_key(|(id, _)| (*id).clone());
+        m.into_iter()
+            .map(|(_, m)| (m.to.clone(), m.kind.clone(), m.text.clone()))
+            .collect()
+    }
+
+    /// #1758: an answer to a host's escalation posted on the board goes to the coordinator,
+    /// with the host and the question; with none up it is kept, shown and not refused.
+    #[tokio::test]
+    async fn a_hosts_escalation_is_answered_to_the_coordinator() {
+        let shared: Shared = Arc::new(Mutex::new(hub()));
+        let ask = host_escalates(&mut shared.lock().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router_shared(shared.clone(), Tokens::new("shared".into()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let to = |path: &str, body: Value| {
+            reqwest::Client::new()
+                .post(format!("{base}/board/{path}"))
+                .bearer_auth("shared")
+                .json(&body)
+                .send()
+        };
+        let post = |body: Value| to("answer", body);
+        // Held, taken back: nothing is told.
+        let body = json!({ "ask": ask, "answer": "done", "hold": true, "press": "p1" });
+        let res = post(body).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let kept: Value = res.json().await.unwrap();
+        let body = json!({ "ask": ask, "held": kept["held"] });
+        assert_eq!(to("undo", body).await.unwrap().status(), 200);
+        assert!(told(&shared.lock().unwrap(), &ask).is_empty());
+        let res = post(json!({ "ask": ask, "answer": "done" })).await.unwrap();
+        assert_eq!(res.status(), 200, "{:?}", res.text().await);
+        let res = post(json!({ "ask": ask, "answer": "no, wait", "replaces": "done" }))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "a change");
+
+        let mut h = shared.lock().unwrap();
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 2);
+        for (to, kind, text) in &tells {
+            assert_eq!((to.as_str(), kind.as_str()), ("coordinator", "ANSWER"));
+            assert!(
+                text.contains("host h;") && text.contains("who signs in?"),
+                "{text}"
+            );
+        }
+        assert!(
+            tells[1].2.starts_with("no, wait (replaces: done)"),
+            "{tells:?}"
+        );
+        let card = h.state.inbox().into_iter().find(|i| i.id == ask).unwrap();
+        assert_eq!(
+            card.answer.unwrap().acked,
+            None,
+            "no coordinator is up: shown"
+        );
+        assert_eq!(card.holder.as_deref(), Some("coordinator"));
+        // Nobody stands above the coordinator, so it is not handed on, up or not.
+        let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
+        h.hand_on(chrono::Utc::now() + chrono::Duration::minutes(10));
+        assert_eq!(told(&h, &ask).len(), 2);
+    }
+
+    /// #1758: a held answer to a host's escalation can be taken back, and is sent otherwise.
+    #[test]
+    fn a_held_answer_to_a_hosts_escalation_is_undone_or_sent() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = host_escalates(&mut h);
+        let id = held(&h.hold(&ask, "done", false, None, "p1", t0).unwrap());
+        h.undo(&ask, &id, t0).unwrap();
+        assert!(h.state.asks[&ask].open().is_some());
+        assert!(told(&h, &ask).is_empty());
+        h.hold(&ask, "done", true, None, "p2", t0).unwrap();
+        assert!(h.send_due(t0 + secs(5)));
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 1);
+        assert_eq!(
+            (tells[0].0.as_str(), tells[0].1.as_str()),
+            ("coordinator", "APPROVED")
+        );
     }
 
     #[test]

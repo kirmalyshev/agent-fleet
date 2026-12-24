@@ -87,6 +87,11 @@ impl Row {
 /// `kill::AGENTS` process of its tree, `pid` itself first, so an agent's own child program (a
 /// codex under claude) is not taken for the pane's agent.
 fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
+    agent_proc(t, pid).map(|(_, kind)| kind)
+}
+
+/// `agent_in`, with the agent's own pid.
+fn agent_proc(t: &crate::kill::Table, pid: u32) -> Option<(u32, &'static str)> {
     let agent = |p: u32| {
         t.get(&p)
             .and_then(|proc_| crate::kill::AGENTS.iter().find(|&&a| a == proc_.name))
@@ -98,6 +103,7 @@ fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
                     a
                 }
             })
+            .map(|kind| (p, kind))
     };
     if let Some(a) = agent(pid) {
         return Some(a);
@@ -122,6 +128,41 @@ fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Whether `agent` is still an agent program under `pane`, read from `/proc` alone: what
+/// `agent_in` would find again, for the price of a few small files (#1748). `false` also where
+/// that cannot be told (no `/proc`, a Cursor under another name): the caller then looks again.
+fn still_under(pane: u32, agent: u32) -> bool {
+    // `pid (comm) state ppid …`; a comm may hold spaces and parentheses.
+    let stat = |pid: u32| {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (head, tail) = s.rsplit_once(')')?;
+        let comm = head.split_once('(')?.1.to_string();
+        let mut f = tail.split_whitespace();
+        let dead = f.next()? == "Z";
+        Some((comm, dead, f.next()?.parse::<u32>().ok()?))
+    };
+    let Some((comm, dead, mut parent)) = stat(agent) else {
+        return false;
+    };
+    if dead || !crate::kill::AGENTS.contains(&comm.as_str()) {
+        return false;
+    }
+    let mut at = agent;
+    while at != pane {
+        if parent <= 1 {
+            return false;
+        }
+        at = parent;
+        if at != pane {
+            let Some((.., above)) = stat(at) else {
+                return false;
+            };
+            parent = above;
+        }
+    }
+    true
 }
 
 /// What the screen proves of a `kind` agent's state, in herdr's words. The program's own
@@ -257,6 +298,9 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
 
 /// tmux, on the fleet's own server.
 pub struct Tmux {
+    /// Test: how much longer a read of the process table takes.
+    #[cfg(test)]
+    pub(crate) slow_table: AtomicU64,
     /// The server's name (`tmux -L`).
     socket: String,
     /// The tmux session: the host's fleet session.
@@ -287,6 +331,8 @@ impl Tmux {
             session: session.to_string(),
             instance: instance.to_string(),
             server: AtomicU32::new(0),
+            #[cfg(test)]
+            slow_table: AtomicU64::new(0),
             feed: OnceLock::new(),
         })
     }
@@ -332,6 +378,12 @@ impl Tmux {
     }
 
     async fn run_in(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        self.run_then(args, &[], stdin).await
+    }
+
+    /// `run_in`, with a second command in the same client: one process less for a typed key
+    /// (#1748). A failed first command leaves the second unrun.
+    async fn run_then(&self, args: &[&str], then: &[&str], stdin: Option<&str>) -> Result<String> {
         use tokio::io::AsyncWriteExt;
         let what = args.first().copied().unwrap_or_default();
         let target = args
@@ -341,6 +393,10 @@ impl Tmux {
             .copied()
             .unwrap_or_default();
         let mut cmd = self.command(args);
+        if !then.is_empty() {
+            // Its own `;` argument is what tmux splits commands at.
+            cmd.arg(";").args(then.iter().map(|a| arg(a)));
+        }
         cmd.stdin(if stdin.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -402,6 +458,11 @@ impl Tmux {
         let t = tokio::task::spawn_blocking(crate::kill::table)
             .await
             .context("ps")??;
+        #[cfg(test)]
+        tokio::time::sleep(Duration::from_millis(
+            self.slow_table.load(Ordering::Relaxed),
+        ))
+        .await;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // A dead pane's pid is stale: it proves no agent.
@@ -693,6 +754,45 @@ impl Tmux {
         }
     }
 
+    /// After a prompt: samples `pane`'s screen alone, whose agent was read before the typing,
+    /// and answers the state of `until` it saw. A full read of a pane walks the process table,
+    /// which takes seconds on a busy host: a short turn passes between two of them, and the
+    /// ring that started it is typed again (#1760). A screen that cannot be read is `unknown`.
+    async fn watch_screen(
+        &self,
+        pane: &str,
+        kind: &str,
+        until: &Value,
+        ms: u64,
+    ) -> Result<&'static str> {
+        let until: Vec<&str> = until
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let seen = match self.screen(pane).await {
+                Ok(screen) => screen_status(kind, &screen),
+                Err(_) => "unknown",
+            };
+            if until.contains(&seen) {
+                // The screen alone does not say whose it is: the pane must still hold the
+                // program that was typed to.
+                let (_, now) = self.pane(pane).await?;
+                if now.kind.as_deref() != Some(kind) {
+                    anyhow::bail!("{pane} no longer runs {kind}");
+                }
+                return Ok(seen);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("timeout: not {until:?} after {ms} ms: {pane} is {seen}");
+            }
+            tokio::time::sleep(WAIT_POLL).await;
+        }
+    }
+
     /// herdr's agent record of a pane: its workspace is its window.
     fn info(r: &Row, p: &Pane) -> Value {
         json!({
@@ -837,7 +937,7 @@ impl Tmux {
                             .filter_map(Value::as_str)
                             .map(str::to_string),
                     )
-                    .map(|a| crate::rotate::sh_quote(&a))
+                    .map(|a| crate::cmdline::sh_quote(&a))
                     .collect::<Vec<_>>()
                     .join(" ");
                 self.type_text(&r.id, &line).await?;
@@ -864,7 +964,7 @@ impl Tmux {
                 Ok(json!({}))
             }
             "agent.prompt" => {
-                let (r, _) = self.pane(&s("target")).await?;
+                let (r, before) = self.pane(&s("target")).await?;
                 self.type_text(&r.id, &s("text")).await?;
                 // Typed: a failure from here on is not `NotTaken`, or a ring is typed twice.
                 self.run(&["send-keys", "-t", &r.id, "Enter"])
@@ -872,9 +972,16 @@ impl Tmux {
                     .map_err(acted)?;
                 if p["wait"].is_object() {
                     let ms = p["wait"]["timeout_ms"].as_u64().unwrap_or(30_000);
-                    self.wait_state(&r.id, &p["wait"]["until"], ms)
-                        .await
-                        .map_err(acted)?;
+                    let until = &p["wait"]["until"];
+                    match &before.kind {
+                        Some(kind) => {
+                            let saw = self.watch_screen(&r.id, kind, until, ms).await;
+                            // `saw_state`: what this call saw itself, for a turn too short
+                            // for the poller to see (#1760).
+                            return Ok(json!({ "saw_state": saw.map_err(acted)? }));
+                        }
+                        None => self.wait_state(&r.id, until, ms).await.map_err(acted)?,
+                    }
                 }
                 Ok(json!({}))
             }
@@ -949,6 +1056,49 @@ mod tests {
     use crate::mux::NotTaken;
     use serde_json::json;
     use std::time::Duration;
+
+    /// `/proc` answers only for an agent under the pane: not for another program there, not for
+    /// an agent under another pane, not for one that is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_remembered_agent_counts_only_while_it_runs_under_the_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        // A link, not a copy: nothing written here is executed.
+        let claude = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
+        // Each waits on its stdin, which closes with the test.
+        let start = |program: &std::path::Path| {
+            std::process::Command::new(program)
+                .args(["-c", "read -r line"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut agent = start(&claude);
+        let mut plain = start(std::path::Path::new("/bin/bash"));
+        let me = std::process::id();
+        assert!(still_under(me, agent.id()));
+        assert!(
+            still_under(agent.id(), agent.id()),
+            "the pane's own process"
+        );
+        assert!(!still_under(plain.id(), agent.id()), "another pane");
+        assert!(!still_under(me, plain.id()), "no agent program");
+        assert!(!still_under(me, 0), "none remembered");
+        agent.kill().unwrap();
+        // Not reaped: a zombie once the signal has landed.
+        for _ in 0..500 {
+            if !still_under(me, agent.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!still_under(me, agent.id()), "exited and not yet reaped");
+        agent.wait().unwrap();
+        assert!(!still_under(me, agent.id()), "gone");
+        plain.kill().unwrap();
+        plain.wait().unwrap();
+    }
 
     #[test]
     fn a_list_panes_line_is_a_row_and_a_short_one_none() {

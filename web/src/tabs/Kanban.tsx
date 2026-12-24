@@ -15,11 +15,15 @@ import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbox.ts';
 import {PlainWords} from '../PlainWords.tsx';
+import {SentFiles} from '../Attach.tsx';
+import {isUploading, plain} from '../attach.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth, Tick, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
+import {named} from '../team.ts';
+import {Members} from './marks.tsx';
 import {TitleStart} from '../StartNew.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -56,9 +60,9 @@ function Head({name, url, at}: {name: string; url?: string | null; at: string}) 
   );
 }
 
-function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
+function WorkCard({card, board, fleet}: {card: KCard; board: Board; fleet: Fleet}) {
   const {task, spawn} = card;
-  const who = card.who ? short(card.who) : null;
+  const {head: who, member} = card.who ? named(board as never, card.who, task?.lead) : {head: null, member: undefined};
   const agent = card.who ? fleet.agents[card.who] : undefined;
   if (spawn) {
     const tries = spawn.phase?.tries || spawn.phase?.attempt || 0;
@@ -72,8 +76,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
       </Card>
     );
   }
-  const lead = task?.lead || (card.who ? fleet.roles?.[card.who]?.lead : null);
-  const name = task ? card.id!.replace(/^task:/, '') : short(card.agent!);
+  const name = task ? card.id!.replace(/^task:/, '') : member ? `${who}’s team` : who!;
   const title = !task ? 'no task' : task.title !== card.id ? task.title : undefined;
   const where = task ? (who ? (agent?.host ?? 'gone') : null) : agent?.host;
   const outcome = card.col === 'done' && task ? taskState(task) : undefined;
@@ -90,7 +93,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
             </StackItem>
           )}
         </HStack>
-        {lead && <Small>{`lead ${short(lead)}`}</Small>}
+        {member && <Members id={card.id ?? card.agent!} names={[member]} />}
         {outcome && outcome !== 'completed' && (
           <HStack>
             <Token size="sm" color={outcome === 'failed' ? 'red' : 'default'} label={outcome} />
@@ -118,6 +121,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
   const going = item && folded(item, mine);
   const many = manyReposOf(ask, item?.lead?.url, item?.lead?.reference, task?.url);
   const late = lateLine(mine);
+  const {member: asker} = named(board as never, item?.lead?.agent ?? ask.by, task?.lead);
   const pictures = board.images?.[id]?.length ?? 0;
   return (
     <ManyRepos value={many}>
@@ -126,7 +130,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
           // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
           <VStack gap={1} style={{contain: 'inline-size'}}>
             <Text weight="medium" display="block" textWrap="wrap" wordBreak="break-word"><PlainWords text={headingOf(id, ask, board.state.tasks, many)} /></Text>
-            <Name>{short(item?.lead?.agent ?? ask.by)}</Name>
+            <Name>{named(board as never, item?.lead?.agent ?? ask.by, task?.lead).head}</Name>
             <Small>{[reference, since(ask.since)].filter(Boolean).join(' · ')}</Small>
             {!item && <Small>Its lead answers this one.</Small>}
           </VStack>
@@ -134,6 +138,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
           {isOpen && (
             <VStack gap={3} paddingBlockStart={3}>
               {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
+              {asker && <Small>{`Asked by ${asker}`}</Small>}
               {ask.context && <Context text={ask.context} />}
               {pictures > 0 && (
                 <Text display="block">
@@ -150,7 +155,12 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
                 </>
               )}
               {item && going && <OnTheWay item={item} mine={mine} skew={skew} answer={going} />}
-              {!going && (late ? <Text display="block" wordBreak="break-word">{late}</Text> : item?.answer && <Small>{`Answered: ${item.answer.answer}`}</Small>)}
+              {!going && (late ? <Text display="block" wordBreak="break-word">{late}</Text> : item?.answer && (
+                <>
+                  <SentFiles text={item.answer.answer} />
+                  <Small>{`Answered: ${plain(item.answer.answer)}`}</Small>
+                </>
+              ))}
               {item && !item.answer && !going && (
                 <>
                   {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
@@ -158,7 +168,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
                   {kept.note === undefined ? (
                     <>
                       {!item.ask.options?.length && <Small>No options: write your answer in the Inbox.</Small>}
-                      <Options item={item} isDisabled={false} onChoose={option => actions.choose(item, option)} />
+                      <Options item={item} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
                       {kept.draft?.trim() && <Small>{`Your note goes with the pick: “${kept.draft.trim()}”`}</Small>}
                     </>
                   ) : (
@@ -211,7 +221,7 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
   const inbox = board.inbox ?? [];
   const onTheWay = new Set(inbox.filter(i => i.answer || folded(i, mine[i.id])).map(i => i.id));
   const all = useMemo(() => kanbanCards(fleet, Date.now()), [fleet]);
-  const cards = matching(all, fleet, filter);
+  const cards = matching(all, fleet, filter, board.under);
   const agents = Object.values(fleet.agents);
   const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
   const openTasks = Object.values(fleet.tasks).filter(t => !TERMINAL.includes(taskState(t) ?? '')).length;
@@ -219,10 +229,12 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
     c.ask ? (
       <QuestionCard key={c.askId} card={c} board={board} fleet={fleet} skew={skew} isOpen={open[`ask:${c.askId}`] ?? false} />
     ) : (
-      <WorkCard key={c.id ?? c.agent} card={c} fleet={fleet} />
+      <WorkCard key={c.id ?? c.agent} card={c} board={board} fleet={fleet} />
     );
   const owner = column(cards, 'owner');
   const idle = column(cards, 'idle');
+  // A team's idle agents are counted, not named.
+  const inTeams = idle.filter(c => board.under?.[c.agent!]);
   return (
     <VStack gap={6}>
       <HStack gap={3} vAlign="start" wrap="wrap">
@@ -255,11 +267,16 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
           {idle.length > 0 && (
             <HStack gap={1.5} wrap="wrap">
               <Small>Idle, no task:</Small>
-              {idle.map(c => (
+              {idle.filter(c => !inTeams.includes(c)).map(c => (
                 <Tooltip key={c.agent} content={`${fleet.agents[c.agent!].host} · ${fleet.agents[c.agent!].state} for ${since(c.since)}`}>
                   <Name>{short(c.agent!)}</Name>
                 </Tooltip>
               ))}
+              {inTeams.length > 0 && (
+                <Tooltip content={inTeams.map(c => short(c.agent!)).join(', ')}>
+                  <Small>{`${inTeams.length} in teams`}</Small>
+                </Tooltip>
+              )}
             </HStack>
           )}
         </>

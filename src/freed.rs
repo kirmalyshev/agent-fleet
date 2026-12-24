@@ -78,9 +78,45 @@ pub struct Day {
     pub swept: u64,
 }
 
+/// What the cleanups of one day freed, for one machine, repository and way of cleaning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cut {
+    pub day: NaiveDate,
+    /// The host that wrote the records.
+    pub host: String,
+    /// Read off the path a retire's answer names; absent where the record names none.
+    pub repo: Option<String>,
+    /// True for a disk sweep's notice, false for a retire.
+    pub swept: bool,
+    pub bytes: u64,
+    pub cleanups: u64,
+    /// The largest one cleanup among them.
+    pub largest: u64,
+}
+
+/// The repository of the tree a retire's answer says it removed, by where the tree stood:
+/// `.herdr/worktrees/<repo>/<tree>`, `<repo>/.claude/worktrees/<tree>` or
+/// `<repo>/.worktrees/<tree>`. Another place names none: nothing is guessed.
+fn repo_of(text: &str) -> Option<&str> {
+    let path = text.split_once("retired ")?.1;
+    let path = path.split([' ', ';', '\n']).next()?;
+    let parts: Vec<&str> = path.split('/').collect();
+    (1..parts.len().saturating_sub(1))
+        .find_map(|i| match (parts[i - 1], parts[i]) {
+            (".herdr", "worktrees") if i + 2 < parts.len() => Some(parts[i + 1]),
+            (repo, ".worktrees") => Some(repo),
+            (".claude", "worktrees") => i.checked_sub(2).map(|r| parts[r]),
+            _ => None,
+        })
+        .filter(|repo| !repo.is_empty())
+}
+
+type CutKey = (NaiveDate, String, Option<String>, bool);
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Tally {
-    days: BTreeMap<NaiveDate, Day>,
+    /// Bytes, cleanups and the largest one, by cut.
+    cuts: BTreeMap<CutKey, (u64, u64, u64)>,
     since: Option<DateTime<Utc>>,
     cleanups: u64,
     high: u64,
@@ -100,17 +136,44 @@ impl Tally {
         if !said.unshared {
             self.high += said.bytes;
         }
-        let day = self.days.entry(e.ts.date_naive()).or_default();
-        if sweep {
-            day.swept += said.bytes;
-        } else {
-            day.retired += said.bytes;
-        }
+        let repo = match &e.body {
+            Body::Known(Known::RetireResult(r)) => repo_of(&r.text).map(String::from),
+            _ => None,
+        };
+        let host = e
+            .actor
+            .id
+            .strip_prefix("host:")
+            .unwrap_or(&e.actor.id)
+            .to_string();
+        let key = (e.ts.date_naive(), host, repo, sweep);
+        let cut = self.cuts.entry(key).or_default();
+        cut.0 += said.bytes;
+        cut.1 += 1;
+        cut.2 = cut.2.max(said.bytes);
     }
 
     pub fn report(&self, now: DateTime<Utc>) -> Report {
-        let retired: u64 = self.days.values().map(|d| d.retired).sum();
-        let swept: u64 = self.days.values().map(|d| d.swept).sum();
+        let mut by_day: BTreeMap<NaiveDate, Day> = BTreeMap::new();
+        let cuts: Vec<Cut> = self
+            .cuts
+            .iter()
+            .map(|((day, host, repo, swept), &(bytes, cleanups, largest))| {
+                let d = by_day.entry(*day).or_default();
+                *(if *swept { &mut d.swept } else { &mut d.retired }) += bytes;
+                Cut {
+                    day: *day,
+                    host: host.clone(),
+                    repo: repo.clone(),
+                    swept: *swept,
+                    bytes,
+                    cleanups,
+                    largest,
+                }
+            })
+            .collect();
+        let retired: u64 = by_day.values().map(|d| d.retired).sum();
+        let swept: u64 = by_day.values().map(|d| d.swept).sum();
         let total = retired + swept;
         // Both ends count: what began today is one day.
         let days = self.since.map_or(0, |s| {
@@ -126,7 +189,8 @@ impl Tally {
             per_cleanup: total.checked_div(self.cleanups).unwrap_or(0),
             days,
             per_day: total.checked_div(days).unwrap_or(0),
-            by_day: self.days.clone(),
+            by_day,
+            cuts,
         }
     }
 }
@@ -150,6 +214,9 @@ pub struct Report {
     pub per_day: u64,
     /// The days something was freed.
     pub by_day: BTreeMap<NaiveDate, Day>,
+    /// The same bytes by day, machine, repository and way; empty from a hub from before.
+    #[serde(default)]
+    pub cuts: Vec<Cut>,
 }
 
 pub fn render(r: &Report) -> String {
@@ -267,6 +334,25 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_trees_repository_is_read_off_its_path_or_not_at_all() {
+        assert_eq!(
+            repo_of("retired /w/.herdr/worktrees/shop/s-1 (freed 1 B)"),
+            Some("shop")
+        );
+        assert_eq!(
+            repo_of("retired /w/shop/.claude/worktrees/a1"),
+            Some("shop")
+        );
+        assert_eq!(
+            repo_of("retired /w/shop/.worktrees/a1; worktrees taken: x"),
+            Some("shop")
+        );
+        assert_eq!(repo_of("retired /w/.herdr/worktrees/s-1 (freed 1 B)"), None);
+        assert_eq!(repo_of("retired /w/trees/a1 (freed 1 B)"), None);
+        assert_eq!(repo_of("disk sweep (interval): freed 1.0 GB"), None);
+    }
+
+    #[test]
     fn a_tally_counts_hosts_records_by_day_and_kind() {
         let mut t = Tally::default();
         for e in [
@@ -308,6 +394,18 @@ mod tests {
         assert_eq!((r.cleanups, r.per_cleanup), (2, 1_500_000_000));
         assert_eq!((r.days, r.per_day), (4, 750_000_000));
         assert_eq!(r.by_day.len(), 2);
+        let cuts: Vec<_> = r
+            .cuts
+            .iter()
+            .map(|c| (c.host.as_str(), c.swept, c.bytes, c.cleanups, c.largest))
+            .collect();
+        assert_eq!(
+            cuts,
+            [
+                ("h", false, 2_000_000_000, 1, 2_000_000_000),
+                ("h", true, 1_000_000_000, 1, 1_000_000_000),
+            ]
+        );
         let text = render(&r);
         assert!(
             text.starts_with("freed 3.0 GB since 2026-03-02\n"),

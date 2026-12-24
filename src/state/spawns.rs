@@ -411,6 +411,10 @@ pub enum EarlyQueueKind {
 /// reducer has no clock).
 pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
+/// Past `SPAWN_KEPT`, how much older a marker must be before the state's silence about its agent
+/// means anything.
+pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
+
 /// How long an open PR's last `pr.state` stands unrefreshed (#855).
 pub const PR_OPEN_KEPT: chrono::Duration = chrono::Duration::days(30);
 
@@ -3327,7 +3331,7 @@ mod tests {
         let a = "agent:h/s/a";
         let mut s = State::default();
         s.apply(&crate::state::tests::spawn_req_ev(a, None));
-        let later = Utc::now() + crate::spawn::REQUEST_MAX_AGE * 2;
+        let later = Utc::now() + crate::state::REQUEST_MAX_AGE * 2;
         assert!(s.seat_holders(later).is_empty(), "never started: expired");
         let sp = s.spawns.values_mut().next().unwrap();
         sp.set_start_for_test("run", Utc::now());

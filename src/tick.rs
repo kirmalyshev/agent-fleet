@@ -664,7 +664,7 @@ pub async fn list_watched(
                 // An agent spawned for another repository holds no branch of this one. An
                 // agent whose branch is unknown adds none.
                 let (branches, _) = crate::orphanpr::live_branches_where(s, |id| {
-                    crate::spawn::find_spawn(s, id)
+                    crate::state::find_spawn(s, id)
                         .is_none_or(|sp| sp.request.repo.eq_ignore_ascii_case(&slug))
                 });
                 our_open_prs(gh, &slug, &branches)
@@ -832,9 +832,9 @@ pub fn checks_rings(
             // An agent without a spawn record names no repository: a same-named branch of
             // another one must not take the ring.
             let mut owners = s.agents.iter().filter(|(id, a)| {
-                crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
+                crate::state::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
                     == Some(pr.branch.as_str())
-                    && crate::spawn::find_spawn(s, id)
+                    && crate::state::find_spawn(s, id)
                         .is_some_and(|sp| sp.request.repo.eq_ignore_ascii_case(slug))
             });
             // Two agents on one branch: which one owns the PR is unknown, so neither is told.

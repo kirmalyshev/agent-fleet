@@ -147,8 +147,8 @@ fn gone(s: &State, agent: &str, locked_at: Option<SystemTime>, now: DateTime<Utc
         return true;
     }
     let forgotten =
-        s.agents.away_since(agent).is_none() && crate::spawn::find_spawn(s, agent).is_none();
-    let keep = crate::state::SPAWN_KEPT + crate::worktree::MARK_MARGIN;
+        s.agents.away_since(agent).is_none() && crate::state::find_spawn(s, agent).is_none();
+    let keep = crate::state::SPAWN_KEPT + crate::state::MARK_MARGIN;
     forgotten && locked_at.is_some_and(|t| now - DateTime::<Utc>::from(t) > keep)
 }
 
