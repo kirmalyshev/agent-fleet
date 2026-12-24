@@ -186,7 +186,12 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
             "{name:<18} {load:>15} {mem:>15} {:>17} {:>8}  {}",
             format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total)),
             ago(now, h.ts),
-            pressure.join("; ")
+            h.mux_down
+                .iter()
+                .chain(&pressure)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
         );
     }
     out
@@ -1129,6 +1134,7 @@ mod tests {
                 }),
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

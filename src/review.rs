@@ -701,12 +701,16 @@ fn relieve(
     (kind, quota): (&str, &str),
     (worker_host, repo, pinned): (&str, &str, bool),
 ) -> Result<Placement, String> {
+    let cannot = crate::spawn::no_start(s, &place.host);
     let over = crate::spawn::host_pressure(cfg, s, &place.host);
-    if !place.fresh || over.is_empty() {
+    if !place.fresh || (over.is_empty() && cannot.is_none()) {
         return Ok(place);
     }
     // A pin is strict, as in `choose_host`: overload refuses, never reroutes.
     if pinned {
+        if let Some(why) = &cannot {
+            return Err(why.clone());
+        }
         return Err(format!(
             "host {} (the review profile's pin) is over its spawn limits: {}",
             place.host,
@@ -732,7 +736,8 @@ fn relieve(
         )
     });
     for h in others {
-        if crate::spawn::host_pressure(cfg, s, h).is_empty()
+        if crate::spawn::no_start(s, h).is_none()
+            && crate::spawn::host_pressure(cfg, s, h).is_empty()
             && crate::spawn::quota_gate(cfg, s, h, quota, now).is_none()
             && !untrusted(s, kind, h, repo)
         {
@@ -741,6 +746,11 @@ fn relieve(
                 fresh: true,
             });
         }
+    }
+    if let Some(why) = cannot {
+        return Err(format!(
+            "{why} No other host that connects {repo} can take the review."
+        ));
     }
     Err(format!(
         "host {} is over its spawn limits ({}) and no other host that connects {repo} is under them",
@@ -1756,6 +1766,30 @@ async fn serve_with(
 
 #[cfg(test)]
 mod tests {
+    /// #1644: a reviewer is not placed where no agent can start.
+    #[test]
+    fn a_review_is_not_placed_where_no_agent_can_start() {
+        let c = FleetConfig::parse(
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nprefix = \"p-\"\n[[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let mut s = State::default();
+        let h: crate::state::Host = serde_json::from_value(serde_json::json!({
+            "agents": 0, "disk_free": 1, "disk_total": 0, "ts": Utc::now(),
+            "mux_down": "no agent can start here: x.",
+        }))
+        .unwrap();
+        s.hosts.insert("h".into(), h);
+        let place = Placement {
+            host: "h".into(),
+            fresh: true,
+        };
+        let e = relieve(&s, &c, place, ("claude", "claude"), ("h", "o/r", false))
+            .err()
+            .unwrap();
+        assert!(e.starts_with("host h: no agent can start here: x."), "{e}");
+    }
+
     #[test]
     fn placement_compares_slugs_case_insensitively() {
         let mut s = State::default();

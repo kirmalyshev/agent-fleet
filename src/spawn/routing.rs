@@ -206,6 +206,19 @@ impl std::fmt::Display for OverLimits {
 
 impl std::error::Error for OverLimits {}
 
+/// The only hosts that could take the spawn cannot start an agent (#1644): refused at once;
+/// one already queued waits.
+#[derive(Debug)]
+pub struct CannotStart(pub String);
+
+impl std::fmt::Display for CannotStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CannotStart {}
+
 /// Load per core within which hosts count as equal, so spawns do not flip between them (#738).
 const LOAD_MARGIN: f64 = 0.1;
 
@@ -284,7 +297,11 @@ fn choose_host(
     // A host that stopped reporting is down, not loaded: a plain refusal, never `OverLimits`
     // (which `spawn` queues for a host that would come back) (#109).
     let down = host_down(state, &preferred, Utc::now());
-    let preferred_pressure = match &down {
+    let cannot = down
+        .is_none()
+        .then(|| no_start(state, &preferred))
+        .flatten();
+    let preferred_pressure = match down.as_ref().or(cannot.as_ref()) {
         Some(d) => vec![d.clone()],
         None => host_pressure(cfg, state, &preferred),
     };
@@ -293,6 +310,9 @@ fn choose_host(
     }
     if let (Some(d), HostRule::Strict(_)) = (&down, rule) {
         bail!("{d}");
+    }
+    if let (Some(d), HostRule::Strict(_)) = (&cannot, rule) {
+        return Err(CannotStart(d.clone()).into());
     }
     let mut detail = format!(
         "host {preferred} is over its spawn limits: {}",
@@ -335,6 +355,10 @@ fn choose_host(
         if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
             continue;
         }
+        if let Some(reason) = no_start(state, host) {
+            why.push(format!("{host} skipped: {reason}"));
+            continue;
+        }
         let pressure = host_pressure(cfg, state, host);
         if !pressure.is_empty() {
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
@@ -372,7 +396,21 @@ fn choose_host(
     if let Some(d) = down {
         bail!("{d}; no allowed host can take it");
     }
+    if let Some(d) = cannot {
+        let none = if allowed.is_empty() {
+            ""
+        } else {
+            " No allowed host can take it."
+        };
+        return Err(CannotStart(format!("{d}{none}")).into());
+    }
     Err(OverLimits(format!("{detail}; no allowed host can take it")).into())
+}
+
+/// Why no agent can start on `host`, if its report says so.
+pub(crate) fn no_start(state: &State, host: &str) -> Option<String> {
+    let why = state.hosts.get(host)?.mux_down.as_ref()?;
+    Some(format!("host {host}: {why}"))
 }
 
 pub(crate) use crate::state::HOST_DOWN_AFTER;
@@ -756,6 +794,57 @@ profile = "devin"
         assert_eq!(c.profiles["omp"].fallback, None);
     }
 
+    /// #1644: a host that does not reach its multiplexer takes no spawn; only where a spawn
+    /// goes changes.
+    #[test]
+    fn a_host_where_no_agent_can_start_is_refused_or_rerouted_from() {
+        let host = |mux_down: Option<&str>| {
+            let mut h: crate::state::Host = serde_json::from_value(serde_json::json!({
+                "agents": 0, "disk_free": 50_000_000_000u64, "disk_total": 100_000_000_000u64,
+                "repos": ["o/r"], "ts": Utc::now(), "mux_down": mux_down,
+            }))
+            .unwrap();
+            h.machine = Some(
+                serde_json::from_value(serde_json::json!({
+                    "load1": 1.0, "load5": 1.0, "load15": 1.0, "cores": 8,
+                    "memory_used": 1, "memory_total": 32_000_000_000u64,
+                }))
+                .unwrap(),
+            );
+            h
+        };
+        let c = cfg(CFG).unwrap();
+        let mut s = State::default();
+        let why = "no agent can start here: the herdr session `s` is not running.";
+        s.hosts.insert("laptop".into(), host(Some(why)));
+        s.hosts.insert("backup".into(), host(None));
+        let pinned = Overrides {
+            host: Some("laptop"),
+            ..Default::default()
+        };
+        // Named, or the rule's only one: refused with the sentence, and not for the limits,
+        // which `spawn` would queue.
+        for o in [pinned, Overrides::default()] {
+            let e = decide(&c, &issue("x", &[]), &o, &s, "laptop").unwrap_err();
+            assert!(e.downcast_ref::<CannotStart>().is_some(), "{e:#}");
+            assert_eq!(e.to_string(), format!("host laptop: {why}"));
+        }
+        let open = cfg(&CFG.replace(
+            "[[rules]]\nprofile = \"devin\"",
+            "[[rules]]\nprofile = \"devin\"\nhost = [\"laptop\", \"backup\"]",
+        ))
+        .unwrap();
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup", "{:?}", d.why);
+        s.hosts.insert("backup".into(), host(Some(why)));
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(e.downcast_ref::<CannotStart>().is_some(), "{e:#}");
+        assert!(
+            e.to_string().ends_with("No allowed host can take it."),
+            "{e:#}"
+        );
+    }
+
     #[test]
     fn machine_pressure_refuses_or_reroutes_a_spawn_host() {
         let host = |load5, cores, disk_free| crate::state::Host {
@@ -783,6 +872,7 @@ profile = "devin"
                 }],
             }),
             repos: vec!["o/r".into()],
+            mux_down: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,

@@ -11,6 +11,7 @@
 //! request wins and no start is ever written twice. `Left` also tracks `told`: the requester's
 //! `SPAWN-FAILED` (`msg.sent` `re` = the entry) is owed until it folds.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as Wait;
@@ -195,6 +196,10 @@ const TRY_STALE: Duration = Duration::seconds(90);
 /// the retry keeps the entry queued.
 pub const EXIT_OVER_LIMITS: i32 = 75;
 
+/// The status of a retry whose target host cannot start an agent (`spawn::CannotStart`,
+/// EX_UNAVAILABLE): the entry stays queued, and younger ones, maybe for other hosts, are tried.
+pub const EXIT_CANNOT_START: i32 = 69;
+
 #[derive(Debug, PartialEq)]
 pub enum Step {
     /// `Left` with the requester untold: the `SPAWN-FAILED` tell is owed.
@@ -365,6 +370,8 @@ pub(crate) fn retry_args(id: &str, q: &Queued) -> Vec<String> {
 /// What the host's queue pass has seen: when it last ran.
 #[derive(Default)]
 pub struct Seen {
+    /// Why each entry's last retry could not start there, for the tell that drops it.
+    waits: BTreeMap<String, String>,
     last: Option<DateTime<Utc>>,
 }
 
@@ -429,7 +436,7 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
                     "spawn of {} queued {} min ago still cannot start: {}; dropped from the queue — spawn it again when the host has room",
                     q.request.target,
                     (now - q.since).num_minutes(),
-                    q.request.reason
+                    seen.waits.get(&id).unwrap_or(&q.request.reason)
                 );
                 // Only the close: the tell is owed by the folded `Left`, so a close the fold
                 // refused (a drop or a start got there first) tells nobody anything.
@@ -477,6 +484,11 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
                         unqueue(host, &id, Unqueued::Started, String::new()).await;
                     }
                     Ok(o) if o.status.code() == Some(EXIT_OVER_LIMITS) => done = true,
+                    Ok(o) if o.status.code() == Some(EXIT_CANNOT_START) => {
+                        let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        eprintln!("agent-fleet host: queued spawn {}: {why}", q.request.target);
+                        seen.waits.insert(id, why);
+                    }
                     // Not run, or cut off at the timeout (it may have written its request):
                     // `Trying` goes stale and the next pass retries it as a newer attempt;
                     // `MAX_WAIT` still bounds it.
@@ -823,6 +835,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -900,6 +913,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

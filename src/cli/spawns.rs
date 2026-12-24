@@ -282,6 +282,11 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     let d = match decided {
         Ok(d) => d,
+        // Queued already: it waits for the multiplexer, as it waits for room.
+        Err(e) if e.downcast_ref::<spawn::CannotStart>().is_some() && queued.is_some() => {
+            eprintln!("{e:#}");
+            std::process::exit(queued::EXIT_CANNOT_START);
+        }
         Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() && !*dry_run => {
             if *no_queue {
                 eprintln!("agent-fleet: {e:#}");

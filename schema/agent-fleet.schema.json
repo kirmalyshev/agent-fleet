@@ -6457,6 +6457,13 @@
               ],
               "description": "Machine load and memory from its last `host.health`; absent before host-load heartbeats."
             },
+            "mux_down": {
+              "description": "Why no agent can start there: its last report lists the multiplexer as not reached\n(#1644). Only where a spawn goes reads it; the host is otherwise up.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
               "type": "boolean"

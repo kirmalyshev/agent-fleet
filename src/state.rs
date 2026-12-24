@@ -361,6 +361,10 @@ pub struct Host {
     /// Repositories the host says it serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
+    /// Why no agent can start there: its last report lists the multiplexer as not reached
+    /// (#1644). Only where a spawn goes reads it; the host is otherwise up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux_down: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
@@ -383,6 +387,30 @@ pub struct Host {
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+}
+
+/// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
+pub const MUX_SUBJECT: &str = "presence";
+/// How a host's sentence about that begins.
+pub const NO_START: &str = "no agent can start here: ";
+
+/// `Host.mux_down` of one report: an entry of that kind and subject that has not recovered. Its
+/// words are only shown; a host of another version words them otherwise, and gets a sentence
+/// naming `session` instead. No entry, or no stats, says nothing.
+fn mux_down(d: &crate::event::HostHealth, session: &str) -> Option<String> {
+    let e = d
+        .stats
+        .as_ref()?
+        .recent
+        .iter()
+        .find(|e| e.kind == "herdr" && e.subject == MUX_SUBJECT && e.recovered_at.is_none())?;
+    Some(if e.text.starts_with(NO_START) {
+        e.text.clone()
+    } else {
+        format!(
+            "{NO_START}its multiplexer (session `{session}`) cannot be reached. Open it on that machine."
+        )
+    })
 }
 
 impl Host {
@@ -2195,6 +2223,7 @@ impl State {
                     _ => (d.repos.clone(), d.claude_untrusted.clone()),
                 };
                 let starting = !known && d.disk.is_none() && d.stats.is_none();
+                let mux_down = mux_down(d, &e.project);
                 let agents = match before {
                     Some(h) if starting => h.agents,
                     _ => d.agents,
@@ -2208,6 +2237,7 @@ impl State {
                         machine: d.machine.clone(),
                         disk: d.disk.clone(),
                         repos,
+                        mux_down,
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
@@ -6443,6 +6473,50 @@ mod tests {
         assert_eq!(s.hosts["h"].started, None, "an old host says nothing");
     }
 
+    /// #1644: `mux_down` follows the entry's kind, subject and missing `recovered_at`, never
+    /// its words, and a report with no entry clears it.
+    #[test]
+    fn a_host_says_no_agent_can_start_there_from_the_unrecovered_entry_alone() {
+        let mut s = State::default();
+        let mut secs = 0;
+        let mut report = |entries: serde_json::Value| {
+            let data = serde_json::json!({
+                "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0,
+                "stats": { "uptime_s": 1, "max_rss_kb": 0, "cpu_ms": 0, "rings": 0,
+                    "ring_failures": 0, "herdr_errors": 1, "write_failures": 0, "spooled": 0,
+                    "recent": entries },
+            });
+            let d = serde_json::from_value(data).unwrap();
+            let mut e = ev(ActorKind::Host, Known::HostHealth(Box::new(d)));
+            secs += 10;
+            e.ts += chrono::Duration::seconds(secs);
+            let e = e.into_event();
+            s.apply(&e);
+            (s.hosts["h"].mux_down.clone(), e.project)
+        };
+        let entry = |kind: &str, subject: &str, text: &str| serde_json::json!([{ "at": Utc::now(), "kind": kind, "subject": subject, "text": text }]);
+        let own = format!("{NO_START}the herdr session `s` is not running.");
+        let got = report(entry("herdr", MUX_SUBJECT, &own)).0;
+        assert_eq!(got.as_deref(), Some(own.as_str()));
+        // A host of today words it otherwise.
+        let old = entry("herdr", "presence", "The watch on herdr's panes stopped.");
+        let (got, session) = report(old.clone());
+        let got = got.unwrap();
+        assert!(got.starts_with(NO_START), "{got}");
+        assert!(got.contains(&format!("`{session}`")), "{got}");
+        let mut recovered = old;
+        recovered[0]["recovered_at"] = serde_json::json!(Utc::now());
+        for quiet in [
+            recovered,
+            serde_json::json!([]),
+            entry("herdr", "watch", &own),
+            entry("ring", MUX_SUBJECT, &own),
+        ] {
+            assert!(report(entry("herdr", MUX_SUBJECT, &own)).0.is_some());
+            assert_eq!(report(quiet.clone()).0, None, "{quiet}");
+        }
+    }
+
     /// #1332: the report of a host that has not read its repositories yet keeps the earlier ones;
     /// one that has read them replaces them, also with none.
     #[test]
@@ -6933,6 +7007,7 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
