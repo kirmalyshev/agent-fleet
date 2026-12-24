@@ -3092,8 +3092,9 @@ a profile whose program is missing is dropped, and every mention of it — a `fa
 none dropping its rule. The standalone `omp` and `cursor` profiles are outside the fallback
 chain. When that chain has no installed program, the default rule targets `omp`, else `cursor`;
 otherwise select one with `--profile`. A `cursor` spawn gets `--trust`, as each new worktree is a
-folder `cursor-agent` asks about. Its signed-out screen is a blocking screen, read before the
-brief: any key there starts a login. The host passes kind `omp` to the mux's `agent.start` unchanged;
+folder `cursor-agent` asks about. Its signed-out screen and its trust dialog are blocking screens,
+read before the brief: any key on the first starts a login, and `a` on the second trusts the folder
+with its MCP servers. The host passes kind `omp` to the mux's `agent.start` unchanged;
 tmux's accepts only claude, codex, devin and agy, and Orca's detection of it is untested.
 `init` never overwrites a file. It also lists the user-level skills
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)

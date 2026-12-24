@@ -543,7 +543,10 @@ another machine. A spawn on a machine that is signed out fails and says so, with
 anything into the pane: any key there starts a login.
 
 Not there yet: a tmux host cannot start one, no usage limit is reported for it, so nothing hands
-it off when its account runs out, and a tell reaches it at the turn boundary.
+it off when its account runs out, and a tell reaches it at the turn boundary. The fleet's guard,
+which refuses a raw `kill` or an agent started outside herdr, has not been seen to run inside
+Cursor, and the profile's `--force` lets such an agent run any command: know that before the first
+spawn.
 
 ## Wire the agents
 

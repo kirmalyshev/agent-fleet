@@ -842,7 +842,10 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
         return claude_trust_dialog(&lines).then_some(CLAUDE_TRUST_CAUSE);
     }
     if kind == "cursor" {
-        return cursor_login_screen(&lines).then_some(CURSOR_LOGIN_CAUSE);
+        if cursor_login_screen(&lines) {
+            return Some(CURSOR_LOGIN_CAUSE);
+        }
+        return cursor_trust_dialog(&lines).then_some(CURSOR_TRUST_CAUSE);
     }
     let tail = &lines[lines.len().saturating_sub(15)..];
     if kind == "codex" && switch_picker(tail) {
@@ -875,6 +878,26 @@ fn cursor_login_screen(lines: &[String]) -> bool {
         .is_some_and(|l| l.starts_with("press any key to log in"))
         && said.next().is_some_and(|l| l.starts_with('v'))
         && said.next() == Some("cursor agent")
+}
+
+pub(crate) const CURSOR_TRUST_CAUSE: &str = "cursor-agent asks to trust this folder: the \
+    operator decides that, never the fleet";
+
+/// cursor-agent's `Workspace Trust Required` dialog, which answers to single keys: `a` trusts the
+/// folder and every MCP server of it. `--trust` should skip it. Its words are read off the
+/// 2026.10.01 program, not off a captured screen: the question alone on a line, inside a border
+/// or not, then an option to trust and one to quit.
+fn cursor_trust_dialog(lines: &[String]) -> bool {
+    let bare = |l: &String| {
+        l.trim_matches(|c: char| c.is_whitespace() || "│┃|".contains(c))
+            .to_string()
+    };
+    let mut rest = lines.iter().map(bare);
+    rest.any(|l| l == "do you trust the contents of this directory?") && {
+        let options: Vec<String> = rest.collect();
+        options.iter().any(|l| l.contains("trust this workspace"))
+            && options.iter().any(|l| l.contains("quit"))
+    }
 }
 
 /// Claude Code 2.1's folder-trust dialog (#487), in any of its forms: its labels change with
@@ -1933,6 +1956,24 @@ profile = "agy"
         // A screen that only quotes it, with the agent's own box below, is not it.
         let quoted = format!("{CURSOR_LOGIN}\n> ask a question\n");
         assert_eq!(blocking_screen(Some("cursor"), &quoted), None);
+    }
+
+    /// The dialog's words as the 2026.10.01 program holds them; the layout is a guess.
+    #[test]
+    fn cursors_trust_dialog_is_a_blocking_screen() {
+        let dialog = "  Workspace Trust Required\n\n  Cursor Agent can execute code and access files in this directory.\n  Do you trust the contents of this directory?\n\n  /w/x\n\n  [a] Trust this workspace\n  [q] Quit\n";
+        let boxed: String = dialog.lines().map(|l| format!("│ {l} │\n")).collect();
+        for screen in [dialog, &boxed] {
+            assert_eq!(
+                blocking_screen(Some("cursor"), screen),
+                Some(CURSOR_TRUST_CAUSE),
+                "{screen}"
+            );
+            assert_eq!(blocking_screen(Some("claude"), screen), None);
+        }
+        // Prose that names it is not the dialog.
+        let prose = "• It asks \"Do you trust the contents of this directory?\" with Trust this workspace or Quit.\n";
+        assert_eq!(blocking_screen(Some("cursor"), prose), None);
     }
 
     #[test]
