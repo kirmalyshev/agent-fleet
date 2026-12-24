@@ -165,7 +165,7 @@ pub(crate) async fn broadcast(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: {note}");
     }
     let me = ctx.me().await?;
-    let checkouts = match spawn::machine_dir(&ctx.cli.instance) {
+    let checkouts = match crate::fleet_config::machine_dir(&ctx.cli.instance) {
         Some(d) => crate::fleet_config::registered(&d)?,
         None => Default::default(),
     };

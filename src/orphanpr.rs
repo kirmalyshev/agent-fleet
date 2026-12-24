@@ -443,7 +443,7 @@ pub async fn scan(
 /// `[orphan_pr]` of the fleet.toml in `dir`'s checkout (or the machine's own). No fleet.toml
 /// anywhere means the check is off: `Ok(None)`. One that cannot be read or parsed is an error.
 pub fn config(dir: &std::path::Path, instance: &str) -> Result<Option<Config>> {
-    config_in(dir, crate::spawn::machine_dir(instance).as_deref())
+    config_in(dir, crate::fleet_config::machine_dir(instance).as_deref())
 }
 
 /// `config` with the machine's config dir given. `repos` unset means the machine's connected
@@ -460,7 +460,7 @@ pub fn config_in(
         .ok()
         .filter(|o| o.status.success())
         .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-    match crate::spawn::load_in(top.as_deref().unwrap_or(dir), machine) {
+    match crate::fleet_config::load_in(top.as_deref().unwrap_or(dir), machine) {
         Ok((mut c, _)) => {
             if c.orphan_pr.repos.is_none() {
                 let connected = match machine {

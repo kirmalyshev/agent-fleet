@@ -30,11 +30,11 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
 }
 
 /// The tree `handoff --worktree`/`--fresh` asks for (#779); clap refuses both together.
-fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> spawn::Tree {
+fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> crate::handoff::Tree {
     match (worktree, fresh) {
-        (Some(p), _) => spawn::Tree::At(p.to_string()),
-        (None, true) => spawn::Tree::Fresh,
-        (None, false) => spawn::Tree::Recorded,
+        (Some(p), _) => crate::handoff::Tree::At(p.to_string()),
+        (None, true) => crate::handoff::Tree::Fresh,
+        (None, false) => crate::handoff::Tree::Recorded,
     }
 }
 
@@ -219,7 +219,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         },
         (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
     };
-    let (mut cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &repo)?;
+    let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
     if reviews.is_some() {
         // A reviewer drains the review backlog, so the backlog never holds one (#565).
         cfg.review.max_waiting = None;
@@ -274,7 +274,8 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 bail!("--reviews {slug}#{pr} refused: {why}");
             }
         } else if issue_n.is_none()
-            && let Some(why) = spawn::uncounted_review(&repo, &issue.title, &d.profile)
+            && let Some(why) =
+                crate::fleet_config::uncounted_review(&repo, &issue.title, &d.profile)
         {
             bail!("{why}");
         }
@@ -368,7 +369,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     // A reviewer that --reviews names counts, so the warning is not for it.
     let handmade_review = reviews
         .is_none()
-        .then(|| spawn::handmade_review_note(&cfg, &name, &issue.title, &d.profile))
+        .then(|| crate::fleet_config::handmade_review_note(&cfg, &name, &issue.title, &d.profile))
         .flatten();
     let branch_given = branch.is_some();
     let branch = branch.clone().unwrap_or_else(|| name.clone());
@@ -414,7 +415,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         ("SCOPE", scope.as_deref().unwrap_or("")),
         ("HOST", d.host.as_str()),
         ("LEVEL", &d.level.to_string()),
-        ("LEAD", &spawn::lead_name(&state, &lead)),
+        ("LEAD", &crate::handoff::lead_name(&state, &lead)),
         ("HANDOFF", ""),
     ] {
         vals.insert(k.into(), v.to_string());
@@ -422,7 +423,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
     let brief = spawn::render(spawn::brief_body(&src), &vals)?;
-    let machine = spawn::machine_dir(&ctx.cli.instance)
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let brief = match &reviews {
         Some((slug, pr)) => format!("{brief}\n{}", review_brief(slug, *pr)),
@@ -666,7 +667,7 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
             sp.handoff
         );
     }
-    let (mut cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &sp.request.repo)?;
+    let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &sp.request.repo)?;
     cfg.vars.extend(set.iter().cloned());
     let to = match to {
         Some(t) => t.clone(),
@@ -724,7 +725,7 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
         )),
     }
     let title = spawn::task_title(&state, &sp).await;
-    let mut req = spawn::handoff_request(
+    let mut req = crate::handoff::handoff_request(
         &state,
         &cfg,
         &cfg_dir,
@@ -732,13 +733,13 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
         &to,
         &note,
         &title,
-        spawn::machine_dir(&ctx.cli.instance).as_deref(),
+        crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
     )?;
-    spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
+    crate::handoff::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
     let tree = handoff_tree_of(worktree.as_deref(), *fresh);
     // On the agent's host the disk answers for its tree; elsewhere the host's scan does.
     let local = req.host == ctx.host_name();
-    spawn::handoff_tree(&state, &sp, &mut req, &tree, local)?;
+    crate::handoff::handoff_tree(&state, &sp, &mut req, &tree, local)?;
     if state.agents.contains_key(&req.agent) {
         bail!("{} is already up", req.agent);
     }
@@ -902,14 +903,17 @@ mod tests {
             } => handoff_tree_of(worktree.as_deref(), fresh),
             _ => panic!("not handoff"),
         };
-        assert_eq!(f(&["agent-fleet", "handoff", "a"]), spawn::Tree::Recorded);
+        assert_eq!(
+            f(&["agent-fleet", "handoff", "a"]),
+            crate::handoff::Tree::Recorded
+        );
         assert_eq!(
             f(&["agent-fleet", "handoff", "a", "--fresh"]),
-            spawn::Tree::Fresh
+            crate::handoff::Tree::Fresh
         );
         assert_eq!(
             f(&["agent-fleet", "handoff", "a", "--worktree", "/w/t"]),
-            spawn::Tree::At("/w/t".into())
+            crate::handoff::Tree::At("/w/t".into())
         );
         assert!(
             Cli::try_parse_from(["agent-fleet", "handoff", "a", "--fresh", "--worktree", "/w"])

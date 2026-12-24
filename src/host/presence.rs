@@ -2390,7 +2390,7 @@ mod tests {
         fake.reads.lock().unwrap().clear();
         let state = host.view().unwrap().state.clone();
         assert!(crate::stuck::screen(&host, &state, c).await.is_some());
-        let cfg = crate::chores::NudgeCfg {
+        let cfg = crate::fleet_config::NudgeCfg {
             kinds: vec!["claude".into()],
             unsent_hints: vec!["UNSENT".into()],
         };

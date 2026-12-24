@@ -160,7 +160,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             wt,
             host: &ctx.host_name(),
             decide: *decide,
-            machine: spawn::machine_dir(&ctx.cli.instance),
+            machine: crate::fleet_config::machine_dir(&ctx.cli.instance),
             data_dir: &ctx.paths.dir,
             rule: false,
             prs: &crate::retire::gh_prs,

@@ -1,6 +1,4 @@
 # Modules that used each other on 24 Dec 2026 (#1720). Lines here are only ever deleted.
-chores spawn
-devin spawn
 doctor ui
 event handoff
 event state
@@ -19,7 +17,6 @@ host update
 host watch
 idle recommend
 idle retire
-idle spawn
 idle stuck
 job merge
 kill mux
@@ -44,7 +41,6 @@ spawn standing
 spawn stuck
 spawn sweep
 spawn transcripts
-spawn worktree
 state tell
 sweep treelock
 sweep worktree

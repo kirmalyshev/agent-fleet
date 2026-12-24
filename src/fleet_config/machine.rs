@@ -372,7 +372,7 @@ struct Machine {
     #[serde(default)]
     sweep: SweepConfig,
     #[serde(default)]
-    heavy: Option<crate::heavy::Config>,
+    heavy: Option<HeavyConfig>,
     #[serde(default)]
     locks: Vec<LockEntry>,
     #[serde(default)]
@@ -528,6 +528,36 @@ pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
     let c = machine(dir)?.map(|m| m.sweep).unwrap_or_default();
     c.check()?;
     Ok(c)
+}
+
+/// `[heavy]` in the machine's fleet.toml (`fleet_config::heavy_config`): the admission ceiling. The
+/// section itself is the switch — absent, `run --heavy` runs at once and nothing queues.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeavyConfig {
+    /// Admit a job beyond the first only while the 1-minute load per online core stays under
+    /// this. Default 0.0: no load is under it, so a bare `[heavy]` runs one job at a time; a
+    /// machine that wants jobs to overlap names a positive ceiling.
+    #[serde(default = "default_heavy_load_per_core")]
+    pub max_load_per_core: f64,
+}
+
+/// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host
+/// one `cargo test` read 0.69/core 60 s in and fell to ~0.4/core between its phases, so a
+/// ceiling of 1.0 admitted two more jobs a minute apart and the load peaked at 16.9 (#847).
+pub const DEFAULT_HEAVY_LOAD_PER_CORE: f64 = 0.0;
+
+fn default_heavy_load_per_core() -> f64 {
+    DEFAULT_HEAVY_LOAD_PER_CORE
+}
+
+impl HeavyConfig {
+    pub fn check(&self) -> Result<()> {
+        if !self.max_load_per_core.is_finite() || self.max_load_per_core < 0.0 {
+            bail!("heavy.max_load_per_core must be 0 or more");
+        }
+        Ok(())
+    }
 }
 
 /// The machine's `[heavy]` as the queue's admission rule — `run --heavy` and the host's lock

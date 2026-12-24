@@ -8,10 +8,10 @@ use chrono::{DateTime, Utc};
 
 use crate::agent_id::short;
 use crate::event::*;
+use crate::fleet_config::{FleetConfig, load_in};
 use crate::host::Host;
 use crate::spawn::{
-    FleetConfig, brief_body, current_tasks, load_in, name_problem, no_checkout, render, spawn_task,
-    task_title,
+    brief_body, current_tasks, name_problem, no_checkout, render, spawn_task, task_title,
 };
 use crate::state::{Spawn, State};
 

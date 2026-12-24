@@ -93,7 +93,7 @@ fn file_merge(src: &str) -> Result<Config> {
     }
     let c = toml::from_str::<File>(src)?.merge;
     if let Some(g) = &c.gate {
-        crate::spawn::check_ready(g).map_err(|e| anyhow!("[merge] gate {g:?}: {e}"))?;
+        crate::fleet_config::check_ready(g).map_err(|e| anyhow!("[merge] gate {g:?}: {e}"))?;
     }
     Ok(c)
 }
@@ -441,7 +441,8 @@ fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
         bail!("[merge.repos.{k:?}] cannot hold [merge.repos]");
     }
     if let Some(g) = &own.gate {
-        crate::spawn::check_ready(g).map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
+        crate::fleet_config::check_ready(g)
+            .map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
     }
     Ok(own)
 }
@@ -5347,7 +5348,8 @@ prefix = \"s-\"
             "absolute"
         );
         let full = "brief = \"b.md\"\n[merge]\ngate = \"g.sh\"\n[profiles.x]\nkind = \"claude\"\n[[rules]]\nprofile = \"x\"\n";
-        crate::spawn::FleetConfig::parse(full).expect("spawn reads a fleet.toml with [merge]");
+        crate::fleet_config::FleetConfig::parse(full)
+            .expect("spawn reads a fleet.toml with [merge]");
     }
 
     #[test]

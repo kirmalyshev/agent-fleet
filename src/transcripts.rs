@@ -304,7 +304,7 @@ pub fn remove_dead(dir: &Path) -> Option<u64> {
 /// projects folder and scratch dir for `wt`'s canonical path. Empty for `keep`, a profile
 /// the config does not name, or a non-claude kind.
 pub fn for_agent(
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     profile: Option<&str>,
     wt: &str,
     home: &Path,
@@ -342,7 +342,7 @@ fn live_dirs() -> (Option<PathBuf>, PathBuf) {
 /// `for_agent` with this process's resolution inputs (`live_dirs`) and environment, the
 /// latter scrubbed under `cfg!(test)` as the spawn does.
 pub fn for_agent_here(
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     profile: Option<&str>,
     wt: &str,
 ) -> Vec<PathBuf> {
@@ -367,7 +367,7 @@ pub fn project_dirs<'a>(
 ) -> Vec<PathBuf> {
     let mut dirs = std::collections::BTreeSet::from([home.join(".claude")]);
     for c in checkouts {
-        let Ok((cfg, _)) = crate::spawn::load_in(c, machine) else {
+        let Ok((cfg, _)) = crate::fleet_config::load_in(c, machine) else {
             continue;
         };
         for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
@@ -421,7 +421,7 @@ pub fn config_dirs(
         if !table.contains_key("profiles") {
             continue;
         }
-        let (cfg, _) = crate::spawn::load_in(&c, machine).map_err(|e| format!("{e:#}"))?;
+        let (cfg, _) = crate::fleet_config::load_in(&c, machine).map_err(|e| format!("{e:#}"))?;
         for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
             dirs.insert(config_dir(&p.unset_env, &p.env, home, &env));
         }
@@ -542,7 +542,7 @@ mod tests {
 
     /// A fleet config with a claude profile, a codex profile and the `[retire]` table `src`
     /// carries — `None` for a fleet file without one.
-    fn cfg(src: Option<&str>) -> crate::spawn::FleetConfig {
+    fn cfg(src: Option<&str>) -> crate::fleet_config::FleetConfig {
         let mut f = r#"session = "s"
 brief = "b.md"
 [profiles.sonnet]
@@ -556,7 +556,7 @@ profile = "sonnet"
         if let Some(t) = src {
             f.push_str(t);
         }
-        crate::spawn::FleetConfig::parse(&f).unwrap()
+        crate::fleet_config::FleetConfig::parse(&f).unwrap()
     }
 
     #[test]
