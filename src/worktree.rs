@@ -385,7 +385,7 @@ pub fn prs(slug: &str) -> Result<Vec<Pr>> {
     prs_with(&gh, slug, GH_LIST_LIMIT)
 }
 
-fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
+pub(crate) fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
     let mut c = std::process::Command::new(gh);
     c.args([
         "pr", "list", "-R", slug, "--state", "all", "--author", "@me",
@@ -540,7 +540,7 @@ pub(crate) async fn idle_tree(
     }
     // Nested repositories in ignored directories, and the HEAD reflog that goes with the tree.
     let t = tree.to_path_buf();
-    match tokio::task::spawn_blocking(move || crate::retire::repos_pushed(&t, false)).await {
+    match tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t)).await {
         Ok(Ok(())) => {}
         Ok(Err(why)) => return Idle::Keep(Keep::refused(why)),
         Err(e) => return Idle::Keep(Keep::unproven(e)),
