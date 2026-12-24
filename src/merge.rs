@@ -1452,6 +1452,63 @@ fn pipe_holders(pipes: &[Option<PathBuf>]) -> Vec<(u32, String)> {
         .collect()
 }
 
+/// How far a gate got: what holds it back, or that it has started.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GateStep {
+    Waits(crate::event::MergeWait),
+    Starts,
+}
+
+/// `GATE_LOCK`, with `on` told each second whose gate holds it while another's does. Its holder
+/// writes `<pr> <pid>` into the file and takes it out when it lets go.
+async fn gate_lock(lock: &Path, pr: u64, on: &(dyn Fn(GateStep) + Sync)) -> Result<Holding> {
+    let locked = crate::retire::lock_file(lock, GATE_MAX, "another merge gate");
+    tokio::pin!(locked);
+    let mut every = tokio::time::interval(Duration::from_secs(1));
+    let held = loop {
+        tokio::select! {
+            biased;
+            held = &mut locked => break held?,
+            _ = every.tick() => on(GateStep::Waits(holder(lock))),
+        }
+    };
+    // A note only: a lock no one can name is still a lock.
+    let _ = std::fs::write(lock, format!("{pr} {}", std::process::id()));
+    Ok(Holding {
+        lock: lock.to_path_buf(),
+        _held: held,
+    })
+}
+
+/// A held `GATE_LOCK`.
+struct Holding {
+    lock: PathBuf,
+    _held: crate::client::Held,
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        // While still held, so it is never the next holder's note that goes.
+        let _ = std::fs::write(&self.lock, "");
+    }
+}
+
+/// Whose gate holds `lock`. A note whose writer is gone names nobody: a gate of an older binary
+/// writes none, and would otherwise be taken for the one that last did.
+fn holder(lock: &Path) -> crate::event::MergeWait {
+    let note = std::fs::read_to_string(lock).unwrap_or_default();
+    let mut words = note.split_whitespace();
+    let pr = words.next().and_then(|w| w.parse().ok());
+    let pid = words.next().and_then(|w| w.parse().ok());
+    match (pr, pid.and_then(crate::scan::started_of)) {
+        (Some(pr), Some(_)) => crate::event::MergeWait::Gate { pr },
+        _ => crate::event::MergeWait::Other {
+            text: "another merge gate runs first".into(),
+        },
+    }
+}
+
 /// The repository's gate, `<base tree>/<gate> <head>`. A checkout already on the base branch is
 /// proven and used in place; any other checkout only lends its git objects to a detached
 /// worktree of the base, so neither its branch nor its local edits can judge the PR.
@@ -1461,6 +1518,7 @@ async fn run_gate(
     base: &str,
     head: &str,
     say: &(dyn Fn(String) + Sync),
+    on: &(dyn Fn(GateStep) + Sync),
 ) -> Result<()> {
     let checkout = (a.checkout)()?;
     let checkout = checkout
@@ -1476,13 +1534,14 @@ async fn run_gate(
     .await
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
     let lock = PathBuf::from(&common).join(GATE_LOCK);
-    let _held = crate::retire::lock_file(&lock, GATE_MAX, "another merge gate").await?;
+    let _held = gate_lock(&lock, a.pr, on).await?;
     // Looked at only once `GATE_LOCK` is held: a host that takes it after this look sees this
     // gate running. Returning gives `GATE_LOCK` back.
     let update = PathBuf::from(common).join(UPDATE_LOCK);
     if update_held(&update) {
         return Err(UpdateFirst(update).into());
     }
+    on(GateStep::Starts);
     let (tree, at) = gate_tree(&checkout, base, gate)
         .await
         .map_err(|e| e.context(format!("#{}: refused", a.pr)))?;
@@ -1559,7 +1618,7 @@ async fn run_gate(
 }
 
 /// The gate of one `agent-fleet job-run` (#1412).
-pub(crate) async fn gate_job(s: &crate::job::Spec) -> Result<()> {
+pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync)) -> Result<()> {
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     let checkout = || Ok(s.checkout.clone());
     let ask = Ask {
@@ -1576,13 +1635,16 @@ pub(crate) async fn gate_job(s: &crate::job::Spec) -> Result<()> {
         checkout: &checkout,
         tick: Duration::from_secs(1),
     };
-    run_gate(&ask, &s.gate, &s.base, &s.head, &|l| println!("{l}")).await
+    let say = |l| println!("{l}");
+    run_gate(&ask, &s.gate, &s.base, &s.head, &say, on).await
 }
 
 /// Where the host runs a gate apart from itself: its data dir and the request it serves.
 pub(crate) struct Detach<'a> {
     pub host: &'a crate::host::Host,
     pub request: &'a str,
+    /// Told how far the gate got, again and again while it waits.
+    pub on: &'a (dyn Fn(GateStep) + Sync),
 }
 
 impl Detach<'_> {
@@ -1625,6 +1687,7 @@ impl Detach<'_> {
             &spec,
             &start,
             say,
+            self.on,
             Duration::from_secs(1),
         )
         .await
@@ -2093,7 +2156,7 @@ pub(crate) async fn run_detaching(
     if let Some(g) = &cfg.merge.gate {
         match detach {
             Some(d) => d.run_gate(a, g, &pr.base, &head, say).await,
-            None => run_gate(a, g, &pr.base, &head, say).await,
+            None => run_gate(a, g, &pr.base, &head, say, &|_| {}).await,
         }
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
@@ -2354,6 +2417,38 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1607: a gate behind another names it, and only while the holder that noted it lives.
+    #[tokio::test]
+    async fn a_gate_behind_another_names_whose_it_is() {
+        use super::{GateStep, gate_lock, holder};
+        use crate::event::MergeWait;
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("gate.lock");
+        let first = gate_lock(&lock, 6, &|_| {}).await.unwrap();
+        let told = std::sync::Mutex::new(Vec::new());
+        let on = |step| told.lock().unwrap().push(step);
+        let wait = Duration::from_millis(500);
+        assert!(
+            tokio::time::timeout(wait, gate_lock(&lock, 8, &on))
+                .await
+                .is_err()
+        );
+        let six = GateStep::Waits(MergeWait::Gate { pr: 6 });
+        assert_eq!(told.lock().unwrap().first(), Some(&six));
+        drop(first);
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap(),
+            "",
+            "let go, unnamed"
+        );
+        told.lock().unwrap().clear();
+        drop(gate_lock(&lock, 8, &on).await.unwrap());
+        assert!(told.lock().unwrap().is_empty(), "a free lock is no wait");
+        // A note left by a gate that died, over a holder that writes none.
+        std::fs::write(&lock, "6 4294967294").unwrap();
+        assert!(matches!(holder(&lock), MergeWait::Other { .. }));
+    }
 
     #[test]
     fn a_wait_is_said_when_it_appears_and_when_it_changes() {
