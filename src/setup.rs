@@ -12,6 +12,62 @@ use serde::Deserialize;
 /// The agent programs `init` looks for, as profile kinds.
 pub const KINDS: [&str; 6] = ["claude", "codex", "devin", "agy", "omp", "cursor"];
 
+/// Grok Build installs itself as `cursor-agent` too, so that name is no proof of Cursor's CLI.
+/// The first line of `--version` when it is proof of Grok; `None` when the program says anything
+/// else or cannot be asked.
+fn grok_line(said: &[u8]) -> Option<String> {
+    let line = String::from_utf8_lossy(said)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    line.starts_with("grok ").then_some(line)
+}
+
+fn version_of(program: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    c.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .env("GROK_DISABLE_AUTOUPDATER", "1");
+    c
+}
+
+/// `path`'s `cursor-agent`, the one a shell would start.
+fn cursor_on(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path)
+        .map(|d| d.join(crate::kill::CURSOR))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// Why `path`'s `cursor-agent` cannot be started as Cursor's CLI: it is proven to be Grok.
+pub(crate) async fn cursor_is_grok(path: &std::ffi::OsStr) -> Option<String> {
+    let program = cursor_on(path)?;
+    let c = tokio::process::Command::from(version_of(&program));
+    let out = crate::kill::limited(c, std::time::Duration::from_secs(20))
+        .await
+        .ok()?;
+    grok_line(&out.stdout).map(|v| refuse_grok(&program, &v))
+}
+
+/// [`cursor_is_grok`] for a command a person runs and waits for.
+pub(crate) fn cursor_is_grok_now(path: &std::ffi::OsStr) -> Option<String> {
+    let program = cursor_on(path)?;
+    let out = version_of(&program).output().ok()?;
+    grok_line(&out.stdout).map(|v| refuse_grok(&program, &v))
+}
+
+fn refuse_grok(program: &Path, version: &str) -> String {
+    format!(
+        "{} is Grok Build (`{version}`), not Cursor's CLI, and the fleet cannot drive it as \
+         cursor: use another profile or program, or put Cursor's own CLI first on PATH as \
+         `cursor-agent`",
+        program.display()
+    )
+}
+
 /// The executable of a kind: its own name, but for Cursor's.
 fn executable(kind: &str) -> &str {
     match kind {
@@ -33,8 +89,13 @@ pub fn kinds_on_path() -> Vec<&'static str> {
 
 fn kinds_in(path: &std::ffi::OsStr) -> Vec<&'static str> {
     use std::os::unix::fs::PermissionsExt;
+    let grok = cursor_is_grok_now(path);
+    if let Some(why) = &grok {
+        eprintln!("agent-fleet: no cursor profile: {why}");
+    }
     KINDS
         .into_iter()
+        .filter(|k| *k != "cursor" || grok.is_none())
         .filter(|k| {
             std::env::split_paths(path).any(|d| {
                 std::fs::metadata(d.join(executable(k)))
@@ -1954,6 +2015,17 @@ digest_sec = 0
         );
     }
 
+    /// #1750: the shipped texts send an implementer's question to its lead, and have a lead or
+    /// the coordinator write "bring it to me" into what it hands on.
+    #[test]
+    fn the_shipped_texts_send_an_agents_question_to_its_lead() {
+        let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat(BRIEF).contains("`agent-fleet tell @@LEAD@@ QUESTION @@TASK@@"));
+        for text in [COORDINATOR, BRIEF] {
+            assert!(flat(text).contains("says \"bring it to me\", never \"ask the operator\""));
+        }
+    }
+
     /// #1538: the coordinator's file, the brief and `init`'s copies of them state the card rule in
     /// the same words, and a text written before it gets it once.
     #[test]
@@ -2522,6 +2594,22 @@ digest_sec = 0
             e.contains(&own.join("fleet.toml").display().to_string()),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_cursor_agent_that_is_grok_is_named_and_gets_no_profile() {
+        let bin = tempfile::tempdir().unwrap();
+        let program = bin.path().join("cursor-agent");
+        let path = bin.path().as_os_str();
+        for (says, grok) in [
+            ("grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]", true),
+            ("2026.10.01-e373342", false),
+        ] {
+            crate::write_script(&program, &format!("#!/bin/sh\necho '{says}'\n"));
+            let why = cursor_is_grok_now(path);
+            assert_eq!(why.is_some(), grok, "{says}: {why:?}");
+            assert_eq!(kinds_in(path).contains(&"cursor"), !grok, "{says}");
+        }
     }
 
     #[test]

@@ -390,7 +390,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Err(e) => return Err(anyhow::anyhow!("{e:#}")),
     };
     let task = match issue_n {
-        Some(n) => spawn::task_id(&repo, n),
+        Some(n) => crate::state::task_id(&repo, n),
         None => spawn::title_task_id(&repo, &name),
     };
     let target_ref = match issue_n {

@@ -106,12 +106,9 @@ pub struct Seat {
 
 /// The root coordinator, then the domain leads that are up, by declared role and never by name.
 pub fn seats(state: &State) -> Vec<Seat> {
-    let root = state.coordinator();
-    let leads = state.roles.iter().filter_map(|(id, r)| {
-        (r.level == Level::DomainLead && Some(id.as_str()) != root).then_some(id.as_str())
-    });
-    root.into_iter()
-        .chain(leads)
+    state
+        .board_seats()
+        .into_iter()
         .filter_map(|id| {
             let a = state.agents.get(id)?;
             let r = state.roles.get(id)?;

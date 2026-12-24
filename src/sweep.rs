@@ -819,7 +819,7 @@ where
 pub(crate) fn unreadable_ask(tree: &str, why: &str) -> String {
     format!(
         "{tree} cannot be swept: {why}. A retire hook in the repo's `.agent-fleet/fleet.toml` that tears down what owns it (containers and volumes), or the path's owner removing it, lets the fleet take the tree; `agent-fleet retire --worktree {}` then decides it.",
-        crate::rotate::sh_quote(tree)
+        crate::cmdline::sh_quote(tree)
     )
 }
 

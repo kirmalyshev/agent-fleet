@@ -3,7 +3,7 @@
 import {useSyncExternalStore} from 'react';
 import {MAX_FILES, composed, moved, type Attached, type Move} from './attach.ts';
 import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
-import {TOKEN, load, save} from './storage.ts';
+import {TOKEN, TEAMS, load, save} from './storage.ts';
 import {attached, forgetFile, upload} from './upload.ts';
 import {askBoard} from './useBoard.ts';
 
@@ -148,6 +148,7 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
 export function forget() {
   Object.values(kept.cards).forEach(card => card.files?.forEach(file => forgetFile(file.key)));
   answers.clear();
+  save(TEAMS, null);
   set({filter: '', cards: {}, open: {}});
 }
 

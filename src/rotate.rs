@@ -1373,7 +1373,7 @@ async fn swap(
             )));
         }
     }
-    let cmd: Vec<_> = start.iter().map(|a| sh_quote(a)).collect();
+    let cmd: Vec<_> = start.iter().map(|a| crate::cmdline::sh_quote(a)).collect();
     let state = match &probe {
         Ok(_) => format!("{pane} is at its shell with no coordinator"),
         Err(_) => format!("{pane}'s state is unknown{}", unread(&probe)),
@@ -1454,15 +1454,6 @@ async fn named(sock: &Mux, pane: &str, name: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// `a` as one shell word.
-pub(crate) fn sh_quote(a: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c);
-    if !a.is_empty() && a.chars().all(plain) {
-        return a.to_string();
-    }
-    format!("'{}'", a.replace('\'', r"'\''"))
 }
 
 /// Whether `screen` shows claude's "Background work is running" dialog, which `/exit` raises
@@ -3461,7 +3452,7 @@ mod tests {
     #[test]
     fn a_quoted_command_reads_back_as_the_same_argv() {
         let argv = ["herdr", "a b", "it's", "`x` \"y\" $z", "", "plain-1.md"];
-        let cmd: Vec<_> = argv.iter().map(|a| sh_quote(a)).collect();
+        let cmd: Vec<_> = argv.iter().map(|a| crate::cmdline::sh_quote(a)).collect();
         let out = std::process::Command::new("sh")
             .args(["-c", &format!("printf '%s\\n' {}", cmd.join(" "))])
             .output()

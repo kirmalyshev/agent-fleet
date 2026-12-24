@@ -745,7 +745,7 @@ impl Host {
             started: None,
         });
         let env = Envelope::new(self.actor(), crate::state::task_project(repo), b)
-            .task(crate::spawn::task_id(repo, issue));
+            .task(crate::state::task_id(repo, issue));
         if !self.publish(env).await {
             eprintln!("agent-fleet host: the blocker for {wt} was not written");
         }

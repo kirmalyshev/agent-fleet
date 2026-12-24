@@ -317,7 +317,7 @@ pub fn unread_output(
             h.acks.push(crate::read_ack(me, project, id));
             taken.push(id);
         } else if !hold.contains(id) {
-            let line = crate::ui::mail_line(id, m);
+            let line = crate::tell::mail_line(id, m);
             size += line.len();
             // The first one always goes, however long: held back, it would never come.
             if size <= MAX_TEXT || h.printed.is_empty() {
