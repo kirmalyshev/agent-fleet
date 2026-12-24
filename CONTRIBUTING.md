@@ -93,6 +93,7 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
 | `src/state/jobs.rs` | The reducer's jobs (#1412): long work a host detached from itself, its transition table, and which finished ones are dropped. |
 | `src/state/leads.rs` | The reducer's standing leads (#1265): one slot per declared lead (holder, last starts, phase) and its transition table, `LeadPhase::next`, moved by declarations, the host's starts, the holder's up and down, handoffs, renames, `retire --replace-lead` with its result, and `lead.stopped`; and which up lead already leads a repository (`other_lead`). |
+| `src/state/given.rs` | What came of a task given on the board (#1535): the agents linked to it by the `ref` of a `GO` or by a new agent's spawn, their tasks, and the outcome. |
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
 | `src/state/org.rs` | The reducer's org chart and renames: lead chains, the root and the coordinator role, where a report or an outcome goes, the fleet tree, and `agent.renamed` with its aliases. |
 | `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), the implementer, reviewer and verdict checks, the PR and sha a tell names (`pr_of`, `sha_of`), and what a reviewer spawn's `why` carries (`made`, `made_parts`, `task_of`). |
@@ -276,8 +277,8 @@ the first), the one that needs the built hub runs in `host-install`, and `web` p
 did. One of the three builds the page from `web/` and fails if the committed file differs.
 CI must be green before a PR merges.
 
-On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
-arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
+On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
+by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
 A commit whose run was dropped or not green has no build, nor has one whose workflow files differ
 from `main`'s by the time it publishes (the job's token may not tag it); a later one holds its changes.
