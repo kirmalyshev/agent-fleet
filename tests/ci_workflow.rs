@@ -77,7 +77,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 70"),
+            .any(|line| line == "    timeout-minutes: 40"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -86,8 +86,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the Intel times without a cache measured in #1519; they fit the job's 70 beside the
-    // program a push builds.
+    // About 1.4x the Intel times without a cache measured in #1519; together they fit the job's 40.
     for (name, limit) in [("Clippy", 10), ("Run tests", 22)] {
         assert!(
             step(macos, name)
@@ -126,7 +125,14 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     let publish = job(&text, "publish");
     // `changes` is skipped on a push, and a skip runs down the whole chain unless the condition
     // has a status function; with one, each need's result has to be asked for by name.
-    let needs = ["build", "build-macos", "web", "host-install", "binary"];
+    let needs = [
+        "build",
+        "build-macos",
+        "web",
+        "host-install",
+        "binary",
+        "binary-macos",
+    ];
     let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
     let condition = format!(
         "    if: >-\n      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&\n{}\n    needs: [{}]\n",
@@ -144,50 +150,40 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         publish.matches(": write").count(),
         "another job may write"
     );
-    let binary = job(&text, "binary");
-    assert!(
-        binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
-        "built as a host builds it (src/update.rs)"
-    );
     let code = |job: &str| -> String {
         let lines = job.lines().filter(|l| !l.trim_start().starts_with('#'));
         lines.collect::<Vec<_>>().join("\n")
     };
-    assert!(!code(binary).contains("cache"), "a cache can be poisoned");
-    assert!(
-        binary.contains("      CARGO_INCREMENTAL: \"0\"\n"),
-        "the shipped binary is not built incrementally"
-    );
+    let binaries = [job(&text, "binary"), job(&text, "binary-macos")];
+    for binary in binaries {
+        assert!(
+            binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
+            "built as a host builds it (src/update.rs)"
+        );
+        assert!(!code(binary).contains("cache"), "a cache can be poisoned");
+        assert!(
+            binary.contains("      CARGO_INCREMENTAL: \"0\"\n"),
+            "the shipped binary is not built incrementally"
+        );
+    }
+    // The macOS one only for a commit whose macOS tests passed. A skipped or replaced
+    // `build-macos` skips it, and `publish` asks for both programs.
+    for line in [
+        "    needs: build-macos\n",
+        "    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}\n",
+    ] {
+        assert!(binaries[1].contains(line), "{line}");
+    }
     for own in ["checkout", "cargo", "rustup"] {
         assert!(
             !code(publish).contains(own),
             "the job that can write must run no code of the crate: {own}"
         );
     }
-    // The macOS one is built at the end of its tests' job, from a clone and a registry of its own.
-    let macos = macos_job(&text);
-    let program = step(macos, "Build the program a Mac installs");
-    for line in [
-        "      if: github.event_name == 'push'\n",
-        "git clone -q --no-local . \"$RUNNER_TEMP/program/src\"\n",
-        "git checkout -q \"$GITHUB_SHA\"\n",
-        "CARGO_HOME=\"$RUNNER_TEMP/program/cargo\" cargo install --locked --path . \\\n",
-        "--target-dir \"$RUNNER_TEMP/program/target\"\n",
-    ] {
-        assert!(program.contains(line), "{line}");
-    }
-    assert!(macos.find("run: cargo test").unwrap() < macos.find(program).unwrap());
-    assert!(macos.contains("      CARGO_INCREMENTAL: \"0\"\n"));
-    assert!(macos.contains("        persist-credentials: false\n"));
     assert!(!text.contains("write-all"));
     // A moved tag must not reach a binary the machines run.
-    for j in [binary, macos, publish] {
-        let remote = |l: &&str| !l.contains("uses: ./");
-        for uses in j
-            .lines()
-            .filter(remote)
-            .filter_map(|l| l.split_once("uses: "))
-        {
+    for j in [binaries[0], binaries[1], publish] {
+        for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
             assert!(name.starts_with("actions/"), "{name} is not GitHub's own");
@@ -235,9 +231,9 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 1);
-    // The arm64 program takes no second place: it is a step of the macOS build.
-    assert!(!job(&text, "binary").contains("macos"));
+    assert_eq!(text.matches("runs-on: macos").count(), 2);
+    // The arm64 binary takes the second place, on a push only and after the first.
+    assert!(job(&text, "binary-macos").contains("    needs: build-macos\n"));
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.
