@@ -2965,8 +2965,17 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             if let Some(d) = refused_by(h.recheck) {
                 return Ok(d);
             }
+            // Held before any pane closes: a close takes a scratch nothing holds (#1482).
+            if let Err(e) = crate::tmpdir::hold(&sp.request.agent, &wt) {
+                let why = format!("refusing to retire {wt}: {e}; nothing removed");
+                return Ok(Done {
+                    ok: false,
+                    outcome: RetireOutcome::Refused,
+                    blocked: Some(blocked(h.state, sp, &repo, issue, &why)),
+                    text: why,
+                });
+            }
             close_bare(&bare, h.sock.as_ref(), &wt).await?;
-            crate::tmpdir::hold(&sp.request.agent, &wt);
             for (id, pane) in &superseded {
                 close_pane(id, *pane, h.sock.as_ref()).await.map_err(|e| {
                     anyhow::anyhow!("refusing to retire {wt}: {e:#}; nothing removed")
@@ -3994,8 +4003,11 @@ async fn try_path(
                     if let Some(d) = refused_by(recheck) {
                         return Ok(d);
                     }
+                    if let Err(e) = crate::tmpdir::hold(&u.agent, &wt) {
+                        let why = format!("refusing to retire {wt}: {e}; nothing removed");
+                        return Ok(done(RetireOutcome::Refused, why));
+                    }
                     close_bare(&bare, sock, &wt).await?;
-                    crate::tmpdir::hold(&u.agent, &wt);
                     close_unrecorded(u, sock, &wt).await?;
                     // The retiring agent's detached jobs go before the tree (#449).
                     let notes = stop_detached(h.state, h.host, &u.agent).await;
@@ -6329,6 +6341,33 @@ profile = "p"
             }
             crate::tmpdir::remove(&scratch).unwrap();
         }
+    }
+
+    /// #1482: a scratch that cannot be held closes no pane, so nothing deletes it. A directory
+    /// in the hold's place is the write that fails.
+    #[tokio::test]
+    async fn a_hold_that_cannot_be_written_keeps_the_pane_and_the_scratch() {
+        let id = "agent:h/s/t-1";
+        let f = fx();
+        let (s, sp) = no_hook_spawn(&f);
+        let scratch = crate::tmpdir::dir(id).unwrap();
+        std::fs::create_dir_all(scratch.join(".retire-hold")).unwrap();
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(d.text.contains("not held"), "{}", d.text);
+        assert!(d.blocked.is_some());
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("pane.close")),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+        assert!(f.wt.exists() && scratch.exists());
+        crate::tmpdir::remove(&scratch).unwrap();
     }
 
     /// #1444: what `git worktree remove` would refuse on refuses before the close too.

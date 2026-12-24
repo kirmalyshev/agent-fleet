@@ -2641,12 +2641,21 @@ pub fn retired_tmp_since(
         // A renamed agent's scratch dir keeps the name it was spawned with (#711).
         .flat_map(|a| {
             let olds = s.renamed.iter().filter(move |(_, now)| *now == a);
-            std::iter::once(a).chain(olds.map(|(old, _)| old.as_str()))
+            std::iter::once(a)
+                .chain(olds.map(|(old, _)| old.as_str()))
+                .map(move |dir_of| (a, dir_of))
         })
-        .filter_map(|a| Some((crate::tmpdir::dir(a)?, s.agents.away_since(a))))
         // A retire of it did not remove its tree: its scratch may be all that is left of the
         // run (#1444).
-        .filter(|(d, _)| !crate::tmpdir::held(d))
+        .filter_map(|(a, dir_of)| {
+            let d = crate::tmpdir::dir(dir_of)?;
+            let trees = s
+                .spawns
+                .values()
+                .filter(|sp| sp.request.host == host && sp.request.agent == a)
+                .flat_map(|sp| sp.trees());
+            (!crate::tmpdir::held_over(&d, trees)).then(|| (d, s.agents.away_since(dir_of)))
+        })
         .collect();
     d.sort();
     d.dedup();
@@ -6308,7 +6317,7 @@ mod tests {
         s.spawns.insert("e".into(), spawn);
         s.agents.insert_away(id.into(), now);
         assert_eq!(retired_tmp_dirs(&s, "h"), std::slice::from_ref(&scratch));
-        crate::tmpdir::hold(id, tree.to_str().unwrap());
+        crate::tmpdir::hold(id, tree.to_str().unwrap()).unwrap();
         assert!(retired_tmp_dirs(&s, "h").is_empty());
         crate::tmpdir::remove(&scratch).unwrap();
     }
