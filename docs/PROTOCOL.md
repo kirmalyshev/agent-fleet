@@ -857,6 +857,9 @@ note) when the hub is unreachable. `--force` goes before the text.
 
 `tell` refuses a `READY` that names no `<owner/repo>#<pr>` in its ref or text (`repo#12` lacks the
 owner): it would start no review and nobody would be told (#1268). The refusal gives the right form.
+So does it for a task of the sender's repository in place of the repository (`<project>/<issue>#<pr>`),
+and it refuses a repository GitHub does not know (#1611). The fold reads such a task in an older
+`READY` as the worker's own repository, from its spawn, so the record is the PR's and ends with it.
 It also refuses one that names an issue (#1215), and one whose text does not name the PR's head on
 GitHub, in full or by its first 7 or more digits; the refusal gives the head. The review starts at the
 text's last full sha, so `tell` adds the head at the end when the text names it short or names another
