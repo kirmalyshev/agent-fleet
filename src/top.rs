@@ -196,6 +196,11 @@ pub fn run(s: &State, host: &str) -> String {
     )
 }
 
+#[allow(dead_code)]
+fn zz_measure() -> usize {
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,9 +279,4 @@ mod tests {
             host_line(&m, Some((10 << 30, 100 << 30))).ends_with(", disk 10.0/100.0 GB free\n")
         );
     }
-}
-
-#[allow(dead_code)]
-fn zz_measure() -> usize {
-    1
 }
