@@ -13,8 +13,8 @@ use super::{
     tail_bytes,
 };
 use crate::event::*;
-use crate::host::{Host, herdr_call};
-use crate::mux::Mux;
+use crate::host::Host;
+use crate::mux::{Mux, herdr_call};
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the

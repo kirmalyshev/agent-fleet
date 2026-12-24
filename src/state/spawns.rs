@@ -3327,7 +3327,7 @@ mod tests {
         let a = "agent:h/s/a";
         let mut s = State::default();
         s.apply(&crate::state::tests::spawn_req_ev(a, None));
-        let later = Utc::now() + crate::spawn::REQUEST_MAX_AGE * 2;
+        let later = Utc::now() + crate::state::REQUEST_MAX_AGE * 2;
         assert!(s.seat_holders(later).is_empty(), "never started: expired");
         let sp = s.spawns.values_mut().next().unwrap();
         sp.set_start_for_test("run", Utc::now());

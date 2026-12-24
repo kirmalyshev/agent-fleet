@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::event::{COORDINATOR, Level, MsgSent};
-use crate::host::{herdr_call, running_agent};
+use crate::mux::{herdr_call, running_agent};
 use crate::state::State;
 use crate::stuck::read_visible;
 
@@ -1139,7 +1139,7 @@ async fn leave(
             Ok(_) => failed = None,
             Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
             // A closed pane never gets its old session back to leave: fail now, not after 24 h.
-            Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
+            Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
                 bail!("{pane} is closed; no new session started: {e:#}")
             }
             Err(e) => {
