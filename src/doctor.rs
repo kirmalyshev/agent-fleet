@@ -84,8 +84,14 @@ pub const HUNG_FRESH: Duration = Duration::minutes(6);
 pub const HOG_FRESH: Duration = Duration::minutes(10);
 /// A stopped hot group stays visible this long.
 pub const HOG_STOPPED: Duration = Duration::hours(1);
-/// A host whose `host.health` is older than this is not compared for `build`.
+/// A host whose last `host.health` is older than this is not live (`host_live`).
 pub const HOST_LIVE: Duration = Duration::minutes(10);
+
+/// Whether a host whose last report came at `last` is live at `now`: `HOST_LIVE` old still is.
+pub fn host_live(last: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - last <= HOST_LIVE
+}
+
 /// Hosts that agree on a commit `origin/main` left behind this long are a `build` finding: the
 /// self-update (asked within 5 min, done in minutes) did not take.
 pub const BEHIND: Duration = Duration::minutes(15);
@@ -313,7 +319,7 @@ pub fn review_capacity(
     let hosts: Vec<&String> = s
         .hosts
         .iter()
-        .filter(|(_, h)| now - h.ts <= HOST_LIVE && h.repos.iter().any(|r| r == repo))
+        .filter(|(_, h)| host_live(h.ts, now) && h.repos.iter().any(|r| r == repo))
         .map(|(n, _)| n)
         .collect();
     if implementers.is_empty() {
@@ -1720,7 +1726,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, h) in &s.hosts {
-        if now - h.ts > HOST_LIVE {
+        if !host_live(h.ts, now) {
             continue;
         }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
@@ -2400,7 +2406,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         }
     }
     // A fact, not a fault: a host may be one that never runs agents (#1644).
-    for (name, h) in s.hosts.iter().filter(|(_, h)| now - h.ts < HOST_LIVE) {
+    for (name, h) in s.hosts.iter().filter(|(_, h)| host_live(h.ts, now)) {
         if let Some(why) = &h.mux_down {
             out.push(finding("host", name, why.clone()));
         }
@@ -2409,7 +2415,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     let hosts: Vec<_> = s
         .hosts
         .iter()
-        .filter(|(_, h)| now - h.ts < HOST_LIVE)
+        .filter(|(_, h)| host_live(h.ts, now))
         .collect();
     let live: Vec<(&String, Option<&str>)> = hosts
         .iter()
@@ -4408,6 +4414,14 @@ mod tests {
             findings(&s, now).is_empty(),
             "a long-silent host is not compared"
         );
+        // At exactly `HOST_LIVE` a host is live for every finding (#1541).
+        let mut edge = s.clone();
+        host(&mut edge, "edge", Some("2222222"), HOST_LIVE.num_minutes());
+        edge.hosts.get_mut("edge").unwrap().mux_down = Some("no answer".into());
+        let f = findings(&edge, now);
+        for kind in ["host", "build"] {
+            assert!(kinds(&f).contains(&(kind, "edge")), "{kind}: {f:#?}");
+        }
         host(&mut s, "c", None, 0);
         let f = findings(&s, now);
         assert_eq!(

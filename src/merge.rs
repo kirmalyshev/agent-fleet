@@ -576,7 +576,7 @@ fn silent(
     now: DateTime<Utc>,
 ) -> bool {
     let last = state.hosts.get(host).map_or(since, |h| h.ts);
-    now - last > crate::doctor::HOST_LIVE
+    !crate::doctor::host_live(last, now)
 }
 
 /// The reviewer a READY whose spawn is not folded yet will become, or why none can start. The
