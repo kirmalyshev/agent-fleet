@@ -1034,7 +1034,12 @@ pub(crate) enum HookCmd {
     /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
     /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
     /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
-    Bash,
+    Bash {
+        /// The call is Grok Build's: one whose tool or command this does not recognise is
+        /// refused, not passed.
+        #[arg(long)]
+        grok: bool,
+    },
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
     /// passes its stdout through. Always exits 0.
