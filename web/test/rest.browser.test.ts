@@ -230,3 +230,11 @@ test('a log with nothing freed shows no card', async () => {
     DISK.since = kept;
   }
 });
+
+test('on a phone the switch has its short names, whole in a wider font too', () =>
+  open('#tab=hosts&token=good', {viewport: {width: 320, height: 900}}, async tab => {
+    await tab.getByRole('radio', {name: 'Kind', exact: true}).click();
+    await tab.getByRole('button', {name: /^Removed worktrees/}).waitFor();
+    await tab.evaluate(() => { for (const n of document.querySelectorAll<HTMLElement>('[role=radio]')) n.style.letterSpacing = '0.12em'; });
+    assert.deepEqual(await tab.evaluate(shortened), []);
+  }));

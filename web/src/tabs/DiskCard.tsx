@@ -153,8 +153,8 @@ export function DiskCard({disk}: {disk: Disk}) {
           </VStack>
 
           <VStack gap={3}>
-            <SegmentedControl label="Split by" layout={isNarrow ? 'fill' : 'hug'} value={by} onChange={value => { setBy(value as By); setTip(null); }}>
-              {SPLITS.map(split => <SegmentedControlItem key={split.by} value={split.by} label={split.label} />)}
+            <SegmentedControl label="Split by" value={by} onChange={value => { setBy(value as By); setTip(null); }}>
+              {SPLITS.map(split => <SegmentedControlItem key={split.by} value={split.by} label={isNarrow ? split.short : split.label} />)}
             </SegmentedControl>
             {/* For the eye and the pointer: the rows under it say the same. */}
             <div aria-hidden="true" style={{display: 'grid', gridTemplateColumns: `repeat(${isNarrow ? 20 : 40}, 1fr)`, gap: isNarrow ? 4 : 5}}>
