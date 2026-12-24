@@ -21,7 +21,7 @@ const NAMES: [&str; 8] = [
 ];
 
 /// The files of `src/program/` that are no one program's.
-const SHARED: [&str; 1] = ["screen"];
+const SHARED: [&str; 3] = ["screen", "start", "template"];
 
 /// How often each module names a program as a string of its own, `src/program/` left out.
 fn named(files: &BTreeMap<String, String>) -> BTreeMap<String, usize> {

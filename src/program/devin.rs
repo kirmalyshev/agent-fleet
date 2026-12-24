@@ -6,13 +6,14 @@ use super::screen::{
     Lines, ProgramScreen, RL_DEFAULT, Screen, StateReader, alert_icon, last_said, notice_text,
     plain, retry_in,
 };
-use super::{Compaction, Program};
+use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::{Compaction, Offer, Program};
 use crate::event::{AgentState, StuckCause};
 
 pub(super) const DEVIN: Program = Program {
     kind: "devin",
     process: "devin",
-    offered: true,
+    offered: Offer::Rules,
     queues_input: false,
     compaction: Compaction::After,
     cache_dir: Some("devin"),
@@ -24,6 +25,17 @@ pub(super) const DEVIN: Program = Program {
         typed: Some(typed),
         box_closed: true,
         lines: &LINES,
+    },
+    start: Start {
+        setup: Setup::Untouched,
+        home: None,
+        before_brief: BeforeBrief::Nothing,
+        args: None,
+        log_flag: None,
+        resume: None,
+        resume_word: "--resume",
+        coordinator: Coordinator::No,
+        t3code: None,
     },
 };
 

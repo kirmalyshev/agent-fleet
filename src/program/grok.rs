@@ -1,7 +1,8 @@
 //! xAI's Grok Build. Not offered by `init`: no live run has proven its guard yet (`spawn/grok.rs`).
 
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
-use super::{Compaction, Program};
+use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::{Compaction, Offer, Program};
 
 /// Its binary takes the name of the link it was started by (`grok`, `agent-host`, Cursor's
 /// `cursor-agent` and `agent`), so `kill::name_program` renames the last ones.
@@ -10,7 +11,7 @@ pub(crate) const GROK: &str = "grok";
 pub(super) const PROGRAM: Program = Program {
     kind: GROK,
     process: GROK,
-    offered: false,
+    offered: Offer::No,
     queues_input: false,
     compaction: Compaction::Before,
     cache_dir: Some("grok"),
@@ -22,6 +23,17 @@ pub(super) const PROGRAM: Program = Program {
         typed: None,
         box_closed: false,
         lines: &USUAL,
+    },
+    start: Start {
+        setup: Setup::Untouched,
+        home: None,
+        before_brief: BeforeBrief::NoBlockingScreen,
+        args: None,
+        log_flag: None,
+        resume: None,
+        resume_word: "--resume",
+        coordinator: Coordinator::No,
+        t3code: None,
     },
 };
 

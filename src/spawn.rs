@@ -37,7 +37,9 @@ use crate::brief::*;
 use crate::fleet_config::*;
 use crate::git::text as git;
 use crate::lean::*;
+use crate::program::Program;
 use crate::program::screen::*;
+use crate::program::start::{At, Setup, claude_setup, setup_of};
 use crate::rejects::*;
 use crate::retire::retire_in;
 
@@ -410,7 +412,7 @@ async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
 /// Refuses MCP servers named for an agent whose program cannot keep them by name (#1271): the
 /// CLI before it writes the request, the host before it makes anything.
 pub(crate) fn check_mcp_kind(profile: &str, kind: &str, mcp: &[String]) -> Result<()> {
-    if !mcp.is_empty() && kind != "claude" {
+    if !mcp.is_empty() && !claude_setup(kind) {
         bail!(
             "mcp: profile {profile:?} runs {kind}; only a claude agent keeps MCP servers by name"
         );
@@ -534,9 +536,7 @@ async fn run_spawn(
     // The profile and its launch config always come from the HOST's checkout — a handoff's
     // worktree is the agent's own tree and is never read for config.
     let (cfg, mut prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
-    if prof.kind == "agy" {
-        agy_log_arg(host, &r.name, &mut prof)?;
-    }
+    log_arg(host, &r.name, &mut prof)?;
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
     if prof.kind == "grok" {
@@ -603,7 +603,7 @@ async fn run_spawn(
     } else {
         crate::tmpdir::home()
     };
-    let config = home.and_then(|h| pane_config(&prof, &h));
+    let config = home.as_deref().and_then(|h| pane_config(&prof, h));
     // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused before any
     // tree or pane is made when the config Claude reads would ask to trust the tree; the screen
     // read stays the second guard. A fresh tree's path is herdr's to pick unless a handoff plans
@@ -621,7 +621,7 @@ async fn run_spawn(
         .map(PathBuf::from)
         .or_else(|| Some(crate::scan::herdr_worktrees()?.join(checkout.file_name()?)))
         .unwrap_or_default();
-    if prof.kind == "claude"
+    if claude_setup(&prof.kind)
         && let Some(c) = config.as_deref()
         && claude_trusts_tree(c, &checkout, &tree) == Some(false)
     {
@@ -1042,31 +1042,19 @@ async fn run_spawn(
             .await
             .context("ctrl-c before agent.start")?;
     }
-    if prof.kind == "codex" {
-        prof.args.extend(codex_start_args(&wt));
+    if let Some(args) = Program::of(&prof.kind).and_then(|p| p.start.args) {
+        let more = args(&At {
+            tree: &wt,
+            real: crate::scan::real(&wt),
+            home: home.as_deref(),
+            level: r.level,
+            args: &prof.args,
+        })?;
+        prof.args.extend(more);
     }
-    // Every fresh worktree is a folder cursor-agent has not seen, and it asks to trust it.
-    if prof.kind == "cursor" && !prof.args.iter().any(|a| a == "--trust") {
-        prof.args.push("--trust".into());
-    }
-    if prof.kind == "agy" {
-        let home = if cfg!(test) {
-            crate::tmpdir::base()
-        } else {
-            crate::tmpdir::home()
-        };
-        let home = home.context("agy trust: no home directory")?;
-        agy_trust_worktree(&home.join(".gemini/antigravity-cli/settings.json"), &wt)
-            .context("trusting the worktree for agy")?;
-    }
-    prof.args
-        .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
+    let setup = setup_of(&prof.kind);
     let note = match (config, crate::tmpdir::dir(&r.agent)) {
-        _ if !matches!(prof.kind.as_str(), "claude" | "codex")
-            || (prof.browser && prof.kind != "claude") =>
-        {
-            None
-        }
+        _ if setup == Setup::Untouched || (prof.browser && setup != Setup::Claude) => None,
         (Some(config), Some(scratch)) => {
             let mut mcp = prof.mcp.clone();
             mcp.extend(r.mcp.iter().filter(|n| !prof.mcp.contains(n)).cloned());
@@ -10703,20 +10691,28 @@ profile = "devin"
             args.windows(2).any(|w| w == ["--name", "coordinator"]),
             "{args:?}"
         );
-        let none: &[String] = &[];
-        assert!(coordinator_name_args("claude", Some(Level::Implementer), none).is_empty());
-        assert!(coordinator_name_args("claude", None, none).is_empty());
-        assert!(coordinator_name_args("codex", Some(Level::RootCoordinator), none).is_empty());
+        let more = |kind: &str, level, args: &[String]| {
+            let at = crate::program::start::At {
+                tree: "/w/a",
+                real: "/w/a".into(),
+                home: None,
+                level,
+                args,
+            };
+            Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()
+        };
+        let root = Some(Level::RootCoordinator);
+        assert_eq!(more("claude", root, &[]), ["--name", "coordinator"]);
+        assert!(more("claude", Some(Level::Implementer), &[]).is_empty());
+        assert!(more("claude", None, &[]).is_empty());
+        assert!(!more("codex", root, &[]).contains(&"--name".to_string()));
         // A profile that names the session already, in any of claude's spellings.
         for named in [
             vec!["-n".to_string(), "c".to_string()],
             vec!["--name".to_string(), "c".to_string()],
             vec!["--name=c".to_string()],
         ] {
-            assert!(
-                coordinator_name_args("claude", Some(Level::RootCoordinator), &named).is_empty(),
-                "{named:?}"
-            );
+            assert!(more("claude", root, &named).is_empty(), "{named:?}");
         }
     }
 
@@ -10740,7 +10736,7 @@ profile = "devin"
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = stalled_state(None);
         s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
-        let path = crate::host::agy_log_path(dir.path(), "a");
+        let path = crate::host::log_path(dir.path(), "agy", "a");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let stamp = chrono::Local::now().format("%m%d %H:%M:%S");
         let line = format!(
@@ -10809,7 +10805,7 @@ profile = "devin"
         s2.agents.get_mut("agent:h/s/b").unwrap().kind = Some("agy".into());
         s2.agents.remove("agent:h/s/a");
         let old = chrono::Local::now() - chrono::Duration::hours(2);
-        let path = crate::host::agy_log_path(dir.path(), "b");
+        let path = crate::host::log_path(dir.path(), "agy", "b");
         std::fs::write(
             &path,
             format!(
@@ -10830,7 +10826,7 @@ profile = "devin"
         s3.agents.get_mut("agent:h/s/c").unwrap().kind = Some("agy".into());
         s3.agents.remove("agent:h/s/a");
         let old = chrono::Local::now() - chrono::Duration::hours(3);
-        let path = crate::host::agy_log_path(dir.path(), "c");
+        let path = crate::host::log_path(dir.path(), "agy", "c");
         std::fs::write(
             &path,
             format!(
@@ -10849,7 +10845,7 @@ profile = "devin"
         s4.agents.insert("agent:h/s/d".into(), d);
         s4.agents.get_mut("agent:h/s/d").unwrap().kind = Some("agy".into());
         s4.agents.remove("agent:h/s/a");
-        let path = crate::host::agy_log_path(dir.path(), "d");
+        let path = crate::host::log_path(dir.path(), "agy", "d");
         let start = format!(
             "E{}.123456 99 x] RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h",
             chrono::Local::now().format("%m%d %H:%M:%S")
@@ -10873,7 +10869,7 @@ profile = "devin"
         s5.agents.insert("agent:h/s/e".into(), e);
         s5.agents.get_mut("agent:h/s/e").unwrap().kind = Some("agy".into());
         s5.agents.remove("agent:h/s/a");
-        let path = crate::host::agy_log_path(dir.path(), "e");
+        let path = crate::host::log_path(dir.path(), "agy", "e");
         std::fs::write(&path, format!("{}\n", "x".repeat(400))).unwrap();
         crate::stuck::agy_logs(&host, &s5, &mut logs).await;
         assert_eq!(signals(), 3, "the filler line is only consumed");

@@ -8,10 +8,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde_json::json;
 
-use super::{Profile, blocking_screen, claude_ready_wait, expand_tilde, input_box_shows};
+use super::{Profile, blocking_screen, expand_tilde, input_box_shows, input_box_wait};
 use crate::event::*;
 use crate::host::Host;
 use crate::mux::{Mux, herdr_call};
+use crate::program::start::{BeforeBrief, before_brief};
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
@@ -453,9 +454,10 @@ pub(super) async fn brief_send(
             }),
         )
     };
-    // claude gets no key until its own input box shows (#487): not a known dialog's absence,
+    // Such a program (claude) gets no key until its own input box shows (#487): not a known dialog's absence,
     // which a new wording defeats, but the ready prompt's presence. Checked before every key.
-    let claude = kind == "claude";
+    let gate = before_brief(kind);
+    let needs_box = gate == BeforeBrief::InputBox;
     // No screen, no dialog, no key: the agent rests at idle or done, and the brief goes once.
     if !sock.has_shell() {
         wait(&["idle", "done"], 120_000)
@@ -475,7 +477,7 @@ pub(super) async fn brief_send(
                     .context("the agent never went idle or done")?;
                 // A blocking startup screen takes keys as answers: the brief must never land
                 // on it, so a screen that cannot be read is no go either.
-                if matches!(kind, "codex" | "cursor" | "grok") {
+                if gate == BeforeBrief::NoBlockingScreen {
                     let screen = screen_text(sock, pane)
                         .await
                         .context("cannot read the screen before the brief")?;
@@ -487,8 +489,8 @@ pub(super) async fn brief_send(
                 state = Brief::Prompted { n: 1 };
             }
             Brief::Prompted { n } => {
-                if claude {
-                    claude_ready_wait(sock, pane).await?;
+                if needs_box {
+                    input_box_wait(sock, pane, kind).await?;
                 }
                 if prompt(30_000).await.is_ok() {
                     state = Brief::Taken { n };
@@ -501,8 +503,8 @@ pub(super) async fn brief_send(
             Brief::Nudged { n } => {
                 // The Enter is a key like the brief: a dialog that came up after the stalled
                 // send would take it as an answer, so the screen is read before it too (#489).
-                if claude {
-                    claude_ready_wait(sock, pane).await?;
+                if needs_box {
+                    input_box_wait(sock, pane, kind).await?;
                 } else {
                     let screen = screen_text(sock, pane)
                         .await
