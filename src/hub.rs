@@ -1186,9 +1186,7 @@ impl Scope {
 
     fn may_post(&self, a: &event::Actor) -> bool {
         let host = a.id.strip_prefix("host:");
-        let agent_host =
-            a.id.strip_prefix("agent:")
-                .and_then(|r| r.split('/').next());
+        let agent_host = crate::agent_id::agent_host(&a.id);
         match (self, &a.kind) {
             (Scope::Shared(own), ActorKind::Host) => !host.is_some_and(|h| own.contains(h)),
             (Scope::Shared(_), _) => true,

@@ -17,6 +17,8 @@ use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::agent_id::agent_place;
+
 mod rebuild;
 mod serve;
 
@@ -564,12 +566,17 @@ enum ReviewDue {
     Reviewed { sha: String, findings: u64 },
 }
 
-/// `agent:<host>/<session>/<name>`'s host and session.
-fn worker_place(agent: &str) -> Option<(&str, &str)> {
-    let mut parts = agent.strip_prefix("agent:")?.split('/');
-    let host = parts.next()?;
-    let session = parts.next()?;
-    (!host.is_empty() && !session.is_empty()).then_some((host, session))
+/// Whether nobody on `host` can write any more at `now`: its last report is older than
+/// `HOST_LIVE`. A host with no record may have just started and not reported yet, so its silence
+/// counts from `since`.
+fn silent(
+    state: &crate::state::State,
+    host: &str,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let last = state.hosts.get(host).map_or(since, |h| h.ts);
+    now - last > crate::doctor::HOST_LIVE
 }
 
 /// The reviewer a READY whose spawn is not folded yet will become, or why none can start. The
@@ -582,23 +589,19 @@ fn reviewer_candidate(
     sha: &str,
     worker: &str,
     since: DateTime<Utc>,
-    worker_repo: Option<&str>,
+    worker_repo: &str,
     reviewer_profile: &str,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
 ) -> ReviewDue {
-    let Some((worker_host, session)) = worker_place(worker) else {
+    let Some((worker_host, session)) = agent_place(worker) else {
         return ReviewDue::Gone {
             sha: sha.into(),
             why: format!("the worker id {worker} does not name its host and session"),
         };
     };
     let host = state.hosts.get(worker_host);
-    let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
-    // A missing record may be a host that has just started and not reported yet. Past one liveness
-    // window, though, there is no writer left that can owe this spawn.
-    let missing = host.is_none() && now - since > crate::doctor::HOST_LIVE;
-    if stale || missing {
+    if silent(state, worker_host, since, now) {
         return ReviewDue::Gone {
             sha: sha.into(),
             why: format!(
@@ -606,25 +609,6 @@ fn reviewer_candidate(
             ),
         };
     }
-    // The tree is the worker spawn's answered one, when there is one. Whether its absence is
-    // fatal is placement-specific: a borrowed review — the worker's tree or a submodule
-    // checkout inside it — needs it; a fresh one does not.
-    let sp = crate::spawn::find_spawn(state, worker);
-    let worker_repo = sp
-        .map(|sp| sp.request.repo.as_str())
-        .or(worker_repo)
-        .unwrap_or(repo);
-    let tree = sp.and_then(|sp| {
-        (!sp.request.in_place).then_some(())?;
-        sp.result()
-            .filter(|r| r.ok)
-            .and_then(|r| r.worktree.as_deref())
-    });
-    // review::want borrows a proven initialized submodule checkout for a cross-repository PR
-    // (#617). Otherwise it makes a fresh tree in the PR's repository when the host that will run
-    // it connects one and its fleet.toml knows the reviewer profile, or in the worker's
-    // repository fetching the PR there. Claude's trust question is about the checkout the
-    // reviewer actually opens, so the gate mirrors that choice.
     // `review::route` is the one resolver of the reviewer's checkout and profile; what the
     // writer has loaded is what the PR's and the worker's fleet.toml, read here, define for the
     // repositories its host reports connected. A repository whose file could not be read here
@@ -682,17 +666,14 @@ fn reviewer_candidate(
         };
     }
     let checkout_repo = route.repo.as_str();
-    let borrowable_tree = if worker_repo.eq_ignore_ascii_case(repo) {
-        tree.is_some()
-    } else {
-        false
-    };
     match crate::review::reviewer_place(
         state,
         (route.profile.kind.as_str(), pin),
         worker_host,
         checkout_repo,
-        borrowable_tree,
+        // Whether it borrows the worker's tree decides where on the host it works, never which
+        // host, and the gate predicts only the host.
+        false,
     ) {
         Ok(place) => ReviewDue::Waiting {
             agent: format!("agent:{}/{session}/{name}", place.host),
@@ -746,13 +727,8 @@ fn review_due(
             since,
             ..
         } if same_sha(at, &ready.sha) => {
-            if let Some((reviewer_host, _)) = worker_place(reviewer) {
-                let host = state.hosts.get(reviewer_host);
-                let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
-                // A missing record may be a host that has just started and not reported yet.
-                // Past one liveness window, though, there is no live writer behind this reviewer.
-                let missing = host.is_none() && now - *since > crate::doctor::HOST_LIVE;
-                if stale || missing {
+            if let Some((reviewer_host, _)) = agent_place(reviewer) {
+                if silent(state, reviewer_host, *since, now) {
                     return Some(ReviewDue::Gone {
                         sha: at.clone(),
                         why: format!("its host {reviewer_host} is not live"),
@@ -780,9 +756,8 @@ fn review_due(
             })
         }
         _ => {
-            let profile = ready.profile.as_deref().or_else(|| {
-                crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
-            })?;
+            let sp = crate::spawn::find_spawn(state, &ready.worker);
+            let profile = crate::review::worker_profile(sp, ready)?;
             let wr = worker_repo_of(state, repo, ready);
             if let Some(why) = cfg.unreadable.get(&wr) {
                 return Some(ReviewDue::Misplaced {
@@ -798,7 +773,7 @@ fn review_due(
                 &ready.sha,
                 &ready.worker,
                 ready.at,
-                Some(&wr),
+                &wr,
                 reviewer_profile,
                 cfg,
                 now,
@@ -807,17 +782,16 @@ fn review_due(
     }
 }
 
-/// The repository the READY's worker was spawned in: its spawn record's, else the READY's own,
-/// else the PR's.
+/// The repository the READY's worker was spawned in (`review::worker_repo`), else the PR's.
 fn worker_repo_of(
     state: &crate::state::State,
     repo: &str,
     ready: &crate::pr_lifecycle::Ready,
 ) -> String {
-    crate::spawn::find_spawn(state, &ready.worker)
-        .map(|sp| sp.request.repo.clone())
-        .or_else(|| ready.repo.clone())
-        .unwrap_or_else(|| repo.to_string())
+    let sp = crate::spawn::find_spawn(state, &ready.worker);
+    crate::review::worker_repo(sp, ready)
+        .unwrap_or(repo)
+        .to_string()
 }
 
 /// `7m`, `1h2m` or `45s`: how long a review has run, compact enough for a refusal line.
@@ -864,7 +838,7 @@ async fn review_gate(
     let owed_by = state
         .open_pr(a.repo, a.pr)
         .and_then(|open| open.ready.as_ref())
-        .and_then(|ready| worker_place(&ready.worker))
+        .and_then(|ready| agent_place(&ready.worker))
         .map(|(host, _)| host);
     match review_due(state, a.repo, a.pr, cfg, now) {
         None => Ok(()),
@@ -2391,7 +2365,7 @@ mod tests {
             if !wr.eq_ignore_ascii_case(repo) && cfg.of(repo, &wr).is_none() {
                 cfg.others.insert(wr.clone(), cfg.profiles.clone());
             }
-            if let Some((wh, _)) = worker_place(&ready.worker)
+            if let Some((wh, _)) = agent_place(&ready.worker)
                 && let Some(h) = state.hosts.get_mut(wh)
                 && !h.repos.iter().any(|r| r.eq_ignore_ascii_case(&wr))
             {
@@ -5299,5 +5273,410 @@ prefix = \"s-\"
             Err(vec![]),
             "no required checks proves nothing"
         );
+    }
+}
+
+/// #1541 slice 4, removed in the next commit.
+#[cfg(test)]
+mod old {
+    use super::*;
+    fn old_worker_place(agent: &str) -> Option<(&str, &str)> {
+        let mut parts = agent.strip_prefix("agent:")?.split('/');
+        let host = parts.next()?;
+        let session = parts.next()?;
+        (!host.is_empty() && !session.is_empty()).then_some((host, session))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn old_reviewer_candidate(
+        state: &crate::state::State,
+        repo: &str,
+        pr: u64,
+        sha: &str,
+        worker: &str,
+        since: DateTime<Utc>,
+        worker_repo: Option<&str>,
+        reviewer_profile: &str,
+        cfg: &ReviewConfig,
+        now: DateTime<Utc>,
+    ) -> ReviewDue {
+        let Some((worker_host, session)) = old_worker_place(worker) else {
+            return ReviewDue::Gone {
+                sha: sha.into(),
+                why: format!("the worker id {worker} does not name its host and session"),
+            };
+        };
+        let host = state.hosts.get(worker_host);
+        let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
+        // A missing record may be a host that has just started and not reported yet. Past one liveness
+        // window, though, there is no writer left that can owe this spawn.
+        let missing = host.is_none() && now - since > crate::doctor::HOST_LIVE;
+        if stale || missing {
+            return ReviewDue::Gone {
+                sha: sha.into(),
+                why: format!(
+                    "the worker host {worker_host} is not live, so it cannot write this reviewer spawn"
+                ),
+            };
+        }
+        // The tree is the worker spawn's answered one, when there is one. Whether its absence is
+        // fatal is placement-specific: a borrowed review — the worker's tree or a submodule
+        // checkout inside it — needs it; a fresh one does not.
+        let sp = crate::spawn::find_spawn(state, worker);
+        let worker_repo = sp
+            .map(|sp| sp.request.repo.as_str())
+            .or(worker_repo)
+            .unwrap_or(repo);
+        let tree = sp.and_then(|sp| {
+            (!sp.request.in_place).then_some(())?;
+            sp.result()
+                .filter(|r| r.ok)
+                .and_then(|r| r.worktree.as_deref())
+        });
+        // review::want borrows a proven initialized submodule checkout for a cross-repository PR
+        // (#617). Otherwise it makes a fresh tree in the PR's repository when the host that will run
+        // it connects one and its fleet.toml knows the reviewer profile, or in the worker's
+        // repository fetching the PR there. Claude's trust question is about the checkout the
+        // reviewer actually opens, so the gate mirrors that choice.
+        // `review::route` is the one resolver of the reviewer's checkout and profile; what the
+        // writer has loaded is what the PR's and the worker's fleet.toml, read here, define for the
+        // repositories its host reports connected. A repository whose file could not be read here
+        // counts as not loaded (#623).
+        let connected = |host: &str, slug: &str| {
+            state.hosts.get(host).and_then(|h| {
+                h.repos
+                    .iter()
+                    .find(|r| r.eq_ignore_ascii_case(slug))
+                    .map(String::as_str)
+            })
+        };
+        let loaded = |slug: &str| {
+            let p = cfg.of(repo, slug)?.get(reviewer_profile)?;
+            let at = connected(worker_host, slug)?;
+            Some((
+                at,
+                crate::review::RouteProfile {
+                    kind: p.kind.clone(),
+                    prefix: p.prefix.clone(),
+                    host: p.host.clone(),
+                    review_ready: false,
+                },
+            ))
+        };
+        let Some(route) = crate::review::route(state, (worker_host, worker_repo), repo, loaded)
+        else {
+            let defined = |slug: &str| {
+                cfg.of(repo, slug)
+                    .is_some_and(|p| p.contains_key(reviewer_profile))
+            };
+            let why = if !defined(repo) && !defined(worker_repo) {
+                format!("no reviewer profile {reviewer_profile:?} in {worker_repo}'s fleet.toml")
+            } else if !host.is_some_and(|h| h.repos_known()) {
+                return ReviewDue::Unreported {
+                    sha: sha.into(),
+                    host: worker_host.into(),
+                };
+            } else {
+                format!("{worker_host} does not connect {worker_repo}")
+            };
+            return ReviewDue::Misplaced {
+                sha: sha.into(),
+                why,
+            };
+        };
+        let name =
+            crate::review::reviewer_name(state, &route.profile.prefix, worker, repo, pr, sha);
+        let pin = route.profile.host.as_deref();
+        // A pin that never reported at all may be a wrong name: `reviewer_place` refuses that one.
+        if let Some(pin) = pin
+            && state.hosts.get(pin).is_some_and(|h| !h.repos_known())
+        {
+            return ReviewDue::Unreported {
+                sha: sha.into(),
+                host: pin.into(),
+            };
+        }
+        let checkout_repo = route.repo.as_str();
+        let borrowable_tree = if worker_repo.eq_ignore_ascii_case(repo) {
+            tree.is_some()
+        } else {
+            false
+        };
+        match crate::review::reviewer_place(
+            state,
+            (route.profile.kind.as_str(), pin),
+            worker_host,
+            checkout_repo,
+            borrowable_tree,
+        ) {
+            Ok(place) => ReviewDue::Waiting {
+                agent: format!("agent:{}/{session}/{name}", place.host),
+                sha: sha.into(),
+                since,
+                spawned: false,
+            },
+            Err(why) => ReviewDue::Misplaced {
+                sha: sha.into(),
+                why: format!("no reviewer host: {why}"),
+            },
+        }
+    }
+
+    fn old_review_due(
+        state: &crate::state::State,
+        repo: &str,
+        pr: u64,
+        cfg: &ReviewConfig,
+        now: DateTime<Utc>,
+    ) -> Option<ReviewDue> {
+        use crate::pr_lifecycle::{ReviewState, same_sha};
+        let open = state.open_pr(repo, pr)?;
+        let ready = open.ready.as_ref()?;
+        match &open.review {
+            ReviewState::Reviewed {
+                sha: at, findings, ..
+            } if same_sha(at, &ready.sha) => Some(ReviewDue::Reviewed {
+                sha: at.clone(),
+                findings: *findings,
+            }),
+            ReviewState::Gone { sha: at, why, .. } if same_sha(at, &ready.sha) => {
+                Some(ReviewDue::Gone {
+                    sha: at.clone(),
+                    why: why.clone(),
+                })
+            }
+            ReviewState::Requested {
+                sha: at,
+                reviewer,
+                since,
+                ..
+            }
+            | ReviewState::Running {
+                sha: at,
+                reviewer,
+                since,
+                ..
+            } if same_sha(at, &ready.sha) => {
+                if let Some((reviewer_host, _)) = old_worker_place(reviewer) {
+                    let host = state.hosts.get(reviewer_host);
+                    let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
+                    // A missing record may be a host that has just started and not reported yet.
+                    // Past one liveness window, though, there is no live writer behind this reviewer.
+                    let missing = host.is_none() && now - *since > crate::doctor::HOST_LIVE;
+                    if stale || missing {
+                        return Some(ReviewDue::Gone {
+                            sha: at.clone(),
+                            why: format!("its host {reviewer_host} is not live"),
+                        });
+                    }
+                }
+                let down_since = match &open.review {
+                    ReviewState::Requested { down_since, .. }
+                    | ReviewState::Running { down_since, .. } => down_since,
+                    _ => &None,
+                };
+                if let Some(down) = down_since
+                    && now - *down >= crate::state::GONE_AFTER
+                {
+                    return Some(ReviewDue::Gone {
+                        sha: at.clone(),
+                        why: format!("its agent is down since {} UTC", down.format("%H:%M")),
+                    });
+                }
+                Some(ReviewDue::Waiting {
+                    agent: reviewer.clone(),
+                    sha: at.clone(),
+                    since: *since,
+                    spawned: true,
+                })
+            }
+            _ => {
+                let profile = ready.profile.as_deref().or_else(|| {
+                    crate::spawn::find_spawn(state, &ready.worker)
+                        .map(|sp| sp.request.profile.as_str())
+                })?;
+                let wr = old_worker_repo_of(state, repo, ready);
+                if let Some(why) = cfg.unreadable.get(&wr) {
+                    return Some(ReviewDue::Misplaced {
+                        sha: ready.sha.clone(),
+                        why: format!("{wr}'s .agent-fleet/fleet.toml cannot be read: {why}"),
+                    });
+                }
+                let reviewer_profile = cfg.of(repo, &wr)?.get(profile)?.review.first()?;
+                Some(old_reviewer_candidate(
+                    state,
+                    repo,
+                    pr,
+                    &ready.sha,
+                    &ready.worker,
+                    ready.at,
+                    Some(&wr),
+                    reviewer_profile,
+                    cfg,
+                    now,
+                ))
+            }
+        }
+    }
+
+    fn old_worker_repo_of(
+        state: &crate::state::State,
+        repo: &str,
+        ready: &crate::pr_lifecycle::Ready,
+    ) -> String {
+        crate::spawn::find_spawn(state, &ready.worker)
+            .map(|sp| sp.request.repo.clone())
+            .or_else(|| ready.repo.clone())
+            .unwrap_or_else(|| repo.to_string())
+    }
+
+    #[test]
+    fn slice4_the_gate_reads_the_worker_as_before() {
+        use crate::pr_lifecycle::{OpenPr, PrLifecycle, Ready, ReviewState};
+        use crate::state::{Host, Spawn, State};
+        let sha = "0123456789012345678901234567890123456789";
+        let now: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let live = crate::doctor::HOST_LIVE;
+        let ns = chrono::Duration::nanoseconds(1);
+        // A host just inside, exactly at and just past the limit.
+        let ages = [live - ns, live, live + ns];
+        let profile = |review: &[&str], kind: &str, host: Option<&str>| ReviewProfile {
+            kind: kind.into(),
+            review: review.iter().map(|r| r.to_string()).collect(),
+            prefix: "rv".into(),
+            host: host.map(Into::into),
+        };
+        let spawn = |repo: &str, in_place: bool, answer: Option<bool>| {
+            let mut req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "w", "agent": "agent:h/s/w", "host": "h", "session": "s",
+                "repo": repo, "branch": "b", "profile": "impl", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            req.in_place = in_place;
+            let result = answer.map(|ok| crate::event::SpawnResult {
+                branch: None,
+                agent: "agent:h/s/w".into(),
+                ok,
+                pane: None,
+                worktree: Some("/w/a".into()),
+                error: None,
+            });
+            let at = result.is_some().then_some(now);
+            Spawn::requested(req, "x".into(), "p".into(), now).with_answer_for_test(result, at)
+        };
+        let host = |age, repos: &[&str], untrusted: Option<&[&str]>| Host {
+            ts: now - age,
+            repos: repos.iter().map(|r| r.to_string()).collect(),
+            claude_untrusted: untrusted.map(|u| u.iter().map(|r| r.to_string()).collect()),
+            ..serde_json::from_value(
+                serde_json::json!({ "ts": now, "disk_free": 0, "disk_total": 0, "agents": 0 }),
+            )
+            .unwrap()
+        };
+        let mut hosts = vec![None];
+        for age in ages {
+            for repos in [&[][..], &["O/R"], &["o/w"], &["o/r", "o/w"]] {
+                hosts.push(Some(host(age, repos, Some(&["o/w"]))));
+            }
+            hosts.push(Some(host(age, &[], None)));
+        }
+        let mut spawns = vec![None];
+        for repo in ["o/r", "o/w"] {
+            spawns.push(Some(spawn(repo, true, Some(true))));
+            spawns.extend([None, Some(true), Some(false)].map(|a| Some(spawn(repo, false, a))));
+        }
+        let mut cfgs = vec![];
+        for kind in ["claude", "codex"] {
+            for pin in [None, Some("h"), Some("pin")] {
+                for others in 0..3 {
+                    let own: BTreeMap<_, _> = [
+                        ("impl".to_string(), profile(&["reviewer"], kind, None)),
+                        ("reviewer".to_string(), profile(&[], kind, pin)),
+                    ]
+                    .into();
+                    let mut cfg = ReviewConfig {
+                        profiles: own.clone(),
+                        ..Default::default()
+                    };
+                    match others {
+                        0 => {}
+                        1 => drop(cfg.others.insert("o/w".into(), own)),
+                        _ => drop(cfg.unreadable.insert("o/w".into(), "x".into())),
+                    }
+                    cfgs.push(cfg);
+                }
+            }
+        }
+        let mut seen = BTreeMap::<String, usize>::new();
+        for worker in ["agent:h/s/w", "agent:h", "w"] {
+            for age in ages {
+                let ready = |repo: Option<&str>, profile: Option<&str>| Ready {
+                    sha: sha.into(),
+                    worker: worker.into(),
+                    profile: profile.map(Into::into),
+                    repo: repo.map(Into::into),
+                    lead: None,
+                    at: now - age,
+                };
+                let running = ReviewState::Running {
+                    sha: sha.into(),
+                    worker: worker.into(),
+                    spawn: "1".into(),
+                    task: "t".into(),
+                    reviewer: worker.replace("/w", "/rv"),
+                    since: now - age,
+                    down_since: None,
+                };
+                for review in [ReviewState::NotRequired, running] {
+                    for ready in [
+                        ready(None, None),
+                        ready(Some("o/w"), Some("impl")),
+                        ready(Some("O/R"), Some("none")),
+                        ready(None, Some("impl")),
+                    ] {
+                        for sp in &spawns {
+                            // `review::due`'s own two reads before.
+                            let sp1 = sp.as_ref();
+                            assert_eq!(
+                                crate::review::worker_repo(sp1, &ready).map(str::to_string),
+                                sp1.map(|sp| sp.request.repo.clone())
+                                    .or_else(|| ready.repo.clone())
+                            );
+                            assert_eq!(
+                                crate::review::worker_profile(sp1, &ready).map(str::to_string),
+                                ready
+                                    .profile
+                                    .clone()
+                                    .or_else(|| sp1.map(|sp| sp.request.profile.clone()))
+                            );
+                            for h in &hosts {
+                                let mut s = State::default();
+                                s.spawns.extend(sp.clone().map(|sp| ("1".to_string(), sp)));
+                                s.hosts.extend(h.clone().map(|h| ("h".to_string(), h)));
+                                s.hosts
+                                    .insert("pin".into(), host(ages[0], &["o/r"], Some(&[])));
+                                let open = OpenPr {
+                                    ready: Some(ready.clone()),
+                                    review: review.clone(),
+                                    ..Default::default()
+                                };
+                                let open = PrLifecycle::Open(Box::new(open));
+                                s.prs.insert("o/r#7".into(), open);
+                                for cfg in &cfgs {
+                                    let new = review_due(&s, "o/r", 7, cfg, now);
+                                    let old = old_review_due(&s, "o/r", 7, cfg, now);
+                                    assert_eq!(new, old, "{cfg:?} {s:?}");
+                                    let kind = format!("{new:?}");
+                                    let kind = kind.split(" {").next().unwrap().to_string();
+                                    *seen.entry(kind).or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("{seen:?}");
+        assert_eq!(seen.len(), 5, "{seen:?}");
     }
 }

@@ -310,10 +310,7 @@ fn gone_scratch_owners(
     deleted: impl Iterator<Item = String>,
     now: DateTime<Utc>,
 ) -> std::collections::BTreeSet<String> {
-    let host = fleet
-        .prefix
-        .strip_prefix("agent:")
-        .and_then(|p| p.split('/').next());
+    let host = crate::agent_id::agent_host(&fleet.prefix);
     deleted
         .filter_map(|path| {
             let mut parts = path.strip_prefix(base)?.strip_prefix('/')?.split('/');

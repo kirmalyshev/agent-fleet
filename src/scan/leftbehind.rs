@@ -118,7 +118,7 @@ impl Fleet<'_> {
         let base = self.scratch.as_ref()?.to_str()?;
         let mut parts = path.strip_prefix(base)?.strip_prefix('/')?.split('/');
         let (session, name) = (parts.next()?, parts.next()?);
-        let host = self.prefix.strip_prefix("agent:")?.split('/').next()?;
+        let host = crate::agent_id::agent_host(&self.prefix)?;
         Some(format!("agent:{host}/{session}/{name}"))
     }
 
