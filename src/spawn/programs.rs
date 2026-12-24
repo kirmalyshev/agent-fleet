@@ -1,7 +1,7 @@
 //! What spawn knows about each agent program: the wait for claude's input box, codex's start
-//! arguments, agy's log and folder trust, and the quota account a profile uses. What a screen says
-//! is in `screens.rs`, the lean start in `lean.rs`. Which step runs for which kind is still chosen
-//! in `spawn.rs`, `spawn/pane.rs`, `spawn/routing.rs` and `stuck.rs`.
+//! arguments, agy's log and folder trust. What a screen says is in `screens.rs`, the lean start in
+//! `lean.rs`. Which step runs for which kind is still chosen in `spawn.rs`, `spawn/pane.rs`,
+//! `spawn/routing.rs` and `stuck.rs`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -16,47 +16,6 @@ use crate::fleet_config::Profile;
 use crate::host::Host;
 use crate::mux::Mux;
 use crate::screens::{blocking_screen, claude_ready};
-
-/// `raw` as a reversible-ish quota-account label: printable path characters stay readable,
-/// everything else percent-encodes so whitespace or separators cannot corrupt views.
-fn quota_account_label(raw: &str) -> String {
-    let mut out = String::new();
-    for b in raw.as_bytes() {
-        let c = *b as char;
-        if c.is_ascii_alphanumeric() || "._-~/".contains(c) {
-            out.push(c);
-        } else {
-            out += &format!("%{b:02X}");
-        }
-    }
-    out
-}
-
-/// The start of the quota key of a profile that pays with its own key (`env_file`, #1694).
-pub(crate) const KEY_ACCOUNT: &str = "key@";
-
-/// The quota key a profile uses. A profile with an `env_file` pays with that key, not with its
-/// program's account: it is keyed by the files, so profiles of two programs on one key share it.
-/// Most other profiles share their program's one account; a claude
-/// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
-/// configured value, so the key needs no knowledge of the target host's home directory.
-pub(crate) fn quota_kind(profile: &Profile) -> String {
-    if !profile.env_file.is_empty() {
-        let files: BTreeSet<&String> = profile.env_file.values().collect();
-        let labels: Vec<String> = files.iter().map(|f| quota_account_label(f)).collect();
-        return format!("{KEY_ACCOUNT}{}", labels.join("+"));
-    }
-    if profile.kind == "claude"
-        && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
-        && !dir.is_empty()
-        // `Path` equality ignores a trailing slash. Only the tilde spelling: every machine
-        // must compute the same key, and an absolute home path means something on one of them.
-        && Path::new(dir) != Path::new("~/.claude")
-    {
-        return format!("claude@{}", quota_account_label(dir));
-    }
-    profile.kind.clone()
-}
 
 /// agy writes the quota failure the host acts on only to its log. Give every agy a stable
 /// host-owned log path; the file is truncated so a previous run's line cannot be mistaken for
@@ -221,6 +180,7 @@ pub(super) fn agy_trust_worktree(settings: &Path, worktree: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet_config::quota_kind;
     use crate::spawn::tests::{CFG, cfg, host_at};
     use std::collections::BTreeMap;
     use std::path::PathBuf;

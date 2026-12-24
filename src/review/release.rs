@@ -282,7 +282,8 @@ fn fixes(
             _ => None,
         };
         let blocked = |p: &crate::fleet_config::Profile| {
-            crate::spawn::quota_block_reason(s, host, &crate::spawn::quota_kind(p), now).is_some()
+            crate::spawn::quota_block_reason(s, host, &crate::fleet_config::quota_kind(p), now)
+                .is_some()
         };
         let to = if blocked(prof) {
             match prof

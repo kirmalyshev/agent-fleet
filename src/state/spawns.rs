@@ -1543,6 +1543,14 @@ pub fn lead_of(sp: &Spawn) -> String {
         .unwrap_or_else(|| COORDINATOR.into())
 }
 
+/// What the pane of a spawn is called: its name, with the issue it is for.
+pub(crate) fn label_of(r: &SpawnRequested) -> String {
+    match r.issue {
+        Some(i) => format!("{} #{i}", r.name),
+        None => r.name.clone(),
+    }
+}
+
 /// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
 /// (#743), else the spawn's (`lead_of`).
 pub fn lead_now(state: &State, sp: &Spawn) -> String {

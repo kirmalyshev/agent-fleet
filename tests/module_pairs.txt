@@ -6,7 +6,6 @@ fleet_config state
 handoff host
 handoff state
 host retire
-host spawn
 host stuck
 idle recommend
 idle retire

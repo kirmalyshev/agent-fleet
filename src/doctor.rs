@@ -334,7 +334,7 @@ pub fn review_capacity(
             let Some(prof) = cfg.profiles.get(*rv) else {
                 continue;
             };
-            let kind = crate::spawn::quota_kind(prof);
+            let kind = crate::fleet_config::quota_kind(prof);
             if let Some(c) = prof
                 .cap
                 .filter(|c| crate::spawn::profile_load(s, rv, repo) >= *c as usize)

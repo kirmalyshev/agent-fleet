@@ -6,6 +6,8 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::fleet_config::{Profile, host_profile, no_checkout};
+use crate::lean::{mcp_with, pane_config};
 use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
 
 /// The runs not yet answered, so a host that restarts knows which panes were cut off.
@@ -412,11 +414,11 @@ impl Host {
         }
         let request = spawn.as_ref().map(|s| &s.request);
         let wt = tree.as_ref().unwrap_or(&cwd);
-        let mcp = match crate::spawn::restart_mcp(self, request, wt, args, mcp) {
+        let mcp = match restart_mcp(self, request, wt, args, mcp) {
             Ok(new) => new,
             Err(e) => return refuse(format!("{e:#}")),
         };
-        let settings = crate::spawn::restart_settings(self, agent, args);
+        let settings = restart_settings(self, agent, args);
         let Some(args) = crate::restart::resume_args(&kind, &session, args) else {
             return refuse(format!("a {kind} session cannot be resumed"));
         };
@@ -659,6 +661,79 @@ impl Host {
         }
         Ok(())
     }
+}
+
+/// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
+fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
+    let own = [
+        crate::tmpdir::dir(agent),
+        host.cfg.config_dir.as_ref().map(|d| d.join("lean")),
+    ];
+    let own: Vec<PathBuf> = own
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("fleet-settings.json"))
+        .collect();
+    args.windows(2)
+        .filter(|w| w[0] == "--settings")
+        .map(|w| PathBuf::from(&w[1]))
+        .find(|f| own.contains(f))
+}
+
+/// What a restart gives an agent that runs with `args` so that it has the MCP servers its
+/// profile and its spawn `r` name now, and the ones `asked` for (#1271): its own `mcp.json` and
+/// that file's new servers. `None` with nothing to add. Nothing is written here.
+fn restart_mcp(
+    host: &Host,
+    r: Option<&SpawnRequested>,
+    wt: &str,
+    args: &[String],
+    asked: &[String],
+) -> Result<Option<(PathBuf, serde_json::Map<String, Value>)>> {
+    let own = r.and_then(|r| {
+        let file = crate::tmpdir::dir(&r.agent)?.join("mcp.json");
+        let is = |w: &[String]| w[0] == "--mcp-config" && Path::new(&w[1]) == file;
+        args.windows(2).any(is).then_some((r, file))
+    });
+    let Some((r, file)) = own else {
+        if asked.is_empty() {
+            return Ok(None);
+        }
+        bail!("mcp: it was not started with an mcp.json of the fleet");
+    };
+    let load = || -> Result<(PathBuf, Profile)> {
+        let checkout = host.cfg.checkouts_now()?.remove(&r.repo);
+        let checkout = checkout.ok_or_else(|| no_checkout(&r.repo))?;
+        let (_, prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
+        Ok((checkout, prof))
+    };
+    let (checkout, prof) = match load() {
+        Ok(found) => found,
+        // A restart that asks for no server needs no profile: the agent keeps what it has.
+        Err(e) if asked.is_empty() => {
+            eprintln!(
+                "agent-fleet host: restart of {}: its mcp.json stays: {e:#}",
+                r.name
+            );
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut names = prof.mcp.clone();
+    names.extend(r.mcp.iter().chain(asked).cloned());
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        crate::tmpdir::home()
+    };
+    let config = home
+        .and_then(|h| pane_config(&prof, &h))
+        .ok_or_else(|| anyhow::anyhow!("mcp: no claude config"))?;
+    let servers = mcp_with(&file, &config, wt, &checkout, &names)?;
+    Ok(Some((file, servers)))
 }
 
 #[cfg(test)]

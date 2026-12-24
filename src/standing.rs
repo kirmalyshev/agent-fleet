@@ -439,7 +439,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 let text = format!("its profile {} is not in fleet.toml", d.profile);
                 return Some((Cause::Profile, text));
             };
-            let kind = crate::spawn::quota_kind(p);
+            let kind = crate::fleet_config::quota_kind(p);
             crate::spawn::quota_gate(c, s, &host.cfg.host, &kind, now).map(|q| (Cause::Quota, q))
         };
         let me = Me {

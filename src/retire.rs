@@ -25,6 +25,9 @@ use crate::sweep::{Keep, Phrase};
 
 mod serve;
 
+pub(crate) use serve::retire_in;
+#[cfg(test)]
+pub(crate) use serve::run_retire;
 pub use serve::{Served, serve, serve_sweeps, wait_result, wait_sweeps};
 
 /// The repository-wide lock file, in the git common dir. A repo's own retire may take it too.

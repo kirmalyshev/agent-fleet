@@ -230,7 +230,7 @@ pub(crate) struct Host {
     folded: std::sync::atomic::AtomicU64,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
-    pub(crate) rejects: Mutex<crate::spawn::Rejects>,
+    pub(crate) rejects: Mutex<crate::rejects::Rejects>,
     /// Requests whose failure notices this process already sent, so an answer retry does not
     /// ring the requester or lead again.
     pub(crate) reject_rings: Mutex<HashSet<String>>,
