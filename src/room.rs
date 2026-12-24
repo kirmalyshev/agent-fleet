@@ -98,6 +98,11 @@ fn of_host(
         out.none = vec![format!("no report for {}", crate::ui::ago(now, h.ts))];
         return out;
     }
+    // Room on a machine no agent can start on is none, whatever its numbers say (#1644).
+    if let Some(why) = &h.mux_down {
+        out.none = vec![why.clone()];
+        return out;
+    }
     let Some(m) = h.machine.as_ref().filter(|m| m.cores > 0) else {
         out.none = vec!["its report has no load or memory".into()];
         return out;
@@ -372,6 +377,28 @@ mod tests {
         assert_eq!((r.heavy, r.light), (0, 0));
         assert_eq!(r.none, ["no report for 11m"]);
         assert!(render(&[r], &s).starts_with("h: none: no report for 11m\n"));
+    }
+
+    #[test]
+    fn a_host_that_cannot_reach_its_multiplexer_has_no_room_and_says_why() {
+        let now = Utc::now();
+        let mut h = health();
+        h["stats"] = json!({ "uptime_s": 1, "max_rss_kb": 1, "cpu_ms": 1, "rings": 0,
+            "ring_failures": 0, "herdr_errors": 1, "write_failures": 0, "spooled": 0,
+            "recent": [{ "at": now, "kind": "herdr", "subject": crate::state::MUX_SUBJECT,
+                "text": "no agent can start here: the herdr session `s` is not running" }] });
+        let mut s = State::default();
+        fold(&mut s, now, "host.health", h);
+        let r = room(&s, &peaks(), now).remove(0);
+        assert_eq!((r.heavy, r.light), (0, 0));
+        assert!(
+            r.none[0].starts_with(crate::state::NO_START),
+            "{:?}",
+            r.none
+        );
+        // The next report without the entry clears it.
+        fold(&mut s, now + Duration::seconds(1), "host.health", health());
+        assert_eq!(room(&s, &peaks(), now)[0].heavy, 3);
     }
 
     #[test]
