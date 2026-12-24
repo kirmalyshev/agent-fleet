@@ -14,6 +14,7 @@ mod event;
 mod files;
 mod fleet_config;
 mod flow;
+mod freed;
 mod gh;
 mod git;
 mod handoff;
@@ -759,11 +760,19 @@ async fn main() -> Result<()> {
             by,
             log,
             flow,
+            disk,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *flow {
+            if *disk {
+                let v = client.disk().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", freed::render(&v));
+                }
+            } else if *flow {
                 let v = client.flow().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);

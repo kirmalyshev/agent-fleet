@@ -1143,6 +1143,10 @@ impl Client {
         Ok(self.get("/flow").await?.json().await?)
     }
 
+    pub async fn disk(&self) -> Result<crate::freed::Report> {
+        Ok(self.get("/disk").await?.json().await?)
+    }
+
     pub async fn events_after(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let path = match after {
             Some(id) => format!("/events?after={id}"),
