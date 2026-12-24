@@ -59,7 +59,7 @@ pub struct Config {
     /// `owner/repo` → the local checkout a `spawn.requested` is executed against, from the
     /// `--repo` flags; `checkouts_now` adds the repos connected with `agent-fleet repo add`.
     pub checkouts: BTreeMap<String, PathBuf>,
-    /// The machine's config dir (`spawn::machine_dir`): its fleet.toml, brief and `[repos]`.
+    /// The machine's config dir (`crate::fleet_config::machine_dir`): its fleet.toml, brief and `[repos]`.
     pub config_dir: Option<PathBuf>,
     /// Lock directories to report as resources: (name, directory).
     pub locks: Vec<(String, PathBuf)>,
@@ -94,11 +94,11 @@ impl Config {
         Ok(all)
     }
 
-    /// The `ios` check preset is on: a repo this host serves turns it on (`spawn::ios_on`).
+    /// The `ios` check preset is on: a repo this host serves turns it on (`crate::fleet_config::ios_on`).
     /// Re-read at each call, like the checkouts.
     pub fn ios(&self) -> bool {
         self.checkouts_now()
-            .is_ok_and(|c| crate::spawn::ios_on(&c, self.config_dir.as_deref()))
+            .is_ok_and(|c| crate::fleet_config::ios_on(&c, self.config_dir.as_deref()))
     }
 }
 
@@ -464,7 +464,7 @@ fn vanished_trees(s: &State, host: &str) -> Vec<Vanished> {
                 agent: agent.clone(),
                 path: w.path.clone(),
                 repo: spawn.map_or_else(
-                    || crate::spawn::slug_of(Path::new(&w.repo)).unwrap_or_default(),
+                    || crate::fleet_config::slug_of(Path::new(&w.repo)).unwrap_or_default(),
                     |sp| sp.request.repo.clone(),
                 ),
                 issue: spawn.and_then(|sp| sp.request.issue),

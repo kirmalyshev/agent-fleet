@@ -335,7 +335,7 @@ pub(crate) async fn run_fixes(
                 format!("its last try failed ({why}); not retried, send a new READY or hand it off")
             }
             None => {
-                match crate::spawn::hand_off(
+                match crate::handoff::hand_off(
                     host,
                     state,
                     &f.spawn,

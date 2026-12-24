@@ -488,7 +488,7 @@ impl Host {
             return (out, false);
         };
         for checkout in checkouts.values() {
-            match crate::spawn::load_in(checkout, self.cfg.config_dir.as_deref()) {
+            match crate::fleet_config::load_in(checkout, self.cfg.config_dir.as_deref()) {
                 Ok((cfg, _)) => out.extend(cfg.profiles.into_values()),
                 Err(e) => {
                     eprintln!("quota: the profiles of a checkout are unknown: {e:#}");
@@ -537,7 +537,7 @@ impl Host {
             }
             out.insert((
                 crate::spawn::quota_kind(&profile),
-                PathBuf::from(crate::spawn::expand_tilde(raw, &home)),
+                PathBuf::from(crate::fleet_config::expand_tilde(raw, &home)),
             ));
         }
         (out.into_iter().collect(), complete)

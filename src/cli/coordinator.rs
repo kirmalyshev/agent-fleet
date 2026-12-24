@@ -23,8 +23,8 @@ fn for_the_person() -> String {
 /// `init` and `repo`: the instance's config dir only; no hub.
 pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
     let (cmd, instance) = (&cli.cmd, cli.instance.as_str());
-    let dir =
-        spawn::machine_dir(instance).context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+    let dir = crate::fleet_config::machine_dir(instance)
+        .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     match cmd {
         Cmd::Init => {
             let found = setup::kinds_on_path();
@@ -439,7 +439,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
-    let dir = spawn::machine_dir(&ctx.cli.instance)
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let Some(_lock) = tick::try_lock(&dir)? else {
         println!("coordinator tick: already running");
@@ -463,7 +463,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     };
     let limits = match std::fs::read_to_string(dir.join("fleet.toml")) {
-        Ok(src) => match spawn::FleetConfig::parse(&src) {
+        Ok(src) => match crate::fleet_config::FleetConfig::parse(&src) {
             Ok(cfg) => cfg.limits(),
             Err(e) => {
                 // The tick is the fleet's alarm path: a bad routing config must not keep
@@ -726,7 +726,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     else {
         unreachable!()
     };
-    let dir = spawn::machine_dir(&ctx.cli.instance)
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let (Ok(pane), Some(sock)) = (
         std::env::var("HERDR_PANE_ID"),

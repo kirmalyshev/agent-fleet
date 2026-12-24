@@ -302,7 +302,7 @@ pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Fi
 pub fn review_capacity(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Option<Finding> {
     // Claude workers run review subagents themselves: they need no reviewer profile.
@@ -394,7 +394,7 @@ pub struct SeatIdle {
 pub fn seat_idle(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Vec<SeatIdle> {
     let project = crate::state::task_project(repo);
@@ -493,7 +493,7 @@ impl SeatIdle {
 pub fn seat_findings(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Vec<Finding> {
     seat_idle(s, repo, cfg, now)
@@ -6341,7 +6341,7 @@ profile = "devin"
     #[test]
     fn an_idle_agent_at_cap_while_work_queues_is_a_seat_finding() {
         let now = Utc::now();
-        let cfg = crate::spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             r#"
 session = "s"
 brief = "b.md"
@@ -6405,7 +6405,7 @@ profile = "devin"
         // Below the cap a spawn is not refused.
         s.agents
             .insert(id.into(), agent(AgentState::Idle, ago(20), "/w/a", 0, 0));
-        let roomy = crate::spawn::FleetConfig::parse(
+        let roomy = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\ncap = 2\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();

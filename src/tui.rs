@@ -899,7 +899,7 @@ fn complete(app: &mut App, buf: &mut String, instance: &str) {
     let word = buf.rsplit(' ').next().unwrap_or("").to_string();
     let mut all: Vec<String> = if buf.contains(' ') {
         let s = &app.state;
-        let profiles: Vec<String> = crate::spawn::find(instance)
+        let profiles: Vec<String> = crate::fleet_config::find(instance)
             .map(|(c, _)| c.profiles.into_keys().collect())
             .unwrap_or_default();
         (s.agents.keys().map(|a| short(a).to_string()))
@@ -1938,11 +1938,14 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             let pressure = h.pressure(&crate::state::Limits::default());
             let bad = !pressure.is_empty();
             let load_bad = h.machine.as_ref().is_some_and(|m| {
-                m.cores > 0 && m.load5 > crate::spawn::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
+                m.cores > 0
+                    && m.load5 > crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
             });
             let disk_bad = h.disk_total > 0
                 && h.disk_free
-                    < crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB);
+                    < crate::fleet_config::disk_floor_bytes(
+                        crate::fleet_config::DEFAULT_MIN_DISK_FREE_GB,
+                    );
             let (load, mem) = h.machine.as_ref().map_or_else(
                 || ("-".into(), "-".into()),
                 |m| {

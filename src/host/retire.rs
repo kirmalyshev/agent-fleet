@@ -1042,7 +1042,7 @@ impl Host {
             .filter(|b| !b.is_empty());
         let mut list: &[crate::worktree::Pr] = &[];
         if ahead > 0 {
-            let Some(slug) = crate::spawn::slug_of(Path::new(repo)) else {
+            let Some(slug) = crate::fleet_config::slug_of(Path::new(repo)) else {
                 self.keep_retired_tree(
                     rep,
                     tree,
@@ -1181,7 +1181,7 @@ impl Host {
                 .as_deref()
                 .is_some_and(|m| m.join("fleet.toml").exists())
         {
-            match crate::spawn::load_in(Path::new(repo), self.cfg.config_dir.as_deref()) {
+            match crate::fleet_config::load_in(Path::new(repo), self.cfg.config_dir.as_deref()) {
                 Ok((c, _)) => Some(c),
                 Err(e) => {
                     self.keep_retired_tree(
@@ -1242,7 +1242,7 @@ impl Host {
         } else {
             Default::default()
         };
-        let slug = crate::spawn::slug_of(Path::new(repo));
+        let slug = crate::fleet_config::slug_of(Path::new(repo));
         let merged = |sha: &str| {
             slug.as_deref()
                 .is_some_and(|r| crate::retire::merged_head(r, sha))
@@ -1434,7 +1434,7 @@ impl Host {
                 .config_dir
                 .as_deref()
                 .is_some_and(|m| m.join("fleet.toml").exists()))
-        .then(|| crate::spawn::load_in(Path::new(repo), self.cfg.config_dir.as_deref()))
+        .then(|| crate::fleet_config::load_in(Path::new(repo), self.cfg.config_dir.as_deref()))
         .and_then(|r| r.ok().map(|(c, _)| c));
         let home = crate::tmpdir::home();
         let patches = crate::retire::patches_dir(
@@ -1552,7 +1552,7 @@ impl Host {
             let branch = crate::retire::branch_of(tree);
             let mut asked: Vec<_> = lost.iter().filter(|s| s.lost_tree(&branch)).collect();
             if !asked.is_empty() {
-                let slug = crate::spawn::slug_of(Path::new(repo));
+                let slug = crate::fleet_config::slug_of(Path::new(repo));
                 let made_at = scan::worktree_gitdir(&t)
                     .and_then(|g| std::fs::metadata(g.join("commondir")).ok())
                     .and_then(|m| m.modified().ok())

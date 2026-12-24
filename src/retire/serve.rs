@@ -134,7 +134,7 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
                 .values()
                 .filter(|w| w.state.host == host.cfg.host)
                 .map(|w| PathBuf::from(&w.state.repo))
-                .find(|p| crate::spawn::slug_of(p).as_deref() == Some(req.repo.as_str()))
+                .find(|p| crate::fleet_config::slug_of(p).as_deref() == Some(req.repo.as_str()))
         });
         let (ok, text) = match start {
             None => (false, format!("no clone of {} on this host", req.repo)),

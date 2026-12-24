@@ -13,11 +13,11 @@ use serde_json::json;
 
 use crate::agent_id::agent_prefix;
 use crate::event::*;
+use crate::fleet_config::{Profile, load_in};
+use crate::handoff::{hand_off, host_handoff_request};
 use crate::host::Host;
 use crate::mux::herdr_call;
-use crate::spawn::{
-    Profile, hand_off, host_handoff_request, load_in, quota_kind, reached_working, replacement_open,
-};
+use crate::spawn::{quota_kind, reached_working, replacement_open};
 use crate::state::{Agent, Quota, Spawn, State};
 pub(crate) use crate::state::{QUOTA_WAIT, RL_DEFAULT, limited, recorded_reset, retry_in};
 
@@ -1734,7 +1734,8 @@ fn agent_quota_kind(host: &Host, s: &State, id: &str, program: &str) -> String {
     let account = (|| {
         let sp = s.spawn_of(id)?;
         let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
-        let (cfg, _) = crate::spawn::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+        let (cfg, _) =
+            crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
         let prof = cfg.profiles.get(&sp.request.profile)?;
         (prof.kind == program).then(|| crate::spawn::quota_kind(prof))
     })();
@@ -1771,7 +1772,7 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
         return None;
     }
     let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
-    let (cfg, _) = crate::spawn::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
     let prof = cfg.profiles.get(&sp.request.profile)?;
     let to = prof.on_quota.as_deref()?;
     let target = cfg.profiles.get(to)?;
@@ -2184,7 +2185,7 @@ async fn run(
             let Some((old_spawn, sp)) = s.spawn_entry_of(id) else {
                 return false;
             };
-            match crate::spawn::hand_off(
+            match crate::handoff::hand_off(
                 host,
                 s,
                 old_spawn,
