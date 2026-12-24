@@ -16,6 +16,7 @@ import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbox.ts';
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
+import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
@@ -177,6 +178,7 @@ function Group({id, label, cards, isOpenAtFirst, yours, card}: {id: string; labe
   const {open} = useKept();
   const isOpen = open[id] ?? isOpenAtFirst;
   const shown = open[`all:${id}`] ? cards : cards.slice(0, COLUMN_CAP);
+  const drawn = useGrowing(shown.length, 6);
   return (
     <Card variant="muted" padding={3}>
       <Collapsible chevronPosition="start" isOpen={isOpen} onOpenChange={next => setOpen(id, next)} trigger={
@@ -187,7 +189,7 @@ function Group({id, label, cards, isOpenAtFirst, yours, card}: {id: string; labe
       }>
         {isOpen && (
           <VStack gap={2} paddingBlockStart={3}>
-            {shown.map(card)}
+            {shown.slice(0, drawn).map(card)}
             {!cards.length && <Small>–</Small>}
             {cards.length > shown.length && <Button label={`show all ${cards.length}`} variant="ghost" onClick={() => setOpen(`all:${id}`, true)} />}
           </VStack>

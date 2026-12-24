@@ -4,6 +4,7 @@
 //! of a retired agent's extra trees.
 
 use super::*;
+use crate::sweep::Keep;
 
 /// Whether `w`, canonicalized, is canonical tree `real_t` or inside it. Removing the tree removes either.
 fn inside_tree(w: &str, real_t: &str) -> bool {
@@ -980,20 +981,19 @@ impl Host {
         repo: &str,
         claim: &Candidacy,
         ahead: Option<u64>,
-        mut why: String,
+        mut why: Keep,
     ) {
         if claim.stash_kept
             && let Some(notes) = self.kept_patches(tree, repo, ahead)
         {
-            why = format!("{why}; its work is in {notes}");
+            why = why.saved_in(&notes);
         }
-        let b = if crate::sweep::quiet_keep(&why) && !claim.floor {
+        let b = if why.class() == crate::sweep::Class::Quiet && !claim.floor {
             0
         } else {
             crate::sweep::measured_size(tree).await
         };
-        rep.kept
-            .push((crate::scan::real(&tree.to_string_lossy()), b, why));
+        rep.keep(crate::scan::real(&tree.to_string_lossy()), b, why);
     }
 
     /// One claimed tree's guarded retire (#438, #442): `claim` proves it dead-owned, then
@@ -1013,8 +1013,8 @@ impl Host {
     ) {
         // Every pass that takes a tree ends here: a person's `keep` holds it (#1402).
         if crate::sweep::kept_by_name(tree) {
-            let why = crate::sweep::Phrase::KeptByName.to_string();
-            rep.kept.push((t.to_string(), 0, why));
+            let why = Keep::quiet(crate::sweep::Phrase::KeptByName.text());
+            rep.keep(t, 0, why);
             return;
         }
         // A kept extra tree's work leaves as patches before its reason lands (#442): every
@@ -1032,7 +1032,7 @@ impl Host {
                     repo,
                     claim,
                     None,
-                    "unproven: its HEAD is unreadable".into(),
+                    Keep::unproven("its HEAD is unreadable"),
                 )
                 .await;
                 return;
@@ -1049,10 +1049,10 @@ impl Host {
                     repo,
                     claim,
                     Some(ahead),
-                    format!(
+                    Keep::work(format!(
                         "unproven: commits {} and its repo's slug is unknown",
                         crate::sweep::Phrase::NoRemote
-                    ),
+                    )),
                 )
                 .await;
                 return;
@@ -1075,7 +1075,7 @@ impl Host {
                         repo,
                         claim,
                         Some(ahead),
-                        format!("{}: {e}", crate::sweep::Phrase::PrsUnreadable),
+                        Keep::prs_unreadable(e),
                     )
                     .await;
                     return;
@@ -1085,15 +1085,8 @@ impl Host {
         let probe = match scan::open_in(tree).await {
             Ok(p) => p,
             Err(e) => {
-                self.keep_retired_tree(
-                    rep,
-                    tree,
-                    repo,
-                    claim,
-                    Some(ahead),
-                    format!("unproven: {e}"),
-                )
-                .await;
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), Keep::unproven(e))
+                    .await;
                 return;
             }
         };
@@ -1197,7 +1190,7 @@ impl Host {
                         repo,
                         claim,
                         Some(ahead),
-                        format!("unproven: its fleet.toml: {e:#}"),
+                        Keep::unproven(format!("its fleet.toml: {e:#}")),
                     )
                     .await;
                     return;
@@ -1228,7 +1221,7 @@ impl Host {
                     repo,
                     claim,
                     Some(ahead),
-                    format!("unproven: {e:#}"),
+                    Keep::unproven(format!("{e:#}")),
                 )
                 .await;
                 return;
@@ -1303,6 +1296,7 @@ impl Host {
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, claim.decide) {
             crate::retire::Ready::Refused(why) => {
+                let why = Keep::refused(why);
                 self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
                 return;
@@ -1330,7 +1324,7 @@ impl Host {
                 repo,
                 claim,
                 Some(ahead),
-                "its owner is not dead, or a retire owns it".into(),
+                Keep::plain("its owner is not dead, or a retire owns it"),
             )
             .await;
             return;
@@ -1347,7 +1341,7 @@ impl Host {
         {
             Ok(live) => live,
             Err(why) => {
-                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why.into())
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), Keep::plain(why))
                     .await;
                 return;
             }
@@ -1414,12 +1408,14 @@ impl Host {
                 );
             }
             Ok((crate::retire::Outcome::Refused(why), _)) => {
+                let why = Keep::refused(why);
                 self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
             }
             Ok((crate::retire::Outcome::Kept | crate::retire::Outcome::Gone, _)) => {}
             Err(e) => {
-                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), format!("{e:#}"))
+                let why = Keep::refused(format!("{e:#}"));
+                self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), why)
                     .await;
             }
         }
@@ -1624,11 +1620,8 @@ impl Host {
                             .map(|sp| crate::spawn::lead_now(&state, sp))
                     })
                     .unwrap_or_else(|| crate::event::COORDINATOR.into());
-                reps.entry(lead).or_default().kept.push((
-                    t.clone(),
-                    0,
-                    format!("{}{}", att.holders.join(", "), crate::sweep::Phrase::UpInIt),
-                ));
+                let why = format!("{}{}", att.holders.join(", "), crate::sweep::Phrase::UpInIt);
+                reps.entry(lead).or_default().keep(&t, 0, Keep::quiet(why));
                 continue;
             }
             // A lead's tree is never the sweep's: leads retire only with --replace-lead.
@@ -1796,8 +1789,7 @@ impl Host {
                 .iter()
                 .any(|(a, s)| a != agent && live.contains(a) && s.contains(p))
             {
-                rep.kept
-                    .push((t, 0, crate::sweep::Phrase::LiveUses.to_string()));
+                rep.keep(t, 0, Keep::quiet(crate::sweep::Phrase::LiveUses.text()));
                 continue;
             }
             if spawned.contains(&t) {
@@ -1806,8 +1798,11 @@ impl Host {
             // Only a proven fleet-made extra goes (`sweep::fleet_made`). Anything else stays.
             if !crate::sweep::fleet_made(&state, agent, &t, cx.now) {
                 let why = crate::sweep::unproven_why(&tree);
-                rep.kept
-                    .push((t, crate::sweep::measured_size(&tree).await, why.into()));
+                rep.keep(
+                    t,
+                    crate::sweep::measured_size(&tree).await,
+                    Keep::plain(why),
+                );
                 continue;
             }
             let born = crate::sweep::made_at(&t).map(chrono::DateTime::<chrono::Utc>::from);
@@ -3061,7 +3056,7 @@ mod tests {
                     (
                         k.to_string(),
                         crate::sweep::KEPT_TELL_FLOOR + 1,
-                        "w".to_string(),
+                        Keep::plain("w"),
                     )
                 })
                 .collect(),
@@ -3102,12 +3097,14 @@ mod tests {
     fn the_dead_tree_full_share_keeps_what_its_info_filters() {
         let report = crate::sweep::Report {
             kept: vec![
-                ("/w/live".into(), 0, "in use".into()),
-                ("/w/small".into(), 5, "dirty".into()),
+                ("/w/live".into(), 0, Keep::plain("in use")),
+                ("/w/small".into(), 5, Keep::work("dirty")),
                 (
                     "/w/db".into(),
                     0,
-                    "unproven: unreadable /w/db/data (owner uid 999): Permission denied".into(),
+                    Keep::refused(
+                        "unproven: unreadable /w/db/data (owner uid 999): Permission denied",
+                    ),
                 ),
             ],
             ..Default::default()
@@ -3128,7 +3125,7 @@ mod tests {
             kept: vec![(
                 kept.to_string(),
                 crate::sweep::KEPT_TELL_FLOOR + 1,
-                "w".to_string(),
+                Keep::plain("w"),
             )],
             ..Default::default()
         };
@@ -3164,9 +3161,9 @@ mod tests {
                 (
                     "/w/big".into(),
                     crate::sweep::KEPT_TELL_FLOOR + 1,
-                    "dirty".into(),
+                    Keep::work("dirty"),
                 ),
-                ("/w/db".into(), 0, unreadable.into()),
+                ("/w/db".into(), 0, Keep::refused(unreadable)),
             ],
             ..Default::default()
         };
@@ -4117,7 +4114,7 @@ mod tests {
         .await;
         let kept: Vec<String> = by_lead
             .values()
-            .flat_map(|r| r.kept.iter().map(|(_, _, w)| w.clone()))
+            .flat_map(|r| r.kept.iter().map(|(_, _, w)| w.to_string()))
             .collect();
         let real_wt = scan::real(&wt.to_string_lossy());
         assert!(
@@ -4176,7 +4173,7 @@ mod tests {
             "repo",
             &claim(false),
             None,
-            "down only 4m".into(),
+            Keep::quiet("down only 4m"),
         )
         .await;
         assert_eq!(usual.kept[0].1, 0, "usual scans skip the walk");
@@ -4187,7 +4184,7 @@ mod tests {
             "repo",
             &claim(true),
             None,
-            "down only 4m".into(),
+            Keep::quiet("down only 4m"),
         )
         .await;
         assert!(

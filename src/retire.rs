@@ -301,25 +301,6 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
     // Git dir → the checkout it belongs to, when one is found.
     let mut gitdirs: std::collections::BTreeMap<PathBuf, Option<PathBuf>> = Default::default();
     let mut dirs = vec![PathBuf::from(modules.trim())];
-    while let Some(d) = dirs.pop() {
-        let rd = match std::fs::read_dir(&d) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            r => r.map_err(|e| unproven(&d, e))?,
-        };
-        if d.join("HEAD").is_file() && d.join("objects").is_dir() {
-            gitdirs.insert(d.clone(), None);
-            // Its own submodules' git dirs nest under its `modules/`.
-            dirs.push(d.join("modules"));
-            continue;
-        }
-        // A submodule name with `/` nests plain directories.
-        for e in rd {
-            let e = e.map_err(|e| unproven(&d, e))?;
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                dirs.push(e.path());
-            }
-        }
-    }
     // Every checkout below the root: a directory holding a `.git`, file or directory. Symlinks
     // are not followed; a found `.git/` directory is not entered.
     let mut walk = vec![tree.to_path_buf()];
@@ -344,6 +325,8 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
                     continue; // the tree's own pointer: its caller vets its HEAD
                 }
                 let g = if ft.is_dir() {
+                    // Its deinited submodules live only here (#1516).
+                    dirs.push(p.join("modules"));
                     p
                 } else {
                     crate::scan::worktree_gitdir(&d.to_string_lossy())
@@ -364,6 +347,26 @@ pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
                 }
             } else if ft.is_dir() {
                 walk.push(p);
+            }
+        }
+    }
+    // The git dirs under each `modules/`, the tree's own and every embedded checkout's.
+    while let Some(d) = dirs.pop() {
+        let rd = match std::fs::read_dir(&d) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            r => r.map_err(|e| unproven(&d, e))?,
+        };
+        if d.join("HEAD").is_file() && d.join("objects").is_dir() {
+            gitdirs.entry(d.clone()).or_insert(None);
+            // Its own submodules' git dirs nest under its `modules/`.
+            dirs.push(d.join("modules"));
+            continue;
+        }
+        // A submodule name with `/` nests plain directories.
+        for e in rd {
+            let e = e.map_err(|e| unproven(&d, e))?;
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(e.path());
             }
         }
     }
@@ -917,6 +920,8 @@ pub async fn run_hook(
             (cmd, "`git worktree remove` (no `retire` hook)".to_string())
         }
     };
+    // The retire's proofs have run: the fleet's own lock is no refusal (#1544).
+    let _lock = crate::treelock::lift(Path::new(wt));
     let fd = held.0.as_raw_fd();
     cmd.current_dir(checkout).env(LOCK_FD_ENV, fd.to_string());
     // SAFETY: only fcntl runs between fork and exec, which is async-signal-safe.
@@ -1272,6 +1277,7 @@ async fn take_extra(
     let p = x.to_string_lossy();
     // Its own repository's: the tree may be a second clone's.
     let main = main_of(x).unwrap_or_else(|| plan.checkout.to_path_buf());
+    let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
         .ok_or("`git worktree remove --force` refused it")?;
     let _ = git(&main, &["worktree", "prune"]);
@@ -1510,7 +1516,7 @@ fn removal_refuses(wt: &str, reviewer: bool) -> Option<String> {
             "locked",
         ],
     );
-    if locked.is_some_and(|l| Path::new(l.trim()).exists()) {
+    if locked.is_some_and(|l| Path::new(l.trim()).exists()) && !crate::treelock::ours(tree) {
         return Some(format!("{wt} is a locked worktree (`git worktree unlock`)"));
     }
     if let Err(why) = repos_pushed(tree, reviewer) {
@@ -6201,8 +6207,9 @@ profile = "p"
             std::thread::sleep(Duration::from_millis(300));
             c
         };
-        // Nothing here leaves the tree: the retire waits the whole bound.
-        SHORT_LINGER.set(Some(Duration::from_secs(2)));
+        // Nothing here leaves the tree: the retire waits the whole bound, and no machine is too
+        // slow for a shorter one.
+        SHORT_LINGER.set(Some(Duration::from_millis(200)));
         for (d, closed, pid) in [
             over_a_second_pane(standing_in, "$ git push", true).await,
             over_a_second_pane(standing_in, "$ ", false).await,
@@ -8850,6 +8857,20 @@ profile = "p"
         Plan {
             script: None,
             ..f.plan()
+        }
+    }
+
+    /// #1544: the fleet's own lock is no refusal of its retire, by hook or by git.
+    #[tokio::test]
+    async fn a_retire_lifts_the_fleets_own_lock() {
+        for hook in [true, false] {
+            let f = fx();
+            let reason = crate::treelock::reason("agent:h/s/a");
+            sh(&f.co, &["worktree", "lock", "--reason", &reason, f.wt()]);
+            assert_eq!(removal_refuses(f.wt(), false), None);
+            let plan = if hook { f.plan() } else { no_hook(&f) };
+            let (out, _) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+            assert!(!f.wt.exists(), "{hook}: {out:?}");
         }
     }
 

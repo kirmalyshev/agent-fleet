@@ -52,7 +52,7 @@ lead, or to the agent you made coordinator. agent-fleet types each message into 
 prompt (a "doorbell"), for example:
 
 ```
-[agent-fleet host:laptop→lead] QUESTION c-123: c-123: Keep the old API or remove it? (event …)
+[fleet host:laptop→lead] QUESTION c-123: c-123: Keep the old API or remove it? (ack …)
 ```
 
 A hung or orphaned process gets the same kind of message (`HUNG`, `ORPHAN`), with the
@@ -271,7 +271,8 @@ These cover the connected repositories, the checkouts the host reports, and the 
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
 is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
-Neither takes the main checkout, the one you are in, a locked one, one an agent works in (by the fleet's log, the same rule as `doctor`'s
+Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
+an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
 first (TERM, then KILL after 5 s); `ls` lists them, pid and command. A process an
 agent program runs, a herdr pane and your own shell are never stopped: one of those in a worktree
@@ -283,6 +284,13 @@ retired as the TUI's `x` does it:
 `.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
 
+While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
+put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
+tool. The fleet touches only a lock with that reason. Its own removals (retire, the sweeps,
+`clean`) lift it once their proofs pass; on a tree the fleet did not make, or one gone from disk,
+the scan lifts it once the agent is proven gone. When the tree of an up agent vanishes anyway
+(`rm -rf`), its lead is told at once.
+
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
 its branch: the disk sweep and `dev clean` share this one rule. All of these must hold, and one
 that fails or cannot be read keeps the tree:
@@ -290,7 +298,7 @@ that fails or cannot be read keeps the tree:
 - no instance on this machine knows an owner: no agent in it, no spawn or retire naming it, no
   attributed or marked agent that is not proven gone (a dead owner still on record is one);
 - no process has its cwd, an open file or a mapped one in it, or names it on its command line;
-- it is not locked, and is not the main checkout, a connected repository's checkout or the clone
+- it is not locked (the fleet's own lock of an agent that is gone does not count), and is not the main checkout, a connected repository's checkout or the clone
   `agent-fleet` updates itself from, even when that is a linked worktree;
 - no other worktree of the repository lies below it (the inner one goes first, by this rule);
 - it is clean, every commit is on a remote (or heads a closed PR), and so is every commit of a
@@ -828,8 +836,11 @@ not shown.
 
 What differs from the terminal:
 
-- Only panes on the hub's own machine. A lead on another host, or on Orca, is listed with the
-  reason and no terminal.
+- Only panes on the hub's own machine. A lead on another host is listed with the reason and no
+  terminal.
+- An Orca pane is only its screen, read about once a second while the page is open: Orca's CLI
+  has no stream. No colors, no cursor, no blank rows, no `History` and no `Fit to this screen`.
+  What is typed in the agent's composer shows on its prompt line.
 - No mouse.
 - No live scrollback: `History` reads the last 2000 lines once, to scroll through, by wheel
   or by finger.
@@ -839,8 +850,9 @@ On a touch screen a row of keys under the terminal sends what a phone keyboard l
 Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
 buttons; a refusal and a lost connection still show.
 
-The hub runs `herdr` or `tmux`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names
-another herdr) and run as the user who holds the panes. For tmux, the hub and the host need the
+The hub runs `herdr`, `tmux` or `orca` (`orca-ide` on Linux), so it must be on the hub's PATH
+(`AGENT_FLEET_HERDR` and `AGENT_FLEET_ORCA` name another) and run as the user who holds the
+panes. For tmux, the hub and the host need the
 same `--instance` and `TMUX_TMPDIR`.
 
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents
@@ -1318,7 +1330,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
 | `merge` | Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub |
-| `tell` | Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused |
+| `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |

@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::{Phrase, PrHead, Prober, Report};
+use super::{Keep, Phrase, PrHead, Prober, Report};
 
 const LEFTOVER_IDLE: Duration = super::DAILY;
 
@@ -31,6 +31,8 @@ pub(super) struct Found {
     pub(super) trees: Vec<PathBuf>,
     pub(super) newest: Option<SystemTime>,
     entries: usize,
+    /// Where the walk started.
+    top: PathBuf,
     /// The user whose files these should be.
     uid: u32,
     /// A socket, pipe or device, or another user's file, is inside (#1477).
@@ -47,14 +49,17 @@ impl Found {
 }
 
 /// `Err` is a keep: something in `dir` could not be read, or is a repository `judge` cannot see.
-pub(super) fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)> {
-    let unproven = |p: &Path, e: std::io::Error| (p.to_path_buf(), format!("unproven: {e}"));
+pub(super) fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, Keep)> {
+    let unproven = |p: &Path, e: std::io::Error| (p.to_path_buf(), Keep::unproven(e));
     if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
-        return Err((dir.to_path_buf(), "unproven: a bare repository".into()));
+        return Err((dir.to_path_buf(), Keep::unproven("a bare repository")));
     }
     // The directory's own mtime too: a file moved in keeps its old one.
     let own = std::fs::symlink_metadata(dir).map_err(|e| unproven(dir, e))?;
     out.newest = out.newest.max(own.modified().ok());
+    if out.top.as_os_str().is_empty() {
+        out.top = dir.to_path_buf();
+    }
     for e in std::fs::read_dir(dir).map_err(|e| unproven(dir, e))? {
         let e = e.map_err(|e| unproven(dir, e))?;
         let path = e.path();
@@ -67,12 +72,14 @@ pub(super) fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)>
         if e.file_name() == ".git" {
             if meta.is_dir() {
                 out.clones.push(dir.to_path_buf());
+            } else if meta.is_file() && submodule_of_walked(dir, &out.top) {
+                // Judged with its clone (#1516).
             } else if meta.is_file() && super::is_linked(dir) {
                 out.trees.push(dir.to_path_buf());
             } else {
                 return Err((
                     dir.to_path_buf(),
-                    "unproven: its .git is no clone's and no worktree's".into(),
+                    Keep::unproven("its .git is no clone's and no worktree's"),
                 ));
             }
         } else if meta.is_dir() {
@@ -82,16 +89,31 @@ pub(super) fn walk(dir: &Path, out: &mut Found) -> Result<(), (PathBuf, String)>
     Ok(())
 }
 
-/// Whether a clone among `others` outside `pad` borrows objects from inside it.
-pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> bool {
-    others.iter().filter(|c| !c.starts_with(pad)).any(|c| {
-        let objects = c.join(".git/objects");
-        std::fs::read_to_string(objects.join("info/alternates")).is_ok_and(|t| {
-            t.lines().filter(|l| !l.starts_with('#')).any(|l| {
-                std::fs::canonicalize(objects.join(l.trim())).is_ok_and(|a| a.starts_with(pad))
-            })
+/// Whether `dir` is the checkout of a submodule of a clone that encloses it, at or below `top`.
+fn submodule_of_walked(dir: &Path, top: &Path) -> bool {
+    let gitdir = crate::scan::worktree_gitdir(&dir.to_string_lossy());
+    let Some(gitdir) = gitdir.and_then(|g| std::fs::canonicalize(g).ok()) else {
+        return false;
+    };
+    dir.ancestors()
+        .skip(1)
+        .take_while(|a| a.starts_with(top))
+        .any(|a| gitdir.starts_with(a.join(".git/modules")))
+}
+
+/// Why a clone among `others` outside `pad` keeps it: it borrows objects from inside it, or
+/// what it borrows cannot be read.
+pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> Option<Keep> {
+    others
+        .iter()
+        .filter(|c| !c.starts_with(pad))
+        .find_map(|c| match super::borrowed(c) {
+            Ok(from) => from
+                .iter()
+                .any(|a| a.starts_with(pad))
+                .then(|| Keep::plain(super::LENDS)),
+            Err(why) => Some(why),
         })
-    })
 }
 
 /// Every repository of `found` proven to hold no unique work, or the first one that is not.
@@ -99,7 +121,7 @@ pub(super) async fn prove(
     pad: &Path,
     found: &Found,
     pr_head: PrHead,
-) -> Result<(), (PathBuf, String)> {
+) -> Result<(), (PathBuf, Keep)> {
     for c in &found.clones {
         super::judge_clone(c, Some(pad), pr_head)
             .await
@@ -129,24 +151,24 @@ pub(super) fn in_progress(gitdir: &Path) -> bool {
 }
 
 /// `judge_clone`'s counterpart for a linked worktree: the HEAD that may go.
-async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, String> {
+async fn judge_scratch_tree(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
     // Before the scratch-merge shortcut: a stopped bisect reads clean and detached.
     let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy());
     if gitdir.is_some_and(|g| in_progress(&g)) {
-        return Err(Phrase::Rebase.to_string());
+        return Err(Keep::work(Phrase::Rebase.text()));
     }
-    super::only_build_output_ignored(tree).await?;
-    let head = super::git(tree, &["rev-parse", "HEAD"])
+    super::only_build_output_ignored(tree, Phrase::Dirty).await?;
+    let head = super::ask(tree, &["rev-parse", "HEAD"])
         .await?
         .trim()
         .to_string();
     // Its own reflog goes with it: a commit only that holds would be lost.
-    let log = super::git(tree, &["reflog", "show", "--format=%H", "HEAD"]).await?;
+    let log = super::ask(tree, &["reflog", "show", "--format=%H", "HEAD"]).await?;
     let mut args = vec!["rev-list", "--no-merges", "--count"];
     args.extend(log.split_whitespace());
     args.extend(["--not", "--remotes", "--all"]);
-    if !log.trim().is_empty() && super::git(tree, &args).await?.trim() != "0" {
-        return Err(Phrase::Reflog.to_string());
+    if !log.trim().is_empty() && super::ask(tree, &args).await?.trim() != "0" {
+        return Err(Keep::work(Phrase::Reflog.text()));
     }
     if super::scratch_merge(tree).await? {
         return Ok(head);
@@ -159,7 +181,7 @@ pub(super) async fn remove_trees(
     trees: &[PathBuf],
     pr_head: PrHead,
     rep: &mut Report,
-) -> Result<(), (PathBuf, String)> {
+) -> Result<(), (PathBuf, Keep)> {
     for t in trees {
         let size = super::measured_size(t).await;
         let gone = match judge_scratch_tree(t, pr_head).await {
@@ -167,7 +189,7 @@ pub(super) async fn remove_trees(
             Err(e) => Err(e),
         };
         if let Err(e) = gone {
-            return Err((t.clone(), format!("remove failed: {e}")));
+            return Err((t.clone(), e.remove_failed()));
         }
         rep.freed += size;
         rep.removed
@@ -227,20 +249,20 @@ pub async fn sweep_scratchpads(
             continue;
         }
         let bytes = super::measured_size(&pad).await;
-        let keep = |rep: &mut Report, at: &Path, why: String| {
-            rep.kept.push((at.display().to_string(), bytes, why));
+        let keep = |rep: &mut Report, at: &Path, why: Keep| {
+            rep.keep(at.display().to_string(), bytes, why);
         };
         if kept_by_name(&pad) {
-            keep(rep, &pad, Phrase::KeptByName.to_string());
+            keep(rep, &pad, Keep::quiet(Phrase::KeptByName.text()));
             continue;
         }
         match &live {
             Err(e) => {
-                keep(rep, &pad, format!("unproven: {e}"));
+                keep(rep, &pad, Keep::unproven(e));
                 continue;
             }
             Ok(l) if l.contains(&id) => {
-                keep(rep, &pad, Phrase::SessionLive.to_string());
+                keep(rep, &pad, Keep::quiet(Phrase::SessionLive.text()));
                 continue;
             }
             Ok(_) => {}
@@ -251,17 +273,17 @@ pub async fn sweep_scratchpads(
         }
         match probe(&pad).await {
             Err(e) => {
-                keep(rep, &pad, format!("unproven: {e}"));
+                keep(rep, &pad, Keep::unproven(e));
                 continue;
             }
             Ok(p) if !p.holders.is_empty() => {
-                keep(rep, &pad, "in use".into());
+                keep(rep, &pad, Keep::plain("in use"));
                 continue;
             }
             Ok(_) => {}
         }
-        if lends(&pad, &clones) {
-            keep(rep, &pad, "another clone borrows its objects".into());
+        if let Some(why) = lends(&pad, &clones) {
+            keep(rep, &pad, why);
             continue;
         }
         if let Err((at, why)) = prove(&pad, &found, pr_head).await {
@@ -275,7 +297,7 @@ pub async fn sweep_scratchpads(
             _ => false,
         };
         if !still || prove(&pad, &again, pr_head).await.is_err() {
-            keep(rep, &pad, "changed since the proof".into());
+            keep(rep, &pad, Keep::plain("changed since the proof"));
             continue;
         }
         // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
@@ -297,17 +319,14 @@ pub async fn sweep_scratchpads(
         }
         let left = super::measured_size(&pad).await;
         if left > 0 {
-            rep.kept.push((
-                pad.display().to_string(),
-                left,
-                Phrase::FreshLeftovers.to_string(),
-            ));
+            let why = Keep::quiet(Phrase::FreshLeftovers.text());
+            rep.keep(pad.display().to_string(), left, why);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::scan::Probe;
 
@@ -473,7 +492,10 @@ mod tests {
                 Phrase::Unpushed
             };
             assert_eq!(rep.kept[0].2, why.text(), "{rep:?}");
-            assert!(super::super::unique_work_keep(&rep.kept[0].2), "{rep:?}");
+            assert!(
+                rep.kept[0].2.class() == super::super::Class::Work,
+                "{rep:?}"
+            );
         }
     }
 
@@ -664,5 +686,346 @@ mod tests {
         sh(&tree, &["bisect", "start"]);
         let rep = run(&r, idle()).await;
         assert_kept(&r, &rep, Phrase::Rebase.text());
+    }
+
+    /// A clone at `r.pad/super` with the submodule `s`, both pushed.
+    fn with_submodule(r: &Rig) -> PathBuf {
+        let remotes = r.root.parent().unwrap();
+        let (lib, app) = (remotes.join("lib"), remotes.join("app"));
+        clone_at(&lib);
+        clone_at(&app);
+        let allow = "protocol.file.allow=always";
+        let url = |p: &Path| p.to_str().unwrap().to_string();
+        sh(
+            &app,
+            &["-c", allow, "submodule", "add", "-q", &url(&lib), "s"],
+        );
+        sh(&app, &["commit", "-qm", "sub"]);
+        let (from, clone) = (url(&app), r.pad.join("super"));
+        let into = ["clone", "-q", "--recurse-submodules", &from, "super"];
+        sh(&r.pad, &[&["-c", allow][..], &into].concat());
+        clone
+    }
+
+    /// `borrower`, a clone whose submodule borrows from the submodule of the clone `lender`,
+    /// and whose own objects borrow nothing.
+    pub(in crate::sweep) fn borrowing_submodule(remotes: &Path, lender: &Path, borrower: &Path) {
+        let (lib, app) = (remotes.join("lib"), remotes.join("app"));
+        clone_at(&lib);
+        clone_at(&app);
+        let allow = "protocol.file.allow=always";
+        let add = ["submodule", "add", "-q", lib.to_str().unwrap(), "s"];
+        sh(&app, &[&["-c", allow][..], &add].concat());
+        sh(&app, &["commit", "-qm", "sub"]);
+        for (at, reference) in [
+            (lender, None),
+            (borrower, Some(lender.join(".git/modules/s"))),
+        ] {
+            let clone = ["clone", "-q", app.to_str().unwrap(), at.to_str().unwrap()];
+            sh(remotes, &clone);
+            let mut update = vec!["-c", allow, "submodule", "update", "-q", "--init"];
+            let reference = reference.map(|r| r.to_str().unwrap().to_string());
+            if let Some(r) = &reference {
+                update.extend(["--reference", r]);
+            }
+            sh(at, &update);
+        }
+        assert!(!borrower.join(".git/objects/info/alternates").exists());
+    }
+
+    #[tokio::test]
+    async fn a_clone_another_clones_submodule_borrows_from_stays() {
+        // Both sweeps, the borrower inside the lender's root and outside its pad.
+        let r = rig();
+        let lender = r.pad.join("a");
+        let b = r.root.join("s/111122223333/scratchpad/b");
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        borrowing_submodule(r.root.parent().unwrap(), &lender, &b);
+        age(&r.pad);
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(lender.exists(), "{rep:?}");
+        let why = |rep: &Report| {
+            let lender = lender.display().to_string();
+            rep.kept
+                .iter()
+                .any(|k| lender.starts_with(&k.0) && k.2 == "another clone borrows its objects")
+        };
+        assert!(why(&rep), "{rep:?}");
+
+        let r = rig();
+        let lender = r.pad.join("a");
+        let other = r.root.join("s/111122223333/scratchpad");
+        std::fs::create_dir_all(&other).unwrap();
+        borrowing_submodule(r.root.parent().unwrap(), &lender, &other.join("b"));
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert!(lender.exists(), "{rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|k| k.2 == "another clone borrows its objects"),
+            "{rep:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clone_stays_while_what_another_borrows_cannot_be_read() {
+        let r = rig();
+        let a = r.pad.join("a");
+        let b = r.root.join("s/111122223333/scratchpad/b");
+        clone_at(&a);
+        clone_at(&b);
+        std::fs::create_dir_all(b.join(".git/modules")).unwrap();
+        std::fs::write(b.join(".git/modules/stray"), "x").unwrap();
+        age(&r.pad);
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(a.exists(), "{rep:?}");
+        assert!(rep.kept[0].2.starts_with("unproven"), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pushed_clone_with_a_pushed_submodule_goes() {
+        let r = rig();
+        let clone = with_submodule(&r);
+        let rep = run(&r, idle()).await;
+        assert!(!clone.exists(), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pushed_clone_with_a_pushed_nested_submodule_goes() {
+        let r = rig();
+        let remotes = r.root.parent().unwrap();
+        let [leaf, lib, app] = ["leaf", "lib", "app"].map(|n| remotes.join(n));
+        for dir in [&leaf, &lib, &app] {
+            clone_at(dir);
+        }
+        let allow = "protocol.file.allow=always";
+        for (dir, sub, name) in [(&lib, &leaf, "n"), (&app, &lib, "s")] {
+            let add = ["submodule", "add", "-q", sub.to_str().unwrap(), name];
+            sh(dir, &[&["-c", allow][..], &add].concat());
+            sh(dir, &["commit", "-qm", "sub"]);
+        }
+        let (from, clone) = (app.to_str().unwrap(), r.pad.join("super"));
+        let into = ["clone", "-q", "--recurse-submodules", from, "super"];
+        sh(&r.pad, &[&["-c", allow][..], &into].concat());
+        assert!(clone.join("s/n/.git").is_file());
+        age(&r.pad);
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(!clone.exists(), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_submodules_work_keeps_its_clone_and_is_named() {
+        for dirty in [true, false] {
+            let r = rig();
+            let clone = with_submodule(&r);
+            let inner = clone.join("s");
+            if dirty {
+                std::fs::write(inner.join("f"), "x").unwrap();
+            } else {
+                sh(&inner, &["commit", "-q", "--allow-empty", "-m", "local"]);
+            }
+            age(&r.pad);
+            let rep = run(&r, idle()).await;
+            assert!(clone.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].0, clone.display().to_string(), "{rep:?}");
+            let why = if dirty {
+                Phrase::Uncommitted
+            } else {
+                Phrase::Unpushed
+            };
+            assert_eq!(rep.kept[0].2, format!("submodule s: {}", why.text()));
+            assert!(
+                rep.kept[0].2.class() == super::super::Class::Work,
+                "{rep:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_submodule_checkout_without_its_clone_stays_unproven() {
+        let r = rig();
+        let gitdir = r.root.parent().unwrap().join("app/.git/modules/s");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::create_dir_all(r.pad.join("s")).unwrap();
+        let pointer = format!("gitdir: {}\n", gitdir.display());
+        std::fs::write(r.pad.join("s/.git"), pointer).unwrap();
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert!(r.pad.join("s").exists(), "{rep:?}");
+        assert!(rep.kept[0].2.starts_with("unproven"), "{rep:?}");
+    }
+
+    /// The super's `git worktree list` does not show a submodule's worktrees: both sweeps
+    /// keep the clone for one outside it, also when the submodule is deinited.
+    #[tokio::test]
+    async fn a_submodules_worktree_outside_keeps_the_clone() {
+        for deinit in [false, true] {
+            let r = rig();
+            let clone = with_submodule(&r);
+            let outside = r.root.parent().unwrap().join("outside");
+            let add = ["worktree", "add", "-q", "--detach"];
+            sh(
+                &clone.join("s"),
+                &[&add[..], &[outside.to_str().unwrap()]].concat(),
+            );
+            if deinit {
+                sh(&clone, &["submodule", "deinit", "-q", "-f", "s"]);
+            }
+            age(&r.pad);
+            let why = if deinit {
+                "submodule s: not checked out"
+            } else {
+                "submodule s: has linked worktrees"
+            };
+            let rep = run(&r, idle()).await;
+            assert!(clone.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, why, "{rep:?}");
+            let mut rep = Report::default();
+            super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+            assert!(clone.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, why, "{rep:?}");
+        }
+    }
+
+    /// A submodule that keeps its git dir in its checkout, not under the super's `modules/`.
+    #[tokio::test]
+    async fn an_embedded_submodules_worktree_outside_keeps_the_clone() {
+        let r = rig();
+        let clone = with_submodule(&r);
+        let inner = clone.join("s");
+        std::fs::remove_file(inner.join(".git")).unwrap();
+        std::fs::rename(clone.join(".git/modules/s"), inner.join(".git")).unwrap();
+        // From the clone: in `s`, git would first follow the stale path.
+        let unset = [
+            "config",
+            "--file",
+            "s/.git/config",
+            "--unset",
+            "core.worktree",
+        ];
+        sh(&clone, &unset);
+        let outside = r.root.parent().unwrap().join("outside");
+        let add = ["worktree", "add", "-q", "--detach"];
+        sh(&inner, &[&add[..], &[outside.to_str().unwrap()]].concat());
+        age(&r.pad);
+        let rep = run(&r, idle()).await;
+        assert!(clone.exists(), "{rep:?}");
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(clone.exists(), "{rep:?}");
+        let why = "submodule s: keeps its git dir in its checkout";
+        assert_eq!(rep.kept[0].2, why, "{rep:?}");
+    }
+
+    /// A nested submodule deinited inside an embedded one: its only copy is under that one's
+    /// own `.git/modules`, and both sweeps keep the clone for it.
+    #[tokio::test]
+    async fn a_deinited_submodule_of_an_embedded_one_keeps_the_clone() {
+        let r = rig();
+        let clone = with_submodule(&r);
+        let inner = clone.join("s");
+        std::fs::remove_file(inner.join(".git")).unwrap();
+        std::fs::rename(clone.join(".git/modules/s"), inner.join(".git")).unwrap();
+        let unset = [
+            "config",
+            "--file",
+            "s/.git/config",
+            "--unset",
+            "core.worktree",
+        ];
+        sh(&clone, &unset);
+        let leaf = r.root.parent().unwrap().join("leaf");
+        clone_at(&leaf);
+        let allow = "protocol.file.allow=always";
+        let add = ["submodule", "add", "-q", leaf.to_str().unwrap(), "n"];
+        sh(&inner, &[&["-c", allow][..], &add].concat());
+        // `s` and the clone record it, and both commits are on a remote ref.
+        for dir in [&inner, &clone] {
+            sh(dir, &["commit", "-qam", "n"]);
+            sh(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        }
+        sh(
+            &inner.join("n"),
+            &["commit", "-q", "--allow-empty", "-m", "only here"],
+        );
+        sh(&inner, &["submodule", "deinit", "-q", "-f", "n"]);
+        age(&r.pad);
+        let mut rep = Report::default();
+        super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+        assert!(clone.exists(), "{rep:?}");
+        let rep = run(&r, idle()).await;
+        assert!(clone.exists(), "{rep:?}");
+        // A forced worktree removal asks the same of its tree.
+        assert!(crate::retire::repos_pushed(&clone, false).is_err());
+    }
+
+    /// Only the standard layout goes: each other one keeps the clone and says why.
+    #[tokio::test]
+    async fn every_other_submodule_layout_keeps_the_clone() {
+        type Change = fn(&Rig, &Path);
+        let layouts: [(Change, &str); 6] = [
+            (
+                |_, c| sh(c, &["submodule", "deinit", "-q", "-f", "s"]),
+                "submodule s: not checked out",
+            ),
+            (
+                |_, c| {
+                    sh(c, &["rm", "-q", "s"]);
+                    sh(c, &["commit", "-qam", "rm"]);
+                    sh(c, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+                },
+                "module s is not checked out",
+            ),
+            (
+                |_, c| {
+                    std::fs::remove_file(c.join("s/.git")).unwrap();
+                    std::fs::rename(c.join(".git/modules/s"), c.join("s/.git")).unwrap();
+                    let at = "s/.git/config";
+                    sh(c, &["config", "--file", at, "--unset", "core.worktree"]);
+                },
+                "submodule s: keeps its git dir in its checkout",
+            ),
+            (
+                |r, c| {
+                    let away = r.root.parent().unwrap().join("away");
+                    std::fs::rename(c.join(".git/modules/s"), &away).unwrap();
+                    let at = away.join("config");
+                    let at = at.to_str().unwrap();
+                    sh(c, &["config", "--file", at, "--unset", "core.worktree"]);
+                    let pointer = format!("gitdir: {}\n", away.display());
+                    std::fs::write(c.join("s/.git"), pointer).unwrap();
+                },
+                "submodule s: its git dir is not under the clone's modules",
+            ),
+            (
+                |_, c| {
+                    std::fs::write(c.join("s/f"), "x").unwrap();
+                    sh(&c.join("s"), &["stash", "push", "-q", "-u"]);
+                },
+                "submodule s: has a stash",
+            ),
+            (
+                |_, c| {
+                    let inner = c.join("s");
+                    sh(&inner, &["commit", "-q", "--allow-empty", "-m", "l"]);
+                    sh(&inner, &["reset", "-q", "--hard", "HEAD~1"]);
+                },
+                "submodule s: only a reflog holds",
+            ),
+        ];
+        for (change, why) in layouts {
+            let r = rig();
+            let clone = with_submodule(&r);
+            change(&r, &clone);
+            age(&r.pad);
+            let mut rep = Report::default();
+            super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
+            assert!(clone.exists(), "{why}: {rep:?}");
+            assert_eq!(rep.kept[0].2, why, "{rep:?}");
+        }
     }
 }

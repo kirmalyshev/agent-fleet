@@ -14,6 +14,8 @@ use tokio::sync::watch;
 use super::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted, feed, main_checkout};
 use crate::mux::NotTaken;
 
+pub(crate) mod view;
+
 /// The Orca CLI: `orca` on macOS, `orca-ide` on Linux (Orca's install docs).
 pub const ORCA_BIN: &str = if cfg!(target_os = "linux") {
     "orca-ide"

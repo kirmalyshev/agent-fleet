@@ -149,7 +149,7 @@ test('a screen without touch has no key row, and keeps the intro and the hint', 
     await page.getByText('Only panes on the hub’s machine.').waitFor();
     assert.equal(await page.getByText('No mouse.').count(), 0);
     await page.getByRole('button', {name: 'Limits'}).click();
-    await page.getByText('an Orca pane has no terminal yet').waitFor();
+    await page.getByText('an Orca pane is only its screen').waitFor();
     await page.getByText('Fitting also changes').waitFor();
   }));
 
@@ -162,4 +162,14 @@ test('a phone hides the intro and the hint, not a refusal or a lost connection',
     await page.getByText('Not typed: another agent is in the pane.').waitFor();
     pane.send(JSON.stringify({type: 'gone', reason: 'the agent left the pane'}));
     await page.getByText('The agent left the pane. Reconnecting.').waitFor();
+  }));
+
+test('a pane that is only read says so, and offers no history or resize', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    pane.send(JSON.stringify({type: 'reads'}));
+    await page.getByText('Orca: the screen is read about once a second.').waitFor();
+    for (const name of ['History', 'Fit to this screen']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
+    assert.equal(await page.getByText('Fitting also changes').count(), 0);
   }));

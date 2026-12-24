@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
+use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -1648,7 +1649,7 @@ impl Detach<'_> {
             survives,
         };
         // The same label `serve` guards this merge with.
-        let _parked = survives.then(|| self.host.park(format!("merge of {}#{}", a.repo, a.pr)));
+        let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
         let update = update_lock(&spec.checkout).await?;
         // Asked only for a new job: a running one is followed over a due update.
         let start = |dir: &Path| {
@@ -1666,6 +1667,13 @@ impl Detach<'_> {
         )
         .await
     }
+}
+
+/// How the busy label of a merge the host runs starts: the update knows a merge by it.
+pub(crate) const MERGE_WORK: &str = "merge of ";
+
+pub(crate) fn merge_work(repo: &str, pr: u64) -> String {
+    format!("{MERGE_WORK}{repo}#{pr}")
 }
 
 /// The lock a gate run holds, in its checkout's git common dir.
@@ -1720,11 +1728,10 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
     let Ok(common) = git(checkout, &args).await else {
         return false;
     };
-    let lock = PathBuf::from(common).join(GATE_LOCK);
-    lock.exists()
-        && crate::retire::lock_file(&lock, Duration::ZERO, "a merge gate")
-            .await
-            .is_err()
+    // Only a held lock is a running gate: one that cannot be opened names none (#1413).
+    std::fs::File::open(PathBuf::from(common).join(GATE_LOCK)).is_ok_and(|f| {
+        flock(&f, FlockOperation::NonBlockingLockExclusive) == Err(rustix::io::Errno::WOULDBLOCK)
+    })
 }
 
 /// How long a gate may run, and wait for another gate on this machine.
@@ -4408,7 +4415,6 @@ prefix = \"s-\"
         assert_eq!(job_of("https://example.com/status/1"), None);
     }
 
-    /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.
     /// #1285: a gate is running exactly while its lock is held.
     #[tokio::test]
     async fn a_gate_runs_while_its_checkouts_lock_is_held() {
@@ -4422,8 +4428,15 @@ prefix = \"s-\"
         assert!(gate_running(dir.path()).await);
         drop(held);
         assert!(!gate_running(dir.path()).await, "the file stays, unheld");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(
+            !gate_running(dir.path()).await,
+            "no lock to hold is no gate"
+        );
     }
 
+    /// A `git` call in `dir` with a throwaway identity; returns stdout, panics on failure.
     fn sh(dir: &Path, args: &[&str]) -> String {
         let o = std::process::Command::new("git")
             .arg("-C")

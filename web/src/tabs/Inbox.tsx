@@ -30,6 +30,7 @@ import {answers, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Ca
 import {keepPictures, usePicture} from '../pictures.ts';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useSendKey} from '../SendKey.tsx';
+import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
 import {Caps, Quiet} from '../KeyHint.tsx';
@@ -679,6 +680,13 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   // With nothing in it the prompt is the page; a hub without the prompt has the empty state.
   const isEmpty = !!board.given && isEmptyInbox(all, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const waiting = live.filter(i => !folded(i, mine[i.id])).length;
+  // A card is long: a few now, the rest after the paint. A link to one has them all at once.
+  let left = useGrowing(live.length + sent.length, 4, address.card !== null);
+  const take = (items: Item[]) => {
+    const part = items.slice(0, left);
+    left -= part.length;
+    return part;
+  };
   const cards = (items: Item[]) =>
     items.map(item => (
       <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} />
@@ -726,10 +734,10 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       ) : (
         <VStack gap={4}>
           {live.length > 0 && waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
-          {cards(now)}
-          {section('Not urgent', later)}
-          {section('Answered', sent)}
-          {section('The agent that asked is gone', gone)}
+          {cards(take(now))}
+          {section('Not urgent', take(later))}
+          {section('Answered', take(sent))}
+          {section('The agent that asked is gone', take(gone))}
         </VStack>
       )}
     </VStack>
