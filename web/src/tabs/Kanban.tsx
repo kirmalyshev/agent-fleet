@@ -8,10 +8,8 @@ import {Grid} from '@astryxdesign/core/Grid';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {Search} from 'lucide-react';
 import {folded} from '../answers.ts';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
@@ -19,6 +17,7 @@ import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbo
 import {setFilter, setOpen, useAnswers, useKept} from '../inboxStore.ts';
 import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fleet, type KCard} from '../kanban.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth} from './Inbox.tsx';
+import {Filter} from '../Filter.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const since = (at: string) => age(Date.now() - Date.parse(at));
@@ -61,7 +60,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
   if (spawn) {
     const tries = spawn.phase?.tries || spawn.phase?.attempt || 0;
     return (
-      <Card padding={3}>
+      <Card padding={3} data-row="">
         <VStack gap={1}>
           <Head name={spawn.request.target} at={card.since} />
           <Small>{[spawn.request.host, `asked by ${who}`, tries > 1 && `try ${tries}`].filter(Boolean).join(' · ')}</Small>
@@ -76,7 +75,7 @@ function WorkCard({card, fleet}: {card: KCard; fleet: Fleet}) {
   const where = task ? (who ? (agent?.host ?? 'gone') : null) : agent?.host;
   const outcome = card.col === 'done' && task ? taskState(task) : undefined;
   return (
-    <Card padding={3}>
+    <Card padding={3} data-row="">
       <VStack gap={1}>
         <Head name={name} url={task?.url} at={card.since} />
         {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
@@ -119,7 +118,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
   const pictures = board.images?.[id]?.length ?? 0;
   return (
     <ManyRepos value={many}>
-      <Card padding={3}>
+      <Card padding={3} data-row="">
         <Collapsible isOpen={isOpen} onOpenChange={open => setOpen(`ask:${id}`, open)} trigger={
           // The trigger's own wrapper is as wide as its content asks: without this a long name widens it past the card.
           <VStack gap={1} style={{contain: 'inline-size'}}>
@@ -229,7 +228,7 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
             </Text>
           </VStack>
         </StackItem>
-        <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={filter} onChange={setFilter} />
+        <Filter value={filter} onChange={setFilter} />
       </HStack>
       {!cards.length ? (
         filter.trim() ? (

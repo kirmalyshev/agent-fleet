@@ -794,6 +794,13 @@ the command line from the selected row, for you to finish and run.
 
 ![The help screen](images/tui-help.png)
 
+The board has keys (#1560). `Cmd/Ctrl+K` opens a command menu that goes to a tab, an agent, a
+task or a question by name, switches light and dark, and signs out. `G` then a letter opens a tab,
+`/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
+question, card or row, and `Enter` opens it. No key answers or approves on its own, and
+while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
+terminal.
+
 The board's **Panes** tab (#1397) shows the root coordinator's and the domain leads' panes as
 real terminals: give the coordinator a task there and it spreads it across the leads. One pane at
 a time has the whole width; the others are a row to pick from, with each agent's name and state.

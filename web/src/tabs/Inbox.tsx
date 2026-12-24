@@ -7,7 +7,6 @@ import {Card} from '@astryxdesign/core/Card';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
-import {Kbd} from '@astryxdesign/core/Kbd';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Lightbox} from '@astryxdesign/core/Lightbox';
 import {Link} from '@astryxdesign/core/Link';
@@ -16,10 +15,9 @@ import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {PencilLine, Search} from 'lucide-react';
+import {PencilLine} from 'lucide-react';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
@@ -32,6 +30,8 @@ import {NEW_TASK, answers, cardOf, prune, taskArrived, setCard, setFilter, useAn
 import {keepPictures, usePicture} from '../pictures.ts';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useSendKey} from '../SendKey.tsx';
+import {Filter} from '../Filter.tsx';
+import {Caps, Quiet} from '../KeyHint.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -267,7 +267,11 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
                 align="first-line"
                 isDisabled={isDisabled}
                 onClick={() => onChoose(option)}
-                startContent={<Kbd keys={String(i + 1)} />}
+                startContent={
+                  <Quiet>
+                    <Caps keys={String(i + 1)} />
+                  </Quiet>
+                }
                 label={<Text display="block" textWrap="wrap" wordBreak="break-word">{shown(label)}</Text>}
                 description={detail ? <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{shown(detail)}</Text> : undefined}
                 endContent={marks.length ? <VStack gap={1} hAlign="end">{marks}</VStack> : undefined}
@@ -699,7 +703,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
             </Text>
           </VStack>
         </StackItem>
-        <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width={220} value={kept.filter} onChange={setFilter} />
+        <Filter value={kept.filter} onChange={setFilter} />
       </HStack>
       {board.given && <GiveTask given={board.given} skew={skew} />}
       {!live.length && !sent.length ? (

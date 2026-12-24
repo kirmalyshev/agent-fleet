@@ -85,9 +85,15 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     version += 1;
   };
   let holds = 0;
+  /** Set by `freeze`: the hub's time then moves only by `advance`. */
+  let frozen: number | null = null;
+  const now = () => frozen ?? Date.now();
 
   const server = createServer(async (request, reply) => {
     const path = new URL(request.url!, 'http://hub').pathname;
+    // No date: the page would set its countdown by it, and an answer that arrives after a test has
+    // moved the clock on names an earlier time. Without one the page takes the hub's clock for its own.
+    reply.sendDate = false;
     const json = (status: number, body: object, headers: Record<string, string> = {}) =>
       reply.writeHead(status, {'content-type': 'application/json', ...headers}).end(JSON.stringify(body));
     if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(read('../../src/board-next.html'));
@@ -129,10 +135,10 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     }
     if (item.answer && item.answer.answer !== body.replaces) return json(409, {error: 'This question was answered elsewhere.'});
     const held = `h${++holds}`;
-    const until = new Date(Date.now() + holdMs).toISOString();
+    const until = new Date(now() + holdMs).toISOString();
     item.pending = {answer: body.answer, approve: body.approve, held, until};
     version += 1;
-    timers.add(setTimeout(deliver, holdMs, item.id, held));
+    if (frozen === null) timers.add(setTimeout(deliver, holdMs, item.id, held));
     return json(200, {held, until});
   });
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
@@ -142,6 +148,15 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     delivered,
     item: find,
     tasks,
+    freeze(at: number) {
+      timers.forEach(clearTimeout);
+      frozen = at;
+    },
+    /** Moves a frozen clock and sends every answer whose hold is over. */
+    advance(ms: number) {
+      frozen! += ms;
+      for (const {id, pending} of items) if (pending && Date.parse(pending.until) <= frozen!) deliver(id, pending.held);
+    },
     /** A change to the task field's part of the board that the next poll sees. */
     given(edit: (now: NonNullable<Board['given']>) => void) {
       edit(given);
