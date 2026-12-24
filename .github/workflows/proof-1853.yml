@@ -1,0 +1,87 @@
+name: Throwaway proof (#1853)
+
+on:
+  push:
+    branches: [ "proof/1853-mobile" ]
+
+permissions:
+  contents: read
+
+# One run at a time: macOS runners are shared with main.
+concurrency:
+  group: proof-1853
+  cancel-in-progress: true
+
+jobs:
+  android:
+    if: ${{ !contains(github.event.head_commit.message, '[ios only]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+    - name: KVM, tmux, host name
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+        command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+        sudo hostname studio
+    - name: Build
+      run: |
+        rustup target add x86_64-linux-android
+        export NDK_HOME="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
+        proof/1853/build.sh android "$RUNNER_TEMP/work" 10.0.2.2:17720
+    - name: Drive it on the emulator
+      uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+      with:
+        api-level: 34
+        target: google_apis
+        arch: x86_64
+        profile: pixel_6
+        disable-animations: true
+        script: proof/1853/run.sh android "$RUNNER_TEMP/work"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: android
+        path: ${{ runner.temp }}/work/out
+
+  ios:
+    if: ${{ !contains(github.event.head_commit.message, '[android only]') }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 24
+    - name: tmux, host name
+      run: |
+        command -v tmux || brew install tmux
+        sudo hostname studio
+    - name: Build
+      run: |
+        rustup target add aarch64-apple-ios-sim
+        proof/1853/build.sh ios "$RUNNER_TEMP/work" 127.0.0.1:17720
+    - name: Simulator with English and Russian keyboards
+      run: |
+        xcrun simctl list runtimes devicetypes | grep -i 'iOS\|iPhone' | tail -20
+        udid=$(xcrun simctl create proof "iPhone 16")
+        xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid"
+        xcrun simctl spawn "$udid" defaults write -g AppleKeyboards -array 'en_US@sw=QWERTY;hw=Automatic' 'ru_RU@sw=Russian;hw=Automatic'
+        xcrun simctl spawn "$udid" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true
+        xcrun simctl shutdown "$udid" && xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid"
+        echo "UDID=$udid" >>"$GITHUB_ENV"
+    - name: Drive it on the simulator
+      run: proof/1853/run.sh ios "$RUNNER_TEMP/work"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ios
+        path: ${{ runner.temp }}/work/out

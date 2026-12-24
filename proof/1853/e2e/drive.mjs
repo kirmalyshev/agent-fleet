@@ -1,0 +1,183 @@
+// Drives the app on a simulator or emulator through Appium and types with the on-screen keyboard.
+// Every step is recorded as pass or fail with a picture; the run goes on after a failure.
+import {execFileSync} from 'node:child_process';
+import {mkdirSync, readFileSync, writeFileSync, existsSync} from 'node:fs';
+import {remote} from 'webdriverio';
+
+const [system, app, work, out, scratch, hubBin] = process.argv.slice(2);
+const isIos = system === 'ios';
+mkdirSync(out, {recursive: true});
+const results = [];
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+
+const driver = await remote({
+  hostname: '127.0.0.1',
+  port: 4723,
+  logLevel: 'warn',
+  connectionRetryTimeout: 900000,
+  capabilities: isIos
+    ? {platformName: 'iOS', 'appium:automationName': 'XCUITest', 'appium:udid': process.env.UDID, 'appium:app': app, 'appium:wdaLaunchTimeout': 600000, 'appium:forceAppLaunch': true, 'appium:newCommandTimeout': 600}
+    : {platformName: 'Android', 'appium:automationName': 'UiAutomator2', 'appium:app': app, 'appium:autoGrantPermissions': true, 'appium:newCommandTimeout': 600},
+});
+if (!isIos) await driver.updateSettings({enableMultiWindows: true});
+const appId = 'dev.agentfleet.proof';
+
+const lit = s => (s.includes('"') ? `'${s}'` : `"${s}"`);
+const attrs = isIos ? ['name', 'label', 'value'] : ['text', 'content-desc'];
+const containing = text => `//*[${attrs.map(a => `contains(@${a},${lit(text)})`).join(' or ')}]`;
+const exactly = names => `//*[${names.flatMap(n => attrs.map(a => `@${a}=${lit(n)}`)).join(' or ')}]`;
+
+async function shot(name) {
+  await driver.saveScreenshot(`${out}/${system}-${name}.png`).catch(e => console.log('no picture', e.message));
+  writeFileSync(`${out}/${system}-${name}.xml`, await driver.getPageSource().catch(e => e.message));
+}
+async function step(name, run) {
+  const started = Date.now();
+  try {
+    const note = await run();
+    results.push({name, ok: true, note});
+  } catch (e) {
+    results.push({name, ok: false, note: String(e.message).slice(0, 600)});
+  }
+  console.log(JSON.stringify({...results.at(-1), seconds: (Date.now() - started) / 1000}));
+  await shot(name);
+  writeFileSync(`${out}/${system}-results.json`, JSON.stringify(results, null, 2));
+}
+const see = (text, ms = 30000) => driver.$(containing(text)).waitForExist({timeout: ms, timeoutMsg: `never seen: ${text}`});
+async function tap(xpath) {
+  const el = await driver.$(xpath);
+  await el.waitForExist({timeout: 15000, timeoutMsg: `not there: ${xpath}`});
+  await el.click();
+}
+
+const host = execFileSync('uname', ['-n'], {encoding: 'utf8'}).trim();
+const fleet = (...args) =>
+  execFileSync(hubBin, ['--instance', 'proof', '--token-file', `${work}/token`, '--hub', 'http://127.0.0.1:17710', '--as', `agent:${host}/demo/shop-lead`, ...args], {env: {...process.env, AGENT_FLEET_HOME: `${work}/fleet`}});
+function ask(id, question) {
+  fleet('task', 'add', id, '--title', question);
+  fleet('ask', id, question);
+}
+
+const typed = () => (existsSync(`${work}/coordinator.typed`) ? readFileSync(`${work}/coordinator.typed`, 'utf8') : '');
+/** What the program in the pane read since `from`, once it is `want` or 15 s are over. */
+async function got(from, want) {
+  for (const end = Date.now() + 15000; Date.now() < end && typed().slice(from) !== want; ) await sleep(200);
+  await sleep(1000); // anything late, a composition's end, counts too
+  const read = typed().slice(from);
+  if (read !== want) throw new Error(`the program read ${JSON.stringify(read)}, not ${JSON.stringify(want)}`);
+  return `read ${JSON.stringify(read)}`;
+}
+
+// Keys of the on-screen keyboard. A letter is tapped wherever it is, whatever case the keyboard shows.
+const NAMED = isIos
+  ? {' ': ['space', 'пробел'], '\r': ['Return', 'return', 'ввод'], '\b': ['delete', 'удалить'], next: ['Next keyboard']}
+  : {' ': ['Space', 'Пробел'], '\r': ['Enter', 'Return', 'Done', 'Go', 'Ввод'], '\b': ['Delete', 'Удалить'], next: ['Switch to next language', 'Language switch', 'Next language']};
+const keyboardRoot = isIos ? '//XCUIElementTypeKeyboard' : '//*[contains(@package,"inputmethod")]';
+async function press(ch) {
+  const names = NAMED[ch] ?? [ch, ch.toUpperCase()];
+  // iOS keeps the globe key outside the keyboard element.
+  const root = isIos && ch === 'next' ? '' : keyboardRoot;
+  const xpath = `${root}//*[${names.flatMap(n => attrs.map(a => `@${a}=${lit(n)}`)).join(' or ')}]`;
+  await tap(xpath);
+}
+const keys = async text => {
+  for (const ch of text) await press(ch);
+};
+const bar = label => tap(isIos ? containing(label) : containing(label));
+
+async function openPane() {
+  await bar('Panes');
+  await sleep(1000);
+  await tap(containing('Coordinator'));
+  await sleep(3000);
+  // The terminal is what fills the middle of the screen.
+  const {width, height} = await driver.getWindowSize();
+  await driver.action('pointer', {parameters: {pointerType: 'touch'}}).move({x: Math.round(width / 2), y: Math.round(height * 0.3)}).down().up().perform();
+  await driver.$(keyboardRoot).waitForExist({timeout: 15000, timeoutMsg: 'the keyboard did not open'});
+}
+
+await step('01-board-loads', async () => {
+  await see('Inbox', 90000);
+});
+await step('02-live-update', async () => {
+  ask('blue', 'Ship the blue button?');
+  await see('Ship the blue button?');
+});
+await step('03-pane-opens-with-keyboard', openPane);
+await step('04-latin-and-enter', async () => {
+  const from = typed().length;
+  await keys('git status\r');
+  return got(from, 'git status\r');
+});
+await step('05-no-autocorrect', async () => {
+  const from = typed().length;
+  await keys('teh x\r');
+  return got(from, 'teh x\r');
+});
+await step('06-backspace', async () => {
+  const from = typed().length;
+  await keys('lss\b\r');
+  return got(from, 'lss\x7f\r');
+});
+await step('07-cyrillic', async () => {
+  await press('next');
+  await sleep(1000);
+  const from = typed().length;
+  try {
+    await keys('привет мир\r');
+    return await got(from, 'привет мир\r');
+  } finally {
+    await press('next').catch(() => {});
+  }
+});
+await step('08-key-row', async () => {
+  const from = typed().length;
+  for (const name of ['Esc', 'Ctrl+C', 'Up', 'Down', 'Left', 'Right']) await tap(exactly([name]));
+  return got(from, '\x1b\x03\x1b[A\x1b[B\x1b[D\x1b[C');
+});
+await step('09-after-background', async () => {
+  await driver.execute('mobile: backgroundApp', {seconds: 60});
+  await sleep(3000);
+  await openPane().catch(async () => {
+    // Already on the pane: the tap alone brings the keyboard back.
+    await driver.$(keyboardRoot).waitForExist({timeout: 5000});
+  });
+  const from = typed().length;
+  await keys('back\r');
+  return got(from, 'back\r');
+});
+await step('10-gateway-gone', async () => {
+  await driver.hideKeyboard().catch(() => {});
+  await driver.execute('mobile: terminateApp', isIos ? {bundleId: appId} : {appId});
+  await driver.execute('mobile: activateApp', isIos ? {bundleId: appId} : {appId});
+  await see('Inbox', 60000);
+  await bar('Inbox');
+  process.kill(Number(readFileSync(`${work}/gateway.pid`, 'utf8')));
+  await see('unreachable', 30000);
+  await shot('10-gateway-gone-said');
+  await sleep(60000);
+  execFileSync(scratch, ['gateway', work]);
+  ask('green', 'Ship the green button?');
+  await see('Ship the green button?', 60000);
+  return 'said unreachable, then showed a new question with no reload';
+});
+await step('11-pane-after-gateway', async () => {
+  await openPane();
+  const from = typed().length;
+  await keys('again\r');
+  return got(from, 'again\r');
+});
+await step('12-start-with-no-gateway', async () => {
+  await driver.execute('mobile: terminateApp', isIos ? {bundleId: appId} : {appId});
+  process.kill(Number(readFileSync(`${work}/gateway.pid`, 'utf8')));
+  await driver.execute('mobile: activateApp', isIos ? {bundleId: appId} : {appId});
+  await see('hub not reachable', 60000);
+  await shot('12-start-said');
+  execFileSync(scratch, ['gateway', work]);
+  await see('Inbox', 60000);
+  return 'said hub not reachable, then loaded by itself';
+});
+
+await driver.deleteSession();
+console.log(JSON.stringify(results, null, 2));
+process.exitCode = results.every(r => r.ok) ? 0 : 1;

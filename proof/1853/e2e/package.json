@@ -1,0 +1,6 @@
+{
+  "name": "af-proof-e2e",
+  "private": true,
+  "type": "module",
+  "dependencies": { "webdriverio": "10.2.0" }
+}
