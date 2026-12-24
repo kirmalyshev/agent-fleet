@@ -1,7 +1,8 @@
 # agent-fleet guide
 
-New here? Read [your first day](FIRST-DAY.md): when you need the fleet, what to say to it and
-where you decide.
+New here? [Start with the fleet](START.md): one text to paste into your agent program, and it sets
+everything up. [Your first day](FIRST-DAY.md): when you need the fleet, what to say to it and where
+you decide.
 
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
 Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
@@ -86,16 +87,8 @@ protocol can still change without notice.
 
 ## Install
 
-Build from a clone and install the binary. `self-update` later pulls `main` in this same clone
-and rebuilds, so keep the clone on `main`.
-
-```sh
-git clone https://github.com/kirmalyshev/agent-fleet
-cd agent-fleet
-cargo install --locked --path .        # puts agent-fleet in ~/.cargo/bin
-agent-fleet --version                  # the crate version and the commit it was built from
-agent-fleet init
-```
+The commands are in [Start with the fleet, step 2](START.md#step-2-install). `self-update` later
+pulls `main` in the same clone and rebuilds, so keep the clone on `main`.
 
 `agent-fleet init` writes this machine's `fleet.toml`, `brief.md` and `coordinator.md` into the user config dir
 (`~/.config/agent-fleet` on Linux, `instances/<name>` under it for an instance other than
@@ -113,8 +106,8 @@ is not a working default, and whether Orca detects it is untested. Cursor's CLI,
 `cursor-agent`, gets a `cursor` profile in the same way ([Cursor agents](#cursor-agents)). It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
-into each other's panes. Edit the two files, then start the hub and the host as in the quick
-start below.
+into each other's panes. Edit the two files, then start the hub and the host
+([step 3](START.md#step-3-start-the-hub-and-the-host)).
 
 Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
 `coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
@@ -140,20 +133,14 @@ rotate it. Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a 
 
 ## Quick start
 
-On one machine, with herdr running:
+[Start with the fleet](START.md#steps-for-the-agent) has every step from nothing to an open board
+with a coordinator. Inside a herdr pane, herdr's variables name the socket and the session (in
+herdr's default session it sets no `HERDR_SESSION`, which reads as `default`), so there
+`agent-fleet host` needs no flags. Elsewhere, take the name and the socket from
+`herdr session list`:
 
 ```sh
-agent-fleet hub &                      # first start writes a token file and the hub's URL
-herdr session list                     # the name and socket of your herdr session
-agent-fleet host --herdr-socket <socket> --session <name> &
-```
-
-Inside a herdr pane, `HERDR_SOCKET_PATH` and `HERDR_SESSION` are set, so there `agent-fleet host`
-needs no flags. Open the web board, where you answer agents' questions and talk to the
-coordinator (the TUI, `agent-fleet tui`, is the terminal view of the same fleet):
-
-```sh
-agent-fleet ui                         # signs you in; `agent-fleet ui --url` prints the address
+agent-fleet host --herdr-socket <socket> --session <name>
 ```
 
 Now start an agent in a herdr pane (for example `claude`). The host reports it:
@@ -1049,47 +1036,6 @@ every address in the list, so list only addresses of your own hub.
 
 From another machine the commands fetch the fleet's state compressed, through a tunnel too. On the
 hub's own machine they fetch it plain, which is faster there.
-
-### Pay with an API key
-
-A profile can run its program on a provider's API key in place of your subscription. An API key
-is not an agent: the profile names the program (`claude` or `codex`), the provider's address and
-model, and the file that holds the key. `docs/fleet.example.toml` has ready OpenRouter profiles
-for both programs, commented out.
-
-1. At [OpenRouter](https://openrouter.ai), make a key for the fleet alone and give it a spending
-   cap.
-2. On each host that runs such an agent, put the key in a file only you can read, without it
-   passing through your shell's history:
-
-   ```sh
-   mkdir -p ~/.config/agent-fleet
-   (umask 077; cat > ~/.config/agent-fleet/openrouter.key)   # paste, Enter, ctrl-d
-   ```
-
-3. Upgrade every host and CLI, then uncomment a profile in `fleet.toml`.
-4. For the claude profile, run it once by hand in a checkout of each repository, to get through
-   claude's first-run screens and to trust the folder:
-
-   ```sh
-   CLAUDE_CONFIG_DIR=~/.claude-openrouter ANTHROPIC_BASE_URL=https://openrouter.ai/api \
-     ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$(cat ~/.config/agent-fleet/openrouter.key)" claude
-   ```
-
-5. `agent-fleet spawn <issue> --profile openrouter`.
-
-`env_file` is read by the pane's shell, so the key is not in `fleet.toml`, on the screen, in the
-shell's history, in an event or in a process's arguments. It does not protect the key from the
-agent: see [Security](#security). A pane herdr restores after a restart of herdr is a fresh shell
-without the profile's variables, and a T3 Code agent has no shell, so a spawn with `env_file` is
-refused there.
-
-OpenRouter guarantees Claude Code only with Anthropic's own models. Codex says at its start that
-it has no metadata for an OpenRouter model name; it runs with defaults.
-
-The fleet does not yet read what a key may still spend. A claude profile with its own
-`CLAUDE_CONFIG_DIR` has its own quota account; the codex one is counted with your other codex
-profiles, so a usage limit of one holds back the other.
 
 ### Pay with an API key
 

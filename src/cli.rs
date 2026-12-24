@@ -86,8 +86,9 @@ pub(crate) enum Cmd {
         /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"` or `"tmux"`.
         #[arg(long, env = "HERDR_SOCKET_PATH")]
         herdr_socket: Option<PathBuf>,
+        /// The session's name. In a herdr pane it may be left out.
         #[arg(long, env = "HERDR_SESSION")]
-        session: String,
+        session: Option<String>,
         /// A repository whose worktrees to watch even when no agent works in it, as
         /// `<owner/repo>=<checkout>` also the checkout a `spawn.requested` runs against.
         /// Repeatable. Adds to the repos connected with `agent-fleet repo add` (re-read at each
@@ -1146,6 +1147,122 @@ pub(crate) enum DepCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const START: &str = include_str!("../docs/START.md");
+
+    /// The cells of START.md's table of programs, a row each, without the head.
+    fn program_rows() -> Vec<Vec<&'static str>> {
+        START
+            .lines()
+            .skip_while(|l| !l.starts_with("| Program |"))
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .map(|l| l.trim_matches('|').split('|').map(str::trim).collect())
+            .collect()
+    }
+
+    /// The program's name in `fleet.toml`, which the first cell gives in brackets.
+    fn kind_of(row: &[&'static str]) -> Option<&'static str> {
+        Some(row[0].split_once("(`")?.1.trim_end_matches("`)"))
+    }
+
+    #[test]
+    fn the_start_page_names_the_programs_the_code_knows() {
+        let rows = program_rows();
+        let mut kinds: Vec<&str> = rows.iter().filter_map(|r| kind_of(r)).collect();
+        let mut known = setup::KINDS.to_vec();
+        kinds.sort();
+        known.sort();
+        assert_eq!(
+            kinds, known,
+            "docs/START.md's table and setup::KINDS differ"
+        );
+        let d = tempfile::tempdir().unwrap();
+        for row in &rows {
+            assert_eq!(row.len(), 6, "{row:?}");
+            let (worker, coordinator) = (row[2], row[3]);
+            let Some(kind) = kind_of(row) else {
+                assert!(
+                    !worker.starts_with("yes") && !coordinator.starts_with("yes"),
+                    "{row:?}"
+                );
+                continue;
+            };
+            // Cursor's row is open until it is decided which of its two programs the fleet takes.
+            if kind == "cursor" {
+                continue;
+            }
+            assert!(worker.starts_with("yes"), "{row:?}");
+            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None).is_ok();
+            assert_eq!(coordinator.starts_with("yes"), runs, "{row:?}");
+        }
+    }
+
+    /// Every `agent-fleet ...` on the start page, with a word for each `<placeholder>`.
+    fn commands_on_the_start_page() -> Vec<Vec<String>> {
+        let mut found = Vec::new();
+        let mut in_code = false;
+        for line in START.lines() {
+            if line.starts_with("```") {
+                in_code = !in_code;
+                continue;
+            }
+            let spans: Vec<&str> = if !in_code {
+                line.split('`').skip(1).step_by(2).collect()
+            } else if line.starts_with("agent-fleet ") {
+                vec![line]
+            } else {
+                line.split('"').skip(1).step_by(2).collect()
+            };
+            for span in spans.iter().filter(|s| s.starts_with("agent-fleet ")) {
+                let mut words = Vec::new();
+                for (i, part) in span.split('"').enumerate() {
+                    if i % 2 == 1 {
+                        words.push(part.to_string());
+                        continue;
+                    }
+                    // `<a b>` becomes `1`, which is a name and a number.
+                    let mut plain = String::new();
+                    let mut depth = 0;
+                    for c in part.chars() {
+                        match c {
+                            '<' => {
+                                depth += 1;
+                                plain.push('1');
+                            }
+                            '>' => depth -= 1,
+                            _ if depth == 0 => plain.push(c),
+                            _ => {}
+                        }
+                    }
+                    words.extend(plain.split_whitespace().map(str::to_string));
+                }
+                found.push(words);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn each_command_on_the_start_page_exists() {
+        use clap::error::ErrorKind;
+        let commands = commands_on_the_start_page();
+        assert!(commands.len() > 15, "{commands:?}");
+        for words in commands {
+            let Err(e) = <Cli as CommandFactory>::command().try_get_matches_from(&words) else {
+                continue;
+            };
+            // The page may name a command without its arguments.
+            let named_only = matches!(
+                e.kind(),
+                ErrorKind::MissingRequiredArgument
+                    | ErrorKind::MissingSubcommand
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    | ErrorKind::DisplayVersion
+            );
+            assert!(named_only, "{words:?}: {e}");
+        }
+    }
 
     #[test]
     fn a_repo_arg_with_an_equals_inside_a_path_stays_a_path() {

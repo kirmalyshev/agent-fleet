@@ -105,8 +105,7 @@ async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(S
     let (Some(pane), Some(sock)) = (var("HERDR_PANE_ID"), var("HERDR_SOCKET_PATH")) else {
         return None;
     };
-    // herdr leaves HERDR_SESSION unset in its default session (#146).
-    let session = var("HERDR_SESSION").unwrap_or_else(|| "default".into());
+    let session = crate::mux::session_here(&var)?;
     let got = herdr_call(
         &crate::mux::Mux::herdr(&sock),
         "agent.get",
