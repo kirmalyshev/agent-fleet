@@ -12,10 +12,10 @@ use chrono::Utc;
 
 use crate::client::Client;
 use crate::cmdline::COMMIT;
+use crate::cmdline::tail;
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
-use crate::spawn::tail;
 use crate::state::State;
 
 /// The checkout this binary was built from: `cargo install --path <clone>` compiles it in place.

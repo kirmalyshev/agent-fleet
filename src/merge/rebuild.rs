@@ -203,7 +203,7 @@ async fn build_in(
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        say(crate::spawn::tail(said.trim()));
+        say(crate::cmdline::tail(said.trim()));
         return Err(format!("the build failed ({})", out.status));
     }
     if let Some(p) = had.iter().find(|p| !tree.join(p).is_file()) {

@@ -507,7 +507,7 @@ pub fn serve(
             if let Err(e) = teller.await {
                 eprintln!("agent-fleet host: {}: telling its wait: {e}", work());
             }
-            let text = crate::spawn::tail(&text.join("\n"));
+            let text = crate::cmdline::tail(&text.join("\n"));
             eprintln!("agent-fleet host: merge of {}#{}: {text}", r.repo, r.pr);
             answer(&host, &id, ok, text).await;
             drop(busy);

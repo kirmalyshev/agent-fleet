@@ -1031,7 +1031,7 @@ pub async fn run_hook(
         let why = format!(
             "{what} refused {wt} ({}): {}",
             out.status,
-            crate::spawn::tail(if err.is_empty() { &o } else { &err })
+            crate::cmdline::tail(if err.is_empty() { &o } else { &err })
         );
         return Err(match script {
             Some(_) => Keep::hook_said(why),
@@ -3272,7 +3272,7 @@ fn blocked(
     why: &str,
 ) -> crate::event::MsgSent {
     crate::event::MsgSent {
-        to: crate::spawn::lead_now(state, sp),
+        to: crate::state::lead_now(state, sp),
         kind: "BLOCKED".into(),
         reference: issue.map_or_else(|| repo.to_string(), |n| format!("{repo}#{n}")),
         text: why.to_string(),

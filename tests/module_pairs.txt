@@ -22,7 +22,6 @@ orphanpr watch
 presence state
 proof scan
 queued state
-retire spawn
 retire sweep
 retire worktree
 rotate stuck

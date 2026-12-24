@@ -729,7 +729,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 host.actor(),
                 &project,
                 crate::event::Known::MsgSent(crate::event::MsgSent {
-                    to: crate::spawn::lead_now(state, sp),
+                    to: crate::state::lead_now(state, sp),
                     kind: "INFO".into(),
                     reference: req.request.agent.clone(),
                     text: done.text.clone(),

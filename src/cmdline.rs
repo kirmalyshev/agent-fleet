@@ -1,5 +1,5 @@
-//! Command lines: one word quoted for a shell, a line cut for a notice, and the path of this
-//! program to start it again. Uses no other module, so every module may use it.
+//! Command lines: one word quoted for a shell, a line or an output cut for a notice, the path
+//! of this program to start it again and the commit it was built from. Uses no other module, so every module may use it.
 
 use std::path::PathBuf;
 
@@ -32,6 +32,20 @@ pub(crate) fn not_deleted(exe: PathBuf) -> PathBuf {
     exe.to_str()
         .and_then(|s| s.strip_suffix(" (deleted)"))
         .map_or(exe.clone(), PathBuf::from)
+}
+
+/// The last 4 KiB of `s`, on a char boundary: herdr or script spew stays a one-line finding.
+pub(crate) fn tail(s: &str) -> String {
+    tail_bytes(s, 4096)
+}
+
+/// The last `n` bytes of `s`, on a char boundary.
+pub(crate) fn tail_bytes(s: &str, n: usize) -> String {
+    let mut i = s.len().saturating_sub(n);
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    s[i..].to_string()
 }
 
 /// The commit this binary was built from (`build.rs`); `None` outside a git checkout.

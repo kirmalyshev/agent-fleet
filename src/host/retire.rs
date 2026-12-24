@@ -736,7 +736,7 @@ impl Host {
         let b = Known::BlockerRaised(BlockerRaised {
             what: format!(
                 "retire of {wt} not done: {}",
-                crate::spawn::tail(&format!("{e:#}"))
+                crate::cmdline::tail(&format!("{e:#}"))
             ),
             owner: Some(agent.to_string()),
             unblocks_when: Some("the worktree is retired by hand".into()),
@@ -1615,7 +1615,7 @@ impl Host {
                     .iter()
                     .find_map(|o| {
                         crate::state::find_spawn(&state, o)
-                            .map(|sp| crate::spawn::lead_now(&state, sp))
+                            .map(|sp| crate::state::lead_now(&state, sp))
                     })
                     .unwrap_or_else(|| crate::event::COORDINATOR.into());
                 let why = format!("{}{}", att.holders.join(", "), crate::sweep::Phrase::UpInIt);
@@ -1726,7 +1726,7 @@ impl Host {
                 .os
                 .iter()
                 .find_map(|o| {
-                    crate::state::find_spawn(&state, o).map(|sp| crate::spawn::lead_now(&state, sp))
+                    crate::state::find_spawn(&state, o).map(|sp| crate::state::lead_now(&state, sp))
                 })
                 .unwrap_or_else(|| crate::event::COORDINATOR.into());
             let rep = reps.entry(lead).or_default();

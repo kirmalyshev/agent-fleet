@@ -1018,7 +1018,7 @@ impl Host {
     /// are in `text`, so the lead can act on the message alone.
     async fn tell_lead(&self, agent: &str, repo: &str, issue: Option<u64>, text: &str) {
         let lead = self.view().ok().and_then(|v| {
-            crate::state::find_spawn(&v.state, agent).map(|sp| crate::spawn::lead_now(&v.state, sp))
+            crate::state::find_spawn(&v.state, agent).map(|sp| crate::state::lead_now(&v.state, sp))
         });
         let reference = match issue {
             Some(n) => format!("{repo}#{n}"),

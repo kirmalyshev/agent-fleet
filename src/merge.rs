@@ -1539,7 +1539,7 @@ async fn run_gate(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let said = crate::spawn::tail(said.trim());
+    let said = crate::cmdline::tail(said.trim());
     // The gate's own last `MERGE GATE:` line names the failing step. `said` goes to the
     // terminal only; the bail is what reaches `merge.result`, and the implementer's CHANGES (#454).
     let step = said
