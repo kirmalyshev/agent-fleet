@@ -678,6 +678,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
 | `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept`, `high` (counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day`, and `cuts` (the same bytes by day, host, repository and whether a sweep wrote them, with cleanups, the largest one and `kinds` as `disk.freed` records name them; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new |
+| `GET` | `/kept` | `State.sweep_kept`: the newest records of what disk sweeps kept (`at`, `host`, `path`, `reason`, `bytes`?), oldest first; the board's Worktrees tab reads it |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
 
 **The work of a board task.** The `TASK`'s event id names it. A `msg.sent` of kind `GO` whose

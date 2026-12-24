@@ -8,6 +8,9 @@ import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
+import type {Kept} from '../kept.ts';
+import {useAsked} from '../useAsked.ts';
+import {KeptList} from './Kept.tsx';
 import {worktreeRows, type Group, type Row} from '../worktrees.ts';
 import {Flags, Hint, Members, Path, TaskList} from './marks.tsx';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
@@ -86,11 +89,13 @@ function Repo({repo, shown, quiet}: Group) {
   );
 }
 
-export function WorktreesTab({title, board, filter, onFilter}: TabProps) {
+export function WorktreesTab({title, board, filter, onFilter, token}: TabProps) {
+  const kept = useAsked<Kept[]>('/kept', token, 60_000);
   const groups = worktreeRows(board as Fleet, filter);
   return (
     <Page title={title} summary="Every git worktree the hosts report: unsaved work, what runs in it, what needs a look." filter={filter} onFilter={onFilter}>
       <VStack gap={6}>
+        {kept && <KeptList kept={kept} fleet={board as Fleet} filter={filter} />}
         {groups.length ? (
           groups.map(group => <Repo key={group.repo} {...group} />)
         ) : filter.trim() ? (

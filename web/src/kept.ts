@@ -1,0 +1,118 @@
+// What the disk sweeps kept (#1716), as `GET /kept` answers it, sorted into three lists: only the
+// operator can decide, the fleet removes it by itself later, and the fleet does not touch it.
+import type {Fleet} from './fleet.ts';
+
+export type Kept = {at: string; host: string; path: string; reason: string; bytes?: number | null};
+
+export type Where = 'yours' | 'later' | 'left';
+export type Item = {
+  key: string; host: string; path: string;
+  /** Absent where the sweep did not measure it. */
+  bytes?: number;
+  /** When the state first and last held a record of this path. */
+  since: string; at: string;
+  where: Where;
+  why: string;
+  /** What it waits for, or why nothing says it goes. */
+  waits: string;
+  /** For `yours`: the command to look, and the tree it may be decided for. */
+  look?: string;
+  canDecide?: boolean;
+};
+export type Reason = {why: string; waits: string; items: Item[]; bytes: number; unknown: number};
+
+/** A kept item is written again every day it is still kept; an older record is of one that went. */
+const FRESH_MS = 48 * 3_600_000;
+/** The hub holds this many records (`SWEEP_KEPT_CAP`): at it, the oldest have fallen off. */
+export const HELD = 500;
+
+const LOG = 'log --oneline --branches --not --remotes';
+type Rule = [RegExp, Where, string, string, string?];
+/**
+ * The reason codes of `sweep::kept_code`, first match wins. `later` is only what the sweep removes
+ * once the named thing ends or time passes; whatever hangs on a further proof is `left`.
+ */
+const RULES: Rule[] = [
+  // GitHub could not be asked: not yet anyone's to decide, the next sweep asks again.
+  [/pr_lookup_failed|prs_are_unreadable/, 'left', 'GitHub could not be asked about its commits', 'The next sweep asks again'],
+  [/^skipped_timed_out/, 'left', 'The check took too long', 'The next sweep tries again'],
+  [/^remove_failed/, 'left', 'Removing it failed', 'The next sweep tries again; nothing says it will work'],
+  [/unreadable_(?!.*prs)/, 'left', 'Something in it cannot be read', 'It stays until someone can read it'],
+  [/^git_/, 'left', 'A git command failed in it', 'It stays while git fails there'],
+  [/leaked_pids/, 'left', 'A process left behind still holds it', 'The host log says why it was not stopped'],
+  [/nothing_marks_it/, 'left', 'Nothing marks it as an agent’s work', 'The sweep removes only what it can tie to an agent'],
+  [/person_keeps/, 'left', 'A person keeps it: it holds a “keep”', 'Until the “keep” is removed'],
+  [/^written_in_the_last/, 'left', 'Written in the last 4 days', 'After 4 quiet days it goes only if something marks it as an agent’s work'],
+  // An agent is up: its work is its own, not yet anyone's to decide.
+  [/^agent_|is_up_in|live_agent_uses/, 'later', 'An agent is up in it', 'Goes after the agent ends, if nothing in it is unique'],
+  [/agent_is_up_or_unproven/, 'later', 'Its agent is up, or not proven gone', 'Goes after the agent is proven gone, if nothing in it is unique'],
+  [/files_git_cannot_judge/, 'later', 'Files git cannot judge, written in the last 24 h', 'Goes after 24 h without a write'],
+  [/^down_only/, 'later', 'Its agent has not been down long enough', 'Goes once it stays down, if nothing in it is unique'],
+  [/^idle_too_short/, 'later', 'Not idle long enough', 'Goes after the idle time, if nothing uses it first'],
+  [/session_is_live/, 'later', 'A session is live in it', 'Goes after the session ends, if nothing in it is unique'],
+  [/retire_still_owns/, 'later', 'A retire is working on it', 'Goes with the retire'],
+  [/^in_use|cache_in_use|is_no_idle_shell/, 'later', 'A process is using it', 'Goes after the process ends, if nothing else holds it'],
+  [/^dirty$|uncommitted_change|with_uncommitted/, 'yours', 'Files are not committed', '', 'status --short'],
+  [/has_ignored_files/, 'yours', 'It holds ignored files that are not build output', '', 'status --short --ignored'],
+  [/stash/, 'yours', 'It has a stash', '', 'stash list'],
+  [/reflog/, 'yours', 'Commits that only its reflog holds', '', 'reflog'],
+  [/unpushed|on_no_remote|on_no_branch/, 'yours', 'Commits are on no remote', '', LOG],
+  [/rebase_or_bisect/, 'yours', 'A rebase or bisect stopped halfway', '', 'status'],
+  [/patch_cannot_carry/, 'yours', 'Work a patch cannot carry', '', 'status --short'],
+  [/^unproven/, 'left', 'The sweep could not prove it is safe to remove', 'It stays until the proof can be read'],
+];
+
+const quoted = (path: string) => `'${path.replaceAll("'", `'\\''`)}'`;
+
+function ruled(code: string): {where: Where; why: string; waits: string; look?: string} {
+  const found = RULES.find(([pattern]) => pattern.test(code));
+  if (!found) return {where: 'left', why: code.replaceAll('_', ' '), waits: 'Nothing says it goes by itself'};
+  const [, where, why, waits, look] = found;
+  return {where, why, waits, look};
+}
+
+/** One item a host and path, by its newest record, while that is fresh. Largest first. */
+export function keptItems(kept: Kept[], fleet: Fleet, now = Date.now()): Item[] {
+  const up = new Set(Object.entries(fleet.worktree_of ?? {}).filter(([agent]) => agent in fleet.state.agents).map(([, tree]) => tree));
+  const latest = new Map<string, {last: Kept; since: string}>();
+  for (const record of kept) {
+    const key = `${record.host}:${record.path}`;
+    const seen = latest.get(key);
+    latest.set(key, {
+      last: !seen || Date.parse(record.at) >= Date.parse(seen.last.at) ? record : seen.last,
+      since: !seen || Date.parse(record.at) < Date.parse(seen.since) ? record.at : seen.since,
+    });
+  }
+  return [...latest]
+    .filter(([, {last}]) => now - Date.parse(last.at) < FRESH_MS)
+    .map(([key, {last, since}]) => {
+      let {where, why, waits, look} = ruled(last.reason);
+      if (where === 'yours' && up.has(key)) ({where, why, waits, look} = {...ruled('is_up_in')});
+      return {
+        key, host: last.host, path: last.path, bytes: last.bytes || undefined, since, at: last.at, where, why, waits,
+        look: look && `git -C ${quoted(last.path)} ${look}`,
+        // `retire --decide` answers for uncommitted files in a tree; for commits there is none.
+        canDecide: where === 'yours' && look === 'status --short' && key in fleet.state.worktrees,
+      };
+    })
+    .sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0) || a.key.localeCompare(b.key));
+}
+
+/** What `items` come to: the known sizes, and how many have none. */
+export const total = (items: Item[]) => ({
+  bytes: items.reduce((n, i) => n + (i.bytes ?? 0), 0),
+  unknown: items.filter(i => i.bytes === undefined).length,
+});
+
+/** One line a reason, the largest first. */
+export function byReason(items: Item[]): Reason[] {
+  const all = new Map<string, Reason>();
+  for (const item of items) {
+    const reason = all.get(item.why) ?? {why: item.why, waits: item.waits, items: [], bytes: 0, unknown: 0};
+    reason.items.push(item);
+    reason.bytes += item.bytes ?? 0;
+    reason.unknown += item.bytes === undefined ? 1 : 0;
+    all.set(item.why, reason);
+  }
+  return [...all.values()].sort((a, b) => b.bytes - a.bytes || b.items.length - a.items.length);
+}

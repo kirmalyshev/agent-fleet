@@ -2225,6 +2225,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
         .route("/disk", get(get_disk))
+        .route("/kept", get(get_kept))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
@@ -3121,6 +3122,13 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+/// `GET /kept`: what disk sweeps kept (#1716), as the state holds it. A route of its own, so
+/// `/board` does not carry it to every tab.
+async fn get_kept(AxState(hub): AxState<Shared>) -> Response {
+    let kept = hub.lock().unwrap().state.sweep_kept.clone();
+    Json(kept).into_response()
 }
 
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
@@ -5118,6 +5126,40 @@ mod tests {
         let got = disk().await;
         assert_eq!((got.total, got.cleanups), (4_000_000_000, 2));
         assert_eq!(disk().await.total, 4_000_000_000);
+    }
+
+    /// #1716: `/kept` answers what the state holds of sweeps' kept items.
+    #[tokio::test]
+    async fn kept_is_what_the_state_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let mut hub = Hub::new(store).unwrap();
+        hub.state.apply(
+            &serde_json::from_value(json!({
+                "id": "01J00000000000000000000001", "v": 1, "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+                "type": "sweep.kept",
+                "data": {"host": "h", "path": "/w/a", "reason": "dirty", "bytes": 7}
+            }))
+            .unwrap(),
+        );
+        let app = router(hub, "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let kept: Value = reqwest::Client::new()
+            .get(format!("{base}/kept"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            (kept[0]["path"].as_str(), kept[0]["bytes"].as_u64()),
+            (Some("/w/a"), Some(7))
+        );
     }
 
     /// #774: `/board` carries the first paint; a write must still show on the very next read.
