@@ -1,5 +1,6 @@
 mod adopt;
 mod agent_id;
+mod asklog;
 mod bench;
 mod broadcast;
 mod cache;
@@ -29,6 +30,7 @@ mod idle;
 mod idle_state;
 mod job;
 mod kill;
+mod lock;
 mod merge;
 mod mux;
 mod orphanpr;

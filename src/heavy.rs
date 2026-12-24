@@ -182,7 +182,7 @@ pub(crate) fn take(
     register: &mut dyn FnMut() -> Result<u32>,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<Option<u32>> {
-    let _lock = lock(&flock_path(root))?;
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
     // The clock is read under the lock, not before it: a pass that queued on the flock must
     // not have its wait counted into the spacing check and the ticket it writes.
     let now = clock();
@@ -261,7 +261,7 @@ pub fn inside(root: &Path, token: &str) -> Result<bool> {
     if token.is_empty() {
         return Ok(false);
     }
-    let _lock = lock(&flock_path(root))?;
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
     prune(root);
     Ok(entries(&dir(root).join("running"))
         .iter()
@@ -271,7 +271,7 @@ pub fn inside(root: &Path, token: &str) -> Result<bool> {
 /// Drop a running mark early — a `--detach` job that could not be recorded is stopped, and
 /// its seat goes with it.
 pub fn release(root: &Path, pid: u32) -> Result<()> {
-    let _lock = lock(&flock_path(root))?;
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
     prune(root);
     let _ = std::fs::remove_file(dir(root).join("running").join(pid.to_string()));
     reseat(root)
@@ -525,20 +525,6 @@ fn put(p: &Path, v: Option<&str>) -> Result<()> {
             Err(e) => Err(e).with_context(|| format!("remove {}", p.display())),
         },
     }
-}
-
-/// The queue's mutex: one flock every waiter takes before it reads or writes the directory.
-fn lock(path: &Path) -> Result<crate::client::Held> {
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive)
-        .with_context(|| format!("flock {}", path.display()))?;
-    Ok(crate::client::Held(f))
 }
 
 #[cfg(test)]

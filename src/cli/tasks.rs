@@ -834,6 +834,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         cmd: sub,
         task,
         question,
+        rule,
+        why,
         options,
         recommendation,
         context,
@@ -848,13 +850,37 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     };
     match sub {
         Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state_to_show().await?, now)),
-        Some(AskCmd::Withdraw { ask, reason }) => {
+        Some(AskCmd::Log {
+            since,
+            json,
+            guesses,
+        }) => {
+            let guesses: Vec<asklog::Guess> = match guesses {
+                Some(f) => serde_json::from_slice(
+                    &std::fs::read(f).with_context(|| format!("read {}", f.display()))?,
+                )
+                .with_context(|| format!("{}: not a list of guesses", f.display()))?,
+                None => Vec::new(),
+            };
+            let events = ctx.client()?.events_of(&asklog::TYPES, None).await?;
+            let since = since.map(|s| now - chrono::Duration::seconds(s));
+            let record = asklog::record(&events, &guesses, since);
+            match json {
+                true => println!("{}", serde_json::to_string_pretty(&record)?),
+                false => print!("{}", asklog::text(&record)),
+            }
+        }
+        Some(AskCmd::Withdraw {
+            ask,
+            reason,
+            answer,
+        }) => {
             let id = ctx.ask_id(ask).await?;
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
-                    answer: None,
+                    answer: answer.clone(),
                     reason: reason.clone(),
                 }),
             );
@@ -863,6 +889,15 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         None => {
             let (Some(task), Some(question)) = (task, question) else {
                 bail!("raise an ask: agent-fleet ask <task> <question>");
+            };
+            let given = |s: &Option<String>| {
+                s.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            };
+            let (Some(rule), Some(why)) = (given(rule), given(why)) else {
+                bail!("{}", without_rule(std::env::args().skip(1)));
             };
             let length = question.chars().count();
             if length > hub::MAX_ASK_QUESTION {
@@ -920,8 +955,8 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
-                rule: None,
-                why: None,
+                rule: Some(rule),
+                why: Some(why),
                 lead,
                 reference,
                 question: question.clone(),
@@ -960,6 +995,82 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The rules by which a question is the operator's, as `ask` names them when it gets none. A
+/// suggestion: any name is taken.
+const RULE_NAMES: [&str; 10] = [
+    "my lead cannot decide this",
+    "merge approval",
+    "deploy or shared environment",
+    "money",
+    "deleting or irreversible",
+    "sending or publishing outside",
+    "access or login",
+    "personal or customer data",
+    "product choice",
+    "fleet settings or guards",
+];
+
+/// The arguments of an `ask` with both flags: what was given of `--rule` and `--why` stays, an
+/// empty one goes, and a missing one comes with its placeholder, so the parser takes the line.
+fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut args = args.peekable();
+    let mut out = Vec::new();
+    let (mut rule, mut why) = (false, false);
+    while let Some(a) = args.next() {
+        let (flag, joined) = match a.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (a.as_str(), None),
+        };
+        let given = match flag {
+            "--rule" => &mut rule,
+            "--why" => &mut why,
+            _ => {
+                out.push(a);
+                continue;
+            }
+        };
+        let value = match joined {
+            Some(v) => Some(v.to_string()),
+            None => args.next_if(|v| !v.starts_with("--")),
+        };
+        if value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+            *given = true;
+            out.push(flag.to_string());
+            out.extend(value);
+        }
+    }
+    for (given, flag, placeholder) in [(rule, "--rule", "<rule>"), (why, "--why", "<one sentence>")]
+    {
+        if !given {
+            out.extend([flag.to_string(), placeholder.to_string()]);
+        }
+    }
+    out
+}
+
+/// What `ask` says when `--rule` or `--why` is missing (#1741): it raised nothing, and this is
+/// the command to run again. About the form only: no reason given is judged.
+fn without_rule(args: impl Iterator<Item = String>) -> String {
+    let plain = |a: &str| {
+        !a.is_empty()
+            && a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=#@,".contains(c))
+    };
+    let mut again = String::from("agent-fleet");
+    for a in with_both(args) {
+        again.push(' ');
+        if plain(&a) {
+            again.push_str(&a);
+        } else {
+            again.push_str(&crate::cmdline::sh_quote(&a));
+        }
+    }
+    format!(
+        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own.",
+        RULE_NAMES.join(", ")
+    )
 }
 
 /// `--context` with a command line for each `--run` under it (#1641). Every command line, one
@@ -1063,6 +1174,35 @@ fn wall_of_text(context: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1741: the command to run again is one the parser takes, whatever was given of the two
+    /// flags.
+    #[test]
+    fn the_command_to_run_again_parses_with_each_flag_once() {
+        let base = ["ask", "task:p/1", "q", "--option", "a"];
+        for given in [
+            &[][..],
+            &["--rule", "money"],
+            &["--why", "w"],
+            &["--rule", "", "--why", "w"],
+            &["--rule= ", "--why=w"],
+            &["--rule", "--why", "w"],
+        ] {
+            let args = base.iter().chain(given).map(|a| a.to_string());
+            let again = with_both(args);
+            let line = std::iter::once("agent-fleet".to_string()).chain(again.clone());
+            let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{again:?}: {e}"));
+            let Cmd::Ask {
+                rule, why, options, ..
+            } = cli.cmd
+            else {
+                panic!("{again:?}");
+            };
+            assert!(rule.is_some_and(|r| !r.trim().is_empty()), "{again:?}");
+            assert!(why.is_some_and(|w| !w.trim().is_empty()), "{again:?}");
+            assert_eq!(options, ["a"]);
+        }
+    }
 
     /// #1498: a long line and two links on one line are refused; a list, and a long address
     /// inside a short line, are not.
@@ -1204,6 +1344,7 @@ mod tests {
             let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
             args.push(token.to_str().unwrap());
             args.extend(["--as", me, "--project", "r", "ask", "task:r/7", "q"]);
+            args.extend(["--rule", "money", "--why", "It costs money."]);
             args.extend(extra);
             Ctx {
                 cli: Cli::try_parse_from(args).unwrap(),

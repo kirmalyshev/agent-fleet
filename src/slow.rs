@@ -303,7 +303,7 @@ fn waiting(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> Option<(
     if let Some(b) = s
         .blockers
         .values()
-        .find(|b| b.by == owner && this(&b.task) && !crate::doctor::answered(s, owner, b))
+        .find(|b| b.by == owner && this(&b.task) && !s.blocker_answered(owner, b))
     {
         // An unowned blocker with a pid or an `unblocks_when` lifts itself — the host resolves
         // it once the process exits or the condition holds — so only one with neither waits on
@@ -934,9 +934,11 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
     if let Some(root) = s.coordinator()
         && let Some(a) = s.agents.get(root)
         && a.state != crate::event::AgentState::Working
-        && s.tasks.values().any(|t| !t.state().is_terminal())
-        // A root that delegated waits by design: hold only when no open task is moving.
-        && s.tasks.values().filter(|t| !t.state().is_terminal()).all(|t| {
+        // Only what it can act on now (#1779).
+        && let open = s.coordinator_work()
+        && !open.is_empty()
+        // A root that delegated waits by design: hold only when none of those is moving.
+        && open.iter().all(|(_, t)| {
             t.owner_or_finisher()
                 .and_then(|o| s.agents.get(o))
                 .is_none_or(|o| o.state != crate::event::AgentState::Working)
@@ -949,11 +951,9 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                 agent: root,
                 // The stall began when the last of them stopped, so a long-idle root does not
                 // ask the moment an owner stops.
-                since: s
-                    .tasks
-                    .values()
-                    .filter(|t| !t.state().is_terminal())
-                    .filter_map(|t| s.agents.get(t.owner_or_finisher()?))
+                since: open
+                    .iter()
+                    .filter_map(|(_, t)| s.agents.get(t.owner_or_finisher()?))
                     .map(|o| o.since)
                     .fold(a.since, |m, x| m.max(x)),
                 repo: None,
@@ -999,7 +999,8 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             "root-idle" => (
                 "the coordinator is idle with tasks open".to_string(),
                 format!(
-                    "on {host}, tell the coordinator to continue, or close the tasks that are done"
+                    "on {host}, tell the coordinator to continue, or close the tasks that are done: {}",
+                    crate::state::named_tasks(&s.coordinator_work())
                 ),
             ),
             "login" => (
@@ -1155,8 +1156,11 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
             crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
             crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
         });
+        // Tasks already put before the operator, or fewer of them, are no news (#1779).
+        let carded =
+            key.starts_with("root-idle@") && s.coordinator_work_ids().is_subset(&s.carded_for);
         let resets_soon = key.starts_with("quota:") && card.until.is_some_and(|u| u - now <= min);
-        if now - since < min || settled || resets_soon {
+        if now - since < min || settled || carded || resets_soon {
             continue;
         }
         out.push(Step::Raise {
@@ -1272,8 +1276,8 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                     passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
-                    rule: None,
-                    why: None,
+                    rule: Some("only a person can clear it".into()),
+                    why: Some("The host sees work held up that no agent can free.".into()),
                     lead: None,
                     reference: None,
                     question,
@@ -3004,6 +3008,8 @@ mod tests {
             )
         };
         let mut log = fixture();
+        // With the domain lead up, the worker's task would be the lead's to answer for (#1779).
+        log.push(gone_down("lead-down", LEAD));
         log.push(state("root-idle", ROOT, AgentState::Idle));
         match owner {
             Some(st) => log.push(state("owner", WORKER, st)),
@@ -3056,6 +3062,158 @@ mod tests {
     fn a_root_waiting_on_a_working_owner_raises_nothing() {
         let s = fold(&root_idle_log(Some(AgentState::Working)));
         assert!(escalations(&s, "h", at(60), &Config::default()).is_empty());
+    }
+
+    fn gone_down(id: &str, agent: &str) -> Event {
+        let body = AgentDown {
+            agent: agent.into(),
+            reason: None,
+            session: None,
+        };
+        event(id, 0, "p", Known::AgentDown(body))
+    }
+
+    /// An event `who` wrote about `task`.
+    fn by(id: &str, who: &str, task: Option<&str>, body: Known) -> Event {
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: who.into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        (e.id, e.ts) = (id.into(), at(1));
+        e.task = task.map(str::to_string);
+        e.into_event()
+    }
+
+    fn asked(id: &str, who: &str) -> Event {
+        let body = serde_json::json!({ "question": "which?", "options": [] });
+        let body = Known::AskRaised(serde_json::from_value(body).unwrap());
+        by(id, who, Some(TASK), body)
+    }
+
+    fn blocks(id: &str, who: &str, task: Option<&str>) -> Event {
+        let body = serde_json::json!({ "what": "a release" });
+        let body = Known::BlockerRaised(serde_json::from_value(body).unwrap());
+        by(id, who, task, body)
+    }
+
+    /// #1779: a task the coordinator cannot act on now raises no card; one it can does.
+    #[test]
+    fn only_the_tasks_the_coordinator_can_act_on_raise_its_card() {
+        let cfg = Config::default();
+        let own = root_idle_log(Some(AgentState::Idle));
+        assert_eq!(fold(&own).coordinator_work().len(), 1);
+        assert_eq!(escalations(&fold(&own), "h", at(30), &cfg).len(), 1);
+        let mut led = own.clone();
+        led.retain(|e| e.id != "lead-down");
+        let with = |more: Event| [own.clone(), vec![more]].concat();
+        for (why, log) in [
+            ("under a domain lead that is up", led),
+            ("the coordinator asked a person", with(asked("q1", ROOT))),
+            ("its owner asked a person", with(asked("q2", WORKER))),
+            ("an open blocker", with(blocks("b1", WORKER, Some(TASK)))),
+            ("its owner waits", with(blocks("b2", WORKER, None))),
+        ] {
+            let s = fold(&log);
+            assert!(s.coordinator_work().is_empty(), "{why}");
+            assert!(escalations(&s, "h", at(30), &cfg).is_empty(), "{why}");
+        }
+    }
+
+    /// A question to an agent is not one a person holds (#1750): the coordinator can act.
+    #[test]
+    fn a_question_to_an_agent_leaves_the_task_the_coordinators() {
+        let body = serde_json::json!({
+            "question": "which?", "options": [], "addressee": "coordinator",
+        });
+        let body = Known::AskRaised(serde_json::from_value(body).unwrap());
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        log.push(by("q", WORKER, Some(TASK), body));
+        assert_eq!(fold(&log).coordinator_work().len(), 1);
+    }
+
+    /// #1779: the card of one set of tasks is raised once; another set raises it again.
+    #[test]
+    fn the_same_set_of_tasks_is_not_carded_twice() {
+        let cfg = Config::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
+        let Step::Raise { action, .. } = &step else {
+            panic!("{step:?}")
+        };
+        assert!(
+            action.ends_with(": task:r/1"),
+            "it names the task: {action}"
+        );
+        log.push(raised("card", 30, &step));
+        let gone = serde_json::json!({ "reason": "cleared" });
+        let gone = Known::AskWithdrawn(serde_json::from_value(gone).unwrap());
+        let mut e = event("gone", 31, "p", gone);
+        e.re = Some("card".into());
+        log.push(e);
+        // Past the stall the withdraw answered for: the coordinator stopped again since.
+        let mut s = fold(&log);
+        s.agents.get_mut(ROOT).unwrap().since = at(40);
+        assert!(escalations(&s, "h", at(90), &cfg).is_empty(), "same set");
+        s.carded_for.insert("task:r/done".into());
+        assert!(
+            escalations(&s, "h", at(90), &cfg).is_empty(),
+            "a smaller set"
+        );
+        s.carded_for.clear();
+        assert_eq!(escalations(&s, "h", at(90), &cfg).len(), 1);
+    }
+
+    /// #1779: a task that was held and is free again is news, however it was held.
+    #[test]
+    fn a_task_freed_again_is_carded_again() {
+        let cfg = Config::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
+        log.push(raised("card", 30, &step));
+        let end = |id: &str, re: &str, body: Known| {
+            let mut e = by(id, WORKER, Some(TASK), body);
+            e.re = Some(re.into());
+            e
+        };
+        let lifted = serde_json::from_value(serde_json::json!({})).unwrap();
+        let gone = serde_json::from_value(serde_json::json!({ "reason": "told" })).unwrap();
+        let dep = |id: &str, kind: fn(Dep) -> Known| {
+            by(
+                id,
+                ROOT,
+                Some(TASK),
+                kind(Dep {
+                    on: "task:r/2".into(),
+                }),
+            )
+        };
+        for (why, held, freed) in [
+            (
+                "a blocker",
+                blocks("b", WORKER, Some(TASK)),
+                end("b-end", "b", Known::BlockerResolved(lifted)),
+            ),
+            (
+                "a question",
+                asked("q", WORKER),
+                end("q-end", "q", Known::AskWithdrawn(gone)),
+            ),
+            (
+                "a dependency",
+                dep("d", Known::DepAdded),
+                dep("d-end", Known::DepRemoved),
+            ),
+        ] {
+            let mut log = log.clone();
+            log.push(held);
+            assert!(fold(&log).carded_for.is_empty(), "{why}");
+            log.push(freed);
+            let s = fold(&log);
+            assert!(!s.coordinator_work().is_empty(), "{why}");
+            assert!(s.carded_for.is_empty(), "{why}: news again");
+        }
+        assert!(!fold(&log).carded_for.is_empty(), "nothing held it");
     }
 
     #[test]

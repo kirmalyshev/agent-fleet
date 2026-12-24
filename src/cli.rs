@@ -351,6 +351,13 @@ pub(crate) enum Cmd {
         task: Option<String>,
         /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
+        /// The rule by which this is the operator's decision, e.g. "merge approval"; the card
+        /// shows it and the record groups on it. Required to raise an ask.
+        #[arg(long)]
+        rule: Option<String>,
+        /// One sentence: why the rule applies here. Required to raise an ask.
+        #[arg(long)]
+        why: Option<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
         /// question. "label — one-line detail" puts the detail under the label on the card,
@@ -992,6 +999,20 @@ pub(crate) enum TaskCmd {
 pub(crate) enum AskCmd {
     /// The open asks: id, age, task, asker and the head of each question.
     Ls,
+    /// Every question in the log, open or not, with its answer, the operator's tick and the time
+    /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
+    Log {
+        /// Only those asked in this window: `24h`, `7d`. Default: the whole log.
+        #[arg(long, value_parser = parse_window)]
+        since: Option<i64>,
+        /// Every field, as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Judgements to count beside the ticks, never as ticks: a JSON array of
+        /// {"id", "rule", "avoidable", "reason", "by"}; avoidable: true, false or "unclear".
+        #[arg(long)]
+        guesses: Option<PathBuf>,
+    },
     /// Withdraw an open ask that went stale, without answering it — it decides nothing, so
     /// the asker, an agent on its lead chain or the root coordinator may; the hub refuses
     /// anyone else and an ask already answered or withdrawn. <ask> is the `ask.raised` id,
@@ -1001,6 +1022,10 @@ pub(crate) enum AskCmd {
         /// Why the ask no longer needs an answer.
         #[arg(long)]
         reason: String,
+        /// What the operator answered in chat, when that is why. It is kept in the record and
+        /// decides nothing by itself.
+        #[arg(long)]
+        answer: Option<String>,
     },
 }
 
@@ -1385,7 +1410,7 @@ mod tests {
         .cmd
         {
             Cmd::Ask {
-                cmd: Some(AskCmd::Withdraw { ask, reason }),
+                cmd: Some(AskCmd::Withdraw { ask, reason, .. }),
                 ..
             } => {
                 assert_eq!(ask, "task:p/1");

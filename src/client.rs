@@ -10,7 +10,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
-use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -239,17 +238,6 @@ pub fn write_new_token(path: &Path) -> Result<String> {
         .with_context(|| format!("create {}", path.display()))?
         .write_all(hex.as_bytes())?;
     Ok(hex)
-}
-
-/// Holds an flock until dropped, then unlocks it outright. Closing the file is not enough: a
-/// child that another thread forked meanwhile shares the open file and keeps the lock until it
-/// execs, so the next flush would wrongly see a replay in progress.
-pub(crate) struct Held(pub(crate) File);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
-    }
 }
 
 /// Appends `line` and syncs it. A writer killed mid-line leaves a tail with no newline; start
@@ -850,12 +838,7 @@ impl Client {
 
     /// Runs `f` holding the spool lock. Held only for local file work, never across a request.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.spool.with_extension("lock"))?;
-        flock(&lock, FlockOperation::LockExclusive)?;
-        let _held = Held(lock);
+        let _held = crate::lock::lock_blocking(&self.spool.with_extension("lock"))?;
         f()
     }
 
@@ -951,29 +934,18 @@ impl Client {
             if pending == 0 {
                 return Ok((0, None));
             }
-            let flusher = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.spool.with_extension("flush"))?;
-            match flock(&flusher, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    if let Some(line) = &line {
-                        append_line(&self.spool, line)?;
-                    }
-                    Ok((pending, Some(Held(flusher))))
+            // The line goes to the spool either way: this flush sends it, or the one that runs.
+            let flusher = crate::lock::try_lock(&self.spool.with_extension("flush"))?;
+            if let Some(line) = &line {
+                #[cfg(test)]
+                if let Some(hook) = &self.before_spool_append
+                    && flusher.is_none()
+                {
+                    hook();
                 }
-                Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                    if let Some(line) = &line {
-                        #[cfg(test)]
-                        if let Some(hook) = &self.before_spool_append {
-                            hook();
-                        }
-                        append_line(&self.spool, line)?;
-                    }
-                    Ok((pending, None))
-                }
-                Err(e) => Err(e.into()),
+                append_line(&self.spool, line)?;
             }
+            Ok((pending, flusher))
         })?;
         if pending == 0 {
             return Ok((Flushed::default(), None));
@@ -2311,20 +2283,8 @@ mod tests {
 
         // Check the lock while the first POST is still paused: on the old path GO has not
         // locked it yet, while the fixed path holds it through the append. No timing guess.
-        let probe = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(spool.with_extension("lock"))
-            .unwrap();
-        let replay_can_finish_before_go =
-            match flock(&probe, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    flock(&probe, FlockOperation::Unlock).unwrap();
-                    true
-                }
-                Err(rustix::io::Errno::WOULDBLOCK) => false,
-                Err(err) => panic!("spool lock probe failed: {err}"),
-            };
+        let probe = crate::lock::try_lock(&spool.with_extension("lock")).unwrap();
+        let replay_can_finish_before_go = probe.is_some();
         drop(probe);
         release.notify_one();
         if replay_can_finish_before_go {

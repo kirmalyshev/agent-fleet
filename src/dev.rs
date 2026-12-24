@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use rustix::fs::{FlockOperation, flock};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::client::{self, Held};
+use crate::client;
 use crate::scan::Procs;
 
 pub const CONFIG: &str = ".agent-fleet/dev.toml";
@@ -387,16 +386,6 @@ fn choose(taken: &BTreeSet<u32>, max: u32) -> Option<u32> {
     (1..=max).find(|s| !taken.contains(s))
 }
 
-fn lock(path: &Path) -> Result<Held> {
-    let f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    flock(&f, FlockOperation::LockExclusive)?;
-    Ok(Held(f))
-}
-
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     match fs::read(path) {
         Ok(b) => serde_json::from_slice(&b).with_context(|| format!("read {}", path.display())),
@@ -684,10 +673,10 @@ impl Registry<'_> {
 
     /// This worktree's slot: the one it holds, else the lowest free one in every user's claims.
     fn claim(&self, root: &str, max: u32) -> Result<u32> {
-        let _l = lock(&self.dir.join("slots.lock"))?;
+        let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         let mut claims = self.claims()?;
         shared_dir(self.shared)?;
-        let _m = lock(&self.shared.join(".lock"))?;
+        let _m = crate::lock::lock_blocking(&self.shared.join(".lock"))?;
         self.publish_locked(&claims)?;
         if let Some(slot) = claims.get(root).and_then(Claim::slot) {
             return Ok(slot);
@@ -707,7 +696,7 @@ impl Registry<'_> {
 
     /// Frees `root`'s slot and forgets its database.
     fn release(&self, root: &str) -> Result<()> {
-        let _l = lock(&self.dir.join("slots.lock"))?;
+        let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         let mut claims = self.claims()?;
         let cur = slot_state(claims.get(root), Path::new(root).exists(), Vec::new());
         if cur.next(SlotEvent::Release).is_none() {
@@ -715,13 +704,13 @@ impl Registry<'_> {
         }
         claims.remove(root);
         shared_dir(self.shared)?;
-        let _m = lock(&self.shared.join(".lock"))?;
+        let _m = crate::lock::lock_blocking(&self.shared.join(".lock"))?;
         self.save(&claims)
     }
 
     /// Records that `root` uses the database `name`, and publishes it for the other users.
     fn use_db(&self, root: &str, name: &str) -> Result<()> {
-        let _l = lock(&self.dir.join("slots.lock"))?;
+        let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         let mut claims = self.claims()?;
         if claims.get(root).and_then(Claim::db) == Some(name) {
             return Ok(());
@@ -737,7 +726,7 @@ impl Registry<'_> {
             Claim::Db { db } => *db = name.to_string(),
         }
         shared_dir(self.shared)?;
-        let _m = lock(&self.shared.join(".lock"))?;
+        let _m = crate::lock::lock_blocking(&self.shared.join(".lock"))?;
         self.save(&claims)
     }
 
@@ -747,7 +736,7 @@ impl Registry<'_> {
         // The same order as `claim`/`release`/`use_db` — the claims file, then
         // its shared view: a snapshot taken before the lock would overwrite a
         // fresher publish.
-        let _l = lock(&self.dir.join("slots.lock"))?;
+        let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         let claims = self.claims()?;
         let mut out: Vec<String> = claims
             .iter()
@@ -756,7 +745,7 @@ impl Registry<'_> {
             .collect();
         if !claims.is_empty() || self.shared.exists() {
             shared_dir(self.shared)?;
-            let _m = lock(&self.shared.join(".lock"))?;
+            let _m = crate::lock::lock_blocking(&self.shared.join(".lock"))?;
             self.publish_locked(&claims)?;
         }
         out.extend(others_using(self.shared, name));
@@ -1306,7 +1295,7 @@ impl Worktree {
 
     /// `down --release`: stop every service, delete the state and logs, free the slot.
     fn release(&self, reg: &Registry) -> Result<()> {
-        let _l = lock(&self.state.join("lock"))?;
+        let _l = crate::lock::lock_blocking(&self.state.join("lock"))?;
         let mut rec = self.recorded()?;
         self.stop_all(&mut rec, None);
         fs::remove_dir_all(&self.state)?;
@@ -1531,7 +1520,7 @@ fn release_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
     let state = reg.dir.join(format!("{slot}-{}", id_of(Path::new(&key))));
     let mut stopped = Vec::new();
     if state.is_dir() {
-        let _l = lock(&state.join("lock"))?;
+        let _l = crate::lock::lock_blocking(&state.join("lock"))?;
         let rec: Recorded = read_json(&state.join("state.json"))?;
         let procs = Procs::read();
         let mut kept = Vec::new();
@@ -1648,14 +1637,14 @@ pub async fn run(cmd: &Cmd) -> Result<()> {
         Cmd::Up { services } => {
             let names = pick(services, &w.cfg)?;
             w.infra().await?;
-            let _l = lock(&w.state.join("lock"))?;
+            let _l = crate::lock::lock_blocking(&w.state.join("lock"))?;
             let mut rec = w.recorded()?;
             w.start_each(&names, &mut rec).await?;
             w.print_urls();
         }
         Cmd::Down { release: true } => w.release(&reg)?,
         Cmd::Down { release: false } => {
-            let _l = lock(&w.state.join("lock"))?;
+            let _l = crate::lock::lock_blocking(&w.state.join("lock"))?;
             let mut rec = w.recorded()?;
             w.stop_all(&mut rec, None);
             w.save(&rec)?;
@@ -1663,7 +1652,7 @@ pub async fn run(cmd: &Cmd) -> Result<()> {
         Cmd::Restart { services } => {
             let asked = pick(services, &w.cfg)?;
             w.infra().await?;
-            let _l = lock(&w.state.join("lock"))?;
+            let _l = crate::lock::lock_blocking(&w.state.join("lock"))?;
             let mut rec = w.recorded()?;
             let names = restart_set(asked, &rec.set);
             w.stop_all(&mut rec, Some(&names));
