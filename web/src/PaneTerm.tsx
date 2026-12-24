@@ -8,7 +8,7 @@ import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {useTheme} from '@astryxdesign/core/theme';
-import {AttachButton, Chips, takesFiles} from './Attach.tsx';
+import {PlusMenu, Tiles, useDropTarget, useFailedFiles} from './Attach.tsx';
 import {moved, type Attached, type Move} from './attach.ts';
 import {keyFor, spoken} from './keys.ts';
 import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
@@ -69,7 +69,6 @@ type Props = {
 };
 
 export function PaneTerm({agent, token, split, about, below}: Props) {
-  const box = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input) => boolean>(() => false);
   const [link, setLink] = useState<Link>({state: 'connecting'});
@@ -107,17 +106,16 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
   };
   const add = (some: File[]) => {
     for (const file of some) {
-      const entry = attached(file, waiting.current);
+      const entry = attached(file, []);
       show([...waiting.current, entry]);
       upload(entry, move(entry.key));
     }
   };
-  const retry = (file: Attached) => {
-    show(waiting.current.map(f => (f.key === file.key ? moved(f, {do: 'retry'}) : f)));
-    upload(file, move(file.key));
-  };
   const addNow = useRef(add);
   addNow.current = add;
+  const box = useRef<HTMLDivElement>(null);
+  useDropTarget(box, add);
+  useFailedFiles(files, remove);
   useEffect(() => {
     isDrawn.current = true;
     return () => {
@@ -257,7 +255,7 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
             onClick={fit}
           />
         )}
-        {!onlyReads && <AttachButton add={add} isDisabled={link.state !== 'live'} />}
+        {!onlyReads && <PlusMenu add={add} isDisabled={link.state !== 'live'} />}
         {about}
         {/* A phone and a split have no room for the hint; the socket's state still shows. */}
         {((!isNarrow && !split) || note) && (
@@ -275,15 +273,9 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
         )}
       </HStack>
       {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
-      <Chips files={files} onRemove={remove} onRetry={retry} />
-      {/* Out of the column while it says nothing: a split has one row above its terminal. Always drawn, so a screen reader hears it change. */}
-      <div aria-live="polite" style={files.some(f => f.phase === 'failed') ? undefined : {position: 'absolute'}}>
-        {files.some(f => f.phase === 'failed') && <Text type="supporting">{`Not pasted: ${files.filter(f => f.phase === 'failed').map(f => `${f.label} (${f.error})`).join(', ')}.`}</Text>}
-      </div>
+      {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={remove} />}
       <div
         ref={box}
-        onDragOver={takesFiles(add).onDragOver}
-        onDrop={takesFiles(add).onDrop}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused && !split ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>

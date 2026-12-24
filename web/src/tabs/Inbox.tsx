@@ -15,13 +15,12 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {PencilLine} from 'lucide-react';
 import {AnswerCard} from '../AnswerCard.tsx';
-import {Attaching} from '../Attach.tsx';
-import {plain, waits} from '../attach.ts';
+import {Composer, SentFiles} from '../Attach.tsx';
+import {isUploading, plain} from '../attach.ts';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {CommandBlock} from '../CommandBlock.tsx';
@@ -37,7 +36,6 @@ import {named} from '../keys.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
 import {PlainWords} from '../PlainWords.tsx';
 import {PhoneList} from '../PhoneInbox.tsx';
-import {useSendKey} from '../SendKey.tsx';
 import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
@@ -335,15 +333,20 @@ export const sendFromField = (send: () => void) => (event: KeyboardEvent) => {
 };
 
 export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
-  const {draft = '', note = ''} = kept;
-  const sendKey = useSendKey();
+  const {note = ''} = kept;
   return (
     <VStack gap={2} onKeyDown={sendFromField(() => actions.sendNote(item))} data-keep-seen="">
-      <Attaching field={item.id}>
-        <TextArea label="What should change?" description={deurl(optParts(note).label)} rows={3} width="100%" value={draft} onChange={value => setCard(item.id, {draft: value})} />
-      </Attaching>
+      <VStack gap={0}>
+        <Text weight="semibold">What should change?</Text>
+        <Text type="supporting" color="secondary" wordBreak="break-word">{deurl(optParts(note).label)}</Text>
+      </VStack>
+      <Composer
+        field={item.id}
+        sendLabel="Send with this note"
+        onSend={() => actions.sendNote(item)}
+        text={{'aria-label': 'What should change?', rows: 3, onChange: event => setCard(item.id, {draft: event.target.value})}}
+      />
       <HStack gap={2} wrap="wrap">
-        <Button label="Send with this note" variant="primary" endContent={sendKey} isDisabled={!draft.trim() || !!waits(draft, kept.files)} onClick={() => actions.sendNote(item)} />
         <Button label="Back to the options" variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
       </HStack>
     </VStack>
@@ -351,26 +354,17 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
 }
 
 function Reply({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
-  const {draft = '', isConfirming} = kept;
+  const {isConfirming} = kept;
   const hasOptions = (item.ask.options?.length ?? 0) > 0;
-  const sendKey = useSendKey();
+  const label = hasOptions ? 'A note with your pick, or a free answer' : 'Reply';
   return (
     <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))}>
-      <Attaching field={item.id}>
-      <TextArea
-        label={hasOptions ? 'A note with your pick, or a free answer' : 'Reply'}
-        rows={2}
-        width="100%"
-        value={draft}
-        onChange={value => setCard(item.id, {draft: value})}
-      />
-      </Attaching>
-      <HStack gap={2} hAlign="between" wrap="wrap">
-        <Button label="Send" variant="secondary" endContent={sendKey} isDisabled={!draft.trim() || !!waits(draft, kept.files)} onClick={() => actions.send(item)} />
-        {!isConfirming && (
+      <Composer field={item.id} onSend={() => actions.send(item)} text={{'aria-label': label, placeholder: label, rows: 2, onChange: event => setCard(item.id, {draft: event.target.value})}} />
+      {!isConfirming && (
+        <HStack hAlign="end">
           <Button label="Approve as written…" variant="ghost" tooltip="Signs off on the exact question text, not an option" onClick={() => setCard(item.id, {isConfirming: true})} />
-        )}
-      </HStack>
+        </HStack>
+      )}
       {isConfirming && (
         <VStack gap={2}>
           <Text type="supporting" color="secondary" wordBreak="break-word">{`Approve exactly: “${item.ask.question}”`}</Text>
@@ -415,6 +409,7 @@ export function OnTheWay({item, mine, skew, answer, heading}: {
   return (
     <Folded
       item={item}
+      sent={answer.answer}
       dot="accent"
       status={status}
       heading={heading}
@@ -427,7 +422,7 @@ export function OnTheWay({item, mine, skew, answer, heading}: {
 export const lateLine = (mine?: Answer) => (mine?.phase === 'late' ? `Undo came too late: “${plain(mine.answer)}” was already sent.` : null);
 
 /** A card folded to one line: the heading, then what became of the answer. */
-function Folded({item, status, dot, action, heading}: {item: Item; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode; heading?: string}) {
+function Folded({item, sent, status, dot, action, heading}: {item: Item; sent: string; status: ReactNode; dot: 'accent' | 'success'; action?: ReactNode; heading?: string}) {
   // While something can still be done, a line below the view stays at its foot: the focus may have gone up.
   const stays = dot === 'accent' && action ? ({position: 'sticky', bottom: 'var(--spacing-3)', zIndex: 1} as const) : undefined;
   return (
@@ -437,6 +432,7 @@ function Folded({item, status, dot, action, heading}: {item: Item; status: React
         <StackItem size="fill" style={{minWidth: 0}}>
           <VStack gap={0.5}>
             {heading && <Text display="block" wordBreak="break-word"><PlainWords text={heading} /></Text>}
+            <SentFiles text={sent} />
             <Text type="supporting" color="secondary" hasTabularNumbers wordBreak="break-word">
               {status}
             </Text>
@@ -456,6 +452,7 @@ export function Answered({item, mine, heading, onChange}: {item: Item; mine?: An
   return (
     <Folded
       item={item}
+      sent={answer.answer}
       heading={heading}
       dot="success"
       status={`${lateLine(mine) ?? `${answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}`}
@@ -555,7 +552,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
             <AnswerCard item={item} kept={kept} actions={actions} />
           ) : kept.note === undefined ? (
             <>
-              <Options item={item} current={answer?.answer} isDisabled={false} onChoose={option => actions.choose(item, option)} />
+              <Options item={item} current={answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
               <Reply item={item} kept={kept} actions={actions} />
             </>
           ) : (
@@ -574,7 +571,12 @@ export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; ac
     <Banner
       status="error"
       title={`Not saved: ${mine.error}`}
-      description={`Your choice is kept: “${plain(mine.answer)}”`}
+      description={
+        <>
+          <SentFiles text={mine.answer} />
+          {`Your choice is kept: “${plain(mine.answer)}”`}
+        </>
+      }
       endContent={
         <HStack gap={2} wrap="wrap">
           <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />
@@ -597,8 +599,8 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
   };
   const unsettled = () => !settling(Date.now(), movedAt, false);
   const said = (item: Item) => draftOf(item.id);
-  // A press with a file still on its way says so under the field, and sends nothing.
-  const ready = (item: Item) => !waits(cardOf(item.id).draft ?? '', cardOf(item.id).files);
+  // A press with a file still on its way sends nothing.
+  const ready = (item: Item) => !isUploading(cardOf(item.id).files);
   return {
     choose(item, option) {
       if (!unsettled() || !ready(item)) return;

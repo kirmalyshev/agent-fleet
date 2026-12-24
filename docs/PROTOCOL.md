@@ -3975,8 +3975,8 @@ reference stays, so a tell that quotes it, from any agent, is swapped again for 
 - A terminal's file (`/board/pane`, `{"type":"file","file":"<ulid>.<ext>"}`) is the hub's own copy:
   the view reaches only its machine. Its path is pasted as a coding program takes a dropped file,
   with a space after it and no Enter.
-- The board shows `[<name>]` where a file was put in a field and puts the reference in its place
-  when it sends; deleting `[<name>]` leaves the file out.
+- The board writes nothing into the text for a file: it sends the references after it, each on its
+  own line, and a message may be references alone.
 - Files go 7 days after upload, by the time in their names: the hub and every host remove, at
   start and hourly, the regular files in `files/` and `received/` named `<ulid>.<ext>` (or a
   `.<pid>.<n>.part` of one), and nothing else.

@@ -1,58 +1,58 @@
-// The one part every field that writes to an agent has (#1713): paste, drop and pick, and a chip
-// for each file. A field wraps itself in `Attaching`; the terminal, which has no text to hold a
-// file's place, uses the chips and the button alone.
-import {useRef, type ClipboardEvent, type DragEvent, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
+// The one part every field that writes to an agent has (#1713): ChatGPT's composer, of the UI
+// library's parts. One box with the files on top, the text, then `+` and the send button; paste,
+// and a drop anywhere on the page. The terminal, which has no text box, takes the menu and the tiles.
+import {useEffect, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject} from 'react';
+import {ChatComposer, ChatSendButton} from '@astryxdesign/core/Chat';
+import {Card} from '@astryxdesign/core/Card';
+import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Lightbox} from '@astryxdesign/core/Lightbox';
+import {Overlay} from '@astryxdesign/core/Overlay';
+import {Spinner} from '@astryxdesign/core/Spinner';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {Thumbnail} from '@astryxdesign/core/Thumbnail';
-import {Token} from '@astryxdesign/core/Token';
-import {FileText, Paperclip} from 'lucide-react';
-import {heldIn, sizeSaid, waits, type Attached} from './attach.ts';
-import {attachFiles, detachFile, retryFile, useKept} from './inboxStore.ts';
+import {useToast} from '@astryxdesign/core/Toast';
+import {FileText, Paperclip, Plus, X} from 'lucide-react';
+import {composed, isUploading, parsed, type Attached, type SentFile} from './attach.ts';
+import {NEW_TASK, attachFiles, detachFile, useKept} from './inboxStore.ts';
+import {openStartNew} from './opener.ts';
+import {TOKEN, load} from './storage.ts';
 import {pictureOf} from './upload.ts';
 
-/** A dragged selection of text is not a file: only files are taken from the browser. */
-const hasFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
+/** A bare field: the composer's box around it is what is seen. It grows with the text. */
+export const FIELD: CSSProperties & {fieldSizing: 'content'} = {
+  fieldSizing: 'content',
+  width: '100%',
+  maxHeight: '12lh',
+  padding: 0,
+  border: 0,
+  outline: 'none',
+  resize: 'none',
+  background: 'transparent',
+  color: 'var(--color-text-primary)',
+  font: 'inherit',
+  // 16 px keeps a phone from zooming in.
+  fontSize: 16,
+  lineHeight: 1.5,
+};
 
-/**
- * A file let go beside a field would open in the browser instead of the board. Over the rest of the
- * page it is refused; a field's own handlers run first and are left as they are.
- */
-export function refuseStrayDrops() {
-  for (const kind of ['dragover', 'drop'] as const) {
-    window.addEventListener(kind, event => {
-      if (event.defaultPrevented || !event.dataTransfer?.types.includes('Files')) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = 'none';
-    });
-  }
-}
+/** ChatGPT's corners and round send button, by the library's own radius variables. */
+const ROUND = {'--radius-chat': '28px', '--radius-inner': '12px', '--radius-element': '12px'} as CSSProperties;
+export const ROUND_SEND: CSSProperties = {borderRadius: '50%'};
 
-/** Paste, drop and drag over, for one box; `add` gets the files. */
-export const takesFiles = (add: (files: File[]) => void) => ({
-  onPaste: (event: ClipboardEvent) => {
-    const files = [...event.clipboardData.files];
-    if (!files.length) return;
-    event.preventDefault();
-    add(files);
-  },
-  onDragOver: (event: DragEvent) => hasFiles(event) && event.preventDefault(),
-  onDrop: (event: DragEvent) => {
-    if (!hasFiles(event)) return;
-    event.preventDefault();
-    add([...event.dataTransfer.files]);
-  },
-});
-
-/** Opens the files and, on a phone, the photos. */
-export function AttachButton({add, isDisabled}: {add: (files: File[]) => void; isDisabled?: boolean}) {
+/** `+` and its menu, which opens the system's file window. */
+export function PlusMenu({add, isDisabled}: {add: (files: File[]) => void; isDisabled?: boolean}) {
   const input = useRef<HTMLInputElement>(null);
   return (
     <>
-      <IconButton label="Attach files" tooltip="Attach files" size="sm" variant="ghost" isDisabled={isDisabled} icon={<Icon icon={Paperclip} size="sm" />} onClick={() => input.current?.click()} />
+      <DropdownMenu
+        presentation="adaptive"
+        placement="above"
+        renderTrigger={trigger => <IconButton {...trigger} label="Add files" size="sm" variant="ghost" isDisabled={isDisabled} icon={<Icon icon={Plus} />} />}
+        items={[{label: 'Add photos & files', icon: <Paperclip size={16} />, onClick: () => input.current?.click()}]}
+      />
       <input
         ref={input}
         type="file"
@@ -68,55 +68,232 @@ export function AttachButton({add, isDisabled}: {add: (files: File[]) => void; i
   );
 }
 
-/** Nothing once it is there: the name and size are enough. Why one failed is said below the chips. */
-const saidOf = (file: Attached) =>
-  file.phase === 'uploading' ? `, uploading ${Math.round(file.part * 100)}%` : file.phase === 'failed' ? ', failed' : '';
-
-export function Chips({files, onRemove, onRetry}: {files: Attached[]; onRemove: (file: Attached) => void; onRetry: (file: Attached) => void}) {
-  if (!files.length) return null;
+/** A file that is not a picture: its icon, name and kind, and the x where it can still be taken out. */
+function FileTile({name, isLoading, onRemove}: {name: string; isLoading?: boolean; onRemove?: () => void}) {
   return (
-    <HStack gap={2} wrap="wrap" vAlign="center" role="list" aria-label="Attached files" style={{minWidth: 0}}>
-      {files.map(file => {
-        const src = pictureOf(file.key);
-        const name = `${file.label}, ${sizeSaid(file.size)}`;
-        return (
-          <HStack key={file.key} gap={1} vAlign="center" role="listitem" data-attached={file.phase} style={{minWidth: 0, maxWidth: '100%'}}>
-            {src && <Thumbnail src={src} alt="" label={name} isLoading={file.phase === 'uploading'} />}
-            <Token
-              label={`${name}${saidOf(file)}`}
-              color={file.phase === 'failed' ? 'red' : 'default'}
-              icon={src ? undefined : <Icon icon={FileText} size="sm" />}
-              onRemove={() => onRemove(file)}
-            />
-            {file.phase === 'failed' && <Button size="sm" variant="ghost" label="Try again" aria-label={`Try ${file.label} again`} style={{flexShrink: 0}} onClick={() => onRetry(file)} />}
-          </HStack>
-        );
-      })}
-    </HStack>
+    <Card padding={2} maxWidth={240}>
+      <HStack gap={2} vAlign="center">
+        {isLoading ? <Spinner size="sm" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} />}
+        <VStack gap={0} style={{minWidth: 0}}>
+          <Text weight="semibold" maxLines={1} hasTruncateTooltip="below">
+            {name}
+          </Text>
+          <Text type="supporting" color="secondary">
+            Document
+          </Text>
+        </VStack>
+        {onRemove && <IconButton label={`Remove ${name}`} size="sm" variant="ghost" icon={<Icon icon={X} size="sm" />} onClick={onRemove} />}
+      </HStack>
+    </Card>
   );
 }
 
-/** A field of the card `field` with its files under it. */
-export function Attaching({field, children}: {field: string; children: ReactNode}) {
-  const {draft = '', files} = useKept().cards[field] ?? {};
-  const box = useRef<HTMLDivElement>(null);
-  // Where the caret is in the field, so a file's name is put there.
-  const add = (some: File[]) => attachFiles(field, some, box.current?.querySelector('textarea') ?? null);
-  const why = waits(draft, files);
+/** A picture's square: a click opens it large. */
+function PictureTile({name, src, isLoading, onRemove}: {name: string; src?: string; isLoading?: boolean; onRemove?: () => void}) {
+  const [isOpen, setOpen] = useState(false);
   return (
-    <div ref={box} style={{minWidth: 0, width: '100%'}} {...takesFiles(add)}>
-      <VStack gap={1}>
-        {children}
-        <HStack gap={2} vAlign="center" wrap="wrap">
-          <AttachButton add={add} />
-          {/* Beside the button while there is room for a chip, else below it. */}
-          <div style={{flex: '1 1 200px', minWidth: 0}}>
-            <Chips files={heldIn(draft, files)} onRemove={file => detachFile(field, file.key)} onRetry={file => retryFile(field, file.key)} />
-          </div>
-        </HStack>
-        {/* One element, so a screen reader hears it change. */}
-        <div aria-live="polite">{why && <Text type="supporting" color="secondary">{why}</Text>}</div>
-      </VStack>
+    <>
+      <Thumbnail src={src} alt={name} label={name} isLoading={isLoading} onRemove={onRemove} showRemoveOn="always" onClick={src ? () => setOpen(true) : undefined} />
+      {isOpen && src && <Lightbox isOpen onOpenChange={setOpen} media={{src, alt: name}} />}
+    </>
+  );
+}
+
+const Row = ({children}: {children: ReactNode}) => (
+  <HStack gap={2} wrap="wrap" vAlign="center" role="list" aria-label="Attached files">
+    {children}
+  </HStack>
+);
+
+const Item = ({phase, children}: {phase?: string; children: ReactNode}) => (
+  <div role="listitem" data-attached={phase} style={{minWidth: 0, maxWidth: '100%'}}>
+    {children}
+  </div>
+);
+
+/** The files of a field that has not been sent. */
+export function Tiles({files, onRemove}: {files: Attached[]; onRemove: (file: Attached) => void}) {
+  return (
+    <Row>
+      {files.map(file => {
+        const props = {name: file.label, isLoading: file.phase === 'uploading', onRemove: () => onRemove(file)};
+        return (
+          <Item key={file.key} phase={file.phase}>
+            {file.isPicture ? <PictureTile {...props} src={pictureOf(file.key)} /> : <FileTile {...props} />}
+          </Item>
+        );
+      })}
+    </Row>
+  );
+}
+
+/** A file that was refused or failed says why in a toast, and its tile goes. */
+export function useFailedFiles(files: Attached[] | undefined, remove: (file: Attached) => void) {
+  const toast = useToast();
+  useEffect(() => {
+    for (const file of files ?? []) {
+      if (file.phase !== 'failed') continue;
+      // After this turn: at a page's first draw the toasts' own box is not listening yet.
+      setTimeout(() => toast({body: `${file.label} was not uploaded: ${file.error}.`, type: 'error', uniqueID: file.key}));
+      remove(file);
+    }
+  });
+}
+
+/** `file` → blob URL: an <img> cannot send the token. */
+const blobs = new Map<string, string>();
+
+function SentPicture({name, file}: SentFile) {
+  const [src, setSrc] = useState(blobs.get(file));
+  useEffect(() => {
+    if (blobs.has(file)) return;
+    let isGone = false;
+    void fetch(`/files/${file}`, {headers: {Authorization: `Bearer ${load(TOKEN)}`}}).then(
+      async reply => {
+        if (!reply.ok) return;
+        blobs.set(file, URL.createObjectURL(await reply.blob()));
+        if (!isGone) setSrc(blobs.get(file));
+      },
+      () => {},
+    );
+    return () => void (isGone = true);
+  }, [file]);
+  return <PictureTile name={name} src={src} />;
+}
+
+/** The files of a sent text, above it, as the same tiles. */
+export function SentFiles({text}: {text: string}) {
+  const {files} = parsed(text);
+  if (!files.length) return null;
+  return (
+    <Row>
+      {files.map(file => (
+        <Item key={file.file}>{file.isPicture ? <SentPicture {...file} /> : <FileTile name={file.name} />}</Item>
+      ))}
+    </Row>
+  );
+}
+
+type Target = {box: RefObject<HTMLElement | null>; add: (files: File[]) => void};
+const targets = new Set<Target>();
+
+/** `box` takes what is dropped on its card, or with the focus in it. */
+export function useDropTarget(box: RefObject<HTMLElement | null>, add: (files: File[]) => void) {
+  const now = useRef(add);
+  now.current = add;
+  useEffect(() => {
+    const target = {box, add: (files: File[]) => now.current(files)};
+    targets.add(target);
+    return () => void targets.delete(target);
+  }, [box]);
+}
+
+/** An open window's field, else the one of the card under the pointer, else of the one in focus, else Start new. */
+function drop(under: Node, files: File[]) {
+  const dialog = document.querySelector('dialog[open]');
+  const open = [...targets].filter(target => target.box.current && (!dialog || dialog.contains(target.box.current)));
+  const holding = (node: Node | null) => open.find(({box}) => (box.current!.closest('[data-card], [data-split], [data-give-task]') ?? box.current!).contains(node));
+  const hit = (dialog && open[0]) || holding(under) || holding(document.activeElement);
+  if (hit) return hit.add(files);
+  if (dialog) return;
+  openStartNew();
+  attachFiles(NEW_TASK, files);
+}
+
+/** A file dragged over any part of the page: one overlay over all of it, and the drop goes to a field. */
+export function PageDrop() {
+  const [isOver, setOver] = useState(false);
+  const layer = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // A dragged selection of text is not a file.
+    const hasFiles = (event: DragEvent) => !!event.dataTransfer?.types.includes('Files');
+    const over = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      // Else the browser opens the file in place of the board.
+      event.preventDefault();
+      event.dataTransfer!.dropEffect = 'copy';
+      setOver(true);
+    };
+    // Out of the window: there is nothing it went to.
+    const leave = (event: DragEvent) => event.relatedTarget === null && setOver(false);
+    const dropped = (event: DragEvent) => {
+      setOver(false);
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      drop(event.target as Node, [...event.dataTransfer!.files]);
+    };
+    const end = () => setOver(false);
+    const all = [['dragenter', over], ['dragover', over], ['dragleave', leave], ['drop', dropped], ['dragend', end]] as const;
+    all.forEach(([name, on]) => window.addEventListener(name, on));
+    return () => all.forEach(([name, on]) => window.removeEventListener(name, on));
+  }, []);
+  // In the top layer, so it is over an open window too.
+  useEffect(() => {
+    if (isOver) layer.current?.showPopover();
+  }, [isOver]);
+  if (!isOver) return null;
+  return (
+    <div ref={layer} popover="manual" data-drop-overlay="" style={{position: 'fixed', inset: 0, width: '100%', height: '100%', margin: 0, padding: 0, border: 0, background: 'transparent', pointerEvents: 'none'}}>
+      <Overlay
+        isOpen
+        align="center"
+        content={
+          <VStack gap={2} hAlign="center" padding={4}>
+            <Icon icon={Paperclip} size="lg" color="inherit" />
+            <Heading level={2} color="inherit" justify="center">
+              Add anything
+            </Heading>
+            <Text color="inherit" justify="center">
+              Drop any file here to add it to the conversation
+            </Text>
+          </VStack>
+        }>
+        <div style={{width: '100vw', height: '100dvh'}} />
+      </Overlay>
+    </div>
+  );
+}
+
+type Props = Omit<ComponentProps<typeof ChatComposer>, 'onSubmit' | 'input' | 'headerActions' | 'footerActions' | 'sendButton' | 'onChange' | 'value'> & {
+  /** The card whose draft and files these are. */
+  field: string;
+  text: ComponentProps<'textarea'> & {'data-autofocus'?: true};
+  onSend: () => void;
+  isSendOff?: boolean;
+  sendLabel?: string;
+  /** The send button is elsewhere: a phone's window has it on its title row, above the keyboard (#1659). */
+  hasNoSend?: boolean;
+};
+
+export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel = 'Send', ...rest}: Props) {
+  const {draft = '', files = []} = useKept().cards[field] ?? {};
+  const box = useRef<HTMLDivElement>(null);
+  const add = (some: File[]) => attachFiles(field, some);
+  useDropTarget(box, add);
+  useFailedFiles(files, file => detachFile(field, file.key));
+  const shown = files.filter(file => file.phase !== 'failed');
+  return (
+    <div
+      ref={box}
+      style={{minWidth: 0, width: '100%', ...ROUND}}
+      onPaste={event => {
+        // Pasted text stays text.
+        const some = [...event.clipboardData.files];
+        if (!some.length) return;
+        event.preventDefault();
+        add(some);
+      }}>
+      <ChatComposer
+        elevation="none"
+        {...rest}
+        onSubmit={onSend}
+        // The box's own top row: the library's drawer is a panel behind the box, not inside it.
+        headerActions={shown.length > 0 ? <Tiles files={shown} onRemove={file => detachFile(field, file.key)} /> : undefined}
+        input={<textarea value={draft} style={FIELD} {...text} />}
+        footerActions={<PlusMenu add={add} />}
+        // The library names its button itself; its own name is taken by the note's.
+        sendButton={hasNoSend ? <></> : <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} style={ROUND_SEND} />}
+      />
     </div>
   );
 }

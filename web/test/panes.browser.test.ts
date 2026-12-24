@@ -771,11 +771,10 @@ test('in a split the attach button is in the one row, and the chips take a row o
       const above = () => pane.evaluate(node => node.querySelector('[data-pane]')!.parentElement!.getBoundingClientRect().top - node.getBoundingClientRect().top);
       const before = await above();
       assert.ok(before <= 48, `${before} px above the terminal`);
-      await pane.getByRole('button', {name: 'Attach files'}).waitFor();
+      await pane.getByRole('button', {name: 'Add files'}).waitFor();
       await pane.locator('input[type=file]').setInputFiles({name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.alloc(11_000_000, 'a')});
-      await pane.locator('[data-attached="failed"]').waitFor();
-      assert.ok((await above()) > before);
-      await pane.getByRole('button', {name: /^Remove/}).click();
+      await page.getByText(/n.txt was not uploaded: a file is at most 10 MB/).first().waitFor();
+      // Its tile went with the toast, and the room it took.
       assert.equal(await above(), before);
     }),
   ));

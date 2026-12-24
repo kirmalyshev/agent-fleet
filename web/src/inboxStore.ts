@@ -1,7 +1,7 @@
 // What the Inbox keeps: presses on their way, drafts and the filter. Drafts and unsaved
 // presses survive a reload.
 import {useSyncExternalStore} from 'react';
-import {composed, inserted, moved, token, type Attached, type Move} from './attach.ts';
+import {MAX_FILES, composed, moved, type Attached, type Move} from './attach.ts';
 import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
 import {TOKEN, load, save} from './storage.ts';
 import {attached, forgetFile, upload} from './upload.ts';
@@ -100,7 +100,7 @@ export const setCard = (ask: string, change: Card) => set({...kept, cards: {...k
 export const cardOf = (ask: string): Card => kept.cards[ask] ?? {};
 
 /** What the card's field would send now. */
-export const draftOf = (ask: string) => composed(cardOf(ask).draft ?? '', cardOf(ask).files).trim();
+export const draftOf = (ask: string) => composed(cardOf(ask).draft ?? '', cardOf(ask).files);
 
 /** A late word of a file that was removed, or of a card that is gone, changes nothing. */
 function moveFile(field: string, key: string, move: Move) {
@@ -108,36 +108,21 @@ function moveFile(field: string, key: string, move: Move) {
   if (files?.some(file => file.key === key)) setCard(field, {files: files.map(file => (file.key === key ? moved(file, move) : file))});
 }
 
-/** Puts `some` where the caret of `area` is, and starts their uploads. */
-export function attachFiles(field: string, some: File[], area: HTMLTextAreaElement | null) {
-  let {draft = '', files = []} = cardOf(field);
-  let [start, end] = [area?.selectionStart ?? draft.length, area?.selectionEnd ?? draft.length];
-  const added: Attached[] = [];
+/** Adds `some` to the card's files and starts their uploads. */
+export function attachFiles(field: string, some: File[]) {
+  let {files = []} = cardOf(field);
   for (const file of some) {
-    const entry = attached(file, files);
-    ({text: draft, caret: start} = inserted(draft, start, end, token(entry)));
-    end = start;
-    files = [...files, entry];
-    added.push(entry);
+    const entry = attached(file, []);
+    const isOver = files.length >= MAX_FILES;
+    files = [...files, isOver ? moved(entry, {do: 'fail', error: `a message takes at most ${MAX_FILES} files`}) : entry];
+    setCard(field, {files});
+    if (!isOver) upload(entry, move => moveFile(field, entry.key, move));
   }
-  if (!added.length) return;
-  setCard(field, {draft, files});
-  requestAnimationFrame(() => area?.setSelectionRange(start, start));
-  added.forEach(entry => upload(entry, move => moveFile(field, entry.key, move)));
 }
 
 export function detachFile(field: string, key: string) {
-  const {draft = '', files = []} = cardOf(field);
-  const gone = files.find(file => file.key === key);
-  if (!gone) return;
   forgetFile(key);
-  setCard(field, {draft: draft.replace(`${token(gone)} `, '').replace(token(gone), ''), files: files.filter(file => file !== gone)});
-}
-
-export function retryFile(field: string, key: string) {
-  moveFile(field, key, {do: 'retry'});
-  const entry = cardOf(field).files?.find(file => file.key === key);
-  if (entry) upload(entry, move => moveFile(field, key, move));
+  setCard(field, {files: cardOf(field).files?.filter(file => file.key !== key)});
 }
 
 /** The hub has `text`: the field empties, unless something else was typed since. */
