@@ -6,6 +6,13 @@
 # The one thing written into your Grok home is the folder's trust entry.
 set -u
 grok=$(command -v grok) || { echo "grok is not on PATH"; exit 2; }
+# Other programs are called `grok` too.
+said=$(GROK_DISABLE_AUTOUPDATER=1 "$grok" --version 2>/dev/null </dev/null | head -1)
+case $said in
+  'grok '*) echo "program: $grok ($said)" ;;
+  *) echo "$grok is not Grok Build: its --version says '$said', not 'grok …'."
+     echo "It is the first grok on PATH: put Grok Build's before it."; exit 2 ;;
+esac
 # AGENT_FLEET names the build to prove; it must know `hook bash --grok`.
 fleet=${AGENT_FLEET:-$(command -v agent-fleet)}
 "$fleet" hook bash --help 2>/dev/null | grep -q -- --grok || {

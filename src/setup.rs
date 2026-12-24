@@ -34,29 +34,48 @@ fn version_of(program: &Path) -> std::process::Command {
     c
 }
 
-/// `path`'s `cursor-agent`, the one a shell would start.
-fn cursor_on(path: &std::ffi::OsStr) -> Option<PathBuf> {
+/// `path`'s `name`, the one a shell would start.
+fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path)
-        .map(|d| d.join(crate::kill::CURSOR))
-        .find(|p| {
-            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+    std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Why `path`'s `cursor-agent` cannot be started as Cursor's CLI: it is proven to be Grok.
 pub(crate) async fn cursor_is_grok(path: &std::ffi::OsStr) -> Option<String> {
-    let program = cursor_on(path)?;
-    let c = tokio::process::Command::from(version_of(&program));
-    let out = crate::kill::limited(c, std::time::Duration::from_secs(20))
-        .await
-        .ok()?;
+    let program = on(path, crate::kill::CURSOR)?;
+    let out = ask_version(&program).await.ok()?;
     grok_line(&out.stdout).map(|v| refuse_grok(&program, &v))
+}
+
+async fn ask_version(program: &Path) -> Result<std::process::Output> {
+    let c = tokio::process::Command::from(version_of(program));
+    crate::kill::limited(c, std::time::Duration::from_secs(20)).await
+}
+
+/// `path`'s `grok`, only when its `--version` proves it is Grok Build: other programs install
+/// themselves under that name.
+pub(crate) async fn grok_build(path: &std::ffi::OsStr) -> Result<PathBuf> {
+    let program = on(path, crate::kill::GROK).context("grok is not on PATH")?;
+    let out = ask_version(&program)
+        .await
+        .with_context(|| format!("ask {} for its version", program.display()))?;
+    if grok_line(&out.stdout).is_none() {
+        let said = String::from_utf8_lossy(&out.stdout);
+        bail!(
+            "{} is not Grok Build: its `--version` says `{}`, not `grok …`. It is the first \
+             `grok` on the host's PATH: put Grok Build's before it",
+            program.display(),
+            said.lines().next().unwrap_or_default().trim()
+        );
+    }
+    Ok(program)
 }
 
 /// [`cursor_is_grok`] for a command a person runs and waits for.
 pub(crate) fn cursor_is_grok_now(path: &std::ffi::OsStr) -> Option<String> {
-    let program = cursor_on(path)?;
+    let program = on(path, crate::kill::CURSOR)?;
     let out = version_of(&program).output().ok()?;
     grok_line(&out.stdout).map(|v| refuse_grok(&program, &v))
 }

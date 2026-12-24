@@ -538,11 +538,19 @@ async fn run_spawn(
         agy_log_arg(host, &r.name, &mut prof)?;
     }
     check_wire_fields(&checkout, r).await?;
+    let mut grok_program = None;
     if prof.kind == "grok" {
         grok::admit(&prof.args, r.in_place).with_context(|| format!("profile {:?}", r.profile))?;
         if !host.cfg.mux.has_shell() {
             bail!("grok needs a pane with a shell, for the agent's own HOME");
         }
+        // A test's spawn asks its own stand-in, never the machine's program.
+        let path = if cfg!(test) {
+            crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+        } else {
+            std::env::var_os("PATH")
+        };
+        grok_program = Some(crate::setup::grok_build(&path.unwrap_or_default()).await?);
     }
     if !prof.env_file.is_empty() {
         // Without the key the program would run on whatever account it is signed in to.
@@ -993,11 +1001,12 @@ async fn run_spawn(
             r.name, r.agent
         ),
     }
-    if prof.kind == "grok" {
+    if let Some(program) = &grok_program {
         grok_prepare(
             host,
             r,
             &prof,
+            program,
             &wt,
             made.pane.as_deref().unwrap_or_default(),
         )
@@ -1133,7 +1142,13 @@ async fn run_spawn(
     }
     match sent {
         Ok(Brief::Taken { .. }) => {}
-        Ok(Brief::Blocked { cause }) => bail!("{cause}; the screen:\n{screen}"),
+        Ok(Brief::Blocked { cause }) => {
+            let file = grok_program
+                .iter()
+                .map(|p| format!(" (the program here: {})", p.display()))
+                .collect::<String>();
+            bail!("{cause}{file}; the screen:\n{screen}")
+        }
         Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
         Ok(_) => bail!("the brief is undelivered; the screen:\n{screen}"),
         Err(e) => bail!("{e:#}; the screen:\n{screen}"),
@@ -2648,10 +2663,11 @@ async fn grok_prepare(
     host: &Host,
     r: &SpawnRequested,
     prof: &Profile,
+    program: &Path,
     tree: &str,
     pane: &str,
 ) -> Result<()> {
-    // A test's spawn reads nothing of the machine's: neither its home nor its grok.
+    // A test's spawn reads nothing of the machine's home.
     let home = if cfg!(test) {
         crate::tmpdir::base()
     } else {
@@ -2666,25 +2682,13 @@ async fn grok_prepare(
             std::env::var(k).ok()
         }
     };
-    let path = if cfg!(test) {
-        Some(home.join("bin").into_os_string())
-    } else {
-        std::env::var_os("PATH")
-    };
-    let program = path
-        .and_then(|p| {
-            std::env::split_paths(&p)
-                .map(|d| d.join(crate::kill::GROK))
-                .find(|p| p.is_file())
-        })
-        .context("grok is not on PATH")?;
     let env = grok::env(&var, &home, &scratch, &host.cfg.data_dir);
     std::fs::create_dir_all(scratch.join("home")).context("grok: make the agent's HOME")?;
     let tree = Path::new(tree);
     grok::write_hook(tree).await?;
     let mut inspected = prof.env.clone();
     inspected.extend(env.clone());
-    grok::check(&program, tree, &inspected, &prof.unset_env).await?;
+    grok::check(program, tree, &inspected, &prof.unset_env).await?;
     pane_run_confirmed(
         &host.cfg.mux,
         pane,
@@ -2694,7 +2698,28 @@ async fn grok_prepare(
         &env_arithmetic_guard(&env, &home),
     )
     .await
-    .context("grok HOME export")
+    .context("grok HOME export")?;
+    // The pane has a `PATH` of its own: it must start the file that was checked, not the first
+    // `grok` it finds.
+    let bin = scratch.join("bin");
+    let link = bin.join(crate::kill::GROK);
+    std::fs::create_dir_all(&bin).context("grok: make the agent's bin")?;
+    if let Err(e) = std::fs::remove_file(&link)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).context("grok: replace the link");
+    }
+    std::os::unix::fs::symlink(program, &link).context("grok: link the checked program")?;
+    pane_run_confirmed(
+        &host.cfg.mux,
+        pane,
+        &r.name,
+        "grok PATH export",
+        &path_first_line(&bin),
+        &resolves_guard(crate::kill::GROK, &link),
+    )
+    .await
+    .context("grok PATH export")
 }
 
 #[cfg(test)]
@@ -5689,7 +5714,8 @@ profile = "devin"
         let bin = crate::tmpdir::base().unwrap().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let body = format!(
-            "#!/bin/sh\nprintf '{{\"projectTrusted\":true,\"permissions\":{{\"loaded\":{loaded},\
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'grok 2.0.25'; exit; }}\n\
+             printf '{{\"projectTrusted\":true,\"permissions\":{{\"loaded\":{loaded},\
              \"sources\":[]}},\"hooks\":[{{\"event\":\"pre_tool_use\",\"matcher\":\"Bash\",\
              \"target\":\"agent-fleet hook bash --grok\",\"source\":{{\"type\":\"project\",\
              \"path\":\"%s/.grok/hooks\"}}}}]}}' \"$PWD\"\n"
@@ -5725,6 +5751,48 @@ profile = "devin"
         assert!(!calls.iter().any(|(m, _)| m == "agent.start"), "{calls:?}");
     }
 
+    /// The old npm `grok-cli` answers `--version` with a bare number.
+    #[tokio::test]
+    async fn another_program_called_grok_is_refused_by_its_file_before_a_tree() {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::write_script(&bin.join("grok"), "#!/bin/sh\necho 1.0.1\n");
+        let (calls, r) = grok_spawn(true, "").await;
+        let e = r.error.unwrap_or_default();
+        let file = bin.join("grok").display().to_string();
+        assert!(!r.ok && e.contains(&file), "{e}");
+        assert!(
+            e.contains("is not Grok Build") && e.contains("1.0.1"),
+            "{e}"
+        );
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
+
+    /// The pane's line and its proof, run by a shell: another `grok` in front fails the guard.
+    #[test]
+    fn the_pane_is_proven_to_start_the_checked_grok() {
+        let d = tempfile::tempdir().unwrap();
+        let (bin, other) = (d.path().join("a bin"), d.path().join("other"));
+        for dir in [&bin, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            crate::write_script(&dir.join("grok"), "#!/bin/sh\n");
+        }
+        let run = |setup: String| {
+            let guard = resolves_guard("grok", &bin.join("grok"));
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("{setup}; echo $((0{guard}))")])
+                .env("PATH", format!("{}:/usr/bin:/bin", other.display()))
+                .output()
+                .unwrap();
+            out.status.success()
+        };
+        assert!(run(path_first_line(&bin)));
+        assert!(!run(":".to_string()), "the other program is still first");
+    }
+
     /// The signed-out screen of Grok Build 2.0.25 (`tmux capture-pane`), art left out.
     #[tokio::test]
     async fn a_guarded_grok_starts_asking_and_a_signed_out_one_gets_no_key() {
@@ -5740,12 +5808,12 @@ profile = "devin"
             json!(["--trust", "--permission-mode", "default"]),
             "{start}"
         );
-        assert!(
-            calls
-                .iter()
-                .any(|(_, p)| p.to_string().contains("GROK_HOME=")),
-            "{calls:?}"
-        );
+        for export in ["GROK_HOME=", "export PATH="] {
+            assert!(
+                calls.iter().any(|(_, p)| p.to_string().contains(export)),
+                "{export}: {calls:?}"
+            );
+        }
         assert!(
             !calls
                 .iter()

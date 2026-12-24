@@ -2565,6 +2565,11 @@ Grok also installs itself as `cursor-agent`, so that name is no proof of Cursor'
 spawn and `coordinator cursor` run `cursor-agent --version` and refuse when the answer starts with
 `grok `, before any tree is made; `init` then writes no `cursor` profile.
 
+A profile of `kind = "grok"` starts Grok Build only: the first `grok` on the host's `PATH` must
+answer `--version` with `grok …` (other programs use the name), else the spawn is refused before
+any tree and names the file. The pane gets a link to that file first on its `PATH`, and its shell
+must confirm that `grok` resolves to it.
+
 A profile of `kind = "grok"` is refused at spawn for now: no live run has shown that Grok honours
 the guard's `failClosed`, that the matcher catches its shell tool and that the hook runs before an
 allow rule or a prompt, and nothing lifts the refusal but a later build. What a spawn then does:
