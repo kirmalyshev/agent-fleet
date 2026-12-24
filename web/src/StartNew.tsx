@@ -19,7 +19,8 @@ import {useSeen} from './seen.ts';
 const ASKS = 'What should the fleet do?';
 /**
  * How long after the window a phone's toast comes (#1683). One that comes while the dimming still
- * lies over the page leaves Safari's status bar and bottom area dimmed until a reload.
+ * lies over the page leaves Safari's status bar and bottom area dimmed until a reload. In the
+ * iPhone simulator 100, 400 and 1000 ms all left them normal.
  */
 const TOAST_AFTER_MS = 400;
 
