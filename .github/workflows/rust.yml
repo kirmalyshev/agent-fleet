@@ -33,12 +33,12 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
-    - name: Format
-      timeout-minutes: 3
-      run: cargo fmt --check
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
+    - name: Format
+      timeout-minutes: 3
+      run: cargo fmt --check
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
@@ -63,7 +63,7 @@ jobs:
         # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
-      run: cargo test --verbose
+      run: scripts/ci-test.sh
 
   # The check the merge gate reads. It runs whatever became of its parts and passes only when each
   # succeeded: a skipped job would count as success.
