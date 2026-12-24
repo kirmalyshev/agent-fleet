@@ -352,6 +352,9 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 if let Some(hint) = kill::hidden_hint(&t, pid).filter(|_| kill::hides(pid)) {
                     why = format!("{why}; {hint}");
                 }
+                if let Some(hint) = kill::daemon_hint(&t, pid) {
+                    why = format!("{why}; {hint}");
+                }
                 (pid, why)
             })
         })

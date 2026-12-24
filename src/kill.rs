@@ -471,12 +471,25 @@ pub fn hidden_hint(t: &Table, pid: u32) -> Option<&'static str> {
     if p.name == "agent-fleet" {
         return (p.args.as_deref().and_then(fleet_subcommand) == Some("host")).then_some(
             "it hides its environment, and no database in your worktree or fleet scratch folder \
-             proves it your scratch host: run one with its AGENT_FLEET_HOME there",
+             (its AGENT_FLEET_HOME) proves it your scratch host",
         );
     }
     (agent_of(t, pid).is_none() && never_killable(t, pid).is_none()).then_some(
         "it hides its environment, so nothing proves it yours: start such a program with \
          `agent-fleet run --detach`, which records it",
+    )
+}
+
+/// What a refusal of a hub or host adds: who stops one, and how to start the next (#1440).
+pub fn daemon_hint(t: &Table, pid: u32) -> Option<&'static str> {
+    let p = t.get(&pid).filter(|p| p.name == "agent-fleet")?;
+    matches!(
+        p.args.as_deref().and_then(fleet_subcommand),
+        Some("hub" | "host")
+    )
+    .then_some(
+        "if it is a test one from `./dev up`, run `./dev down --release` in the checkout that \
+         started it; start the next one with `./dev up hub host`, never by hand",
     )
 }
 
@@ -2189,6 +2202,15 @@ mod tests {
         t.insert(703, fleet);
         assert_eq!(hidden_hint(&t, 703), None, "an unknown command");
         assert_eq!(hidden_hint(&t, 999), None, "gone");
+        // #1440: the refusal of a hub or host names the way out, and only theirs.
+        assert!(
+            daemon_hint(&t, 702)
+                .unwrap()
+                .contains("./dev down --release")
+        );
+        for other in [700, 703, 999] {
+            assert_eq!(daemon_hint(&t, other), None, "{other}");
+        }
     }
 
     fn proc_named(ppid: u32, name: &str) -> Proc {

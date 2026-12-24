@@ -399,3 +399,83 @@ drop = "rm {root}/.db"
         .collect();
     assert!(mine.is_empty(), "{mine:?}");
 }
+
+/// #1440: this repository's own dev.toml, with the binary under test for the built one. The host
+/// is a scratch host on a tmux server of its own, and `down --release` leaves none of it.
+#[test]
+fn this_repositorys_hub_and_host_come_up_and_leave_nothing() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+            "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+        );
+        eprintln!("tmux unavailable: skipped");
+        return;
+    }
+    let r = repo("true", 20);
+    let own = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/.agent-fleet/dev.toml"
+    ))
+    .unwrap();
+    let toml = own
+        .replace("cargo build -q", "true")
+        .replace(
+            "{root}/target/debug/agent-fleet",
+            env!("CARGO_BIN_EXE_agent-fleet"),
+        )
+        .replace("hub = 17710", &format!("hub = {}", r.base));
+    fs::write(r.main.join(".agent-fleet/dev.toml"), toml).unwrap();
+    // What a pane of the live fleet carries must not reach it.
+    let up = r
+        .dev_cmd(&r.main, &["up", "hub", "host"])
+        .env("HERDR_SOCKET_PATH", "/nonexistent/live.sock")
+        .env("HERDR_SESSION", "live")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&up.stderr).into_owned();
+    let info = r.info(&r.main);
+    let log =
+        fs::read_to_string(info["services"]["host"]["log"].as_str().unwrap()).unwrap_or_default();
+    // The host names its folder in the line that says it is a scratch one.
+    let dir = log
+        .split_once("its data dir ")
+        .and_then(|(_, l)| l.split_once(" is inside "))
+        .map(|(d, _)| PathBuf::from(d));
+    let pids: Vec<i64> = ["hub", "host"]
+        .iter()
+        .filter_map(|s| info["services"][s]["pid"].as_i64())
+        .collect();
+    // A session on the host's server, as a spawned agent's pane.
+    let server = format!("agent-fleet-dev-{}", info["id"].as_str().unwrap());
+    let pane = dir.as_ref().map(|d| {
+        let out = Command::new("tmux")
+            .args(["-L", &server, "-f", "/dev/null", "new-session", "-d", "-P"])
+            .args(["-F", "#{pid} #{pane_pid}", "sleep 60"])
+            .env("TMUX_TMPDIR", d)
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    });
+    let down = r.ok(&r.main, &["down", "--release"]);
+
+    assert!(up.status.success(), "{said}\n{log}");
+    let dir = dir.unwrap();
+    assert!(!dir.exists(), "{down}\n{log}");
+    assert_eq!(pids.len(), 2);
+    let panes: Vec<i64> = pane
+        .unwrap()
+        .split(' ')
+        .map(|p| p.parse().unwrap())
+        .collect();
+    assert_eq!(panes.len(), 2);
+    let until = Instant::now() + Duration::from_secs(10);
+    for pid in pids.into_iter().chain(panes) {
+        while alive(pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(pid), "{pid} still runs: {down}");
+    }
+    assert!(!r.home.join("data/dev/0-main").exists());
+}
