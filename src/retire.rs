@@ -2435,6 +2435,25 @@ async fn stop_in_scratch(
     stop_scratch(&them, protect).await
 }
 
+/// `tmpdir::hold` on every dir `agent`'s scratch can be in (`State::scratch_names`), the names
+/// read again where `now` can.
+fn hold_scratch(
+    now: Option<Names<'_>>,
+    state: &crate::state::State,
+    agent: &str,
+    tree: &str,
+) -> std::result::Result<(), String> {
+    let names = match now {
+        Some(read) => {
+            read(agent).map_err(|e| format!("the scratch names cannot be read again: {e}"))?
+        }
+        None => state.scratch_names(agent).map(str::to_string).collect(),
+    };
+    names
+        .iter()
+        .try_for_each(|name| crate::tmpdir::hold(name, tree))
+}
+
 /// The retire that held `agent`'s scratch removed `tree`: what runs from the scratch is
 /// stopped, then the folder goes.
 pub(crate) async fn delete_held_scratch(
@@ -2443,13 +2462,16 @@ pub(crate) async fn delete_held_scratch(
     agent: &str,
     tree: &str,
 ) -> Option<String> {
-    if !crate::tmpdir::holds(agent, tree) {
-        return None;
-    }
     let protect = protect_for(state, host, Some(agent));
-    let note = stop_in_scratch(state, host, agent, &*protect).await;
-    crate::tmpdir::retired_tree(agent, tree);
-    note
+    let mut notes = Vec::new();
+    for name in state.scratch_names(agent) {
+        if !crate::tmpdir::holds(name, tree) {
+            continue;
+        }
+        notes.extend(stop_in_scratch(state, host, name, &*protect).await);
+        crate::tmpdir::retired_tree(name, tree);
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// How long a retire waits for a closed pane's processes to leave the tree.
@@ -2550,7 +2572,14 @@ pub struct Here<'a> {
     /// A rule asked (`retire.requested.rule`), not a person: an up pane closes only over a
     /// tree left behind proven clean and pushed (#903).
     pub rule: bool,
+    /// The agent's scratch names as they are now, asked directly before the hold (#1627):
+    /// `state` is minutes old by then, and a spawn under an old name since made that dir its
+    /// own. An error refuses the retire. `None`: `state` is current.
+    pub names: Option<Names<'a>>,
 }
+
+/// `State::scratch_names` of an agent, read again.
+pub type Names<'a> = &'a (dyn Fn(&str) -> std::result::Result<Vec<String>, String> + Send + Sync);
 
 pub type Recheck<'a> = &'a (dyn Fn() -> Option<String> + Send + Sync);
 
@@ -2966,7 +2995,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         rule: h.rule,
                         prs: &gh_prs,
                     };
-                    try_path(&args, Some((&u, h.sock.as_ref())), h.recheck).await?
+                    try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names).await?
                 }
                 None => {
                     close_then_leave(&Leave {
@@ -3150,7 +3179,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 return Ok(d);
             }
             // Held before any pane closes: a close takes a scratch nothing holds (#1482).
-            if let Err(e) = crate::tmpdir::hold(&sp.request.agent, &wt) {
+            if let Err(e) = hold_scratch(h.names, h.state, &sp.request.agent, &wt) {
                 let why = format!("refusing to retire {wt}: {e}; nothing removed");
                 return Ok(Done {
                     ok: false,
@@ -3291,7 +3320,7 @@ fn blocked(
 /// step nothing recorded; the safety gates are that the path is a real linked worktree (its
 /// own checkout answers `worktree list`), not a main checkout, and nobody up claims it.
 pub async fn run_path(h: &PathArgs<'_>) -> Done {
-    match try_path(h, None, None).await {
+    match try_path(h, None, None, None).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -3518,7 +3547,7 @@ pub fn unheard(
 /// a refusal leaves the agent up, as for a recorded spawn. A standing lead is always refused.
 #[cfg(test)]
 pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Mux>) -> Done {
-    run_unrecorded_rechecked(u, h, sock, None).await
+    run_unrecorded_rechecked(u, h, sock, None, None).await
 }
 
 /// `run_unrecorded` with the host's stale-request check once its locks are held. With no
@@ -3528,6 +3557,7 @@ async fn run_unrecorded_rechecked(
     h: &PathArgs<'_>,
     sock: Option<&Mux>,
     recheck: Option<Recheck<'_>>,
+    names: Option<Names<'_>>,
 ) -> Done {
     if matches!(
         h.state.roles.get(&u.agent).map(|r| r.level),
@@ -3557,7 +3587,7 @@ async fn run_unrecorded_rechecked(
             Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
         };
     }
-    match try_path(h, Some((u, sock)), recheck).await {
+    match try_path(h, Some((u, sock)), recheck, names).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -3824,6 +3854,7 @@ async fn try_path(
     h: &PathArgs<'_>,
     up: Option<(&Unrecorded, Option<&Mux>)>,
     recheck: Option<Recheck<'_>>,
+    names: Option<Names<'_>>,
 ) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
     if h.wt.trim().is_empty() {
@@ -4187,7 +4218,7 @@ async fn try_path(
                     if let Some(d) = refused_by(recheck) {
                         return Ok(d);
                     }
-                    if let Err(e) = crate::tmpdir::hold(&u.agent, &wt) {
+                    if let Err(e) = hold_scratch(names, h.state, &u.agent, &wt) {
                         let why = format!("refusing to retire {wt}: {e}; nothing removed");
                         return Ok(done(RetireOutcome::Refused, why));
                     }
@@ -4274,6 +4305,7 @@ mod tests {
             data_dir: &data,
             sock: None,
             recheck: None,
+            names: None,
             rule: false,
         };
         let d = run_here(&here).await;
@@ -4322,6 +4354,7 @@ mod tests {
             data_dir: &data,
             sock: None,
             recheck: None,
+            names: None,
             rule: false,
         })
         .await;
@@ -4378,6 +4411,7 @@ mod tests {
             data_dir: &data,
             sock: None,
             recheck: None,
+            names: None,
             rule: false,
         };
         let d = run_here(&here).await;
@@ -4445,6 +4479,7 @@ mod tests {
             data_dir: data,
             sock: None,
             recheck: None,
+            names: None,
             rule: false,
         }
     }
@@ -6155,6 +6190,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             sock: Some(sock),
             recheck: None,
+            names: None,
             rule: false,
         })
         .await;
@@ -6184,6 +6220,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             sock: Some(sock),
             recheck: Some(&recheck),
+            names: None,
             rule: false,
         })
         .await;
@@ -6210,6 +6247,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             sock: Some(sock),
             recheck: Some(recheck),
+            names: None,
             rule: false,
         }
     }
@@ -6551,6 +6589,90 @@ profile = "p"
             calls.lock().unwrap()
         );
         assert!(f.wt.exists() && scratch.exists());
+        crate::tmpdir::remove(&scratch).unwrap();
+    }
+
+    /// #1627: a renamed agent's scratch keeps its spawn-time name (#711). A retire that does
+    /// not finish holds that dir from the floor's pass; one that does takes it.
+    #[tokio::test]
+    async fn a_renamed_agents_scratch_is_held_and_goes_with_its_tree() {
+        let (id, was) = ("agent:h/s/t-1", "agent:h/s/was");
+        for late in [true, false] {
+            SHORT_LINGER.set(late.then(|| Duration::from_secs(2)));
+            let f = fx();
+            let (mut s, sp) = no_hook_spawn(&f);
+            s.renamed.insert(was.into(), id.into());
+            let scratch = crate::tmpdir::dir(was).unwrap();
+            std::fs::create_dir_all(&scratch).unwrap();
+            let (sock, _) = herdr(f.co.parent().unwrap());
+            let child = std::sync::Mutex::new(None);
+            let closing = || {
+                if late {
+                    *child.lock().unwrap() = Some(standing_in(&f.wt));
+                }
+                None
+            };
+            let d = run_here(&here_with(&f, &s, &sp, sock, &closing)).await;
+            if let Some(c) = child.lock().unwrap().take() {
+                end(c);
+            }
+            if late {
+                assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+                // Hours later, as the floor's pass reads it: the agent gone, its spawn answered.
+                let gone = chrono::Utc::now() - chrono::Duration::hours(3);
+                let mut s = crate::state::State::default();
+                s.renamed.insert(was.into(), id.into());
+                let spawn = crate::state::Spawn::requested(
+                    sp.request.clone(),
+                    "agent:h/s/me".into(),
+                    "p".into(),
+                    gone,
+                )
+                .with_answer_for_test(sp.result().cloned(), None);
+                s.spawns.insert("e1".into(), spawn);
+                s.agents.insert_away(id.into(), gone);
+                assert!(crate::sweep::retired(&s, id), "the floor's pass judges it");
+                let taken = crate::sweep::retired_tmp_dirs(&s, "h");
+                assert!(!taken.contains(&scratch), "{taken:?}");
+                crate::tmpdir::remove(&scratch).unwrap();
+            } else {
+                assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+                assert!(!scratch.exists(), "goes with its tree");
+            }
+        }
+    }
+
+    /// #1627: the retire's state is minutes old at the hold. An alias that ended since leaves
+    /// the old dir to the new holder; names that cannot be read again refuse the retire.
+    #[tokio::test]
+    async fn the_hold_reads_the_scratch_names_again() {
+        let (id, was) = ("agent:h/s/t-1", "agent:h/s/was");
+        let f = fx();
+        let (mut s, sp) = no_hook_spawn(&f);
+        s.renamed.insert(was.into(), id.into());
+        let scratch = crate::tmpdir::dir(was).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        for unread in [true, false] {
+            let now = |agent: &str| match unread {
+                true => Err("no view".to_string()),
+                false => Ok(vec![agent.to_string()]),
+            };
+            let mut here = here_with(&f, &s, &sp, sock.clone(), &|| None);
+            here.names = Some(&now);
+            let d = run_here(&here).await;
+            if unread {
+                assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+                assert!(d.text.contains("no view"), "{}", d.text);
+                let calls = calls.lock().unwrap();
+                assert!(!calls.iter().any(|c| c.contains("pane.close")), "{calls:?}");
+                assert!(f.wt.exists());
+            } else {
+                assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+            }
+            assert!(!scratch.join(".retire-hold").exists());
+            assert!(scratch.exists(), "the new holder's");
+        }
         crate::tmpdir::remove(&scratch).unwrap();
     }
 
@@ -7973,6 +8095,7 @@ profile = "p"
                 data_dir: f.co.parent().unwrap(),
                 sock: Some(sock),
                 recheck: None,
+                names: None,
             }
         }
         // Dirty: the rule refuses — the pane and the operator's tree stay.
@@ -8056,6 +8179,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             sock: Some(sock),
             recheck: None,
+            names: None,
         })
         .await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
@@ -8218,6 +8342,7 @@ profile = "p"
             data_dir: f.co.parent().unwrap(),
             sock: Some(sock),
             recheck: None,
+            names: None,
             rule: false,
         };
         // Dirty first: refused, the pane stays, and the lead gets the BLOCKED.
