@@ -327,6 +327,8 @@ pub enum Known {
     MergeRequested(MergeRequested),
     #[serde(rename = "merge.waiting")]
     MergeWaiting(MergeWaiting),
+    #[serde(rename = "merge.started")]
+    MergeStarted(MergeStarted),
     #[serde(rename = "merge.result")]
     MergeResult(MergeResult),
     #[serde(rename = "merge.done")]
@@ -2151,6 +2153,11 @@ pub struct MergeRequested {
     pub skip_review: Option<String>,
 }
 
+/// The gate of the merge asked by `re` started on the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeStarted {}
+
 /// Why the merge asked by `re` has not started. The host that is to run it says so when the
 /// reason appears or changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2538,6 +2545,7 @@ impl Known {
             Self::TreesResult(_) => "trees.result",
             Self::MergeRequested(_) => "merge.requested",
             Self::MergeWaiting(_) => "merge.waiting",
+            Self::MergeStarted(_) => "merge.started",
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
@@ -2614,6 +2622,7 @@ impl Known {
             | Self::RestartResult(_)
             | Self::TreesResult(_)
             | Self::MergeWaiting(_)
+            | Self::MergeStarted(_)
             | Self::MergeResult(_)
             | Self::ReviewHandoff(_)
             | Self::UpdateRequested(_)
@@ -2683,6 +2692,7 @@ impl Known {
                 | Self::RetireResult(_)
                 | Self::TreesResult(_)
                 | Self::MergeWaiting(_)
+                | Self::MergeStarted(_)
                 | Self::MergeResult(_)
                 | Self::UpdateResult(_)
                 | Self::SweepResult(_)

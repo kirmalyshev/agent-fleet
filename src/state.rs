@@ -2858,6 +2858,7 @@ impl State {
                 );
             }
             Known::MergeWaiting(d) => self.move_merge(e, MergeMove::Waits(&d.why)),
+            Known::MergeStarted(_) => self.move_merge(e, MergeMove::Starts),
             // Only the host it names may answer, and only once.
             Known::MergeResult(d) => self.move_merge(e, MergeMove::Answered(d)),
             // `merge.done` ends the PR lifecycle in `apply_pr_lifecycle`; no flat slots remain
@@ -6096,7 +6097,7 @@ mod tests {
     /// #1607: what holds a merge back is part of its requested state.
     #[test]
     fn a_merge_waits_until_its_gate_starts_or_it_is_answered() {
-        use crate::event::{JobStarted, MergeRequested, MergeResult, MergeWaiting};
+        use crate::event::{JobStarted, MergeRequested, MergeResult, MergeStarted, MergeWaiting};
         let mut s = State::default();
         let request = |s: &mut State| {
             let req = by(
@@ -6163,6 +6164,19 @@ mod tests {
         s.apply(&waits(&id, "host:box", update.clone()));
         assert_eq!(s.merges[&id].run, MergeRun::Running, "a late wait");
         assert_eq!(s.merges[&id].waiting(), None);
+
+        // A gate that is the host's own child says it has no job.
+        let id = request(&mut s);
+        let started = |host: &str| {
+            by(host, Known::MergeStarted(MergeStarted {}))
+                .re(&id)
+                .into_event()
+        };
+        s.apply(&waits(&id, "host:box", gate.clone()));
+        s.apply(&started("host:mac"));
+        assert_eq!(s.merges[&id].waiting(), Some(&gate), "another host");
+        s.apply(&started("host:box"));
+        assert_eq!(s.merges[&id].run, MergeRun::Running);
 
         let id = request(&mut s);
         s.apply(&waits(&id, "host:box", gate.clone()));

@@ -1588,6 +1588,11 @@
           ],
           "type": "object"
         },
+        "MergeStarted": {
+          "additionalProperties": false,
+          "description": "The gate of the merge asked by `re` started on the host it names.",
+          "type": "object"
+        },
         "MergeWait": {
           "description": "A reader that does not know a `kind` cannot read a state that holds it: a later reason is\n`other` until every reader has its own kind.",
           "oneOf": [
@@ -4702,6 +4707,22 @@
             },
             "type": {
               "const": "merge.waiting",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/MergeStarted"
+            },
+            "type": {
+              "const": "merge.started",
               "type": "string"
             }
           },
