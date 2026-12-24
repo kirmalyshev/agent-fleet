@@ -64,6 +64,13 @@ jobs:
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
       run: scripts/ci-test.sh
+    - name: What the cache holds (measurement only)
+      timeout-minutes: 3
+      run: |
+        du -sm ~/.cargo/registry/* ~/.cargo/git target target/debug/* 2>/dev/null
+        du -sm target/debug/incremental/* target/debug/build/* target/debug/deps/* 2>/dev/null | sort -rn | head -40
+        find target -name '*.rlib' -o -name '*.rmeta' | wc -l
+        find target -type f -executable -size +20M -exec ls -l {} +
 
   # The check the merge gate reads. It runs whatever became of its parts and passes only when each
   # succeeded: a skipped job would count as success.
