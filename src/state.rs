@@ -2202,6 +2202,16 @@ impl State {
                     Some(h) if starting => h.agents,
                     _ => d.agents,
                 };
+                // A breakdown left out is the one of that `breakdown_at` reported before (#1526).
+                let mut disk = d.disk.clone();
+                if let Some(new) = &mut disk
+                    && new.breakdown.is_empty()
+                    && new.breakdown_at.is_some()
+                    && let Some(old) = before.and_then(|h| h.disk.as_ref())
+                    && old.breakdown_at == new.breakdown_at
+                {
+                    new.breakdown = old.breakdown.clone();
+                }
                 self.hosts.insert(
                     d.host.clone(),
                     Host {
@@ -2209,7 +2219,7 @@ impl State {
                         disk_total: d.disk_total,
                         agents,
                         machine: d.machine.clone(),
-                        disk: d.disk.clone(),
+                        disk,
                         repos,
                         claude_untrusted,
                         commit: d.commit.clone(),
@@ -6496,6 +6506,59 @@ mod tests {
         );
         let h = &s.hosts["h"];
         assert!(h.repos.is_empty() && h.repos_known(), "it serves none now");
+    }
+
+    /// #1526: a breakdown left out is told from one measured and empty by its `breakdown_at`.
+    #[test]
+    fn a_health_without_the_breakdown_keeps_the_one_of_the_same_measurement() {
+        let mut s = State::default();
+        let mut secs = 0;
+        let mut report = |disk: serde_json::Value| {
+            let data = serde_json::json!({
+                "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0, "disk": disk,
+            });
+            let d: HostHealth = serde_json::from_value(data).unwrap();
+            let mut e = ev(ActorKind::Host, Known::HostHealth(Box::new(d)));
+            secs += 60;
+            e.ts += chrono::Duration::seconds(secs);
+            s.apply(&e.into_event());
+            let d = s.hosts["h"].disk.clone();
+            d.map(|d| {
+                (
+                    d.sampled_at,
+                    d.breakdown.into_iter().map(|e| e.path).collect::<Vec<_>>(),
+                )
+            })
+        };
+        let at = |m: i64| Utc::now() + chrono::Duration::minutes(m);
+        let (t0, t1, t2) = (at(0), at(1), at(30));
+        let had = |at, paths: &[&str]| {
+            Some((at, paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()))
+        };
+        let list = |p: &str| serde_json::json!([{ "root": "cache", "path": p, "bytes": 9 }]);
+        // The shape every host writes today: the list in each report.
+        let full = |at, m, p| serde_json::json!({ "sampled_at": at, "breakdown_at": m, "breakdown": list(p) });
+        let short = |at, m| serde_json::json!({ "sampled_at": at, "breakdown_at": m });
+        assert_eq!(report(full(t0, t0, "/a")), had(t0, &["/a"]));
+        assert_eq!(report(full(t1, t0, "/a")), had(t1, &["/a"]));
+        assert_eq!(report(short(t2, t0)), had(t2, &["/a"]), "left out: kept");
+        assert_eq!(report(short(t2, t0)), had(t2, &["/a"]), "and again");
+        assert_eq!(report(short(t2, t1)), had(t2, &[]), "measured, and empty");
+        assert_eq!(
+            report(full(t2, t2, "/b")),
+            had(t2, &["/b"]),
+            "measured anew"
+        );
+        let none = serde_json::json!({ "sampled_at": t2 });
+        assert_eq!(
+            report(none),
+            had(t2, &[]),
+            "never measured: nothing is kept"
+        );
+        assert_eq!(report(full(t2, t2, "/b")), had(t2, &["/b"]));
+        // The report a host sends as it starts has no disk; the full one after it brings the list.
+        assert_eq!(report(serde_json::Value::Null), None);
+        assert_eq!(report(short(t2, t2)), had(t2, &[]), "nothing to keep");
     }
 
     #[test]
