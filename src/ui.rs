@@ -520,17 +520,21 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
 /// The open asks, oldest first (`ask ls`): id, age, task, asker and the question's head.
 pub fn asks(s: &State, now: DateTime<Utc>) -> String {
     let mut out = format!(
-        "{:<28} {:>7}  {:<24} {:<24} QUESTION\n",
-        "ASK", "AGE", "TASK", "ASKER"
+        "{:<28} {:>7}  {:<24} {:<24} {:<24} QUESTION\n",
+        "ASK", "AGE", "TASK", "ASKER", "FOR"
     );
-    for (id, a) in s
+    for (id, state, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, x)| x.open().map(|a| (id, x, a)))
     {
+        let waits_on = match state {
+            crate::state::AskState::Passed(p) => format!("card {}", p.card),
+            _ => s.answerer(a).unwrap_or_else(|| "operator".into()),
+        };
         let _ = writeln!(
             out,
-            "{id:<28} {:>7}  {:<24} {:<24} {}",
+            "{id:<28} {:>7}  {:<24} {:<24} {waits_on:<24} {}",
             ago(now, a.since),
             a.task.as_deref().unwrap_or("-"),
             a.by,
@@ -1383,6 +1387,8 @@ mod tests {
                 recommendation: None,
                 context: None,
                 cause: None,
+                rung_lead: false,
+                rung_root: false,
                 since: now - chrono::Duration::minutes(2),
             }),
         );
@@ -1426,6 +1432,8 @@ mod tests {
                     recommendation: None,
                     context: None,
                     cause: None,
+                    rung_lead: false,
+                    rung_root: false,
                     since: now - chrono::Duration::minutes(5),
                 }),
             );
@@ -1453,6 +1461,8 @@ mod tests {
                     recommendation: None,
                     context: None,
                     cause: None,
+                    rung_lead: false,
+                    rung_root: false,
                     since: now,
                 },
                 reason: "moot".into(),

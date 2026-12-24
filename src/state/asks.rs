@@ -39,6 +39,11 @@ pub struct Ask {
     /// `ask.raised`'s `passes` (#1750).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
+    /// A host rang the one it waits on again (#1750), then the root coordinator: once each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rung_lead: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rung_root: bool,
     pub since: DateTime<Utc>,
 }
 
@@ -608,6 +613,59 @@ impl State {
             .find(|a| *a != asker && self.agents.contains_key(a))
     }
 
+    /// Whom a question `me` raises is for (#1750): an implementer's goes to its lead, one with no
+    /// lead to the coordinator. `None`: the operator, as for anyone else, and for an implementer
+    /// whose lead is a person.
+    pub fn addressee_of(&self, me: &str) -> Option<String> {
+        if self.roles.get(me)?.level != Level::Implementer {
+            return None;
+        }
+        match self.tree_lead(me) {
+            Some(l) if l != COORDINATOR && !crate::event::is_agent_id(&l) => None,
+            Some(l) => Some(l),
+            None => Some(COORDINATOR.into()),
+        }
+    }
+
+    /// The questions waiting on the agents under `prefix` (one host's session, `agent_prefix`) to ring again (#1750), as `(ask, whom, question)`: after
+    /// `min` without an answer the one it waits on, after twice that the root coordinator. It
+    /// never becomes the operator's by this.
+    pub fn asks_to_ring<'a>(
+        &'a self,
+        prefix: &str,
+        now: DateTime<Utc>,
+        min: chrono::Duration,
+    ) -> Vec<(&'a String, String, &'a Ask)> {
+        self.asks
+            .iter()
+            .filter_map(|(id, a)| match a {
+                AskState::Open(a) if a.addressee.is_some() => Some((id, a)),
+                _ => None,
+            })
+            .filter_map(|(id, a)| {
+                let waits_on = self.answerer(a)?;
+                let to = if !a.rung_lead {
+                    (now - a.since >= min).then_some(waits_on)?
+                } else {
+                    let root = self.coordinator()?;
+                    let due = !a.rung_root && now - a.since >= min * 2;
+                    (due && root != waits_on && root != a.by).then(|| root.to_string())?
+                };
+                to.starts_with(prefix).then_some((id, to, a))
+            })
+            .collect()
+    }
+
+    /// A host's `STILL-WAITING` about the question `ask`.
+    pub(super) fn ask_rung(&mut self, ask: &str) {
+        if let Some(AskState::Open(a)) = self.asks.get_mut(ask) {
+            if a.rung_lead {
+                a.rung_root = true;
+            }
+            a.rung_lead = true;
+        }
+    }
+
     /// The ask of `a`, while the operator is the one it waits on: not one for a lead that can
     /// take it, nor one another card passes on (#1750).
     pub fn operators_open<'a>(&self, a: &'a AskState) -> Option<&'a Ask> {
@@ -922,6 +980,8 @@ impl State {
                         why: d.why.clone(),
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
+                        rung_lead: false,
+                        rung_root: false,
                         since: ts,
                     }),
                 );
@@ -958,8 +1018,20 @@ impl State {
                     *ask = next;
                     if matches!(ask, AskState::Withdrawn(_)) {
                         for other in self.asks.values_mut() {
-                            if let Some(back) = other.next(&AskMove::Returned { card: re }) {
-                                *other = back;
+                            // Answered in chat: the questions are closed with that answer, not
+                            // put back to the lead as if nobody had answered.
+                            let moved = match other {
+                                AskState::Passed(p) if p.card == *re && d.answer.is_some() => other
+                                    .next(&AskMove::Withdrawn {
+                                        reason: &d.reason,
+                                        answer: d.answer.as_deref(),
+                                        by: &e.actor.id,
+                                        at: ts,
+                                    }),
+                                _ => other.next(&AskMove::Returned { card: re }),
+                            };
+                            if let Some(next) = moved {
+                                *other = next;
                             }
                         }
                     }
@@ -1201,6 +1273,39 @@ mod tests {
         assert_eq!(back.asks[&q.id], s.asks[&q.id]);
         s.apply(&withdraw(&card.id));
         assert!(matches!(s.asks[&q.id], AskState::Open(_)));
+
+        // A lead renamed and a coordinator replaced lose no question; an unanswered one rings the
+        // lead again, then the coordinator, once each, and stays the lead's.
+        let min = chrono::Duration::minutes(5);
+        let t = s.asks[&q.id].ask().since;
+        let rings = |s: &State, at: i32| {
+            (s.asks_to_ring("agent:h/s/", t + min * at, min).into_iter())
+                .filter(|(id, ..)| **id == q.id)
+                .map(|(_, to, _)| to)
+                .collect::<Vec<_>>()
+        };
+        let mut r = s.clone();
+        assert!(rings(&r, 0).is_empty());
+        assert_eq!(rings(&r, 1), [lead]);
+        // Another session's host on the same machine rings nothing.
+        assert!(r.asks_to_ring("agent:h/t/", t + min, min).is_empty());
+        r.ask_rung(&q.id);
+        assert!(rings(&r, 1).is_empty());
+        assert_eq!(rings(&r, 2), [root]);
+        r.ask_rung(&q.id);
+        assert!(rings(&r, 9).is_empty());
+        r.roles.remove(root);
+        r.apply(&role(other, Level::RootCoordinator));
+        r.apply(&down(lead));
+        assert_eq!(r.answerer(r.asks[&q.id].ask()).as_deref(), Some(other));
+        r.renamed.insert(lead.into(), "agent:h/s/lead2".into());
+        r.agents
+            .insert("agent:h/s/lead2".into(), r.agents[root].clone());
+        assert_eq!(
+            r.answerer(r.asks[&q.id].ask()).as_deref(),
+            Some("agent:h/s/lead2")
+        );
+        assert!(r.may_answer("agent:h/s/lead2", r.asks[&q.id].ask()));
 
         // The lead's answer is kept as the lead's, off the board, and the first one stays.
         s.apply(&answer(lead, &q.id, false));

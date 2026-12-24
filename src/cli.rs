@@ -358,6 +358,10 @@ pub(crate) enum Cmd {
         /// One sentence: why the rule applies here. Required to raise an ask.
         #[arg(long)]
         why: Option<String>,
+        /// A question of your team that this card passes on to the operator (its ask id);
+        /// repeatable. The operator's answer reaches its asker too.
+        #[arg(long)]
+        passes: Vec<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
         /// question. "label — one-line detail" puts the detail under the label on the card,
@@ -999,6 +1003,9 @@ pub(crate) enum TaskCmd {
 pub(crate) enum AskCmd {
     /// The open asks: id, age, task, asker and the head of each question.
     Ls,
+    /// Answer a question that is for you: an implementer's to its lead, or any such question as
+    /// the root coordinator. The asker is told it is yours, not the operator's.
+    Answer { ask: String, text: String },
     /// Every question in the log, open or not, with its answer, the operator's tick and the time
     /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
     Log {

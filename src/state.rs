@@ -2442,6 +2442,9 @@ impl State {
                         }
                     }
                     ActorKind::Host if d.kind == STILL_WAITING => {
+                        if let Some(re) = &e.re {
+                            self.ask_rung(re);
+                        }
                         if let Some(w) = self
                             .waiting
                             .values_mut()

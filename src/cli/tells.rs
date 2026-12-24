@@ -458,7 +458,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                 let event = if ask {
                     let (lead, reference, _) = state.ask_names(&me.id, &task, None, None);
                     Known::AskRaised(AskRaised {
-                        addressee: None,
+                        addressee: state.addressee_of(&me.id).map(|_| to.clone()),
                         passes: vec![],
                         note_options: vec![],
                         not_urgent: false,
@@ -497,7 +497,11 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
             }
         };
         if let Some(id) = raised.filter(|_| ask) {
-            text = format!("{text} {}", state::ask_note(&id));
+            let note = match state.addressee_of(&me.id) {
+                Some(_) => state::how_to_answer(&id),
+                None => state::ask_note(&id),
+            };
+            text = format!("{text} {note}");
         }
     }
     let text = if rerouted {

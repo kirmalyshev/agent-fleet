@@ -589,6 +589,27 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
         )
         .await;
     }
+    for (id, to, ask) in state.asks_to_ring(&prefix, Utc::now(), min) {
+        if state.outside_tree(&to) {
+            continue;
+        }
+        let (by, q) = (short(&ask.by), &ask.question);
+        host.publish(
+            host.presence(Known::MsgSent(MsgSent {
+                to: to.clone(),
+                kind: crate::state::STILL_WAITING.into(),
+                reference: id.clone(),
+                text: format!(
+                    "{by} still waits for an answer: \"{q}\" {}",
+                    crate::state::how_to_answer(id)
+                ),
+                closes: Vec::new(),
+                group: None,
+            }))
+            .re(id),
+        )
+        .await;
+    }
 }
 
 /// How long a candidate a PR lookup kept waits for its next one (#1444): the fleet shares
