@@ -29,16 +29,25 @@ logs="$(dirname "$tree")/merge-gate.logs"
 log="$logs/$n.log"
 
 step() { echo "merge gate: $*"; }
+now() { date +%s; }
 fail() { echo "MERGE GATE: $*" >&2; exit 1; }
 # cargo <args>, its output kept in the log; a failure says what failed.
 build() {
     step "cargo $1"
     : >"$log"
+    from=$(now)
     cargo "$@" >"$log" 2>&1 || {
         "$here/gate-report.sh" "$log" >&2
         echo "the whole output: $log" >&2
         fail "cargo $1 failed on the merge result"
     }
+    step "cargo $1 took $(($(now) - from))s"
+}
+# Where the test step's time went: the compile, and each test binary of 10 s or more.
+slow() {
+    awk '/Finished `test` profile/ { sub(/.* in /, ""); print "merge gate: compiling the tests took " $0; next }
+        $1 == "Running" { bin = $2 == "unittests" ? $3 : $2 }
+        /^test result:/ && $NF + 0 >= 10 { print "merge gate: " bin " ran " $NF }' "$log"
 }
 
 # Build the merge here, not from GitHub's refs/pull/N/merge: that ref goes stale after a base push
@@ -74,10 +83,12 @@ AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents trip
 
 mkdir -p "$logs"
 find "$logs" -type f -name '*.log' -mtime +7 -delete
-build build
+# No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
+# compiles the tests.
 build clippy --all-targets -- -D warnings
 # shellcheck disable=SC2086
 build test -- $skip
+slow
 rm -f "$log"
 
 # The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
@@ -85,6 +96,7 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     git diff --name-only "$base_tip" HEAD |
         grep -Eq '^src/(state\.rs|state/|event\.rs|idle_state\.rs)'; then
     step "reducer touched: replaying the event log against the base tip"
+    from=$(now)
     old="$(dirname "$tree")/merge-gate.replay"
     if [ ! -e "$old/.git" ]; then
         git worktree prune
@@ -97,6 +109,7 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     out=$(target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
         --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) || rc=$?
     echo "$out"
+    step "replay, with the base tip's build, took $(($(now) - from))s"
     if [ "$rc" = 0 ]; then
         step "replay: no difference"
     else

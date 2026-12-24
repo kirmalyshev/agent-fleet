@@ -441,29 +441,12 @@ fn rotation_lock_path(cfg_dir: &Path) -> PathBuf {
 
 /// An exclusive flock for one read-table-write turn. No process holds it across the swap: the
 /// `pid` in `Rotating` is the long-lived ownership proof, this lock only makes each write atomic.
-async fn rotation_lock(cfg_dir: &Path) -> Result<crate::client::Held> {
-    use rustix::fs::{FlockOperation, flock};
-
+async fn rotation_lock(cfg_dir: &Path) -> Result<crate::lock::Held> {
     let path = rotation_lock_path(cfg_dir);
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match flock(&f, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(crate::client::Held(f)),
-            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("another rotation writer holds {}", path.display());
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(e) => bail!("lock {}: {e}", path.display()),
-        }
+    let (limit, poll) = (Duration::from_secs(5), Duration::from_millis(20));
+    match crate::lock::lock_within(&path, limit, poll).await? {
+        Some(held) => Ok(held),
+        None => bail!("another rotation writer holds {}", path.display()),
     }
 }
 

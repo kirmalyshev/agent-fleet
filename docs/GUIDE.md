@@ -565,7 +565,8 @@ machine that is to run one:
 4. Add the `cursor` profile to `fleet.toml` if `init` did not (see `docs/fleet.example.toml`).
 
 Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. The
-fleet cannot drive Grok Build yet: where `cursor-agent --version` answers `grok …`, a `cursor`
+fleet does not start Grok Build yet (`kind = "grok"` is refused until its guard is proven on a
+live run): where `cursor-agent --version` answers `grok …`, a `cursor`
 spawn and `coordinator cursor` refuse, and `init` writes no `cursor` profile.
 
 Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for
@@ -694,10 +695,10 @@ repository (`[watch_prs]`, above), and the shell probes configured in `[coordina
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
 one line and no model turn. An agent that ended its turn waiting on CI gets one `CHECKS` tell
 when its PR's checks at that head end, green or red, unless it already sent READY there.
-A repository with a `[merge] gate` whose default branch is red (a workflow that also runs on PRs failed its newest
-push run; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
+A repository with a `[merge] gate` whose default branch is red (a job of a workflow that also runs on PRs failed in a
+push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
-whose body has `Fixes-main: <failed sha>` until a run there is green.
+whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -1434,6 +1435,12 @@ implementer raise a question for the lead, not a card. The lead answers it (`age
 the operator's answer reaches both. With the lead gone it waits on the coordinator, and with no
 coordinator either, on the operator. One left unanswered rings the lead again, then the coordinator
 (`host --waiting-min`). A `BLOCKED` tell raises a blocker its recipient owns, as before.
+
+`agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
+the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and
+asker, and the `ASK` and `QUESTION` tells between agents (their reply is paired by `ref`, a
+guess). `--guesses <file>` counts judgements of old questions beside the ticks, never as ticks;
+the command judges nothing itself (#1741).
 
 ### Standing leads
 

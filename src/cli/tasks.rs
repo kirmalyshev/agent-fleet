@@ -869,6 +869,26 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             ctx.client()?.write_unspooled(&e).await?;
             println!("answered {id}; its asker is told");
         }
+        Some(AskCmd::Log {
+            since,
+            json,
+            guesses,
+        }) => {
+            let guesses: Vec<asklog::Guess> = match guesses {
+                Some(f) => serde_json::from_slice(
+                    &std::fs::read(f).with_context(|| format!("read {}", f.display()))?,
+                )
+                .with_context(|| format!("{}: not a list of guesses", f.display()))?,
+                None => Vec::new(),
+            };
+            let events = ctx.client()?.events_of(&asklog::TYPES, None).await?;
+            let since = since.map(|s| now - chrono::Duration::seconds(s));
+            let record = asklog::record(&events, &guesses, since);
+            match json {
+                true => println!("{}", serde_json::to_string_pretty(&record)?),
+                false => print!("{}", asklog::text(&record)),
+            }
+        }
         Some(AskCmd::Withdraw {
             ask,
             reason,

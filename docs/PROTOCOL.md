@@ -1796,8 +1796,14 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
   while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
   `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
-  `quota:<program>`, and `root-idle`: the root coordinator not working while a task is open and no
-  open task's owner is working, #212, the one stall nobody above it can ring). Once a card has held for `escalate_min` (default 15) the host writes one
+  `quota:<program>`, and `root-idle`: the root coordinator not working while there is a task it
+  can act on and no owner of one is working, #212, the one stall nobody above it can ring). What it
+  can act on (#1779), for this card and for the `WAKE` it gets: every open task but one with an
+  open question to a person by it or the owner; one of a domain lead that is up, or of an agent
+  under one; one whose owner declared `wait`; and one with an open blocker or an unfinished dep.
+  Both name only those, and neither speaks again unless one of them was not in the set it last
+  named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. A task that a blocker, a question, a dependency or a
+  wait took off the list is forgotten, so it is news once that ends. Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
   agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
   clears it. It shows in the board's Inbox, and the root gets `DECISION` at once, not after
@@ -2556,6 +2562,19 @@ so `agent-fleet kill` refuses them; `grok leader kill` stops the leaders.
 Grok also installs itself as `cursor-agent`, so that name is no proof of Cursor's CLI. A `cursor`
 spawn and `coordinator cursor` run `cursor-agent --version` and refuse when the answer starts with
 `grok `, before any tree is made; `init` then writes no `cursor` profile.
+
+A profile of `kind = "grok"` is refused at spawn for now: no live run has shown that Grok honours
+the guard's `failClosed`, that the matcher catches its shell tool and that the hook runs before an
+allow rule or a prompt, and nothing lifts the refusal but a later build. What a spawn then does:
+the profile may pick the model and the reasoning effort only, and the fleet adds `--trust
+--permission-mode default`. The agent's `HOME` is `home` inside its scratch folder, so it goes
+when the scratch does, since Grok loads permission rules from `$HOME/.claude/settings.json`;
+`GROK_HOME`, the `XDG_*` folders, cargo's, rustup's, gh's and git's stay where they were. The
+guard is `.grok/hooks/agent-fleet.json` in the agent's tree (`failClosed`, kept out of git by
+`info/exclude`), so a person's own Grok never runs it. The spawn fails unless `grok --trust
+inspect --json`, run with the agent's environment, shows no permission rule, the folder trusted
+and that hook on. It never works in place. Its signed-out screen is a blocking screen. The
+folder stays in Grok's `trusted_folders.toml`.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
@@ -3549,7 +3568,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    wholesale and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
    is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
-   `cargo build`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, skipping the tests named in
+   `cargo clippy --all-targets -- -D warnings` and `cargo test` (which builds the binary too), printing how long each
+   took and each test binary of 10 s or more, skipping the tests named in
    `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; a failed cargo step also prints the failed tests and the start
    of their messages, and the path of its whole output, `merge-gate.logs/<pr>.log` beside the checkout (#1760). The
    required CI checks still apply after it (it adds to them; a repository with none merges on the gate alone).
@@ -3613,17 +3633,21 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    like a rewind; `--allow-pin-rewind=<reason>` lets it through with the reason printed.
    With a `gate` in the effective `[merge]` (step 1: CI a merge did not wait for then runs on
    the base after it) and a base branch that requires a status check (protection or a ruleset;
-   without one the gate alone decides and no run is judged): before the gate, and again right before the merge, the base branch is not red (#1433): the
-   newest finished push run of each workflow that also runs on pull requests did not fail
-   (`gh run list`; a run going, cancelled or skipped says nothing, and only the last 50 are
-   read). A failed run also says nothing when every job of it that did not pass was cancelled before
+   without one the gate alone decides and no run is judged): before the gate, and again right before the merge, the base branch is not red (#1433): in the
+   push runs of each workflow that also runs on pull requests, no failure newer than the last
+   green run still stands (`gh run list`; only the last 50 runs are read). A failed run says nothing when every job of it that did not pass was cancelled before
    any step of its own ran (#320), or failed with no runner and no step (Actions billing refused
    it); jobs that cannot be read leave it failed. The tick names each run with such a cancelled
-   job to the root in one `CHECKS`, to re-run. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
+   job to the root in one `CHECKS`, to re-run. A failed job, by name, stands until the job of that
+   name passes in a newer push run, which may still be going; cancelled, skipped or still running
+   proves nothing, so every failed job must pass, and a later job that fails is red from that run on.
+   A failed run whose failed jobs are not known stands, as does any failure, until a whole newer
+   run is green. The jobs of running and cancelled runs are read only while a failed run is newer
+   than the last green one. The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
-   the last green and the failed commit, again only for a new episode or once the tell has left
+   the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
    the mail.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
