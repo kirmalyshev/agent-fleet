@@ -3215,7 +3215,7 @@ disk floor's pass takes the dir, so a refused, failed or unanswered retire keeps
 renamed into place; when it cannot be written the retire refuses before any pane closes (#1482).
 An empty hold, or one that cannot be read, holds too: the floor's pass takes a dir with an empty
 hold only once every tree the agent's spawns name is gone. The retire
-that removes the tree stops what runs from the dir (#1440), then removes it; until then those
+that removes the tree stops what runs from the dir (#1440), then removes it. A renamed agent's dir keeps the name of its spawn (#711), so the hold, this removal and the floor's pass each look at the agent's name and at the free names it was renamed from, while the alias lasts (#1627); until then those
 processes are left with it; a new spawn under the name removes the hold first, so an
 older retire no longer touches it. Once the tree is gone by another way, the floor's pass takes
 the dir of an agent gone for good. Best effort — a pane that

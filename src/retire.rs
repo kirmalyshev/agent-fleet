@@ -2251,6 +2251,13 @@ async fn stop_in_scratch(
     stop_scratch(&them, protect).await
 }
 
+/// `tmpdir::hold` on every dir `agent`'s scratch can be in (`State::scratch_names`).
+fn hold_scratch(state: &crate::state::State, agent: &str, tree: &str) -> Result<(), String> {
+    state
+        .scratch_names(agent)
+        .try_for_each(|name| crate::tmpdir::hold(name, tree))
+}
+
 /// The retire that held `agent`'s scratch removed `tree`: what runs from the scratch is
 /// stopped, then the folder goes.
 pub(crate) async fn delete_held_scratch(
@@ -2259,13 +2266,16 @@ pub(crate) async fn delete_held_scratch(
     agent: &str,
     tree: &str,
 ) -> Option<String> {
-    if !crate::tmpdir::holds(agent, tree) {
-        return None;
-    }
     let protect = protect_for(state, host, Some(agent));
-    let note = stop_in_scratch(state, host, agent, &*protect).await;
-    crate::tmpdir::retired_tree(agent, tree);
-    note
+    let mut notes = Vec::new();
+    for name in state.scratch_names(agent) {
+        if !crate::tmpdir::holds(name, tree) {
+            continue;
+        }
+        notes.extend(stop_in_scratch(state, host, name, &*protect).await);
+        crate::tmpdir::retired_tree(name, tree);
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// How long a retire waits for a closed pane's processes to leave the tree.
@@ -2966,7 +2976,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 return Ok(d);
             }
             // Held before any pane closes: a close takes a scratch nothing holds (#1482).
-            if let Err(e) = crate::tmpdir::hold(&sp.request.agent, &wt) {
+            if let Err(e) = hold_scratch(h.state, &sp.request.agent, &wt) {
                 let why = format!("refusing to retire {wt}: {e}; nothing removed");
                 return Ok(Done {
                     ok: false,
@@ -4003,7 +4013,7 @@ async fn try_path(
                     if let Some(d) = refused_by(recheck) {
                         return Ok(d);
                     }
-                    if let Err(e) = crate::tmpdir::hold(&u.agent, &wt) {
+                    if let Err(e) = hold_scratch(h.state, &u.agent, &wt) {
                         let why = format!("refusing to retire {wt}: {e}; nothing removed");
                         return Ok(done(RetireOutcome::Refused, why));
                     }
@@ -6368,6 +6378,56 @@ profile = "p"
         );
         assert!(f.wt.exists() && scratch.exists());
         crate::tmpdir::remove(&scratch).unwrap();
+    }
+
+    /// #1627: a renamed agent's scratch keeps its spawn-time name (#711). A retire that does
+    /// not finish holds that dir from the floor's pass; one that does takes it.
+    #[tokio::test]
+    async fn a_renamed_agents_scratch_is_held_and_goes_with_its_tree() {
+        let (id, was) = ("agent:h/s/t-1", "agent:h/s/was");
+        for late in [true, false] {
+            SHORT_LINGER.set(late.then(|| Duration::from_secs(2)));
+            let f = fx();
+            let (mut s, sp) = no_hook_spawn(&f);
+            s.renamed.insert(was.into(), id.into());
+            let scratch = crate::tmpdir::dir(was).unwrap();
+            std::fs::create_dir_all(&scratch).unwrap();
+            let (sock, _) = herdr(f.co.parent().unwrap());
+            let child = std::sync::Mutex::new(None);
+            let closing = || {
+                if late {
+                    *child.lock().unwrap() = Some(standing_in(&f.wt));
+                }
+                None
+            };
+            let d = run_here(&here_with(&f, &s, &sp, sock, &closing)).await;
+            if let Some(c) = child.lock().unwrap().take() {
+                end(c);
+            }
+            if late {
+                assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+                // Hours later, as the floor's pass reads it: the agent gone, its spawn answered.
+                let gone = chrono::Utc::now() - chrono::Duration::hours(3);
+                let mut s = crate::state::State::default();
+                s.renamed.insert(was.into(), id.into());
+                let spawn = crate::state::Spawn::requested(
+                    sp.request.clone(),
+                    "agent:h/s/me".into(),
+                    "p".into(),
+                    gone,
+                )
+                .with_answer_for_test(sp.result().cloned(), None);
+                s.spawns.insert("e1".into(), spawn);
+                s.agents.insert_away(id.into(), gone);
+                assert!(crate::sweep::retired(&s, id), "the floor's pass judges it");
+                let taken = crate::sweep::retired_tmp_dirs(&s, "h");
+                assert!(!taken.contains(&scratch), "{taken:?}");
+                crate::tmpdir::remove(&scratch).unwrap();
+            } else {
+                assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+                assert!(!scratch.exists(), "goes with its tree");
+            }
+        }
     }
 
     /// #1444: what `git worktree remove` would refuse on refuses before the close too.

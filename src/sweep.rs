@@ -2635,13 +2635,7 @@ pub fn retired_tmp_since(
         .filter(|sp| sp.request.host == host)
         .map(|sp| sp.request.agent.as_str())
         .filter(|a| retired(s, a))
-        // A renamed agent's scratch dir keeps the name it was spawned with (#711).
-        .flat_map(|a| {
-            let olds = s.renamed.iter().filter(move |(_, now)| *now == a);
-            std::iter::once(a)
-                .chain(olds.map(|(old, _)| old.as_str()))
-                .map(move |dir_of| (a, dir_of))
-        })
+        .flat_map(|a| s.scratch_names(a).map(move |dir_of| (a, dir_of)))
         // A retire of it did not remove its tree: its scratch may be all that is left of the
         // run (#1444).
         .filter_map(|(a, dir_of)| {
