@@ -474,6 +474,10 @@ pub struct Blocker {
 /// over: the turn that raised it is still ending.
 const WAIT_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 
+/// How long a task has no owner before it is the coordinator's (#1852): a lead creates a task
+/// and gives it away seconds later, and in between it is nobody's news.
+const UNOWNED_GRACE: chrono::Duration = chrono::Duration::minutes(2);
+
 /// The start of the `WAKE` that tells an idle coordinator which tasks it can act on (#1779).
 pub const IDLE_WITH: &str = "idle with ";
 
@@ -490,7 +494,56 @@ pub fn named_tasks(tasks: &[(&str, &Task)]) -> String {
     }
 }
 
+/// Ids of the 3 oldest of `ids`, then how many more.
+fn first_ids(ids: &[&str]) -> String {
+    let shown = ids[..ids.len().min(3)].join(", ");
+    match ids.len().saturating_sub(3) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 impl State {
+    /// The `WAKE` to an idle coordinator about `open`, on one line, to type into a pane: what is
+    /// wrong with each kind, by id, and the commands that settle it (#1852).
+    pub fn idle_wake(&self, open: &[(&str, &Task)]) -> String {
+        let (mut unowned, mut gone, mut owned) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, t) in open {
+            match &t.phase {
+                TaskPhase::Queued => unowned.push(*id),
+                TaskPhase::Orphaned { .. } => gone.push(*id),
+                _ if t
+                    .owner_or_finisher()
+                    .is_some_and(|o| !self.agents.contains_key(o)) =>
+                {
+                    gone.push(*id)
+                }
+                _ => owned.push(*id),
+            }
+        }
+        let kinds: Vec<_> = [
+            ("no owner", &unowned),
+            ("its owner is gone", &gone),
+            ("yours or your agents'", &owned),
+        ]
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(kind, ids)| format!("{kind}: {}", first_ids(ids)))
+        .collect();
+        let mut text = format!(
+            "{IDLE_WITH}{} open task(s): {}",
+            open.len(),
+            kinds.join("; ")
+        );
+        if !unowned.is_empty() || !gone.is_empty() {
+            text += ". For one with no owner or a gone one: give it away \
+                     `agent-fleet task add <task> --to <agent>`, close it \
+                     `agent-fleet task rm <task>` (finished: `task done`), or say what it \
+                     waits for `agent-fleet block <task> \"<what>\"`";
+        }
+        text
+    }
+
     /// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
     /// recipient) is answered once the lead told it something since; that is no hold.
     pub(crate) fn blocker_answered(&self, id: &str, b: &Blocker) -> bool {
@@ -513,8 +566,9 @@ impl State {
     /// The open tasks the coordinator can act on now (#1779), oldest first: what its `WAKE`
     /// and the `root-idle` card are about. Left out: a task with an open question to a person
     /// by the coordinator or its owner; one of a domain lead that is up, or of an agent under
-    /// one; and one whose owner declared a wait, or that has an open blocker or unfinished dep.
-    pub fn coordinator_work(&self) -> Vec<(&str, &Task)> {
+    /// one; one whose owner declared a wait, or that has an open blocker or unfinished dep; and
+    /// one that has had no owner for less than `UNOWNED_GRACE`.
+    pub fn coordinator_work(&self, now: DateTime<Utc>) -> Vec<(&str, &Task)> {
         let Some(root) = self.coordinator() else {
             return Vec::new();
         };
@@ -534,6 +588,13 @@ impl State {
                     return false;
                 }
                 let owner = t.owner_or_finisher();
+                let freed = match &t.phase {
+                    TaskPhase::Orphaned { released_at, .. } => (*released_at).max(t.since),
+                    _ => t.since,
+                };
+                if owner.is_none() && now - freed < UNOWNED_GRACE {
+                    return false;
+                }
                 let asked = self.asks.values().filter_map(|a| a.open()).any(|a| {
                     // A question addressed to an agent (#1750) is not one a person holds.
                     a.addressee.is_none()
@@ -562,19 +623,19 @@ impl State {
     /// Takes what is held back now out of what the coordinator was told (#1779): once its
     /// blocker, question, dependency or wait ends, it is news again. A task that ended goes too,
     /// and leaves the rest a smaller set.
-    pub(super) fn forget_held(&mut self) {
+    pub(super) fn forget_held(&mut self, now: DateTime<Utc>) {
         if self.coordinator().is_none() || (self.woken_for.is_empty() && self.carded_for.is_empty())
         {
             return;
         }
-        let work = self.coordinator_work_ids();
+        let work = self.coordinator_work_ids(now);
         self.woken_for.retain(|t| work.contains(t));
         self.carded_for.retain(|t| work.contains(t));
     }
 
     /// [`State::coordinator_work`] by id, as it is remembered once told.
-    pub fn coordinator_work_ids(&self) -> BTreeSet<String> {
-        self.coordinator_work()
+    pub fn coordinator_work_ids(&self, now: DateTime<Utc>) -> BTreeSet<String> {
+        self.coordinator_work(now)
             .into_iter()
             .map(|(id, _)| id.to_string())
             .collect()

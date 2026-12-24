@@ -11931,6 +11931,66 @@
           ],
           "type": "object"
         },
+        "Wake": {
+          "description": "Whether the coordinator answered the last `WAKE` that named its tasks (#1852): `Quiet ->\nSent -> Shown`, back to `Quiet` when it takes a turn or its life ends. `Shown` with no turn\nafter it is the one stall that reaches the operator.",
+          "oneOf": [
+            {
+              "properties": {
+                "wake": {
+                  "const": "quiet",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "wake"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The `WAKE` `id` is queued for `agent`.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "wake": {
+                  "const": "sent",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "wake",
+                "agent",
+                "id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "It reached `agent`, and no turn of it was seen.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "wake": {
+                  "const": "shown",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "wake",
+                "agent",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Watch": {
           "properties": {
             "host": {
@@ -12244,6 +12304,10 @@
           "description": "`at` the drop. A usage carrying its program session again is the host re-sending the\npredecessor's snapshot (keyed by agent id) and is not taken.",
           "title": "458: each agent's size dropped in the last hour (a new incarnation, a `/clear`, a down),",
           "type": "object"
+        },
+        "coordinator_wake": {
+          "$ref": "#/$defs/Wake",
+          "description": "Whether the coordinator answered its last such `WAKE` (#1852)."
         },
         "delivered": {
           "additionalProperties": {
