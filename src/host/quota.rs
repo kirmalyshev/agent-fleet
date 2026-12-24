@@ -4,9 +4,9 @@
 
 use super::*;
 
-/// How often the host reads each agent program's usage quota.
 /// How often a key's balance is asked for.
 const BALANCE_EVERY: Duration = Duration::from_secs(300);
+/// How often the host reads each agent program's usage quota.
 pub(super) const QUOTA_EVERY: Duration = Duration::from_secs(60);
 
 /// `devin auth status` refreshes devin's cached quota; run at most this often.
@@ -102,9 +102,6 @@ async fn command_output_partial(
     })
 }
 
-/// One `agy -p "/usage"` probe. stdin is /dev/null because a logged-out CLI otherwise waits for
-/// an authentication code; the timeout kills the process rather than letting it hold the host's
-/// quota loop.
 /// Reads each key's file as a spawn does and asks OpenRouter what it may still spend.
 async fn balances(
     host: String,
@@ -125,6 +122,9 @@ async fn balances(
     out
 }
 
+/// One `agy -p "/usage"` probe. stdin is /dev/null because a logged-out CLI otherwise waits for
+/// an authentication code; the timeout kills the process rather than letting it hold the host's
+/// quota loop.
 async fn agy_probe(host: String) -> Option<AgentQuota> {
     agy_probe_cmd(
         Path::new("agy"),

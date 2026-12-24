@@ -1004,15 +1004,18 @@ for both programs, commented out.
 
    ```sh
    mkdir -p ~/.claude-openrouter
-   cp -n ~/.claude/settings.json ~/.claude-openrouter/   # your permission and auto-mode rules
+   # your settings, without the three keys that would replace the profile's address, key or model
+   jq 'del(.env, .apiKeyHelper, .model)' ~/.claude/settings.json > ~/.claude-openrouter/settings.json
    CLAUDE_CONFIG_DIR=~/.claude-openrouter herdr integration install claude
    ```
 
    The fleet's own hooks (the kill guard, signals, unread tells) and status line need no step: a
    spawned claude gets them from the fleet, whatever its config directory. herdr's hook and your
    `permissions` and `autoMode` rules are read from that directory, so without these lines a
-   restart cannot resume the agent and your deny rules do not apply to it. Copy the file again
-   after you change those rules. Then, in a checkout of each repository, get through claude's
+   restart cannot resume the agent and your deny rules do not apply to it. Run these lines again
+   after you change those rules. A `claude` you start by hand reads the whole file, and an `env`
+   or `apiKeyHelper` in it wins over your shell's variables; a spawned one reads only the parts
+   named here. Then, in a checkout of each repository, get through claude's
    first-run screens and trust the folder:
 
    ```sh
