@@ -1,0 +1,24 @@
+name: Cancel a closed PR's run
+
+# A merged or closed PR still held the scarce macOS places with its unfinished run (#1563). This
+# joins that run's concurrency group and cancels it; the group of a push to main is its commit, so
+# no run of main is touched.
+on:
+  pull_request:
+    types: [closed]
+    branches: [ "main" ]
+
+# `rust.yml`'s group for this PR.
+concurrency:
+  group: Rust-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  # A workflow needs a job; this one never takes a runner.
+  none:
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+    - run: "true"

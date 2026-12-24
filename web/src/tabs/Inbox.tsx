@@ -703,7 +703,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       </HStack>
       {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
       {board.given && (
-        <div style={{width: '100%', maxWidth: 680, marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
+        <div style={{width: '100%', maxWidth: isEmpty ? 680 : 'none', marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
           <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
         </div>
       )}

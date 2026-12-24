@@ -861,15 +861,16 @@ remove the table before you roll a machine back.
 
 **Start new**, on every tab, gives the fleet new work. It opens "What should the fleet do?": what
 you send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides
-who does it. ⌘/Ctrl+Enter sends, Enter makes a new line. An empty Inbox shows the same field in
-place. Under the field, and on the Inbox, the last three show whether each was delivered and read;
+who does it. ⌘/Ctrl+Enter sends, Enter makes a new line. A press on one of the three examples
+under it puts its text in the field and sends nothing. When the Inbox has no questions the same
+prompt is the page. Under the field, and on the Inbox, the last three show whether each was delivered and read;
 a day after it was read it leaves the list. One not delivered in 10 minutes says so. With no
 coordinator up the field says so and keeps your text.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
-dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral greys, the
-system font and larger controls.
+dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
+greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
