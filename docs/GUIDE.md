@@ -362,6 +362,9 @@ BLOCKED tell per episode, and so is a uv cache that another process holds: it is
 the tell names the holders (pid, agent when known, since when) and the next sweep tries again.
 An unreadable path inside a tree instead raises one ask naming
 the path, its owner uid when proven and the repo retire hook that can make it removable.
+"Freed" leaves out a file that a hard link outside the removed directory still holds (a package
+cache's), and the word `unshared` after a size says it was counted that way. A tree that is still
+there after its removal is named, with nothing counted for it.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or

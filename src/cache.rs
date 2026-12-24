@@ -234,7 +234,11 @@ pub(crate) async fn remove_unused_with(
     else {
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
-    let (bytes, exact) = crate::tmpdir::size_known(dir);
+    let crate::tmpdir::Sizes {
+        freed: bytes,
+        exact,
+        ..
+    } = crate::tmpdir::sizes(dir);
     let first = probe(dir).await?;
     if !first.holders.is_empty() {
         return Ok(None);

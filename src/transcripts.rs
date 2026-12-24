@@ -283,7 +283,7 @@ pub fn remove_dead(dir: &Path) -> Option<u64> {
     if !dir.is_dir() || exists(&name) {
         return None;
     }
-    let bytes = crate::tmpdir::size(dir);
+    let bytes = crate::tmpdir::sizes(dir).freed;
     std::fs::remove_dir_all(dir).ok().map(|_| bytes)
 }
 

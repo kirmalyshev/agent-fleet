@@ -183,7 +183,7 @@ pub(super) async fn remove_trees(
     rep: &mut Report,
 ) -> Result<(), (PathBuf, Keep)> {
     for t in trees {
-        let size = super::measured_size(t).await;
+        let size = super::measured_sizes(t).await.freed;
         let gone = match judge_scratch_tree(t, pr_head).await {
             Ok(head) => super::remove_tree(t, &head).await,
             Err(e) => Err(e),

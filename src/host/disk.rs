@@ -1382,19 +1382,19 @@ impl Host {
             let (host, probe) = (&self.cfg.host, self.probe);
             let pr_head = crate::sweep::real_pr_head;
             let got = crate::worktree::idle_tree(repo, at, &own, host, Utc::now(), probe, pr_head);
-            let (got, bytes) = match got.await {
+            let (got, size) = match got.await {
                 Idle::Owned(_) => continue,
                 Idle::Ready { .. } => {
-                    let bytes = crate::sweep::measured_size(tree).await;
+                    let size = crate::sweep::measured_sizes(tree).await;
                     let Some(own) = self.ownership(seen_here).await else {
                         return;
                     };
                     let now = Utc::now();
                     let reaped =
                         crate::worktree::reap_idle(repo, at, &own, host, now, probe, pr_head);
-                    (reaped.await, bytes)
+                    (reaped.await, size)
                 }
-                kept => (Err(kept), crate::sweep::measured_size(tree).await),
+                kept => (Err(kept), crate::sweep::measured_sizes(tree).await),
             };
             let why = match got {
                 Ok(unseen) => {
@@ -1403,6 +1403,7 @@ impl Host {
                     } else {
                         format!("; processes nothing could be read of: {unseen:?}")
                     };
+                    let bytes = size.freed;
                     eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
                     rep.freed += bytes;
                     rep.removed
@@ -1417,7 +1418,7 @@ impl Host {
                 )),
                 Err(Idle::Keep(why)) => why,
             };
-            rep.keep(path, bytes, why);
+            rep.keep(path, size.held, why);
         }
     }
 
