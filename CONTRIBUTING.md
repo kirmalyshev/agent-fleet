@@ -263,8 +263,10 @@ the binary, code only macOS compiles, and that CI itself), and a push to `main` 
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
 macOS runners; a running `main` run is not cancelled, though GitHub replaces a queued one with a
-newer push. The `web`
-job builds the page from `web/`, fails if the committed file differs, and runs its tests.
+newer push. The web tests
+run on two machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to the
+first), the one that needs the built hub in `web-hub`, and `web` passes only when all did. One of the
+two builds the page from `web/` and fails if the committed file differs.
 CI must be green before a PR merges.
 
 On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
