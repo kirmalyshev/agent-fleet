@@ -1865,6 +1865,7 @@ mod tests {
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
                 ts: at(),
                 started: None,
             },

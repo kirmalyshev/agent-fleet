@@ -35,6 +35,8 @@ pub struct Room {
     pub no_heavy: Option<String>,
     /// Heavy jobs at once.
     pub slots: u64,
+    /// Heavy jobs running, as the host counted them; `None`: the count is not known.
+    pub running: Option<u32>,
     /// Memory of one agent, and how many of this host's agents it is the p90 of; 0: assumed.
     pub agent_memory: (u64, usize),
     /// Disk of one tree and the checkout it was measured on; `None`: the defaults.
@@ -86,6 +88,7 @@ fn of_host(
         none: Vec::new(),
         no_heavy: None,
         slots: 0,
+        running: h.heavy_running,
         agent_memory,
         tree,
         reserved,
@@ -125,8 +128,12 @@ fn of_host(
     };
     let by_memory = memory / agent_memory.0;
     let resource = s.resources.get(&format!("{name}:{}", crate::heavy::HEAVY));
-    // The state names the oldest running job only, so more than one counts as one.
-    let running = u64::from(resource.is_some_and(|r| r.holder.is_some()));
+    // With no count from the host, the state names the oldest running job only, so more than
+    // one counts as one.
+    let running = out.running.map_or_else(
+        || u64::from(resource.is_some_and(|r| r.holder.is_some())),
+        u64::from,
+    );
     let free_slots = out.slots.saturating_sub(running);
     out.no_heavy = if m.load1 >= HEAVY_LOAD_PER_CORE * f64::from(m.cores) {
         Some(format!("1-minute load over {HEAVY_LOAD_PER_CORE} per core"))
@@ -237,6 +244,14 @@ pub fn render(rooms: &[Room], s: &State) -> String {
         );
         if r.reserved > 0 {
             let _ = write!(out, " · held back for {} just started", r.reserved);
+        }
+        // A host that was not judged has no slots to set a count against.
+        match r.running {
+            _ if r.slots == 0 => {}
+            Some(n) => {
+                let _ = write!(out, " · {n} of {} heavy slots taken", r.slots);
+            }
+            None => out.push_str(" · running heavy jobs not counted"),
         }
         out.push('\n');
     }
@@ -386,6 +401,35 @@ mod tests {
         fold(&mut s, now, "resource.waiting", seat(2));
         let r = room(&s, &peaks(), now).remove(0);
         assert_eq!((r.heavy, r.light), (0, 3));
+    }
+
+    #[test]
+    fn running_heavy_jobs_take_their_slots_and_a_report_without_the_count_clears_it() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let mut counted = health();
+        // The fold takes a report only when it is newer.
+        let at = |sec: i64| now + Duration::seconds(sec);
+        for (sec, count, heavy) in [(0, 2, 2), (1, 4, 0), (2, 9, 0)] {
+            counted["heavy_running"] = json!(count);
+            fold(&mut s, at(sec), "host.health", counted.clone());
+            let r = room(&s, &peaks(), now).remove(0);
+            assert_eq!(
+                (r.heavy, r.running),
+                (heavy, Some(count)),
+                "{count} running"
+            );
+        }
+        let line = render(&room(&s, &peaks(), now), &s);
+        assert!(
+            line.contains("no heavy slot free") && line.contains("9 of 4 heavy slots"),
+            "{line}"
+        );
+        // An older host's report: no count is kept from before.
+        fold(&mut s, at(3), "host.health", health());
+        let r = room(&s, &peaks(), now).remove(0);
+        assert_eq!((r.heavy, r.running), (3, None));
+        assert!(render(&[r], &s).contains("running heavy jobs not counted"));
     }
 
     #[test]

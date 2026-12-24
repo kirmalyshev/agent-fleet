@@ -17,6 +17,7 @@ import {GiveTask} from './GiveTask.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
 import {setCard, useAnswers, useKept} from './inboxStore.ts';
+import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
 import {
@@ -137,10 +138,9 @@ export function PhoneList({board, skew, askedAt}: Props) {
   return (
     <VStack gap={5}>
       <Heading level={1}>Inbox</Heading>
+      {/* Nothing above the field but the title: with a keyboard up, Send has to stay over it. */}
       {board.given && (
-        <div style={{marginTop: isEmpty ? '10vh' : 0}}>
-          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
-        </div>
+        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
       )}
       {/* What was just chosen, with its Undo, and what did not go through. */}
       {all.map(item => {
@@ -200,6 +200,9 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
   useBoardTruth(board, askedAt);
   useCardGuards();
   const root = useRef<HTMLDivElement>(null);
+  // With the keyboard up, the screen is what is seen above it, its footer at the bottom of that.
+  const seen = useSeen();
+  useKeptInSight(root, seen);
   useLayoutEffect(() => {
     // A second tap of the one that opened the screen must not answer it.
     markMoved();
@@ -217,7 +220,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
 
   return (
     <ManyRepos value={many}>
-      <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions)} style={{height: '100%', outline: 'none'}}>
+      <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions)} style={{outline: 'none', ...(seen ? {position: 'fixed', insetInline: 0, top: seen.top, height: seen.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100%'})}}>
         <Layout
           height="fill"
           header={
@@ -276,7 +279,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
           footer={
             <LayoutFooter hasDivider padding={3}>
               {/* Many or long options scroll here; the question stays on the screen. */}
-              <div style={{maxHeight: '55dvh', overflowY: 'auto'}}>
+              <div style={{maxHeight: seen ? seen.height * 0.55 : '55dvh', overflowY: 'auto'}}>
                 <VStack gap={2}>
                   {late && <Text wordBreak="break-word">{late}</Text>}
                   {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}

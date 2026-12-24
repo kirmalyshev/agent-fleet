@@ -438,7 +438,7 @@ impl From<&Pending> for PendingAnswer {
 impl State {
     /// Whether `writer` may write the `ask.withdrawn` for `ask`: it is the asker, sits on the
     /// asker's lead chain, or holds the root-coordinator role; a host's escalation, any host or
-    /// the root coordinator.
+    /// the root coordinator, and one about a PR's review rounds also a lead of that work (#1326).
     /// The hub refuses anyone else.
     pub fn may_withdraw(&self, writer: &str, ask: &Ask) -> bool {
         let root = self
@@ -447,9 +447,32 @@ impl State {
             .is_some_and(|r| r.level == Level::RootCoordinator);
         // A host's escalation is the root's host's to withdraw, and the root may have moved.
         if ask.by.starts_with("host:") {
-            return root || writer.starts_with("host:");
+            return root || writer.starts_with("host:") || self.leads_review(writer, ask);
         }
         writer == ask.by || self.chain(&ask.by).contains(&writer) || root
+    }
+
+    /// Whether `writer` leads the work of the PR that `ask` calls too wide to converge. A host
+    /// from before #1326 raises such an ask; a newer one tells the lead.
+    fn leads_review(&self, writer: &str, ask: &Ask) -> bool {
+        let Some(pr) = ask
+            .cause
+            .as_deref()
+            .and_then(|c| c.strip_prefix("review-rounds:"))
+            .and_then(|c| c.rsplit_once('@'))
+            .map(|(pr, _)| pr)
+        else {
+            return false;
+        };
+        let Some((repo, n)) = pr.rsplit_once('#') else {
+            return false;
+        };
+        let of_worker = n
+            .parse()
+            .ok()
+            .and_then(|n| self.implementer_of(repo, n))
+            .is_some_and(|who| self.chain(who).contains(&writer));
+        of_worker || self.leads_domain(writer, repo)
     }
 
     /// The questions the board's Inbox shows: asks from any agent with a declared role (an

@@ -383,6 +383,9 @@ pub struct Host {
     /// When its last worktree scan began, as its last `host.health` said (#801).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_at: Option<DateTime<Utc>>,
+    /// Running heavy jobs, as its last `host.health` said (#1646); a report without it clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_running: Option<u32>,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2256,6 +2259,7 @@ impl State {
                         renames: d.renames == Some(true),
                         succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
+                        heavy_running: d.heavy_running,
                         ts,
                         started: d
                             .stats
@@ -6467,6 +6471,7 @@ mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -6658,6 +6663,7 @@ mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
                     stats: None,
                 })),
             );
@@ -6959,6 +6965,7 @@ mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
                     stats: None,
                 })),
             );
@@ -7010,6 +7017,7 @@ mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
                     stats: None,
                 })),
             );
@@ -7066,6 +7074,7 @@ mod tests {
                 renames: None,
                 succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
                 stats: None,
             })),
         )
@@ -7085,6 +7094,7 @@ mod tests {
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
             ts: now,
             started: None,
         };
@@ -7161,6 +7171,7 @@ mod tests {
                 renames: None,
                 succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
                 stats: None,
             })),
         )
@@ -7237,6 +7248,7 @@ mod tests {
             renames: None,
             succeeds: None,
             scanned_at: None,
+            heavy_running: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());

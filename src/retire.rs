@@ -381,7 +381,7 @@ fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(
                 {
                     gitdirs.insert(g, Some(d.clone()));
                 } else {
-                    return Err(Keep::plain(format!(
+                    return Err(Keep::work(format!(
                         "{} has uncommitted or untracked work: commit and push it",
                         d.display()
                     )));
@@ -9567,13 +9567,24 @@ profile = "p"
 
         let f = fx();
         let n = clone_in(&f, "unpushed");
+        std::fs::remove_dir_all(n.join(".git")).unwrap();
+        std::fs::write(n.join(".git"), "no pointer").unwrap();
+        let why = refusal(&f, no_hook(&f)).await;
+        assert!(why.to_string().contains("/unpushed/.git is no"), "{why}");
+        assert_eq!(why.class(), Class::Plain, "{why}");
+
+        // #1667: a small tree with uncommitted work in a repository inside it is told, once.
+        let f = fx();
+        let n = clone_in(&f, "n");
         std::fs::write(n.join("edit.txt"), "x").unwrap();
         let why = refusal(&f, no_hook(&f)).await;
-        assert!(
-            why.to_string().contains("/unpushed has uncommitted"),
-            "{why}"
-        );
-        assert_eq!(why.class(), Class::Plain, "{why}");
+        assert!(why.to_string().contains("/n has uncommitted"), "{why}");
+        let mut rep = crate::sweep::Report::default();
+        rep.keep(f.wt(), 5, why);
+        let first = crate::sweep::select_told(&rep, &Default::default());
+        assert_eq!((first.info.kept.len(), first.keys.len()), (1, 1));
+        let told = first.keys.into_iter().collect();
+        assert!(crate::sweep::select_told(&rep, &told).info.kept.is_empty());
     }
 
     #[test]

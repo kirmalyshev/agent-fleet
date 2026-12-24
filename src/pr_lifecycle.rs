@@ -75,8 +75,9 @@ pub struct OpenPr {
     /// and was re-asked in the light form (#713): the retry is once per sha, and forced light.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_mismatches: Vec<String>,
-    /// Review rounds of this PR: one per READY that started a review attempt (a new sha, or a
-    /// new attempt after the last one ended). A reader asks after the third (#454); the
+    /// Review rounds of this PR: the first READY is round 1, and one at a new sha is the next
+    /// only when a CHANGES stood at the head it moves (`changes_stand`): a merge of main, or a
+    /// push before any finding, is no round (#1448). A reader acts after the third (#454); the
     /// reducer only counts. Zero on a state written before the field.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rounds: u32,
@@ -745,6 +746,22 @@ fn settle_review(open: &mut OpenPr) {
 }
 
 impl OpenPr {
+    /// Whether a CHANGES waits for its fix: the kept verdict is one at the READY's sha, or was
+    /// written since that READY at what was the live head, which no READY names yet. One from
+    /// before the READY of another sha is answered by that READY; one at an old sha says nothing.
+    pub fn changes_stand(&self) -> bool {
+        match (&self.verdict, &self.ready) {
+            (
+                VerdictState::Changes {
+                    sha, at, at_head, ..
+                },
+                Some(ready),
+            ) => same_sha(sha, &ready.sha) || (*at > ready.at && *at_head == Some(true)),
+            (VerdictState::Changes { .. }, None) => true,
+            _ => false,
+        }
+    }
+
     /// Every open CHANGES and when it was written: the kept one first, then `other_changes`.
     /// Empty unless the kept verdict is CHANGES.
     pub fn open_changes(&self) -> Vec<(&str, DateTime<Utc>)> {
@@ -925,6 +942,10 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence, gone: &[S
         let newer = open.ready.as_ref().is_none_or(|r| r.at <= evidence.at);
         if let (Some(sha), true) = (&evidence.sha, newer) {
             let sha = sha.to_ascii_lowercase();
+            let moved = open.ready.as_ref().is_none_or(|r| !same_sha(&r.sha, &sha));
+            if open.rounds == 0 || (moved && open.changes_stand()) {
+                open.rounds += 1;
+            }
             open.ready = Some(Ready {
                 sha: sha.clone(),
                 worker: evidence.worker.clone(),
@@ -977,7 +998,6 @@ fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence, gone: &[S
                     ReviewState::Gone { .. } => open.last_reviewer = None,
                     ReviewState::NotRequired | ReviewState::Due { .. } => {}
                 }
-                open.rounds += 1;
                 open.review_posts.retain(|post| post.at >= evidence.at);
                 open.review = ReviewState::Due {
                     sha,
@@ -2499,25 +2519,13 @@ mod tests {
         assert_eq!(kept(&s), (OTHER.to_string(), false));
     }
 
-    /// #454: a new sha's READY is a new round; the same sha again is not; a stale CHANGES
-    /// (another sha, not the live head) leaves a kept READY and the count alone.
+    /// #1448: the first READY is round 1; one at a new sha is the next round only when a CHANGES
+    /// stood at the head it moves. A merge of main, a push before any finding, a READY verdict in
+    /// between or a stale CHANGES counts nothing.
     #[test]
-    fn rounds_count_review_attempts_and_a_stale_changes_changes_nothing() {
+    fn a_round_is_a_ready_that_answers_a_changes() {
         use crate::event::Verdict::{Changes, Ready};
-        let rounds = |s: &PrLifecycle| match s {
-            PrLifecycle::Open(o) => o.rounds,
-            PrLifecycle::Ended(_) => panic!("open"),
-        };
-        let mut s = next(
-            "o/r#7",
-            &PrLifecycle::default(),
-            &ready("agent:h/s/dv", SHA, 1, true),
-        );
-        assert_eq!(rounds(&s), 1);
-        s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 2, true));
-        assert_eq!(rounds(&s), 1, "the same sha in review is no new round");
-        s = next("o/r#7", &s, &ready("agent:h/s/dv", OTHER, 3, true));
-        assert_eq!(rounds(&s), 2);
+        const THIRD: &str = "cccccccccccccccccccccccccccccccccccccccc";
         let verdict = |sha: &str, v, seconds, head| PrEvent::Verdict {
             sha: sha.into(),
             verdict: v,
@@ -2528,8 +2536,124 @@ mod tests {
             at: at(seconds),
             at_head: head,
         };
-        s = next("o/r#7", &s, &verdict(OTHER, Ready, 4, Some(true)));
-        let kept = s.clone();
+        let told = |sha, seconds| ready("agent:h/s/dv", sha, seconds, true);
+        let run = |events: &[PrEvent]| {
+            let s = events
+                .iter()
+                .fold(PrLifecycle::default(), |s, e| next("o/r#7", &s, e));
+            let PrLifecycle::Open(o) = s else {
+                panic!("open")
+            };
+            (o.rounds, o.changes_stand())
+        };
+        for (what, events, want) in [
+            (
+                "merges of main",
+                vec![told(SHA, 1), told(OTHER, 2), told(THIRD, 3)],
+                (1, false),
+            ),
+            (
+                "a CHANGES waits",
+                vec![told(SHA, 1), verdict(SHA, Changes, 2, None)],
+                (1, true),
+            ),
+            (
+                "answered, then a merge of main",
+                vec![
+                    told(SHA, 1),
+                    verdict(SHA, Changes, 2, None),
+                    told(OTHER, 3),
+                    told(THIRD, 4),
+                ],
+                (2, false),
+            ),
+            (
+                "the same sha again does not answer it, the next one does",
+                vec![
+                    told(SHA, 1),
+                    verdict(SHA, Changes, 2, None),
+                    told(SHA, 3),
+                    told(OTHER, 4),
+                ],
+                (2, false),
+            ),
+            (
+                "lifted by its writer before the push",
+                vec![
+                    told(SHA, 1),
+                    verdict(SHA, Changes, 2, None),
+                    verdict(SHA, Ready, 3, None),
+                    told(OTHER, 4),
+                ],
+                (1, false),
+            ),
+            (
+                "at the live head, before the READY there",
+                vec![
+                    told(SHA, 1),
+                    verdict(OTHER, Changes, 2, Some(true)),
+                    told(THIRD, 3),
+                ],
+                (2, false),
+            ),
+            (
+                "a stale CHANGES",
+                vec![
+                    told(SHA, 1),
+                    told(OTHER, 2),
+                    verdict(SHA, Changes, 3, Some(false)),
+                    told(THIRD, 4),
+                ],
+                (1, false),
+            ),
+            (
+                "a CHANGES at an old sha, the head unseen",
+                vec![told(SHA, 1), told(OTHER, 2), verdict(SHA, Changes, 3, None)],
+                (1, false),
+            ),
+        ] {
+            assert_eq!(run(&events), want, "{what}");
+        }
+    }
+
+    /// A state that counted every push keeps its higher count and goes on from there.
+    #[test]
+    fn an_old_round_count_loads_and_is_kept() {
+        let s = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &ready("agent:h/s/dv", SHA, 1, true),
+        );
+        let PrLifecycle::Open(mut o) = s else {
+            panic!("open")
+        };
+        o.rounds = 5;
+        let old: PrLifecycle =
+            serde_json::from_value(serde_json::to_value(PrLifecycle::Open(o)).unwrap()).unwrap();
+        let s = next("o/r#7", &old, &ready("agent:h/s/dv", OTHER, 2, true));
+        assert!(matches!(&s, PrLifecycle::Open(o) if o.rounds == 5), "{s:?}");
+    }
+
+    /// #454: a stale CHANGES (another sha, not the live head) leaves a kept READY alone.
+    #[test]
+    fn a_stale_changes_changes_nothing() {
+        use crate::event::Verdict::{Changes, Ready};
+        let verdict = |sha: &str, v, seconds, head| PrEvent::Verdict {
+            sha: sha.into(),
+            verdict: v,
+            by: "agent:h/s/lead".into(),
+            refused: None,
+            lifts_veto: false,
+            held: Vec::new(),
+            at: at(seconds),
+            at_head: head,
+        };
+        let s = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &ready("agent:h/s/dv", OTHER, 1, true),
+        );
+        let kept = next("o/r#7", &s, &verdict(OTHER, Ready, 4, Some(true)));
         for head in [Some(false), None] {
             assert_eq!(next("o/r#7", &kept, &verdict(SHA, Changes, 5, head)), kept);
         }

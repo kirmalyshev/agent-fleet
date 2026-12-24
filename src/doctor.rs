@@ -3453,6 +3453,7 @@ mod tests {
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
                 ts: now,
                 started: None,
             },
@@ -3508,6 +3509,7 @@ mod tests {
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
             ts: now - Duration::minutes(ago_min),
             started: None,
         };
@@ -3583,6 +3585,7 @@ mod tests {
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
             ts: now,
             started: None,
         };
@@ -3643,6 +3646,7 @@ mod tests {
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
             },
@@ -3720,6 +3724,7 @@ mod tests {
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
             ts: now - reported_ago,
             started: None,
         };
@@ -3778,6 +3783,7 @@ mod tests {
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
         };
@@ -4389,6 +4395,7 @@ mod tests {
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
                 ts: now - Duration::minutes(age),
                 started: None,
             };
@@ -4433,6 +4440,7 @@ mod tests {
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
                 ts: now,
                 started: None,
             };
@@ -6046,6 +6054,7 @@ mod tests {
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
                 ts: now,
                 started: None,
             },

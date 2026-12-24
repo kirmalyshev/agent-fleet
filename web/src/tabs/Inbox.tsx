@@ -336,7 +336,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
   const {draft = '', note = ''} = kept;
   const sendKey = useSendKey();
   return (
-    <VStack gap={2} onKeyDown={sendFromField(() => actions.sendNote(item))}>
+    <VStack gap={2} onKeyDown={sendFromField(() => actions.sendNote(item))} data-keep-seen="">
       <TextArea label="What should change?" description={deurl(optParts(note).label)} rows={3} width="100%" value={draft} onChange={value => setCard(item.id, {draft: value})} />
       <HStack gap={2} wrap="wrap">
         <Button label="Send with this note" variant="primary" endContent={sendKey} isDisabled={!draft.trim()} onClick={() => actions.sendNote(item)} />
