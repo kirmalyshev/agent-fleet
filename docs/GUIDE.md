@@ -1434,6 +1434,12 @@ which answers it or asks the operator in its own name; only the leads and the co
 operator. The example brief and the coordinator's rules say so. `agent-fleet ask` and an `ASK` or
 `BLOCKED` tell still put an implementer's question before the operator (#1750).
 
+`agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
+the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and
+asker, and the `ASK` and `QUESTION` tells between agents (their reply is paired by `ref`, a
+guess). `--guesses <file>` counts judgements of old questions beside the ticks, never as ticks;
+the command judges nothing itself (#1741).
+
 ### Standing leads
 
 A repository's lead is declared, not remembered by a coordinator session (#1265). In the
