@@ -1082,6 +1082,8 @@ instance (`--instance <name>`).
 loopback (`--listen 127.0.0.1:7710 --listen <address>:7710`); it refuses `0.0.0.0`. On each other
 machine run a host with `AGENT_FLEET_HUB=http://<address>:7710` and a token file: a copy of the
 shared token, or better a token minted for that host (see [SECURITY.md](../SECURITY.md)).
+[Add a second machine](START.md#steps-for-the-agent-a-second-machine) has every step, from one
+pasted text, with an SSH tunnel so that the hub stays on loopback.
 If the hub machine's address can change, give every address it may have, comma-separated
 (`AGENT_FLEET_HUB=http://<address>:7710,http://<other address>:7710`): the host and the commands
 use the first that answers with their token, and look again when it fails. The token is sent to
