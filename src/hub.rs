@@ -2249,6 +2249,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
     Router::new()
         .route("/", get(board_page))
+        .route("/board/term.js", get(board_term))
         .route(
             "/board/pane",
             get(panes::open_pane).layer(Extension(tokens)),
@@ -2257,64 +2258,80 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .with_state(hub)
 }
 
-/// The board page as `/` sends it, gzipped once. Each encoding has its own strong `ETag` from
-/// the page's bytes, so a binary with another page never answers 304 for the old one.
+/// A file of the board as it is sent, gzipped once. Each encoding has its own strong `ETag`
+/// from the file's bytes, so a binary with another one never answers 304 for the old one.
 struct Page {
+    plain: &'static str,
     zipped: Bytes,
     tag: String,
     zipped_tag: String,
 }
 
-static PAGE: LazyLock<Page> = LazyLock::new(|| {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    let zipped = encoder
-        .write_all(BOARD.as_bytes())
-        .and_then(|()| encoder.finish())
-        .expect("gzip into memory cannot fail");
-    let hash = fnv1a(FNV_START, BOARD.as_bytes());
-    Page {
-        zipped: zipped.into(),
-        tag: format!("\"{hash:016x}\""),
-        zipped_tag: format!("\"{hash:016x}-gz\""),
+impl Page {
+    fn new(plain: &'static str) -> Page {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let zipped = encoder
+            .write_all(plain.as_bytes())
+            .and_then(|()| encoder.finish())
+            .expect("gzip into memory cannot fail");
+        let hash = fnv1a(FNV_START, plain.as_bytes());
+        Page {
+            plain,
+            zipped: zipped.into(),
+            tag: format!("\"{hash:016x}\""),
+            zipped_tag: format!("\"{hash:016x}-gz\""),
+        }
     }
-});
 
-/// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
-/// design, still open it (#1253). The browser keeps the page and asks each time whether it is
-/// still this one (#1534).
-async fn board_page(headers: HeaderMap) -> Response {
-    let gzip = accepts_gzip(&headers);
-    let etag = if gzip { &PAGE.zipped_tag } else { &PAGE.tag };
-    let mut response = if if_none_match(&headers, etag) {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let mut response = if gzip {
-            PAGE.zipped.clone().into_response()
+    /// The browser keeps the file and asks each time whether it is still this one (#1534).
+    fn send(&self, headers: &HeaderMap, content_type: &'static str) -> Response {
+        let gzip = accepts_gzip(headers);
+        let etag = if gzip { &self.zipped_tag } else { &self.tag };
+        let mut response = if if_none_match(headers, etag) {
+            StatusCode::NOT_MODIFIED.into_response()
         } else {
-            BOARD.into_response()
+            let mut response = if gzip {
+                self.zipped.clone().into_response()
+            } else {
+                self.plain.into_response()
+            };
+            let h = response.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if gzip {
+                h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            response
         };
         let h = response.headers_mut();
         h.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
+            header::ETAG,
+            HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
         );
-        if gzip {
-            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        }
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
         response
-    };
-    let h = response.headers_mut();
-    h.insert(
-        header::ETAG,
-        HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
-    );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-    h.insert(
+    }
+}
+
+static PAGE: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD));
+static TERM: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD_TERM));
+
+/// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
+/// design, still open it (#1253).
+async fn board_page(headers: HeaderMap) -> Response {
+    let mut response = PAGE.send(&headers, "text/html; charset=utf-8");
+    response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(BOARD_CSP),
     );
     response
+}
+
+/// The terminal's code, which the page fetches when a pane is first shown (#1767). Its first
+/// line names the build, so a page of another one loads again. Open like the page: it holds no
+/// data.
+async fn board_term(headers: HeaderMap) -> Response {
+    TERM.send(&headers, "text/javascript; charset=utf-8")
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
@@ -3196,6 +3213,7 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
 
 /// Built from `web/` and committed, so `cargo build` needs no Node; CI fails while it is stale.
 const BOARD: &str = include_str!("board-next.html");
+const BOARD_TERM: &str = include_str!("board-term.js");
 
 #[cfg(test)]
 mod tests {
@@ -4844,8 +4862,8 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                // 560 000 until the Tasks tab got the library's multi-select filters (#1749). The next
-                // time this is reached, load the terminal code separately instead of raising it.
+                // 560 000 until the Tasks tab got the library's multi-select filters (#1749). The
+                // terminal code is a file of its own since (#1767).
                 assert!(body.len() < 600_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
@@ -4883,6 +4901,39 @@ mod tests {
             tags.push(etag);
         }
         assert_ne!(tags[0], tags[1], "one strong tag per encoding");
+    }
+
+    /// #1767: the terminal's code is the build the page asks for, and no part of the page.
+    #[tokio::test]
+    async fn the_terminal_code_is_a_file_of_its_own_and_the_one_the_page_knows() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/board/term.js", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let get = || http.get(&url).header(header::ACCEPT_ENCODING, "identity");
+        let first = get().send().await.unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(
+            first.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        let etag = first.headers()[header::ETAG].clone();
+        let code = first.text().await.unwrap();
+        let mark = code.lines().next().unwrap();
+        assert!(mark.starts_with("/* agent-fleet terminal "), "{mark}");
+        assert!(
+            super::BOARD.contains(mark),
+            "the page was built with other code"
+        );
+        assert!(code.contains("xterm-helper-textarea"));
+        assert!(!super::BOARD.contains("xterm-helper-textarea"));
+        let again = get()
+            .header(header::IF_NONE_MATCH, etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.status(), 304);
     }
 
     #[tokio::test]

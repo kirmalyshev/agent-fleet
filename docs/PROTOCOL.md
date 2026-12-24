@@ -258,7 +258,9 @@ it also opens the board on that tab in the machine's browser (`$BROWSER`, else `
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
 local user: the browser has it from `agent-fleet ui`, or the page asks for it. The board page is
 served with a Content-Security-Policy that allows only its own inline script and fonts and refuses framing
-(`frame-ancestors 'none'`); a picture is served with `default-src 'none'; sandbox`.
+(`frame-ancestors 'none'`). The terminal code is a second file, `/board/term.js`, open like the page:
+the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
+the build, and a page of another build loads again. A picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
 superseded the gate, the human answered in chat — without deciding anything, so it is not
