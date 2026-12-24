@@ -873,18 +873,20 @@ task or a question by name, switches light and dark, and signs out. `G` then a l
 `C` is Start new, `/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
 question, card or row, and `Enter` opens it. No key answers or approves on its own, and
 while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
-terminal. **Talk** has a few chords of its own, below.
+terminal. **Panes** has a few chords of its own, below.
 
-The board's **Talk** tab (#1397, #1465) shows the root coordinator's and the domain leads' panes
+The board's **Panes** tab (#1397, #1465) shows the root coordinator's and the domain leads' panes
 as real terminals: give the coordinator a task there and it spreads it across the leads. The
-agents are a list on the left, one large pane on the right, and the board's own menu folds to
-icons. Click the terminal to type into it.
+agents are tabs above one large pane (a phone has them as a list), and the board's menu stays as
+you left it, folded or not. Click the terminal to type into it.
 
-A row has a state mark, the name, how long ago this browser saw it change, and its open question,
-or its domain and host. Unread (bold, a blue dot) is a change since this browser last showed that
-agent. The coordinator is first, then who needs you, unread done, working and the rest; rows keep
-their places while the pointer or focus is in the list. A question that agent asked is under its
-terminal, the Inbox's own card with its Undo.
+A tab has a state mark and the name, how long ago this browser saw it change when it waits for
+you, and its host when that is not the hub's machine. A row of the phone's list has its open
+question, or its domain and host. Unread (bold, a blue dot) is a change since this browser last showed that
+agent. The coordinator is first, then who needs you, unread done, working and the rest; they keep
+their places while the pointer or focus is on them. A question that agent asked is one line under
+its terminal: **Answer** opens the Inbox's own card there, with its Undo, and Escape or your
+answer closes it; **Open in Inbox** goes to it.
 
 | Keys | Does |
 |---|---|
@@ -979,7 +981,7 @@ Tree; with all their tasks done it says so. A day after it was read, with no wor
 it leaves the list. One not delivered in 10 minutes says so. With
 no coordinator up the prompt says so and keeps your text.
 
-On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Talk, Agents and
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
 dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
 greys, the system font and larger controls.

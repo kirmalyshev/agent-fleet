@@ -1,4 +1,5 @@
 import {useEffect, useState, type ComponentType, type ReactNode} from 'react';
+import {load, MENU, save} from './storage.ts';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -62,7 +63,7 @@ import {useBoard, type Live} from './useBoard.ts';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
-  panes: {label: 'Talk', icon: SquareTerminal},
+  panes: {label: 'Panes', icon: SquareTerminal},
   kanban: {label: 'Kanban', icon: KanbanSquare},
   tree: {label: 'Tree', icon: ListTree},
   agents: {label: 'Agents', icon: Bot},
@@ -77,7 +78,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   more: {label: 'More', icon: Ellipsis},
 };
 
-/** Each tab but Inbox, Talk, Kanban and More, which take other props, with the width of its column. */
+/** Each tab but Inbox, Panes, Kanban and More, which take other props, with the width of its column. */
 const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
   tree: {View: TreeTab},
   agents: {View: Agents},
@@ -208,7 +209,7 @@ function Body({
       </HStack>
     </div>
   );
-  // Talk fills the window; a phone's agent screen has no bar under it, as a question has none.
+  // Panes fills the window; a phone's agent screen has no bar under it, as a question has none.
   if (tab === 'panes') {
     return (
       <Layout
@@ -284,10 +285,12 @@ export function Frame({
   const isPromptPage =
     tab === 'inbox' && !!live.data && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
   const {label} = VIEWS[tab];
-  // On Talk the board's own menu folds to icons, until the person says otherwise.
-  const [folds, setFolds] = useState<{talk?: boolean; other?: boolean}>({});
-  const place = tab === 'panes' ? 'talk' : 'other';
-  const isFolded = folds[place] ?? place === 'talk';
+  // The menu stays as the person left it: one choice for every tab, kept over a reload.
+  const [isFolded, setFolded] = useState(() => load(MENU) === 'folded');
+  const fold = (next: boolean) => {
+    setFolded(next);
+    save(MENU, next ? 'folded' : null);
+  };
   useEffect(() => {
     document.title = `${label} · agent-fleet board`;
   }, [label]);
@@ -299,7 +302,7 @@ export function Frame({
       mobileNav={false}
       sideNav={
         <SideNav
-          collapsible={{isCollapsed: isFolded, onCollapsedChange: next => setFolds(was => ({...was, [place]: next}))}}
+          collapsible={{isCollapsed: isFolded, onCollapsedChange: fold}}
           resizable={{defaultWidth: 240, minWidth: 200, maxWidth: 360}}
           header={<SideNavHeading heading="agent-fleet" headingHref="#inbox" icon={<Icon icon={Ship} size="lg" />} />}
           footerIcons={
