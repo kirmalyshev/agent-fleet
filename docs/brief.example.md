@@ -21,6 +21,8 @@ Rules:
   - owner/repo#102 two-way sync: users edit fields, the other side gets the change
   All are green and need one approval. This only asks for reviews; nothing merges.
   ```
+  A command for the operator goes into `--run "<command>"` (repeatable), never into the
+  question; the question says what it does in plain words.
 - A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
   chat repeats it and says that it is on the board. Small, follow-up and repeated questions and
   approvals to merge, close or deploy count. A repeated question whose card is still open needs no

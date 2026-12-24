@@ -1064,13 +1064,33 @@ fn no_such_pr(stderr: &str) -> bool {
     stderr.contains("Could not resolve to a PullRequest")
 }
 
-/// Whether GitHub says `<slug>#<n>` is not a pull request. No answer is not a yes.
-pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> bool {
+/// Whether `gh`'s error says there is no such repository, or none this account may see.
+pub(crate) fn no_such_repo(stderr: &str) -> bool {
+    stderr.contains("Could not resolve to a Repository")
+}
+
+/// What of `<slug>#<n>` GitHub does not know.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NotAPr {
+    /// The number is no pull request.
+    Number,
+    Repository,
+}
+
+/// Whether GitHub says `<slug>#<n>` is not a pull request, and why. No answer is not a yes.
+pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> Option<NotAPr> {
     let mut cmd = tokio::process::Command::new(gh);
     cmd.args(["pr", "view", &n.to_string(), "-R", slug, "--json", "state"]);
-    crate::kill::limited(cmd, std::time::Duration::from_secs(15))
+    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15))
         .await
-        .is_ok_and(|out| !out.status.success() && no_such_pr(&String::from_utf8_lossy(&out.stderr)))
+        .ok()
+        .filter(|out| !out.status.success())?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    if no_such_pr(&said) {
+        Some(NotAPr::Number)
+    } else {
+        no_such_repo(&said).then_some(NotAPr::Repository)
+    }
 }
 
 /// How a PR that left the open list ended: `None` while GitHub still lists it open. A number
@@ -2348,6 +2368,7 @@ case \"$3\" in
   5) printf '%s' '{\"state\":\"MERGED\",\"headRefOid\":\"abc\"}' ;;
   6) printf '%s' '{\"state\":\"OPEN\",\"headRefOid\":\"abc\"}' ;;
   8) echo 'GraphQL: Could not resolve to a PullRequest with the number of 8.' >&2; exit 1 ;;
+  9) echo \"GraphQL: Could not resolve to a Repository with the name 'r/1541'. (repository)\" >&2; exit 1 ;;
   *) echo nope >&2; exit 1 ;;
 esac
 ",
@@ -2356,10 +2377,19 @@ esac
         let rt = tokio::runtime::Runtime::new().unwrap();
         let issue = rt.block_on(ended_pr(&gh, "o/r", 8)).unwrap().unwrap();
         assert_eq!(issue.state, crate::event::PrPhase::Closed);
-        assert!(rt.block_on(not_a_pr(&gh, "o/r", 8)));
-        for n in [5, 6, 7] {
-            assert!(!rt.block_on(not_a_pr(&gh, "o/r", n)), "{n}");
+        for (n, want) in [
+            (5, None),
+            (6, None),
+            (7, None),
+            (8, Some(NotAPr::Number)),
+            (9, Some(NotAPr::Repository)),
+        ] {
+            assert_eq!(rt.block_on(not_a_pr(&gh, "o/r", n)), want, "{n}");
         }
+        assert!(
+            rt.block_on(ended_pr(&gh, "r/1541", 9)).is_err(),
+            "a repository this account may not see proves no end"
+        );
         let merged = rt.block_on(ended_pr(&gh, "o/r", 5)).unwrap().unwrap();
         assert_eq!(
             (merged.state, merged.head.as_deref()),

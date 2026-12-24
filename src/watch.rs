@@ -5088,6 +5088,7 @@ mod tests {
             by: by.into(),
             project: "p".into(),
             result: None,
+            run: Default::default(),
             since,
         };
         // Same PR, another repo or sha, from someone else: never the owner.

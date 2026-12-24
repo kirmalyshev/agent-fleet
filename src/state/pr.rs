@@ -687,6 +687,10 @@ impl State {
                 if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY") =>
             {
                 if let Some((slug, pr)) = crate::state::pr_of(&d.reference, &d.text) {
+                    // #1611: a task in place of the repository is the writer's own repository. A
+                    // record under the task's name could never be found on GitHub, nor closed.
+                    let own = self.ready_context(&e.actor.id).1;
+                    let slug = own.filter(|own| names_a_task(&slug, own)).unwrap_or(slug);
                     let key = Self::verdict_key(&slug, pr);
                     // A replaced worker's READY may fold after its successful handoff. It is
                     // evidence for the replacement now accountable for the same work only when
@@ -1429,6 +1433,13 @@ pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
             (part(owner) && part(repo)).then_some(())?;
             Some((slug.to_string(), n.parse().ok()?))
         })
+}
+
+/// Whether `slug`, read as `<owner>/<repo>`, is a task of `repo` with its `task:` left out:
+/// `<project>/<issue>` (#1611).
+pub(crate) fn names_a_task(slug: &str, repo: &str) -> bool {
+    crate::state::issue_of(&format!("task:{slug}"))
+        .is_some_and(|(project, _)| project.eq_ignore_ascii_case(crate::state::task_project(repo)))
 }
 
 /// The last word of `text` that is a full commit sha (40 hex digits), lowercased. A short sha
@@ -5527,5 +5538,26 @@ mod tests {
         assert_eq!(lifecycle(&s), (NEW, SHA_B));
         let again: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(again.tasks[T].before, s.tasks[T].before);
+    }
+
+    /// #1611: an old READY named `<project>/<issue>#<pr>`. Its record is the PR's own, so the
+    /// observation that the PR ended closes it.
+    #[test]
+    fn a_ready_that_names_a_task_for_the_repository_opens_the_workers_own_pr() {
+        const DV: &str = "agent:h/s/dv-7";
+        let told = |slug: &str| ready_by(DV, slug, 7, SHA_A);
+        let mut s = State::fold(&[prior_spawn_req_ev(DV), told("r/1541")]);
+        assert_eq!(s.prs.keys().collect::<Vec<_>>(), ["o/r#7"]);
+        assert_eq!(s.implementer_of("o/r", 7), Some(DV));
+        let mut merged = pr_state_at(7, PrPhase::Merged, 60);
+        merged.ts += chrono::Duration::minutes(1);
+        s.apply(&merged);
+        assert!(s.open_pr("o/r", 7).is_none(), "{:?}", s.prs);
+        // Another repository stays what the READY says, and so does a task of an unknown worker.
+        for (slug, spawned) in [("other/1541", true), ("r/lib", true), ("r/1541", false)] {
+            let log = [prior_spawn_req_ev(DV), told(slug)];
+            let s = State::fold(&log[usize::from(!spawned)..]);
+            assert_eq!(s.prs.keys().collect::<Vec<_>>(), [&format!("{slug}#7")]);
+        }
     }
 }

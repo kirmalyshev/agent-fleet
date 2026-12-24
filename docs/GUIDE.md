@@ -876,6 +876,9 @@ the label, the recommended one highlighted), and any pictures the asker attached
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
+A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
+own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
+from another machine the browser gives no clipboard, and the press selects the command instead.
 `Approve…` signs off on the exact question text, never an option. A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at

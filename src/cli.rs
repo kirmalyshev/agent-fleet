@@ -367,6 +367,15 @@ pub(crate) enum Cmd {
         // The example is as `ask` takes it: its last line stands right under the list.
         #[allow(clippy::doc_lazy_continuation)]
         context: Option<String>,
+        /// A command for the operator to run goes here, never into the question, which says what
+        /// it does in plain words; repeatable. The card shows each in its own block with a Copy
+        /// button. One line, at most 1000 characters, no invisible characters. It is written
+        /// into the context as `$ <machine>: <command>`.
+        #[arg(long = "run", value_name = "COMMAND", allow_hyphen_values = true)]
+        run: Vec<String>,
+        /// The machine the `--run` commands are for [default: this one].
+        #[arg(long, value_name = "MACHINE", requires = "run")]
+        run_on: Option<String>,
         /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask
         /// is then sent, never spooled: its pictures go up right after it.
         #[arg(long = "image", value_name = "FILE")]

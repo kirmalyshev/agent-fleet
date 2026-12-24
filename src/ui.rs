@@ -413,6 +413,16 @@ HOSTS
             detached.join("\n")
         );
     }
+    for m in s.merges.values() {
+        if let Some(why) = m.waiting() {
+            let r = &m.request;
+            let _ = writeln!(
+                out,
+                "\nmerge {}#{} on {} waits: {why}",
+                r.repo, r.pr, r.host
+            );
+        }
+    }
     if s.queued.values().any(|q| q.phase.open()) {
         let _ = writeln!(
             out,
