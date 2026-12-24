@@ -942,8 +942,7 @@ pub struct DiskReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breakdown_at: Option<DateTime<Utc>>,
     /// Empty with the `breakdown_at` of the report before: left out, and the fold keeps the
-    /// list it has (#1526). Empty with another `breakdown_at`: measured, and nothing found. No
-    /// writer leaves it out yet (wire phase 1).
+    /// list it has (#1526). Empty with another `breakdown_at`: measured, and nothing found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakdown: Vec<DiskEntry>,
 }

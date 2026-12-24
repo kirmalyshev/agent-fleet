@@ -752,7 +752,7 @@ pub async fn hand_off(
         ))
         .await
     {
-        crate::host::PublishOutcome::Written => Ok(()),
+        crate::host::PublishOutcome::Written { .. } => Ok(()),
         // The hub's status and text, or the transport error: the HANDOFF? ring and log name it.
         crate::host::PublishOutcome::Refused(why) | crate::host::PublishOutcome::Unwritten(why) => {
             bail!("the handoff spawn.requested was not written: {why}")

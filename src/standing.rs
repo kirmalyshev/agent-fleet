@@ -477,7 +477,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 let project = crate::spawn::task_project(&repo).to_string();
                 let e = Envelope::new(host.actor(), project, Known::SpawnRequested(req));
                 match host.publish_outcome(e).await {
-                    PublishOutcome::Written => eprintln!("agent-fleet host: leads: {why}"),
+                    PublishOutcome::Written { .. } => eprintln!("agent-fleet host: leads: {why}"),
                     // The hub's verdict: the same request cannot pass; the root hears it once.
                     PublishOutcome::Refused(r) => {
                         let text = format!(
