@@ -3973,7 +3973,11 @@ reference stays, so a tell that quotes it, from any agent, is swapped again for 
 - A claude agent the fleet starts lean (spawned, or the coordinator) gets a `Read` allow rule
   for `received/`, so a file there raises no permission dialog in any permission mode. An agent
   started by hand reads it under its own settings; in `default` mode claude asks first.
-- A terminal's file (`/board/pane`) is the hub's own copy: the view reaches only its machine.
+- A terminal's file (`/board/pane`, `{"type":"file","file":"<ulid>.<ext>"}`) is the hub's own copy:
+  the view reaches only its machine. Its path is pasted as a coding program takes a dropped file,
+  with a space after it and no Enter.
+- The board writes nothing into the text for a file: it sends the references after it, each on its
+  own line, and a message may be references alone.
 - Files go 7 days after upload, by the time in their names: the hub and every host remove, at
   start and hourly, the regular files in `files/` and `received/` named `<ulid>.<ext>` (or a
   `.<pid>.<n>.part` of one), and nothing else.
