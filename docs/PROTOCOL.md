@@ -1178,7 +1178,8 @@ and session), `from` the live agent, `pane` its pane. `agent-fleet rename <agent
 writes it. The hub refuses (`409`) an agent that is not up, a name herdr refuses
 (`[a-z][a-z0-9_-]{0,31}`), a name already up, a name any record still names (an earlier agent's
 role, tells or keeps would merge into the renamed one; the renamed session's own are taken
-over, see below), a pane that is not the agent's, a rename
+over, see below), a pane that is not the agent's, the old name of another renamed agent that runs or
+is due back (its scratch dir, #1634; the same refusal meets a `spawn.requested` under it), a rename
 while the agent's host, or any host that reported in the week before the event, has not said
 `renames: true` in `host.health` (an older host would fold it the old way: neither rename the herdr
 pane nor ring the new id, and keep two ids), and a writer that is not the agent, its lead chain, its own
