@@ -108,6 +108,10 @@ impl Procs {
                         .join(" ")
                 })
                 .filter(|s| !s.is_empty());
+            let mut name = name.trim().to_string();
+            crate::kill::name_cursor(&mut name, || {
+                args.as_deref().unwrap_or("").split(' ').collect()
+            });
             let started =
                 boot.and_then(|b| DateTime::from_timestamp(b + (boot_ticks / tick) as i64, 0));
             let service = unless_own(
@@ -122,7 +126,7 @@ impl Procs {
                     ppid,
                     cpu_ms: ticks * 1000 / tick,
                     rss_kb: pages * page / 1024,
-                    name: name.trim().to_string(),
+                    name,
                     cwd: cwd.map(|c| c.trim_end_matches(" (deleted)").to_string()),
                     deleted,
                     args,
@@ -345,11 +349,12 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
             let zombie = f.get(10)?.starts_with('Z');
             let argv0 = f.get(11)?;
             // macOS gives a path, and a login shell is `-zsh`.
-            let name = argv0
+            let mut name = argv0
                 .rsplit('/')
                 .next()?
                 .trim_start_matches('-')
                 .to_string();
+            crate::kill::name_cursor(&mut name, || f[11..].to_vec());
             let args = f.get(11..).map(|a| a.join(" ")).filter(|a| !a.is_empty());
             Some((
                 pid,
@@ -842,7 +847,7 @@ fn is_infra(argv: &[String]) -> bool {
         .is_some_and(|t| t == "app-server" || t == "daemon")
 }
 
-fn argv_of(pid: u32) -> Vec<String> {
+pub(crate) fn argv_of(pid: u32) -> Vec<String> {
     if cfg!(target_os = "linux") {
         return std::fs::read(format!("/proc/{pid}/cmdline"))
             .map(|b| {
@@ -2328,6 +2333,17 @@ pub(crate) mod tests {
             let t = Procs(parse_ps(&s));
             assert!(fleet_pids(&t).contains(&9), "{program}");
         }
+    }
+
+    #[test]
+    fn a_macos_ps_line_of_cursors_node_is_named_cursor_agent() {
+        let js = "/h/.local/share/cursor-agent/versions/1/index.js";
+        let t = parse_ps(&format!(
+            "  9 1 9 1024 1:00.00 Sat Nov 15 20:01:00 2025 S /h/.local/bin/agent {js}\n\
+             10 9 9 1024 1:00.00 Sat Nov 15 20:01:00 2025 S /h/node {js} worker-server\n"
+        ));
+        assert_eq!(t[&9].name, "cursor-agent");
+        assert_eq!(t[&10].name, "node");
     }
 
     #[test]

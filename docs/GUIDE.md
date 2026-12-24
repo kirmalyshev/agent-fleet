@@ -194,7 +194,7 @@ tab of `agent-fleet ui` list it under `Running outside the fleet`: program, fold
 how long. The fleet sees these, but cannot message, steer or retire them; new work started with
 `agent-fleet spawn` is managed.
 
-Detected: a `claude`, `devin`, `codex`, `agy` or `omp` process that no pane of the fleet's
+Detected: a `claude`, `devin`, `codex`, `agy`, `omp` or `cursor-agent` process that no pane of the fleet's
 multiplexer holds (the folder is known on Linux only; macOS shows `?`). The host scans 10 s after
 it starts and then every 5 minutes, so a session can take a few minutes to appear, and as long to
 go once it exits.

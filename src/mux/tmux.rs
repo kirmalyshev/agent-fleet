@@ -90,7 +90,14 @@ fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
     let agent = |p: u32| {
         t.get(&p)
             .and_then(|proc_| crate::kill::AGENTS.iter().find(|&&a| a == proc_.name))
-            .copied()
+            // The kind is what herdr calls it, not the process name.
+            .map(|&a| {
+                if a == crate::kill::CURSOR {
+                    "cursor"
+                } else {
+                    a
+                }
+            })
     };
     if let Some(a) = agent(pid) {
         return Some(a);
@@ -1112,6 +1119,8 @@ mod tests {
         assert_eq!(agent_in(&t, 10), Some("claude"), "not its codex child");
         assert_eq!(agent_in(&t, 20), Some("devin"));
         assert_eq!(agent_in(&t, 99), None);
+        let cursor = crate::kill::parse_ps("50 1 zsh\n51 50 cursor-agent\n");
+        assert_eq!(agent_in(&cursor, 50), Some("cursor"));
         let shell = crate::kill::parse_ps("40 1 zsh\n41 40 sleep\n");
         assert_eq!(agent_in(&shell, 40), None);
     }

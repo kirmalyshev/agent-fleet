@@ -251,7 +251,10 @@ pub type Table = HashMap<u32, Proc>;
 
 /// Programs that are agents wherever they run.
 /// The agent programs: anything running one of these outside a herdr pane is unmanaged.
-pub(crate) const AGENTS: &[&str] = &["claude", "devin", "codex", "agy", "omp"];
+pub(crate) const AGENTS: &[&str] = &["claude", "devin", "codex", "agy", "omp", CURSOR];
+/// Cursor's CLI. It runs on its own bundled node, so both process tables give it this name
+/// (`name_cursor`) before anything asks `AGENTS`.
+pub(crate) const CURSOR: &str = "cursor-agent";
 /// Terminal multiplexers whose panes hold agents.
 const MUX: &[&str] = &["herdr"];
 
@@ -298,8 +301,33 @@ pub fn table() -> Result<Table> {
         if p.name == "agent-fleet" {
             p.args = crate::scan::args_of(pid).ok().flatten();
         }
+        name_cursor(&mut p.name, || crate::scan::argv_of(pid));
     }
     Ok(t)
+}
+
+/// Names a process `cursor-agent` when it is Cursor's CLI. Its launcher is a shell script that
+/// `exec -a`s the bundled node on `<install>/index.js`, so the process is called `MainThread`
+/// on Linux (`node` on an older node), and `agent` on macOS when started by that other name.
+/// The proof is the script node runs, never the process name: a plain node or the Cursor
+/// desktop app stays what it was. Its `worker-server` child is not the agent: it may outlive
+/// one, so it must stay a process the fleet can stop.
+pub(crate) fn name_cursor<S: AsRef<str>>(name: &mut String, argv: impl FnOnce() -> Vec<S>) {
+    if !matches!(name.as_str(), "MainThread" | "node" | "agent") {
+        return;
+    }
+    let argv = argv();
+    let mut words = argv.iter().map(AsRef::as_ref);
+    let Some(argv0) = words.next() else { return };
+    let Some(script) = words.find(|w| !w.starts_with('-')) else {
+        return;
+    };
+    if script.ends_with("/index.js")
+        && (script.contains("/cursor-agent/versions/") || argv0.rsplit('/').next() == Some(CURSOR))
+        && words.next() != Some("worker-server")
+    {
+        *name = CURSOR.to_string();
+    }
 }
 
 pub fn parse_ps(s: &str) -> Table {
@@ -2596,6 +2624,73 @@ mod tests {
                 .unwrap_err()
                 .contains("your own ancestor")
         );
+    }
+
+    /// `/proc/<pid>/cmdline` of a signed-out `cursor-agent` 2026.10.01 on Linux, whose `comm`
+    /// was `MainThread`; the home is made up.
+    #[test]
+    fn cursors_node_is_named_cursor_agent_by_the_script_it_runs() {
+        let bin = "/h/.local/bin/cursor-agent";
+        let dir = "/h/.local/share/cursor-agent/versions/2026.10.01-e373342";
+        let js = format!("{dir}/index.js");
+        let node = format!("{dir}/node");
+        let named = |comm: &str, argv: &[&str]| {
+            let mut name = comm.to_string();
+            name_cursor(&mut name, || argv.to_vec());
+            name
+        };
+        for (comm, argv) in [
+            ("MainThread", vec![bin, &js]),
+            ("MainThread", vec![bin, "--use-system-ca", &js, "--resume"]),
+            ("node", vec![bin, &js]),
+            // Its other name, `agent`, and an install whose folders are named otherwise.
+            ("MainThread", vec!["/h/.local/bin/agent", &js]),
+            ("agent", vec!["agent", &js]),
+            ("MainThread", vec![bin, "/opt/x/dist-package/index.js"]),
+        ] {
+            assert_eq!(named(comm, &argv), CURSOR, "{comm} {argv:?}");
+        }
+        for (comm, argv) in [
+            ("MainThread", vec!["node", "server.js"]),
+            ("MainThread", vec!["/usr/bin/node", "/h/app/dist/index.js"]),
+            ("MainThread", vec!["node", "x.js", &js]),
+            ("node", vec![&node, &js, "worker-server"]),
+            ("cursor", vec!["/usr/share/cursor/cursor", &js]),
+            ("vim", vec!["vim", &js]),
+            ("MainThread", vec![]),
+        ] {
+            assert_eq!(named(comm, &argv), comm, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_cursor_agent_is_never_killable_and_the_hook_knows_it() {
+        let mut t = fleet();
+        t.insert(
+            600,
+            Proc {
+                ppid: 1,
+                name: CURSOR.into(),
+                args: None,
+                service: None,
+            },
+        );
+        assert!(never_killable(&t, 600).is_some());
+        assert!(agent_start("cursor-agent", true).is_some());
+        assert!(agent_start("cursor-agent 'fix it'", false).is_some());
+        for admin in [
+            "cursor-agent --version",
+            "cursor-agent status",
+            "cursor-agent whoami",
+            "cursor-agent about",
+            "cursor-agent --list-models",
+        ] {
+            assert_eq!(agent_start(admin, false), None, "{admin}");
+        }
+        assert_eq!(agent_start("cursor-agent -p audit", true), None);
+        assert!(agent_start("cursor-agent -p audit", false).is_some());
+        // Those words start a session of another program.
+        assert!(agent_start("claude status", false).is_some());
     }
 
     #[test]
