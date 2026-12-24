@@ -6,6 +6,7 @@ import {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {Theme, type ThemeMode} from '@astryxdesign/core/theme';
 import {App} from './App.tsx';
+import {refuseStrayDrops} from './Attach.tsx';
 import {APPEARANCE, load, save} from './storage.ts';
 import {fleetTheme} from './theme/fleet.js';
 
@@ -25,4 +26,5 @@ function Page() {
   );
 }
 
+refuseStrayDrops();
 createRoot(document.getElementById('root')!).render(<Page />);

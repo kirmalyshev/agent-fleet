@@ -54,6 +54,11 @@ export const KEYS: Key[] = [
   {place: 'talk', press: ['alt+backquote'], label: 'Back to the previous agent', group: 'In Panes'},
   {place: 'talk', press: ['alt+t'], label: 'Focus the terminal', group: 'In Panes'},
   {place: 'talk', press: ['alt+/'], label: 'All keys, from the terminal too', group: 'In Panes'},
+  {place: 'talk', press: ['alt+d'], label: 'Split right, on a wide screen', group: 'In Panes'},
+  {place: 'talk', press: ['alt+shift+d'], label: 'Split down', group: 'In Panes'},
+  {place: 'talk', press: ['alt+['], label: 'Split before', group: 'In Panes'},
+  {place: 'talk', press: ['alt+]'], label: 'Next split', group: 'In Panes'},
+  {place: 'talk', press: ['alt+w'], label: 'Close the split', group: 'In Panes'},
 ];
 
 /** The key that does `kind`, or goes to `tab`. */

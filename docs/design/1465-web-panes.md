@@ -1,8 +1,8 @@
 # Design: talking with agents in the web UI, in Orca's language (#1465, step 1)
 
 Status: **approved by the operator on 2026-12-23, with one change: in the light theme the
-terminal is light.** Built in the order below, one PR per step. Step 1 is built (#1546); the
-rest is not.
+terminal is light.** Built in the order below, one PR per step. Steps 1 (#1546) and 2 (splits) are
+built; the rest is not.
 
 How it was looked at: Orca's source at commit `446c7c3f` (MIT) and the pictures its repository
 publishes. **Orca itself was not run yet**: computer-use access to the app was not approved. So
@@ -125,7 +125,7 @@ uses `Alt` (Option), read by physical key. The board's keys are one table, `web/
 (#1560); `?` lists them. A chord below that the board takes no longer reaches the program in the
 pane, and does nothing while a dialog is open.
 
-Built, in Talk:
+Built, in Panes:
 
 | Keys | Does |
 |---|---|
@@ -134,9 +134,12 @@ Built, in Talk:
 | Alt+Backquote | Back to the previous agent |
 | Alt+T | Focus the terminal |
 | Alt+/ | All keys, the `?` list |
-| Mod+K | The command menu; on Talk it also lists the agents, so a name and Enter open one. Taken from the terminal too |
+| Alt+D / Alt+Shift+D | Split right / down, at 900 px and wider |
+| Alt+[ / Alt+] | Previous / next split |
+| Alt+W | Close split |
+| Mod+K | The command menu; on Panes it also lists the agents, so a name and Enter open one. Taken from the terminal too |
 
-The board's other keys work on Talk while the focus is not in a field or the terminal: `?`, `C`
+The board's other keys work on Panes while the focus is not in a field or the terminal: `?`, `C`
 (Start new), `G` then a letter, `J` `K` and Enter over the rows, and on a question's card `1`…`9`,
 Enter, Mod+Enter and `Y`. `Ctrl+Shift+.` leaves the terminal.
 
@@ -144,9 +147,6 @@ Not built; each step adds its own rows to `keys.ts`:
 
 | Keys | Does | Step |
 |---|---|---|
-| Alt+D / Alt+Shift+D | Split right / down | 2 |
-| Alt+[ / Alt+] | Previous / next split | 2 |
-| Alt+W | Close split | 2 |
 | Alt+I | Focus composer | 3 |
 | Alt+U | Read back (history) / return to live | 3 |
 | Mod+F | Find, while reading back | 3 |
@@ -206,12 +206,12 @@ only after a tap on "Write a note".
 
 ## One set of parts
 
-| Part | Talk | Inbox | Kanban and elsewhere |
+| Part | Panes | Inbox | Kanban and elsewhere |
 |---|---|---|---|
 | `StateMark` | row, header | card's asker | agent cells |
 | `AskCard` (today's card) | above composer | the list | |
 | `Composer` | under terminal | the note field, without terminal keys | the note field |
-| `PaneView` | main area, splits | "Open pane" (Alt+O) goes to Talk | link to Talk |
+| `PaneView` | main area, splits | "Open pane" (Alt+O) goes to Panes | link to Panes |
 
 The Inbox keeps its cards, number keys and Undo. It gains "Open pane" for an asker that has a
 seat.
@@ -255,6 +255,21 @@ visible delay; whether a program takes Enter right after a paste.
 - Loading shows no skeleton rows, and "Nobody to show" has the command as plain text.
 - The tab title and favicon do not count who waits; there are no notifications.
 - Nothing is taken from Orca yet, so there is no Orca licence file in `web/`.
+
+**Step 2 as built** differs from the text above:
+
+- All splits go one way, side by side or stacked; the other split key turns them.
+- One pane has no heading of its own, since its tab names it: the state sits on the History row.
+  Two or more panes each have their own.
+- There is no composer yet: the focused pane has the accent border and takes the typing.
+- **Fit to this screen** is offered in the focused pane only.
+- A split pane has one row above its terminal: name and state, History and Fit as icons with the
+  resize warning in Fit's tooltip, and the split buttons. Its one frame is the pane's.
+- A view lower than its terminal keeps the cursor's row in sight.
+- A pane is dragged no narrower than 260 px and no lower than 160 px; where three do not fit,
+  the row of panes scrolls.
+- The split is kept while the page lives, not over a reload.
+- The divider is Astryx's own, so Orca's resize arithmetic is not taken.
 
 ## Decided
 

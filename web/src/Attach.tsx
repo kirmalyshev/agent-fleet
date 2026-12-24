@@ -17,6 +17,20 @@ import {pictureOf} from './upload.ts';
 /** A dragged selection of text is not a file: only files are taken from the browser. */
 const hasFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
 
+/**
+ * A file let go beside a field would open in the browser instead of the board. Over the rest of the
+ * page it is refused; a field's own handlers run first and are left as they are.
+ */
+export function refuseStrayDrops() {
+  for (const kind of ['dragover', 'drop'] as const) {
+    window.addEventListener(kind, event => {
+      if (event.defaultPrevented || !event.dataTransfer?.types.includes('Files')) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'none';
+    });
+  }
+}
+
 /** Paste, drop and drag over, for one box; `add` gets the files. */
 export const takesFiles = (add: (files: File[]) => void) => ({
   onPaste: (event: ClipboardEvent) => {
@@ -38,7 +52,7 @@ export function AttachButton({add, isDisabled}: {add: (files: File[]) => void; i
   const input = useRef<HTMLInputElement>(null);
   return (
     <>
-      <IconButton label="Attach files" size="sm" variant="ghost" isDisabled={isDisabled} icon={<Icon icon={Paperclip} size="sm" />} onClick={() => input.current?.click()} />
+      <IconButton label="Attach files" tooltip="Attach files" size="sm" variant="ghost" isDisabled={isDisabled} icon={<Icon icon={Paperclip} size="sm" />} onClick={() => input.current?.click()} />
       <input
         ref={input}
         type="file"

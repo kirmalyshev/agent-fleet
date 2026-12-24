@@ -146,3 +146,16 @@ test('a draft with its file is kept over a reload, and an upload cut off by one 
     await card(page).getByText(/notes.txt 2 was not uploaded: the page closed/).waitFor();
     assert.equal(await field(page).inputValue(), '[notes.txt] [notes.txt 2] ');
   }));
+
+test('a file let go beside a field does not open in place of the board', () =>
+  open(async page => {
+    await card(page).waitFor();
+    const prevented = await page.evaluate(() =>
+      ['dragover', 'drop'].map(kind => {
+        const data = new DataTransfer();
+        data.items.add(new File(['bytes'], 'a.txt', {type: 'text/plain'}));
+        return !document.body.dispatchEvent(new DragEvent(kind, {dataTransfer: data, bubbles: true, cancelable: true}));
+      }),
+    );
+    assert.deepEqual(prevented, [true, true]);
+  }));
