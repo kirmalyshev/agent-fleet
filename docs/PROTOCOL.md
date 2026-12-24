@@ -2827,6 +2827,16 @@ tree (submodules nested or deinited, any embedded `.git`) must be clean with no 
 remote, reflogs included; a refusal names up to three of the commits by sha and subject, and for
 commits only a reflog holds says to check them, put what is needed on a branch and push it, and
 drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing).
+The tree's own HEAD reflog and `refs/worktree` go with it too. A commit only they hold refuses,
+unless it is the head of a merged PR or an ancestor of one (#1530): GitHub keeps those. Only the
+answer of `gh pr list` (your merged PRs in the repository of the tree's `origin`, the last 1000)
+says so, never a ref such as the merge gate's; it is asked only when it decides, and once per
+repository in a sweep. No GitHub `origin`, a `gh` that fails and an answer that does not read
+refuse. So do a commit on top of a merged head, a closed PR's, and the version before a rebase. The
+refusal names up to three commits by sha and subject, for more of them a command that lists all,
+then the command that drops them for good (past 20 reflog entries its general form). Only its fixed
+part, which names the tree, gives the class and the dedupe key; the count (without an answer the
+merged commits are in it), the commits, GitHub's answer and the commands are evidence.
 Where no `retire` hook judges the tree, the retire reads who is in it before any pane closes
 (#1444): a process outside the closing panes' own trees that it may not stop itself refuses
 with every pane up, as does a process table it cannot read; one that leaves within 5 s does

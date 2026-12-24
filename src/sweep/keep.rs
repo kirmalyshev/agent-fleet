@@ -5,6 +5,10 @@
 
 use super::Phrase;
 
+/// In a refusal's text, what comes after this is evidence: a commit's subject, GitHub's answer,
+/// the command to run. It changes from pass to pass and names neither class nor episode.
+pub(crate) const EVIDENCE: &str = ". Seen now: ";
+
 /// What `select_told` does with a keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -31,6 +35,8 @@ pub struct Keep {
     /// The part that names the episode when the text also carries evidence: the pid that happened
     /// to hold it, a command's stderr. `None`: the text itself.
     stable: Option<Box<str>>,
+    /// What a refusal says before its evidence (`EVIDENCE`): `stable` wherever it was met.
+    fixed: Option<Box<str>>,
     /// `stable` once a removal failed on it.
     failed: Option<Box<str>>,
     /// For `Unreadable`: the proof itself, without what is written around it. One path is one ask
@@ -44,6 +50,7 @@ impl Keep {
             class,
             text: text.into(),
             stable: None,
+            fixed: None,
             failed: None,
             unreadable: None,
         }
@@ -113,9 +120,18 @@ impl Keep {
     }
 
     /// What `retire` says keeps a tree: prose for the person who asked for the retire, so its
-    /// class is read from the phrases it shares with the sweep.
+    /// class is read from the phrases it shares with the sweep. Class and key come from what
+    /// stands before `EVIDENCE`; people see all of it.
     pub fn refused(why: impl Into<String>) -> Self {
         let text = why.into();
+        if let Some((fixed, _)) = text.split_once(EVIDENCE) {
+            let keep = Self::refused(fixed);
+            return Keep {
+                fixed: Some(fixed.into()),
+                text,
+                ..keep
+            };
+        }
         if let Some(at) = text.find(Phrase::Unreadable.text()) {
             return Keep {
                 unreadable: Some(text[at..].into()),
@@ -153,6 +169,7 @@ impl Keep {
             },
             text: format!("{prefix}{}", self.text),
             stable: None,
+            fixed: self.fixed.map(|f| format!("{prefix}{f}").into()),
             failed: None,
             ..self
         }
@@ -184,7 +201,8 @@ impl Keep {
 
     /// The reason without the evidence around it, which is no new episode.
     pub fn reason(&self) -> &str {
-        self.stable.as_deref().unwrap_or(&self.text)
+        let fixed = self.stable.as_deref().or(self.fixed.as_deref());
+        fixed.unwrap_or(&self.text)
     }
 
     /// What the dedupe key names.
