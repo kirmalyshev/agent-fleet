@@ -2181,7 +2181,7 @@ async fn get_board(
 
     let gzip = accepts_gzip(&headers);
     let body = if gzip {
-        match gzip_body(&body) {
+        match gzip_body(&body, flate2::Compression::default()) {
             Ok(body) => Bytes::from(body),
             Err(r) => return reject(r),
         }
@@ -2311,8 +2311,8 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
-fn gzip_body(body: &[u8]) -> Result<Vec<u8>, Reject> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder
         .write_all(body)
         .and_then(|()| encoder.finish())
@@ -2697,8 +2697,23 @@ async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> R
     }
 }
 
-async fn get_state(AxState(hub): AxState<Shared>) -> Response {
-    Json(hub.lock().unwrap().state.clone()).into_response()
+/// Gzipped for a client that asks (#1664), at the fastest level: it is another body each time.
+async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
+    let state = hub.lock().unwrap().state.clone();
+    if !accepts_gzip(&headers) {
+        return Json(state).into_response();
+    }
+    let body = serde_json::to_vec(&state).map_err(|e| Reject::Internal(e.to_string()));
+    match body.and_then(|b| gzip_body(&b, flate2::Compression::fast())) {
+        Ok(body) => {
+            let kind = [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CONTENT_ENCODING, "gzip"),
+            ];
+            (kind, body).into_response()
+        }
+        Err(r) => reject(r),
+    }
 }
 
 #[derive(Deserialize)]
@@ -5178,6 +5193,30 @@ mod tests {
             "gzip {} versus plain {plain_len}",
             zipped.len()
         );
+    }
+
+    /// #1664: `/state` compresses for a client that asks, and is the same state.
+    #[tokio::test]
+    async fn the_state_compresses_only_when_the_client_accepts_gzip() {
+        let mut h = hub();
+        for n in 0..120 {
+            write_task(&mut h, &format!("task:p/{n}"), None);
+        }
+        let (base, http) = board_server(h).await;
+        let get = || http.get(format!("{base}/state")).bearer_auth("tok");
+        let plain = get().send().await.unwrap();
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain = plain.bytes().await.unwrap();
+
+        let get = get().header(header::ACCEPT_ENCODING, "gzip");
+        let zipped = get.send().await.unwrap();
+        assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(zipped.headers()[header::CONTENT_TYPE], "application/json");
+        let zipped = zipped.bytes().await.unwrap();
+        assert!(zipped.len() * 3 < plain.len(), "{}", zipped.len());
+        let read: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&zipped[..])).unwrap();
+        assert_eq!(read, serde_json::from_slice::<Value>(&plain).unwrap());
     }
 
     /// #849: gzip and plain share one validator, so it is weak; `If-None-Match` still uses
