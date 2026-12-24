@@ -561,7 +561,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           hub.change(() => []);
           await soon(page, field(page).waitFor());
           await page.getByText('No questions for you right now.').waitFor();
-          assert.equal(await page.getByText(/wait for your answer|Nothing is waiting/).count(), 0);
+          assert.equal(await page.getByText(/blockers first|Nothing is waiting/).count(), 0);
           assert.equal(await page.getByRole('button', {name: 'Start new'}).count(), 0, 'the page is the prompt already');
           await field(page).click();
           await page.keyboard.type('tidy the');
