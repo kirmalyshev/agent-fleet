@@ -2895,8 +2895,8 @@ impl State {
             });
             !trusted && !done
         });
-        // A failure is kept while its host still runs the commit it failed on: nothing will ask
-        // that host again until `origin/main` moves, and `doctor` reports it until then. That is
+        // A failure is kept while its host still runs the commit it failed on: its host asks
+        // again only a few times (`update::settled`), and `doctor` reports it until then. That is
         // the newest update the host answered, and only if that answer failed: a later success
         // (even "already current") clears it, as in `doctor`.
         let mut newest: BTreeMap<&str, (DateTime<Utc>, &str, &HostUpdate)> = BTreeMap::new();

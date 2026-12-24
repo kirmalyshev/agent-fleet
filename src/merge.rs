@@ -943,18 +943,12 @@ async fn carried(
     };
     let co = (a.checkout)().map_err(|e| no(format!("no checkout to prove it: {e:#}")))?;
     let remote = format!("refs/remotes/origin/{base}");
-    git(
-        &co,
-        &[
-            "fetch",
-            "-q",
-            "origin",
-            &format!("+refs/heads/{base}:{remote}"),
-            &format!("pull/{n}/head"),
-        ],
-    )
-    .await
-    .map_err(|e| no(format!("git fetch in {}: {e}", co.display())))?;
+    let refspec = format!("+refs/heads/{base}:{remote}");
+    let pull = format!("pull/{n}/head");
+    let args = ["fetch", "-q", "origin", &refspec, &pull];
+    crate::update::retry_fetch(|| git(&co, &args))
+        .await
+        .map_err(|e| no(format!("git fetch in {}: {e}", co.display())))?;
     if git(&co, &["cat-file", "-e", &format!("{x}^{{commit}}")])
         .await
         .is_err()
@@ -1262,17 +1256,11 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
 /// by construction. Ok is the tree and the short commit the gate script comes from.
 async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree, String)> {
     let remote = format!("refs/remotes/origin/{base}");
-    git(
-        checkout,
-        &[
-            "fetch",
-            "-q",
-            "origin",
-            &format!("+refs/heads/{base}:{remote}"),
-        ],
-    )
-    .await
-    .map_err(|e| anyhow!("git fetch origin {base} in {}: {e}", checkout.display()))?;
+    let refspec = format!("+refs/heads/{base}:{remote}");
+    let args = ["fetch", "-q", "origin", &refspec];
+    crate::update::retry_fetch(|| git(checkout, &args))
+        .await
+        .map_err(|e| anyhow!("git fetch origin {base} in {}: {e}", checkout.display()))?;
     reap_scratch(checkout).await?;
     let branch = git(checkout, &["symbolic-ref", "-q", "--short", "HEAD"])
         .await
