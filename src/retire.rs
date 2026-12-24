@@ -2263,7 +2263,12 @@ pub(crate) async fn delete_held_scratch(
 }
 
 /// How long a retire waits for a closed pane's processes to leave the tree.
-const LINGER: Duration = Duration::from_secs(5);
+const LINGER_SHIPPED: Duration = Duration::from_secs(5);
+const LINGER: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    LINGER_SHIPPED
+};
 
 /// The guarded retire in one call, for a caller with nothing to do between the read and the
 /// removal (the host's close-retire, a failed spawn): locks up to `wait`, `assess`, `finish`.
@@ -6939,6 +6944,12 @@ profile = "p"
         );
     }
 
+    /// #1563: a test build waits less; the product gives a closed pane's processes five seconds.
+    #[test]
+    fn a_retire_gives_a_closed_panes_processes_five_seconds() {
+        assert_eq!(LINGER_SHIPPED, Duration::from_secs(5));
+    }
+
     #[tokio::test]
     async fn a_retire_stops_the_agents_own_leftover_process_and_reports_it() {
         let f = fx();
@@ -6955,7 +6966,9 @@ profile = "p"
             .output()
             .unwrap();
         let stray: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let t = std::time::Instant::now();
         let (outcome, clean) = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap();
+        assert!(t.elapsed() >= LINGER, "stopped before the wait was over");
         assert_eq!(outcome, Outcome::Retired);
         assert!(!f.wt.exists());
         assert!(clean.stopped.contains(&stray.to_string()), "{clean:?}");
