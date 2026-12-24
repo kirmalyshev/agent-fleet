@@ -574,7 +574,7 @@
         },
         "AskAnswered": {
           "additionalProperties": false,
-          "description": "An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches\nthe asker as the `msg.sent` named by `msg`, written in the same step.",
+          "description": "The answer to the `ask.raised` named by `re`: the operator's, given on the board, or, for a\nquestion with an `addressee`, that agent's or the root coordinator's (#1750). The answer\nreaches the asker as the `msg.sent` named by `msg`, written in the same step.",
           "properties": {
             "answer": {
               "description": "A chosen option or free text.",
@@ -612,6 +612,13 @@
         "AskRaised": {
           "additionalProperties": false,
           "properties": {
+            "addressee": {
+              "description": "The agent this question is for (#1750), a lead's id or `coordinator`; absent: the\noperator. Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cause": {
               "description": "Set on a host's escalation (#567): the stall only a person can clear, `<cause>@<host>`.\nOne open ask per cause; the host withdraws it when the cause clears.",
               "type": [
@@ -645,6 +652,13 @@
               "type": "array"
             },
             "options": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "passes": {
+              "description": "The questions this card to the operator passes on (#1750), by their `ask.raised` ids.\nRead now, written once every host reads it.",
               "items": {
                 "type": "string"
               },
@@ -5613,7 +5627,7 @@
           "type": "object"
         },
         "Answered": {
-          "description": "An ask the operator answered on the board, and how far the answer got.",
+          "description": "An answered ask, and how far the answer got.",
           "properties": {
             "acked": {
               "description": "When the host saw the asker take the message; `None` while it is only sent.",
@@ -5650,6 +5664,13 @@
                 "null"
               ]
             },
+            "by": {
+              "description": "The agent that answered (#1750); `None`: the operator.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "hold": {
               "anyOf": [
                 {
@@ -5677,6 +5698,13 @@
         },
         "Ask": {
           "properties": {
+            "addressee": {
+              "description": "`ask.raised`'s `addressee` (#1750); `None`: the operator.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "by": {
               "type": "string"
             },
@@ -5712,6 +5740,13 @@
               "type": "array"
             },
             "options": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "passes": {
+              "description": "`ask.raised`'s `passes` (#1750).",
               "items": {
                 "type": "string"
               },
@@ -12366,6 +12401,13 @@
           },
           "default": {},
           "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
+          "type": "object"
+        },
+        "passed": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The card of each open ask passed on to the operator (#1750); it is in `asks` too.",
           "type": "object"
         },
         "pending": {

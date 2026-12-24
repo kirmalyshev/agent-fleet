@@ -627,7 +627,9 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
         );
     }
     let waits = crate::signal::questions(s);
-    let open = s.asks.values().filter(|a| a.open().is_some()).count();
+    let open = (s.asks.values())
+        .filter(|a| s.operators_open(a).is_some())
+        .count();
     let _ = writeln!(
         out,
         "\n== waiting for the principal ({})",
@@ -639,7 +641,7 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
     {
         let rec = a
             .recommendation
@@ -1365,6 +1367,8 @@ mod tests {
         s.asks.insert(
             "ask1".into(),
             crate::state::AskState::Open(Ask {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -1406,6 +1410,8 @@ mod tests {
             s.asks.insert(
                 id.into(),
                 crate::state::AskState::Open(crate::state::Ask {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
@@ -1431,6 +1437,8 @@ mod tests {
             crate::state::AskState::Withdrawn(crate::state::Withdrawn {
                 answer: None,
                 ask: crate::state::Ask {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,

@@ -563,7 +563,7 @@ pub fn asks(
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
     {
         if !live_ask(s, a) {
             continue;
@@ -694,7 +694,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
         .filter(|(_, a)| live_ask(s, a))
     {
         match moot(s, a) {
@@ -1151,6 +1151,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
         };
         let settled = s.asks.values().any(|x| match x {
             crate::state::AskState::Open(a) => mine(a),
+            crate::state::AskState::Passed(p) => mine(&p.ask),
             crate::state::AskState::Pending(p) => mine(&p.ask),
             crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
             crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
@@ -1270,6 +1271,8 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 ..
             } => {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
                     rule: None,
@@ -2170,6 +2173,8 @@ mod tests {
             mins,
             "r",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -2767,6 +2772,8 @@ mod tests {
             mins,
             "s",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -3337,6 +3344,8 @@ mod tests {
             actor(),
             "s",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,

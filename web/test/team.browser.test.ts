@@ -57,3 +57,40 @@ for (const width of [1440, 390])
       await agent.waitFor();
       assert.deepEqual(await overflow(tab), []);
     }));
+
+const tree = (path: string) => ({state: {host: 'studio', repo: '/code/shop', path, branch: path.split('/').pop(), last_commit: new Date().toISOString(), unpushed: 1}});
+const places = {
+  ...cards,
+  state: {
+    ...cards.state,
+    worktrees: {w1: tree('/code/shop/.worktrees/narrow-window')},
+    resources: {'lock:studio/build': {holder: {scope: A('pay-button'), pid: 1, cwd: '/code/shop', since: new Date().toISOString()}, waiting: []}},
+  },
+  worktree_of: {[A('pay-button')]: 'w1'},
+};
+const rows = fakeHub(path => (path === '/board' ? places : undefined));
+
+for (const width of [1440, 390]) {
+  test(`a team’s worktrees fold under its lead in the Tree, and a filter opens them while it holds (${width})`, () =>
+    rows.open('#tab=tree&token=good', {viewport: {width, height: 900}}, async tab => {
+      await tab.getByText('checkout-lead’s team').first().waitFor();
+      await tab.getByText('1 unsaved').first().waitFor();
+      const branch = tab.getByText('narrow-window', {exact: true});
+      assert.equal(await branch.count(), 0);
+      const filter = tab.getByRole('textbox', {name: 'Filter'});
+      await filter.fill('pay-button');
+      await branch.waitFor();
+      await filter.fill('');
+      await branch.waitFor({state: 'hidden'});
+      assert.deepEqual(await overflow(tab), []);
+    }));
+  for (const [name, where] of [['worktrees', 'a worktree’s row'], ['resources', 'a lock’s row']])
+    test(`${where} names the lead, the agent in its details (${width})`, () =>
+      rows.open(`#tab=${name}&token=good`, {viewport: {width, height: 900}}, async tab => {
+        await tab.getByText('checkout-lead').first().waitFor();
+        const agent = tab.getByText('agent pay-button');
+        assert.equal(await agent.isVisible(), false);
+        await tab.getByText('Details').click();
+        await agent.waitFor();
+      }));
+}

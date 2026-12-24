@@ -23,6 +23,7 @@ import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
 import {named} from '../team.ts';
+import {Members} from './marks.tsx';
 import {TitleStart} from '../StartNew.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -59,18 +60,6 @@ function Head({name, url, at}: {name: string; url?: string | null; at: string}) 
   );
 }
 
-/** The agent behind the lead a card names (#1718). A filter that finds it opens this while it holds. */
-function Member({id, name, where}: {id: string; name: string; where?: string | null}) {
-  const {open, filter} = useKept();
-  const isFound = !!filter.trim() && name.toLowerCase().includes(filter.trim().toLowerCase());
-  const key = `member:${id}`;
-  return (
-    <Collapsible isOpen={open[key] ?? isFound} onOpenChange={next => setOpen(key, next)} trigger={<Small>Details</Small>}>
-      <Small>{[`agent ${name}`, where].filter(Boolean).join(' · ')}</Small>
-    </Collapsible>
-  );
-}
-
 function WorkCard({card, board, fleet}: {card: KCard; board: Board; fleet: Fleet}) {
   const {task, spawn} = card;
   const {head: who, member} = card.who ? named(board as never, card.who, task?.lead) : {head: null, member: undefined};
@@ -104,7 +93,7 @@ function WorkCard({card, board, fleet}: {card: KCard; board: Board; fleet: Fleet
             </StackItem>
           )}
         </HStack>
-        {member && <Member id={card.id ?? card.agent!} name={member} />}
+        {member && <Members id={card.id ?? card.agent!} names={[member]} />}
         {outcome && outcome !== 'completed' && (
           <HStack>
             <Token size="sm" color={outcome === 'failed' ? 'red' : 'default'} label={outcome} />
