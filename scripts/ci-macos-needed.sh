@@ -4,8 +4,23 @@
 # processes, updates the binary, holds code only macOS compiles, or is the CI that decides this;
 # else `false`. An empty diff prints `true`. A push to main always runs the macOS build.
 #
-# tests/ci_workflow.rs fails when a file not listed here gains a delete or a signal.
+# A changed .rs file not listed here counts too when its code outside the test module deletes or
+# signals; tests/ci_workflow.rs holds this to every file of src/.
 set -eu
+calls='remove_dir|remove_file|libc::kill|killpg|\.kill\(\)|start_kill|"worktree", "remove"'
+
+# The lines of $1 outside its test modules and its comment lines. A test module is one line
+# (`mod x;`) or ends at the `}` in column 0.
+product() {
+  awk 'inside { if (/^}/) inside = 0; next }
+       held != "" {
+         if (/^(pub\(crate\) )?mod /) { held = ""; inside = /\{$/; next }
+         print held; held = ""
+       }
+       /#\[cfg\(test\)\]$/ { held = $0; next }
+       !/^[[:space:]]*\/\// { print }' "$1"
+}
+
 needed=false
 seen=false
 while IFS= read -r path || [ -n "$path" ]; do
@@ -27,6 +42,19 @@ while IFS= read -r path || [ -n "$path" ]; do
         "$path"; then
         needed=true
       fi
+      case $path in
+        tests/* | */tests/* | */tests.rs) ;;
+        *)
+          # A file that cannot be read proves nothing.
+          if [ -f "$path" ]; then
+            if ! code=$(product "$path"); then
+              needed=true
+            elif printf '%s\n' "$code" | grep -qE "$calls"; then
+              needed=true
+            fi
+          fi
+          ;;
+      esac
       ;;
   esac
 done
