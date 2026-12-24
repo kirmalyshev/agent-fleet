@@ -805,7 +805,7 @@ the command line from the selected row, for you to finish and run.
 
 The board has keys (#1560). `Cmd/Ctrl+K` opens a command menu that goes to a tab, an agent, a
 task or a question by name, switches light and dark, and signs out. `G` then a letter opens a tab,
-`/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
+`C` is Start new, `/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
 question, card or row, and `Enter` opens it. No key answers or approves on its own, and
 while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
 terminal.
@@ -879,18 +879,23 @@ fleet.toml it opens the page in that machine's browser. Add `[hub]` only after e
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
 
-The field above the questions, "What should the fleet do?", gives the fleet new work: what you
-send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides who
-does it. ⌘/Ctrl+Enter sends, Enter makes a new line. Under the field the last three show whether
-each was delivered and read; a day after it was read it leaves the list. One not delivered in 10
-minutes says so. With no coordinator up the field says so and keeps your text.
+**Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
+asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
+`human:board`, and the coordinator decides who does it. ⌘/Ctrl+Enter sends, Enter makes a new line.
+A press on one of the three examples puts its text in the field and sends nothing. The window closes
+once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
+to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
+and read. Under it stand the agents started for it, each with its machine and state, linked to the
+Tree; with all their tasks done it says so. A day after it was read, with no work on it unfinished,
+it leaves the list. One not delivered in 10 minutes says so. With
+no coordinator up the prompt says so and keeps your text.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
-dark is the button on the page's title line. A phone also has its own look: neutral greys, the
-system font and larger controls.
+dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
+greys, the system font and larger controls.
 
-The Inbox on a phone is a list: the task field, then "Needs you" (a row per question), "Working"
+The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
 at the card's address `#inbox/<id>`, with one large button per option at the bottom, the
 recommended one first, and a field for a note or your own answer. After an answer the list says
