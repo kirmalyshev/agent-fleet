@@ -1963,8 +1963,9 @@ the host re-reads it each minute.
   branch holds. A recipient's INFO tell is one line: `freed X GB` plus at most the three
   largest fresh kept items selected for a tell, each with the stable reason it stayed. Plain
   kept bytes of at most 0.1 GB are never
-  selected; uncommitted or unpushed work, a stopped rebase and commits no branch or remote
-  protects are selected whatever their size. A
+  selected; uncommitted or unpushed work, a stash, ignored files that are no known build
+  output, a stopped rebase, merge or bisect, and commits no branch or remote protects are
+  selected whatever their size. A
   tree kept because a live agent holds it, or only because its dead-tree dwell has not passed
   yet, is never in it. The INFO goes out when the sweep freed at least 0.1 GB or it has such
   a keep to name. A broken sweep or retire configuration, a failed repo clean or cache prune,

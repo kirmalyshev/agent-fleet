@@ -966,11 +966,13 @@ pub(super) mod tests {
     /// Only the standard layout goes: each other one keeps the clone and says why.
     #[tokio::test]
     async fn every_other_submodule_layout_keeps_the_clone() {
+        use super::super::Class;
         type Change = fn(&Rig, &Path);
-        let layouts: [(Change, &str); 6] = [
+        let layouts: [(Change, &str, Class); 8] = [
             (
                 |_, c| sh(c, &["submodule", "deinit", "-q", "-f", "s"]),
                 "submodule s: not checked out",
+                Class::Plain,
             ),
             (
                 |_, c| {
@@ -979,6 +981,7 @@ pub(super) mod tests {
                     sh(c, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
                 },
                 "module s is not checked out",
+                Class::Plain,
             ),
             (
                 |_, c| {
@@ -988,6 +991,7 @@ pub(super) mod tests {
                     sh(c, &["config", "--file", at, "--unset", "core.worktree"]);
                 },
                 "submodule s: keeps its git dir in its checkout",
+                Class::Plain,
             ),
             (
                 |r, c| {
@@ -1000,6 +1004,7 @@ pub(super) mod tests {
                     std::fs::write(c.join("s/.git"), pointer).unwrap();
                 },
                 "submodule s: its git dir is not under the clone's modules",
+                Class::Plain,
             ),
             (
                 |_, c| {
@@ -1007,6 +1012,7 @@ pub(super) mod tests {
                     sh(&c.join("s"), &["stash", "push", "-q", "-u"]);
                 },
                 "submodule s: has a stash",
+                Class::Work,
             ),
             (
                 |_, c| {
@@ -1015,9 +1021,23 @@ pub(super) mod tests {
                     sh(&inner, &["reset", "-q", "--hard", "HEAD~1"]);
                 },
                 "submodule s: only a reflog holds",
+                Class::Work,
+            ),
+            (
+                |_, c| std::fs::write(c.join(".git/modules/s/BISECT_LOG"), "").unwrap(),
+                "submodule s: a rebase or bisect in progress",
+                Class::Work,
+            ),
+            (
+                |_, c| {
+                    std::fs::write(c.join(".git/modules/s/info/exclude"), ".env\n").unwrap();
+                    std::fs::write(c.join("s/.env"), "x").unwrap();
+                },
+                "submodule s: has ignored files",
+                Class::Work,
             ),
         ];
-        for (change, why) in layouts {
+        for (change, why, class) in layouts {
             let r = rig();
             let clone = with_submodule(&r);
             change(&r, &clone);
@@ -1026,6 +1046,7 @@ pub(super) mod tests {
             super::super::sweep_scratch_clones(&r.root, idle(), no_pr, &mut rep).await;
             assert!(clone.exists(), "{why}: {rep:?}");
             assert_eq!(rep.kept[0].2, why, "{rep:?}");
+            assert_eq!(rep.kept[0].2.class(), class, "{why}");
         }
     }
 }
