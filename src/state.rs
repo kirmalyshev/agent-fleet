@@ -3043,8 +3043,8 @@ impl State {
 }
 
 #[allow(dead_code)]
-pub(crate) fn zz_measure_8() -> usize {
-    8
+pub(crate) fn zz_measure_9() -> usize {
+    9
 }
 
 #[cfg(test)]
