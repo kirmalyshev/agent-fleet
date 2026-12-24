@@ -670,8 +670,14 @@ impl Hub {
                 duplicate: true,
             }),
             Answerable::New { open, prior } => {
-                let events =
-                    self.answer_events(ask, &open, prior.as_deref(), answer.trim(), approve, now)?;
+                let events = self.answer_events(
+                    ask,
+                    &open,
+                    prior.as_deref(),
+                    answer.trim(),
+                    (approve, None),
+                    now,
+                )?;
                 self.append_answer(events)
             }
         }
@@ -903,7 +909,7 @@ impl Hub {
         open: &crate::state::Ask,
         prior: Option<&str>,
         answer: &str,
-        approve: bool,
+        (approve, avoidable): (bool, Option<bool>),
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<event::Event>, Reject> {
         let tell = |to: &str, kind: &str, text: String| {
@@ -948,6 +954,7 @@ impl Hub {
             open,
             now,
             Known::AskAnswered(event::AskAnswered {
+                avoidable,
                 answer: answer.into(),
                 approve,
                 approves: approve.then(|| open.question.clone()),
@@ -1013,13 +1020,14 @@ impl Hub {
         };
         let answer = answer.trim();
         // What the deadline will write is checked now, while the operator can still be told.
-        self.answer_events(ask, &open, prior.as_deref(), answer, approve, now)?;
+        self.answer_events(ask, &open, prior.as_deref(), answer, (approve, None), now)?;
         let until = now + HOLD;
         let e = checked(
             board_event(
                 &open,
                 now,
                 Known::AnswerHeld(event::AnswerHeld {
+                    avoidable: None,
                     answer: answer.into(),
                     approve,
                     replaces: prior,
@@ -1101,7 +1109,15 @@ impl Hub {
         for (ask, p) in due {
             let prior = p.prior.as_ref().map(|a| a.answer.as_str());
             let sent = self
-                .answer_events(&ask, &p.ask, prior, &p.answer, p.approve, now)
+                // The held tick goes on as it was held (#1741); no press of this hub holds one.
+                .answer_events(
+                    &ask,
+                    &p.ask,
+                    prior,
+                    &p.answer,
+                    (p.approve, p.avoidable),
+                    now,
+                )
                 .and_then(|events| self.append_answer(events));
             if let Err(e) = sent {
                 eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
@@ -5526,6 +5542,8 @@ console.log("ok");
             crate::state::AskState::Open(crate::state::Ask {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 project: "p".into(),
@@ -5714,6 +5732,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -5922,6 +5942,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),
@@ -5964,6 +5986,7 @@ console.log("ok");
             agent(actor),
             "p",
             Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
                 reason: "stale".into(),
             }),
         )
@@ -6011,6 +6034,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -6048,6 +6073,8 @@ console.log("ok");
                     Known::AskRaised(AskRaised {
                         note_options: vec![],
                         not_urgent: false,
+                        rule: None,
+                        why: None,
                         lead: None,
                         reference: None,
                         question: "which one?".into(),
@@ -6120,6 +6147,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -6292,6 +6321,29 @@ console.log("ok");
         assert_eq!(h.state.msgs().len(), 1, "sent once");
     }
 
+    /// #1741: a tick already held in the log goes out with the answer at its deadline.
+    #[test]
+    fn a_held_tick_is_sent_with_its_answer() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let open = h.state.asks[&ask].open().unwrap().clone();
+        let held = Known::AnswerHeld(AnswerHeld {
+            answer: "b".into(),
+            approve: false,
+            replaces: None,
+            press: "p1".into(),
+            until: t0 + secs(5),
+            avoidable: Some(false),
+        });
+        h.append(checked(board_event(&open, t0, held).re(&ask)).unwrap())
+            .unwrap();
+        assert!(h.send_due(t0 + secs(5)));
+        assert_eq!(
+            h.state.asks[&ask].answered().unwrap().avoidable,
+            Some(false)
+        );
+    }
+
     #[test]
     fn an_undo_after_the_send_is_refused_and_the_answer_stands() {
         let (mut h, t0) = (hub(), chrono::Utc::now());
@@ -6449,6 +6501,7 @@ console.log("ok");
         for who in [agent(lead), host, human] {
             for body in [
                 Known::AnswerHeld(AnswerHeld {
+                    avoidable: None,
                     answer: "b".into(),
                     approve: false,
                     replaces: None,
@@ -7196,6 +7249,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "disk full?".into(),
@@ -7221,6 +7276,8 @@ console.log("ok");
             Known::AskRaised(AskRaised {
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),
