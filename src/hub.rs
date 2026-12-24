@@ -34,6 +34,7 @@ use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod files;
 mod panes;
 mod wait;
 
@@ -51,6 +52,10 @@ pub struct Hub {
     outcomes: BTreeMap<&'static str, u64>,
     /// Where asks' pictures are kept, one directory per ask id (#761); `None`: nowhere.
     images: Option<PathBuf>,
+    /// Where the board's uploaded files are kept (#1713); `None`: nowhere.
+    files: Option<PathBuf>,
+    /// The hosts that said they bring those files to their agents, and when.
+    fetchers: std::collections::HashMap<String, Instant>,
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
     /// whole-log fold never sits inside this lock (#774).
     db: Option<PathBuf>,
@@ -111,21 +116,7 @@ All are green and need one approval. This only asks for reviews; nothing merges.
 pub const MAX_ASK_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 5 << 20;
 
-/// A picture's file extension, read off its first bytes: PNG, JPEG, GIF or WebP, never SVG or
-/// anything else a browser could run as a page.
-pub fn image_kind(b: &[u8]) -> Option<&'static str> {
-    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if b.starts_with(b"\xff\xd8\xff") {
-        Some("jpg")
-    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
-        Some("gif")
-    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
-        Some("webp")
-    } else {
-        None
-    }
-}
+pub use crate::files::image_kind;
 
 /// The most bytes all asks' pictures together may take; past it the hub refuses another (#767
 /// prunes them).
@@ -154,6 +145,16 @@ fn prune_images(hub: &Shared, now: chrono::DateTime<chrono::Utc>) -> usize {
 async fn prune_images_forever(hub: Shared) {
     loop {
         let h = hub.clone();
+        let dir = hub.lock().unwrap().files.clone();
+        if let Some(dir) = dir {
+            let pruned =
+                tokio::task::spawn_blocking(move || crate::files::prune(&dir, chrono::Utc::now()));
+            if let Ok(n) = pruned.await
+                && n > 0
+            {
+                eprintln!("agent-fleet hub: removed {n} files older than 7 days");
+            }
+        }
         // The disk work stays off the async threads and outside the hub lock.
         if let Ok(n) =
             tokio::task::spawn_blocking(move || prune_images(&h, chrono::Utc::now())).await
@@ -335,6 +336,8 @@ impl Hub {
             post_us: VecDeque::with_capacity(TIMINGS),
             outcomes: BTreeMap::new(),
             images: None,
+            files: None,
+            fetchers: Default::default(),
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
@@ -352,6 +355,12 @@ impl Hub {
     /// Keeps asks' pictures under `dir`.
     pub fn with_images(mut self, dir: PathBuf) -> Self {
         self.images = Some(dir);
+        self
+    }
+
+    /// Keeps the board's uploaded files under `dir`.
+    pub fn with_files(mut self, dir: PathBuf) -> Self {
+        self.files = Some(dir);
         self
     }
 
@@ -701,6 +710,8 @@ impl Hub {
         if text.is_empty() {
             return Err(Reject::BadRequest("the task is empty".into()));
         }
+        let root = self.state.coordinator().map(str::to_string);
+        self.check_files(text, &root.iter().map(String::as_str).collect::<Vec<_>>())?;
         // The event's `project` is the coordinator's session, as on a host's own events.
         let project = self
             .state
@@ -856,6 +867,21 @@ impl Hub {
                 )));
             }
         }
+        // The asker, and an implementer's lead, who is told the answer too.
+        let lead = self
+            .is_implementer(&open.by)
+            .then(|| {
+                self.state
+                    .roles
+                    .get(&open.by)
+                    .and_then(|r| r.lead.as_deref())
+            })
+            .flatten();
+        let to: Vec<&str> = [Some(open.by.as_str()), lead]
+            .into_iter()
+            .flatten()
+            .collect();
+        self.check_files(answer, &to)?;
         Ok(Answerable::New {
             open: Box::new(open.clone()),
             prior: prior.map(|a| a.answer.clone()),
@@ -1772,7 +1798,9 @@ pub async fn serve(
     }
     // Pictures live beside the log, one directory per ask (#761).
     let images = db.with_file_name("ask-images");
-    let mut hub = Hub::new(Store::open(db)?)?.with_images(images);
+    let mut hub = Hub::new(Store::open(db)?)?
+        .with_images(images)
+        .with_files(db.with_file_name("files"));
     hub.local.host = host;
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
@@ -1959,6 +1987,13 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
             post(post_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
         )
         .route("/asks/{ask}/images/{name}", get(get_image))
+        .route(
+            "/files",
+            get(files::get_fetcher)
+                .post(files::post_file)
+                .layer(DefaultBodyLimit::max(crate::files::MAX_FILE_BYTES)),
+        )
+        .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
