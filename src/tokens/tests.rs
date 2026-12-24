@@ -311,3 +311,27 @@ fn the_first_run_reads_slowly_and_each_byte_once() {
     f.ledger = Ledger::open(&f.data).unwrap();
     assert_eq!(f.pass("15:00:00"), []);
 }
+
+#[test]
+fn a_session_the_log_never_named_is_its_trees_agents() {
+    let mut f = Fx::new();
+    let spawn = serde_json::json!({ "name": "a", "agent": A, "host": "h", "session": "s",
+        "repo": "/r", "branch": "b", "profile": "p", "brief": "x", "why": "" });
+    let spawn: crate::event::SpawnRequested = serde_json::from_value(spawn).unwrap();
+    f.event("09:00:00", None, Known::SpawnRequested(Box::new(spawn)));
+    let request = f.log.all().unwrap()[0].id.clone();
+    let result = serde_json::json!({ "agent": A, "ok": true, "worktree": "p" });
+    let result: crate::event::SpawnResult = serde_json::from_value(result).unwrap();
+    let actor = Actor {
+        kind: ActorKind::Host,
+        id: "host:h".into(),
+    };
+    let e = Envelope::new(actor, "p", Known::SpawnResult(result)).re(request);
+    f.log.append(&e.into_event()).unwrap();
+    // Before the spawn, someone else's; after it, the agent's.
+    f.write(
+        "s1.jsonl",
+        &[answer("m1", "08:00:00", 1), answer("m2", "10:00:00", 2)],
+    );
+    assert_eq!(f.pass("11:00:00"), [row("", 2)]);
+}

@@ -5,7 +5,8 @@
 //! - One row per answer, keyed by the answer's id: the lines that repeat an answer, and a copy
 //!   of it in another session's file, count nothing more.
 //! - An answer is given to an agent and a task once, by its session and its own time, and stays
-//!   there: a report's total can then only grow.
+//!   there: a report's total can then only grow. A session the log never named is its agent's
+//!   when it lies in the folder of a tree the fleet spawned that agent into.
 //! - What could not be read, or what a program does not tell, is a row with a `gap` and no
 //!   counts, so the total it belongs to says it is partial.
 
@@ -39,13 +40,19 @@ CREATE TABLE IF NOT EXISTS answers (
     id TEXT PRIMARY KEY, session TEXT, at INTEGER NOT NULL, model TEXT, effort TEXT,
     input INTEGER, cache_write INTEGER, cache_read INTEGER, output INTEGER,
     gap TEXT, agent TEXT, task TEXT, project TEXT);
-CREATE INDEX IF NOT EXISTS answers_free ON answers (session) WHERE agent IS NULL;
+CREATE INDEX IF NOT EXISTS answers_free ON answers (at) WHERE agent IS NULL;
 CREATE INDEX IF NOT EXISTS answers_key ON answers (agent, task, at);
+CREATE INDEX IF NOT EXISTS answers_unread ON answers (session) WHERE gap = 'unread';
 CREATE TABLE IF NOT EXISTS sessions (session TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS holds (
     event TEXT PRIMARY KEY, agent TEXT NOT NULL, task TEXT NOT NULL, project TEXT NOT NULL,
     since INTEGER NOT NULL, until INTEGER);
 CREATE INDEX IF NOT EXISTS holds_agent ON holds (agent, since);
+CREATE TABLE IF NOT EXISTS trees (
+    event TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL, folder TEXT,
+    since INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS trees_folder ON trees (folder, since);
+CREATE TABLE IF NOT EXISTS folders (session TEXT PRIMARY KEY, folder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kinds (agent TEXT PRIMARY KEY, kind TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dirty (agent TEXT, task TEXT, day TEXT, PRIMARY KEY (agent, task, day));
 CREATE TABLE IF NOT EXISTS sent (
@@ -72,6 +79,8 @@ pub struct Report {
 struct Transcript {
     path: PathBuf,
     session: String,
+    /// The name of its directory under `projects`.
+    folder: String,
 }
 
 /// A model or effort name as it may leave the machine: short and plain, never prose.
@@ -88,12 +97,18 @@ fn label(v: &Value) -> Option<String> {
 /// under `<session>/subagents/`. Nothing else is read: a saved tool result is not a transcript.
 fn in_folder(folder: &Path, out: &mut Vec<Transcript>) {
     let jsonl = |p: &Path| p.extension().is_some_and(|x| x == "jsonl");
+    let name = folder
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = e.path();
         if jsonl(&path) {
             if let Some(s) = path.file_stem().and_then(|s| s.to_str()) {
                 out.push(Transcript {
                     session: s.into(),
+                    folder: name.clone(),
                     path,
                 });
             }
@@ -107,6 +122,7 @@ fn in_folder(folder: &Path, out: &mut Vec<Transcript>) {
                     } else if jsonl(&p) {
                         out.push(Transcript {
                             session: session.into(),
+                            folder: name.clone(),
                             path: p,
                         });
                     }
@@ -178,7 +194,9 @@ impl Ledger {
             )
         };
         let rename = |column: &str, from: &str, to: &str| -> Result<()> {
-            for table in ["answers", "holds", "sessions", "kinds", "dirty", "sent"] {
+            for table in [
+                "answers", "holds", "sessions", "trees", "kinds", "dirty", "sent",
+            ] {
                 let has = match column {
                     "task" => matches!(table, "answers" | "holds" | "dirty" | "sent"),
                     _ => true,
@@ -197,6 +215,21 @@ impl Ledger {
                     self.db.execute(
                         "INSERT OR IGNORE INTO sessions VALUES (?1, ?2, ?3)",
                         params![s, u.agent, e.project],
+                    )?;
+                }
+            }
+            // An agent spawned in place shares its directory with others: no folder of its own.
+            Known::SpawnRequested(s) if s.agent.starts_with(own) && !s.in_place => {
+                self.db.execute(
+                    "INSERT OR IGNORE INTO trees VALUES (?1, ?2, ?3, NULL, ?4)",
+                    params![e.id, s.agent, e.project, ms],
+                )?;
+            }
+            Known::SpawnResult(r) => {
+                if let (Some(request), Some(tree)) = (&e.re, &r.worktree) {
+                    self.db.execute(
+                        "UPDATE trees SET folder = ?2 WHERE event = ?1",
+                        [request, &crate::transcripts::encode(tree)],
                     )?;
                 }
             }
@@ -287,7 +320,7 @@ impl Ledger {
                 }
                 Err(e) => {
                     eprintln!("agent-fleet host: tokens: a transcript was not read: {e:#}");
-                    self.unread(&t.session, now)?;
+                    self.unread(&t, now)?;
                 }
             }
         }
@@ -322,6 +355,10 @@ impl Ledger {
         let mut lines = BufReader::new(file);
         let oldest = now - chrono::Duration::days(KEEP_DAYS);
         let tx = self.db.unchecked_transaction()?;
+        self.db.execute(
+            "INSERT OR IGNORE INTO folders VALUES (?1, ?2)",
+            [&t.session, &t.folder],
+        )?;
         let (mut read, mut line, mut whole) = (0u64, Vec::new(), true);
         loop {
             line.clear();
@@ -393,8 +430,13 @@ impl Ledger {
         Ok(())
     }
 
-    /// Something of `session` could not be read today: its total is partial.
-    fn unread(&self, session: &str, now: DateTime<Utc>) -> Result<()> {
+    /// Something of `t`'s session could not be read today: its total is partial.
+    fn unread(&self, t: &Transcript, now: DateTime<Utc>) -> Result<()> {
+        let session = &t.session;
+        self.db.execute(
+            "INSERT OR IGNORE INTO folders VALUES (?1, ?2)",
+            [session, &t.folder],
+        )?;
         self.db.execute(
             "INSERT OR IGNORE INTO answers (id, session, at, gap) VALUES (?1, ?2, ?3, 'unread')",
             params![
@@ -417,20 +459,29 @@ impl Ledger {
                 && self
                     .read_file(&t, now, u64::MAX, Some(deadline))
                     .is_ok_and(|(_, whole)| whole);
-            if !whole && let Err(e) = self.unread(&t.session, now) {
+            if !whole && let Err(e) = self.unread(&t, now) {
                 eprintln!("agent-fleet: tokens: {e:#}");
             }
         }
     }
 
-    /// Gives each answer of a known session to its agent and task: the latest assigned of the
+    /// Gives each answer whose agent is known to that agent and a task: the latest assigned of the
     /// tasks it held then, else the last it had held, else none.
     fn attribute(&mut self, now: DateTime<Utc>) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
+        // By the session, else by the folder: of the newest spawn there before the answer.
         let free: Vec<(i64, i64, String, String)> = {
             let mut q = self.db.prepare(
-                "SELECT a.rowid, a.at, s.agent, s.project FROM answers a
-                 JOIN sessions s ON s.session = a.session WHERE a.agent IS NULL AND a.at <= ?1",
+                "SELECT rowid, at, agent, project FROM (
+                   SELECT a.rowid, a.at,
+                     COALESCE(s.agent, t.agent) AS agent, COALESCE(s.project, t.project) AS project
+                   FROM answers a
+                   LEFT JOIN sessions s ON s.session = a.session
+                   LEFT JOIN folders f ON f.session = a.session AND s.session IS NULL
+                   LEFT JOIN trees t ON t.event = (SELECT event FROM trees
+                     WHERE folder = f.folder AND since <= a.at ORDER BY since DESC LIMIT 1)
+                   WHERE a.agent IS NULL AND a.at <= ?1)
+                 WHERE agent IS NOT NULL",
             )?;
             let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
             q.query_map([(now - SETTLE).timestamp_millis()], row)?
