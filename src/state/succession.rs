@@ -26,6 +26,21 @@ fn prev_names(name: &str) -> impl Iterator<Item = String> + '_ {
         .chain((2..10).map(move |n| suffixed(name, &format!("-prev-{n}"))))
 }
 
+/// The working ids a successor of `name` may have until it takes the name, in the order they
+/// are tried.
+fn next_names(name: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(suffixed(name, "-next"))
+        .chain((2..100).map(move |n| suffixed(name, &format!("-next-{n}"))))
+}
+
+/// Whether `id` is a working id of a successor of `of`.
+fn is_next_of(id: &str, of: &str) -> bool {
+    let (Some((a, name)), Some((b, of))) = (id.rsplit_once('/'), of.rsplit_once('/')) else {
+        return false;
+    };
+    a == b && next_names(of).any(|n| n == name)
+}
+
 /// Whether `id` is what an earlier session of the agent `of` is kept under.
 pub fn is_prev_of(id: &str, of: &str) -> bool {
     let (Some((a, name)), Some((b, of))) = (id.rsplit_once('/'), of.rsplit_once('/')) else {
@@ -128,9 +143,8 @@ impl State {
             return None;
         }
         let (base, short) = name.rsplit_once('/')?;
-        std::iter::once("-next".to_string())
-            .chain((2..100).map(|n| format!("-next-{n}")))
-            .map(|suffix| format!("{base}/{}", suffixed(short, &suffix)))
+        next_names(short)
+            .map(|n| format!("{base}/{n}"))
             .find(|id| !taken(id))
     }
 
@@ -279,8 +293,8 @@ impl State {
     }
 
     /// The records of the incarnation that had `name` go to `prev`: those of its session and its
-    /// spawns, and the ids renamed to it. What is addressed to the name, or names it as a lead,
-    /// owner or keeper, stays.
+    /// spawns, and its working ids. What is addressed to the name, or names it as a lead, owner
+    /// or keeper, stays.
     fn retire_name(&mut self, name: &str, prev: &str, successor: &str) {
         // Unread, and rung to a conversation that is not the name's any more: rung again.
         self.forget_rings(name);
@@ -313,9 +327,12 @@ impl State {
             context_dropped,
             up_in,
         );
-        // The working ids it was spawned under are its scratch dirs, not the successor's (#1634).
-        for now in self.renamed.values_mut().filter(|now| *now == name) {
-            *now = prev.into();
+        // The working id it was spawned under is its scratch dir, not the successor's (#1634).
+        // A name given by hand is an address, and stays with the name.
+        for (old, now) in &mut self.renamed {
+            if now == name && is_next_of(old, name) {
+                *now = prev.into();
+            }
         }
         for j in self.job_sessions.values_mut().filter(|j| j.agent == name) {
             j.agent = prev.into();
@@ -925,6 +942,22 @@ profile = "one"
             crate::handoff::handoff_request(s, &cfg, dir.path(), &sp, to, "", "", None).unwrap()
         };
         let (mut f, _) = Fleet::lead();
+        // Renamed by hand before (#711): an address agents and people go on writing to.
+        const OLD: &str = "agent:h/s/old-lead";
+        f.s.renamed.insert(OLD.into(), NAME.into());
+        let still_reaches = |s: &State| {
+            let written = |v: serde_json::Value| {
+                let mut e = from("agent:h/s/boss", serde_json::from_value(v).unwrap());
+                s.canonical(&mut e);
+                serde_json::to_value(&e).unwrap()["data"].clone()
+            };
+            let tell = written(serde_json::json!({ "type": "msg.sent", "data": {
+                "to": OLD, "kind": "GO", "ref": "x", "text": "hi" } }));
+            assert_eq!(tell["to"], NAME);
+            let role = written(serde_json::json!({ "type": "agent.role", "data": {
+                "agent": "agent:h/s/w", "level": "implementer", "lead": OLD } }));
+            assert_eq!(role["lead"], NAME);
+        };
         for (n, to) in ["two", "one", "one", "two", "one"].into_iter().enumerate() {
             let pane = format!("w{}", n + 1);
             let r = ask(&f.s, NAME, to);
@@ -948,7 +981,12 @@ profile = "one"
             f.close(&prev, &old);
             assert_eq!(f.s.agents[NAME].pane.as_deref(), Some(pane.as_str()));
             // Its own dir, the working id it was spawned under.
-            assert_eq!(f.s.scratch_names(NAME).collect::<Vec<_>>(), [NAME, &next]);
+            // A name given by hand stays with it.
+            still_reaches(&f.s);
+            assert_eq!(
+                f.s.scratch_names(NAME).collect::<Vec<_>>(),
+                [NAME, OLD, &next]
+            );
         }
         // Spawned an implementer and made a lead later (`agent-fleet role`): the same, twice.
         for sp in f.s.spawns.values_mut() {
