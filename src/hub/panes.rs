@@ -207,7 +207,7 @@ pub(super) struct PaneQuery {
 
 /// Only a page this hub served may open a pane: a browser names the page's origin, and another
 /// site's cannot be made to match the hub's address.
-fn same_origin(headers: &HeaderMap) -> bool {
+pub(super) fn same_origin(headers: &HeaderMap) -> bool {
     let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
     let (Some(origin), Some(host)) = (header(header::ORIGIN), header(header::HOST)) else {
         return false;
@@ -281,6 +281,10 @@ enum Input {
     /// Bracketed when the program in the pane asked for bracketed paste.
     Paste {
         text: String,
+    },
+    /// An uploaded file (#1713), pasted as a terminal pastes a dropped one, with no Enter.
+    File {
+        file: String,
     },
     /// Encoded for the pane's cursor-key mode.
     Key {
@@ -470,6 +474,13 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     }
 }
 
+/// The path of an uploaded file as typed; `None` for a name the hub does not have. The pane is
+/// on this machine, so the hub's own copy is the one it can open.
+fn uploaded(hub: &Shared, file: &str) -> Option<String> {
+    let dir = hub.lock().unwrap().files.clone()?;
+    crate::files::here(&dir, file).then(|| crate::files::dropped(&dir.join(file)))
+}
+
 /// One message from the browser, typed into the pane; `Some` is what to answer.
 async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<String> {
     let typed = match input {
@@ -487,6 +498,10 @@ async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<
         Ok(()) => match typed {
             Input::Text { text } => target.text(&text).await,
             Input::Paste { text } => target.paste(&text).await,
+            Input::File { file } => match uploaded(hub, &file) {
+                Some(path) => target.paste(&path).await,
+                None => Err("the hub no longer has that file".into()),
+            },
             Input::Key { key } => target.key(key.name()).await,
             Input::History | Input::Fit { .. } | Input::Release => Ok(()),
         },
