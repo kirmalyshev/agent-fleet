@@ -219,10 +219,10 @@ pub fn still(server: u32, member: Member, owner: &Owner<'_>, named: &dyn Fn(u32)
 
 /// Ends `tree`: TERM, then KILL what is left after `grace`, each signal only while `still`
 /// holds. Says what it did.
-pub fn end(
+pub async fn end(
     tree: &Tree,
     owner: &Owner<'_>,
-    named: &dyn Fn(u32) -> bool,
+    named: &(dyn Fn(u32) -> bool + Sync),
     grace: Duration,
 ) -> Vec<String> {
     let signal = |m: Member, sig: i32| {
@@ -237,14 +237,14 @@ pub fn end(
     }
     let end = Instant::now() + grace;
     while Instant::now() < end && tree.members.iter().any(|m| crate::scan::alive(m.pid)) {
-        std::thread::sleep(Duration::from_millis(100));
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     for &m in &tree.members {
         if crate::scan::alive(m.pid) {
             signal(m, libc::SIGKILL);
         }
     }
-    std::thread::sleep(Duration::from_millis(100));
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let now = Procs::read();
     let left: Vec<u32> = tree
         .members
@@ -407,8 +407,8 @@ mod tests {
         until(|| (Procs::read().0.get(&pid)?.name == "sleep").then_some(()));
     }
 
-    #[test]
-    fn a_stand_in_of_the_agents_own_is_proven_and_ended() {
+    #[tokio::test]
+    async fn a_stand_in_of_the_agents_own_is_proven_and_ended() {
         if !has_tmux() {
             return;
         }
@@ -428,7 +428,7 @@ mod tests {
             "the server last"
         );
         let named = |p: u32| crate::kill::is_agent_program(&names, p);
-        let note = end(&tree, &owner(&s, &state), &named, Duration::from_secs(5));
+        let note = end(&tree, &owner(&s, &state), &named, Duration::from_secs(5)).await;
         assert!(note[0].starts_with("ended"), "{note:?}");
         for m in &tree.members {
             until(|| {

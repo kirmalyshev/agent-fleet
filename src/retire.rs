@@ -2299,22 +2299,23 @@ pub fn merged_head(repo: &str, sha: &str) -> bool {
 /// only stops: marked processes only, never an unmarked main-checkout one.
 async fn stop_detached(state: &crate::state::State, host: &str, agent: &str) -> Vec<String> {
     let mut notes = stop_detached_in(state, host, agent, &crate::scan::env_mark).await;
-    notes.extend(end_standins(state, host, agent));
+    notes.extend(end_standins(state, host, agent).await);
     notes
 }
 
 /// Ends the test stand-ins proven `agent`'s own (`standin`, #1801), with everything they hold.
-fn end_standins(state: &crate::state::State, host: &str, agent: &str) -> Vec<String> {
+async fn end_standins(state: &crate::state::State, host: &str, agent: &str) -> Vec<String> {
     let Ok(names) = crate::kill::names() else {
         return Vec::new();
     };
     let named = |p: u32| crate::kill::is_agent_program(&names, p);
     let base = crate::tmpdir::base();
     let owner = crate::standin::Owner::of(state, host, agent, base.as_deref());
-    crate::standin::all(&crate::scan::Procs::read(), &owner, &named)
-        .iter()
-        .flat_map(|t| crate::standin::end(t, &owner, &named, Duration::from_secs(5)))
-        .collect()
+    let mut notes = Vec::new();
+    for tree in crate::standin::all(&crate::scan::Procs::read(), &owner, &named) {
+        notes.extend(crate::standin::end(&tree, &owner, &named, Duration::from_secs(5)).await);
+    }
+    notes
 }
 
 async fn stop_detached_in(
@@ -9232,7 +9233,7 @@ profile = "p"
         let cleared = clear_to_close(&no_hook(&f), wt, &closing(ME)).await;
         assert_eq!(cleared, Ok(Vec::new()));
         // The thread that made `base` must be the one that asks for it.
-        let notes = end_standins(&state, "h", ME);
+        let notes = end_standins(&state, "h", ME).await;
         assert!(notes[0].starts_with("ended"), "{notes:?}");
         crate::standin::stage::until(|| (!crate::scan::alive(s.stand_in)).then_some(()));
         drop(s);
