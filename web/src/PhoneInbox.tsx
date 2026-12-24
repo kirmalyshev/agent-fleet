@@ -20,10 +20,8 @@ import {setCard, useAnswers, useKept} from './inboxStore.ts';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
-import {
-  Answered, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
-  useCardGuards,
-} from './tabs/Inbox.tsx';
+import {Answered, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
+  useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const ago = (since: string, skew: number) => age(Date.now() + skew - Date.parse(since));
@@ -273,6 +271,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                   </HStack>
                 )}
                 {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
+                <WhyYou ask={item.ask} />
               </VStack>
             </LayoutContent>
           }

@@ -2306,7 +2306,7 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
         }
         let q = crate::rotate::sh_quote;
         let text = format!(
-            "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --option push --option 'remove the worktree' --option keep --context {}",
+            "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --rule 'deleting or irreversible' --why 'Only you decide what becomes of unpushed work.' --option push --option 'remove the worktree' --option keep --context {}",
             st.unpushed,
             crate::ui::ago(now, w.agentless_since()),
             q(&task),

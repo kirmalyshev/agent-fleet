@@ -11,8 +11,9 @@ your own with `git worktree add`; if the work needs another one, ask @@LEAD@@ fo
 Rules:
 - Task `@@TASK@@` is assigned to you. Run `agent-fleet task done @@TASK@@` once the work is done.
 - Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`. A decision only
-  the operator can make: `agent-fleet ask @@TASK@@ "<question>"`, the question at most 300
-  characters, the facts in `--context` and the choices in `--option`. In `--context`, one item
+  the operator can make: `agent-fleet ask @@TASK@@ "<question>" --rule "<rule>" --why
+  "<one sentence>"` (the rule that makes it theirs, e.g. merge approval, money, or my lead cannot decide this),
+  the question at most 300 characters, the facts in `--context` and the choices in `--option`. In `--context`, one item
   per line, the link inside its item, the consequence on a last line of its own (a line over 280
   characters or with two links is refused):
 

@@ -12,7 +12,7 @@ import {ArrowUp} from 'lucide-react';
 import {ExtLink} from './ExtLink.tsx';
 import {currentIndex, deurl, needsNote, optParts, recommendedIndex, shortText, shortUrl, urlsIn, type Item} from './inbox.ts';
 import {setCard, type Card as Kept} from './inboxStore.ts';
-import {ManyRepos, NoteBox, sendFromField, type Actions} from './tabs/Inbox.tsx';
+import {ManyRepos, NoteBox, sendFromField, Tick, type Actions} from './tabs/Inbox.tsx';
 
 function Options({item, onChoose}: {item: Item; onChoose: (option: string) => void}) {
   const options = item.ask.options ?? [];
@@ -100,11 +100,17 @@ function Field({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}
 }
 
 export function AnswerCard({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
-  if (kept.note !== undefined) return <NoteBox item={item} kept={kept} actions={actions} />;
   return (
     <VStack gap={2}>
-      <Options item={item} onChoose={option => actions.choose(item, option)} />
-      <Field item={item} kept={kept} actions={actions} />
+      <Tick item={item} kept={kept} />
+      {kept.note !== undefined ? (
+        <NoteBox item={item} kept={kept} actions={actions} />
+      ) : (
+        <>
+          <Options item={item} onChoose={option => actions.choose(item, option)} />
+          <Field item={item} kept={kept} actions={actions} />
+        </>
+      )}
     </VStack>
   );
 }
