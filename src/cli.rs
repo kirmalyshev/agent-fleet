@@ -182,7 +182,7 @@ pub(crate) enum Cmd {
     Init,
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
-    /// with the project rules to read for it. With `claude` or `omp`, start that program in this
+    /// with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this
     /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
     /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
     /// and probes and wakes the coordinator only on change.
@@ -190,7 +190,7 @@ pub(crate) enum Cmd {
     Coordinator {
         #[command(subcommand)]
         cmd: Option<CoordinatorCmd>,
-        /// The agent program to start (`claude` or `omp`). Omit to print the prompt.
+        /// The agent program to start (`claude`, `omp` or `cursor`). Omit to print the prompt.
         program: Option<String>,
         /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
         #[arg(long, requires = "program")]

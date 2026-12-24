@@ -3086,12 +3086,14 @@ The machine's rules are `fleet.toml` and its brief in the instance's config dire
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
 under it for the others; `AGENT_FLEET_CONFIG_DIR` names the directory outright. `agent-fleet init`
 writes both from `docs/fleet.example.toml` and `docs/brief.example.md`, reduced to the agent
-programs on `PATH` (`claude`, `codex`, `devin`, `agy`, `omp`; the template verbatim when none is found):
+programs on `PATH` (`claude`, `codex`, `devin`, `agy`, `omp`, and `cursor` as `cursor-agent`; the template verbatim when none is found):
 a profile whose program is missing is dropped, and every mention of it — a `fallback`, a rule's
 `profile` — resolves down the fallback chain to the first program that is there, a mention with
-none dropping its rule. The standalone `omp` profile is outside the fallback chain. When that
-chain has no installed program and `omp` is present, the default rule targets `omp`; otherwise
-select it with `--profile omp`. The host passes kind `omp` to the mux's `agent.start` unchanged;
+none dropping its rule. The standalone `omp` and `cursor` profiles are outside the fallback
+chain. When that chain has no installed program, the default rule targets `omp`, else `cursor`;
+otherwise select one with `--profile`. A `cursor` spawn gets `--trust`, as each new worktree is a
+folder `cursor-agent` asks about. Its signed-out screen is a blocking screen, read before the
+brief: any key there starts a login. The host passes kind `omp` to the mux's `agent.start` unchanged;
 tmux's accepts only claude, codex, devin and agy, and Orca's detection of it is untested.
 `init` never overwrites a file. It also lists the user-level skills
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)

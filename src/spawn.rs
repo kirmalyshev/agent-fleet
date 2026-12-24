@@ -1330,6 +1330,10 @@ async fn run_spawn(
     if prof.kind == "codex" {
         prof.args.extend(codex_start_args(&wt));
     }
+    // Every fresh worktree is a folder cursor-agent has not seen, and it asks to trust it.
+    if prof.kind == "cursor" && !prof.args.iter().any(|a| a == "--trust") {
+        prof.args.push("--trust".into());
+    }
     if prof.kind == "agy" {
         let home = if cfg!(test) {
             crate::tmpdir::base()
@@ -6277,6 +6281,31 @@ profile = "devin"
         assert!(!calls.contains(&"agent.prompt"), "{calls:?}");
         assert!(!calls.contains(&"agent.send_keys"), "{calls:?}");
         assert!(calls.contains(&"pane.close"), "{calls:?}");
+    }
+
+    /// `tmux capture-pane` of a signed-out `cursor-agent` 2026.10.01 in a 40-row pane.
+    pub(super) const CURSOR_LOGIN: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\
+\x20                                              Cursor Agent\n\
+\x20                                              v2026.10.01-e373342\n\
+\x20                                              Press any key to log in...\n\
+\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+
+    #[tokio::test]
+    async fn a_signed_out_cursor_fails_the_spawn_without_a_key() {
+        let (calls, r) =
+            program_spawn("cursor", &[("pane.read", vec![pane_read(CURSOR_LOGIN)])]).await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok);
+        assert!(e.starts_with(CURSOR_LOGIN_CAUSE), "{e}");
+        let start = &calls.iter().find(|(m, _)| m == "agent.start").unwrap().1;
+        assert_eq!(start["args"], json!(["--trust"]), "{start}");
+        // Any key on that screen starts a login.
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, _)| m == "agent.prompt" || m == "agent.send_keys"),
+            "{calls:?}"
+        );
     }
 
     pub(crate) fn pane_read(text: &str) -> Value {

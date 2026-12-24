@@ -109,7 +109,8 @@ separate `omp` profile. It is the default only when no other supported program i
 Otherwise use `agent-fleet spawn owner/repo#123 --profile omp`; installing OMP does not change
 the other profiles' routing or fallbacks. The target host's herdr must support `agent.start`
 with kind `omp` for that spawn to work; tmux starts only claude, codex, devin and agy, so on a tmux host omp
-is not a working default, and whether Orca detects it is untested. It never overwrites a file. It also
+is not a working default, and whether Orca detects it is untested. Cursor's CLI, found as
+`cursor-agent`, gets a `cursor` profile in the same way ([Cursor agents](#cursor-agents)). It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
 into each other's panes. Edit the two files, then start the hub and the host as in the quick
@@ -527,6 +528,23 @@ The hub warns at start when it cannot run `gh`.
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
 
+## Cursor agents
+
+The fleet starts Cursor's CLI, the executable `cursor-agent`, not the Cursor desktop app. On each
+machine that is to run one:
+
+1. Install Cursor's CLI, so that `cursor-agent` is on `PATH`.
+2. Sign in there once, yourself: `cursor-agent login`. The fleet never signs in and reads no key.
+3. `herdr integration install cursor`.
+4. Add the `cursor` profile to `fleet.toml` if `init` did not (see `docs/fleet.example.toml`).
+
+Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for
+another machine. A spawn on a machine that is signed out fails and says so, without typing
+anything into the pane: any key there starts a login.
+
+Not there yet: a tmux host cannot start one, no usage limit is reported for it, so nothing hands
+it off when its account runs out, and a tell reaches it at the turn boundary.
+
 ## Wire the agents
 
 For Claude Code, add this to the project's `.claude/settings.json` (Devin CLI reads the same
@@ -611,6 +629,7 @@ with that prompt:
 ```sh
 agent-fleet coordinator claude              # in this terminal
 agent-fleet coordinator omp                 # Oh My Pi, in this terminal
+agent-fleet coordinator cursor              # Cursor, in this terminal
 agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 ```
 
@@ -619,7 +638,9 @@ declare a root: the hub refuses it with a 403, so run that command once with the
 spawn with `--level root-coordinator` from the root). With no connected repository
 it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
 `--append-system-prompt` and uses its own model settings. The prompt is visible in the process
-arguments, so keep secrets out of it. Only Claude supports `--pane` and `coordinator rotate`.
+arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets
+the same text as its first message, under its own model and permission settings. Only Claude
+supports `--pane` and `coordinator rotate`.
 Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.
 

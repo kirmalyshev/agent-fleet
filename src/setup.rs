@@ -10,7 +10,15 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 /// The agent programs `init` looks for, as profile kinds.
-pub const KINDS: [&str; 5] = ["claude", "codex", "devin", "agy", "omp"];
+pub const KINDS: [&str; 6] = ["claude", "codex", "devin", "agy", "omp", "cursor"];
+
+/// The executable of a kind: its own name, but for Cursor's.
+fn executable(kind: &str) -> &str {
+    match kind {
+        "cursor" => crate::kill::CURSOR,
+        other => other,
+    }
+}
 
 /// The reference config is the template: what init writes is what the docs explain.
 const FLEET: &str = include_str!("../docs/fleet.example.toml");
@@ -29,7 +37,7 @@ fn kinds_in(path: &std::ffi::OsStr) -> Vec<&'static str> {
         .into_iter()
         .filter(|k| {
             std::env::split_paths(path).any(|d| {
-                std::fs::metadata(d.join(k))
+                std::fs::metadata(d.join(executable(k)))
                     .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             })
         })
@@ -67,7 +75,8 @@ fn blocks(src: &str) -> Vec<Vec<&str>> {
 /// there is dropped with its block, and every mention of it — a profile's `fallback`, a rule's
 /// `profile` — resolves down the fallback chain to the first program that is there. A mention
 /// with no installed substitute drops its rule; a fallback line with none is removed. If the
-/// whole default chain is missing, use the standalone omp profile. None found: ship verbatim.
+/// whole default chain is missing, use a standalone profile (omp, else cursor). None found: ship
+/// verbatim.
 pub fn fleet_toml(found: &[&str]) -> String {
     // Pass 1: the profiles' kinds and the fallback chain, from the template's live blocks.
     let mut kind_of: BTreeMap<String, String> = BTreeMap::new();
@@ -172,10 +181,13 @@ pub fn fleet_toml(found: &[&str]) -> String {
                 }
             }
             if resolved.is_empty() {
-                // Keep omp out of the fallback chain, even when another program runs out
-                // of quota. Only replace the default rule when its whole chain is absent:
+                // Keep omp and cursor out of the fallback chain, even when another program runs
+                // out of quota. Only replace the default rule when its whole chain is absent:
                 // its profile line goes, its stale chain comments too, other keys stay.
-                if kept("omp") && !block.iter().any(|l| l.starts_with("match = ")) {
+                let standalone = ["omp", "cursor"].into_iter().find(|p| kept(p));
+                if let Some(standalone) = standalone
+                    && !block.iter().any(|l| l.starts_with("match = "))
+                {
                     for line in &block {
                         if line.starts_with("profile = ") || line.starts_with('#') {
                             continue;
@@ -183,7 +195,7 @@ pub fn fleet_toml(found: &[&str]) -> String {
                         out.push_str(line);
                         out.push('\n');
                     }
-                    out.push_str("profile = \"omp\"\n");
+                    out.push_str(&format!("profile = \"{standalone}\"\n"));
                 }
                 continue;
             }
@@ -1188,7 +1200,7 @@ pub fn write_prompt(cfg_dir: &Path, file: &str, prompt: &str) -> Result<PathBuf>
     Ok(p)
 }
 
-/// Linux refuses one argv element at MAX_ARG_STRLEN (128 KiB): an omp prompt over it fails at
+/// Linux refuses one argv element at MAX_ARG_STRLEN (128 KiB): a prompt over it fails at
 /// exec with E2BIG, so refuse it here with a reason.
 const ARG_STRLEN_MAX: usize = 128 * 1024;
 
@@ -1207,20 +1219,25 @@ pub fn coordinator_argv(
             coordinator_model(cfg_dir)?.as_deref(),
             &lean_args(cfg_dir)?,
         )),
-        "omp" if pane.is_some() => {
-            bail!("coordinator omp: --pane is not supported; run it in the current terminal")
+        "omp" | "cursor" if pane.is_some() => {
+            bail!("coordinator {program}: --pane is not supported; run it in the current terminal")
         }
-        "omp" if prompt.len() >= ARG_STRLEN_MAX => bail!(
-            "coordinator omp: the prompt is {} bytes; one argument may not exceed 128 KiB",
+        "omp" | "cursor" if prompt.len() >= ARG_STRLEN_MAX => bail!(
+            "coordinator {program}: the prompt is {} bytes; one argument may not exceed 128 KiB",
             prompt.len()
         ),
+        // cursor-agent has no flag for a system prompt: the rules open its first message.
+        "cursor" => Ok(vec![
+            executable(program).into(),
+            format!("{prompt}\n\n{COORDINATOR_OPENING}"),
+        ]),
         "omp" => Ok(vec![
             program.into(),
             "--append-system-prompt".into(),
             prompt,
             COORDINATOR_OPENING.into(),
         ]),
-        _ => bail!("coordinator: `{program}` is not supported; use `claude` or `omp`"),
+        _ => bail!("coordinator: `{program}` is not supported; use `claude`, `omp` or `cursor`"),
     }
 }
 
@@ -1748,6 +1765,7 @@ digest_sec = 0
             ("codex", "codex"),
             ("agy", "agy"),
             ("omp", "omp"),
+            ("cursor", "cursor"),
             ("opus", "claude"),
         ] {
             assert_eq!(cfg.profiles[p].kind, kind, "{p}");
@@ -1877,6 +1895,24 @@ digest_sec = 0
         let cfg = parsed(&fleet_toml(&["agy"]));
         assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["agy"]);
         assert_eq!(cfg.rules.last().unwrap().profile, ["agy"]);
+    }
+
+    #[test]
+    fn cursor_is_the_default_only_when_no_chain_program_is_there() {
+        for found in [
+            vec!["cursor"],
+            vec!["omp", "cursor"],
+            vec!["claude", "cursor"],
+        ] {
+            let cfg = parsed(&fleet_toml(&found));
+            let default = &cfg.rules.last().unwrap().profile;
+            match found[0] {
+                "cursor" => assert_eq!(default, &["cursor"]),
+                "omp" => assert_eq!(default, &["omp"]),
+                _ => assert!(!default.iter().any(|p| p == "cursor"), "{default:?}"),
+            }
+            assert_eq!(cfg.profiles["cursor"].fallback, None);
+        }
     }
 
     #[test]
@@ -2186,6 +2222,19 @@ digest_sec = 0
         let huge = "x".repeat(128 * 1024);
         let err = coordinator_argv("omp", d.path(), huge, None).unwrap_err();
         assert!(err.to_string().contains("128 KiB"), "{err}");
+    }
+
+    #[test]
+    fn cursor_takes_the_rules_as_its_first_message() {
+        let d = tempfile::tempdir().unwrap();
+        let a = coordinator_argv("cursor", d.path(), "PROMPT".into(), None).unwrap();
+        assert_eq!(
+            a,
+            ["cursor-agent", &format!("PROMPT\n\n{COORDINATOR_OPENING}")]
+        );
+        assert!(!d.path().join(PROMPT_FILE).exists());
+        let e = coordinator_argv("cursor", d.path(), "P".into(), Some(("p1", "c"))).unwrap_err();
+        assert!(e.to_string().contains("--pane is not supported"), "{e}");
     }
 
     #[test]
@@ -2511,8 +2560,11 @@ digest_sec = 0
         file(b.path(), "claude", 0o700);
         file(b.path(), "agy", 0o755);
         file(b.path(), "omp", 0o755);
+        // The desktop app's launcher is `cursor`; the agent program is `cursor-agent`.
+        file(a.path(), "cursor", 0o755);
+        file(b.path(), "cursor-agent", 0o755);
         let path = std::env::join_paths([a.path(), Path::new("/no/such/dir"), b.path()]).unwrap();
-        assert_eq!(kinds_in(&path), ["claude", "codex", "agy", "omp"]);
+        assert_eq!(kinds_in(&path), ["claude", "codex", "agy", "omp", "cursor"]);
         assert!(kinds_in(std::ffi::OsStr::new("")).is_empty());
     }
 

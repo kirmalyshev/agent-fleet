@@ -841,6 +841,9 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
     if kind == "claude" {
         return claude_trust_dialog(&lines).then_some(CLAUDE_TRUST_CAUSE);
     }
+    if kind == "cursor" {
+        return cursor_login_screen(&lines).then_some(CURSOR_LOGIN_CAUSE);
+    }
     let tail = &lines[lines.len().saturating_sub(15)..];
     if kind == "codex" && switch_picker(tail) {
         return Some(SWITCH_PICKER_CAUSE);
@@ -854,6 +857,24 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
                     .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
         })
         .map(|(_, _, cause)| *cause)
+}
+
+pub(crate) const CURSOR_LOGIN_CAUSE: &str = "cursor-agent is not signed in on this host: \
+    the operator runs `cursor-agent login` there";
+
+/// cursor-agent 2026.10's screen while signed out, where any key starts a login: the title,
+/// the version and `Press any key to log in...`, centred in the pane with blank rows below. It is
+/// matched as the last three lines that say anything, so prose quoting it is not it.
+fn cursor_login_screen(lines: &[String]) -> bool {
+    let mut said = lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    said.next()
+        .is_some_and(|l| l.starts_with("press any key to log in"))
+        && said.next().is_some_and(|l| l.starts_with('v'))
+        && said.next() == Some("cursor agent")
 }
 
 /// Claude Code 2.1's folder-trust dialog (#487), in any of its forms: its labels change with
@@ -901,8 +922,8 @@ fn switch_picker(tail: &[String]) -> bool {
 mod tests {
     use super::*;
     use crate::spawn::tests::{
-        CFG, CLAUDE_TRUST, HOOK_REVIEW, HOOKS_DIALOG, READY_BOX, SWITCH_PICKER, cfg, codex_pane,
-        host_at,
+        CFG, CLAUDE_TRUST, CURSOR_LOGIN, HOOK_REVIEW, HOOKS_DIALOG, READY_BOX, SWITCH_PICKER, cfg,
+        codex_pane, host_at,
     };
 
     #[test]
@@ -1900,6 +1921,18 @@ profile = "agy"
         assert!(!claude_ready(
             "  Welcome! Please log in.\n ❯ 1. Claude account\n"
         ));
+    }
+
+    #[test]
+    fn cursors_login_screen_is_a_blocking_screen() {
+        assert_eq!(
+            blocking_screen(Some("cursor"), CURSOR_LOGIN),
+            Some(CURSOR_LOGIN_CAUSE)
+        );
+        assert_eq!(blocking_screen(Some("claude"), CURSOR_LOGIN), None);
+        // A screen that only quotes it, with the agent's own box below, is not it.
+        let quoted = format!("{CURSOR_LOGIN}\n> ask a question\n");
+        assert_eq!(blocking_screen(Some("cursor"), &quoted), None);
     }
 
     #[test]

@@ -109,7 +109,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # ORG = "example"
 
 # Profiles: how to start one agent program. Keys:
-#   kind        the program: claude, codex, devin, agy or omp (agent.start's kind)
+#   kind        the program: claude, codex, devin, agy, omp or cursor (agent.start's kind)
 #   args        extra arguments for the program, e.g. ["--model", "opus"]; an agy profile may
 #               not choose --log-file, because the host assigns one it can watch
 #               (a codex spawn always gets -c projects=... trusting its worktree)
@@ -203,6 +203,15 @@ kind = "omp"
 prefix = "omp-"
 # Oh My Pi uses its own settings. Select it with --profile omp; it is outside the fallback
 # chain. When omp is the only program on PATH, init makes it the default.
+
+[profiles.cursor]
+kind = "cursor"
+args = ["--force"]                  # unattended, as above; a spawn adds --trust for its worktree
+prefix = "cu-"
+# Cursor's CLI, the executable `cursor-agent`. On the host that runs it: install it, sign in there
+# once with `cursor-agent login`, and run `herdr integration install cursor`. Select it with
+# --profile cursor; it reports no quota, so it is outside the fallback chain. When it is the only
+# program on PATH, init makes it the default. It needs herdr: tmux cannot read its screen yet.
 
 [profiles.opus]
 kind = "claude"
