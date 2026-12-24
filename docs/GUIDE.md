@@ -866,13 +866,14 @@ fleet.toml it opens the page in that machine's browser. Add `[hub]` only after e
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
 
-**Start new**, on every tab, gives the fleet new work. It opens "What should the fleet do?": what
-you send reaches the root coordinator as a `TASK` from `human:board`, and the coordinator decides
-who does it. ⌘/Ctrl+Enter sends, Enter makes a new line. A press on one of the three examples
-under it puts its text in the field and sends nothing. When the Inbox has no questions the same
-prompt is the page. Under the field, and on the Inbox, the last three show whether each was delivered and read;
-a day after it was read it leaves the list. One not delivered in 10 minutes says so. With no
-coordinator up the field says so and keeps your text.
+**Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
+asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
+`human:board`, and the coordinator decides who does it. ⌘/Ctrl+Enter sends, Enter makes a new line.
+A press on one of the three examples puts its text in the field and sends nothing. The window closes
+once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
+to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
+and read; a day after it was read it leaves the list. One not delivered in 10 minutes says so. With
+no coordinator up the prompt says so and keeps your text.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or

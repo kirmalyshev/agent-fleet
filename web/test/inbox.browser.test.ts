@@ -535,18 +535,19 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           assert.equal(hub.posts.length, 0, 'a digit answers no question');
           await field(page).press('Control+Enter');
           const sent = page.locator('[data-given]');
-          await sent.getByText('Sent. Not delivered yet.').waitFor();
+          // The window goes once the hub has the task, and says so.
+          await dialog(page).waitFor({state: 'detached'});
+          await page.getByText('Sent to the coordinator. The Inbox follows it.').first().waitFor();
+          await page.goto(`${hub.url}#inbox`);
+          await sent.getByText(/^Sent/).first().waitFor();
           assert.deepEqual(hub.tasks.map(t => t.text), ['1\nand the second line']);
-          assert.equal(await field(page).inputValue(), '');
-          for (const [state, line] of [['late', 'longer than a doorbell takes'], ['delivered', 'Delivered to the coordinator.']] as const) {
+          for (const [state, line] of [['late', 'longer than a doorbell takes'], ['delivered', 'Delivered']] as const) {
             hub.given(g => void (g.sent[0].state = state));
             await soon(page, sent.getByText(new RegExp(line)).waitFor());
           }
-          await page.keyboard.press('Escape');
-          await page.goto(`${hub.url}#inbox`);
           await page.getByRole('heading', {name: 'Sent to the coordinator'}).waitFor();
           hub.given(g => void (g.sent[0].state = 'read'));
-          await soon(page, sent.getByText(/Read by the coordinator/).waitFor());
+          await soon(page, sent.getByText(/^Read ·/).waitFor());
           assert.equal(await field(page).count(), 0);
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         },
@@ -609,7 +610,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           hub.given(g => void (g.coordinator = 'agent:studio/acme/coordinator'));
           await soon(page, page.getByText('No coordinator is up.').waitFor({state: 'detached'}));
           await sendTask(page).click();
-          await dialog(page).locator('[data-given]').waitFor();
+          await dialog(page).waitFor({state: 'detached'});
         },
         {width},
       ));
@@ -629,9 +630,10 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       assert.equal(await field(page).inputValue(), 'fix the flaky test');
       hub.unreachable = false;
       await sendTask(page).click();
-      await dialog(page).locator('[data-given]').waitFor();
-      assert.equal(await field(page).inputValue(), '');
+      await dialog(page).waitFor({state: 'detached'});
       assert.equal(await page.getByText(/Not sent/).count(), 0);
+      await startNew(page);
+      assert.equal(await field(page).inputValue(), '');
     }));
 
   test('#1496: a task the hub took but whose reply was lost clears itself once the board lists it, away from the Inbox', () =>
@@ -641,9 +643,11 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await startNew(page);
       await field(page).fill('update the changelog');
       await sendTask(page).click();
-      await soon(page, page.locator('[data-given]').waitFor());
-      await soon(page, page.getByText(/Not sent/).waitFor({state: 'detached'}));
+      // The board lists it: the press is settled, the window goes, and nothing is left to retry.
+      await soon(page, dialog(page).waitFor({state: 'detached'}));
+      await startNew(page);
       assert.equal(await field(page).inputValue(), '');
+      assert.equal(await page.getByText(/Not sent/).count(), 0);
       assert.equal(new Set(hub.tasks.map(t => t.press)).size, 1);
     }));
 

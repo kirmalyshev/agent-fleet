@@ -6,13 +6,17 @@ import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {ChatComposer} from '@astryxdesign/core/Chat';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Icon} from '@astryxdesign/core/Icon';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
 import {age, type Board, type Given} from './board.ts';
 import type {Item} from './inbox.ts';
 import {NEW_TASK, answers, setCard, taskArrived, useAnswers, useKept} from './inboxStore.ts';
-import {Caps, Quiet} from './KeyHint.tsx';
+import {ArrowRight} from 'lucide-react';
+import {useSendKey} from './SendKey.tsx';
 import {sendFromField} from './tabs/Inbox.tsx';
 
 const ASKS = 'What should the fleet do?';
@@ -35,6 +39,9 @@ const FIELD: CSSProperties & {fieldSizing: 'content'} = {
   fontSize: 16,
   lineHeight: 1.5,
 };
+
+/** In the window the text is larger, and the window is its frame. */
+const WINDOW_FIELD = {...FIELD, fontSize: 18};
 
 /** The heading in the body's face, large and tight. */
 const HEADING: CSSProperties = {fontFamily: 'var(--font-family-body)', fontSize: 28, fontWeight: 600, letterSpacing: '-0.02em', lineHeight: 1.2};
@@ -69,6 +76,32 @@ const SAID: Record<Given['state'], string> = {
   read: 'Read by the coordinator.',
   dead: 'Not read: the fleet handed it back as a dead letter.',
 };
+
+const SHORT: Record<Given['state'], string> = {sent: 'Sent', late: 'Not delivered', delivered: 'Delivered', read: 'Read', dead: 'Not read'};
+const HUE: Record<Given['state'], string> = {sent: 'gray', late: 'orange', delivered: 'blue', read: 'green', dead: 'red'};
+
+function Sent({state, text, said, more}: {state: Given['state']; text: string; said: string; more?: string}) {
+  return (
+    <VStack gap={0} data-given={state}>
+      <HStack gap={2} vAlign="center">
+        <StatusDot variant="neutral" label={SHORT[state]} style={{backgroundColor: `var(--color-icon-${HUE[state]})`}} />
+        <StackItem size="fill" style={{minWidth: 0}}>
+          <Text display="block" maxLines={1} hasTruncateTooltip={false}>
+            {text}
+          </Text>
+        </StackItem>
+        <Text type="supporting" color="secondary">
+          {said}
+        </Text>
+      </HStack>
+      {more && (
+        <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
+          {more}
+        </Text>
+      )}
+    </VStack>
+  );
+}
 
 /**
  * Whether the prompt has the focus. It lets go only after the click that took it: a prompt that
@@ -113,7 +146,20 @@ export function useTaskTruth(board: Board | null, askedAt: number) {
  * Without `isPrompt`, only what was sent and what did not go through. A field that has the focus
  * stays, so none is taken from under the person typing.
  */
-export function GiveTask({given, skew, isPrompt, isDialog}: {given: NonNullable<Board['given']>; skew: number; isPrompt: boolean; isDialog?: boolean}) {
+export function GiveTask({
+  given,
+  skew,
+  isPrompt,
+  isDialog,
+  onSent,
+}: {
+  given: NonNullable<Board['given']>;
+  skew: number;
+  isPrompt: boolean;
+  isDialog?: boolean;
+  /** The hub took a press made here. */
+  onSent?: () => void;
+}) {
   const draft = useKept().cards[NEW_TASK]?.draft ?? '';
   const mine = useAnswers()[NEW_TASK];
   const {isFocused, onFocus, onBlur} = useHeldFocus();
@@ -121,22 +167,32 @@ export function GiveTask({given, skew, isPrompt, isDialog}: {given: NonNullable<
   const isSending = mine?.phase === 'saving';
   const isUp = given.coordinator !== null;
   const canSend = text !== '' && isUp && !isSending;
-  // A phone has no such key (#1504).
   const {isMobile} = useAppShellMobile();
+  const sendKey = useSendKey();
   const field = useRef<HTMLTextAreaElement>(null);
   const hasField = isPrompt || isFocused;
+  const pressed = useRef<string>(undefined);
+  const isTaken = (mine?.phase === 'sent' && mine.press === pressed.current) || given.sent.some(g => g.press === pressed.current);
+  useEffect(() => {
+    if (!pressed.current || !isTaken) return;
+    pressed.current = undefined;
+    onSent?.();
+  }, [isTaken, onSent]);
 
   const send = () => {
     if (!canSend) return;
     // The same text after a failure is the same press: the hub may have taken it.
     const press = mine?.phase === 'failed' && mine.answer === text ? mine.press : pressId();
+    pressed.current = press;
     answers.press({ask: NEW_TASK, press, answer: text, approve: false});
   };
   // Until the board lists it.
-  const onItsWay = isSending ? 'Sending…' : mine?.phase === 'sent' && !given.sent.some(g => g.press === mine.press) ? SAID.sent : null;
+  const onItsWay = isSending ? 'Sending…' : mine?.phase === 'sent' && !given.sent.some(g => g.press === mine.press) ? SHORT.sent : null;
 
   const isFailed = mine?.phase === 'failed' && mine.answer === text;
-  if (!hasField && !isFailed && !onItsWay && given.sent.length === 0) return null;
+  // The window lists nothing: only the prompt, and a send that failed.
+  const isListed = !isDialog && (onItsWay !== null || given.sent.length > 0);
+  if (!hasField && !isFailed && !isListed) return null;
 
   const write = (value: string) => setCard(NEW_TASK, {draft: value});
   // The example, ready to be changed: the cursor at its end, nothing sent.
@@ -148,77 +204,96 @@ export function GiveTask({given, skew, isPrompt, isDialog}: {given: NonNullable<
     });
   };
 
-  return (
-    <VStack gap={4} data-give-task="" width="100%">
-      {hasField && (
-        <VStack gap={4} onFocus={onFocus} onBlur={onBlur} onKeyDown={sendFromField(send)}>
-          {/* A dialog says it in its title. */}
-          {!isDialog && (
-            <Heading level={2} justify="center" style={HEADING}>
-              {ASKS}
-            </Heading>
-          )}
-          <ChatComposer
-            onSubmit={send}
-            density="spacious"
-            style={box(isFocused)}
-            input={
-              <textarea
-                ref={field}
-                aria-label={ASKS}
-                placeholder="Say it in your own words. Name a repository or a machine if it matters."
-                rows={3}
-                autoFocus={isDialog}
-                data-autofocus={isDialog || undefined}
-                value={draft}
-                readOnly={isSending}
-                onChange={event => write(event.target.value)}
-                style={FIELD}
-              />
-            }
-            footerActions={
-              <Text type="supporting" color="secondary">
-                The coordinator splits it up and starts the agents.
-              </Text>
-            }
-            sendActions={
-              isMobile ? undefined : (
-                <Quiet>
-                  <Caps keys="mod+enter" />
-                </Quiet>
-              )
-            }
-            sendButton={<Button label="Send" variant={canSend ? 'primary' : 'ghost'} isDisabled={!canSend} onClick={send} />}
-          />
-          {!draft && (
-            <div ref={appear}>
-              <HStack gap={2} wrap="wrap" hAlign="center">
-                {EXAMPLES.map(example => (
-                  <Button key={example} label={example} variant="secondary" size="sm" style={CHIP} onClick={() => take(example)} />
-                ))}
-              </HStack>
-            </div>
-          )}
-        </VStack>
+  const input = (
+    <textarea
+      ref={field}
+      aria-label={ASKS}
+      placeholder="Say it in your own words. Name a repository or a machine if it matters."
+      rows={3}
+      autoFocus={isDialog}
+      data-autofocus={isDialog || undefined}
+      value={draft}
+      readOnly={isSending}
+      onChange={event => write(event.target.value)}
+      style={isDialog ? WINDOW_FIELD : FIELD}
+    />
+  );
+  const helper = (
+    <Text type="supporting" color="secondary">
+      The coordinator splits it up and starts the agents.
+    </Text>
+  );
+  const sendButton = <Button label="Send" variant={canSend ? 'primary' : 'secondary'} isDisabled={!canSend} endContent={sendKey} onClick={send} />;
+  const examples = !draft && (
+    <div ref={appear}>
+      {isMobile ? (
+        <List hasDividers edge="flush">
+          {EXAMPLES.map(example => (
+            <ListItem key={example} label={example} onClick={() => take(example)} endContent={<Icon icon={ArrowRight} size="sm" color="secondary" />} />
+          ))}
+        </List>
+      ) : (
+        <HStack gap={2} wrap="wrap" hAlign={isDialog ? 'start' : 'center'}>
+          {EXAMPLES.map(example => (
+            <Button key={example} label={example} variant="secondary" size="sm" style={CHIP} onClick={() => take(example)} />
+          ))}
+        </HStack>
       )}
+    </div>
+  );
+  const notes = (
+    <>
       {hasField && !isUp && (
         <Text type="supporting" display="block" wordBreak="break-word">
           No coordinator is up. Start one on a connected machine with <Text type="code">agent-fleet coordinator claude</Text>. What you type here is kept.
         </Text>
       )}
       {isFailed && <Banner status="error" title={`Not sent: ${mine.error}`} description={`Your text is kept. ${hasField ? 'Send' : 'Start new, then Send,'} tries again.`} />}
-      {(onItsWay || given.sent.length > 0) && (
-        <VStack gap={1} aria-live="polite">
+    </>
+  );
+
+  if (isDialog) {
+    return (
+      <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)}>
+        <VStack gap={3} style={{padding: '8px 20px 16px'}}>
+          {input}
+          {examples}
+          {notes}
+        </VStack>
+        <HStack gap={3} hAlign="between" vAlign="center" style={{padding: '12px 12px 12px 20px', borderTop: '1px solid var(--color-border)'}}>
+          <StackItem size="fill" style={{minWidth: 0}}>
+            {helper}
+          </StackItem>
+          <div style={{flexShrink: 0}}>{sendButton}</div>
+        </HStack>
+      </VStack>
+    );
+  }
+  return (
+    <VStack gap={4} data-give-task="" width="100%">
+      {hasField && (
+        <VStack gap={4} onFocus={onFocus} onBlur={onBlur} onKeyDown={sendFromField(send)}>
+          <Heading level={2} justify="center" style={HEADING}>
+            {ASKS}
+          </Heading>
+          <ChatComposer onSubmit={send} density="spacious" style={box(isFocused)} input={input} footerActions={helper} sendButton={sendButton} />
+          {examples}
+        </VStack>
+      )}
+      {notes}
+      {isListed && (
+        <VStack gap={2} aria-live="polite">
           {/* Without the field above, the lines say what they are. */}
           {!hasField && <Heading level={5} accessibilityLevel={2} color="secondary">Sent to the coordinator</Heading>}
-          {onItsWay && <Text type="supporting" color="secondary" display="block">{onItsWay}</Text>}
+          {onItsWay && <Sent state="sent" text={mine!.answer} said={onItsWay} />}
           {given.sent.map(g => (
-            <VStack key={g.id} gap={0} data-given={g.state}>
-              <Text type="supporting" display="block" maxLines={1} hasTruncateTooltip={false}>{g.text}</Text>
-              <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
-                {`${SAID[g.state]} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
-              </Text>
-            </VStack>
+            <Sent
+              key={g.id}
+              state={g.state}
+              text={g.text}
+              said={`${SHORT[g.state]} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
+              more={g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
+            />
           ))}
         </VStack>
       )}

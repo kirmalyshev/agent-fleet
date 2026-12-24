@@ -5,7 +5,7 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
-import {HStack, Layout, LayoutContent, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
+import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
@@ -38,7 +38,7 @@ import {Hinted} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
 import {age, tabCounts} from './board.ts';
 import {useTaskTruth} from './GiveTask.tsx';
-import {StartNew} from './StartNew.tsx';
+import {HasStart, StartButton, StartNew} from './StartNew.tsx';
 import {DoorbellsTab} from './tabs/Doorbells.tsx';
 import {FlowTab} from './tabs/Flow.tsx';
 import {HostsTab} from './tabs/Hosts.tsx';
@@ -175,7 +175,6 @@ function Body({
   alerts,
   onAppearance,
   startNew,
-  hasBar,
   children,
 }: {
   tab: Tab;
@@ -187,9 +186,8 @@ function Body({
   waiting: number;
   alerts: ReactNode;
   onAppearance: (mode: 'light' | 'dark') => void;
+  /** For the phone's corner; a computer has it on the tab's title line. */
   startNew: ReactNode;
-  /** A computer's bar above the tab, with Start new. */
-  hasBar: boolean;
   children: ReactNode;
 }) {
   const {isMobile} = useAppShellMobile();
@@ -201,14 +199,6 @@ function Body({
     <Layout
       height="fill"
       contentWidth={widthOf(tab)}
-      header={
-        isMobile || !startNew ? undefined : (
-          // Without a button it takes no room, and stays: an open window and the `C` key are Start new's.
-          <LayoutHeader padding={hasBar ? 2 : 0}>
-            <HStack hAlign="end">{startNew}</HStack>
-          </LayoutHeader>
-        )
-      }
       content={
         <LayoutContent ref={scroller} padding={4}>
           <VStack gap={6}>
@@ -308,33 +298,30 @@ export function Frame({
         </SideNav>
       }>
       <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
-      <Body
-        tab={tab}
-        card={address.card}
-        isReady={live.data !== null}
-        question={
-          item &&
-          live.data && (
-            <QuestionScreen
-              key={item.id}
-              item={item}
-              board={live.data}
-              token={token}
-              skew={live.skew}
-              askedAt={live.askedAt}
-              banner={live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-            />
+      {/* Keyed, so a change of tab closes its window. */}
+      {live.data?.given && <StartNew key={tab} given={live.data.given} skew={live.skew} isPromptPage={isPromptPage} />}
+      <HasStart.Provider value={!!live.data?.given && !isPromptPage}>
+        <Body
+          tab={tab}
+          card={address.card}
+          isReady={live.data !== null}
+          question={
+            item &&
+            live.data && (
+              <QuestionScreen
+                key={item.id}
+                item={item}
+                board={live.data}
+                token={token}
+                skew={live.skew}
+                askedAt={live.askedAt}
+                banner={live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
+              />
           )
         }
         waiting={counts.inbox ?? 0}
         onAppearance={onAppearance}
-        // Keyed, so a change of tab closes its dialog.
-        startNew={
-          live.data?.given && (
-            <StartNew key={tab} given={live.data.given} skew={live.skew} isHidden={isPromptPage} />
-          )
-        }
-        hasBar={!isPromptPage}
+        startNew={live.data?.given && !isPromptPage && <StartButton />}
         alerts={
           live.data && (
             <>
@@ -353,6 +340,7 @@ export function Frame({
           </VStack>
         )}
       </Body>
+      </HasStart.Provider>
     </AppShell>
   );
 }

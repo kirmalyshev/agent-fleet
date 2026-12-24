@@ -1,55 +1,86 @@
-// Start new (#1535): the button on every tab, and the prompt it opens.
-import {useEffect, useState, type CSSProperties} from 'react';
+// Start new (#1535): the button on every tab's title line, and the window it opens.
+import {createContext, useContext, useEffect, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog} from '@astryxdesign/core/Dialog';
 import {Icon} from '@astryxdesign/core/Icon';
-import {Layout, LayoutContent} from '@astryxdesign/core/Layout';
-import {Plus} from 'lucide-react';
+import {IconButton} from '@astryxdesign/core/IconButton';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Text} from '@astryxdesign/core/Text';
+import {useToast} from '@astryxdesign/core/Toast';
+import {Plus, X} from 'lucide-react';
 import type {Board} from './board.ts';
 import {GiveTask} from './GiveTask.tsx';
-import {Hinted} from './KeyHint.tsx';
+import {Caps} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
+import {PANEL, useEntrance} from './overlay.ts';
 
-/** The title in the body's face, as the heading over the prompt in an empty Inbox is. */
-const TITLE_FACE = {'--font-family-heading': 'var(--font-family-body)', textWrap: 'balance'} as CSSProperties;
+const ASKS = 'What should the fleet do?';
 
 let opener: (() => void) | undefined;
-/** Start new, for a key press; nothing before the board is there. */
+/** Start new, for a click or a key press; nothing before the board is there. */
 export const openStartNew = () => opener?.();
 
-/** `isHidden`: the page is the prompt already. A dialog that is open stays. */
-export function StartNew({given, skew, isHidden}: {given: NonNullable<Board['given']>; skew: number; isHidden: boolean}) {
+export function StartButton() {
+  const {isMobile} = useAppShellMobile();
+  return (
+    <Button
+      label="Start new"
+      variant="primary"
+      icon={<Icon icon={Plus} />}
+      endContent={isMobile ? undefined : <Caps keys={keyFor('start')!.press[0]} />}
+      onClick={openStartNew}
+    />
+  );
+}
+
+/** Whether a tab's title line has the button: not where the page is the prompt already. */
+export const HasStart = createContext(false);
+
+/** The button on a computer's title line; a phone has it beside light or dark. */
+export function TitleStart() {
+  const {isMobile} = useAppShellMobile();
+  return useContext(HasStart) && !isMobile ? <StartButton /> : null;
+}
+
+/** The window, mounted once: it stays when the button under it goes. */
+export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board['given']>; skew: number; isPromptPage: boolean}) {
   const {isMobile} = useAppShellMobile();
   const [isOpen, setOpen] = useState(false);
+  const ref = useEntrance(isOpen);
+  const toast = useToast();
   useEffect(() => {
     // Where the page is the prompt, its field: a window over it would be a second one.
-    opener = () => (isHidden ? document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')?.focus() : setOpen(true));
+    opener = () => (isPromptPage ? document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')?.focus() : setOpen(true));
     return () => void (opener = undefined);
-  }, [isHidden]);
+  }, [isPromptPage]);
+  // The window does not list what was sent: it goes, and says where the task went.
+  const onSent = () => {
+    setOpen(false);
+    toast({body: 'Sent to the coordinator. The Inbox follows it.'});
+  };
+  if (!isOpen) return null;
   return (
-    <>
-      {!isHidden && (
-        <Hinted label="Start new" of={keyFor('start')}>
-          <Button label="Start new" variant="primary" icon={<Icon icon={Plus} />} onClick={() => setOpen(true)} />
-        </Hinted>
-      )}
-      {isOpen && (
-        // A phone's keyboard covers the lower half: the dialog stands at the top, Send in reach.
-        <Dialog isOpen purpose="form" onOpenChange={setOpen} width={720} position={isMobile ? {top: 8, start: 16} : undefined} style={TITLE_FACE}>
-          <Layout
-            header={<DialogHeader title="What should the fleet do?" onOpenChange={setOpen} />}
-            content={
-              <LayoutContent>
-                {/* Room for the box's ring, which the scrolling content would cut off. */}
-                <div style={{padding: 4}}>
-                  <GiveTask given={given} skew={skew} isPrompt isDialog />
-                </div>
-              </LayoutContent>
-            }
-          />
-        </Dialog>
-      )}
-    </>
+    <Dialog
+      ref={ref}
+      isOpen
+      purpose="form"
+      aria-label={ASKS}
+      onOpenChange={setOpen}
+      width={720}
+      padding={0}
+      // In the upper third. A phone's keyboard covers the lower half: at the top, Send in reach.
+      position={isMobile ? {top: 8, start: 16} : {top: '18vh', start: 'max(16px, calc(50vw - 360px))'}}
+      style={PANEL}>
+      <VStack gap={0}>
+        <HStack hAlign="between" vAlign="center" style={{padding: '12px 12px 0 20px'}}>
+          <Text type="supporting" color="secondary">
+            {ASKS}
+          </Text>
+          <IconButton label="Close" size="sm" variant="ghost" icon={<Icon icon={X} />} onClick={() => setOpen(false)} />
+        </HStack>
+        <GiveTask given={given} skew={skew} isPrompt isDialog onSent={onSent} />
+      </VStack>
+    </Dialog>
   );
 }

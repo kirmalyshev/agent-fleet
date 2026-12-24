@@ -31,6 +31,7 @@ import {keepPictures, usePicture} from '../pictures.ts';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useSendKey} from '../SendKey.tsx';
 import {Filter} from '../Filter.tsx';
+import {TitleStart} from '../StartNew.tsx';
 import {Caps, Quiet} from '../KeyHint.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -692,8 +693,8 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
 
   return (
     <VStack gap={6}>
-      <HStack gap={3} vAlign="center" wrap="wrap">
-        <StackItem size="fill">
+      <HStack gap={3} vAlign="start" wrap="wrap">
+        <StackItem size="fill" style={{flexBasis: 0, minWidth: 180}}>
           <VStack gap={1}>
             <Heading level={1}>Inbox</Heading>
             {!isEmpty && (
@@ -704,6 +705,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
           </VStack>
         </StackItem>
         {!isEmpty && <Filter value={kept.filter} onChange={setFilter} />}
+        <TitleStart />
       </HStack>
       {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
       {board.given && (
