@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {DISK, FLOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened} from './harness.ts';
+import type {Page} from 'playwright';
+import {size} from '../src/freed.ts';
 
 let data = rest();
 const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': DISK})[path]);
@@ -154,14 +156,67 @@ for (const width of [390, 1440]) {
   });
 }
 
-test('the card gives the total, a column a day, and the days as a table', () =>
+const card = (tab: Page) => tab.getByRole('heading', {name: 'Disk space cleared'});
+
+test('the card gives the total, the split by repository, kind and machine, and the days', () =>
   open('#tab=hosts&token=good', {}, async tab => {
-    await tab.getByRole('heading', {name: 'Disk space cleared'}).waitFor();
-    await tab.getByText('312.4 GB', {exact: true}).waitFor();
+    await card(tab).waitFor();
+    await tab.getByText(size(DISK.total), {exact: true}).waitFor();
+    await tab.getByText('cleared on 2 machines since', {exact: false}).waitFor();
+    await tab.getByRole('button', {name: /^storefront/}).waitFor();
+    await tab.getByRole('radio', {name: 'Kind of data'}).click();
+    await tab.getByRole('button', {name: /^Removed worktrees/}).waitFor();
+    await tab.getByRole('button', {name: /^Not recorded/}).waitFor();
+    await tab.getByRole('radio', {name: 'Machine'}).click();
+    await tab.getByRole('button', {name: /^mini/}).waitFor();
     await tab.getByRole('group', {name: /^Freed a day/}).waitFor();
     await tab.getByText('per cleanup', {exact: true}).waitFor();
     await tab.getByRole('table', {name: 'Disk space cleared by day (UTC)'}).waitFor();
   }));
+
+test('a row, a square and a day show their details on hover, and dim the other groups', () =>
+  open('#tab=hosts&token=good', {}, async tab => {
+    const tip = tab.getByRole('status').filter({hasText: 'Cleanups'});
+    const payments = tab.getByRole('button', {name: /^payments/});
+    await payments.hover();
+    await tip.filter({hasText: 'Best day'}).waitFor();
+    assert.equal(await tab.getByRole('button', {name: /^storefront/}).evaluate(n => n.style.opacity), '0.22');
+    assert.equal(await payments.evaluate(n => n.style.opacity), '1');
+    await tab.locator('[data-square="docs-site"]').first().hover();
+    await tip.filter({hasText: 'docs-site'}).waitFor();
+    await tab.getByRole('group', {name: /^Freed a day/}).getByRole('button').first().hover();
+    await tip.filter({hasText: '9.0 GB'}).waitFor();
+    await tab.mouse.move(1, 1);
+    await tip.waitFor({state: 'hidden'});
+  }));
+
+test('the keyboard shows a day, the arrows go to the next, and Escape hides it', () =>
+  open('#tab=hosts&token=good', {}, async tab => {
+    const days = tab.getByRole('group', {name: /^Freed a day/}).getByRole('button');
+    await days.last().focus();
+    await tab.keyboard.press('ArrowLeft');
+    const tip = tab.getByRole('status').filter({hasText: 'Cleanups'});
+    await tip.filter({hasText: '12.0 GB'}).waitFor();
+    assert.equal(await days.nth((await days.count()) - 2).getAttribute('tabindex'), '0');
+    await tab.keyboard.press('Escape');
+    await tip.waitFor({state: 'hidden'});
+  }));
+
+test('a tap shows the details', () =>
+  open('#tab=hosts&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
+    await tab.getByRole('button', {name: /^payments/}).tap();
+    await tab.getByRole('status').filter({hasText: 'Best day'}).waitFor();
+  }));
+
+for (const width of [390, 2560])
+  test(`the card stays inside the window at ${width} px, its details too`, () =>
+    open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
+      await tab.getByRole('button', {name: /^storefront/}).hover();
+      const box = (await tab.getByRole('status').filter({hasText: 'Best day'}).boundingBox())!;
+      assert.ok(box.x >= 0 && box.x + box.width <= width);
+      assert.deepEqual(await overflow(tab), []);
+      assert.deepEqual(await tab.evaluate(shortened), []);
+    }));
 
 test('a log with nothing freed shows no card', async () => {
   const kept = DISK.since;
@@ -169,22 +224,9 @@ test('a log with nothing freed shows no card', async () => {
   try {
     await open('#tab=hosts&token=good', {}, async tab => {
       await tab.getByText('events in the log').waitFor();
-      assert.equal(await tab.getByRole('heading', {name: 'Disk space cleared'}).count(), 0);
+      assert.equal(await card(tab).count(), 0);
     });
   } finally {
     DISK.since = kept;
   }
 });
-
-test('a day shows its sizes on hover and on focus, and the arrows go from day to day', () =>
-  open('#tab=hosts&token=good', {}, async tab => {
-    const columns = tab.getByRole('group', {name: /^Freed a day/}).getByRole('img');
-    const caption = tab.getByText(/^\d+ \w+ \d{4}: /);
-    await columns.first().hover();
-    await caption.filter({hasText: 'worktrees 9.0 GB'}).waitFor();
-    await columns.last().focus();
-    await caption.filter({hasText: 'worktrees 16.0 GB'}).waitFor();
-    await tab.keyboard.press('ArrowLeft');
-    await caption.filter({hasText: 'worktrees 12.0 GB'}).waitFor();
-    assert.equal(await columns.nth((await columns.count()) - 2).getAttribute('tabindex'), '0');
-  }));

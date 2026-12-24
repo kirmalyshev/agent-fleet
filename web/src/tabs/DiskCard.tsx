@@ -1,119 +1,226 @@
-// The card of the disk space the fleet cleared (#1715): the total, a column a day, the numbers
-// under it, and the same days as a table for a screen reader.
+// The card of the disk space the fleet cleared (#1715): the total, a square for every 5 GB, the
+// split by repository, kind of data or machine, a column a day and four numbers. A square, a row
+// or a day pointed at, focused or tapped shows its details and dims the other groups.
 import {Card} from '@astryxdesign/core/Card';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
+import {Icon} from '@astryxdesign/core/Icon';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
-import {useState, type KeyboardEvent} from 'react';
-import {dayColumns, dayName, diskFacts, size, type Disk} from '../freed.ts';
-import {Facts} from './Facts.tsx';
+import {Ship} from 'lucide-react';
+import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type FocusEvent} from 'react';
+import {dayColumns, dayName, groupFacts, groupsOf, NOT_RECORDED, share, size, SPLITS, squaresOf, type By, type Disk, type Group} from '../freed.ts';
 
-const RETIRED = 'var(--color-data-categorical-blue)';
-const SWEPT = 'var(--color-data-categorical-orange)';
-const HEIGHT = 120;
+const COLORS = ['indigo', 'cyan', 'orange', 'teal', 'pink'].map(name => `var(--color-data-categorical-${name})`);
+const colorOf = (groups: Group[], i: number) => (groups[i].name === NOT_RECORDED ? 'var(--color-data-neutral)' : COLORS[i]);
+const RAIL = 'var(--color-background-muted)';
+const GREEN = 'light-dark(var(--color-data-shamrock-4), var(--color-data-shamrock-3))';
+const TEAL = 'light-dark(var(--color-data-teal-5), var(--color-data-teal-3))';
 
-const Legend = ({color, label, bytes, total}: {color: string; label: string; bytes: number; total: number}) => (
-  <HStack gap={1.5} vAlign="center">
-    <svg width={10} height={10} aria-hidden="true"><rect width={10} height={10} rx={2} fill={color} /></svg>
-    <Text hasTabularNumbers>{`${label} ${size(bytes)}, ${Math.round((bytes / total) * 100)}%`}</Text>
-  </HStack>
+/** A button that looks like what is in it. */
+const BARE: CSSProperties = {font: 'inherit', color: 'inherit', border: 0, background: 'none', padding: 0, cursor: 'default', minWidth: 0};
+
+type Tip = {title: string; facts: [string, string][]; group?: number; x: number; y: number};
+type Point = (title: string, facts: [string, string][], group?: number) => Record<string, unknown>;
+
+/** Beside the point, and inside the window. */
+function TipBox({tip}: {tip: Tip}) {
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = box.current!;
+    const {width, height} = node.getBoundingClientRect();
+    node.style.left = `${Math.max(8, Math.min(tip.x + 14, innerWidth - width - 8))}px`;
+    node.style.top = `${tip.y + 18 + height > innerHeight ? Math.max(8, tip.y - height - 12) : tip.y + 18}px`;
+  }, [tip]);
+  return (
+    <div ref={box} role="status" style={{position: 'fixed', zIndex: 10, pointerEvents: 'none', maxWidth: 290, padding: '12px 14px', borderRadius: 12, background: 'var(--color-background-popover)', border: '1px solid var(--color-border-emphasized)', boxShadow: '0 6px 24px #0004'}}>
+      <VStack gap={0.5}>
+        <Text weight="bold">{tip.title}</Text>
+        {tip.facts.map(([label, value]) => (
+          <HStack key={label} gap={4} hAlign="between">
+            <Text type="supporting" color="secondary">{label}</Text>
+            <Text type="supporting" hasTabularNumbers>{value}</Text>
+          </HStack>
+        ))}
+      </VStack>
+    </div>
+  );
+}
+
+const Swatch = ({color, size: side = 16}: {color: string; size?: number}) => (
+  <span aria-hidden="true" style={{display: 'block', width: side, height: side, borderRadius: side / 3, background: color, flexShrink: 0}} />
 );
 
-const sizes = (d: {day: string; retired: number; swept: number}) =>
-  `${dayName(d.day)}: ${size(d.retired + d.swept)}, worktrees ${size(d.retired)}, sweeps ${size(d.swept)}`;
-
-/** Room above the highest column for its size. */
-const LABEL = 18;
-
-/**
- * Widths in percent, so the drawing fits a phone as it is; heights and gaps in pixels. A day's
- * sizes show under the drawing while its column is pointed at or focused; one column takes Tab,
- * the arrows go to the others.
- */
-function Days({days}: {days: ReturnType<typeof dayColumns>}) {
-  const [shown, setShown] = useState<number | null>(null);
-  const [stop, setStop] = useState(days.length - 1);
-  const totals = days.map(d => d.retired + d.swept);
-  const top = Math.max(1, ...totals);
-  const highest = totals.indexOf(top);
-  const step = 100 / days.length;
-  // The smallest day still shows.
-  const tall = (bytes: number) => (bytes ? Math.max(2, (bytes / top) * HEIGHT) : 0);
-  const move = (event: KeyboardEvent<SVGGElement>, from: number) => {
+/** One column takes Tab, the arrows go to the others. */
+function Days({columns, groups, point, dim}: {columns: ReturnType<typeof dayColumns>; groups: Group[]; point: Point; dim: (g: number) => number}) {
+  const [stop, setStop] = useState(columns.length - 1);
+  const top = Math.max(1, ...columns.map(d => d.bytes));
+  const move = (event: KeyboardEvent<HTMLButtonElement>, from: number) => {
     const to = from + (event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0);
-    if (to === from || to < 0 || to >= days.length) return;
+    if (to === from || to < 0 || to >= columns.length) return;
     event.preventDefault();
-    (event.currentTarget.parentElement!.querySelectorAll<SVGGElement>('g')[to]).focus();
+    setStop(to);
+    (event.currentTarget.parentElement!.children[to] as HTMLElement).focus();
   };
-  const day = shown === null ? undefined : days[shown];
-  // At an edge the label of the highest column would run out of the drawing.
-  const middle = (highest + 0.5) * step;
-  const anchor = middle < 10 ? 'start' : middle > 90 ? 'end' : 'middle';
   return (
     <VStack gap={1}>
-      <svg width="100%" height={HEIGHT + LABEL} role="group" aria-label={`Freed a day; the largest day ${size(top)}`}>
-        {highest >= 0 && (
-          <text x={`${anchor === 'start' ? highest * step : anchor === 'end' ? (highest + 1) * step : middle}%`} y={12} textAnchor={anchor} fontSize={12} fill="var(--color-text-primary)">
-            {size(top)}
-          </text>
-        )}
-        {days.map((d, i) => (
-          <g key={d.day} role="img" aria-label={sizes(d)} tabIndex={i === Math.min(stop, days.length - 1) ? 0 : -1}
-            onFocus={() => { setShown(i); setStop(i); }} onBlur={() => setShown(null)}
-            onPointerEnter={() => setShown(i)} onPointerLeave={() => setShown(null)} onKeyDown={event => move(event, i)}>
-            <rect x={`${i * step}%`} width={`${step}%`} y={0} height={HEIGHT + LABEL} fill="transparent" />
-            <rect x={`${i * step + step * 0.15}%`} width={`${step * 0.7}%`} y={LABEL + HEIGHT - tall(d.retired)} height={tall(d.retired)} fill={RETIRED} />
-            <rect x={`${i * step + step * 0.15}%`} width={`${step * 0.7}%`} y={LABEL + HEIGHT - tall(d.retired) - tall(d.swept) - (d.retired && d.swept ? 2 : 0)} height={tall(d.swept)} fill={SWEPT} />
-          </g>
+      <div role="group" aria-label={`Freed a day; the largest day ${size(top)}`} style={{display: 'flex', alignItems: 'stretch', gap: columns.length > 30 ? 1 : 4, height: 130}}>
+        {columns.map((d, i) => (
+          <button key={d.day} type="button" tabIndex={i === Math.min(stop, columns.length - 1) ? 0 : -1}
+            aria-label={`${dayName(d.day)}: ${d.bytes ? size(d.bytes) : 'nothing cleared'}`} onKeyDown={event => move(event, i)}
+            style={{...BARE, flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 2, borderRadius: 4}}
+            {...point(`${dayName(d.day, false)}: ${d.bytes ? size(d.bytes) : 'nothing cleared'}`,
+              [...d.parts.map(p => [p.name, size(p.bytes)] as [string, string]), ...(d.bytes ? [['Cleanups', String(d.cleanups)] as [string, string]] : [])])}>
+            {/* The first group stands on the baseline. */}
+            {d.parts.toReversed().map(p => (
+              <span key={p.group} style={{display: 'block', minHeight: 2, height: `${(100 * p.bytes) / top}%`, borderRadius: 3, background: colorOf(groups, p.group), opacity: dim(p.group)}} />
+            ))}
+          </button>
         ))}
-      </svg>
-      <HStack hAlign="between">
-        <Text type="supporting" color="secondary">{dayName(days[0].day)}</Text>
-        {days.length > 1 && <Text type="supporting" color="secondary">{dayName(days[days.length - 1].day)}</Text>}
-      </HStack>
-      <Text type="supporting" hasTabularNumbers color={day ? 'primary' : 'secondary'}>
-        {day ? sizes(day) : 'Point at a column, or focus it, for its day.'}
-      </Text>
+      </div>
+      {columns.length > 0 && (
+        <HStack hAlign="between">
+          <Text type="supporting" color="secondary">{dayName(columns[0].day, false)}</Text>
+          {columns.length > 1 && <Text type="supporting" color="secondary">{dayName(columns[columns.length - 1].day, false)}</Text>}
+        </HStack>
+      )}
     </VStack>
   );
 }
 
 export function DiskCard({disk}: {disk: Disk}) {
-  if (!disk.since) return null;
-  const days = dayColumns(disk);
+  const [by, setBy] = useState<By>('repo');
+  const [tip, setTip] = useState<Tip | null>(null);
+  const isNarrow = useMediaQuery('(max-width: 640px)');
+  useEffect(() => {
+    const hide = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape') setTip(null); };
+    addEventListener('keydown', hide);
+    return () => removeEventListener('keydown', hide);
+  }, []);
+  if (!disk.since || !disk.cuts?.length) return null;
+
+  const groups = groupsOf(disk.cuts, by);
+  const {unit, cells} = squaresOf(groups);
+  const columns = dayColumns(disk, groups);
+  const machines = new Set(disk.cuts.map(c => c.host)).size;
+  const dim = (group: number) => (tip?.group === undefined || tip.group === group ? 1 : 0.22);
+  const point: Point = (title, facts, group) => {
+    const at = (x: number, y: number) => setTip({title, facts, group, x, y});
+    const under = (node: Element) => {
+      const box = node.getBoundingClientRect();
+      at(box.left, box.bottom - 10);
+    };
+    return {
+      onPointerMove: (event: PointerEvent) => at(event.clientX, event.clientY),
+      onPointerLeave: () => setTip(null),
+      // A tap, and Enter.
+      onClick: (event: {currentTarget: Element; clientX: number; clientY: number}) => (event.clientX || event.clientY ? at(event.clientX, event.clientY) : under(event.currentTarget)),
+      onFocus: (event: FocusEvent) => { if (event.target.matches(':focus-visible')) under(event.target); },
+      onBlur: () => setTip(null),
+    };
+  };
+  const about = (i: number) => point(groups[i].name, groupFacts(groups[i], disk.total), i);
+  const tiles: [string, string][] = [
+    [String(disk.cleanups), 'cleanups'],
+    [size(disk.per_cleanup), 'per cleanup'],
+    [String(disk.days), disk.days === 1 ? 'day' : 'days'],
+    [size(disk.per_day), 'per day'],
+  ];
+
   return (
-    <Card>
-      <VStack gap={3}>
-        <Heading level={2}>Disk space cleared</Heading>
-        <VStack gap={0.5}>
-          <Text type="display-2" hasTabularNumbers>{size(disk.total)}</Text>
-          <Text color="secondary">{`since ${dayName(disk.since.slice(0, 10))}`}</Text>
-        </VStack>
-        <HStack gap={4} wrap="wrap">
-          <Legend color={RETIRED} label="Removed worktrees" bytes={disk.retired} total={disk.total} />
-          <Legend color={SWEPT} label="Disk sweeps" bytes={disk.swept} total={disk.total} />
-        </HStack>
-        {days.length > 0 && <Days days={days} />}
-        <Facts facts={diskFacts(disk)} />
-        {disk.high > 0 && (
-          <Text type="supporting" color="secondary">
-            {`${size(disk.high)} of it was counted with files a package cache still held, so that part is a little too high.`}
-          </Text>
-        )}
-      </VStack>
-      <VisuallyHidden as="div">
-        <table>
-          <caption>Disk space cleared by day (UTC)</caption>
-          <thead>
-            <tr><th scope="col">Day</th><th scope="col">Removed worktrees</th><th scope="col">Disk sweeps</th></tr>
-          </thead>
-          <tbody>
-            {Object.entries(disk.by_day).map(([day, d]) => (
-              <tr key={day}><th scope="row">{dayName(day)}</th><td>{size(d.retired)}</td><td>{size(d.swept)}</td></tr>
+    <>
+      <Card maxWidth={920} padding={isNarrow ? 4 : 8} style={{background: 'radial-gradient(120% 90% at 0 0, var(--color-background-green), var(--color-background-card) 70%)'}}>
+        <VStack gap={5}>
+          <HStack gap={3} vAlign="center">
+            <div style={{display: 'grid', placeItems: 'center', width: 48, height: 48, borderRadius: 12, background: 'var(--color-data-gray-5)', color: '#fff', flexShrink: 0}}>
+              <Icon icon={Ship} size="lg" color="inherit" />
+            </div>
+            <StackItem size="fill">
+              <VStack gap={0}>
+                <Heading level={2}>Disk space cleared</Heading>
+                <Text color="secondary">by the fleet</Text>
+              </VStack>
+            </StackItem>
+            {!isNarrow && <Text color="secondary">{dayName(new Date().toISOString().slice(0, 10))}</Text>}
+          </HStack>
+
+          <VStack gap={1}>
+            <div style={{alignSelf: 'flex-start', fontSize: 'clamp(56px, 13vw, 104px)', fontWeight: 700, lineHeight: 1, letterSpacing: '-.03em', fontVariantNumeric: 'tabular-nums', backgroundImage: `linear-gradient(90deg, ${GREEN}, ${TEAL})`, backgroundClip: 'text', color: 'transparent'}}>
+              {size(disk.total)}
+            </div>
+            <Text type="large">{`cleared on ${machines === 1 ? '1 machine' : `${machines} machines`} since ${dayName(disk.since.slice(0, 10))}`}</Text>
+          </VStack>
+
+          <VStack gap={3}>
+            <SegmentedControl label="Split by" layout={isNarrow ? 'fill' : 'hug'} value={by} onChange={value => { setBy(value as By); setTip(null); }}>
+              {SPLITS.map(split => <SegmentedControlItem key={split.by} value={split.by} label={split.label} />)}
+            </SegmentedControl>
+            {/* For the eye and the pointer: the rows under it say the same. */}
+            <div aria-hidden="true" style={{display: 'grid', gridTemplateColumns: `repeat(${isNarrow ? 20 : 40}, 1fr)`, gap: isNarrow ? 4 : 5}}>
+              {cells.map((g, i) => (
+                <div key={i} data-square={g === null ? '' : groups[g].name} {...(g === null ? {} : about(g))}
+                  style={{aspectRatio: '1', borderRadius: 4, background: g === null ? RAIL : colorOf(groups, g), opacity: g === null ? 1 : dim(g)}} />
+              ))}
+            </div>
+            <HStack gap={2} vAlign="center">
+              <Swatch color="var(--color-data-neutral)" size={14} />
+              <Text color="secondary">{`= ${unit / 1e9} GB`}</Text>
+            </HStack>
+            <VStack gap={0.5}>
+              {groups.map((group, i) => (
+                <button key={`${by} ${group.name}`} type="button" {...about(i)}
+                  style={{...BARE, display: 'grid', gridTemplateColumns: isNarrow ? '16px minmax(0, 1fr) 76px 44px' : '16px minmax(0, 1.4fr) 2fr 90px 48px', gap: 12, alignItems: 'center', textAlign: 'left', padding: '8px 4px', borderRadius: 10, background: tip?.group === i ? RAIL : 'none', opacity: dim(i)}}>
+                  <Swatch color={colorOf(groups, i)} />
+                  <Text type="large">{group.name}</Text>
+                  {!isNarrow && (
+                    <span aria-hidden="true" style={{display: 'block', height: 10, borderRadius: 5, background: RAIL, overflow: 'hidden'}}>
+                      <span style={{display: 'block', height: '100%', borderRadius: 5, width: `${Math.max((100 * group.bytes) / disk.total, 0.6)}%`, background: colorOf(groups, i)}} />
+                    </span>
+                  )}
+                  <span style={{textAlign: 'right'}}><Text color="secondary" hasTabularNumbers>{size(group.bytes)}</Text></span>
+                  <span style={{textAlign: 'right'}}><Text color="secondary" hasTabularNumbers>{share(group.bytes, disk.total)}</Text></span>
+                </button>
+              ))}
+            </VStack>
+          </VStack>
+
+          <VStack gap={2}>
+            <Heading level={3}>By day</Heading>
+            <Days columns={columns} groups={groups} point={point} dim={dim} />
+          </VStack>
+
+          <div style={{display: 'grid', gridTemplateColumns: `repeat(${isNarrow ? 2 : 4}, minmax(0, 1fr))`, gap: 14}}>
+            {tiles.map(([value, label]) => (
+              <div key={label} style={{background: 'var(--color-background-card)', border: '1px solid var(--color-border)', borderRadius: 14, padding: isNarrow ? '14px 12px' : '18px 20px'}}>
+                <VStack gap={0}>
+                  <div style={{fontSize: isNarrow ? 24 : 30, fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums'}}>{value}</div>
+                  <Text color="secondary">{label}</Text>
+                </VStack>
+              </div>
             ))}
-          </tbody>
-        </table>
-      </VisuallyHidden>
-    </Card>
+          </div>
+
+          <Text type="supporting" color="secondary">
+            {"Counted from the fleet's own log. A removed worktree counts as a whole, and a disk sweep's notice names no repository and no kind of data."}
+            {disk.high > 0 && ` ${size(disk.high)} was counted before files shared with a package cache were left out, so it is a little too high.`}
+          </Text>
+        </VStack>
+        <VisuallyHidden as="div">
+          <table>
+            <caption>Disk space cleared by day (UTC)</caption>
+            <thead>
+              <tr><th scope="col">Day</th>{groups.map(g => <th key={g.name} scope="col">{g.name}</th>)}</tr>
+            </thead>
+            <tbody>
+              {columns.filter(d => d.bytes).map(d => (
+                <tr key={d.day}><th scope="row">{dayName(d.day)}</th>{groups.map(g => <td key={g.name}>{size(g.days[d.day] ?? 0)}</td>)}</tr>
+              ))}
+            </tbody>
+          </table>
+        </VisuallyHidden>
+      </Card>
+      {tip && <TipBox tip={tip} />}
+    </>
   );
 }

@@ -1,21 +1,41 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {dayColumns, size, type Disk} from '../src/freed.ts';
+import {dayColumns, groupFacts, groupsOf, share, size, squaresOf, type Cut, type Disk} from '../src/freed.ts';
 
-const disk: Disk = {
-  since: '2026-01-01T23:00:00Z', total: 3e9, retired: 2e9, swept: 1e9, high: 0,
-  cleanups: 2, per_cleanup: 15e8, days: 4, per_day: 75e7,
-  by_day: {'2026-01-01': {retired: 2e9, swept: 0}, '2026-01-03': {retired: 0, swept: 1e9}},
-};
+const cut = (day: string, repo: string | null, bytes: number, swept = false): Cut =>
+  ({day, host: 'studio', repo, swept, bytes, cleanups: 1, largest: bytes});
+const cuts = [cut('2026-01-01', 'shop', 20e9), cut('2026-01-03', null, 30e9, true), cut('2026-01-03', 'docs', 5e9)];
+const disk: Disk = {since: '2026-01-01T23:00:00Z', total: 55e9, high: 0, cleanups: 3, per_cleanup: 0, days: 4, per_day: 0, cuts};
 
-test('a column for every day up to today, the empty ones too', () => {
-  assert.deepEqual(dayColumns(disk, Date.parse('2026-01-04T00:30:00Z')).map(d => [d.day, d.retired + d.swept]),
-    [['2026-01-01', 2e9], ['2026-01-02', 0], ['2026-01-03', 1e9], ['2026-01-04', 0]]);
-  const late = dayColumns(disk, Date.parse('2026-05-01T00:00:00Z'));
-  assert.deepEqual([late.length, late.at(-1)!.day], [60, '2026-05-01']);
-  assert.deepEqual(dayColumns({...disk, since: null}), []);
+test('groups are largest first, and what no record says is last', () => {
+  const names = (by: 'repo' | 'kind' | 'host') => groupsOf(cuts, by).map(g => [g.name, g.bytes / 1e9]);
+  assert.deepEqual(names('repo'), [['shop', 20], ['docs', 5], ['Not recorded', 30]]);
+  assert.deepEqual(names('kind'), [['Removed worktrees', 25], ['Not recorded', 30]]);
+  assert.deepEqual(names('host'), [['studio', 55]]);
 });
 
-test('sizes as the board writes them', () => {
+test('past five names the smallest are one group', () => {
+  const many = 'abcdefg'.split('').map((repo, i) => cut('2026-01-01', repo, (10 - i) * 1e9));
+  assert.deepEqual(groupsOf(many, 'repo').map(g => [g.name, g.bytes / 1e9, g.cleanups]),
+    [['a', 10, 1], ['b', 9, 1], ['c', 8, 1], ['d', 7, 1], ['Other', 15, 3]]);
+});
+
+test('a square is 5 GB, whole rows of 40, and more when there is too much', () => {
+  const {unit, cells} = squaresOf(groupsOf(cuts, 'repo'));
+  assert.deepEqual([unit, cells.length, cells.slice(0, 12)], [5e9, 40, [0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, null]]);
+  assert.equal(squaresOf(groupsOf([cut('2026-01-01', 'a', 9e12)], 'repo')).unit, 40e9);
+});
+
+test('a column for every day up to today, the empty ones too', () => {
+  const groups = groupsOf(cuts, 'repo');
+  assert.deepEqual(dayColumns(disk, groups, Date.parse('2026-01-04T00:30:00Z')).map(d => [d.day, d.bytes / 1e9, d.cleanups]),
+    [['2026-01-01', 20, 1], ['2026-01-02', 0, 0], ['2026-01-03', 35, 2], ['2026-01-04', 0, 0]]);
+  const late = dayColumns(disk, groups, Date.parse('2026-05-01T00:00:00Z'));
+  assert.deepEqual([late.length, late.at(-1)!.day], [60, '2026-05-01']);
+});
+
+test('sizes and facts as the board writes them', () => {
   assert.deepEqual([3.14e9, 218_600_000, 9000].map(size), ['3.1 GB', '219 MB', '9 KB']);
+  assert.deepEqual([share(1, 1000), share(1, 3)], ['<1%', '33%']);
+  assert.deepEqual(groupFacts(groupsOf(cuts, 'repo')[0], 55e9).map(f => f[1]), ['20.0 GB', '36%', '1', '20.0 GB', '20.0 GB', '1 Jan, 20.0 GB']);
 });
