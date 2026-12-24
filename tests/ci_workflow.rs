@@ -455,7 +455,7 @@ fn only_a_push_to_main_saves_the_rust_cache() {
     assert_eq!(all.len(), 4);
     // The toolchain downloads beside the restore, and is waited for even when that failed.
     assert!(
-        all[0].contains("rustup toolchain install; touch \"$RUNNER_TEMP/rustup.done\""),
+        all[0].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
         "{}",
         all[0]
     );
@@ -559,4 +559,26 @@ fn a_closed_pr_cancels_its_run_and_runs_no_job() {
     let (on, jobs) = cancel.split_once("\njobs:\n").expect("jobs");
     assert!(on.contains("  pull_request:\n    types: [closed]\n") && !on.contains("push:"));
     assert!(jobs.contains("\n    if: false\n"), "{jobs}");
+}
+
+/// #1563: under the step's `bash -e`, a failed toolchain download still marks itself done.
+#[test]
+fn a_failed_toolchain_download_is_not_waited_for() {
+    let action = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
+    )
+    .unwrap();
+    let run = action
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("run: (rustup "))
+        .expect("the download");
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new("bash")
+        .args(["-eo", "pipefail", "-c"])
+        .arg(format!("rustup() {{ return 1; }}\n(rustup {run}\nwait"))
+        .env("RUNNER_TEMP", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.path().join("rustup.done").exists(), "waited for ever");
 }
