@@ -18,8 +18,6 @@ use crate::state::State;
 pub(crate) use keep::{Class, Keep};
 
 mod keep;
-#[cfg(test)]
-mod old;
 mod scratchpad;
 mod tmp;
 pub(crate) use scratchpad::kept_by_name;
@@ -563,10 +561,7 @@ impl Report {
 
     /// Adds what stays at `path` (or a pass's own name, for a problem), its bytes, and why.
     pub(crate) fn keep(&mut self, path: impl Into<String>, bytes: u64, why: Keep) {
-        let path = path.into();
-        #[cfg(test)]
-        old::same(&path, &why);
-        self.kept.push((path, bytes, why));
+        self.kept.push((path.into(), bytes, why));
     }
 
     /// Fold another sweep part into this report, for the full record kept on disk.
@@ -763,8 +758,6 @@ pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
     let mut fresh = Vec::new();
     let mut selected = HashSet::new();
     for (p, b, w) in &rep.kept {
-        #[cfg(test)]
-        old::same(p, w);
         match w.class() {
             Class::Quiet => continue,
             Class::Plain if *b <= KEPT_TELL_FLOOR => continue,

@@ -215,3 +215,73 @@ impl<T: AsRef<str> + ?Sized> PartialEq<T> for Keep {
         self.text == other.as_ref()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retires_refusal_is_classed_by_the_phrases_it_shares() {
+        for (why, class) in [
+            ("/w has 2 uncommitted changes; nothing removed", Class::Work),
+            ("a submodule with uncommitted or unpushed work", Class::Work),
+            ("2 commits of /w only a reflog holds", Class::Work),
+            ("work inside s, which a patch cannot carry", Class::Work),
+            ("/w has commits on no branch", Class::Work),
+            ("1 commit of /w on no remote", Class::Work),
+            ("in /w: unproven: unreadable /w/db: x", Class::Unreadable),
+            ("unproven: git could not name its modules dir", Class::Plain),
+            ("/w still has processes in it ([4])", Class::Plain),
+        ] {
+            assert_eq!(Keep::refused(why).class(), class, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_wrapper_keeps_the_class_and_names_the_episode() {
+        let git = Keep::git(&["status"], "git status: fatal: x".into());
+        let unreadable = Keep::refused("in /w: unproven: unreadable /w/db: x");
+        for (keep, class, text, episode) in [
+            (
+                Keep::pr_lookup_failed("gh: x").saved_in("/p"),
+                Class::Work,
+                "unpushed; PR lookup failed: gh: x; its work is in /p",
+                "unpushed; PR lookup failed",
+            ),
+            (
+                git.clone(),
+                Class::Plain,
+                "git status: fatal: x",
+                "git status: fatal: x",
+            ),
+            (
+                git.remove_failed(),
+                Class::Plain,
+                "remove failed: git status: fatal: x",
+                "remove failed: git status",
+            ),
+            (
+                unreadable.remove_failed().saved_in("/p"),
+                Class::Unreadable,
+                "remove failed: in /w: unproven: unreadable /w/db: x; its work is in /p",
+                "unproven: unreadable /w/db: x",
+            ),
+            (
+                Keep::work("unpushed").within("submodule s: "),
+                Class::Work,
+                "submodule s: unpushed",
+                "submodule s: unpushed",
+            ),
+            (
+                Keep::quiet("down only 4m").remove_failed(),
+                Class::Plain,
+                "remove failed: down only 4m",
+                "remove failed: down only 4m",
+            ),
+        ] {
+            assert_eq!(keep.class(), class, "{text}");
+            assert_eq!(keep.to_string(), text);
+            assert_eq!(keep.episode(), episode);
+        }
+    }
+}
