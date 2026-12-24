@@ -33,15 +33,17 @@ now() { date +%s; }
 fail() { echo "MERGE GATE: $*" >&2; exit 1; }
 # cargo <args>, its output kept in the log; a failure says what failed.
 build() {
-    step "cargo $1"
+    what=$1
+    [ "${2-}" != --no-run ] || what="$1 --no-run"
+    step "cargo $what"
     : >"$log"
     from=$(now)
     cargo "$@" >"$log" 2>&1 || {
         "$here/gate-report.sh" "$log" >&2
         echo "the whole output: $log" >&2
-        fail "cargo $1 failed on the merge result"
+        fail "cargo $what failed on the merge result"
     }
-    step "cargo $1 took $(($(now) - from))s"
+    step "cargo $what took $(($(now) - from))s"
 }
 # Where the test step's time went, from the logs $@: the compile, and each test binary of 10 s or
 # more.
