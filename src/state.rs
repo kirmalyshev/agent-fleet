@@ -242,7 +242,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gates: BTreeMap<String, GateRun>,
     /// Work a host detached from itself (#1412), keyed by the `job.started` event id;
-    /// `JobPhase::next` is the only transition table. At most `jobs::MAX_JOBS`, oldest first out.
+    /// `JobPhase::next` is the only transition table. Over `jobs::MAX_JOBS` the oldest finished
+    /// one goes; a running one is never dropped.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub jobs: BTreeMap<String, Job>,
     /// `restart.requested` and its answer, keyed by the request's event id.

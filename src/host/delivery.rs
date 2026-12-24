@@ -1149,6 +1149,26 @@ fn typed_taken(queue: bool, observed: AgentState, proven: bool) -> bool {
     !queue && observed == AgentState::Working && proven
 }
 
+/// A tell's line, as (how it opens, how its id opens): the form written today, then the shorter
+/// one a later release writes (#1562). Every reader takes both, so the hub and the hosts may
+/// update and roll back in any order.
+const TELL_FORMS: [(&str, &str); 2] = [("[agent-fleet ", "(event "), ("[fleet ", "(ack ")];
+
+/// The event id in a tell's line typed as a prompt, `None` for any other prompt.
+pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
+    let line = prompt.trim_start();
+    let (_, mark) = TELL_FORMS.iter().find(|(open, _)| line.starts_with(open))?;
+    let (_, tail) = line.rsplit_once(mark)?;
+    tail.split([';', ')']).next().map(str::trim)
+}
+
+/// Whether `text` names the tell `id` as a printed tell (`ui::mail_line`) ends.
+pub(crate) fn names_tell(text: &str, id: &str) -> bool {
+    TELL_FORMS
+        .iter()
+        .any(|(_, mark)| text.contains(&format!("{mark}{id})")))
+}
+
 /// The text typed into the agent. The `[agent-fleet …]` prefix marks it as machine-sent, never a human turn.
 pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, id: &str) -> String {
     format!(
@@ -1181,6 +1201,23 @@ mod tests {
             d,
             "[agent-fleet lead→impl] REVIEW task:p/7: please look (event 01ABC; ack: agent-fleet read)"
         );
+    }
+
+    #[test]
+    fn a_tells_line_is_read_in_the_old_and_the_new_form() {
+        for line in [
+            "[agent-fleet a→b] GO r#1: do (ack 9) (event 01ABC; ack: agent-fleet read)",
+            "[fleet a→b] GO r#1: do (event 9) (ack 01ABC)",
+        ] {
+            assert_eq!(doorbell_id(line), Some("01ABC"), "{line}");
+        }
+        // As `agent-fleet read` and `hook unread` print it: the id closes the line.
+        for line in ["x (event 01ABC)", "x (ack 01ABC)"] {
+            assert!(names_tell(line, "01ABC"), "{line}");
+            assert!(!names_tell(line, "01AB"), "{line}");
+        }
+        assert_eq!(doorbell_id("[fleet a→b] quoted (event 01ABC)"), None);
+        assert_eq!(doorbell_id("my own prompt (ack 01ABC)"), None);
     }
 
     /// A relayed tell to `coordinator`, as another agent writes it, timestamped `at`.

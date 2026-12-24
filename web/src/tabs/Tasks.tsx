@@ -1,3 +1,4 @@
+import {useMemo} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
@@ -11,6 +12,7 @@ import {shortId} from '../findings.ts';
 import {webUrl} from '../inbox.ts';
 import {Page} from '../Page.tsx';
 import {gateRows, taskRows, type GateRow, type TaskRow} from '../tables.ts';
+import {useGrowing} from '../useGrowing.ts';
 import type {TabProps} from './tab.ts';
 
 type Row = TaskRow & Record<string, unknown>;
@@ -95,7 +97,10 @@ const GATE_COLUMNS: TableColumn<Run>[] = [
 
 export function Tasks({title, board, filter, onFilter, all}: TabProps) {
   const {isMobile} = useAppShellMobile();
-  const {rows, matched} = taskRows(board, filter, all.isShown, Date.now());
+  // The same rows across the draws of a growing table, so only the new ones are built.
+  const {rows, matched} = useMemo(() => taskRows(board, filter, all.isShown, Date.now()), [board, filter, all.isShown]);
+  const count = useGrowing(rows.length);
+  const drawn = useMemo(() => rows.slice(0, count) as Row[], [rows, count]);
   const gates = gateRows(board, filter) as Run[];
   const total = board.task_window?.total ?? Object.keys(board.state.tasks).length;
   const open = Object.values(board.state.tasks).filter(t => !TERMINAL.includes(taskState(t) ?? '')).length;
@@ -111,7 +116,7 @@ export function Tasks({title, board, filter, onFilter, all}: TabProps) {
       {rows.length > 0 ? (
         <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
-          <Table density="compact" hasHover idKey="id" data={rows as Row[]} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+          <Table density="compact" hasHover idKey="id" data={drawn} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
         </VStack>
       ) : total === 0 ? (
         <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />

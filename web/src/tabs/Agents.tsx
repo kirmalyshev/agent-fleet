@@ -1,3 +1,4 @@
+import {useMemo} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -8,6 +9,7 @@ import {Cell, State, Tag} from '../Cells.tsx';
 import {shortId} from '../findings.ts';
 import {Page} from '../Page.tsx';
 import {agentRows, megabytes, outsideRows, type AgentRow, type OutsideRow} from '../tables.ts';
+import {useGrowing} from '../useGrowing.ts';
 import {TaskList} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -80,7 +82,9 @@ const OUTSIDE_COLUMNS: TableColumn<Outside>[] = [
 
 export function Agents({title, board, filter, onFilter}: TabProps) {
   const {isMobile} = useAppShellMobile();
-  const rows = agentRows(board, filter) as Row[];
+  const rows = useMemo(() => agentRows(board, filter) as Row[], [board, filter]);
+  const shown = useGrowing(rows.length, 8);
+  const drawn = useMemo(() => rows.slice(0, shown), [rows, shown]);
   const agents = Object.values(board.state.agents) as {state?: string}[];
   const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
   const summary = `${agents.length} up: ${count('working')} working, ${count('idle', 'done')} idle, ${count('blocked')} blocked.`;
@@ -92,7 +96,7 @@ export function Agents({title, board, filter, onFilter}: TabProps) {
       ) : !rows.length ? (
         !outside.length && <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see everything." />
       ) : (
-        <Table density="compact" hasHover idKey="id" data={rows} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+        <Table density="compact" hasHover idKey="id" data={drawn} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
       )}
       {!!outside.length && (
         <VStack gap={2}>
