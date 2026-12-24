@@ -3710,8 +3710,8 @@ pub(crate) mod tests {
         pub(super) keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
         pub(super) refuse_rename: Mutex<bool>,
-        /// `workspace.get`: id -> (label, pane count); absent answers `workspace_not_found`.
-        pub(super) workspaces: Mutex<HashMap<String, (String, u64)>>,
+        /// `workspace.get`: id -> label; absent answers `workspace_not_found`.
+        pub(super) workspaces: Mutex<HashMap<String, String>>,
         /// The `(workspace_id, label)` of each `workspace.rename`.
         pub(super) ws_renames: Mutex<Vec<(String, String)>>,
         /// What `agent.list` lists.
@@ -3868,9 +3868,9 @@ pub(crate) mod tests {
                             let id = req["params"]["workspace_id"].as_str().unwrap_or("");
                             let got = fake.workspaces.lock().unwrap().get(id).cloned();
                             let answer = match got {
-                                Some((label, panes)) => reply(json!({
+                                Some(label) => reply(json!({
                                     "type": "workspace_info",
-                                    "workspace": { "workspace_id": id, "label": label, "pane_count": panes }
+                                    "workspace": { "workspace_id": id, "label": label }
                                 })),
                                 None => format!(
                                     "{}\n",
@@ -3884,7 +3884,7 @@ pub(crate) mod tests {
                             let id = p["workspace_id"].as_str().unwrap().to_string();
                             let label = p["label"].as_str().unwrap().to_string();
                             if let Some(w) = fake.workspaces.lock().unwrap().get_mut(&id) {
-                                w.0 = label.clone();
+                                *w = label.clone();
                             }
                             fake.ws_renames.lock().unwrap().push((id, label));
                             wr.write_all(reply(json!({ "type": "workspace_info" })).as_bytes())
@@ -3947,9 +3947,7 @@ pub(crate) mod tests {
                                 .lock()
                                 .unwrap()
                                 .iter()
-                                .map(|(id, (label, _))| {
-                                    json!({ "workspace_id": id, "label": label })
-                                })
+                                .map(|(id, label)| json!({ "workspace_id": id, "label": label }))
                                 .collect();
                             wr.write_all(
                                 reply(json!({ "type": "workspace_list", "workspaces": all }))

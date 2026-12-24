@@ -796,12 +796,17 @@ async fn main() -> Result<()> {
                 rule: rule.into(),
                 prev,
             });
+            // Read before the write: after it the host may have moved the label already.
+            let label = workspace_note(&ctx.host_name(), &from, new_name, &pane).await;
             client
                 .write_unspooled(&Envelope::new(ctx.me().await?, &ctx.cli.project, body))
                 .await?;
             println!(
                 "renamed {from} to {to}; its host renames herdr pane {pane} within a tick. The old name still reaches it. Its worktree and branch keep their names."
             );
+            if let Some(label) = label {
+                println!("{label}");
+            }
         }
         Cmd::Adopt { pane, name } => {
             let (Some(sock), Ok(session)) = (
@@ -1327,6 +1332,30 @@ async fn main() -> Result<()> {
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,
     }
     Ok(())
+}
+
+/// What `rename` says of the label herdr shows for the agent's workspace (#1503): why it stays,
+/// or `None` when it moves too. An agent on another host, or a herdr that cannot be asked from
+/// here, gets the rule.
+async fn workspace_note(host_name: &str, from: &str, new: &str, pane: &str) -> Option<String> {
+    let asked = async {
+        let mut id = from.strip_prefix("agent:")?.split('/');
+        let (host, session, old) = (id.next()?, id.next()?, id.next()?);
+        if host != host_name {
+            return None;
+        }
+        let own = std::path::PathBuf::from(std::env::var_os("HERDR_SOCKET_PATH")?);
+        let own_session = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+        let mux = mux::Mux::herdr(kill::session_socket(&own, &own_session, session)?);
+        host::label_move(&mux, pane, old, new).await.ok()
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), asked).await {
+        Ok(Some(Some(host::LabelMove::Keep(why)))) => Some(format!("On herdr {why}.")),
+        Ok(Some(_)) => None,
+        Ok(None) | Err(_) => Some(
+            "On herdr its workspace takes the new name too, unless another agent is in it or someone chose its label.".into(),
+        ),
+    }
 }
 
 /// The up agent whose short name is `name`.
