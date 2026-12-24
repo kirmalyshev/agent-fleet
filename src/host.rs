@@ -679,6 +679,27 @@ impl Host {
             })
     }
 
+    /// `drain`, refused (false) while a merge a restart would cut short holds its guard (#1413):
+    /// that look and the move are one locked write, so no merge starts between them.
+    pub(crate) fn drain_unless_merging(
+        &self,
+        for_commit: String,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let parked = self.parked.lock().unwrap().clone();
+        let mut run = self.run.lock().unwrap();
+        let merging = |w: &String| w.starts_with(crate::merge::MERGE_WORK) && !parked.contains(w);
+        if run.busy_work().iter().any(merging) {
+            return false;
+        }
+        run.apply(crate::run_mode::ModeEvent::Replaced {
+            at: Utc::now(),
+            deadline,
+            for_commit,
+        });
+        true
+    }
+
     /// `BusyEmpty` or `Deadline` closes the drain. The update loop calls this only in `Draining`.
     pub(crate) fn finish_draining(&self) -> bool {
         self.run
@@ -1175,7 +1196,7 @@ impl Host {
         let mut vanished = HashSet::new();
         loop {
             tokio::select! {
-                _ = vt.tick() => self.tell_vanished(&mut vanished).await,
+                _ = vt.tick() => self.watch_trees(&mut vanished).await,
                 _ = tick.tick() => {
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
@@ -1193,8 +1214,8 @@ impl Host {
         }
     }
 
-    /// A gone agent's git lock off the trees here (`treelock::release`, #1544).
-    async fn release_locks(
+    /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
+    async fn lock_trees(
         &self,
         view: &Arc<View>,
         repos: &[String],
@@ -1216,7 +1237,7 @@ impl Host {
         }
         let (view, repos) = (view.clone(), repos.to_vec());
         let done = tokio::task::spawn_blocking(move || {
-            crate::treelock::release(&view.state, &host, &repos, &trees, Utc::now())
+            crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
         });
         if let Err(e) = done.await {
             eprintln!("agent-fleet host: worktree locks: {e}");
@@ -1224,6 +1245,19 @@ impl Host {
     }
 
     /// Between scans: the lock on a new agent's tree, and the trees that vanished (#1544).
+    async fn watch_trees(&self, told: &mut HashSet<String>) {
+        if let Ok(view) = self.view() {
+            let host = self.cfg.host.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                crate::treelock::take_new(&view.state, &host, Utc::now())
+            });
+            if let Err(e) = done.await {
+                eprintln!("agent-fleet host: worktree locks: {e}");
+            }
+        }
+        self.tell_vanished(told).await;
+    }
+
     /// A tree of an agent that is up here, gone from disk and not by a retire: its lead is told
     /// once, and `worktree.gone` written, which takes the tree out of the next round (#1544).
     async fn tell_vanished(&self, told: &mut HashSet<String>) {
@@ -1333,7 +1367,7 @@ impl Host {
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
             self.dead_trees(state, known, mine, &all, &herdr, &unanswered);
-        self.release_locks(&view, &repo_list, &all, &owners).await;
+        self.lock_trees(&view, &repo_list, &all, &owners).await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
