@@ -1041,7 +1041,7 @@ pub struct AgentRole {
 pub struct AgentQuota {
     pub host: String,
     /// The quota account key: usually the agent program (`claude`); a claude profile with its own
-    /// `CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`. A plain string, so a new program needs no schema change.
+    /// `CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`, and a profile that pays with its own key (`env_file`) as `key@<the key files, encoded so>`. A plain string, so a new program needs no schema change.
     pub kind: String,
     pub windows: Vec<QuotaWindow>,
     /// The account's plan, when the program reports it, e.g. `plus`, `Pro`.

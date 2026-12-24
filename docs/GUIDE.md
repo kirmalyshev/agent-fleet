@@ -999,13 +999,39 @@ for both programs, commented out.
    ```
 
 3. Upgrade every host and CLI, then uncomment a profile in `fleet.toml`.
-4. For the claude profile, run it once by hand in a checkout of each repository, to get through
-   claude's first-run screens and to trust the folder:
+4. Give the profile's own config directory what yours has, then run the program in it once.
+   For the claude profile, on each host:
+
+   ```sh
+   mkdir -p ~/.claude-openrouter
+   cp -n ~/.claude/settings.json ~/.claude-openrouter/   # your permission and auto-mode rules
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter herdr integration install claude
+   ```
+
+   The fleet's own hooks (the kill guard, signals, unread tells) and status line need no step: a
+   spawned claude gets them from the fleet, whatever its config directory. herdr's hook and your
+   `permissions` and `autoMode` rules are read from that directory, so without these lines a
+   restart cannot resume the agent and your deny rules do not apply to it. Copy the file again
+   after you change those rules. Then, in a checkout of each repository, get through claude's
+   first-run screens and trust the folder:
 
    ```sh
    CLAUDE_CONFIG_DIR=~/.claude-openrouter ANTHROPIC_BASE_URL=https://openrouter.ai/api \
      ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$(cat ~/.config/agent-fleet/openrouter.key)" claude
    ```
+
+   For the codex profile, whose directory must exist:
+
+   ```sh
+   mkdir -p ~/.codex-openrouter
+   CODEX_HOME=~/.codex-openrouter herdr integration install codex
+   CODEX_HOME=~/.codex-openrouter OPENROUTER_API_KEY="$(cat ~/.config/agent-fleet/openrouter.key)" \
+     codex -c model_provider=openrouter -c model_providers.openrouter.name=openrouter \
+     -c model_providers.openrouter.base_url=https://openrouter.ai/api/v1 \
+     -c model_providers.openrouter.env_key=OPENROUTER_API_KEY
+   ```
+
+   Trust herdr's hook when codex asks.
 
 5. `agent-fleet spawn <issue> --profile openrouter`.
 
@@ -1018,9 +1044,15 @@ refused there.
 OpenRouter guarantees Claude Code only with Anthropic's own models. Codex says at its start that
 it has no metadata for an OpenRouter model name; it runs with defaults.
 
-The fleet does not yet read what a key may still spend. A claude profile with its own
-`CLAUDE_CONFIG_DIR` has its own quota account; the codex one is counted with your other codex
-profiles, so a usage limit of one holds back the other.
+**Money.** A profile with `env_file` is not counted with your subscription: its quota account is
+the key file, `key@<path>`, shared by every profile that names it. For an OpenRouter profile each
+host that has the file asks OpenRouter every 5 minutes what the key may still spend; the quota
+list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
+left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
+moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. The
+balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
+an empty account shows money left until a request is refused. For another provider the account
+is separate, and no balance is read.
 
 ### Run on Orca
 
