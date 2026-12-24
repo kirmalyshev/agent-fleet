@@ -356,8 +356,21 @@ impl Hubs {
     }
 }
 
-/// Whether a hub's URL names this machine: `localhost`, `127.0.0.0/8` or `::1`, as written. A
-/// tunnel's near end does too; a name of its own for it (`/etc/hosts`) does not.
+/// A hub writes its log at least this often: each host reports every minute.
+const LOG_FRESH: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a hub runs on the log `db`: the file, or its write-ahead log, changed within
+/// `LOG_FRESH`. A hub that moved to another machine leaves its log behind.
+fn hub_runs_on(db: &Path) -> bool {
+    [db.to_path_buf(), db.with_extension("db-wal")]
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok()?.modified().ok())
+        // A time ahead of the clock is a write just now.
+        .any(|t| t.elapsed().is_ok_and(|age| age < LOG_FRESH) || t.elapsed().is_err())
+}
+
+/// Whether a hub's URL is written as this machine's: `localhost`, `127.0.0.0/8` or `::1`. The
+/// near end of a tunnel is too (`hub_runs_on` tells them apart).
 fn on_this_machine(url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(url) else {
         return false;
@@ -1051,8 +1064,11 @@ impl Client {
     /// `state`, for a caller that would rather wait for a slow hub than do without it.
     pub(crate) async fn state_within(&self, limit: Duration) -> Result<State> {
         // Megabytes: gzip pays over a network and only costs time on this machine (#1664). A hub
-        // that does not know it answers plain.
-        let zipped = |hub: &str, r: reqwest::RequestBuilder| match on_this_machine(hub) {
+        // that does not know it answers plain. The spool lies beside this instance's hub log.
+        let log = self.spool.with_file_name("hub.db");
+        let zipped = |hub: &str, r: reqwest::RequestBuilder| match on_this_machine(hub)
+            && hub_runs_on(&log)
+        {
             true => r,
             false => r.header(ACCEPT_ENCODING, "gzip"),
         };
@@ -1251,23 +1267,33 @@ mod tests {
         assert_eq!(session_instance(base, ""), None);
     }
 
-    /// #1664: the state comes gzipped from a hub reached over a network, plain from one on this
-    /// machine and from a hub that does not know gzip.
+    /// #1664: the state comes gzipped from a hub reached over a network or a tunnel, plain from one
+    /// on this machine and from a hub that does not know gzip.
     #[tokio::test]
     async fn the_state_is_asked_for_gzipped_only_from_another_machine() {
         type Seen = std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
-        let dir = tempfile::tempdir().unwrap();
-        for (name, old, want) in [
-            ("hub.example", false, (true, true)),
-            ("hub.example", true, (true, false)),
-            ("127.0.0.1", false, (false, false)),
-            ("localhost", false, (false, false)),
+        // `written`: how many minutes ago the hub's log in this data dir was written, if there is one.
+        for (name, old, written, want) in [
+            ("hub.example", false, None, (true, true)),
+            ("hub.example", false, Some(0), (true, true)),
+            ("hub.example", true, None, (true, false)),
+            ("127.0.0.1", false, Some(0), (false, false)),
+            ("localhost", false, Some(5), (false, false)),
+            // A tunnel; the last one on a machine the hub has moved away from.
+            ("127.0.0.1", false, None, (true, true)),
+            ("localhost", false, Some(60), (true, true)),
         ] {
+            let data = tempfile::tempdir().unwrap();
+            if let Some(min) = written {
+                let f = std::fs::File::create(data.path().join("hub.db")).unwrap();
+                let at = std::time::SystemTime::now() - Duration::from_secs(min * 60);
+                f.set_modified(at).unwrap();
+            }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let seen = Seen::default();
             let log = seen.clone();
-            let db = dir.path().join(format!("{name}-{old}.db"));
+            let db = data.path().join("other.db");
             let hub = Hub::new(Store::open(&db).unwrap()).unwrap();
             let app = router(hub, "tok".into()).layer(axum::middleware::from_fn(
                 move |mut req: axum::extract::Request, next: axum::middleware::Next| {
@@ -1286,16 +1312,39 @@ mod tests {
             ));
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let url = format!("http://{name}:{}", addr.port());
-            let mut c = Client::new(&url, "tok".into(), dir.path().join("spool.jsonl"));
+            let mut c = Client::new(&url, "tok".into(), data.path().join("spool.jsonl"));
             c.http = reqwest::Client::builder()
                 .resolve(name, addr)
                 .build()
                 .unwrap();
             let got = c.state().await.unwrap();
             assert!(got.agents.is_empty());
-            assert_eq!(*seen.lock().unwrap(), [want], "{name}, old {old}");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [want],
+                "{name}, old {old}, {written:?}"
+            );
             server.abort();
         }
+    }
+
+    /// A running hub writes to the write-ahead log first; the file itself can be hours old.
+    #[test]
+    fn a_fresh_write_ahead_log_is_a_running_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let write = |f: &str, min: u64| {
+            let at = std::time::SystemTime::now() - Duration::from_secs(min * 60);
+            let f = std::fs::File::create(dir.path().join(f)).unwrap();
+            f.set_modified(at).unwrap();
+        };
+        assert!(!hub_runs_on(&db), "no log");
+        write("hub.db", 180);
+        assert!(!hub_runs_on(&db), "left behind");
+        write("hub.db-wal", 1);
+        assert!(hub_runs_on(&db));
+        write("hub.db-wal", 180);
+        assert!(!hub_runs_on(&db), "a hub that was killed leaves both");
     }
 
     #[test]
