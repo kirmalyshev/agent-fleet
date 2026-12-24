@@ -271,6 +271,15 @@ impl Host {
                 {
                     continue;
                 }
+                // Its files are here before the text that names them is typed; while they are
+                // on their way, the other tells ring.
+                let text = match &target {
+                    Some(_) => match self.brought(&msg.text) {
+                        Some(text) => text,
+                        None => continue,
+                    },
+                    None => String::new(),
+                };
                 let key = self.key_of(to);
                 let ring = rings.entry(id.clone()).or_default();
                 // A busy agent that cannot take typed input finds its doorbell in its pane's
@@ -399,7 +408,7 @@ impl Host {
                         &msg.to,
                         &msg.kind,
                         &msg.reference,
-                        &msg.text,
+                        &text,
                         id,
                         again,
                     );
@@ -532,7 +541,7 @@ impl Host {
                     &msg.to,
                     &msg.kind,
                     &msg.reference,
-                    &msg.text,
+                    &text,
                     id,
                     again,
                 );

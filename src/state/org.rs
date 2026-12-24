@@ -8,7 +8,7 @@ pub const RENAME: &str = "rename";
 
 /// The state fields that hold what a session said, was told and left of its presence: all that a
 /// herdr pane renamed for a while leaves under the other name (#1533).
-const SESSION_RECORDS: [&str; 13] = [
+const SESSION_RECORDS: [&str; 14] = [
     "mail",
     "recent_tells",
     "escalated",
@@ -22,6 +22,7 @@ const SESSION_RECORDS: [&str; 13] = [
     "context",
     "context_dropped",
     "resets",
+    "tokens",
 ];
 
 impl State {
@@ -293,6 +294,7 @@ impl State {
                 }
             }
             Known::AgentUsage(d) => swap(&mut d.agent),
+            Known::TokensUsed(d) => swap(&mut d.agent),
             Known::AgentAdopted(d) => {
                 swap(&mut d.agent);
                 if let Some(l) = d.lead.as_mut() {
@@ -425,7 +427,9 @@ impl State {
         let mut agents = std::mem::take(&mut self.agents);
         let mut idle = std::mem::take(&mut self.idle);
         let updates = std::mem::take(&mut self.updates);
-        let restore = |s: &mut State, agents, idle, updates| {
+        let mut tokens = std::mem::take(&mut self.tokens);
+        let restore = |s: &mut State, agents, idle, updates, tokens| {
+            s.tokens = tokens;
             s.agents = agents;
             s.idle = idle;
             s.updates = updates;
@@ -433,12 +437,12 @@ impl State {
         // ponytail: a whole-state round trip per rename; renames are rare. A state that would
         // not round-trip is left as it was (the rename tests prove it does).
         let Ok(mut v) = serde_json::to_value(&*self) else {
-            restore(self, agents, idle, updates);
+            restore(self, agents, idle, updates, tokens);
             return;
         };
         swap(&mut v, from, to);
         let Ok(mut s) = serde_json::from_value::<State>(v) else {
-            restore(self, agents, idle, updates);
+            restore(self, agents, idle, updates, tokens);
             return;
         };
         s.read_starts();
@@ -456,7 +460,8 @@ impl State {
         if let Some(e) = idle.remove(from) {
             idle.insert(to.to_string(), e);
         }
-        restore(&mut s, agents, idle, updates);
+        tokens.rename(from, to);
+        restore(&mut s, agents, idle, updates, tokens);
         // `to` is in use now: no older alias of it stands (the swap also pointed every alias of
         // `from` at `to`).
         s.renamed.remove(to);

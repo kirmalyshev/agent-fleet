@@ -1677,6 +1677,59 @@
           ],
           "type": "object"
         },
+        "ModelTokens": {
+          "additionalProperties": false,
+          "description": "One model's share of a `tokens.used`, at one effort. An absent count is unknown: the program\ndoes not tell it.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "effort": {
+              "description": "The reasoning effort the answers ran at; absent when the program does not say.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input": {
+              "description": "Input read for the first time: neither written to the cache nor read from it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "model": {
+              "type": "string"
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "model"
+          ],
+          "type": "object"
+        },
         "MsgDelivered": {
           "additionalProperties": false,
           "description": "The `msg.sent` named by `re` reached the agent, which then turned `observed`.",
@@ -3329,6 +3382,59 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "TokenGap": {
+          "description": "Why a token count is partial.",
+          "oneOf": [
+            {
+              "const": "program",
+              "description": "A program that does not tell its counts did some of the work.",
+              "type": "string"
+            },
+            {
+              "const": "unread",
+              "description": "Some session file could not be read, or was gone.",
+              "type": "string"
+            }
+          ]
+        },
+        "TokensUsed": {
+          "additionalProperties": false,
+          "description": "The tokens a host counted for one agent, on one task or on none, over the answers of one day:\nthe total so far, never what is new, so a report sent again adds nothing. The task is the\nenvelope's `task`. Only the host it names writes it; nothing writes it yet (readers first).",
+          "properties": {
+            "agent": {
+              "description": "The agent whose answers these are.",
+              "type": "string"
+            },
+            "day": {
+              "description": "The day of the answers, UTC.",
+              "format": "date",
+              "type": "string"
+            },
+            "gaps": {
+              "description": "Why the counts are partial; empty when they are whole.",
+              "items": {
+                "$ref": "#/$defs/TokenGap"
+              },
+              "type": "array"
+            },
+            "host": {
+              "type": "string"
+            },
+            "models": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/ModelTokens"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "host",
+            "agent",
+            "day"
+          ],
           "type": "object"
         },
         "TreeClaim": {
@@ -5118,6 +5224,22 @@
             },
             "type": {
               "const": "sweep.kept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TokensUsed"
+            },
+            "type": {
+              "const": "tokens.used",
               "type": "string"
             }
           },
@@ -11112,6 +11234,124 @@
             }
           ]
         },
+        "TokenCount": {
+          "description": "One model's counts at one effort. A count that is absent is unknown, never zero.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "model": {
+              "type": "string"
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "model"
+          ],
+          "type": "object"
+        },
+        "TokenEntry": {
+          "description": "What one agent spent on one task, or on none, as one host counted it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "gaps": {
+              "description": "Why the counts are partial, as of the newest report; empty when they are whole.",
+              "items": {
+                "$ref": "#/$defs/TokenGap"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "host": {
+              "type": "string"
+            },
+            "models": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/TokenCount"
+              },
+              "type": "array"
+            },
+            "task": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "agent",
+            "host"
+          ],
+          "type": "object"
+        },
+        "TokenGap": {
+          "description": "Why a token count is partial.",
+          "oneOf": [
+            {
+              "const": "program",
+              "description": "A program that does not tell its counts did some of the work.",
+              "type": "string"
+            },
+            {
+              "const": "unread",
+              "description": "Some session file could not be read, or was gone.",
+              "type": "string"
+            }
+          ]
+        },
+        "Tokens": {
+          "description": "`State.tokens`: the newest `TOKEN_DAYS` days of answers. Counted in days that hold\nsomething, not from a clock: a report from a wrong clock takes one place, no more.",
+          "properties": {
+            "days": {
+              "additionalProperties": {
+                "items": {
+                  "$ref": "#/$defs/TokenEntry"
+                },
+                "type": "array"
+              },
+              "default": {},
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
         "TreeClaimed": {
           "description": "A `tree.claim` fold: the agent that said a tree is its own.",
           "properties": {
@@ -12284,6 +12524,10 @@
             "$ref": "#/$defs/Task"
           },
           "type": "object"
+        },
+        "tokens": {
+          "$ref": "#/$defs/Tokens",
+          "description": "Tokens spent per day, agent, task and host (`tokens.used`): the newest `TOKEN_DAYS` days."
         },
         "told": {
           "additionalProperties": {
