@@ -266,30 +266,11 @@ pub(super) fn ground_trees(
     all: &[(String, bool)],
     now: DateTime<Utc>,
 ) -> HashMap<String, crate::tree::Tree> {
-    let mut agents: HashMap<String, Vec<String>> = HashMap::new();
-    let mut add = |path: String, agent: &str| {
-        let e = agents.entry(path).or_default();
-        if !e.iter().any(|a| a == agent) {
-            e.push(agent.to_string());
-        }
-    };
-    for s in state.spawns.values().filter(|s| s.request.host == host) {
-        for w in [
-            s.request.worktree.as_deref(),
-            s.result().and_then(|r| r.worktree.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            add(scan::real(w), &s.request.agent);
-        }
-    }
-    for (path, linked) in all {
-        if *linked && let Some(a) = scan::marked_agent(path) {
-            add(path.clone(), &a);
-        }
-    }
-    agents
+    let marks = all
+        .iter()
+        .filter(|(_, linked)| *linked)
+        .filter_map(|(path, _)| Some((path.clone(), scan::marked_agent(path)?)));
+    crate::tree::owners(state, host, &scan::real, marks)
         .into_iter()
         .map(|(path, os)| {
             let t = crate::tree::owned(state, host, &path, crate::tree::tree_of(state, &os, now));
