@@ -34,7 +34,7 @@ const COLUMNS: TableColumn<Row>[] = [
   {
     key: 'id',
     header: 'Agent',
-    width: proportional(1.5, {minWidth: 120}),
+    width: proportional(2.4, {minWidth: 224}),
     renderCell: a => (
       <VStack gap={0}>
         <Cell isCode>{shortId(a.id)}</Cell>
@@ -58,7 +58,6 @@ const COLUMNS: TableColumn<Row>[] = [
   {key: 'memory', header: 'Memory', align: 'end', width: pixel(84), renderCell: a => (a.usage?.rss_kb != null ? megabytes(a.usage.rss_kb) : '–')},
   {key: 'task', header: 'Task', width: proportional(1.5, {minWidth: 120}), renderCell: tasks},
   {key: 'role', header: 'Role', width: proportional(1.3, {minWidth: 104}), renderCell: a => <Cell>{a.role}</Cell>},
-  {key: 'lead', header: 'Lead', width: proportional(1.3, {minWidth: 104}), renderCell: a => <Cell>{shortId(a.lead)}</Cell>},
   {key: 'branch', header: 'Branch', width: proportional(1, {minWidth: 80}), renderCell: a => <Cell isCode>{a.branch}</Cell>},
   {key: 'host', header: 'Host', width: pixel(96), renderCell: a => <Cell>{a.host}</Cell>},
   {
