@@ -18,7 +18,7 @@ use crate::state::State;
 const BUDGET: Duration = Duration::from_secs(3);
 
 /// What the refused agent reads.
-const REASON: &str = "agent-fleet: your last message asks a question, and this turn raised or named no open card of yours. A question to the operator is a card in the same turn: raise it now with `agent-fleet ask <task> \"<question>\" --option ... --rec ... --context ...`, then repeat it in chat and say it is on the board. If its card is already open, name the card id (`agent-fleet ask ls`). If your message asks the operator nothing, end the turn again: this check does not repeat.";
+const REASON: &str = "agent-fleet: your last message asks a question, and this turn raised or named no open card of yours. A question to the operator is a card in the same turn: raise it now with `agent-fleet ask <task> \"<question>\" --rule \"<rule>\" --why \"<one sentence>\" --option ... --rec ... --context ...`, then repeat it in chat and say it is on the board. If its card is already open, name the card id (`agent-fleet ask ls`). If your message asks the operator nothing, end the turn again: this check does not repeat.";
 
 /// The hook's stdout for a `Stop` that must not end the turn, else `None`.
 pub async fn hook(

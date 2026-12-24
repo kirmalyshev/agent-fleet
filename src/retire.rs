@@ -14,14 +14,13 @@
 
 use crate::mux::Mux;
 use anyhow::{Context, Result, bail};
-use rustix::fs::{FlockOperation, flock};
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::client::Held;
 use crate::event::RetireOutcome;
+use crate::lock::Held;
 use crate::sweep::{Keep, Phrase};
 
 mod serve;
@@ -907,33 +906,6 @@ pub(crate) fn stash_commits(wt: &Path, ahead: u64, dir: &Path, name: &str) -> Re
     Ok(file)
 }
 
-/// An exclusive flock on `path`, waiting up to `wait`. `what` names the holder in the refusal.
-pub(crate) async fn lock_file(path: &Path, wait: Duration, what: &str) -> Result<Held> {
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        match flock(&f, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(Held(f)),
-            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                if tokio::time::Instant::now() >= deadline {
-                    bail!(
-                        "{what} still holds {} after {}s",
-                        path.display(),
-                        wait.as_secs()
-                    );
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Err(e) => bail!("lock {}: {e}", path.display()),
-        }
-    }
-}
-
 /// (A) this worktree's lock, then (B) the repository's, both in the WORKTREE's git common dir —
 /// the same files whichever checkout or clone the caller stands in (the checkout's for a
 /// directory that is no worktree). Never the other order, and
@@ -965,7 +937,7 @@ pub async fn locks(checkout: &Path, wt: &Path, wait: Duration) -> Result<(Held, 
     // their locks apart.
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&crate::scan::real(&wt.to_string_lossy()), &mut h);
-    let a = lock_file(
+    let a = crate::lock::lock_file(
         &common.join(format!(
             "agent-fleet-retire-{tree}-{:x}.lock",
             std::hash::Hasher::finish(&h)
@@ -974,7 +946,7 @@ pub async fn locks(checkout: &Path, wt: &Path, wait: Duration) -> Result<(Held, 
         "another fleet retire of this worktree",
     )
     .await?;
-    let b = lock_file(
+    let b = crate::lock::lock_file(
         &common.join(REPO_LOCK),
         wait,
         "another retire in this repository",
@@ -1040,7 +1012,7 @@ pub async fn run_hook(
     };
     // The retire's proofs have run: the fleet's own lock is no refusal (#1544).
     let _lock = crate::treelock::lift(Path::new(wt));
-    let fd = held.0.as_raw_fd();
+    let fd = held.as_raw_fd();
     cmd.current_dir(checkout).env(LOCK_FD_ENV, fd.to_string());
     // SAFETY: only fcntl runs between fork and exec, which is async-signal-safe.
     unsafe {
@@ -9973,7 +9945,7 @@ profile = "p"
             Outcome::Retired
         );
         let common = f.co.join(".git");
-        lock_file(&common.join(REPO_LOCK), Duration::ZERO, "test")
+        crate::lock::lock_file(&common.join(REPO_LOCK), Duration::ZERO, "test")
             .await
             .expect("the repository lock is still held");
     }

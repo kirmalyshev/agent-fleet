@@ -293,7 +293,7 @@ async fn fetch_main(clone: &Path) -> Result<()> {
 /// One update at a time per clone: the lock lives in the clone's git dir, so two hosts of one
 /// machine never race on `git pull` or both build. An update waits for it (`wait`), the timer's
 /// fetch does not. The file is only held, never read: dropping it releases the lock.
-struct Lock(#[allow(dead_code)] crate::client::Held);
+struct Lock(#[allow(dead_code)] crate::lock::Held);
 
 /// Takes the lock at once or fails.
 async fn lock(clone: &Path) -> Result<Lock> {
@@ -302,27 +302,11 @@ async fn lock(clone: &Path) -> Result<Lock> {
 
 /// Takes the lock, waiting up to `wait` for another update in the clone to end.
 async fn lock_for(clone: &Path, wait: Duration) -> Result<Lock> {
-    use rustix::fs::{FlockOperation, flock};
     let dir = git_in(clone, &["rev-parse", "--absolute-git-dir"], GIT).await?;
     let path = PathBuf::from(dir).join("agent-fleet-update.lock");
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        match flock(&f, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(Lock(crate::client::Held(f))),
-            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("another update is running in {}", clone.display());
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Err(e) => bail!("lock {}: {e}", path.display()),
-        }
+    match crate::lock::lock_within(&path, wait, crate::lock::POLL).await? {
+        Some(held) => Ok(Lock(held)),
+        None => bail!("another update is running in {}", clone.display()),
     }
 }
 
@@ -2275,7 +2259,7 @@ chmod +x "$root/bin/agent-fleet"
         let io = HostIo(host.clone());
         // A gate run by hand: it holds its checkout's lock and nothing else.
         let lock = clone.join(".git/agent-fleet-merge.lock");
-        let first = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+        let first = crate::lock::lock_file(&lock, Duration::ZERO, "test")
             .await
             .unwrap();
         let fake = Fake::default();
@@ -2297,7 +2281,7 @@ chmod +x "$root/bin/agent-fleet"
         let taken = |lock: &Path| {
             let lock = lock.to_path_buf();
             async move {
-                crate::retire::lock_file(&lock, Duration::ZERO, "test")
+                crate::lock::lock_file(&lock, Duration::ZERO, "test")
                     .await
                     .is_err()
             }

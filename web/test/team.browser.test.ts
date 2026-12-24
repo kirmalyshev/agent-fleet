@@ -94,3 +94,17 @@ for (const width of [1440, 390]) {
         await agent.waitFor();
       }));
 }
+
+for (const width of [1440, 390])
+  test(`the Tasks tab shows and filters by the lead; the agent’s name still finds the task (${width})`, () =>
+    kanban.open('#tab=tasks&token=good', {viewport: {width, height: 900}}, async tab => {
+      const row = tab.getByRole('row', {name: /acme\/shop#7/});
+      await row.getByText('checkout-lead').waitFor();
+      const agent = row.getByText('agent pay-button');
+      assert.equal(await agent.isVisible(), false);
+      await tab.getByRole('textbox', {name: 'Filter'}).fill('pay-button');
+      await agent.waitFor();
+      await tab.getByRole('combobox', {name: 'Owner'}).click();
+      await tab.getByRole('option', {name: 'checkout-lead'}).waitFor();
+      assert.equal(await tab.getByRole('option', {name: 'pay-button'}).count(), 0);
+    }));

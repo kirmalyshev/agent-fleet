@@ -565,7 +565,8 @@ machine that is to run one:
 4. Add the `cursor` profile to `fleet.toml` if `init` did not (see `docs/fleet.example.toml`).
 
 Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. The
-fleet cannot drive Grok Build yet: where `cursor-agent --version` answers `grok …`, a `cursor`
+fleet does not start Grok Build yet (`kind = "grok"` is refused until its guard is proven on a
+live run): where `cursor-agent --version` answers `grok …`, a `cursor`
 spawn and `coordinator cursor` refuse, and `init` writes no `cursor` profile.
 
 Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for
@@ -694,10 +695,10 @@ repository (`[watch_prs]`, above), and the shell probes configured in `[coordina
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
 one line and no model turn. An agent that ended its turn waiting on CI gets one `CHECKS` tell
 when its PR's checks at that head end, green or red, unless it already sent READY there.
-A repository with a `[merge] gate` whose default branch is red (a workflow that also runs on PRs failed its newest
-push run; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
+A repository with a `[merge] gate` whose default branch is red (a job of a workflow that also runs on PRs failed in a
+push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
-whose body has `Fixes-main: <failed sha>` until a run there is green.
+whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -964,6 +965,11 @@ the label, the recommended one highlighted), and any pictures the asker attached
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker.
+Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
+--why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
+without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
+and a host's own escalation has none. It changes nothing in who decides what. When the answer came
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
@@ -1427,6 +1433,12 @@ An implementer's question goes to its lead (`agent-fleet tell <lead> QUESTION <r
 which answers it or asks the operator in its own name; only the leads and the coordinator ask the
 operator. The example brief and the coordinator's rules say so. `agent-fleet ask` and an `ASK` or
 `BLOCKED` tell still put an implementer's question before the operator (#1750).
+
+`agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
+the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and
+asker, and the `ASK` and `QUESTION` tells between agents (their reply is paired by `ref`, a
+guess). `--guesses <file>` counts judgements of old questions beside the ticks, never as ticks;
+the command judges nothing itself (#1741).
 
 ### Standing leads
 

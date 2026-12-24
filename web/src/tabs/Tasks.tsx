@@ -16,6 +16,7 @@ import {Page} from '../Page.tsx';
 import {gateRows, taskChoices, taskRows, type GateRow, type TaskRow} from '../tables.ts';
 import {FACETS, NO_OWNER, NO_VIEW, readView, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
 import {useGrowing} from '../useGrowing.ts';
+import {Members} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 
 type Row = TaskRow & Record<string, unknown>;
@@ -39,7 +40,12 @@ const COLUMNS: TableColumn<Row>[] = [
   {key: 'id', header: 'Task', sortable: true, width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
   {key: 'title', header: 'Title', sortable: true, width: proportional(3, {minWidth: 360}), renderCell: titleOf},
   {key: 'state', header: 'State', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
-  {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <Cell isCode>{shortId(t.owner) || '–'}</Cell>},
+  {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => (
+    <VStack gap={0.5}>
+      <Cell isCode>{shortId(t.head) || '–'}</Cell>
+      <Members id={t.id} names={t.owner && t.owner !== t.head ? [shortId(t.owner)] : []} />
+    </VStack>
+  )},
   {
     key: 'blockers',
     header: 'Blockers',

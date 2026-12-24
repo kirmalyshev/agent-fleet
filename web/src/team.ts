@@ -6,13 +6,20 @@ export type TeamRow = AgentRow & {team?: Team; children?: AgentRow[]};
 type Asks = Record<string, {by: string}>;
 
 const short = (id: string) => id.slice(id.lastIndexOf('/') + 1);
+type Seats = {under?: Record<string, string>; state: {agents: Record<string, unknown>; roles?: Record<string, {lead?: string | null}>}};
+
 /**
- * Whom a card names for `who`: the seat it stands under, and `member`, who is then in the details.
- * An agent that is gone has no seat in `under`: the lead its task or its role names stands for it.
+ * The seat `who` stands under, or `who`. An agent that is gone has none in `under`: the lead its
+ * task or its role names stands for it.
  */
-export function named({under = {}, state}: {under?: Record<string, string>; state: {agents: Record<string, unknown>; roles?: Record<string, {lead?: string | null}>}}, who: string, taskLead?: string | null) {
+export function seatOf({under = {}, state}: Seats, who: string, taskLead?: string | null): string {
   const lead = state.agents[who] ? under[who] : (taskLead ?? state.roles?.[who]?.lead);
-  const head = lead ? (under[lead] ?? lead) : who;
+  return lead ? (under[lead] ?? lead) : who;
+}
+
+/** Whom a card names for `who`, and `member`, who is then in the details. */
+export function named(board: Seats, who: string, taskLead?: string | null) {
+  const head = seatOf(board, who, taskLead);
   return head === who ? {head: short(who), member: undefined} : {head: short(head), member: short(who)};
 }
 

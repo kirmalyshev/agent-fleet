@@ -527,20 +527,8 @@ pub fn read_completed(path: &Path) -> Result<Option<chrono::DateTime<chrono::Utc
 
 /// One tick at a time per machine config. Probes and GitHub calls have timeouts, but several of
 /// them can still outlive a short scheduler interval; overlap must never write two wakes.
-pub fn try_lock(dir: &Path) -> Result<Option<crate::client::Held>> {
-    use rustix::fs::{FlockOperation, flock};
-    let path = dir.join("coordinator-tick.lock");
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    match flock(&f, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(crate::client::Held(f))),
-        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(None),
-        Err(e) => anyhow::bail!("lock {}: {e}", path.display()),
-    }
+pub fn try_lock(dir: &Path) -> Result<Option<crate::lock::Held>> {
+    crate::lock::try_lock(&dir.join("coordinator-tick.lock"))
 }
 
 const OPEN_PRS_LIMIT_ARG: &str = "200";

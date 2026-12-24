@@ -1219,15 +1219,6 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         })
 }
 
-/// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
-/// recipient) is answered once the lead told it something since; that is no hold, so the lead is
-/// not rung HELD with the question it already answered.
-pub(crate) fn answered(s: &State, id: &str, b: &crate::state::Blocker) -> bool {
-    b.by == id
-        && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
-        && s.told.get(id).is_some_and(|t| *t > b.since)
-}
-
 /// The intentional hold on an agent's open task: an open blocker, else an unfinished dep.
 /// `None` when no open task of its is held.
 pub fn held(s: &State, id: &str) -> Option<String> {
@@ -1236,7 +1227,7 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             continue;
         }
         for b in s.blockers.values() {
-            if b.task.as_deref() == Some(tid) && !answered(s, id, b) {
+            if b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b) {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
@@ -1258,20 +1249,9 @@ pub fn held(s: &State, id: &str) -> Option<String> {
     declared_wait(s, id)
 }
 
-/// How long after a declared wait the agent may still be seen working before the wait counts as
-/// over: the turn that raised it is still ending.
-const WAIT_GRACE: Duration = Duration::minutes(2);
-
-/// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the agent
-/// itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
+/// An agent's own `agent-fleet wait` ([`State::wait_of`]), as `held` says it.
 pub fn declared_wait(s: &State, id: &str) -> Option<String> {
-    let worked = s.agents.get(id).and_then(|a| a.worked);
-    let b = s
-        .blockers
-        .values()
-        .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
-        .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
-        .max_by_key(|b| b.since)?;
+    let b = s.wait_of(id)?;
     Some(match &b.unblocks_when {
         Some(w) => format!("held: {} · until {w}", b.what),
         None => format!("held: {}", b.what),
