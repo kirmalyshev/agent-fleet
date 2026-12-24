@@ -6,13 +6,13 @@ the others ask it and do not write it again. The file list is the
 
 | Context | Owns | Ask |
 |---|---|---|
-| Agents | who is up, in which life, under which name and lead | `State::life`, `State::current`, `State::chain` |
+| Agents | who is up, in which life, under which name and lead; whom the board names by themselves | `State::life`, `State::current`, `State::chain`; `State::board_seats`, `State::folded_under` |
 | Worktrees | who owns a tree, when it may go (only on positive proof) | `tree::owners`, `tree::tree_of`, `tree::may_retire`; for one tree on this machine `worktree::tree_at` |
 | Review and merge | a PR's READY, review, verdict and merge | `pr_lifecycle::next`, `State::open_pr`; who wrote it `pr_lifecycle::author`; its worker's repository and profile `review::worker_repo`, `worker_profile` |
 | Tasks and asks | work and its owner, questions | `state/tasks.rs`, `state/asks.rs` |
 | Spawns and handoffs | a request and its one answer, the trees it names | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next` |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
-| Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` |
+| Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` in the fold, `tokens.rs` on the host |
 | Processes | what may be stopped | `proof.rs` |
 | Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only the words of a repository's own `retire` script are classed by their text (`Keep::hook_said`) | `sweep::Keep`, `sweep::select_told` |
 

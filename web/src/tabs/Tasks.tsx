@@ -1,17 +1,20 @@
-import {useMemo} from 'react';
+import {useEffect, useMemo, useRef} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
+import {MultiSelector} from '@astryxdesign/core/MultiSelector';
+import {proportional, Table, useTableSortable, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
+import {readAddress} from '../address.ts';
 import {age, taskState, TERMINAL} from '../board.ts';
 import {Cell, State, Tag} from '../Cells.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
 import {webUrl} from '../inbox.ts';
 import {Page} from '../Page.tsx';
-import {gateRows, taskRows, type GateRow, type TaskRow} from '../tables.ts';
+import {gateRows, taskChoices, taskRows, type GateRow, type TaskRow} from '../tables.ts';
+import {FACETS, NO_OWNER, NO_VIEW, readView, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
 import {useGrowing} from '../useGrowing.ts';
 import type {TabProps} from './tab.ts';
 
@@ -33,25 +36,28 @@ const titleOf = (t: Row) =>
   );
 
 const COLUMNS: TableColumn<Row>[] = [
-  {key: 'id', header: 'Task', width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
-  {key: 'state', header: 'State', width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
-  {key: 'owner', header: 'Owner', width: proportional(1, {minWidth: 120}), renderCell: t => <Cell isCode>{shortId(t.owner) || '–'}</Cell>},
+  {key: 'id', header: 'Task', sortable: true, width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
+  {key: 'title', header: 'Title', sortable: true, width: proportional(3, {minWidth: 360}), renderCell: titleOf},
+  {key: 'state', header: 'State', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
+  {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <Cell isCode>{shortId(t.owner) || '–'}</Cell>},
   {
     key: 'blockers',
     header: 'Blockers',
+    sortable: true,
     align: 'end',
     width: proportional(1, {minWidth: 120}),
     renderCell: t => (t.blockers.length ? <Tag label={String(t.blockers.length)} detail={t.blockers.join('\n')} color="yellow" /> : '0'),
   },
-  {key: 'since', header: 'For', align: 'end', width: proportional(1, {minWidth: 120}), renderCell: t => age(Date.now() - Date.parse(t.since))},
-  {key: 'title', header: 'Title', width: proportional(3, {minWidth: 360}), renderCell: titleOf},
+  {key: 'since', header: 'For', sortable: true, align: 'end', width: proportional(1, {minWidth: 120}), renderCell: t => age(Date.now() - Date.parse(t.since))},
 ];
 
-/** A phone shows the first columns only: the title leads there, with the task's code under it. */
+/** A phone has no Title column: the title leads in the first one, with the task's code under it. */
 const PHONE_COLUMNS: TableColumn<Row>[] = [
   {
     key: 'id',
     header: 'Task',
+    // What leads there is the title, so that is what its header sorts by.
+    sortable: {sortKey: 'title'},
     // No wider: the state beside it must be in view too.
     width: proportional(2, {minWidth: 240}),
     renderCell: t => (
@@ -63,6 +69,62 @@ const PHONE_COLUMNS: TableColumn<Row>[] = [
   },
   ...COLUMNS.filter(c => c.key !== 'id' && c.key !== 'title'),
 ];
+
+/** Puts a view in the address, in place of the one there: a filter is not a step for Back. */
+function show(view: TaskView) {
+  const oldURL = location.href;
+  history.replaceState(null, '', `${location.pathname}${location.search}#${viewAddress(view)}`);
+  dispatchEvent(new HashChangeEvent('hashchange', {oldURL, newURL: location.href}));
+}
+
+/**
+ * The text filter is one for every tab; here the address holds it too. A new address with one sets
+ * the field, and anything else puts the field's into the address.
+ */
+function useFilterInAddress(card: string | null, filter: string, onFilter: (filter: string) => void) {
+  const taken = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    // From the address bar: a draw's `card` can be a keystroke behind what `show` last wrote there.
+    const query = () => readAddress(location.hash, null).card;
+    // Already gone elsewhere, this tab still drawn: the command menu sets the filter and goes at once.
+    if (readAddress(location.hash, null).tab !== 'tasks') return;
+    const view = readView(query());
+    const isNew = taken.current !== query();
+    if (view.q !== filter) {
+      if (isNew && view.q) onFilter(view.q);
+      else show({...view, q: filter});
+    }
+    taken.current = query();
+  }, [card, filter, onFilter]);
+}
+
+const FACET_LABELS: Record<Facet, string> = {state: 'State', owner: 'Owner', project: 'Project'};
+const choiceLabel = (facet: Facet, value: string) => (facet !== 'owner' ? value : value === NO_OWNER ? 'No owner' : shortId(value));
+
+function Facets({view, choices}: {view: TaskView; choices: Record<Facet, string[]>}) {
+  const {isMobile} = useAppShellMobile();
+  return FACETS.map(facet => {
+    // Two owners of one short name are told apart by their whole ids.
+    const names = choices[facet].map(value => choiceLabel(facet, value));
+    const options = choices[facet].map((value, i) => ({value, label: names.indexOf(names[i]) === names.lastIndexOf(names[i]) ? names[i] : value}));
+    const label = FACET_LABELS[facet];
+    return (
+      <MultiSelector
+        key={facet}
+        label={label}
+        isLabelHidden
+        placeholder={label}
+        width={isMobile ? 170 : 180}
+        hasClear
+        hasSearch={options.length > 15}
+        options={options}
+        value={view[facet]}
+        formatValue={items => `${label}: ${items.length === 1 ? items[0].label : items.length}`}
+        onChange={values => show({...view, [facet]: values})}
+      />
+    );
+  });
+}
 
 const LANES: Record<string, 'green' | 'red'> = {green: 'green', red: 'red'};
 
@@ -95,10 +157,24 @@ const GATE_COLUMNS: TableColumn<Run>[] = [
   {key: 'since', header: 'Age', align: 'end', width: proportional(1, {minWidth: 70}), renderCell: g => age(Date.now() - Date.parse(g.since))},
 ];
 
-export function Tasks({title, board, filter, onFilter, all}: TabProps) {
+export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
   const {isMobile} = useAppShellMobile();
+  const view = useMemo(() => readView(card), [card]);
+  useFilterInAddress(card, filter, onFilter);
   // The same rows across the draws of a growing table, so only the new ones are built.
-  const {rows, matched} = useMemo(() => taskRows(board, filter, all.isShown, Date.now()), [board, filter, all.isShown]);
+  const {rows, matched, unfiltered} = useMemo(() => taskRows(board, filter, all.isShown, Date.now(), view), [board, filter, all.isShown, view]);
+  const choices = useMemo(() => taskChoices(board, view), [board, view]);
+  const sortable = useTableSortable<Row, SortKey>({
+    sort: view.sort ? [{sortKey: view.sort.key, direction: view.sort.isDescending ? 'descending' : 'ascending'}] : [],
+    onSortChange: ([next]) => show({...view, sort: next ? {key: next.sortKey, isDescending: next.direction === 'descending'} : null}),
+    // A second press turns the order round; Clear goes back to the tab's own.
+    allowUnsortedState: false,
+  });
+  const isFiltered = !!filter.trim() || FACETS.some(facet => view[facet].length);
+  const clear = () => {
+    onFilter('');
+    show(NO_VIEW);
+  };
   const count = useGrowing(rows.length);
   const drawn = useMemo(() => rows.slice(0, count) as Row[], [rows, count]);
   const gates = gateRows(board, filter) as Run[];
@@ -113,17 +189,26 @@ export function Tasks({title, board, filter, onFilter, all}: TabProps) {
           <Table density="compact" idKey="id" data={gates} columns={GATE_COLUMNS} verticalAlign="top" />
         </VStack>
       )}
+      {total > 0 && (
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Facets view={view} choices={choices} />
+          <Text type="supporting" color="secondary" hasTabularNumbers role="status">
+            {isFiltered ? `${rows.length} of ${unfiltered} shown` : `${rows.length} shown`}
+          </Text>
+          {(isFiltered || view.sort) && <Button size="sm" variant="ghost" label="Clear" tooltip="Clear the filters and the order" onClick={clear} />}
+        </HStack>
+      )}
       {rows.length > 0 ? (
         <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
-          <Table density="compact" hasHover idKey="id" data={drawn} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+          <Table density="compact" hasHover idKey="id" plugins={{sortable}} data={drawn} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
         </VStack>
       ) : total === 0 ? (
         <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />
       ) : (
         <EmptyState
           headingLevel={2}
-          title={filter.trim() ? 'Nothing open or recent matches' : 'Nothing open or ended in the last 7 days'}
+          title={isFiltered ? 'Nothing open or recent matches' : 'Nothing open or ended in the last 7 days'}
           description="Older tasks sit behind the show-all button below."
         />
       )}

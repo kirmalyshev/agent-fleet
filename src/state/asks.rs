@@ -597,7 +597,7 @@ impl State {
             let (repo, n) = r.split_once('#')?;
             Some((repo, n.parse::<u64>().ok()?))
         });
-        let task = work.and_then(|(repo, n)| self.tasks.get(&crate::spawn::task_id(repo, n)));
+        let task = work.and_then(|(repo, n)| self.tasks.get(&crate::state::task_id(repo, n)));
         let named = ask
             .lead
             .clone()
@@ -676,7 +676,7 @@ impl State {
     /// The [`State::task_lead`] of the task `reference` names.
     fn reference_lead(&self, reference: Option<&str>) -> Option<String> {
         let (repo, n) = reference?.split_once('#')?;
-        let id = crate::spawn::task_id(repo, n.parse().ok()?);
+        let id = crate::state::task_id(repo, n.parse().ok()?);
         self.task_lead(self.tasks.get(&id)?)
     }
 
@@ -1050,7 +1050,7 @@ mod tests {
             crate::state::task_for_test("r", "Fix the login", TaskState::Working, None, t0);
         work.lead = Some("agent:h/s/lead-1".into());
         work.url = Some("https://github.com/o/r/issues/7".into());
-        s.tasks.insert(crate::spawn::task_id("o/r", 7), work);
+        s.tasks.insert(crate::state::task_id("o/r", 7), work);
         let raise = |s: &mut State, r: AskRaised| {
             let e = agent_ev(Known::AskRaised(r));
             let id = e.id.clone();

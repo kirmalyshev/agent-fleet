@@ -162,7 +162,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (reviewers' scratch cargo targets keep their free-space gate; Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`, which refuses a second ask within 5 min of the last one that reaches the same host, and, in a herdr pane whose agent cannot be named, refuses rather than write as the host; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, and only if the request asked that host (or every host), first answer per host | re = the request | host |
 | | `sweep.kept` | host, path, reason (a short code), bytes?, regenerable? (of `bytes`, what is ignored or regenerable) — one per clone or tree a disk sweep kept; folded only from the host actor it names, into `State.sweep_kept` (newest 500, omitted from a snapshot when empty). Written by the host after each due sweep, one per kept item (at most 200 a sweep, none again for the same path and reason within 24 h), with the sweep's own byte count and a reason code from the keep text; `regenerable` is not written yet (the sweep does not measure it) | | host |
-| | `tokens.used` | host, agent, day (of the answers, UTC), models (model, effort?, input?, cache_write?, cache_read?, output?; an absent count is unknown, an absent effort is one the program does not say), gaps? (`program`, `unread`: why the counts are partial); envelope `task` when the work was a task's. The total so far for that agent, on that task or on none, on that day from that host, so a report sent again adds nothing. Folded only from the host actor it names, into `State.tokens` (omitted from a snapshot when empty), one entry per day, agent, task and host: the larger of each count per model and effort is kept, the gaps are the newest report's, and the newest 90 days that hold something stay. A sum of a task or a team is added up by its reader. Nothing writes it yet | | host |
+| | `tokens.used` | host, agent, day (of the answers, UTC), models (model, effort?, input?, cache_write?, cache_read?, output?; an absent count is unknown, an absent effort is one the program does not say), gaps? (`program`, `unread`: why the counts are partial); envelope `task` when the work was a task's. The total so far for that agent, on that task or on none, on that day from that host, so a report sent again adds nothing. Folded only from the host actor it names, into `State.tokens` (omitted from a snapshot when empty), one entry per day, agent, task and host: the larger of each count per model and effort is kept, the gaps are the newest report's, and the newest 90 days that hold something stay. A sum of a task or a team is added up by its reader. Written by each host (not a scratch one) from its claude transcripts, kept in `tokens.db` in its data dir: one answer counts once by its id, whatever lines or files repeat it, and is its session's agent's (else, for a session the log never named, the agent last spawned into the tree of its folder) and goes to the latest assigned of the tasks that agent held at the answer's time, else the last it had held, else none. A total is sent when it changed: at once when its agent is down or on another task, else hourly, at most 20 a minute; nothing until every transcript of the last 90 days has been read once, 32 MiB a minute. A claude folder is counted before a retire or the disk sweep removes it | | host |
 | rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor and only while `agent` holds the root-coordinator role, into `State.rotations` | | host |
 | | `rotate.started` | agent, session, attempt — `agent` began rotation `attempt` of `session`; attempts increase monotonically, and a start of an older attempt or another session folds nothing. The fold takes it only while `agent` holds the root-coordinator role | | agent |
 | | `rotate.failed` | agent, reason, session?, attempt?, at_shell? — rotation `attempt` of `session` failed; the rotating coordinator writes its own, and its host may write the one failure the session cannot (the detached finish process is gone). The fold takes it only while `agent` holds the root-coordinator role, or when that attempt's accepted start already proves it was the coordinator's. A legacy report without `session` or `attempt` is kept in the log but folds nothing. A session- and attempt-tagged report of any newer attempt folds even when its `rotate.started` was lost. The failure stands in `State.rotations` (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent, host |
@@ -1480,7 +1480,7 @@ how many worktrees may hold any of a set of resources at once.
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 2 hours, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 75 min after it was asked (the wait for another update's lock, 35 min, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
-| `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
+| `build` | each host that sent `host.health` in the last 10 min whose `behind_since` is 15 min old or more (it left a commit binary-affecting `origin/main` commits have passed; its self-update did not take), with how long, and the other hosts' commits when they differ. A host that reports no commit is one too when the others report one. That hosts differ is no finding by itself: a macOS host follows only published commits, and reports `behind_since` only once there is a newer published one to take, or after 2 hours with none. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
@@ -2513,13 +2513,13 @@ blocks the tool call when it is there.
 
 Agents are pane processes: the fleet knows an agent only because herdr hosts it. Two guards
 enforce it. `agent-fleet hook bash` (the Claude Code / Devin CLI `PreToolUse` hook) refuses a
-shell command that starts `claude`, `devin`, `codex`, `agy`, `omp` or
-`cursor-agent` for a session — behind `sudo`, `nohup`,
+shell command that starts `claude`, `devin`, `codex`, `agy`, `omp`,
+`cursor-agent` or `grok` for a session — behind `sudo`, `nohup`,
 `xargs`, `timeout`, `sh -c`, `eval`, `env` or `&` — and points at `agent-fleet spawn` and `herdr
 agent start`; the read-only and admin forms (`--version`, `--help`, `auth status`, `doctor`,
 `models`, `mcp list`/`mcp get`, `update --check`; also `cursor-agent status`, `whoami`, `about`
-and `--list-models`) pass, and so do one-shot runs that answer and
-exit (`claude -p`, `codex exec`, `agy -p`, `cursor-agent -p`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
+and `--list-models`, and `grok whoami`, `usage`, `inspect` and `about`) pass, and so do one-shot runs that answer and
+exit (`claude -p`, `codex exec`, `agy -p`, `cursor-agent -p`, `grok -p`/`--single`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
 the caller's pane tree, so the host counts them as managed. And the host's process scan reports every
 agent-program process it finds outside all of herdr's pane trees as `agent.unmanaged` (a process
 is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, or on a tmux host the fleet's own tmux server (`agent-fleet-<instance>`, never a person's own tmux), the host's own process tree is excluded, and so is
@@ -2538,6 +2538,15 @@ Cursor's CLI (`cursor-agent`) runs on its own bundled node, so `ps` calls it `Ma
 Cursor's `index.js` (under `cursor-agent/versions/`, or started as `cursor-agent`), never by that
 name alone: a plain node process and the Cursor desktop app are not agents. Its `worker-server`
 child is no agent either; it is stopped like any other leftover.
+
+Grok Build is an agent too: the process is called by the link that started it. `grok` counts by
+name; `agent-host` (its own file, `agent-host-<version>-<os>`) counts as `grok`, and so does a
+process called `agent` whose file is that one. Its `agent-host` and `leader` daemons count with it,
+so `agent-fleet kill` refuses them; `grok leader kill` stops the leaders.
+
+Grok also installs itself as `cursor-agent`, so that name is no proof of Cursor's CLI. A `cursor`
+spawn and `coordinator cursor` run `cursor-agent --version` and refuse when the answer starts with
+`grok `, before any tree is made; `init` then writes no `cursor` profile.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
@@ -3532,7 +3541,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
    is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
    `cargo build`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, skipping the tests named in
-   `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; the
+   `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; a failed cargo step also prints the failed tests and the start
+   of their messages, and the path of its whole output, `merge-gate.logs/<pr>.log` beside the checkout (#1760). The
    required CI checks still apply after it (it adds to them; a repository with none merges on the gate alone).
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
    `merge.result` (75 min); that host runs every step below itself, each request in its own
@@ -3684,7 +3694,12 @@ first again 30 min later.
 has not answered it yet — or however old, when its `target` is the commit the binary already
 runs — in the clone its binary was built from: refuses a clone not on `main`
 or with uncommitted changes to tracked files, fetches `origin/main` and merges it with
-`git merge --ff-only`. When the pulled head is the commit it already runs — or the request's
+`git merge --ff-only`. A macOS host moves no further than a **published** commit (#1751): when
+the commits after its own change what the binary is built from, it merges and builds the newest
+first-parent commit of `origin/main` that has a `build-<commit>` tag on the remote, the tag of the
+release CI publishes once every check is green, the macOS one too. With no such commit after its
+own it answers `failed` and says so, and it refuses a clone already moved past that commit. Linux
+hosts take the head of `origin/main`. When the pulled head is the commit it already runs — or the request's
 `target` is — it answers `current` with that commit and does nothing else. Otherwise it compares the
 commit its binary reports with that head. When every changed path is outside `src/`, is not a
 root `Cargo.*` file and is not `rust-toolchain.toml` or `build.rs`, the update ends there: the clone has fast-forwarded, but the
@@ -3973,7 +3988,11 @@ reference stays, so a tell that quotes it, from any agent, is swapped again for 
 - A claude agent the fleet starts lean (spawned, or the coordinator) gets a `Read` allow rule
   for `received/`, so a file there raises no permission dialog in any permission mode. An agent
   started by hand reads it under its own settings; in `default` mode claude asks first.
-- A terminal's file (`/board/pane`) is the hub's own copy: the view reaches only its machine.
+- A terminal's file (`/board/pane`, `{"type":"file","file":"<ulid>.<ext>"}`) is the hub's own copy:
+  the view reaches only its machine. Its path is pasted as a coding program takes a dropped file,
+  with a space after it and no Enter.
+- The board writes nothing into the text for a file: it sends the references after it, each on its
+  own line, and a message may be references alone.
 - Files go 7 days after upload, by the time in their names: the hub and every host remove, at
   start and hourly, the regular files in `files/` and `received/` named `<ulid>.<ext>` (or a
   `.<pid>.<n>.part` of one), and nothing else.

@@ -1784,7 +1784,7 @@ pub async fn serve(
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
     }
     // Taken before the log loads, which can take a while: a replacement meanwhile is noticed.
-    let exe = crate::update::this_exe();
+    let exe = crate::cmdline::this_exe();
     let started_as = exe.as_ref().ok().and_then(|e| file_id(e));
     // Bound before the log loads (#789): a client meanwhile waits in the accept queue instead of
     // being refused. A restarted hub takes the sockets its predecessor handed over.
@@ -2375,8 +2375,8 @@ fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject>
         .map_err(|e| Reject::Internal(e.to_string()))
 }
 
-/// `/board` without its pictures and its `now`. `findings`, `worktree_of` and the Inbox are computed from
-/// the full state; `state` itself is only what the browser's views read.
+/// `/board` without its pictures and its `now`. `findings`, `worktree_of`, `under` and the Inbox are
+/// computed from the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
     all_tasks: bool,
@@ -2399,6 +2399,7 @@ fn board_json(
         &crate::doctor::findings(s, now),
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
+    put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(
@@ -4600,7 +4601,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                assert!(body.len() < 560_000, "{} bytes on the wire", body.len());
+                // 560 000 until the Tasks tab got the library's multi-select filters (#1749). The next
+                // time this is reached, load the terminal code separately instead of raising it.
+                assert!(body.len() < 600_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),

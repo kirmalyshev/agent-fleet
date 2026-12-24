@@ -411,6 +411,10 @@ pub enum EarlyQueueKind {
 /// reducer has no clock).
 pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
+/// Past `SPAWN_KEPT`, how much older a marker must be before the state's silence about its agent
+/// means anything.
+pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
+
 /// How long an open PR's last `pr.state` stands unrefreshed (#855).
 pub const PR_OPEN_KEPT: chrono::Duration = chrono::Duration::days(30);
 

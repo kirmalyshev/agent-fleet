@@ -53,6 +53,15 @@ pub struct Proc {
     pub service: Option<String>,
 }
 
+/// ponytail: "mcp" in a non-flag argv word marks an MCP server started through a shell
+/// (`npx -y some-mcp`, `docker run … github-mcp-server`); a task naming mcp counts too.
+pub(crate) fn is_mcp(p: &Proc) -> bool {
+    p.args.as_deref().is_some_and(|a| {
+        a.split_whitespace()
+            .any(|w| !w.starts_with('-') && w.to_lowercase().contains("mcp"))
+    })
+}
+
 /// Every process on this machine at one moment. Empty outside Linux and macOS.
 #[derive(Debug, Default)]
 pub struct Procs(pub HashMap<u32, Proc>);
@@ -109,7 +118,7 @@ impl Procs {
                 })
                 .filter(|s| !s.is_empty());
             let mut name = name.trim().to_string();
-            crate::kill::name_cursor(&mut name, || {
+            crate::kill::name_program(pid, &mut name, || {
                 args.as_deref().unwrap_or("").split(' ').collect()
             });
             let started =
@@ -354,7 +363,7 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
                 .next()?
                 .trim_start_matches('-')
                 .to_string();
-            crate::kill::name_cursor(&mut name, || f[11..].to_vec());
+            crate::kill::name_program(pid, &mut name, || f[11..].to_vec());
             let args = f.get(11..).map(|a| a.join(" ")).filter(|a| !a.is_empty());
             Some((
                 pid,

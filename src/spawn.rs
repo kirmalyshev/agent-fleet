@@ -112,12 +112,6 @@ pub fn render(template: &str, vals: &BTreeMap<String, String>) -> Result<String>
 }
 
 use crate::state::task_project;
-/// `task:<repo name>/<issue>`: the one id an issue has, whether a spawn assigns it or the agent
-/// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
-pub fn task_id(repo: &str, issue: u64) -> String {
-    format!("task:{}/{issue}", task_project(repo))
-}
-
 /// `task:<repo name>/<name>`: the task of a `--title` spawn, which has no issue.
 pub fn title_task_id(repo: &str, name: &str) -> String {
     format!("task:{}/{name}", task_project(repo))
@@ -134,7 +128,7 @@ pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
 /// with no issue has none; the replaced agent's task stays where it is.
 pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
     match (r.issue, &r.replaces) {
-        (Some(i), _) => Some(task_id(&r.repo, i)),
+        (Some(i), _) => Some(crate::state::task_id(&r.repo, i)),
         (None, None) => Some(title_task_id(&r.repo, &r.name)),
         (None, Some(_)) => None,
     }
@@ -910,6 +904,19 @@ async fn run_spawn(
             .with_context(|| format!("profile {:?}", r.profile))?;
     }
     check_mcp_kind(&r.profile, &prof.kind, &r.mcp)?;
+    if prof.kind == "cursor" {
+        // A test's spawn asks its own stand-in, never the machine's program.
+        let path = if cfg!(test) {
+            crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+        } else {
+            std::env::var_os("PATH")
+        };
+        if let Some(path) = path
+            && let Some(why) = crate::setup::cursor_is_grok(&path).await
+        {
+            bail!("profile {:?}: {why}", r.profile);
+        }
+    }
     if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
     }
@@ -2758,11 +2765,11 @@ pub fn background_shells(procs: &crate::scan::Procs, shell: u32) -> Vec<String> 
             continue;
         }
         let Some(p) = procs.0.get(&pid) else { continue };
-        if crate::watch::is_mcp(p) {
+        if crate::scan::is_mcp(p) {
             continue;
         }
         if p.ppid != shell && SHELLS.contains(&p.name.rsplit('/').next().unwrap_or(&p.name)) {
-            let args = p.args.as_deref().map(crate::watch::short_cmd);
+            let args = p.args.as_deref().map(crate::cmdline::short_cmd);
             let line = format!("{}({pid}) {}", p.name, args.unwrap_or_default());
             out.push((pid, line.trim_end().to_string()));
             continue;
@@ -6329,6 +6336,23 @@ profile = "devin"
 \x20                                              v2026.10.01-e373342\n\
 \x20                                              Press any key to log in...\n\
 \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+
+    #[tokio::test]
+    async fn a_cursor_profile_that_would_start_grok_is_refused_before_a_tree() {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("cursor-agent");
+        crate::write_script(&program, "#!/bin/sh\necho 'grok 2.0.25 (d45bc0d81417)'\n");
+        let (calls, r) = program_spawn("cursor", &[]).await;
+        std::fs::remove_file(&program).unwrap();
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok);
+        assert!(e.contains("is Grok Build"), "{e}");
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_signed_out_cursor_fails_the_spawn_without_a_key() {
@@ -10312,7 +10336,7 @@ profile = "devin"
 
     #[test]
     fn an_issue_has_one_task_id() {
-        assert_eq!(task_id("owner/repo", 7), "task:repo/7");
+        assert_eq!(crate::state::task_id("owner/repo", 7), "task:repo/7");
         assert_eq!(task_project("owner/repo"), "repo");
     }
 
@@ -10879,7 +10903,7 @@ profile = "devin"
         assert!(
             export.contains(&format!(
                 "CLAUDE_CONFIG_DIR={}",
-                crate::rotate::sh_quote(&home.join("claude-work").to_string_lossy())
+                crate::cmdline::sh_quote(&home.join("claude-work").to_string_lossy())
             )),
             "{export}"
         );
