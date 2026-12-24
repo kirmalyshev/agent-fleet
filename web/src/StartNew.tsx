@@ -5,7 +5,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {Dialog} from '@astryxdesign/core/Dialog';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {useToast} from '@astryxdesign/core/Toast';
 import {Plus, X} from 'lucide-react';
@@ -77,15 +77,26 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
       position={isMobile ? {top: (seen?.top ?? 0) + 8, start: 16} : {top: '18vh', start: 'max(16px, calc(50vw - 360px))'}}
       maxHeight={seen ? seen.height - 16 : undefined}
       style={PANEL}>
-      {/* On a phone the title and the footer stay, and what is between them scrolls. */}
+      {/* On a phone the title row and the footer stay, and what is between them scrolls. */}
       <VStack gap={0} style={isMobile ? {minHeight: 0} : undefined}>
-        <HStack hAlign="between" vAlign="center" style={{padding: '12px 12px 0 20px', flexShrink: 0}}>
-          <Text type="supporting" color="secondary">
-            {ASKS}
-          </Text>
-          <IconButton label="Close" size="sm" variant="ghost" icon={<Icon icon={X} />} onClick={() => setOpen(false)} />
-        </HStack>
-        <GiveTask given={given} skew={skew} isPrompt isDialog onSent={onSent} />
+        <GiveTask
+          given={given}
+          skew={skew}
+          isPrompt
+          isDialog
+          onSent={onSent}
+          titleRow={send => (
+            <HStack gap={2} hAlign="between" vAlign="center" style={{padding: '12px 12px 0 20px', flexShrink: 0}}>
+              <StackItem size="fill" style={{minWidth: 0}}>
+                <Text type="supporting" color="secondary">
+                  {ASKS}
+                </Text>
+              </StackItem>
+              {send}
+              <IconButton label="Close" size="sm" variant="ghost" icon={<Icon icon={X} />} onClick={() => setOpen(false)} />
+            </HStack>
+          )}
+        />
       </VStack>
     </Dialog>
   );

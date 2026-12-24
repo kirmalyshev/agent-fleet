@@ -303,6 +303,15 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
             await inSight(dialog.getByRole('button', {name: 'Close'}), KEYBOARD_UP, top);
           }
         }
+        // Safari has reported 100 px more than its keyboard leaves, and stayed there: Send is above that too.
+        for (const n of [0, 40]) {
+          await keyboard(page, KEYBOARD_UP + 100);
+          await field.fill(n ? lines(n) : '');
+          await inSight(send, KEYBOARD_UP);
+          await inSight(dialog.getByRole('button', {name: 'Close'}), KEYBOARD_UP);
+          assert.ok((await box(send)).height >= 44);
+        }
+        assert.equal(await send.count(), 1);
         if (down) await dialog.getByText('No coordinator is up.', {exact: false}).waitFor();
         // The keyboard is put away: the window is as it was.
         await keyboard(page, 844);
