@@ -612,6 +612,7 @@ impl Host {
                         // Replaced while the ring was being confirmed: what was seen is
                         // the new program's, and it is rung itself.
                         if !self.still(&key) {
+                            self.forget_failures(to);
                             continue;
                         }
                         // Proven taken only for a ring typed into a pane that was not busy and
@@ -633,7 +634,8 @@ impl Host {
                             self.recovered(Counted::Ring, crate::host::short(to));
                         }
                         let how = format!("{} to {}", how(cycle), msg.to);
-                        self.deliver(ring, id, key, cycle, delivered, &how).await;
+                        self.deliver(ring, id, key.clone(), cycle, delivered, &how)
+                            .await;
                         self.save_unseen(&rings, &mut saved);
                     }
                     Ok(_) => {
@@ -664,6 +666,10 @@ impl Host {
                         }
                     }
                 }
+                // Gone while herdr was asked: the failure just listed is no one's to act on.
+                if !self.still(&key) {
+                    self.forget_failures(to);
+                }
             }
             self.save_unseen(&rings, &mut saved);
         }
@@ -675,6 +681,8 @@ impl Host {
         *inc.life.entry(agent.to_string()).or_default() += 1;
         // What herdr was asked before this is about the program that left.
         inc.asked.insert(agent.to_string(), Instant::now());
+        drop(inc);
+        self.forget_failures(agent);
     }
 
     /// The attempt key of `to` as it is now.

@@ -957,14 +957,13 @@ impl Host {
                 self.born_again(pane, a).await;
             }
             let target = json!({ "pane_id": pane });
-            let command = format!("pane.process_info {pane}");
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
                 Ok(info) => {
-                    self.recovered(Counted::Herdr, &command);
+                    self.answered(&self.subject_of(pane), PROCESSES_UNREAD);
                     info
                 }
                 Err(err) => {
-                    self.failed(Counted::Herdr, command, PROCESSES_UNREAD);
+                    self.failed(Counted::Herdr, self.subject_of(pane), PROCESSES_UNREAD);
                     eprintln!("agent-fleet host: watch: processes of {pane}: {err:#}");
                     continue;
                 }
@@ -1593,14 +1592,13 @@ impl Host {
                 .or(a["cwd"].as_str())
                 .map(str::to_string);
             let target = json!({ "pane_id": pane });
-            let command = format!("pane.process_info {pane}");
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
                 Ok(info) => {
-                    self.recovered(Counted::Herdr, &command);
+                    self.answered(&self.subject_of(pane), PROCESSES_UNREAD);
                     info
                 }
                 Err(err) => {
-                    self.failed(Counted::Herdr, command, PROCESSES_UNREAD);
+                    self.failed(Counted::Herdr, self.subject_of(pane), PROCESSES_UNREAD);
                     eprintln!("agent-fleet host: processes of {pane}: {err:#}");
                     listed = false;
                     continue;
@@ -3687,6 +3685,8 @@ pub(crate) mod tests {
         pub(super) hangup: Mutex<bool>,
         /// `agent.prompt` answers with an error.
         pub(super) refuse: Mutex<bool>,
+        /// How long `agent.prompt` takes to answer, in ms.
+        pub(super) prompt_delay: Mutex<u64>,
         /// `agent.read` answers with an error.
         pub(super) unreadable: Mutex<bool>,
         /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
@@ -3816,6 +3816,8 @@ pub(crate) mod tests {
                             if *fake.hangup.lock().unwrap() {
                                 return;
                             }
+                            let slow = *fake.prompt_delay.lock().unwrap();
+                            tokio::time::sleep(Duration::from_millis(slow)).await;
                             let answer = if *fake.refuse.lock().unwrap() {
                                 format!(
                                     "{}\n",
