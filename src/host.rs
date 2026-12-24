@@ -1,7 +1,7 @@
 //! `agent-fleet host`: one per machine and herdr session. Presence from herdr, disk health, a local replica of the log,
 //! and doorbell delivery into herdr agents (`host/delivery.rs`).
 
-pub(crate) use crate::agent_id::short;
+use crate::agent_id::short;
 use crate::presence::older;
 use crate::tell::{Delivery, Key, Mail, Move, next_delivery};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,9 +19,9 @@ use tokio::sync::Notify;
 
 use crate::client::{Client, Refused, Sent};
 use crate::event::*;
-pub use crate::mux::Mux;
+use crate::mux::Mux;
 use crate::mux::herdr_subscribe;
-pub(crate) use crate::mux::{HERDR_PROTOCOL, NotTaken, herdr_call, mux_gone, running_agent};
+use crate::mux::{HERDR_PROTOCOL, NotTaken, herdr_call, mux_gone, running_agent};
 use crate::pane::{Local, Pane, PaneMove, PaneStore, PaneWrite};
 use crate::scan;
 use crate::state::State;
@@ -458,7 +458,7 @@ fn vanished_trees(s: &State, host: &str) -> Vec<Vanished> {
             if !here || retired || !s.agents.contains_key(agent) {
                 continue;
             }
-            let spawn = crate::spawn::find_spawn(s, agent);
+            let spawn = crate::state::find_spawn(s, agent);
             out.push(Vanished {
                 agent: agent.clone(),
                 path: w.path.clone(),
@@ -1016,7 +1016,7 @@ impl Host {
     /// are in `text`, so the lead can act on the message alone.
     async fn tell_lead(&self, agent: &str, repo: &str, issue: Option<u64>, text: &str) {
         let lead = self.view().ok().and_then(|v| {
-            crate::spawn::find_spawn(&v.state, agent).map(|sp| crate::spawn::lead_now(&v.state, sp))
+            crate::state::find_spawn(&v.state, agent).map(|sp| crate::spawn::lead_now(&v.state, sp))
         });
         let reference = match issue {
             Some(n) => format!("{repo}#{n}"),
@@ -1033,7 +1033,7 @@ impl Host {
         if !self
             .publish(Envelope::new(
                 self.actor(),
-                crate::spawn::task_project(repo),
+                crate::state::task_project(repo),
                 m,
             ))
             .await

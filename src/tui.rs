@@ -18,10 +18,10 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent_id::short;
-use crate::doctor::{Finding, findings, worktree_of};
+use crate::doctor::{Finding, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::flow::ProjectFlow;
-use crate::state::{State, worktree_key};
+use crate::state::{State, worktree_key, worktree_of};
 use crate::ui::ago;
 
 /// What the screen needs from the CLI: reads with a note on where they came from, and writes.
@@ -1412,7 +1412,7 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
         return "focus works from inside the agent's herdr session".into();
     };
     let target = serde_json::json!({ "target": pane });
-    match crate::host::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
+    match crate::mux::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
         Ok(_) => format!("focused {}", short(id)),
         Err(e) => format!("focus failed: {e:#}"),
     }

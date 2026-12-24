@@ -253,7 +253,7 @@ pub fn judge(
             }
             let mut what = format!(
                 "agent {} gone, known by {}",
-                crate::spawn::short(&c.agent),
+                crate::agent_id::short(&c.agent),
                 c.origin.says()
             );
             for r in rules {

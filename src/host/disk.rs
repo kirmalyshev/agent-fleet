@@ -698,7 +698,7 @@ impl Host {
             .collect();
         let now = Utc::now();
         for (agent, tops) in tops {
-            let own = crate::spawn::find_spawn(state, agent)
+            let own = crate::state::find_spawn(state, agent)
                 .and_then(|s| s.result()?.worktree.as_deref().map(scan::real));
             // Another agent's herdr worktree, or any tree under herdr's directory, is never an
             // agent's "extra": only scratch trees and other checkouts' worktrees are.
@@ -888,7 +888,7 @@ impl Host {
         let leads: BTreeMap<String, String> = gone
             .iter()
             .map(|a| {
-                let lead = crate::spawn::find_spawn(state, a).map_or_else(
+                let lead = crate::state::find_spawn(state, a).map_or_else(
                     || crate::event::COORDINATOR.into(),
                     |sp| crate::spawn::lead_now(state, sp),
                 );

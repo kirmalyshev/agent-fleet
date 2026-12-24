@@ -47,8 +47,8 @@ pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
     format!(
         "{}  [fleet {}→{}] {} {}: {} (ack {id})",
         m.since.format("%Y-%m-%d %H:%M:%SZ"),
-        crate::host::short(&m.from),
-        crate::host::short(&m.to),
+        crate::agent_id::short(&m.from),
+        crate::agent_id::short(&m.to),
         m.kind,
         m.reference,
         m.text

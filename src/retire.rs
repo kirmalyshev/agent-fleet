@@ -710,7 +710,7 @@ pub(crate) fn open_pr_keeps(
     agent: &str,
     open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
 ) -> Option<String> {
-    let Some(sp) = crate::spawn::find_spawn(state, agent) else {
+    let Some(sp) = crate::state::find_spawn(state, agent) else {
         return Some(format!(
             "{agent} has no spawn record to name its repository"
         ));
@@ -745,7 +745,7 @@ pub(crate) fn open_pr_keeps(
     // agent's history.
     if let Some(t) = &tree
         && !sp.request.in_place
-        && !crate::review::borrowed(state, sp)
+        && !crate::state::borrowed(state, sp)
     {
         match head_log(t) {
             Some((_, Ok(log))) => branches.extend(logged_branches(&log)),
@@ -1150,7 +1150,7 @@ pub struct Plan<'a> {
     /// Whether a commit is the head of a merged PR: commits on no remote keep an extra tree
     /// unless its HEAD is one.
     pub merged: &'a (dyn Fn(&str) -> bool + Sync),
-    /// The tree is a reviewer's (`review::made`): it changes nothing, so a submodule whose HEAD
+    /// The tree is a reviewer's (`state::made`): it changes nothing, so a submodule whose HEAD
     /// its remote advertises (a PR head under `refs/pull/`) holds no work.
     pub reviewer: bool,
     /// `[retire] transcripts = "delete"` leftovers of a claude agent (`transcripts::for_agent`):
@@ -1544,10 +1544,10 @@ fn unstoppable_in(
 /// A mux's panes: `pane.list` names every one, `agent.list` only where the mux has no
 /// `pane.list`.
 pub(crate) async fn pane_rows(mux: &Mux) -> Option<Vec<serde_json::Value>> {
-    let (list, key) = match crate::host::herdr_call(mux, "pane.list", serde_json::json!({})).await {
+    let (list, key) = match crate::mux::herdr_call(mux, "pane.list", serde_json::json!({})).await {
         Ok(l) => (l, "panes"),
         Err(_) => (
-            crate::host::herdr_call(mux, "agent.list", serde_json::json!({}))
+            crate::mux::herdr_call(mux, "agent.list", serde_json::json!({}))
                 .await
                 .ok()?,
             "agents",
@@ -1558,7 +1558,7 @@ pub(crate) async fn pane_rows(mux: &Mux) -> Option<Vec<serde_json::Value>> {
 
 async fn shell_of(mux: &Mux, pane: &str) -> Option<u32> {
     let target = serde_json::json!({ "pane_id": pane });
-    let info = crate::host::herdr_call(mux, "pane.process_info", target)
+    let info = crate::mux::herdr_call(mux, "pane.process_info", target)
         .await
         .ok()?;
     info["process_info"]["shell_pid"].as_u64().map(|p| p as u32)
@@ -1568,7 +1568,7 @@ async fn shell_of(mux: &Mux, pane: &str) -> Option<u32> {
 /// otherwise reads as typed text, and the pane stays.
 async fn at_empty_prompt(mux: &Mux, pane: &str) -> bool {
     let params = serde_json::json!({ "pane_id": pane, "source": "visible" });
-    let Ok(got) = crate::host::herdr_call(mux, "pane.read", params).await else {
+    let Ok(got) = crate::mux::herdr_call(mux, "pane.read", params).await else {
         return false;
     };
     got["read"]["text"].as_str().is_some_and(|text| {
@@ -1710,7 +1710,7 @@ async fn clear_to_close(
 async fn close_bare(panes: &[String], sock: Option<&Mux>, wt: &str) -> Result<()> {
     for p in panes {
         let Some(mux) = sock else { break };
-        crate::host::herdr_call(mux, "pane.close", serde_json::json!({ "pane_id": p }))
+        crate::mux::herdr_call(mux, "pane.close", serde_json::json!({ "pane_id": p }))
             .await
             .with_context(|| {
                 format!("refusing to retire {wt}: pane {p} did not close; nothing removed")
@@ -1880,7 +1880,7 @@ pub async fn guarded_panes(
         Ready::Refused(why) => Ok((Outcome::Refused(why), Clean::default())),
         Ready::Go => {
             for p in panes {
-                crate::host::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": p }))
+                crate::mux::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": p }))
                     .await
                     .with_context(|| {
                         format!("refusing to retire {wt}: pane {p} did not close; nothing removed")
@@ -2644,9 +2644,9 @@ async fn close_leftover(
     sock: &Mux,
     own_workspace: bool,
 ) -> Result<String> {
-    let name = crate::spawn::short(agent);
+    let name = crate::agent_id::short(agent);
     let workspace;
-    match crate::host::herdr_call(sock, "agent.get", serde_json::json!({ "target": pane })).await {
+    match crate::mux::herdr_call(sock, "agent.get", serde_json::json!({ "target": pane })).await {
         Ok(info) => match info["agent"]["name"].as_str() {
             Some(n) if n == name => {
                 workspace = info["agent"]["workspace_id"].as_str().map(str::to_string);
@@ -2655,20 +2655,19 @@ async fn close_leftover(
             None => return Ok(format!("pane {pane} names no agent, left open")),
         },
         // The pane itself is gone — the goal met, whether or not a holder was named.
-        Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
+        Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
             return Ok(format!("no pane to close: {pane} is gone"));
         }
         // `agent_not_found` names no holder: the id may be a reused pane's shell, so nothing
         // here proves it is still the agent's to close.
-        Err(e) if crate::host::mux_gone(&e, &["agent_not_found"]) => {
+        Err(e) if crate::mux::mux_gone(&e, &["agent_not_found"]) => {
             return Ok(format!("pane {pane} is not an agent's, left open"));
         }
         Err(e) => return Err(e),
     }
-    match crate::host::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": pane })).await
-    {
+    match crate::mux::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": pane })).await {
         Ok(_) => {}
-        Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
+        Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
             return Ok(format!("no pane to close: {pane} is gone"));
         }
         Err(e) => return Err(e),
@@ -2676,7 +2675,7 @@ async fn close_leftover(
     // A workspace left registered keeps a cwd into the tree a retire removes (#652, #691) —
     // closed only where the fleet made it: elsewhere it may hold a person's other panes.
     if let Some(ws) = workspace.filter(|_| own_workspace) {
-        match crate::host::herdr_call(
+        match crate::mux::herdr_call(
             sock,
             "workspace.close",
             serde_json::json!({ "workspace_id": ws }),
@@ -2684,7 +2683,7 @@ async fn close_leftover(
         .await
         {
             Ok(_) => {}
-            Err(e) if crate::host::mux_gone(&e, &["workspace_not_found"]) => {}
+            Err(e) if crate::mux::mux_gone(&e, &["workspace_not_found"]) => {}
             Err(e) => return Err(e),
         }
     }
@@ -2751,11 +2750,11 @@ fn retire_points_back(
     {
         return false;
     }
-    let Some(sp) = crate::spawn::find_spawn(state, holder.agent()) else {
+    let Some(sp) = crate::state::find_spawn(state, holder.agent()) else {
         return false;
     };
     if sp.request.in_place
-        || crate::review::borrowed(state, sp)
+        || crate::state::borrowed(state, sp)
         || state.superseded(&sp.request.agent).is_some()
     {
         return false;
@@ -2768,7 +2767,7 @@ fn retire_points_back(
 
 async fn try_here(h: &Here<'_>) -> Result<Done> {
     let sp = h.sp;
-    let agent = crate::spawn::short(&sp.request.agent);
+    let agent = crate::agent_id::short(&sp.request.agent);
     // A replaced incarnation owns no tree and no role: the handoff moved both to the
     // replacement. Its retire is the pane close the handoff could not land (#652, #699) —
     // also of a lead, which needs no --replace-lead for a close of what is no longer its own.
@@ -2783,7 +2782,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     // In place: no tree was made; retire is the pane close and nothing else — plus the
     // agent's own marked processes wherever they detached (#449: never an unmarked one).
     // A READY reviewer in its author's tree (#569) retires the same way: the tree is the author's.
-    let borrowed = crate::review::borrowed(h.state, sp);
+    let borrowed = crate::state::borrowed(h.state, sp);
     if borrowed && sp.result().is_none() && sp.request.host == h.host {
         return Ok(done(
             RetireOutcome::Refused,
@@ -2846,7 +2845,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 return Ok(d);
             }
             if let Some((p, s)) = step {
-                crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+                crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
                     .await
                     .with_context(|| format!("{agent}: pane {p} did not close"))?;
                 closed = "pane closed".into();
@@ -2919,13 +2918,13 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             Some(crate::state::RetireBlock::Held(holder))
                 if retire_points_back(h.state, &sp.request.agent, holder) =>
             {
-                let holder = crate::spawn::short(holder.agent());
+                let holder = crate::agent_id::short(holder.agent());
                 bail!(
                     "{agent}: {holder} is up in the same worktree, and its retire would point back at {agent}; both are up in the tree, so one pane must close first; nothing removed"
                 );
             }
             Some(crate::state::RetireBlock::Held(holder)) => {
-                let holder_agent = crate::spawn::short(holder.agent());
+                let holder_agent = crate::agent_id::short(holder.agent());
                 bail!(
                     "{agent}: {holder_agent} holds its worktree ({}); retire {holder_agent} first, then {agent}",
                     holder.why()
@@ -3091,7 +3090,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         extra: &extra.take,
         unproven: &extra.kept,
         merged: &merged,
-        reviewer: crate::review::made(sp),
+        reviewer: crate::state::made(sp),
         transcripts: &transcripts,
         devin: &devin,
         protect: Some(protect_for(h.state, h.host, Some(&sp.request.agent))),
@@ -3160,7 +3159,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             }
             if let Some((p, s)) = step
                 && let Err(e) =
-                    crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+                    crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
                         .await
             {
                 bail!(
@@ -3236,7 +3235,7 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
             .map_err(|e| anyhow::anyhow!("{e:#}; nothing closed"))?;
     }
     if let Some((p, s)) = step {
-        crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+        crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
             .await
             .with_context(|| format!("{agent}: pane {p} did not close"))?;
     }
@@ -3333,7 +3332,7 @@ pub fn unrecorded(
         .agents
         .iter()
         .filter(|(id, a)| {
-            a.host == host && (id.as_str() == name || crate::spawn::short(id) == name)
+            a.host == host && (id.as_str() == name || crate::agent_id::short(id) == name)
         })
         .collect();
     let (id, a) = match found[..] {
@@ -3395,13 +3394,13 @@ pub fn request(
     } = how;
     let decide = decide.map(|d| d.to_string());
     let replace_lead = replace_lead.map(str::to_string);
-    if let Some(sp) = crate::spawn::find_spawn(state, name) {
+    if let Some(sp) = crate::state::find_spawn(state, name) {
         // A short name is reused across hosts: never retire an agent by a name that also names
         // another one.
         let mut same: Vec<&str> = state
             .spawns
             .values()
-            .filter(|o| crate::spawn::short(&o.request.agent) == name)
+            .filter(|o| crate::agent_id::short(&o.request.agent) == name)
             .map(|o| o.request.agent.as_str())
             .collect();
         same.sort();
@@ -3570,7 +3569,7 @@ async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Resul
             u.agent
         ),
     };
-    crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+    crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
         .await
         .with_context(|| {
             format!(
@@ -3648,7 +3647,7 @@ struct Leave<'a> {
 }
 
 async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
-    let short = crate::spawn::short(l.agent);
+    let short = crate::agent_id::short(l.agent);
     if l.decide == Some(Decide::Keep) {
         return Ok(done(
             RetireOutcome::Kept,
@@ -3680,7 +3679,7 @@ async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
     }
     let mut closed = "no pane to close".to_string();
     if let Some((p, s)) = step {
-        crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+        crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
             .await
             .with_context(|| format!("{short}: pane {p} did not close"))?;
         closed = "pane closed".into();
@@ -4061,7 +4060,7 @@ async fn try_path(
         .spawns
         .values()
         .filter(|s| {
-            !crate::review::borrowed(h.state, s)
+            !crate::state::borrowed(h.state, s)
                 && s.result()
                     .and_then(|r| r.worktree.as_deref())
                     .is_some_and(|w| crate::scan::real(w) == wt)
@@ -4070,9 +4069,9 @@ async fn try_path(
         .or_else(|| {
             marked
                 .as_deref()
-                .and_then(|a| crate::spawn::find_spawn(h.state, a))
+                .and_then(|a| crate::state::find_spawn(h.state, a))
         });
-    let reviewer = maker.is_some_and(crate::review::made);
+    let reviewer = maker.is_some_and(crate::state::made);
     let transcripts = cfg
         .as_ref()
         .map(|c| {
@@ -4359,10 +4358,7 @@ mod tests {
             }),
             None,
         );
-        assert!(crate::review::borrowed(
-            &crate::state::State::default(),
-            &sp
-        ));
+        assert!(crate::state::borrowed(&crate::state::State::default(), &sp));
         let state = State::default(); // author and reviewer down
         let data = std::env::temp_dir();
         let here = Here {
@@ -4738,7 +4734,7 @@ mod tests {
         rv.by = "host:h".into();
         rv.since += chrono::Duration::seconds(5);
         rv.set_answered_for_test(Some(rv.since));
-        assert!(crate::review::borrowed(&s, &rv));
+        assert!(crate::state::borrowed(&s, &rv));
         s.spawns.insert("rv".into(), rv);
         let done = retire_unrecorded(&f, &s, id, &sock).await;
         assert_eq!(done.outcome, RetireOutcome::Retired, "{}", done.text);
@@ -5009,7 +5005,7 @@ mod tests {
         rv.by = "host:h".into();
         rv.since += chrono::Duration::seconds(5);
         rv.set_answered_for_test(Some(rv.since));
-        assert!(crate::review::borrowed(&s, &rv));
+        assert!(crate::state::borrowed(&s, &rv));
         s.spawns.insert("rv".into(), rv.clone());
         s.agents
             .insert_away("agent:h/s/s-rv1-01234567".into(), chrono::Utc::now());
@@ -5371,7 +5367,7 @@ mod tests {
                 }),
                 Some(at),
             );
-        assert!(crate::review::borrowed(&s, &reviewer));
+        assert!(crate::state::borrowed(&s, &reviewer));
         s.spawns.insert("rv".into(), reviewer.clone());
         add_up(&mut s, rv, f.wt());
         s.agents.get_mut(rv).unwrap().pane = Some("pr".into());
@@ -5379,7 +5375,7 @@ mod tests {
         let (sock, calls) = herdr(f.co.parent().unwrap());
         let d = run_here(&here_with(&f, &s, &end_sp, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-        let rv_short = crate::spawn::short(rv);
+        let rv_short = crate::agent_id::short(rv);
         assert!(d.text.contains(rv_short), "the holder is named: {}", d.text);
         assert!(
             d.text.contains("a borrowing reviewer"),
@@ -5426,7 +5422,7 @@ mod tests {
         let (sock, calls) = herdr(f.co.parent().unwrap());
         let d = run_here(&here_with(&f, &s, &sp, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-        let x_short = crate::spawn::short(x);
+        let x_short = crate::agent_id::short(x);
         assert!(d.text.contains(x_short), "the holder is named: {}", d.text);
         assert!(
             d.text.contains("a newer handoff"),
@@ -8157,7 +8153,7 @@ profile = "p"
             None,
         );
         assert!(
-            crate::review::borrowed(&s, &sp),
+            crate::state::borrowed(&s, &sp),
             "the spawn reads borrowed for the test to mean anything"
         );
         s.spawns.insert("e1".into(), sp.clone());
