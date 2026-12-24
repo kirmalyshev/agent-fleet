@@ -125,8 +125,9 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     const before = read();
     await page.locator('[data-pane]').click();
     await page.keyboard.press('Alt+d');
-    await page.locator('[data-focused] [data-pane] .xterm-rows').getByText('ready').waitFor();
-    await page.locator('[data-focused] [data-pane] textarea').focus();
+    // By name: until the split is drawn, the pane just left is still the focused one.
+    await page.locator('[data-split$="/lead"][data-focused] .xterm-rows').getByText('ready').waitFor();
+    await page.waitForFunction(() => document.activeElement?.closest('[data-split]')?.getAttribute('data-split')?.endsWith('/lead'));
     await page.keyboard.type('two');
     await until('the lead was typed into', () => leadRead().endsWith('two'));
     await page.keyboard.press('Alt+[');
