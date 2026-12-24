@@ -1,7 +1,9 @@
 // The disk space the fleet cleared (#1715), as `GET /disk` answers it, made ready for the card.
-export type Cut = {
+type Sum = {bytes: number; cleanups: number; largest: number};
+export type Cut = Sum & {
   day: string; host: string; repo: string | null; swept: boolean;
-  bytes: number; cleanups: number; largest: number;
+  /** Of `bytes`, what a `disk.freed` record names a kind for. */
+  kinds?: Record<string, Sum>;
 };
 export type Disk = {
   since?: string | null;
@@ -9,6 +11,7 @@ export type Disk = {
   cleanups: number; per_cleanup: number; days: number; per_day: number;
   /** Absent from a hub from before. */
   cuts?: Cut[];
+  by_day?: Record<string, {cleanups?: number}>;
 };
 
 export type By = 'repo' | 'kind' | 'host';
@@ -24,7 +27,11 @@ export const OTHER = 'Other';
 export type Group = {name: string; bytes: number; cleanups: number; largest: number; days: Record<string, number>};
 
 /** A colour a group: more than this and the rest are one. */
-const NAMED = 5;
+const NAMED = 7;
+const KINDS: Record<string, string> = {
+  worktree_files: 'Worktree files', build_output: 'Build output', packages: 'Packages',
+  caches: 'Caches', temporary: 'Temporary folders', transcripts: 'Transcripts',
+};
 /** A column a day: more than this and a phone's columns are thinner than a hair. */
 const COLUMNS = 60;
 const SQUARE = 5e9;
@@ -44,11 +51,23 @@ export const share = (bytes: number, total: number) => {
 export const dayName = (day: string, year = true) =>
   new Date(`${day}T00:00:00Z`).toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: year ? 'numeric' : undefined, timeZone: 'UTC'});
 
-/** What a record does not say is "Not recorded"; nothing is guessed. */
-const named = (cut: Cut, by: By) =>
-  by === 'host' ? cut.host
-  : by === 'kind' ? (cut.swept ? NOT_RECORDED : 'Removed worktrees')
-  : cut.repo ?? NOT_RECORDED;
+/**
+ * A cut's bytes under the names the split gives them. What a record does not say is "Not
+ * recorded"; nothing is guessed. By kind, what no `disk.freed` names is a removed worktree, or
+ * for a sweep not recorded.
+ */
+function named(cut: Cut, by: By): [string, Sum][] {
+  if (by === 'host') return [[cut.host, cut]];
+  if (by === 'repo') return [[cut.repo ?? NOT_RECORDED, cut]];
+  const kinds = Object.entries(cut.kinds ?? {});
+  const rest = cut.bytes - kinds.reduce((n, [, k]) => n + k.bytes, 0);
+  const cleanups = Math.max(1, cut.cleanups - Math.max(0, ...kinds.map(([, k]) => k.cleanups)));
+  return [
+    // A kind a later hub knows and this page does not keeps its own name.
+    ...kinds.map(([kind, sum]): [string, Sum] => [KINDS[kind] ?? kind, sum]),
+    ...(rest > 0 ? [[cut.swept ? NOT_RECORDED : 'Removed worktrees', {bytes: rest, cleanups, largest: Math.min(cut.largest, rest)}] as [string, Sum]] : []),
+  ];
+}
 
 const sum = (groups: Group[], name: string): Group =>
   groups.reduce((all, g) => {
@@ -60,13 +79,14 @@ const sum = (groups: Group[], name: string): Group =>
 export function groupsOf(cuts: Cut[], by: By): Group[] {
   const all = new Map<string, Group>();
   for (const cut of cuts) {
-    const name = named(cut, by);
-    const group = all.get(name) ?? {name, bytes: 0, cleanups: 0, largest: 0, days: {}};
-    group.bytes += cut.bytes;
-    group.cleanups += cut.cleanups;
-    group.largest = Math.max(group.largest, cut.largest);
-    group.days[cut.day] = (group.days[cut.day] ?? 0) + cut.bytes;
-    all.set(name, group);
+    for (const [name, part] of named(cut, by)) {
+      const group = all.get(name) ?? {name, bytes: 0, cleanups: 0, largest: 0, days: {}};
+      group.bytes += part.bytes;
+      group.cleanups += part.cleanups;
+      group.largest = Math.max(group.largest, part.largest);
+      group.days[cut.day] = (group.days[cut.day] ?? 0) + part.bytes;
+      all.set(name, group);
+    }
   }
   const unknown = all.get(NOT_RECORDED);
   all.delete(NOT_RECORDED);
@@ -102,7 +122,8 @@ export function dayColumns(disk: Disk, groups: Group[], now = Date.now()) {
     return {
       day, parts,
       bytes: parts.reduce((n, p) => n + p.bytes, 0),
-      cleanups: (disk.cuts ?? []).reduce((n, c) => n + (c.day === day ? c.cleanups : 0), 0),
+      // A cleanup of two repositories is in two cuts; the hub's own count of the day has it once.
+      cleanups: disk.by_day?.[day]?.cleanups ?? (disk.cuts ?? []).reduce((n, c) => n + (c.day === day ? c.cleanups : 0), 0),
     };
   });
 }
