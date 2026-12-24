@@ -13,4 +13,5 @@ test('the workflow runs every shard', () => {
   assert.match(workflow, /shard: \[1, 2, 3\]\n/);
   assert.match(workflow, /npm run test:shard -- \$\{\{ matrix\.shard \}\}\n/);
   assert.match(workflow, /npm run test:shard -- hub\n/);
+  assert.match(workflow, /npm run test:shard -- webkit\n/);
 });
