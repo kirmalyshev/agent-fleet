@@ -836,8 +836,11 @@ not shown.
 
 What differs from the terminal:
 
-- Only panes on the hub's own machine. A lead on another host, or on Orca, is listed with the
-  reason and no terminal.
+- Only panes on the hub's own machine. A lead on another host is listed with the reason and no
+  terminal.
+- An Orca pane is only its screen, read about once a second while the page is open: Orca's CLI
+  has no stream. No colors, no cursor, no blank rows, no `History` and no `Fit to this screen`.
+  What is typed in the agent's composer shows on its prompt line.
 - No mouse.
 - No live scrollback: `History` reads the last 2000 lines once, to scroll through, by wheel
   or by finger.
@@ -847,8 +850,9 @@ On a touch screen a row of keys under the terminal sends what a phone keyboard l
 Ctrl+C, Tab and the arrows. At phone width the tab leaves out its intro and the hint beside the
 buttons; a refusal and a lost connection still show.
 
-The hub runs `herdr` or `tmux`, so it must be on the hub's PATH (`AGENT_FLEET_HERDR` names
-another herdr) and run as the user who holds the panes. For tmux, the hub and the host need the
+The hub runs `herdr`, `tmux` or `orca` (`orca-ide` on Linux), so it must be on the hub's PATH
+(`AGENT_FLEET_HERDR` and `AGENT_FLEET_ORCA` name another) and run as the user who holds the
+panes. For tmux, the hub and the host need the
 same `--instance` and `TMUX_TMPDIR`.
 
 `agent-fleet ui` opens the same fleet in the browser: a tree of repositories, worktrees, agents

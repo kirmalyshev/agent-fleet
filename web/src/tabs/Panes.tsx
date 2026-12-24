@@ -54,7 +54,7 @@ export function PanesTab({title, token}: TabProps) {
         )}
         {!isNarrow && isLimitsOpen && (
           <Text color="secondary">
-            herdr and tmux panes; an Orca pane has no terminal yet. No mouse. History is the recent output, read when you ask. The browser keeps some
+            herdr, tmux and Orca panes; an Orca pane is only its screen, read about once a second. No mouse. History is the recent output, read when you ask. The browser keeps some
             shortcuts, such as Ctrl+W.
           </Text>
         )}
