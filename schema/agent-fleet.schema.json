@@ -527,6 +527,13 @@
               "description": "An approval, not just an answer.",
               "type": "boolean"
             },
+            "avoidable": {
+              "description": "The tick of `ask.answered` (#1741), held with the answer. Read now, written once every\nhost reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "press": {
               "description": "The page's own id of the press: the same one again is the same press.",
               "type": "string"
@@ -581,6 +588,13 @@
               "description": "For an approval: the exact question text the approval applies to.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "avoidable": {
+              "description": "The operator's tick \"the asker should have answered this without me\" (#1741); absent: not\nasked, which is neither yes nor no. Read now, written once every host reads it.",
+              "type": [
+                "boolean",
                 "null"
               ]
             },
@@ -651,6 +665,20 @@
                 "string",
                 "null"
               ]
+            },
+            "rule": {
+              "description": "The name of the rule by which this is the operator's decision (#1741), grouped on as\nwritten. Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "description": "One sentence: why the rule applies here (#1741). Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -662,6 +690,13 @@
           "additionalProperties": false,
           "description": "The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so\nunlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead\nchain, or the root coordinator — or, for a host's escalation, host-written. The hub refuses\nanyone else, and an ask already answered or withdrawn.",
           "properties": {
+            "answer": {
+              "description": "What the operator answered in chat, when that is why (#1741). A record: it decides nothing\nby itself. Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "reason": {
               "description": "Why the ask no longer needs an answer.",
               "type": "string"
@@ -5608,6 +5643,13 @@
               "format": "date-time",
               "type": "string"
             },
+            "avoidable": {
+              "description": "`ask.answered`'s `avoidable` (#1741); `None`: not asked.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "hold": {
               "anyOf": [
                 {
@@ -5695,11 +5737,25 @@
                 "null"
               ]
             },
+            "rule": {
+              "description": "`ask.raised`'s `rule` (#1741).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "since": {
               "format": "date-time",
               "type": "string"
             },
             "task": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "description": "`ask.raised`'s `why` (#1741).",
               "type": [
                 "string",
                 "null"
@@ -8274,6 +8330,13 @@
             "at": {
               "format": "date-time",
               "type": "string"
+            },
+            "avoidable": {
+              "description": "`answer.held`'s `avoidable` (#1741).",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "by": {
               "description": "The actor that pressed.",
@@ -11785,6 +11848,13 @@
         "Withdrawn": {
           "description": "An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the\nrecord alone — who wrote it and why.",
           "properties": {
+            "answer": {
+              "description": "`ask.withdrawn`'s `answer`: what the operator said in chat (#1741).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "ask": {
               "$ref": "#/$defs/Ask"
             },

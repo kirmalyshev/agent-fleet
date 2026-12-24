@@ -184,6 +184,8 @@ pub struct Envelope<B> {
 /// An event as read from a log: a core type, or anything else kept verbatim.
 pub type Event = Envelope<Body>;
 
+// Nearly every body is a `Known`: a box would save nothing and cost an allocation per event.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
     Known(Known),
@@ -1395,6 +1397,13 @@ pub struct AskRaised {
     /// `lead` does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+    /// The name of the rule by which this is the operator's decision (#1741), grouped on as
+    /// written. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// One sentence: why the rule applies here (#1741). Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches
@@ -1412,6 +1421,10 @@ pub struct AskAnswered {
     pub approves: Option<String>,
     /// The `msg.sent` that carries the answer to the asker.
     pub msg: String,
+    /// The operator's tick "the asker should have answered this without me" (#1741); absent: not
+    /// asked, which is neither yes nor no. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
 }
 
 /// The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so
@@ -1423,6 +1436,10 @@ pub struct AskAnswered {
 pub struct AskWithdrawn {
     /// Why the ask no longer needs an answer.
     pub reason: String,
+    /// What the operator answered in chat, when that is why (#1741). A record: it decides nothing
+    /// by itself. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet
@@ -1442,6 +1459,10 @@ pub struct AnswerHeld {
     pub press: String,
     /// When the hub sends it, by the hub's clock.
     pub until: DateTime<Utc>,
+    /// The tick of `ask.answered` (#1741), held with the answer. Read now, written once every
+    /// host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
 }
 
 /// The operator took back the held answer `held` of the ask named by `re` before it was sent
@@ -3386,6 +3407,7 @@ mod tests {
             human.clone(),
             "p",
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "a".into(),
                 approve: false,
                 approves: None,
