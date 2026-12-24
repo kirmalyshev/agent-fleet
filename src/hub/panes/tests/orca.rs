@@ -25,6 +25,18 @@ fn agents(rig: &Rig, running: bool) {
     answer(rig, "agent-list", json!({ "agents": list }));
 }
 
+/// Every read from now on fails with `code`.
+fn failing(rig: &Rig, code: &str) {
+    let v = json!({ "ok": false, "error": { "code": code } });
+    let tmp = rig.dir.path().join(".failing.tmp");
+    std::fs::write(&tmp, v.to_string()).unwrap();
+    std::fs::rename(tmp, rig.dir.path().join("terminal-read.json")).unwrap();
+}
+
+fn reads(rig: &Rig) -> usize {
+    rig.read("reads").lines().count()
+}
+
 fn screen(rig: &Rig, tail: &[&str], draft: Option<&str>) {
     let t = json!({ "status": "running", "tail": tail, "draft": draft });
     answer(rig, "terminal-read", json!({ "terminal": t }));
@@ -40,7 +52,7 @@ async fn orca_rig() -> Rig {
             r#"#!/bin/sh
 case "$1-$2" in
 terminal-send) shift 4; printf '%s\037' "$1" >>{at}/sent; echo '{{"ok":true,"result":{{}}}}' ;;
-terminal-read) echo $PPID >{at}/reader; cat {at}/terminal-read.json ;;
+terminal-read) echo $PPID >{at}/reader; echo >>{at}/reads; cat {at}/terminal-read.json ;;
 *) cat "{at}/$1-$2.json" ;;
 esac
 "#
@@ -124,11 +136,7 @@ async fn a_closed_orca_terminal_is_reported_and_listed_with_its_reason() {
     let rig = orca_rig().await;
     let mut socket = open(&rig).await;
     next(&mut socket).await;
-    std::fs::write(
-        rig.dir.path().join("terminal-read.json"),
-        r#"{"ok":false,"error":{"code":"terminal_not_found"}}"#,
-    )
-    .unwrap();
+    failing(&rig, "terminal_not_found");
     assert_eq!(
         next(&mut socket).await,
         json!({"type": "gone", "reason": "Orca could not read the terminal"})
@@ -139,4 +147,20 @@ async fn a_closed_orca_terminal_is_reported_and_listed_with_its_reason() {
     let body: Value = get.send().await.unwrap().json().await.unwrap();
     let lead = &body["panes"].as_array().unwrap()[2];
     assert_eq!(lead["reason"], "the Orca terminal is closed");
+}
+
+#[tokio::test]
+async fn one_failed_orca_read_keeps_the_view_and_three_in_a_row_end_it() {
+    let rig = orca_rig().await;
+    let mut socket = open(&rig).await;
+    next(&mut socket).await;
+    let before = reads(&rig);
+    failing(&rig, "runtime_unavailable");
+    until("a read failed", || reads(&rig) > before).await;
+    screen(&rig, &["back"], None);
+    assert_eq!(next(&mut socket).await["bytes"], drawn("back"));
+    let before = reads(&rig);
+    failing(&rig, "runtime_unavailable");
+    assert_eq!(next(&mut socket).await["type"], "gone");
+    assert!(reads(&rig) - before >= 3);
 }

@@ -15,6 +15,8 @@ use crate::mux::view::{Held, KILLED, Output, base64};
 
 /// The pause between two reads.
 const EVERY: &str = "1";
+/// Reads that must fail in a row to end the view: one does while Orca restarts.
+const FAILED_READS: u8 = 3;
 /// The smallest screen drawn: the reads name no size.
 pub(crate) const SIZE: (u16, u16) = (80, 24);
 /// The longest paste: it travels as one argument of `orca`, which the system caps near 128 KiB.
@@ -91,6 +93,7 @@ impl View {
             lines: held.stdout.lines(),
             size: SIZE,
             shown: Vec::new(),
+            failed: 0,
         })
     }
 
@@ -140,6 +143,8 @@ pub(crate) struct Stream {
     size: (u16, u16),
     /// The last frame's bytes.
     shown: Vec<u8>,
+    /// Reads that failed since the last good one.
+    failed: u8,
 }
 
 impl Stream {
@@ -157,8 +162,13 @@ impl Stream {
             let v: Value = serde_json::from_str(&line).unwrap_or_default();
             let terminal = &v["result"]["terminal"];
             if v["ok"] != json!(true) || !terminal["tail"].is_array() {
-                return Output::Gone("Orca could not read the terminal".into());
+                self.failed += 1;
+                if v["error"]["code"] == "terminal_not_found" || self.failed >= FAILED_READS {
+                    return Output::Gone("Orca could not read the terminal".into());
+                }
+                continue;
             }
+            self.failed = 0;
             if terminal["status"] == "exited" {
                 return Output::Gone("the pane's program has exited".into());
             }
