@@ -301,7 +301,15 @@ pub(super) fn raw_kill(line: &str) -> Option<String> {
 }
 
 /// The read-only and admin forms of an agent program — anything else starts a session.
-fn agent_admin(args: &[String]) -> bool {
+fn agent_admin(w: &[String]) -> bool {
+    let args = &w[1..];
+    if base(&w[0]) == super::CURSOR
+        && args
+            .first()
+            .is_some_and(|a| matches!(a.as_str(), "status" | "whoami" | "about" | "--list-models"))
+    {
+        return true;
+    }
     match args {
         [] => false,
         [f] => matches!(
@@ -318,7 +326,8 @@ fn agent_admin(args: &[String]) -> bool {
     }
 }
 
-/// A one-shot run that answers and exits: `claude -p|--print …`, `codex exec …`, `agy -p|--print|--prompt …`.
+/// A one-shot run that answers and exits: `claude -p|--print …`, `codex exec …`, `agy -p|--print|--prompt …`,
+/// `cursor-agent -p|--print …`.
 fn agent_oneshot(w: &[String]) -> bool {
     match base(&w[0]) {
         "claude" => w[1..].iter().any(|a| a == "-p" || a == "--print"),
@@ -326,6 +335,7 @@ fn agent_oneshot(w: &[String]) -> bool {
         "agy" => w[1..]
             .iter()
             .any(|a| matches!(a.as_str(), "-p" | "--print" | "--prompt")),
+        super::CURSOR => w[1..].iter().any(|a| a == "-p" || a == "--print"),
         _ => false,
     }
 }
@@ -355,14 +365,13 @@ fn first_arg(w: &[String]) -> Option<&String> {
     w.iter().find(|a| !a.starts_with('-'))
 }
 
-/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy` or `omp` run for a
-/// session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
+/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy`, `omp` or
+/// `cursor-agent` run for a session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
 /// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
 pub(super) fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
     scan_cmds(line, 0, false, &|w: &[String], _| {
-        let program = AGENTS.contains(&base(&w[0]))
-            && !agent_admin(&w[1..])
-            && !(in_herdr && agent_oneshot(w));
+        let program =
+            AGENTS.contains(&base(&w[0])) && !agent_admin(w) && !(in_herdr && agent_oneshot(w));
         (program || agent_pkg(w)).then(|| w.join(" "))
     })
 }
@@ -376,7 +385,7 @@ pub(super) const UNMANAGED_REFUSAL: &str = "agent-fleet: every agent runs in her
 `agent-fleet spawn <owner/repo>#<issue>`, or start it in a pane with \
 `herdr agent start <name> --kind <program> --pane <pane>`. The read-only and admin forms \
 (--version, --help, auth status, doctor, models, mcp list|get, update --check) pass, and so \
-do one-shot `claude -p`, `codex exec` and `agy -p` from an agent that is itself in herdr.";
+do one-shot `claude -p`, `codex exec`, `agy -p` and `cursor-agent -p` from an agent that is itself in herdr.";
 
 /// The PreToolUse hook for Claude Code and Devin CLI (same format): the tool call on stdin,
 /// refused with exit 2 when it is a shell command running a raw kill or starting an agent

@@ -2305,8 +2305,8 @@ fresh session's first statusline, never nudges the fresh one. Other unread tells
 `agent-fleet kill <pid>…` is how an agent stops a process. It reads the process table (`ps`) and
 refuses, killing nothing, when any pid is:
 
-- a terminal multiplexer (`herdr`), a pane's shell, an agent (`claude`, `devin`, `codex`, `agy`, or what
-  a pane's shell runs), an `agent-fleet` daemon, or an ancestor of any of them. An `agent-fleet
+- a terminal multiplexer (`herdr`), a pane's shell, an agent (`claude`, `devin`, `codex`, `agy`, `omp`,
+  `cursor-agent`, or what a pane's shell runs), an `agent-fleet` daemon, or an ancestor of any of them. An `agent-fleet
   host` run from a cargo build (`…/target/debug/` or `…/target/release/`), or inside an agent's
   process tree, is no daemon but a stray (an agent's throwaway test host, e.g. under a `timeout`
   that outlived the agent's shell): this machine's host is the installed binary, started outside
@@ -2507,11 +2507,13 @@ blocks the tool call when it is there.
 
 Agents are pane processes: the fleet knows an agent only because herdr hosts it. Two guards
 enforce it. `agent-fleet hook bash` (the Claude Code / Devin CLI `PreToolUse` hook) refuses a
-shell command that starts `claude`, `devin`, `codex` or `agy` for a session — behind `sudo`, `nohup`,
+shell command that starts `claude`, `devin`, `codex`, `agy`, `omp` or
+`cursor-agent` for a session — behind `sudo`, `nohup`,
 `xargs`, `timeout`, `sh -c`, `eval`, `env` or `&` — and points at `agent-fleet spawn` and `herdr
 agent start`; the read-only and admin forms (`--version`, `--help`, `auth status`, `doctor`,
-`models`, `mcp list`/`mcp get`, `update --check`) pass, and so do one-shot runs that answer and
-exit (`claude -p`, `codex exec`, `agy -p`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
+`models`, `mcp list`/`mcp get`, `update --check`; also `cursor-agent status`, `whoami`, `about`
+and `--list-models`) pass, and so do one-shot runs that answer and
+exit (`claude -p`, `codex exec`, `agy -p`, `cursor-agent -p`) when the caller is itself in herdr (`HERDR_ENV=1`): they run in
 the caller's pane tree, so the host counts them as managed. And the host's process scan reports every
 agent-program process it finds outside all of herdr's pane trees as `agent.unmanaged` (a process
 is managed when any ancestor is `herdr`, or on an Orca host Orca's terminal host, or on a tmux host the fleet's own tmux server (`agent-fleet-<instance>`, never a person's own tmux), the host's own process tree is excluded, and so is
@@ -2524,6 +2526,12 @@ board's Agents tab list them in a group of their own, `Running outside the fleet
 folder, host and how long (since the process started, else since a scan first saw it). The group
 is absent when there are none, its sessions are counted as no fleet agent, and nothing acts on
 them.
+
+Cursor's CLI (`cursor-agent`) runs on its own bundled node, so `ps` calls it `MainThread`,
+`node` or `agent`. A process counts as `cursor-agent` only when the script that node runs is
+Cursor's `index.js` (under `cursor-agent/versions/`, or started as `cursor-agent`), never by that
+name alone: a plain node process and the Cursor desktop app are not agents. Its `worker-server`
+child is no agent either; it is stopped like any other leftover.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
@@ -3102,12 +3110,15 @@ The machine's rules are `fleet.toml` and its brief in the instance's config dire
 config directory (`~/.config/agent-fleet` on Linux) for the default instance and `instances/<name>`
 under it for the others; `AGENT_FLEET_CONFIG_DIR` names the directory outright. `agent-fleet init`
 writes both from `docs/fleet.example.toml` and `docs/brief.example.md`, reduced to the agent
-programs on `PATH` (`claude`, `codex`, `devin`, `agy`, `omp`; the template verbatim when none is found):
+programs on `PATH` (`claude`, `codex`, `devin`, `agy`, `omp`, and `cursor` as `cursor-agent`; the template verbatim when none is found):
 a profile whose program is missing is dropped, and every mention of it — a `fallback`, a rule's
 `profile` — resolves down the fallback chain to the first program that is there, a mention with
-none dropping its rule. The standalone `omp` profile is outside the fallback chain. When that
-chain has no installed program and `omp` is present, the default rule targets `omp`; otherwise
-select it with `--profile omp`. The host passes kind `omp` to the mux's `agent.start` unchanged;
+none dropping its rule. The standalone `omp` and `cursor` profiles are outside the fallback
+chain. When that chain has no installed program, the default rule targets `omp`, else `cursor`;
+otherwise select one with `--profile`. A `cursor` spawn gets `--trust`, as each new worktree is a
+folder `cursor-agent` asks about. Its signed-out screen and its trust dialog are blocking screens,
+read before the brief: any key on the first starts a login, and `a` on the second trusts the folder
+with its MCP servers. The host passes kind `omp` to the mux's `agent.start` unchanged;
 tmux's accepts only claude, codex, devin and agy, and Orca's detection of it is untested.
 `init` never overwrites a file. It also lists the user-level skills
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)
@@ -3894,7 +3905,7 @@ stale, with its `git worktree unlock` command; clean never unlocks or forces. Pr
 is in a worktree clean retires, read live (cwds from `/proc` on Linux, from one `lsof -a -d cwd
 -Fpn` elsewhere; when neither answers, every worktree is kept as "processes unknown"), are stopped before it goes: TERM, then KILL after 5 s, each re-read just before its signal so a
 pid reused by another process (another start time or cwd) is never hit. `ls` lists
-them, pid and command. A herdr pane, anything under an agent program (`claude`, `codex`, `devin`, `agy`)
+them, pid and command. A herdr pane, anything under an agent program (`claude`, `codex`, `devin`, `agy`, `omp`, `cursor-agent`)
 and the caller and its ancestors are never stopped; one of them in the worktree keeps it. When the
 fleet state cannot be read (no hub and no replica, or a hub that answers an error), `clean` refuses
 and `ls` says that agents are unknown. It reads as "no agents" only on a machine that never had a

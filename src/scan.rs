@@ -108,6 +108,10 @@ impl Procs {
                         .join(" ")
                 })
                 .filter(|s| !s.is_empty());
+            let mut name = name.trim().to_string();
+            crate::kill::name_cursor(&mut name, || {
+                args.as_deref().unwrap_or("").split(' ').collect()
+            });
             let started =
                 boot.and_then(|b| DateTime::from_timestamp(b + (boot_ticks / tick) as i64, 0));
             let service = unless_own(
@@ -122,7 +126,7 @@ impl Procs {
                     ppid,
                     cpu_ms: ticks * 1000 / tick,
                     rss_kb: pages * page / 1024,
-                    name: name.trim().to_string(),
+                    name,
                     cwd: cwd.map(|c| c.trim_end_matches(" (deleted)").to_string()),
                     deleted,
                     args,
@@ -345,11 +349,12 @@ pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
             let zombie = f.get(10)?.starts_with('Z');
             let argv0 = f.get(11)?;
             // macOS gives a path, and a login shell is `-zsh`.
-            let name = argv0
+            let mut name = argv0
                 .rsplit('/')
                 .next()?
                 .trim_start_matches('-')
                 .to_string();
+            crate::kill::name_cursor(&mut name, || f[11..].to_vec());
             let args = f.get(11..).map(|a| a.join(" ")).filter(|a| !a.is_empty());
             Some((
                 pid,
@@ -864,6 +869,40 @@ fn argv_of(pid: u32) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The argv of each of `pids`, for `kill::table`'s snapshot: `/proc` on Linux; elsewhere one
+/// `ps` for all of them, as one per pid would age the table a caller then signals from. A pid
+/// that is gone is left out, or has an empty argv. Each column has its own `-o`, the
+/// portable spelling: POSIX reads what follows a `=` as that column's header.
+pub(crate) fn argvs_of(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
+    if cfg!(target_os = "linux") {
+        return pids.iter().map(|&p| (p, argv_of(p))).collect();
+    }
+    ps_argvs(pids)
+}
+
+/// `argvs_of` by `ps`. Linux runs it too in the test, so both systems' `ps` answers it.
+fn ps_argvs(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    std::process::Command::new("ps")
+        .args(["-ww", "-o", "pid=", "-o", "args=", "-p", &list.join(",")])
+        .output()
+        .map(|o| parse_argvs(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_argvs(s: &str) -> Vec<(u32, Vec<String>)> {
+    s.lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            Some((pid, words.map(str::to_string).collect()))
+        })
+        .collect()
 }
 
 /// `cwd` inside `dir` (`dir` itself or under it).
@@ -2328,6 +2367,44 @@ pub(crate) mod tests {
             let t = Procs(parse_ps(&s));
             assert!(fleet_pids(&t).contains(&9), "{program}");
         }
+    }
+
+    #[test]
+    fn argvs_of_answers_for_this_process_beside_a_gone_one() {
+        let me = std::process::id();
+        let program = std::env::args().next().unwrap();
+        // The real case of a gone pid: a child that ended between the two reads. macOS `ps`
+        // refuses the whole list for a pid above its largest.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        for got in [argvs_of(&[me, gone]), ps_argvs(&[me, gone])] {
+            let argv = &got.iter().find(|(p, _)| *p == me).expect("own pid").1;
+            assert_eq!(argv.first(), Some(&program), "{got:?}");
+            assert!(got.iter().all(|(p, a)| *p == me || a.is_empty()), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn one_ps_answers_the_argv_of_many_pids() {
+        assert_eq!(
+            parse_argvs("    9 /h/node /h/index.js\n10 node\n"),
+            [
+                (9, vec!["/h/node".into(), "/h/index.js".into()]),
+                (10, vec!["node".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_macos_ps_line_of_cursors_node_is_named_cursor_agent() {
+        let js = "/h/.local/share/cursor-agent/versions/1/index.js";
+        let t = parse_ps(&format!(
+            "  9 1 9 1024 1:00.00 Sat Nov 15 20:01:00 2025 S /h/.local/bin/agent {js}\n\
+             10 9 9 1024 1:00.00 Sat Nov 15 20:01:00 2025 S /h/node {js} worker-server\n"
+        ));
+        assert_eq!(t[&9].name, "cursor-agent");
+        assert_eq!(t[&10].name, "node");
     }
 
     #[test]

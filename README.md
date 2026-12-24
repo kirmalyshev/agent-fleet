@@ -59,6 +59,8 @@ agent-fleet init                       # this machine's fleet.toml, brief.md and
 After [Install](#install), run the hub and host as in the quick start. Then:
 
 - Start a coordinator: `agent-fleet coordinator claude --pane <herdr pane at a shell prompt>`.
+  If Cursor is their only agent program, `agent-fleet coordinator cursor` in this terminal
+  instead; [Cursor agents](docs/GUIDE.md#cursor-agents) says what each machine needs.
 - Give your person the address `agent-fleet ui --url` prints and the lines `agent-fleet init` ends
   with.
 - If the hub is on another machine than theirs, give them the steps under
