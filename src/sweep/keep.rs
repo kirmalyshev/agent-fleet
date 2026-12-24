@@ -1,13 +1,13 @@
 //! Why a sweep keeps something, as a value: who hears of it (`Class`), the reason its dedupe key
 //! and its `sweep.kept` code name, and the text. Whoever finds the reason says its class, so a
-//! new reason cannot land in one by its wording. Only what a retire refuses arrives as text
-//! (`Keep::refused`).
+//! new reason cannot land in one by its wording. Only what a repository's own `retire` script
+//! prints arrives as text (`Keep::hook_said`).
 
 use super::Phrase;
 
 /// In a refusal's text, what comes after this is evidence: a commit's subject, GitHub's answer,
 /// the command to run. It changes from pass to pass and names neither class nor episode.
-pub(crate) const EVIDENCE: &str = ". Seen now: ";
+const EVIDENCE: &str = ". Seen now: ";
 
 /// What `select_told` does with a keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,15 @@ impl Keep {
         }
     }
 
+    /// A path that cannot be read, as `<path> (owner uid <n>): <error>`.
+    pub fn unreadable(what: &str) -> Self {
+        let text = format!("{}{what}", Phrase::Unreadable);
+        Keep {
+            unreadable: Some(text.as_str().into()),
+            ..Self::new(Class::Unreadable, text)
+        }
+    }
+
     /// Something could not be read or proven, so it stays.
     pub fn unproven(why: impl std::fmt::Display) -> Self {
         Self::plain(format!("unproven: {why}"))
@@ -119,13 +128,13 @@ impl Keep {
         }
     }
 
-    /// What `retire` says keeps a tree: prose for the person who asked for the retire, so its
-    /// class is read from the phrases it shares with the sweep. Class and key come from what
-    /// stands before `EVIDENCE`; people see all of it.
-    pub fn refused(why: impl Into<String>) -> Self {
+    /// What a repository's own `retire` script printed: text is all it gives, so its class is
+    /// read from the phrases it shares with the sweep. Class and key come from what stands
+    /// before `EVIDENCE`; people see all of it.
+    pub fn hook_said(why: impl Into<String>) -> Self {
         let text = why.into();
         if let Some((fixed, _)) = text.split_once(EVIDENCE) {
-            let keep = Self::refused(fixed);
+            let keep = Self::hook_said(fixed);
             return Keep {
                 fixed: Some(fixed.into()),
                 text,
@@ -150,6 +159,35 @@ impl Keep {
             Self::work(text)
         } else {
             Self::plain(text)
+        }
+    }
+
+    /// What an error keeps: the reason in it, met by the steps its context names. An error that
+    /// carries none (a lock not had, a git that failed) is plain.
+    pub fn of_error(e: &anyhow::Error) -> Self {
+        let text = format!("{e:#}");
+        let Some(keep) = e.downcast_ref::<Keep>() else {
+            return Self::plain(text);
+        };
+        let steps = text.strip_suffix(keep.text.as_str()).unwrap_or_default();
+        keep.clone().within(steps)
+    }
+
+    /// The same reason and its evidence (`EVIDENCE`).
+    pub fn seen_now(self, evidence: &str) -> Self {
+        Keep {
+            text: format!("{}{EVIDENCE}{evidence}", self.text),
+            fixed: Some(self.text.into()),
+            ..self
+        }
+    }
+
+    /// The same reason with `end` after it, e.g. what was not done.
+    pub fn then(self, end: &str) -> Self {
+        Keep {
+            text: format!("{}{end}", self.text),
+            unreadable: self.unreadable.map(|u| format!("{u}{end}").into()),
+            ..self
         }
     }
 
@@ -217,6 +255,8 @@ impl std::fmt::Display for Keep {
     }
 }
 
+impl std::error::Error for Keep {}
+
 /// A test reads the text as a string.
 #[cfg(test)]
 impl std::ops::Deref for Keep {
@@ -239,7 +279,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_retires_refusal_is_classed_by_the_phrases_it_shares() {
+    fn a_hooks_words_are_classed_by_the_phrases_they_share_with_the_sweep() {
         for (why, class) in [
             ("/w has 2 uncommitted changes; nothing removed", Class::Work),
             ("a submodule with uncommitted or unpushed work", Class::Work),
@@ -251,14 +291,14 @@ mod tests {
             ("unproven: git could not name its modules dir", Class::Plain),
             ("/w still has processes in it ([4])", Class::Plain),
         ] {
-            assert_eq!(Keep::refused(why).class(), class, "{why}");
+            assert_eq!(Keep::hook_said(why).class(), class, "{why}");
         }
     }
 
     #[test]
     fn a_wrapper_keeps_the_class_and_names_the_episode() {
         let git = Keep::git(&["status"], "git status: fatal: x".into());
-        let unreadable = Keep::refused("in /w: unproven: unreadable /w/db: x");
+        let unreadable = Keep::hook_said("in /w: unproven: unreadable /w/db: x");
         for (keep, class, text, episode) in [
             (
                 Keep::pr_lookup_failed("gh: x").saved_in("/p"),
