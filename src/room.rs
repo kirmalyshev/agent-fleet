@@ -149,11 +149,6 @@ fn of_host(
         if disk < light_tree {
             out.none.push("disk".into());
         }
-        // Only disk too small for a heavy tree while heavy was open: light takes less, so one of
-        // the two above holds. Never an unexplained zero.
-        if out.none.is_empty() {
-            out.none.extend(out.no_heavy.clone());
-        }
     }
     out
 }
