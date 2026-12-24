@@ -61,7 +61,8 @@ After [Install](#install), run the hub and host as in the quick start. Then:
 - Start a coordinator: `agent-fleet coordinator claude --pane <herdr pane at a shell prompt>`.
 - Give your person the address `agent-fleet ui --url` prints and the lines `agent-fleet init` ends
   with.
-- If the hub is on another machine than theirs, they run the two `ssh` commands `init` prints.
+- If the hub is on another machine than theirs, give them the steps under
+  [The hub on your own server](#the-hub-on-your-own-server); they run them, not you.
 - Do not open the TUI unless they ask. Never print the token into your chat.
 
 ## Quick start
@@ -88,6 +89,20 @@ agent-fleet spawn owner/repo#123       # an agent on issue 123
 agent-fleet ps                         # what every agent is doing
 agent-fleet retire <agent>             # close it and clean up
 ```
+
+### The hub on your own server
+
+The hub and its agents run on a server you reach over ssh, and you look at the board on your own
+computer. Nothing is installed there, and no port is opened on the server.
+
+- With Cursor or VS Code: open the server over its Remote SSH and run `agent-fleet ui` in the
+  editor's terminal. The board opens in your computer's browser.
+- With plain ssh: run `agent-fleet ui` on the server. Run the `ssh -N` line it prints on your own
+  computer, leave it open, and open the address it prints in that computer's browser.
+
+Over plain ssh, `ui` fills in the user, address and port it can tell; behind NAT it leaves the
+address to you. The address it prints in your terminal signs you in, so do not share it. To keep the hub
+running after you log out, [run it as a service](docs/GUIDE.md#run-the-hub-and-host-as-services).
 
 ## How it works
 

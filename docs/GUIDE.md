@@ -186,6 +186,37 @@ agent-fleet hub --listen 127.0.0.1:7799 &       # later commands find this hub t
 An agent's CLI reads its pane shell's environment, not yours: export the same two variables in
 that shell before you start the agent, or its commands go to your other fleet.
 
+### The hub on your own server
+
+The hub and its agents run on a server you reach over ssh, and you look at the board on your own
+computer. Nothing is installed there, and no port is opened on the server.
+
+- With Cursor or VS Code: open the server over its Remote SSH and run `agent-fleet ui` in the
+  editor's terminal. The board opens in your computer's browser.
+- With plain ssh: run `agent-fleet ui` on the server. Run the `ssh -N` line it prints on your own
+  computer, leave it open, and open the address it prints in that computer's browser.
+
+Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `agent-fleet ui` still
+runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
+computer and forwards the port. That helper takes the signed-in address on its command line, which
+other users of the server can see while it runs. Without `$BROWSER`, or when it fails, `ui` opens no
+browser and prints a line such as this and the board's address. It does the same on a Linux server
+with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
+herdr run as a service, and leaves the address to you:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710 you@203.0.113.7
+```
+
+- The signed-in address is printed only to a person's terminal. Run by an agent, or with a pipe,
+  `ui` prints the address without the token. It stays in your terminal's scrollback.
+- The address behind NAT is not known, so you fill it in. Through a jump host, or with a name in
+  `~/.ssh/config`, use what you type to ssh.
+- If the port is taken on your computer, the line fails. Change the first port number and the one
+  in the address.
+- herdr keeps the `SSH_CONNECTION` it was started with. At the server's own screen,
+  `env -u SSH_CONNECTION -u TMUX agent-fleet ui` opens the browser there.
+
 ## Sessions you started yourself
 
 An agent you already run in your own terminal, your own tmux server included, is not a fleet
@@ -1422,7 +1453,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
 | `state` | The folded state |
-| `ui` | The board in the browser (live, every status), or with --text here |
+| `ui` | The board in the browser (live, every status), or with --text here. Over ssh: the line that opens it on your own computer |
 
 ## Security
 

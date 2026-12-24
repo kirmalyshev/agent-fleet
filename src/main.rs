@@ -86,7 +86,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::json;
 
 use cli::coordinator::machine_config;
-use cli::ctx::{Ctx, host_name, open_board, read_token, short};
+use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
     ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
@@ -1104,7 +1104,7 @@ async fn main() -> Result<()> {
             if *url {
                 println!("{hub}/");
             } else {
-                open_board(&hub, &read_token(&ctx)?)?;
+                cli::remote_board::show(&ctx, &hub)?;
             }
         }
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,

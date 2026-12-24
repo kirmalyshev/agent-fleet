@@ -6,6 +6,7 @@ pub(crate) mod ctx;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod merges;
+pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
 pub(crate) mod teardown;
@@ -790,7 +791,8 @@ pub(crate) enum Cmd {
         #[arg(long, required = true)]
         json: bool,
     },
-    /// The board in the browser (live, every status), or with --text here.
+    /// The board in the browser (live, every status), or with --text here. Over ssh: the line
+    /// that opens it on your own computer.
     Ui {
         /// Print the board here instead of opening it in the browser.
         #[arg(long)]

@@ -48,6 +48,9 @@ Say:
 
 > Open the agent-fleet web board for me, signed in.
 
+Is the fleet on a server you reach over ssh? Then follow
+[The hub on your own server](../README.md#the-hub-on-your-own-server) instead.
+
 You need two tabs. **Inbox** holds the questions for you. **Talk** is where you talk to the
 coordinator.
 

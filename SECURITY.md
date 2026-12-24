@@ -72,6 +72,10 @@ against slips, not against an agent set on evading it. See
 `0.0.0.0` and `::`. It speaks plain HTTP: there is no TLS, so the token and every event cross
 the network in clear text. Bind it to a non-loopback address only on a network you trust.
 
+**Opening the board.** `agent-fleet ui` hands the signed-in address, token included, to `$BROWSER`
+(or the system's opener) on its command line, so on a server shared with other users the address is
+briefly visible to them.
+
 **`self-update`.** Anyone with the shared token can write `update.requested`, which makes every
 host pull `main`, rebuild and restart. Treat the token as the right to restart the fleet, and
 `main` of your clone as code every host will run.
