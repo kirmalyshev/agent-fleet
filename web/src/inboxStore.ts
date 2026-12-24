@@ -70,7 +70,7 @@ async function undo(ask: string, held: string): Promise<Undone> {
 export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), keep: unsaved => write(UNSAVED, unsaved)});
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean};
+export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean; avoidable?: boolean};
 /** `open` holds which columns and questions a person opened or closed. */
 type Kept = {filter: string; cards: Readonly<Record<string, Card>>; open: Readonly<Record<string, boolean>>};
 

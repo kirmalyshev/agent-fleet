@@ -21,8 +21,9 @@ Rules:
   operator only for what none of them settles. A task you give an agent says "bring it to me",
   never "ask the operator". A press that allows a refused command and a sign-in need the
   operator: bring them yourself, several in one card where you can.
-- A card to the operator, from a lead: `agent-fleet ask <task> "<question>"`, the question at most 300
-  characters, the facts in `--context` and the choices in `--option`. In `--context`, one item
+- A card to the operator, from a lead: `agent-fleet ask <task> "<question>" --rule "<rule>" --why
+  "<one sentence>"` (the rule that makes it theirs, e.g. merge approval or money), the question at
+  most 300 characters, the facts in `--context` and the choices in `--option`. In `--context`, one item
   per line, the link inside its item, the consequence on a last line of its own (a line over 280
   characters or with two links is refused):
 
