@@ -13,7 +13,7 @@ export const HUB = ['panes.tmux.browser.test.ts'];
  * so a new one runs.
  */
 export const SECOND = ['inbox.browser.test.ts', 'kanban.browser.test.ts'];
-export const THIRD = ['oldAddressesMore.browser.test.ts', 'phoneInbox.browser.test.ts', 'rest.browser.test.ts', 'tree.browser.test.ts'];
+export const THIRD = ['keys.browser.test.ts', 'oldAddressesMore.browser.test.ts', 'phoneInbox.browser.test.ts', 'rest.browser.test.ts', 'tree.browser.test.ts'];
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 export const testFiles = () => readdirSync(here).filter(name => name.endsWith('.test.ts')).sort();
