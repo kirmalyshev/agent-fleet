@@ -633,18 +633,18 @@ pub fn coordinator_argv(
     }
 }
 
-/// The root's lean flags (#1162): the spawned agents' own (`spawn::lean_claude_args`), with the
+/// The root's lean flags (#1162): the spawned agents' own (`lean::root_args`), with the
 /// settings and MCP files in `<cfg_dir>/lean`.
 pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     let c = coordinator_config(cfg_dir)?;
     let received = crate::files::received_for(cfg_dir);
-    let keep = crate::spawn::Keep {
+    let keep = crate::lean::Keep {
         received: received.as_deref(),
         mcp: &c.mcp,
         connectors: c.connectors,
         checkout: None,
     };
-    crate::spawn::lean_claude_args(&cfg_dir.join("lean"), &keep).context("lean start")
+    crate::lean::root_args(&cfg_dir.join("lean"), &keep).context("lean start")
 }
 
 /// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
@@ -769,7 +769,7 @@ pub fn terminal_skills(
             };
             if let Some(w) = TERMINAL_WORDS
                 .into_iter()
-                .find(|w| crate::spawn::has_word(&text, w))
+                .find(|w| crate::cmdline::has_word(&text, w))
             {
                 out.push((*kind, f, w));
             }

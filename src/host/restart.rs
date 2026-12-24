@@ -477,13 +477,13 @@ impl Host {
                     // Before `/exit`, so a failed write leaves the agent as it is; claude reads
                     // the file only as it starts.
                     if let Some((file, servers)) = &plan.mcp
-                        && let Err(e) = crate::spawn::write_mcp(file, servers)
+                        && let Err(e) = crate::lean::write_mcp(file, servers)
                     {
                         return refuse(format!("{e:#}"));
                     }
                     // A line that stays the old one is no reason to refuse the restart.
                     if let Some(file) = &plan.settings
-                        && let Err(e) = crate::spawn::refresh_status_line(file)
+                        && let Err(e) = crate::lean::refresh_status_line(file)
                     {
                         eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
                     }
@@ -636,7 +636,7 @@ impl Host {
                     } else {
                         let screen = crate::stuck::screen_of(self, pane).await;
                         let ready = screen.is_some_and(|s| {
-                            plan.kind != "claude" || crate::spawn::claude_ready(&s)
+                            plan.kind != "claude" || crate::screens::claude_ready(&s)
                         });
                         if resting(&got) && ready {
                             break;

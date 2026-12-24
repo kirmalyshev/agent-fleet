@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use anyhow::Context;
+
 /// Set, these name another repository, index or object store, and git follows them over `-C`. A
 /// command run from a git hook has some of them.
 const ELSEWHERE: [&str; 8] = [
@@ -66,6 +68,22 @@ pub(crate) fn scrub_git_env(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// `git -C dir args`' stdout as it is; Err names the command and carries its stderr.
+pub(crate) async fn text(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = command_async(dir, args)
+        .output()
+        .await
+        .with_context(|| format!("run git {}", args.join(" ")))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// `git -C dir args`: Ok(stdout) on exit 0, Err(stderr) otherwise.
 pub(crate) async fn answer(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = command_async(dir, args);
@@ -124,7 +142,7 @@ mod tests {
         let before = index();
         let args = ["status", "--porcelain"];
         assert_eq!(crate::worktree::git(t.path(), &args).as_deref(), Some(""));
-        assert_eq!(crate::spawn::git(t.path(), &args).await.unwrap(), "");
+        assert_eq!(super::text(t.path(), &args).await.unwrap(), "");
         assert_eq!(index(), before, "a status of the fleet wrote the index");
         // git as it is does write it, so the lines above say something.
         let plain = Command::new("git")
@@ -175,7 +193,7 @@ mod tests {
             assert!(std::env::var_os("GIT_DIR").is_some());
             let own = tree.join(".git").to_string_lossy().into_owned();
             assert_eq!(crate::worktree::git(tree, &head), Some(own.clone()));
-            assert_eq!(crate::spawn::git(tree, &head).await.unwrap().trim(), own);
+            assert_eq!(super::text(tree, &head).await.unwrap().trim(), own);
             let status = crate::worktree::git(tree, &["status", "--porcelain"]);
             assert_eq!(status.as_deref(), Some(""));
             return;

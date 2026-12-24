@@ -754,7 +754,7 @@ impl T3Code {
             std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
         }
         let base = Some(s("base")).filter(|b| !b.is_empty()).unwrap_or("HEAD");
-        crate::spawn::git(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
+        crate::git::text(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
         let tree = crate::scan::real(&tree);
         match self.reserve(&tree, Some(&tree)) {
             Ok(key) => Ok(json!({
@@ -768,7 +768,7 @@ impl T3Code {
                     &["worktree", "remove", "--force", tree.as_str()][..],
                     &["branch", "-D", branch][..],
                 ] {
-                    let _ = crate::spawn::git(checkout, args).await;
+                    let _ = crate::git::text(checkout, args).await;
                 }
                 Err(acted(e))
             }
@@ -1001,7 +1001,7 @@ impl T3Code {
                     args.push("--force");
                 }
                 args.push(&tree);
-                crate::spawn::git(Path::new(&main), &args)
+                crate::git::text(Path::new(&main), &args)
                     .await
                     .map_err(acted)?;
                 Ok(json!({}))

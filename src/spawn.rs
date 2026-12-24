@@ -26,26 +26,6 @@ mod grok;
 mod pane;
 mod programs;
 
-/// The lean-start flags for the root coordinator's claude (#1162), through the same
-/// `browser_off_args` every spawned claude uses: the fleet's hooks and status line in
-/// `<scratch>/fleet-settings.json`, no user plugins, skills, MCP servers, CLAUDE.md or browser server.
-pub(crate) fn lean_claude_args(
-    scratch: &std::path::Path,
-    keep: &programs::Keep<'_>,
-) -> anyhow::Result<Vec<String>> {
-    // A test never reads the operator's own configs.
-    let home = if cfg!(test) {
-        crate::tmpdir::base()
-    } else {
-        crate::tmpdir::home()
-    }
-    .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))?;
-    let config = programs::agent_config("claude", &[], &Default::default(), &home, |v| {
-        std::env::var_os(v).filter(|_| !cfg!(test))
-    })
-    .ok_or_else(|| anyhow::anyhow!("lean start: no claude config"))?;
-    programs::lean_claude_args(&config, scratch, keep)
-}
 mod routing;
 pub(crate) use routing::HOST_DOWN_AFTER;
 
@@ -55,6 +35,9 @@ pub(crate) use routing::*;
 
 use crate::brief::*;
 use crate::fleet_config::*;
+use crate::git::text as git;
+use crate::lean::*;
+use crate::screens::*;
 
 use crate::handoff::{
     fresh_handoff_path, handed_tree_problem, handoff_attempts, handoff_moves, handoff_tell_result,
@@ -170,21 +153,6 @@ fn fetch_remote(origin: &str, slug: &str) -> String {
     } else {
         format!("https://github.com/{slug}.git")
     }
-}
-
-pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = crate::git::command_async(dir, args)
-        .output()
-        .await
-        .with_context(|| format!("run git {}", args.join(" ")))?;
-    if !out.status.success() {
-        bail!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub(crate) fn label_of(r: &SpawnRequested) -> String {
@@ -3772,7 +3740,7 @@ pub(crate) mod tests {
         assert!(!host.is_busy(), "the refused guard is not counted");
     }
 
-    pub(super) fn host_at(dir: &Path, sock: PathBuf, stuck_act: bool) -> Arc<Host> {
+    pub(crate) fn host_at(dir: &Path, sock: PathBuf, stuck_act: bool) -> Arc<Host> {
         host_of(dir, host_cfg(dir, sock, stuck_act))
     }
 
@@ -6145,10 +6113,10 @@ profile = "devin"
     }
 
     /// codex's startup screen for a hook it has not reviewed (#368).
-    pub(super) const HOOK_REVIEW: &str = "  ⚠ 1 hook needs review before it can run\n\n  (SessionStart: 3 installed, 1 needs review)   t trust all · enter review\n";
+    pub(crate) const HOOK_REVIEW: &str = "  ⚠ 1 hook needs review before it can run\n\n  (SessionStart: 3 installed, 1 needs review)   t trust all · enter review\n";
 
     /// codex 0.172's first startup dialog for a new or changed hook (#368).
-    pub(super) const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
+    pub(crate) const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
 
     /// #813: a trust entry on herdr's folder for this repo's trees lets a fresh claude spawn
     /// through; the same spawn with none is refused before any herdr call.
@@ -6189,10 +6157,10 @@ profile = "devin"
     }
 
     /// Claude Code 2.1's input box at rest, as a fresh pane shows it.
-    pub(super) const READY_BOX: &str = " ▐▛███▜▌   Claude Code v2.1\n\n────────────────────────\n❯ Try \"how do I log an error?\"\n────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+    pub(crate) const READY_BOX: &str = " ▐▛███▜▌   Claude Code v2.1\n\n────────────────────────\n❯ Try \"how do I log an error?\"\n────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
 
     /// Claude Code 2.1's folder-trust dialog, as a fresh untrusted folder shows it (#487).
-    pub(super) const CLAUDE_TRUST: &str = "────────\n Accessing workspace:\n\n /work/repo\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n";
+    pub(crate) const CLAUDE_TRUST: &str = "────────\n Accessing workspace:\n\n /work/repo\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n";
 
     #[tokio::test]
     async fn a_hook_review_screen_fails_the_spawn_without_a_key() {
@@ -6212,7 +6180,7 @@ profile = "devin"
     }
 
     /// `tmux capture-pane` of a signed-out `cursor-agent` 2026.10.01 in a 40-row pane.
-    pub(super) const CURSOR_LOGIN: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\
+    pub(crate) const CURSOR_LOGIN: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\
 \x20                                              Cursor Agent\n\
 \x20                                              v2026.10.01-e373342\n\
 \x20                                              Press any key to log in...\n\
@@ -11445,7 +11413,7 @@ profile = "devin"
         (host, got, stub.calls())
     }
 
-    pub(super) fn codex_pane(above: &str) -> String {
+    pub(crate) fn codex_pane(above: &str) -> String {
         format!(
             "› TASK 7: go\n\n\n{above}\n\n\n› Ask Codex to do anything\n\n  gpt medium · ~/w/x-1 · Ready · 5h 0% left\n  ← for agents · ? for shortcuts\n"
         )
@@ -11512,7 +11480,7 @@ profile = "devin"
     }
 
     /// codex 0.172's pre-limit model-switch picker (#385); wording from the binary's strings.
-    pub(super) const SWITCH_PICKER: &str = "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n  3. Keep current model (never show again)   Hide future rate limit reminders about switching models\n\n  Press enter to confirm or esc to go back\n";
+    pub(crate) const SWITCH_PICKER: &str = "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n  3. Keep current model (never show again)   Hide future rate limit reminders about switching models\n\n  Press enter to confirm or esc to go back\n";
 
     #[tokio::test]
     async fn a_switch_picker_spawn_fails_without_a_key() {

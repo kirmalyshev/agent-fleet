@@ -199,10 +199,10 @@ fn screen_status(kind: &str, screen: &str) -> &'static str {
     if working {
         "working"
     } else if crate::stuck::dialog_open(screen)
-        || crate::spawn::blocking_screen(Some(kind), screen).is_some()
+        || crate::screens::blocking_screen(Some(kind), screen).is_some()
     {
         "blocked"
-    } else if crate::spawn::claude_ready(screen) {
+    } else if crate::screens::claude_ready(screen) {
         "idle"
     } else {
         "unknown"
@@ -637,7 +637,7 @@ impl Tmux {
             &["worktree", "remove", "--force", tree][..],
             &["branch", "-D", branch][..],
         ] {
-            if let Err(e) = crate::spawn::git(checkout, args).await {
+            if let Err(e) = crate::git::text(checkout, args).await {
                 eprintln!("agent-fleet host: tmux: undo worktree {tree}: {e:#}");
             }
         }
@@ -660,7 +660,7 @@ impl Tmux {
         let tree = path.to_string_lossy().into_owned();
         std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
         let base = Some(s("base")).filter(|b| !b.is_empty()).unwrap_or("HEAD");
-        crate::spawn::git(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
+        crate::git::text(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
         let tree = crate::scan::real(&tree);
         let mut res = match self.window_in(&tree, s("label")).await {
             Ok(res) => res,
@@ -1024,7 +1024,7 @@ impl Tmux {
                     args.push("--force");
                 }
                 args.push(&tree);
-                crate::spawn::git(Path::new(&main), &args)
+                crate::git::text(Path::new(&main), &args)
                     .await
                     .map_err(acted)?;
                 Ok(json!({}))
