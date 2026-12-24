@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 
-use crate::client::{Client, Refused};
+use crate::client::Client;
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
@@ -1312,70 +1312,48 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<State>>,
 {
-    let deadline = tokio::time::Instant::now() + limit;
     // host → whether it got there
     let mut done: BTreeMap<&str, bool> = BTreeMap::new();
     let mut last = None;
-    let mut last_err: Option<String> = None;
-    loop {
-        match fetch().await {
-            Ok(s) => {
-                for h in hosts {
-                    if done.contains_key(h.as_str()) {
-                        continue;
-                    }
-                    let Some(r) = s.updates.get(id).and_then(|u| u.results.get(h)) else {
-                        continue;
-                    };
-                    let runs = s.hosts.get(h).and_then(|x| x.commit.as_deref());
-                    if !r.ok() {
-                        println!("{h}  refused: {}", r.error().unwrap_or("?"));
-                        done.insert(h, false);
-                    } else if runs == r.commit() {
-                        println!("{h}  runs {}", short(runs));
-                        done.insert(h, true);
-                    }
-                }
-                last = Some(s);
+    let all = |s: State| {
+        for h in hosts {
+            if done.contains_key(h.as_str()) {
+                continue;
             }
-            Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                bail!("waiting for the update results: {e:#}");
-            }
-            Err(e) => {
-                let e = format!("{e:#}");
-                if last_err.as_deref() != Some(e.as_str()) {
-                    eprintln!("waiting: the hub did not answer: {e}");
-                    last_err = Some(e);
-                }
+            let Some(r) = s.updates.get(id).and_then(|u| u.results.get(h)) else {
+                continue;
+            };
+            let runs = s.hosts.get(h).and_then(|x| x.commit.as_deref());
+            if !r.ok() {
+                println!("{h}  refused: {}", r.error().unwrap_or("?"));
+                done.insert(h, false);
+            } else if runs == r.commit() {
+                println!("{h}  runs {}", short(runs));
+                done.insert(h, true);
             }
         }
-        if done.len() == hosts.len() {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            for h in hosts.iter().filter(|h| !done.contains_key(h.as_str())) {
-                let s = last.as_ref();
-                let runs = s
-                    .and_then(|s| s.hosts.get(h))
-                    .and_then(|x| x.commit.as_deref());
-                match s.and_then(|s| s.updates.get(id)?.results.get(h)) {
-                    None => println!("{h}  no answer (still runs {})", short(runs)),
-                    Some(r) => println!(
-                        "{h}  built {} but still runs {} — it restarts after a merge gate running on it (at most 3 h); with none, did its supervisor restart it?",
-                        short(r.commit()),
-                        short(runs)
-                    ),
-                }
+        last = Some(s);
+        (done.len() == hosts.len()).then_some(())
+    };
+    if let Err(why) = crate::client::follow(fetch, "update results", poll, limit, all).await? {
+        for h in hosts.iter().filter(|h| !done.contains_key(h.as_str())) {
+            let s = last.as_ref();
+            let runs = s
+                .and_then(|s| s.hosts.get(h))
+                .and_then(|x| x.commit.as_deref());
+            match s.and_then(|s| s.updates.get(id)?.results.get(h)) {
+                None => println!("{h}  no answer (still runs {})", short(runs)),
+                Some(r) => println!(
+                    "{h}  built {} but still runs {} — it restarts after a merge gate running on it (at most 3 h); with none, did its supervisor restart it?",
+                    short(r.commit()),
+                    short(runs)
+                ),
             }
-            bail!(
-                "not every host runs its new build after {} min{}",
-                limit.as_secs() / 60,
-                last_err
-                    .map(|e| format!(" (the hub's last error: {e})"))
-                    .unwrap_or_default()
-            );
         }
-        tokio::time::sleep(poll).await;
+        bail!(
+            "not every host runs its new build after {} min{why}",
+            limit.as_secs() / 60
+        );
     }
     if done.values().any(|ok| !ok) {
         bail!("some hosts refused the update");

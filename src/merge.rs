@@ -2370,41 +2370,25 @@ pub async fn wait_result(
     client: &crate::client::Client,
     id: &str,
 ) -> Result<crate::event::MergeResult> {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let mut last: Option<String> = None;
     let mut waits = None;
-    loop {
-        match client.state().await {
-            Ok(s) => {
-                if let Some(r) = s.merges.get(id).and_then(|m| m.result.clone()) {
-                    return Ok(r);
-                }
-                // Said when it appears and when it changes, not at each poll.
-                if let Some(why) = news(&mut waits, s.merges.get(id)) {
-                    eprintln!("waiting for the merge result: {why}");
-                }
-                last = None;
-            }
-            Err(e) if e.downcast_ref::<crate::client::Refused>().is_some() => {
-                bail!("waiting for the merge result: {e:#}");
-            }
-            Err(e) => {
-                let e = format!("{e:#}");
-                if last.as_deref() != Some(e.as_str()) {
-                    eprintln!("waiting for the merge result: the hub: {e}");
-                }
-                last = Some(e);
-            }
+    let result = |s: crate::state::State| {
+        let merge = s.merges.get(id);
+        let done = merge.and_then(|m| m.result.clone());
+        // Said when it appears and when it changes, not at each poll.
+        if done.is_none()
+            && let Some(why) = news(&mut waits, merge)
+        {
+            eprintln!("waiting for the merge result: {why}");
         }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "no merge.result for {id} within 75 min: the host may be down (or too old an agent-fleet to answer merge requests){}",
-                last.map(|e| format!("; last hub error: {e}"))
-                    .unwrap_or_default()
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
+        done
+    };
+    let poll = Duration::from_secs(2);
+    let done = crate::client::follow(|| client.state(), "merge result", poll, WAIT, result).await?;
+    done.map_err(|last| {
+        anyhow!(
+            "no merge.result for {id} within 75 min: the host may be down (or too old an agent-fleet to answer merge requests){last}"
+        )
+    })
 }
 
 /// This machine's checkout of `repo` for its gate: the connected one (`agent-fleet repo add`,
