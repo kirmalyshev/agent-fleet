@@ -246,6 +246,38 @@ async fn a_tmux_pane_is_shown_typed_into_and_read_back() {
 }
 
 #[tokio::test]
+async fn fast_typing_with_pastes_and_control_keys_arrives_in_order() {
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let (mut socket, _) = fleet.lead().await;
+    let mut want = String::new();
+    // Sent without waiting, as keys held down are.
+    for i in 0..60 {
+        for (input, bytes) in [
+            (
+                json!({"type": "text", "text": format!("{i};")}),
+                format!("{i};"),
+            ),
+            (json!({"type": "text", "text": "k"}), "k".into()),
+            (json!({"type": "text", "text": "\u{3}"}), "\u{3}".into()),
+            (json!({"type": "paste", "text": "p;"}), "p;".into()),
+            (json!({"type": "key", "key": "left"}), "\u{1b}[D".into()),
+            (json!({"type": "text", "text": "\r"}), "\r".into()),
+        ] {
+            say(&mut socket, input).await;
+            want.push_str(&bytes);
+        }
+    }
+    until("all of it, in order", || fleet.rig.read("pay.got") == want).await;
+    assert_eq!(
+        fleet.tmux.run(&["list-buffers"]),
+        "",
+        "no text stays behind"
+    );
+}
+
+#[tokio::test]
 async fn only_the_fleets_own_pane_with_its_agent_is_opened_or_typed_into() {
     let Some(fleet) = Fleet::start().await else {
         return;
