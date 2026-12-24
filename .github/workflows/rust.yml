@@ -53,6 +53,9 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+    - uses: ./.github/actions/rust-cache
+      timeout-minutes: 5
+      continue-on-error: true
     - name: Clippy for the Mac target
       timeout-minutes: 7
       run: scripts/clippy-mac.sh
