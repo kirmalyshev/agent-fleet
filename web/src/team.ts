@@ -16,6 +16,12 @@ export function named({under = {}, state}: {under?: Record<string, string>; stat
   return head === who ? {head: short(who), member: undefined} : {head: short(head), member: short(who)};
 }
 
+/** The one seat all of `agents` stand under, when none of them is that seat. */
+export function foldsUnder(under: Record<string, string> = {}, agents: string[]): string | undefined {
+  const [head, ...others] = new Set(agents.map(id => under[id]));
+  return others.length ? undefined : head;
+}
+
 /** A quiet pane says nothing is wrong, and a question is waiting, not being stuck. */
 const isStuck = (a: AgentRow) => (a.stuck ? !['waiting', 'question'].includes(a.stuck.cause) : a.state === 'blocked');
 

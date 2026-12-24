@@ -57,3 +57,16 @@ test('paths show ~/, only http(s) is a link, an empty filter matches all', () =>
   assert.equal(webUrl('HTTPS://example.com'), true);
   assert.equal(matches('  ', 'anything'), true);
 });
+
+test('worktrees whose agents all stand under one lead fold under it, in the tree and by name in the table', () => {
+  const data = fleet();
+  const [busy, idle] = Object.keys(data.state.agents);
+  const lead = 'agent:studio/storefront/checkout-lead';
+  data.under = {[busy]: lead, [idle]: lead};
+  const tree = treeRows(data, '');
+  assert.deepEqual(tree.repos[0].teams.map(t => [t.name, t.rows.map(r => r.key), t.isFound]), [['checkout-lead', ['w1'], false]]);
+  assert.ok(!tree.repos[0].active.some(row => row.key === 'w1'));
+  assert.equal(treeRows(data, 'payments-reviewer').repos[0].teams[0].isFound, true);
+  const row = worktreeRows(data, '')[0].shown.find(r => r.key === 'w1')!;
+  assert.deepEqual([row.agents, row.members.length], [['checkout-lead'], 2]);
+});
