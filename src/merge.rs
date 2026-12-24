@@ -303,6 +303,15 @@ pub struct Ask<'a> {
     /// The unit of every wait (1 s; the tests use 0): `mergeable` 5 × 6, checks 27 × 20, the
     /// merge's landing 5 × 3.
     pub tick: Duration,
+    /// How long one `gh` of the merge may run (`crate::gh::LIMIT`; a test uses less). One that
+    /// gives no answer refuses the merge.
+    pub gh_limit: Duration,
+}
+
+impl Ask<'_> {
+    async fn run_gh(&self, args: &[&str], ok_codes: &[i32]) -> Result<String> {
+        gh_within(self.gh, args, ok_codes, self.gh_limit).await
+    }
 }
 
 /// A merged PR.
@@ -335,13 +344,11 @@ fn not_found(e: &anyhow::Error) -> bool {
 /// `gh args`' stdout; Err carries its stderr. `ok_codes` are exit codes that still answer
 /// (`gh pr checks` exits 8 while checks are pending).
 async fn gh(bin: &str, args: &[&str], ok_codes: &[i32]) -> Result<String> {
-    let out = tokio::process::Command::new(bin)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("run gh {}", args.join(" ")))?;
+    gh_within(bin, args, ok_codes, crate::gh::LIMIT).await
+}
+
+async fn gh_within(bin: &str, args: &[&str], ok_codes: &[i32], limit: Duration) -> Result<String> {
+    let out = crate::gh::output(bin, args, limit).await?;
     let code = out.status.code().unwrap_or(-1);
     // An allowed failure still has to answer: empty stdout is the plain failure it looks like.
     if !out.status.success() && (!ok_codes.contains(&code) || out.stdout.is_empty()) {
@@ -366,20 +373,20 @@ struct Pr {
 
 async fn pr_view(a: &Ask<'_>) -> Result<Pr> {
     let n = a.pr.to_string();
-    let out = gh(
-        a.gh,
-        &[
-            "pr",
-            "view",
-            &n,
-            "-R",
-            a.repo,
-            "--json",
-            "state,headRefOid,baseRefName,mergeable,mergeCommit",
-        ],
-        &[],
-    )
-    .await?;
+    let out = a
+        .run_gh(
+            &[
+                "pr",
+                "view",
+                &n,
+                "-R",
+                a.repo,
+                "--json",
+                "state,headRefOid,baseRefName,mergeable,mergeCommit",
+            ],
+            &[],
+        )
+        .await?;
     let v: Value = serde_json::from_str(&out).context("gh pr view: bad JSON")?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let pr = Pr {
@@ -1007,9 +1014,7 @@ fn contents_url(repo: &str, path: &str, base: &str) -> String {
 /// is an ancestor of the PR's. A pin that cannot be proved forward is refused like a rewind.
 async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let files = format!("repos/{}/pulls/{}/files", a.repo, a.pr);
-    let out = gh(
-        a.gh,
-        &[
+    let out = a.run_gh(&[
             "api",
             "--paginate",
             &files,
@@ -1032,18 +1037,18 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
         let at_base = contents_url(a.repo, &path, base);
         // A `-1 +1` patch is a pin the merge base had: one the base branch lacks (removed there,
         // or a token that cannot read it) is not provably forward, so it refuses too.
-        let main = gh(
-            a.gh,
-            &[
-                "api",
-                &at_base,
-                "--jq",
-                "[.type, .sha, (.submodule_git_url // \"\")] | @json",
-            ],
-            &[],
-        )
-        .await
-        .with_context(|| format!("#{}: {path}'s pin on {base} is unreadable", a.pr))?;
+        let main = a
+            .run_gh(
+                &[
+                    "api",
+                    &at_base,
+                    "--jq",
+                    "[.type, .sha, (.submodule_git_url // \"\")] | @json",
+                ],
+                &[],
+            )
+            .await
+            .with_context(|| format!("#{}: {path}'s pin on {base} is unreadable", a.pr))?;
         let (kind, old, url): (String, String, String) =
             serde_json::from_str(main.trim()).context("gh api contents: bad JSON")?;
         if kind != "submodule" || old == new {
@@ -1051,22 +1056,22 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
         }
         let forward = match github_slug(&url, a.repo) {
             None => Err(format!("{url} is not on GitHub")),
-            Some(sub) => gh(
-                a.gh,
-                &[
-                    "api",
-                    &format!("repos/{sub}/compare/{old}...{new}"),
-                    "--jq",
-                    ".status",
-                ],
-                &[],
-            )
-            .await
-            .map_err(|e| format!("{e:#}"))
-            .and_then(|st| match st.trim() {
-                "ahead" | "identical" => Ok(()),
-                st => Err(format!("{sub} says the PR's pin is {st} of {base}'s")),
-            }),
+            Some(sub) => a
+                .run_gh(
+                    &[
+                        "api",
+                        &format!("repos/{sub}/compare/{old}...{new}"),
+                        "--jq",
+                        ".status",
+                    ],
+                    &[],
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|st| match st.trim() {
+                    "ahead" | "identical" => Ok(()),
+                    st => Err(format!("{sub} says the PR's pin is {st} of {base}'s")),
+                }),
         };
         if let Err(why) = forward {
             let what = format!("{path} moves from {base}'s {old} to {new}, not forward ({why})");
@@ -1085,19 +1090,8 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
 /// Environment that would point git at another repository or inject configuration. SSH and
 /// credential helpers stay inherited; these never do.
 fn scrub_git_env(cmd: &mut tokio::process::Command) {
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
+    crate::git::by_directory(cmd.as_std_mut());
+    for key in ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
         cmd.env_remove(key);
     }
     for (key, _) in std::env::vars_os() {
@@ -1110,11 +1104,8 @@ fn scrub_git_env(cmd: &mut tokio::process::Command) {
 
 /// `git -C dir args`: Ok(stdout) on exit 0, Err(stderr) otherwise.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(std::process::Stdio::null());
+    let mut cmd = crate::git::command_async(dir, args);
+    cmd.stdin(std::process::Stdio::null());
     scrub_git_env(&mut cmd);
     let out = cmd
         .kill_on_drop(true)
@@ -1634,6 +1625,7 @@ pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync
         machine: &Config::default(),
         checkout: &checkout,
         tick: Duration::from_secs(1),
+        gh_limit: crate::gh::LIMIT,
     };
     let say = |l| println!("{l}");
     run_gate(&ask, &s.gate, &s.base, &s.head, &say, on).await
@@ -1778,7 +1770,8 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
     let args = [
         "pr", "view", &pr, "-R", a.repo, "--json", "body", "--jq", ".body",
     ];
-    let body = gh(a.gh, &args, &[])
+    let body = a
+        .run_gh(&args, &[])
         .await
         .with_context(|| format!("#{n}: {base} is red and the PR body is unreadable"))?;
     if crate::red_main::fix_named(&body, &reds) {
@@ -1823,7 +1816,7 @@ async fn required_checks(
     let mut rerun = Rerun::default();
     let polls = if pushed { PUSHED_POLLS } else { 27 };
     for poll in 0..polls {
-        let out = match gh(a.gh, &args, &[1, 8]).await {
+        let out = match a.run_gh(&args, &[1, 8]).await {
             Ok(out) => out,
             // A repository with no checks at all: gh exits 1, empty stdout, and says so on stderr.
             Err(e)
@@ -1936,12 +1929,12 @@ async fn rerun_unrun(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<bool> {
     for (_, job) in &jobs {
-        let read = gh(
-            a.gh,
-            &["api", &format!("repos/{}/actions/jobs/{job}", a.repo)],
-            &[],
-        )
-        .await;
+        let read = a
+            .run_gh(
+                &["api", &format!("repos/{}/actions/jobs/{job}", a.repo)],
+                &[],
+            )
+            .await;
         let ran = read
             .ok()
             .and_then(|o| serde_json::from_str::<Value>(&o).ok())
@@ -1951,8 +1944,7 @@ async fn rerun_unrun(
         }
     }
     for (name, job) in jobs {
-        gh(
-            a.gh,
+        a.run_gh(
             &[
                 "api",
                 "-X",
@@ -1982,8 +1974,7 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
         sha8(sha),
         reason
     );
-    gh(
-        a.gh,
+    a.run_gh(
         &["api", "-X", "POST", &path, "-f", &format!("body={body}")],
         &[],
     )
@@ -2167,18 +2158,18 @@ pub(crate) async fn run_detaching(
     // their own can break each other (#595). So the base must not have moved past the head.
     // The base can still move between this read and `gh pr merge`; the check narrows the window.
     if cfg.merge.up_to_date {
-        let st = gh(
-            a.gh,
-            &[
-                "api",
-                &format!("repos/{}/compare/{}...{head}", a.repo, pr.base),
-                "--jq",
-                ".status",
-            ],
-            &[],
-        )
-        .await
-        .with_context(|| format!("#{n}: cannot tell whether the head contains {}", pr.base))?;
+        let st = a
+            .run_gh(
+                &[
+                    "api",
+                    &format!("repos/{}/compare/{}...{head}", a.repo, pr.base),
+                    "--jq",
+                    ".status",
+                ],
+                &[],
+            )
+            .await
+            .with_context(|| format!("#{n}: cannot tell whether the head contains {}", pr.base))?;
         if !matches!(st.trim(), "ahead" | "identical") {
             bail!(
                 "#{n}: {} moved since the head ({}); update the branch from {} and let its checks run again",
@@ -2207,26 +2198,35 @@ pub(crate) async fn run_detaching(
         main_gate(a, &pr.base, say).await?;
     }
     let nn = n.to_string();
-    gh(
-        a.gh,
-        &[
-            "pr",
-            "merge",
-            &nn,
-            "-R",
-            a.repo,
-            "--squash",
-            "--match-head-commit",
-            &head,
-        ],
-        &[],
-    )
-    .await?;
+    let issued = a
+        .run_gh(
+            &[
+                "pr",
+                "merge",
+                &nn,
+                "-R",
+                a.repo,
+                "--squash",
+                "--match-head-commit",
+                &head,
+            ],
+            &[],
+        )
+        .await;
+    // One that gave no answer may still have merged it: only GitHub showing that counts.
+    let unanswered = match issued {
+        Ok(_) => None,
+        Err(e) if crate::gh::timed_out(&e) => {
+            say(format!("#{n}: {e:#}: reading whether GitHub merged it"));
+            Some(e)
+        }
+        Err(e) => return Err(e),
+    };
     // From here the merge is issued: a read that fails or lags is not a refusal.
     for _ in 0..5 {
         tokio::time::sleep(a.tick * 3).await;
         match pr_view(a).await {
-            Ok(p) if p.state == "MERGED" => {
+            Ok(p) if p.state == "MERGED" && (unanswered.is_none() || p.head == head) => {
                 if let Some(reason) = a.skip_review
                     && let Err(e) = post_skip_review(a, &approved_sha, reason).await
                 {
@@ -2243,6 +2243,9 @@ pub(crate) async fn run_detaching(
             Ok(_) => {}
             Err(e) => say(format!("#{n}: reading the merged PR: {e:#}")),
         }
+    }
+    if let Some(e) = unanswered {
+        bail!("#{n}: gh pr merge gave no answer and the PR is not MERGED: ask again ({e:#})");
     }
     say(format!(
         "#{n}: gh pr merge answered, but the PR is not MERGED after 15 s (a merge queue, or GitHub lagging): check it"
@@ -2514,6 +2517,9 @@ mod tests {
 
     pub(super) const H: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    /// How long a test waits for a `gh` that hangs; the others of that test must end within it.
+    const HANG: Duration = Duration::from_secs(5);
+
     /// A fake `gh` answering from files in its own directory, logging every call to `calls`.
     pub(super) struct Fake {
         pub(super) dir: tempfile::TempDir,
@@ -2528,6 +2534,11 @@ mod tests {
                 r#"#!/bin/sh
 d={d}
 echo "$*" >> $d/calls
+if [ -f $d/hang ]; then
+  case "$*" in
+    "$(cat $d/hang)"*) [ -f $d/hang_merges ] && touch $d/merged; sleep 600 ;;
+  esac
+fi
 base=$(cat $d/base 2>/dev/null || echo main)
 case "$*" in
   "pr view 7 -R o/r --json state,headRefOid,baseRefName,mergeable,mergeCommit")
@@ -2627,6 +2638,9 @@ esac
             hub_now: Option<&HubNow>,
         ) -> (Result<Merged>, Vec<String>) {
             let gh = self.dir.path().join("gh").display().to_string();
+            // Only a call that hangs is waited out: no other test depends on the machine's speed.
+            let hangs = self.dir.path().join("hang").exists();
+            let gh_limit = if hangs { HANG } else { crate::gh::LIMIT };
             let checkout = self.dir.path().join("checkout");
             let said = std::sync::Mutex::new(vec![]);
             let co = move || Ok(checkout.clone());
@@ -2643,10 +2657,50 @@ esac
                 machine: &self.machine,
                 checkout: &co,
                 tick: Duration::ZERO,
+                gh_limit,
             };
             let r = run(&a, &|l| said.lock().unwrap().push(l)).await;
             (r, said.into_inner().unwrap())
         }
+    }
+
+    #[tokio::test]
+    async fn a_gh_that_gives_no_answer_refuses_the_merge() {
+        let hangs = [
+            "pr view 7 -R o/r --json state",
+            "api --paginate repos/o/r/pulls/7/files",
+            "pr checks 7",
+        ];
+        let run = async |call: &str| {
+            let f = Fake::new();
+            f.put("hang", call);
+            let (r, _) = f.run(H, None).await;
+            let e = format!("{:#}", r.expect_err(call));
+            assert!(e.contains("timed out after 5s"), "{call}: {e}");
+            assert!(f.calls().contains(call), "{call}: {}", f.calls());
+            assert!(!f.calls().contains("pr merge"), "{call}: merged");
+        };
+        futures_util::future::join_all(hangs.map(run)).await;
+    }
+
+    /// `gh pr merge` that gave no answer: GitHub may have merged the PR or not, and only the PR
+    /// says which.
+    #[tokio::test]
+    async fn a_merge_without_an_answer_counts_only_when_the_pr_is_merged() {
+        let run = async |merges: bool| {
+            let f = Fake::new();
+            f.put("hang", "pr merge 7");
+            if merges {
+                f.put("hang_merges", "");
+            }
+            f.run(H, None).await
+        };
+        let ((not, _), (merged, said)) = tokio::join!(run(false), run(true));
+        let e = format!("{:#}", not.unwrap_err());
+        assert!(e.contains("gave no answer and the PR is not MERGED"), "{e}");
+        let m = merged.unwrap();
+        assert_eq!((m.head.as_str(), m.commit.as_deref()), (H, Some("m1")));
+        assert!(said.iter().any(|l| l.contains("timed out")), "{said:?}");
     }
 
     fn apply_agent(state: &mut crate::state::State, id: &str, body: crate::event::Known) {

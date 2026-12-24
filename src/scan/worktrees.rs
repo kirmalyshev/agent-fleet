@@ -10,12 +10,7 @@ use super::real;
 use crate::event::{MAX_FILES, WorktreeState};
 
 async fn git(dir: &str, args: &[&str]) -> Option<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        // Never take the index lock an agent's own git may need.
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    let out = crate::git::command_async(Path::new(dir), args)
         .output()
         .await
         .ok()?;

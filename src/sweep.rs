@@ -580,8 +580,9 @@ impl Report {
     /// `sweep-last.json` and sweep answers; the notice never grows a line per item.
     pub fn notice(&self, why: &str) -> String {
         let mut t = format!(
-            "disk sweep ({why}): freed {:.1} GB",
-            self.freed as f64 / 1e9
+            "disk sweep ({why}): freed {:.1} GB {}",
+            self.freed as f64 / 1e9,
+            crate::retire::UNSHARED
         );
         if !self.kept.is_empty() {
             t.push_str("; top items: ");
@@ -599,8 +600,9 @@ impl Report {
 
     pub fn text(&self, why: &str) -> String {
         let mut t = format!(
-            "disk sweep ({why}): freed {:.1} GB",
-            self.freed as f64 / 1e9
+            "disk sweep ({why}): freed {:.1} GB {}",
+            self.freed as f64 / 1e9,
+            crate::retire::UNSHARED
         );
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
@@ -1053,7 +1055,7 @@ async fn reap_tree(
     pr_head: PrHead,
     rep: &mut Report,
 ) {
-    let bytes = measured_size(tree).await;
+    let size = measured_sizes(tree).await;
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
         Ok(tip) => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
@@ -1061,6 +1063,7 @@ async fn reap_tree(
     };
     match verdict {
         Ok(()) => {
+            let bytes = size.freed;
             eprintln!("agent-fleet host: removed {path} ({bytes} bytes)");
             rep.freed += bytes;
             rep.removed
@@ -1068,7 +1071,7 @@ async fn reap_tree(
         }
         // A tree not yet old enough is no news, and the report does not repeat it.
         Err(why) if why.reason() == TOO_NEW => {}
-        Err(why) => rep.keep(path, bytes, why),
+        Err(why) => rep.keep(path, size.held, why),
     }
 }
 
@@ -1078,6 +1081,14 @@ pub(crate) async fn measured_size(dir: &Path) -> u64 {
     tokio::task::spawn_blocking(move || crate::tmpdir::size(&dir))
         .await
         .unwrap_or(0)
+}
+
+/// `measured_size` for a tree about to go: what it holds, and what removing it frees.
+pub(crate) async fn measured_sizes(dir: &Path) -> crate::tmpdir::Sizes {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::tmpdir::sizes(&dir))
+        .await
+        .unwrap_or_default()
 }
 
 /// Remove a cargo target dir when nothing is inside (and, with `idle`, it is old enough).

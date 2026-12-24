@@ -274,11 +274,7 @@ fn fetch_remote(origin: &str, slug: &str) -> String {
 }
 
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    let out = crate::git::command_async(dir, args)
         .output()
         .await
         .with_context(|| format!("run git {}", args.join(" ")))?;

@@ -123,35 +123,18 @@ pub fn judge(push: &Value, pulls: &Value) -> Vec<Red> {
     out
 }
 
-async fn gh(bin: &str, args: &[&str]) -> Result<String> {
-    let out = tokio::process::Command::new(bin)
-        .args(args)
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(60), out)
-        .await
-        .context("gh: no answer in 60 s")??;
-    anyhow::ensure!(
-        out.status.success(),
-        "gh {}: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 /// Whether `branch` requires any status check, by its protection or a ruleset.
 async fn requires_checks(bin: &str, repo: &str, branch: &str) -> Result<bool> {
     let json = |out: String| serde_json::from_str::<Value>(&out).context("gh api: bad JSON");
     let at = format!("repos/{repo}/branches/{branch}");
-    let v = json(gh(bin, &["api", &at]).await?)?;
+    let v = json(crate::gh::text(bin, &["api", &at]).await?)?;
     let p = &v["protection"]["required_status_checks"];
     let listed = |k: &str| p[k].as_array().is_some_and(|a| !a.is_empty());
     if p["enforcement_level"] != "off" && (listed("contexts") || listed("checks")) {
         return Ok(true);
     }
     let at = format!("repos/{repo}/rules/branches/{branch}");
-    match gh(bin, &["api", &at]).await {
+    match crate::gh::text(bin, &["api", &at]).await {
         Ok(out) => Ok(json(out)?
             .as_array()
             .is_some_and(|a| a.iter().any(|r| r["type"] == "required_status_checks"))),
@@ -170,7 +153,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
         let mut all = vec!["run", "list", "-R", repo, "--limit", "50"];
         all.extend(args);
         all.extend(extra.iter().map(String::as_str));
-        let out = gh(bin, &all).await?;
+        let out = crate::gh::text(bin, &all).await?;
         serde_json::from_str::<Value>(&out).context("gh run list: bad JSON")
     };
     let mut push = runs(
@@ -217,7 +200,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
         } else if failed(r) {
             let run = r["databaseId"].as_u64().unwrap_or_default();
             let path = format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100");
-            let jobs = gh(bin, &["api", &path]).await.ok();
+            let jobs = crate::gh::text(bin, &["api", &path]).await.ok();
             let jobs = jobs.and_then(|o| serde_json::from_str::<Value>(&o).ok());
             if let Some(j) = jobs.filter(no_job_failed) {
                 // A re-run would help a cancelled job, not a refused one: only it is told.
@@ -246,7 +229,7 @@ pub async fn read_gated(
     machine: &crate::merge::Config,
 ) -> Result<Option<(String, Ci)>> {
     let path = format!("repos/{repo}");
-    let branch = gh(bin, &["api", &path, "--jq", ".default_branch"]).await?;
+    let branch = crate::gh::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
     let branch = branch.trim().to_string();
     let ci = read(bin, repo, &branch).await?;
     // The config is read only when there is something to say.

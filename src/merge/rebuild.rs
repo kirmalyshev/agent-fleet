@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Ask, GATE_LOCK, GATE_MAX, GateTree, gh, git, grouped, reap_scratch, short};
+use super::{Ask, GATE_LOCK, GATE_MAX, GateTree, git, grouped, reap_scratch, short};
 
 /// The base branch's script: `--list` prints the built paths, without arguments it builds them.
 const SCRIPT: &str = ".agent-fleet/rebuild.sh";
@@ -86,18 +86,17 @@ async fn git_merge_tree(
     ours: &str,
     theirs: &str,
 ) -> Result<(String, Vec<String>), String> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(co)
-        .args([
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            "-z",
-        ])
-        .args([ours, theirs])
-        .stdin(std::process::Stdio::null());
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        ours,
+        theirs,
+    ];
+    let mut cmd = crate::git::command_async(co, &args);
+    cmd.stdin(std::process::Stdio::null());
     super::scrub_git_env(&mut cmd);
     let out = cmd
         .kill_on_drop(true)
@@ -272,21 +271,21 @@ pub(super) async fn push(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String, String> {
     let n = a.pr.to_string();
-    let out = gh(
-        a.gh,
-        &[
-            "pr",
-            "view",
-            &n,
-            "-R",
-            a.repo,
-            "--json",
-            "headRefName,isCrossRepository",
-        ],
-        &[],
-    )
-    .await
-    .map_err(|e| format!("{e:#}"))?;
+    let out = a
+        .run_gh(
+            &[
+                "pr",
+                "view",
+                &n,
+                "-R",
+                a.repo,
+                "--json",
+                "headRefName,isCrossRepository",
+            ],
+            &[],
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?;
     let v: serde_json::Value =
         serde_json::from_str(&out).map_err(|e| format!("gh pr view: bad JSON: {e}"))?;
     let branch = match v["headRefName"].as_str() {

@@ -29,26 +29,10 @@ pub struct Issue {
 /// `gh issue view <n> -R <owner/repo> --json title,labels`. `AGENT_FLEET_GH` names the binary.
 pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    let out = tokio::process::Command::new(gh)
-        .args([
-            "issue",
-            "view",
-            &n.to_string(),
-            "-R",
-            repo,
-            "--json",
-            "title,labels",
-        ])
-        .output()
-        .await
-        .context("run gh issue view")?;
-    if !out.status.success() {
-        bail!(
-            "gh issue view {n} -R {repo}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).context("gh issue view: bad JSON")?;
+    let nn = n.to_string();
+    let args = ["issue", "view", &nn, "-R", repo, "--json", "title,labels"];
+    let out = crate::gh::text(&gh, &args).await?;
+    let v: Value = serde_json::from_str(&out).context("gh issue view: bad JSON")?;
     Ok(Issue {
         repo: repo.to_string(),
         title: v["title"].as_str().unwrap_or_default().to_string(),

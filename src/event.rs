@@ -377,6 +377,8 @@ pub enum Known {
     SweepResult(SweepResult),
     #[serde(rename = "sweep.kept")]
     SweepKept(SweepKept),
+    #[serde(rename = "tokens.used")]
+    TokensUsed(TokensUsed),
     #[serde(rename = "rotate.nudged")]
     RotateNudged(RotateNudged),
     #[serde(rename = "rotate.started")]
@@ -2358,6 +2360,56 @@ pub struct SweepKept {
     pub regenerable: Option<u64>,
 }
 
+/// The tokens a host counted for one agent, on one task or on none, over the answers of one day:
+/// the total so far, never what is new, so a report sent again adds nothing. The task is the
+/// envelope's `task`. Only the host it names writes it; nothing writes it yet (readers first).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokensUsed {
+    pub host: String,
+    /// The agent whose answers these are.
+    pub agent: String,
+    /// The day of the answers, UTC.
+    pub day: chrono::NaiveDate,
+    #[serde(default)]
+    pub models: Vec<ModelTokens>,
+    /// Why the counts are partial; empty when they are whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<TokenGap>,
+}
+
+/// One model's share of a `tokens.used`, at one effort. An absent count is unknown: the program
+/// does not tell it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTokens {
+    pub model: String,
+    /// The reasoning effort the answers ran at; absent when the program does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Input read for the first time: neither written to the cache nor read from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+}
+
+/// Why a token count is partial.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenGap {
+    /// A program that does not tell its counts did some of the work.
+    Program,
+    /// Some session file could not be read, or was gone.
+    Unread,
+}
+
 /// One host's answer to the `update.requested` named by `re`.
 ///
 /// Written as `{host, outcome}` since every hub and host reads it; a legacy
@@ -2577,6 +2629,7 @@ impl Known {
             Self::SweepRequested(_) => "sweep.requested",
             Self::SweepResult(_) => "sweep.result",
             Self::SweepKept(_) => "sweep.kept",
+            Self::TokensUsed(_) => "tokens.used",
             Self::RotateNudged(_) => "rotate.nudged",
             Self::RotateStarted(_) => "rotate.started",
             Self::RotateFailed(_) => "rotate.failed",
@@ -2636,6 +2689,7 @@ impl Known {
             | Self::UpdateResult(_)
             | Self::SweepResult(_)
             | Self::SweepKept(_)
+            | Self::TokensUsed(_)
             | Self::JobStarted(_)
             | Self::JobEnded(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
@@ -2883,6 +2937,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::TreeClaim(c) => vec![&c.agent],
         Known::AgentAdopted(a) => a.lead.iter().chain([&a.agent]).collect(),
         Known::AgentSignal(s) => vec![&s.agent],
+        Known::TokensUsed(t) => vec![&t.agent],
         _ => vec![],
     };
     if let Some(to) = recipients.into_iter().find(|to| !is_agent_id(to)) {

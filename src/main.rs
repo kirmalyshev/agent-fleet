@@ -14,6 +14,8 @@ mod event;
 mod files;
 mod fleet_config;
 mod flow;
+mod gh;
+mod git;
 mod handoff;
 mod heavy;
 mod held;
@@ -605,10 +607,9 @@ async fn main() -> Result<()> {
             let client = ctx.client()?;
             let state = client.state().await?;
             let since = now - chrono::Duration::hours(24);
-            let events = match room::cursor(&state, since) {
-                Some(id) => client.events_from(Some(id)).await?,
-                None => client.all_events().await?,
-            };
+            let events = client
+                .events_of(&["agent.usage"], room::cursor(&state, since))
+                .await?;
             let peaks = scorecard::resources(&events, now, now - since)
                 .into_iter()
                 .map(|r| (r.agent, (r.rss_peak_gb * (1u64 << 30) as f64) as u64))
