@@ -1410,7 +1410,76 @@ mod tests {
         ask(&run(root, &[]), now).await.unwrap();
         let named = run(root, &["--lead", "agent:h/s/x", "--ref", "o/r#9"]);
         ask(&named, now).await.unwrap();
+        // #1750: with its lead up, the implementer's ask and its ASK tell are for that lead,
+        // which is told; the others' are for the operator.
+        for e in [
+            by(root, role(lead, Level::DomainLead, None)),
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentUp(AgentUp {
+                    agent: lead.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            ),
+            by(
+                root,
+                Known::TaskAssigned(TaskAssigned {
+                    agent: worker.into(),
+                    lead: Some(lead.into()),
+                    expect: None,
+                }),
+            ),
+        ] {
+            seed.write_exclusive(&e).await.unwrap();
+        }
+        ask(&run(worker, &[]), now).await.unwrap();
+        let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+        args.push(token.to_str().unwrap());
+        args.extend([
+            "--as",
+            worker,
+            "--project",
+            "r",
+            "tell",
+            lead,
+            "ASK",
+            "task:r/7",
+            "which?",
+        ]);
+        let told = Ctx {
+            cli: Cli::try_parse_from(args).unwrap(),
+            paths: Paths { dir: data.clone() },
+        };
+        crate::cli::tells::tell(&told).await.unwrap();
         let events = seed.all_events().await.unwrap();
+        let addressed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::AskRaised(d)) => Some(d.addressee.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(addressed, [Some(lead), None, None, Some(lead), Some(lead)]);
+        let rung: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m),
+                _ => None,
+            })
+            .filter(|m| m.to == lead && m.kind == "ASK")
+            .collect();
+        assert_eq!(rung.len(), 2);
+        assert!(
+            rung.iter()
+                .all(|m| m.text.contains("agent-fleet ask answer"))
+        );
         let raised: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.body {
@@ -1425,7 +1494,9 @@ mod tests {
             [
                 (Some(lead), Some("o/r#7")),
                 (Some(root), Some("o/r#7")),
-                (Some("agent:h/s/x"), Some("o/r#9"))
+                (Some("agent:h/s/x"), Some("o/r#9")),
+                (Some(lead), Some("o/r#7")),
+                (None, None)
             ]
         );
         server.abort();
