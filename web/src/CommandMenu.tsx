@@ -1,5 +1,5 @@
 // Cmd/Ctrl+K: type to go somewhere or to do what needs no second question.
-import {useEffect, useMemo, type KeyboardEvent} from 'react';
+import {useLayoutEffect, useMemo, type KeyboardEvent} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {CommandPalette, CommandPaletteFooter, CommandPaletteInput, useCommandPaletteContext} from '@astryxdesign/core/CommandPalette';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -25,10 +25,14 @@ const HINTS: [string[], string][] = [
 /** The field is the only one here and always has the focus: a ring around it says nothing. */
 const noRing = (field: HTMLInputElement | null) => void (field && (field.style.outline = 'none'));
 
-/** Keeps a result marked, so Enter takes the first: the library marks none until an arrow. */
+/**
+ * Keeps a result marked, so Enter takes the first: the library marks none until an arrow, and
+ * unmarks at each keystroke. Before the paint (#1788): a result on the screen with no mark would
+ * take no Enter.
+ */
 function MarkFirst() {
   const palette = useCommandPaletteContext();
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (palette && palette.highlightedIndex < 0 && palette.selectableItems.length) palette.setHighlightedIndex(0);
   }, [palette]);
   return null;

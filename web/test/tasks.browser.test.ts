@@ -148,3 +148,23 @@ test('going elsewhere with a new filter is not undone by the Tasks address', asy
     await addressed(tab, '#agents');
   });
 });
+
+test('Enter pressed as soon as a result is on the screen takes it', async () => {
+  await open('#tab=tasks&token=good', wide, async tab => {
+    await tab.getByRole('table').waitFor();
+    await tab.keyboard.press('Control+k');
+    const field = tab.getByPlaceholder('Go to a tab, an agent, a task or a question…');
+    await field.waitFor();
+    // From inside the page: no round trip lets the menu catch up first (#1788).
+    await tab.evaluate(() => {
+      const watch = new MutationObserver(() => {
+        if (![...document.querySelectorAll('dialog[open] [role=option]')].some(option => option.textContent!.startsWith('amy'))) return;
+        watch.disconnect();
+        document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+      });
+      watch.observe(document.body, {subtree: true, childList: true});
+    });
+    await field.fill('amy');
+    await tab.getByRole('heading', {level: 1, name: 'Agents'}).waitFor({timeout: 10_000});
+  });
+});
