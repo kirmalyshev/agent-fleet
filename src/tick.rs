@@ -1854,6 +1854,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: false,
                 ts: at(),
                 started: None,
             },

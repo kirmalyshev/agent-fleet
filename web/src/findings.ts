@@ -47,7 +47,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   // Hosts and the fleet itself
   host: ["the fleet", "The machine is over a limit (disk, memory or load), or no agent can start there (see the detail): new spawns go to other hosts until it passes. Under the disk floor the host deletes regenerable data itself."],
   swap: ["the host", "Swap in use over its limit; the detail names the largest holders. Reported only."],
-  build: ["the coordinator", "Hosts run different or old builds; a self-update brings them level."],
+  build: ["the coordinator", "Hosts run different or old builds; a self-update brings them level, and `brew upgrade` where the detail says Homebrew."],
   update: ["the coordinator", "A self-update failed or got no answer; the coordinator looks and asks again."],
   watch: ["the host's owner", "One of the host's checks failed; the detail says which. Reported only."],
   lead: ["the lead's host", "A declared standing lead is not up; its host starts it, or tells the coordinator once why it cannot and tries again. One that is stopped is not started again until it comes up by hand or its [leads] entry changes."],

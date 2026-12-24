@@ -1872,6 +1872,7 @@ mod tests {
                 succeeds: None,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: None,
             })),
         ))
         .await
@@ -1996,6 +1997,7 @@ mod tests {
                 succeeds: None,
                 scanned_at: None,
                 heavy_running: None,
+                homebrew: None,
             })),
         );
         report.ts = Utc::now() - chrono::Duration::minutes(30);
