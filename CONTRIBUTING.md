@@ -276,8 +276,8 @@ the first), the one that needs the built hub runs in `host-install`, and `web` p
 did. One of the three builds the page from `web/` and fails if the committed file differs.
 CI must be green before a PR merges.
 
-On a push to `main` the `binary` job also builds the release binary for Linux x86_64 and macOS
-arm64, as `cargo install` does on a host. Once every other job is green, `publish` attests the
+On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
+by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
 A commit whose run was dropped or not green has no build, nor has one whose workflow files differ
 from `main`'s by the time it publishes (the job's token may not tag it); a later one holds its changes.
