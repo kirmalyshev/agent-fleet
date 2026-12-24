@@ -236,3 +236,13 @@ test('Enter opens what the marked row links to', () =>
     const [tab] = await Promise.all([page.context().waitForEvent('page'), page.keyboard.press('Enter')]);
     assert.match(tab.url(), /^https:\/\/github\.com\/acme\//);
   }));
+
+test('a held J goes on down the list', () =>
+  open(async page => {
+    await page.keyboard.down('j');
+    // Down again while down is a repeat.
+    await page.keyboard.down('j');
+    await page.keyboard.down('j');
+    await page.keyboard.up('j');
+    assert.equal(await marked(page), 'third');
+  }));

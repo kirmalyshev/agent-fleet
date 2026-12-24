@@ -52,7 +52,7 @@ export function BoardKeys({
       const field = document.querySelector<HTMLInputElement>(FILTER);
       field?.focus();
       field?.select();
-    } else if (does.kind === 'move') mark.move(does.step);
+    } else if (does.kind === 'move') return mark.move(does.step);
     else if (does.kind === 'open') return mark.open();
     else {
       mark.drop();

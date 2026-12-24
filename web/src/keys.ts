@@ -89,7 +89,8 @@ export function read(press: Press, focus: Focus, waiting: Waiting, now: number, 
   if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(press.key)) return {...nothing, waiting};
   if (press.isComposing) return nothing;
   const name = named(press);
-  const done = (does: Does) => ({does: press.repeat ? null : does, waiting: null, isTaken: true});
+  // Held, only the mark goes on moving.
+  const done = (does: Does) => ({does: press.repeat && does.kind !== 'move' ? null : does, waiting: null, isTaken: true});
 
   if (focus === 'terminal') {
     const leaves = press.ctrlKey && press.shiftKey && !press.altKey && !press.metaKey && press.code === 'Period';
@@ -103,12 +104,14 @@ export function read(press: Press, focus: Focus, waiting: Waiting, now: number, 
     if (focus === 'dialog') return nothing;
     return waiting ? {...nothing, isTaken: true} : done({kind: 'escape'});
   }
-  if (focus !== 'page' || press.repeat) return nothing;
+  if (focus !== 'page') return nothing;
   // Shift makes another key of a letter; `?` is typed with it.
   if (press.shiftKey && /^[a-z]$/.test(name)) return nothing;
   const sequence = waiting && now < waiting.until ? [waiting.first, name] : [name];
   const here = KEYS.filter(k => k.place === 'anywhere' || k.place === 'list');
   const hit = here.find(k => k.press.join(' ') === sequence.join(' ') || (sequence.length === 1 && k.or === name));
+  // A held key that does not move is left to the browser, and starts no `G`.
+  if (press.repeat && hit?.does?.kind !== 'move') return nothing;
   if (hit) return done(hit.does!);
   if (sequence.length === 1 && here.some(k => k.press.length > 1 && k.press[0] === name)) {
     return {does: null, waiting: {first: name, until: now + WAIT_MS}, isTaken: true};
