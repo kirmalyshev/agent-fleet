@@ -193,7 +193,7 @@ fn marker_of(own: &Ownership, path: &str) -> (Option<String>, Option<String>) {
 
 /// Past `SPAWN_KEPT`, how much older a marker must be before the state's silence about its agent
 /// means anything.
-const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
+pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
 
 /// Why the marker of `agent`, which this fleet's state does not know, still keeps the tree at
 /// `path`; `None` once the agent is proven gone: the marker is older than the state remembers a
@@ -243,6 +243,21 @@ fn locks(list: &str) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+/// Whether a lock is the fleet's own (#1544) and its agent is up on no instance here: then the
+/// ownership proofs decide alone, and the removal lifts it. An unreadable instance keeps it.
+fn lock_yields(own: &Ownership, reason: &str) -> bool {
+    let Some(agent) = crate::treelock::agent_of(reason) else {
+        return false;
+    };
+    !own.state.agents.contains_key(agent)
+        && (knows(&own.state, agent)
+            || own.others.as_ref().is_ok_and(|others| {
+                others
+                    .iter()
+                    .all(|(_, s)| s.as_ref().is_ok_and(|s| !s.agents.contains_key(agent)))
+            }))
 }
 
 /// What keeps a locked worktree. A lock whose reason names a pid that is gone (Claude Code locks
@@ -482,7 +497,7 @@ pub(crate) async fn idle_tree(
     {
         return Idle::Keep(format!("worktree {inner} lies below it"));
     }
-    if let Some(reason) = locks(&list).get(path) {
+    if let Some(reason) = locks(&list).get(path).filter(|r| !lock_yields(own, r)) {
         return Idle::Keep(lock_note(reason, repo, path, crate::scan::alive));
     }
     if let Err(kept) = unowned(own, host, path, now) {
@@ -667,6 +682,7 @@ fn judge(
     };
     let lock = locks(list)
         .get(path)
+        .filter(|r| !own.is_some_and(|own| lock_yields(own, r)))
         .map(|r| lock_note(r, repo, path, crate::scan::alive));
     // An unreadable status (a timeout too) is not a clean tree (#902).
     let status = git(Path::new(path), &["status", "--porcelain"]);
@@ -2164,6 +2180,20 @@ mod tests {
         assert!(!Path::new(&tree).exists());
         assert!(repo.exists());
         assert!(git(&repo, &["rev-parse", "-q", "--verify", "refs/heads/done"]).is_some());
+    }
+
+    /// #1544: the fleet's lock of an agent nothing here has up is no block; the proofs decide,
+    /// and the removal lifts it.
+    #[tokio::test]
+    async fn an_idle_reap_lifts_the_lock_of_a_gone_agent() {
+        let (_dir, repo, tree, _) = pushed();
+        let reason = crate::treelock::reason("agent:h/s/gone");
+        git(&repo, &["worktree", "lock", "--reason", &reason, &tree]).unwrap();
+        let (own, now) = (no_owner(), chrono::Utc::now() + chrono::Duration::days(4));
+        reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr)
+            .await
+            .unwrap();
+        assert!(!Path::new(&tree).exists());
     }
 
     #[tokio::test]

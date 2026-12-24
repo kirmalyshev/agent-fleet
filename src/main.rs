@@ -64,6 +64,7 @@ mod tmpdir;
 mod top;
 mod transcripts;
 mod tree;
+mod treelock;
 mod tui;
 mod ui;
 mod update;

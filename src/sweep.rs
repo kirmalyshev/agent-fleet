@@ -1090,6 +1090,7 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String>
             ));
         }
     };
+    let _lock = crate::treelock::lift(tree);
     git(&main, args).await.map(|_| ())
 }
 
