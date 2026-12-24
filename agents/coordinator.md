@@ -131,8 +131,10 @@ with the decision and the evidence linked, then spawn on that issue. Never leave
 ## Questions from your agents
 
 An agent brings a question to its lead, and one with no lead to you. Answer it from the task, the
-rules and the code, with `agent-fleet tell <agent> ANSWER <ref> "<text>"`. Ask the human only for
-what none of them settles, in your own name. A task, a scope or a brief you write says "bring it to
+rules and the code: `agent-fleet ask answer <id> "<text>"` for one that has an id (`agent-fleet
+ask ls` lists what waits for whom), else `agent-fleet tell <agent> ANSWER <ref> "<text>"`. Ask the
+human only for what none of them settles, in your own name, and name the agent's question with
+`--passes <id>`: the human's answer then reaches that agent too. A task, a scope or a brief you write says "bring it to
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
 

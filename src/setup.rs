@@ -2020,7 +2020,10 @@ digest_sec = 0
     #[test]
     fn the_shipped_texts_send_an_agents_question_to_its_lead() {
         let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat(BRIEF).contains("`agent-fleet tell @@LEAD@@ QUESTION @@TASK@@"));
+        assert!(flat(BRIEF).contains("`agent-fleet ask @@TASK@@ \"<question>\"`"));
+        for text in [COORDINATOR, BRIEF] {
+            assert!(flat(text).contains("`agent-fleet ask answer <id> \"<text>\"`"));
+        }
         for text in [COORDINATOR, BRIEF] {
             assert!(flat(text).contains("says \"bring it to me\", never \"ask the operator\""));
         }

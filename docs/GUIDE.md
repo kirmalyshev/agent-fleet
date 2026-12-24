@@ -1428,10 +1428,12 @@ reports the agent as not come back.
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
 
-An implementer's question goes to its lead (`agent-fleet tell <lead> QUESTION <ref> "<text>"`),
-which answers it or asks the operator in its own name; only the leads and the coordinator ask the
-operator. The example brief and the coordinator's rules say so. `agent-fleet ask` and an `ASK` or
-`BLOCKED` tell still put an implementer's question before the operator (#1750).
+An implementer's question goes to its lead: `agent-fleet ask` and an `ASK` tell from an
+implementer raise a question for the lead, not a card. The lead answers it (`agent-fleet ask answer
+<id> "<text>"`) or passes it on to the operator in its own name (`--passes <id>` on its card), and
+the operator's answer reaches both. With the lead gone it waits on the coordinator, and with no
+coordinator either, on the operator. One left unanswered rings the lead again, then the coordinator
+(`host --waiting-min`). A `BLOCKED` tell raises a blocker its recipient owns, as before.
 
 ### Standing leads
 
