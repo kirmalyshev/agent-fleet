@@ -571,8 +571,12 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn take(&mut self, pane: &str) -> Event {
+            self.take_from(NEXT, pane)
+        }
+
+        fn take_from(&mut self, next: &str, pane: &str) -> Event {
             let prev = self.s.prev_id(NAME).unwrap();
-            self.event(HOST, succeed(NAME, NEXT, &prev, pane), None)
+            self.event(HOST, succeed(NAME, next, &prev, pane), None)
         }
     }
 
@@ -906,15 +910,20 @@ profile = "one"
         for (n, to) in ["two", "one", "one", "two", "one"].into_iter().enumerate() {
             let pane = format!("w{}", n + 1);
             let r = ask(&f.s, NAME, to);
-            assert_eq!((r.agent.as_str(), r.takes_name), (NEXT, Some(true)));
+            // An earlier successor keeps the scratch dir of its working id while it runs
+            // (#1634), so a later one may work under `-next-2` and on.
+            let next = r.agent.clone();
+            assert!(next.starts_with(NEXT), "handoff {n}: {next}");
+            assert_eq!(f.s.scratch_in_use(&next, None), None, "handoff {n}");
+            assert_eq!(r.takes_name, Some(true));
             assert!(r.brief.contains("You are ui-lead."), "{}", r.brief);
             let level = r.level.unwrap();
             let asked = f.fold(HOST, Known::SpawnRequested(Box::new(r)), None).id;
             let old = f.s.agents[NAME].session.clone();
-            f.up(NEXT, &pane);
-            f.answer(NEXT, &asked, &pane);
-            f.role(NEXT, level, "agent:h/s/boss");
-            let e = f.take(&pane);
+            f.up(&next, &pane);
+            f.answer(&next, &asked, &pane);
+            f.role(&next, level, "agent:h/s/boss");
+            let e = f.take_from(&next, &pane);
             assert_eq!(f.s.refuses_succession(&e), None, "handoff {n}");
             f.s.apply(&e);
             f.down(NAME, &old);
@@ -927,13 +936,14 @@ profile = "one"
         for pane in ["w6", "w7"] {
             let r = ask(&f.s, NAME, "two");
             assert_eq!(r.takes_name, Some(true), "{pane}");
+            let next = r.agent.clone();
             let level = r.level.unwrap();
             let asked = f.fold(HOST, Known::SpawnRequested(Box::new(r)), None).id;
             let old = f.s.agents[NAME].session.clone();
-            f.up(NEXT, pane);
-            f.answer(NEXT, &asked, pane);
-            f.role(NEXT, level, "agent:h/s/boss");
-            let e = f.take(pane);
+            f.up(&next, pane);
+            f.answer(&next, &asked, pane);
+            f.role(&next, level, "agent:h/s/boss");
+            let e = f.take_from(&next, pane);
             assert_eq!(f.s.refuses_succession(&e), None, "{pane}");
             f.s.apply(&e);
             f.down(NAME, &old);

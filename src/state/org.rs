@@ -343,7 +343,7 @@ impl State {
     /// Why nothing new may take `id`: it is the spawn-time name of a renamed agent that runs or
     /// is due back, so that agent's `TMPDIR` is `id`'s scratch dir (#1634, #711). `but`: the
     /// agent asking for the name, which may take its own back.
-    fn scratch_in_use(&self, id: &str, but: Option<&str>) -> Option<String> {
+    pub fn scratch_in_use(&self, id: &str, but: Option<&str>) -> Option<String> {
         let now = self.renamed.get(id)?;
         let running = self.agents.contains_key(now) || self.agents.returning(now);
         (running && Some(now.as_str()) != but).then(|| {
