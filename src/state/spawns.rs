@@ -86,6 +86,34 @@ impl Spawn {
             })
     }
 
+    /// The trees this spawn names: the one it was asked into, then the one its answer names. A
+    /// failed answer's tree counts: it is one the undo could not remove (#196).
+    pub fn trees(&self) -> impl Iterator<Item = &str> {
+        let answered = self.result().and_then(|r| r.worktree.as_deref());
+        [self.request.worktree.as_deref(), answered]
+            .into_iter()
+            .flatten()
+    }
+
+    /// The tree it landed in: an ok answer's.
+    pub fn landed(&self) -> Option<&str> {
+        self.result().filter(|r| r.ok)?.worktree.as_deref()
+    }
+
+    /// The tree the fleet made for it: the answer's, of a spawn given no path. A spawn into an
+    /// existing directory, or in place, names a tree somebody else made.
+    pub fn fleet_made(&self) -> Option<&str> {
+        if self.request.worktree.is_some() || self.request.in_place {
+            return None;
+        }
+        self.result()?.worktree.as_deref()
+    }
+
+    /// Whether it may hold a tree: not answered yet, or answered ok. A failed spawn holds none.
+    pub fn stands(&self) -> bool {
+        self.result().is_none_or(|r| r.ok)
+    }
+
     /// The answer's result, once a terminal phase carries one.
     pub fn result(&self) -> Option<&SpawnResult> {
         match &self.phase {
