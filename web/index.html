@@ -2,6 +2,20 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <script>
+      // Asks for the board while the rest of the page still downloads; useBoard takes the answer (#1534).
+      try {
+        const token = new URLSearchParams(location.hash.slice(1)).get('token') || localStorage.getItem('agent-fleet-token');
+        if (token) {
+          const early = {token, askedAt: Date.now(), answeredAt: 0};
+          early.reply = fetch('/board', {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(30000)});
+          early.reply.then(() => (early.answeredAt = Date.now()), () => {});
+          window.early = early;
+        }
+      } catch {
+        // No storage: the script below asks as usual.
+      }
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>agent-fleet board</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%236a78ff'/%3E%3C/svg%3E" />

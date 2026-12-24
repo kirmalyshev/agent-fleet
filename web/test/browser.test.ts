@@ -23,13 +23,29 @@ const serve = (board: typeof BOARD) => {
   served = board;
   version++;
 };
+/** Each request for the page: the ETag it sent back. */
+const pages: (string | undefined)[] = [];
+/** While set, the page stops after its first script until this resolves. */
+let held: Promise<void> | null = null;
+let onBoardAsked = () => {};
 const server = createServer((request, reply) => {
   const {pathname: path, searchParams} = new URL(request.url!, 'http://hub');
-  if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
+  if (path === '/') {
+    pages.push(request.headers['if-none-match']);
+    // What the hub sends, which `the_board_page_is_compressed_and_downloaded_once` holds there.
+    const headers = {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp, 'cache-control': 'no-cache', etag: '"page"'};
+    if (request.headers['if-none-match'] === headers.etag) return reply.writeHead(304, headers).end();
+    reply.writeHead(200, headers);
+    if (!held) return reply.end(page);
+    const cut = page.indexOf('</script>') + '</script>'.length;
+    reply.write(page.slice(0, cut));
+    return void held.then(() => reply.end(page.slice(cut)));
+  }
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
   if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
   asked.push({url: request.url!, sent: request.headers['if-none-match']});
+  onBoardAsked();
   const isAll = searchParams.has('all');
   const etag = isAll ? `"all-${version}"` : `"${version}"`;
   if (request.headers['if-none-match'] === etag) return reply.writeHead(304).end();
@@ -84,6 +100,26 @@ async function still(tab: Page, read: () => Promise<number>, from: number) {
 const saw = async (tab: Page, text: string) => {
   await title(tab).filter({hasText: text}).waitFor();
 };
+
+test('the board is asked while the page still downloads, and a repeat open downloads no page', async () => {
+  held = new Promise(done => (onBoardAsked = done));
+  pages.length = asked.length = 0;
+  try {
+    await open('#token=good', {}, async tab => {
+      await saw(tab, 'Inbox');
+      await tab.getByText(/^Live · /).waitFor();
+      assert.equal(asked.length, 1, 'the script takes the early answer and does not ask again');
+      held = null;
+      const again = await tab.context().newPage();
+      await again.goto(base);
+      await saw(again, 'Inbox');
+      assert.deepEqual(pages, [undefined, '"page"']);
+    });
+  } finally {
+    held = null;
+    onBoardAsked = () => {};
+  }
+});
 
 test('a token link signs in, lands on its tab and leaves the address', () =>
   open('#tab=kanban&token=good', {}, async tab => {
