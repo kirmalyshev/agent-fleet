@@ -63,6 +63,8 @@ jobs:
         # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
+        # `tests/two_hosts.rs` starts six real agents and takes 34 s: on main only (#1643).
+        AGENT_FLEET_SKIP_TWO_HOSTS: ${{ github.event_name == 'pull_request' && '1' || '' }}
       run: scripts/ci-test.sh
     # The next run links them anew: saved, they are only restore time (about 300 MB).
     - name: Keep the linked binaries out of the cache
@@ -208,8 +210,10 @@ jobs:
       timeout-minutes: 5
       run: npm run test:shard -- ${{ matrix.shard }}
 
-  # Start new on an iPhone (#1643), in WebKit, which no other job installs.
+  # Start new on an iPhone (#1643), in WebKit, which no other job installs. On main only: the
+  # download is 23 s and the job 40 s (#1563 wants CI under a minute), and `web` does not count it.
   web-webkit:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:

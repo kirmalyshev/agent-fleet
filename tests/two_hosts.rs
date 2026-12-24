@@ -1,6 +1,7 @@
 //! One task from the board with its agents on two hosts (#1643): a hub and two hosts of the
 //! built binary, each host with its own name, data dir and tmux server, and a real spawn onto
-//! each. Skipped without tmux, unless `AGENT_FLEET_REQUIRE_TMUX` is set (the Linux CI job).
+//! each. Skipped without tmux, unless `AGENT_FLEET_REQUIRE_TMUX` is set (the Linux CI job), and
+//! under `AGENT_FLEET_SKIP_TWO_HOSTS`, which CI sets on pull requests.
 
 mod common;
 
@@ -376,6 +377,11 @@ fn on(host: &str, name: &str) -> (String, String) {
 
 #[test]
 fn a_board_task_is_followed_across_two_hosts() {
+    // CI sets it on pull requests: the test is slow, and runs on main.
+    if std::env::var("AGENT_FLEET_SKIP_TWO_HOSTS").is_ok_and(|v| !v.is_empty()) {
+        eprintln!("AGENT_FLEET_SKIP_TWO_HOSTS: skipped");
+        return;
+    }
     if Command::new("tmux").arg("-V").output().is_err() {
         assert!(
             std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
