@@ -35,6 +35,7 @@ use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
 mod panes;
+mod wait;
 
 /// How many recent `POST /events` timings the hub keeps for its percentiles.
 const TIMINGS: usize = 1000;
@@ -59,8 +60,10 @@ pub struct Hub {
     events: u64,
     /// This hub process's unique start, part of `/board`'s ETag across restarts.
     board_start: String,
-    /// Uncompressed `/board` bodies without their `now`, by their ETag; the tag names state, mode, time bucket and images.
-    board_cache: BTreeMap<String, Bytes>,
+    /// The newest `/board` body of each mode: without all tasks, and with.
+    board_cache: [Option<Built>; 2],
+    /// The `/board` requests kept until the board is another one.
+    waiters: wait::Waiters,
     /// One `/stats` fold at a time; the vitals are computed fresh each answer.
     stats_gate: StatsGate,
     /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
@@ -331,7 +334,8 @@ impl Hub {
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
-            board_cache: BTreeMap::new(),
+            board_cache: [None, None],
+            waiters: wait::Waiters::default(),
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
@@ -621,6 +625,7 @@ impl Hub {
         self.state.apply(&e);
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
         let _ = self.tx.send((e.id.clone(), json));
+        self.waiters.changed();
         Ok(Accepted {
             id: e.id,
             duplicate: false,
@@ -1819,6 +1824,13 @@ pub async fn serve(
                     async move { followable(&exe).await }
                 },
                 move || {
+                    // A kept `/board` is answered now, not cut off by the replacement.
+                    shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .waiters
+                        .release();
+                    tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
                     // Between requests: one that writes twice (an answer) is not cut in half.
                     let _held = shared.lock().unwrap_or_else(|e| e.into_inner());
                     eprintln!("agent-fleet hub: binary replaced; starting the new one");
@@ -2020,14 +2032,29 @@ async fn board_page(headers: HeaderMap) -> Response {
 /// framed by another page. Its fonts are inlined, hence `font-src data:`.
 const BOARD_CSP: &str = "default-src 'self'; font-src data:; img-src 'self' blob: data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// What the board shows: the state its views render, `doctor`'s findings, and which worktree
-/// each agent is in. An unchanged answer is a 304 before any JSON is built.
-async fn get_board(
-    AxState(hub): AxState<Shared>,
-    Query(q): Query<BoardQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let all = q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true");
+/// One state of the board, built for whoever asks for it.
+struct Built {
+    /// State, mode, time bucket and pictures: what a build is of.
+    key: String,
+    /// The body's own: an event that changes nothing on the board leaves it.
+    etag: String,
+    /// Uncompressed, without its `now`.
+    body: Bytes,
+    at: Instant,
+}
+
+/// The board to answer with.
+struct Board {
+    etag: String,
+    body: Bytes,
+    /// `None`: it is the board of now. Otherwise it was built before the last change, and the
+    /// next build is due then.
+    due: Option<Instant>,
+}
+
+/// The board as it is now. With `every`, a body built less than that ago stands for now, so kept
+/// requests build no more often.
+fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Board, Reject> {
     let scan_dirs = hub.lock().unwrap().open_inbox_image_dirs();
     let scanned: BTreeMap<String, Vec<String>> = scan_dirs
         .into_iter()
@@ -2038,56 +2065,107 @@ async fn get_board(
         .collect();
     let now = chrono::Utc::now();
     let minute = now.timestamp() as u64 / 60;
-    let (body, etag) = {
-        let mut hub = hub.lock().unwrap();
-        let open: BTreeSet<String> = hub
-            .state
-            .inbox()
-            .into_iter()
-            .filter(|i| i.answer.is_none())
-            .map(|i| i.id)
-            .collect();
-        let images: BTreeMap<String, Vec<String>> = scanned
-            .into_iter()
-            .filter(|(id, _)| open.contains(id))
-            .collect();
-        let etag = board_etag(
-            hub.events,
-            all,
-            &hub.board_start,
-            minute,
-            hub.images_version,
-            &images,
-        );
-        if if_none_match(&headers, &etag) {
-            return not_modified(&etag);
+    let mut hub = hub.lock().unwrap();
+    let open: BTreeSet<String> = hub
+        .state
+        .inbox()
+        .into_iter()
+        .filter(|i| i.answer.is_none())
+        .map(|i| i.id)
+        .collect();
+    let images: BTreeMap<String, Vec<String>> = scanned
+        .into_iter()
+        .filter(|(id, _)| open.contains(id))
+        .collect();
+    let key = board_key(
+        hub.events,
+        all,
+        &hub.board_start,
+        minute,
+        hub.images_version,
+        &images,
+    );
+    if let Some(built) = &hub.board_cache[usize::from(all)] {
+        let is_current = built.key == key;
+        let due = every
+            .map(|every| built.at + every)
+            .filter(|at| *at > Instant::now());
+        if is_current || due.is_some() {
+            return Ok(Board {
+                etag: built.etag.clone(),
+                body: built.body.clone(),
+                due: due.filter(|_| !is_current),
+            });
         }
-        let body = if let Some(body) = hub.board_cache.get(&etag) {
-            body.clone()
-        } else {
-            let mut body = match board_json(&hub, all, now) {
-                Ok(body) => body,
-                Err(r) => return reject(r),
-            };
-            let mut spliced = match serde_json::to_vec(&images) {
-                Ok(spliced) => spliced,
-                Err(e) => return reject(Reject::Internal(e.to_string())),
-            };
-            spliced.extend_from_slice(b"}");
-            body.pop(); // the closing brace makes room for `"images":…`
-            body.extend_from_slice(b",\"images\":");
-            body.extend_from_slice(&spliced);
-            if hub.board_cache.len() >= 2 {
-                hub.board_cache.clear();
-            }
-            let body = Bytes::from(body);
-            hub.board_cache.insert(etag.clone(), body.clone());
-            body
+    }
+    let mut body = board_json(&hub, all, now)?;
+    let mut spliced = serde_json::to_vec(&images).map_err(|e| Reject::Internal(e.to_string()))?;
+    spliced.extend_from_slice(b"}");
+    body.pop(); // the closing brace makes room for `"images":…`
+    body.extend_from_slice(b",\"images\":");
+    body.extend_from_slice(&spliced);
+    let etag = content_etag(&body);
+    let body = Bytes::from(body);
+    hub.board_cache[usize::from(all)] = Some(Built {
+        key,
+        etag: etag.clone(),
+        body: body.clone(),
+        at: Instant::now(),
+    });
+    Ok(Board {
+        etag,
+        body,
+        due: None,
+    })
+}
+
+/// What the board shows: the state its views render, `doctor`'s findings, and which worktree
+/// each agent is in. `?wait=<seconds>` with the board's `ETag` is answered when there is another
+/// board, or with `304` when the time is over.
+async fn get_board(
+    AxState(hub): AxState<Shared>,
+    Query(q): Query<BoardQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let all = q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true");
+    let asked = q.wait.map(|s| Duration::from_secs(s).min(wait::HOLD));
+    let mut kept = asked.and_then(|_| hub.lock().unwrap().waiters.keep());
+    // Told to the page unless a wait is refused: only a hub that says so is asked to wait.
+    let holds = asked.is_none() || kept.is_some();
+    let until = tokio::time::Instant::now() + asked.unwrap_or_default();
+    let (etag, body) = loop {
+        let every = kept.is_some().then_some(wait::BUILD_EVERY);
+        let board = match current_board(&hub, all, every) {
+            Ok(board) => board,
+            Err(r) => return reject(r),
         };
-        (body, etag)
+        if !if_none_match(&headers, &board.etag) {
+            break (board.etag, board.body);
+        }
+        let Some((_, changes)) = kept.as_mut() else {
+            return not_modified(&board.etag, holds);
+        };
+        if tokio::time::Instant::now() >= until {
+            return not_modified(&board.etag, holds);
+        }
+        match board.due {
+            // What changed since that build is seen when the next one is due.
+            Some(due) => tokio::select! {
+                _ = changes.wait_for(Option::is_none) => {}
+                () = tokio::time::sleep_until(until.min(due.into())) => {}
+            },
+            None => tokio::select! {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep_until(until) => {}
+            },
+        }
+        if changes.borrow().is_none() {
+            return not_modified(&board.etag, holds);
+        }
     };
     // The clock is this answer's, not the cached body's: the page counts a held answer's
     // seconds down from it (#1269).
+    let now = chrono::Utc::now();
     let mut stamped = Vec::with_capacity(body.len() + 48);
     if let Err(r) = put(&mut stamped, b"{\"now\":", &now) {
         return reject(r);
@@ -2117,15 +2195,26 @@ async fn get_board(
         header::ETAG,
         HeaderValue::from_str(&etag).expect("the hub builds ASCII etags"),
     );
+    if holds {
+        h.insert(BOARD_WAIT, HeaderValue::from(wait::HOLD.as_secs()));
+    }
     if gzip {
         h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     response
 }
 
+/// On a `/board` answer: the seconds this hub keeps a `wait`.
+const BOARD_WAIT: header::HeaderName = header::HeaderName::from_static("board-wait");
+
+fn content_etag(body: &[u8]) -> String {
+    format!("W/\"{:016x}\"", fnv1a(FNV_START, body))
+}
+
 #[derive(Deserialize)]
 struct BoardQuery {
     all: Option<String>,
+    wait: Option<u64>,
 }
 
 const FNV_START: u64 = 0xcbf29ce484222325;
@@ -2136,7 +2225,8 @@ fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
     })
 }
 
-fn board_etag(
+/// Names what a build is of, so an unchanged hub builds nothing.
+fn board_key(
     events: u64,
     all: bool,
     start: &str,
@@ -2157,7 +2247,7 @@ fn board_etag(
     let build = option_env!("AGENT_FLEET_COMMIT").unwrap_or("dev");
     let build = build.get(..12).unwrap_or(build);
     format!(
-        "W/\"{events:x}-{}-{build}-{start}-{minute:x}-{images_version:x}-{hash:x}\"",
+        "{events:x}-{}-{build}-{start}-{minute:x}-{images_version:x}-{hash:x}",
         if all { "all" } else { "window" }
     )
 }
@@ -2178,7 +2268,7 @@ fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
-fn not_modified(etag: &str) -> Response {
+fn not_modified(etag: &str, holds: bool) -> Response {
     let mut response = StatusCode::NOT_MODIFIED.into_response();
     let h = response.headers_mut();
     h.insert(
@@ -2187,6 +2277,9 @@ fn not_modified(etag: &str) -> Response {
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    if holds {
+        h.insert(BOARD_WAIT, HeaderValue::from(wait::HOLD.as_secs()));
+    }
     response
 }
 
@@ -2235,7 +2328,9 @@ fn board_json(
         .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
         .collect();
     let inbox = s.inbox();
-    let projected = s.board_projection(now, all_tasks);
+    let mut projected = s.board_projection(now, all_tasks);
+    // The newest event's id is another with every event, and the page never reads it.
+    projected.last = None;
     let mut body = Vec::with_capacity(64 * 1024);
     put(
         &mut body,
@@ -2290,7 +2385,10 @@ async fn post_image(
     let slot = hub.lock().unwrap().image_slot(&ask, &body, &scope);
     match slot.and_then(|dir| store_image(&dir, &ask, &body)) {
         Ok(name) => {
-            hub.lock().unwrap().images_version += 1;
+            let mut hub = hub.lock().unwrap();
+            hub.images_version += 1;
+            hub.waiters.changed();
+            drop(hub);
             Json(json!({ "name": name })).into_response()
         }
         Err(r) => reject(r),
@@ -4891,6 +4989,116 @@ mod tests {
         );
     }
 
+    /// A board server whose hub the test can still write to.
+    async fn kept_board_server() -> (Shared, String) {
+        let shared: Shared = Arc::new(Mutex::new(hub()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (shared, base)
+    }
+
+    fn ask_board(
+        base: &str,
+        etag: Option<&str>,
+        wait: Option<u64>,
+    ) -> tokio::task::JoinHandle<reqwest::Response> {
+        let wait = wait.map(|s| format!("?wait={s}")).unwrap_or_default();
+        let mut r = reqwest::Client::new()
+            .get(format!("{base}/board{wait}"))
+            .bearer_auth("tok");
+        if let Some(etag) = etag {
+            r = r.header(header::IF_NONE_MATCH, etag);
+        }
+        tokio::spawn(async move { r.send().await.unwrap() })
+    }
+
+    async fn soon(asked: tokio::task::JoinHandle<reqwest::Response>) -> reqwest::Response {
+        tokio::time::timeout(Duration::from_secs(10), asked)
+            .await
+            .expect("answered well before the wait is over")
+            .unwrap()
+    }
+
+    fn etag_of(r: &reqwest::Response) -> String {
+        r.headers()[header::ETAG].to_str().unwrap().to_string()
+    }
+
+    /// An event that changes nothing the board shows.
+    fn say_nothing_new(shared: &Shared) {
+        let mut hub = shared.lock().unwrap();
+        hub.events += 1;
+        hub.waiters.changed();
+    }
+
+    /// #1534: a request that has the board is kept until there is another, and only then.
+    #[tokio::test]
+    async fn a_waiting_board_is_answered_by_the_next_change_to_it() {
+        let (shared, base) = kept_board_server().await;
+        let first = soon(ask_board(&base, None, None)).await;
+        assert_eq!(first.headers()["board-wait"], "20");
+        let etag = etag_of(&first);
+
+        say_nothing_new(&shared);
+        let plain = soon(ask_board(&base, Some(&etag), None)).await;
+        assert_eq!(plain.status(), StatusCode::NOT_MODIFIED, "the same body");
+
+        let asked = ask_board(&base, Some(&etag), Some(20));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        say_nothing_new(&shared);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!asked.is_finished(), "nothing on the board changed");
+        write_task(&mut shared.lock().unwrap(), "task:p/waited", None);
+        let changed = soon(asked).await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_ne!(etag_of(&changed), etag);
+        let board: Value = changed.json().await.unwrap();
+        assert!(board["state"]["tasks"]["task:p/waited"].is_object());
+    }
+
+    /// A change just before the request is not slept through, and kept requests build the board
+    /// at most once a second.
+    #[tokio::test]
+    async fn a_change_right_after_a_build_is_sent_when_the_next_one_is_due() {
+        let (shared, base) = kept_board_server().await;
+        let built = Instant::now();
+        let etag = etag_of(&soon(ask_board(&base, None, None)).await);
+        write_task(&mut shared.lock().unwrap(), "task:p/quick", None);
+        let changed = soon(ask_board(&base, Some(&etag), Some(20))).await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert!(
+            built.elapsed() >= wait::BUILD_EVERY,
+            "{:?}",
+            built.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_ends_on_time_on_a_replacement_and_is_refused_past_the_cap() {
+        let (shared, base) = kept_board_server().await;
+        let etag = etag_of(&soon(ask_board(&base, None, None)).await);
+        let began = Instant::now();
+        let over = soon(ask_board(&base, Some(&etag), Some(1))).await;
+        assert_eq!(over.status(), StatusCode::NOT_MODIFIED);
+        assert!(began.elapsed() >= Duration::from_secs(1));
+        assert_eq!(over.headers()["board-wait"], "20");
+
+        let places: Vec<_> = std::iter::from_fn(|| shared.lock().unwrap().waiters.keep()).collect();
+        let refused = soon(ask_board(&base, Some(&etag), Some(20))).await;
+        assert_eq!(refused.status(), StatusCode::NOT_MODIFIED);
+        assert!(!refused.headers().contains_key("board-wait"), "so it polls");
+        drop(places);
+
+        let asked = ask_board(&base, Some(&etag), Some(20));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!asked.is_finished());
+        shared.lock().unwrap().waiters.release();
+        assert_eq!(soon(asked).await.status(), StatusCode::NOT_MODIFIED);
+        let after = soon(ask_board(&base, Some(&etag), Some(20))).await;
+        assert!(!after.headers().contains_key("board-wait"), "none is kept");
+    }
+
     #[tokio::test]
     async fn the_board_compresses_only_when_the_client_accepts_gzip() {
         let mut h = hub();
@@ -4930,8 +5138,7 @@ mod tests {
     /// the weak comparison a conditional GET spells.
     #[test]
     fn board_etags_are_weak_and_compare_weakly() {
-        let images = BTreeMap::new();
-        let etag = board_etag(7, false, "start", 8, 9, &images);
+        let etag = content_etag(b"{}");
         assert!(etag.starts_with("W/\""), "{etag}");
         let strong = etag.strip_prefix("W/").unwrap();
         let mut headers = HeaderMap::new();
@@ -4957,8 +5164,8 @@ mod tests {
         let one = BTreeMap::from([("ab".to_string(), vec!["c.png".to_string()])]);
         let other = BTreeMap::from([("a".to_string(), vec!["bc.png".to_string()])]);
         assert_ne!(
-            board_etag(7, false, "start", 8, 9, &one),
-            board_etag(7, false, "start", 8, 9, &other)
+            board_key(7, false, "start", 8, 9, &one),
+            board_key(7, false, "start", 8, 9, &other)
         );
     }
 

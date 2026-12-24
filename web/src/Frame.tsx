@@ -98,14 +98,15 @@ function useSince(then: number) {
   return Math.max(0, now - then);
 }
 
-function LiveStatus({live: {loadedAt, error}}: {live: Live}) {
+function LiveStatus({live: {loadedAt, isHeld, error}}: {live: Live}) {
   const since = age(useSince(loadedAt));
   const isLive = loadedAt > 0 && !error;
   return (
     <HStack gap={2} vAlign="center" padding={2}>
       <StatusDot variant={isLive ? 'success' : 'warning'} label={isLive ? 'Live' : 'Not live'} />
       <Text type="supporting" color="secondary" hasTabularNumbers>
-        {loadedAt ? `${isLive ? 'Live' : 'Last update'} · ${since} ago` : 'Connecting'}
+        {/* A kept request has no news to be old: "Live" is all there is to say. */}
+        {!loadedAt ? 'Connecting' : isLive && isHeld ? 'Live' : `${isLive ? 'Live' : 'Last update'} · ${since} ago`}
       </Text>
     </HStack>
   );
