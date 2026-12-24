@@ -14,9 +14,27 @@ and do the part "Steps for the agent", in order. Ask me first where it says to a
 At the end, tell me how to open the board.
 ```
 
-It asks for your yes on the way: to run commands, to install what is missing, to sign in. When it
-is done, open the board and tell the coordinator what you want. [Your first day](FIRST-DAY.md)
-shows what to say.
+Stay near it: it needs your yes on the way, to run commands, to install what is missing, to sign in,
+and to trust your repository's folder. When it is done, open the board and tell the coordinator
+what you want. [Your first day](FIRST-DAY.md) shows what to say.
+
+**Using Codex?** Its sandbox holds back the network and most folders. In an ordinary `codex` window
+it asks you each time. `codex exec` never asks, so there it cannot even read this page. If you do not
+want to be asked each time, you can start it with these flags. It is your choice, because they let
+Codex use the network and write in the folders named here:
+
+```sh
+codex --sandbox workspace-write -c sandbox_workspace_write.network_access=true \
+  --add-dir ~/.cargo --add-dir ~/.config --add-dir ~/.local/share
+```
+
+The network is for the download, the build and the hub's own address. `~/.cargo` takes the program,
+`~/.config` its settings and herdr's, `~/.local/share` the fleet's log. On a Mac the fleet keeps its
+settings and its log in `~/Library/Application Support`, so add that folder instead of the last one.
+
+**Workers run without asking.** Nobody sits in front of a worker, so most profiles that `init`
+writes let it run commands without a permission prompt. Read `fleet.toml` before you give the fleet real
+work, and change the `args` if you do not want that.
 
 You need a Mac or a Linux machine that stays on while the agents work, and a GitHub account.
 
@@ -27,11 +45,11 @@ You need a Mac or a Linux machine that stays on while the agents work, and a Git
 
 | Program | Installs the fleet for you | The fleet starts it as a worker | Can be the coordinator | Hooks and kill guard | Usage limits seen |
 |---|---|---|---|---|---|
-| Claude Code (`claude`) | in work | yes | yes | yes, the fleet sets them | yes |
+| Claude Code (`claude`) | yes | yes | yes | yes, the fleet sets them | yes |
 | Codex (`codex`) | in work | yes | in work | no | yes |
 | Devin (`devin`) | not tried | yes | by `spawn`, not tried | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
 | Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | no | yes |
-| Oh My Pi (`omp`) | not tried | yes by the code, not tried | in the code, not tried | no | no |
+| Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
 | Cursor (`cursor`) | not tried | open, see below | open, see below | not seen to work | no |
 | Gemini CLI | not tried | no | no | no | no |
 | Copilot | not tried | no | no | no | no |
@@ -80,6 +98,8 @@ the step does not say what to do, stop and show the person the error.
 - to sign in themselves (GitHub, an agent program). Never ask for a password, a key or a code;
 - before you make a service that starts by itself;
 - which checkout to use, if you find more than one.
+
+**Leave to the person:** a question whether to trust a folder, in any program's window.
 
 If your own program refuses a command or asks for approval, give the person that command and why
 you need it. Do not look for a way round it.
@@ -149,6 +169,8 @@ herdr pane read <pane>
 ```
 
 - It must say `listening on` and an address.
+- `command not found`, or another copy of the program answers: use the full path,
+  `~/.cargo/bin/agent-fleet`, in the panes.
 - `Address already in use`: another program has port 7710. Leave it alone, and take another port:
   `agent-fleet hub --listen 127.0.0.1:7711`. The other commands find it by themselves.
 
@@ -189,8 +211,9 @@ agent-fleet coordinator claude --pane <pane>
 herdr pane read <pane>
 ```
 
-If the pane asks whether to trust the folder, that is the person's decision. Ask them to run
-`herdr`, open the workspace `coordinator` and answer.
+In a folder that is new to Claude Code, the pane asks whether to trust it, and the coordinator waits
+for the answer. That is the person's decision. Ask them to run `herdr`, open the workspace
+`coordinator` and answer.
 
 **Oh My Pi.** The same, but run the command in the pane:
 
@@ -220,7 +243,8 @@ This prints the address without the token. Tell the person:
 1. Run `agent-fleet ui` in your own terminal. It opens the board and signs you in.
 2. The coordinator is on the board. Tell it what you want.
 3. Questions for you come to **Inbox**.
-4. What you started, in which herdr workspaces, and what you did not do.
+4. What still waits for them, such as a sign-in or the question about the folder.
+5. What you started and in which herdr workspaces, and that workers run without asking (`fleet.toml`).
 
 If this machine is a server they reach over ssh, give them the steps in
 [The hub on your own server](../README.md#the-hub-on-your-own-server). They run them, not you.
