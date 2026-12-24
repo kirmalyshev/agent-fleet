@@ -2690,6 +2690,8 @@ impl State {
                 );
             }
             Known::SweepKept(_) => self.fold_sweeps(e, k),
+            // The state keeps nothing of it: `freed::Tally` reads it off the log.
+            Known::DiskFreed(_) => {}
             Known::TokensUsed(_) => self.fold_tokens(e, k),
             Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
                 self.fold_proofs(e, k)

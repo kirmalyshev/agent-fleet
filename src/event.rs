@@ -379,6 +379,8 @@ pub enum Known {
     SweepResult(SweepResult),
     #[serde(rename = "sweep.kept")]
     SweepKept(SweepKept),
+    #[serde(rename = "disk.freed")]
+    DiskFreed(DiskFreed),
     #[serde(rename = "tokens.used")]
     TokensUsed(TokensUsed),
     #[serde(rename = "rotate.nudged")]
@@ -2381,6 +2383,33 @@ pub struct SweepKept {
     pub regenerable: Option<u64>,
 }
 
+/// What one cleanup freed, by kind of data: the detail of the `retire.result` or sweep notice
+/// (`msg.sent`) that `re` names, which alone says how much was freed. A sweep that freed in more
+/// than one repository writes one per repository. Only the host it names writes it; nothing
+/// writes it yet (readers first).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiskFreed {
+    pub host: String,
+    /// The repository the bytes came from; absent when they belong to none or it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub bytes: FreedKinds,
+}
+
+/// Bytes freed of each kind; a kind left out freed none.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct FreedKinds {
+    /// A removed worktree's own files: what is none of the kinds below.
+    pub worktree_files: u64,
+    pub build_output: u64,
+    pub packages: u64,
+    pub caches: u64,
+    pub temporary: u64,
+    pub transcripts: u64,
+}
+
 /// The tokens a host counted for one agent, on one task or on none, over the answers of one day:
 /// the total so far, never what is new, so a report sent again adds nothing. The task is the
 /// envelope's `task`. Only the host it names writes it; nothing writes it yet (readers first).
@@ -2650,6 +2679,7 @@ impl Known {
             Self::SweepRequested(_) => "sweep.requested",
             Self::SweepResult(_) => "sweep.result",
             Self::SweepKept(_) => "sweep.kept",
+            Self::DiskFreed(_) => "disk.freed",
             Self::TokensUsed(_) => "tokens.used",
             Self::RotateNudged(_) => "rotate.nudged",
             Self::RotateStarted(_) => "rotate.started",
@@ -2710,6 +2740,7 @@ impl Known {
             | Self::UpdateResult(_)
             | Self::SweepResult(_)
             | Self::SweepKept(_)
+            | Self::DiskFreed(_)
             | Self::TokensUsed(_)
             | Self::JobStarted(_)
             | Self::JobEnded(_) => &[Host],
@@ -2778,6 +2809,7 @@ impl Known {
                 | Self::MergeResult(_)
                 | Self::UpdateResult(_)
                 | Self::SweepResult(_)
+                | Self::DiskFreed(_)
                 | Self::GateLane(_)
                 | Self::GateFinished(_)
                 | Self::JobEnded(_)
