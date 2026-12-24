@@ -1,7 +1,8 @@
 # Design: talking with agents in the web UI, in Orca's language (#1465, step 1)
 
 Status: **approved by the operator on 2026-12-23, with one change: in the light theme the
-terminal is light.** Built in the order below, one PR per step.
+terminal is light.** Built in the order below, one PR per step. Step 1 is built (#1546); the
+rest is not.
 
 How it was looked at: Orca's source at commit `446c7c3f` (MIT) and the pictures its repository
 publishes. **Orca itself was not run yet**: computer-use access to the app was not approved. So
@@ -111,21 +112,36 @@ watches, it never resizes a herdr pane. A split pane does not shrink its text be
 crops at the right and scrolls. The focused pane has the accent border and the composer.
 
 **Keys.** `Mod` is ⌘ on a Mac, Ctrl elsewhere. A browser keeps ⌘1–9, ⌘T and ⌘W, so switching
-uses `Alt` (Option), read by physical key. These chords no longer reach the program in the pane.
+uses `Alt` (Option), read by physical key. The board's keys are one table, `web/src/keys.ts`
+(#1560); `?` lists them. A chord below that the board takes no longer reaches the program in the
+pane, and does nothing while a dialog is open.
+
+Built, in Talk:
 
 | Keys | Does |
 |---|---|
 | Alt+1…9 | Agent by row |
 | Alt+J | Next agent that waits for you |
 | Alt+Backquote | Back to the previous agent |
-| Mod+K | Jump to an agent by name |
-| Alt+I / Alt+T | Focus composer / terminal |
-| Alt+D / Alt+Shift+D | Split right / down |
-| Alt+[ / Alt+] | Previous / next split |
-| Alt+W | Close split |
-| Alt+U | Read back (history) / return to live |
-| Mod+F | Find, while reading back |
-| Alt+/ | Show this table |
+| Alt+T | Focus the terminal |
+| Alt+/ | All keys, the `?` list |
+| Mod+K | The command menu; on Talk it also lists the agents, so a name and Enter open one. Taken from the terminal too |
+
+The board's other keys work on Talk while the focus is not in a field or the terminal: `?`, `C`
+(Start new), `G` then a letter, `J` `K` and Enter over the rows, and on a question's card `1`…`9`,
+Enter, Mod+Enter and `Y`. `Ctrl+Shift+.` leaves the terminal.
+
+Not built; each step adds its own rows to `keys.ts`:
+
+| Keys | Does | Step |
+|---|---|---|
+| Alt+D / Alt+Shift+D | Split right / down | 2 |
+| Alt+[ / Alt+] | Previous / next split | 2 |
+| Alt+W | Close split | 2 |
+| Alt+I | Focus composer | 3 |
+| Alt+U | Read back (history) / return to live | 3 |
+| Mod+F | Find, while reading back | 3 |
+| Alt+O | Open pane, from the Inbox | 4 |
 
 The measure of done, by keyboard: Alt+1, type the task, Enter; Alt+J to the lead that waits;
 press its option's number, or type and Enter; Alt+Backquote back.
@@ -222,6 +238,15 @@ visible delay; whether a program takes Enter right after a paste.
 4. The same parts in the Inbox.
 5. Pictures and files (hub endpoint).
 
+**Step 1 as built** (#1546) differs from the text above:
+
+- A phone's card shows its note field at once. There is no Read view (step 3).
+- The phone layout is the board's own, below 768 px, not 900.
+- One pane's font stops at 12 px; past that it scrolls.
+- Loading shows no skeleton rows, and "Nobody to show" has the command as plain text.
+- The tab title and favicon do not count who waits; there are no notifications.
+- Nothing is taken from Orca yet, so there is no Orca licence file in `web/`.
+
 ## Decided
 
 On 2026-12-23: the terminal is light in the light theme; pictures and files are built as
@@ -229,6 +254,7 @@ described above; the Alt chords in the table are the board's, and the pane gets 
 
 ## Screens
 
-Drawings of these screens, light and dark, beside Orca and today's board, are in
-[#1475](https://github.com/kirmalyshev/agent-fleet/pull/1475) (`docs/design/1465/screens/`). All
-rows in them are invented, and they use fallback fonts.
+Drawings of these screens, light and dark, beside Orca and the board as it was before step 1, are
+in [#1475](https://github.com/kirmalyshev/agent-fleet/pull/1475), closed unmerged: they stay on
+its branch `af-lead-1465-screens` (`docs/design/1465/screens/`). All rows in them are invented,
+and they use fallback fonts.
