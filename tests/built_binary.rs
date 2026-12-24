@@ -242,7 +242,7 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
 
-/// #1419: `init` ends at the web board, and names the token file without creating a data dir.
+/// #1419: `init` ends at the web board; #1692: with how to reach one on a server.
 #[test]
 fn init_brings_the_person_to_the_web_board() {
     let home = tempfile::tempdir().unwrap();
@@ -261,12 +261,61 @@ fn init_brings_the_person_to_the_web_board() {
     for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Panes"] {
         assert!(text.contains(want), "{want}: {text}");
     }
-    let token = data.join("token");
+    for want in ["The hub on your own server", "Remote SSH", "`ssh -N`"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(!data.exists(), "init made a data dir");
+}
+
+/// #1692: over ssh `ui` runs `$BROWSER` (an editor's helper), and without one, or when it fails,
+/// prints the tunnel. A pipe never gets the token.
+#[test]
+fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let opened = dir.join("opened");
+    let opener = dir.join("opener");
+    write_script(
+        &opener,
+        &format!("#!/bin/sh\nprintf %s \"$1\" > '{}'\n", opened.display()),
+    );
+    let token = dir.join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    let ui = |browser: Option<&std::path::Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.arg("ui")
+            .env("HOME", dir)
+            .env("AGENT_FLEET_HOME", dir.join("data"))
+            .env("AGENT_FLEET_TOKEN_FILE", &token)
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:7799")
+            .env("SSH_CONNECTION", "198.51.100.4 5000 203.0.113.7 2222")
+            .env("USER", "me")
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("TMUX")
+            .env_remove("BROWSER");
+        if let Some(b) = browser {
+            cmd.env("BROWSER", b);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let text = ui(Some(&opener));
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        "http://127.0.0.1:7799/#token=s3cret"
+    );
     assert!(
-        text.contains(&format!("\"cat '{}'\"", token.display())),
+        !text.contains("s3cret") && !text.contains("ssh -N"),
         "{text}"
     );
-    assert!(!data.exists(), "init made a data dir");
+
+    for browser in [None, Some(std::path::Path::new("false"))] {
+        let text = ui(browser);
+        assert!(text.contains("-p 2222 me@203.0.113.7"), "{text}");
+        assert!(!text.contains("s3cret"), "{text}");
+    }
 }
 
 #[test]

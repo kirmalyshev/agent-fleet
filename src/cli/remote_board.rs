@@ -1,0 +1,255 @@
+//! `agent-fleet ui` on a machine its person reached over ssh (#1692). `$BROWSER` still opens the
+//! page: an editor's Remote SSH sets it to a helper that opens it on the person's computer, with
+//! the port forwarded. Without one, or when it fails, no browser opens there: `ui` prints the
+//! `ssh -N -L` line to run on that computer and the board's address.
+
+use super::ctx::{Ctx, open_board, read_token};
+use anyhow::Result;
+use std::net::IpAddr;
+
+/// What `init`, the README and the GUIDE tell a person whose hub is on a server.
+pub(crate) const STEPS: &str = "\
+- With Cursor or VS Code: open the server over its Remote SSH and run `agent-fleet ui` in the
+  editor's terminal. The board opens in your computer's browser.
+- With plain ssh: run `agent-fleet ui` on the server. Run the `ssh -N` line it prints on your own
+  computer, leave it open, and open the address it prints in that computer's browser.";
+
+/// The `SSH_CONNECTION` of the person at this terminal; `None` on their own machine. A tmux
+/// pane keeps the environment it was born with, so inside tmux the session's value, renewed at
+/// each attach, comes first.
+pub(crate) fn ssh_connection() -> Option<String> {
+    let tmux = std::env::var_os("TMUX").and_then(|_| {
+        let out = std::process::Command::new("tmux")
+            .args(["show-environment", "SSH_CONNECTION"])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    });
+    current(std::env::var("SSH_CONNECTION").ok(), tmux.as_deref())
+}
+
+/// `tmux` is `show-environment`'s line: `NAME=value`, or `-NAME` once a client without one
+/// attached. Without an answer the process's own value stands.
+fn current(env: Option<String>, tmux: Option<&str>) -> Option<String> {
+    let value = match tmux.map(str::trim) {
+        Some("-SSH_CONNECTION") => None,
+        Some(line) => line
+            .strip_prefix("SSH_CONNECTION=")
+            .map(str::to_string)
+            .or(env),
+        None => env,
+    };
+    value.filter(|v| !v.trim().is_empty())
+}
+
+/// Whether a person reads this output. The signed-in address carries the operator token, which
+/// must not land in an agent's chat or log: an agent's command has a pipe, and one that asks for
+/// a terminal still runs under an agent's process. A process table that cannot be read proves
+/// nothing.
+pub(crate) fn person_reads() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::env::var_os("CLAUDECODE").is_none_or(|v| v.is_empty())
+        && crate::kill::table()
+            .is_ok_and(|t| crate::kill::agent_of(&t, std::process::id()).is_none())
+}
+
+/// The server's address as `ssh` takes it, when the person's computer can use it: not one of
+/// this machine only, and not a private one reached from a public one (NAT).
+fn reachable(client: &str, server: &str) -> Option<String> {
+    let ip = |s: &str| s.parse::<IpAddr>().ok().map(|a| a.to_canonical());
+    let (client, server) = (ip(client)?, ip(server)?);
+    let local_only = |a: IpAddr| match a {
+        IpAddr::V4(a) => a.is_loopback() || a.is_link_local() || a.is_unspecified(),
+        IpAddr::V6(a) => a.is_loopback() || a.is_unicast_link_local() || a.is_unspecified(),
+    };
+    let private = |a: IpAddr| match a {
+        IpAddr::V4(a) => a.is_private(),
+        IpAddr::V6(a) => a.is_unique_local(),
+    };
+    let behind_nat = private(server) && !private(client);
+    (!local_only(server) && !behind_nat).then(|| server.to_string())
+}
+
+/// `ui` without `--url` or `--text`.
+pub(crate) fn show(ctx: &Ctx, hub: &str) -> Result<()> {
+    let Some(connection) = ssh_connection() else {
+        return open_board(hub, &read_token(ctx)?);
+    };
+    if std::env::var("BROWSER").is_ok_and(|b| !b.trim().is_empty()) {
+        // An editor's helper left over from a closed window fails: then the line below.
+        match open_board(hub, &read_token(ctx)?) {
+            Ok(()) => return Ok(()),
+            Err(_) => println!("$BROWSER could not open the board.\n"),
+        }
+    }
+    let token = if person_reads() {
+        Some(read_token(ctx)?)
+    } else {
+        None
+    };
+    let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME"));
+    let user = user.ok();
+    print!(
+        "{}",
+        instructions(&connection, user.as_deref(), hub, token.as_deref())
+    );
+    Ok(())
+}
+
+/// What `ui` prints over ssh. `connection` is `SSH_CONNECTION`: client address and port, then
+/// the server's. With a `token` the address signs the browser in.
+pub(crate) fn instructions(
+    connection: &str,
+    user: Option<&str>,
+    hub: &str,
+    token: Option<&str>,
+) -> String {
+    let fields: Vec<&str> = connection.split_whitespace().collect();
+    let address = match fields[..] {
+        [client, _, server, _] => reachable(client, server),
+        _ => None,
+    };
+    let port = match fields[..] {
+        [_, _, _, p] if p != "22" => format!("-p {p} "),
+        _ => String::new(),
+    };
+    let target = reqwest::Url::parse(hub)
+        .ok()
+        .filter(|u| u.scheme() == "http")
+        .and_then(|u| Some((u.host_str()?.to_string(), u.port_or_known_default()?)));
+    let Some((hub_host, hub_port)) = target else {
+        return format!("The board: {hub}/ (no ssh line for this address)\n");
+    };
+    let filled = address.is_some();
+    let to = format!(
+        "{}@{}",
+        user.unwrap_or("<user>"),
+        address.as_deref().unwrap_or("<the address you ssh to>")
+    );
+    // The local side names 127.0.0.1: without it a taken port leaves ssh listening on ::1 only,
+    // and the address below would reach whatever holds the port, token and all.
+    let line = format!(
+        "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:{hub_port}:{hub_host}:{hub_port} {port}{to}"
+    );
+    let mut out = format!(
+        "On your own computer, run this and leave it open:\n\n  {line}\n\n\
+         Then open in your browser:\n\n  http://127.0.0.1:{hub_port}/"
+    );
+    match token {
+        Some(t) => {
+            out += &format!(
+                "#token={t}\n\nThat address signs you in: do not share it or paste it into a chat.\n"
+            )
+        }
+        None => {
+            out += "\n\n`agent-fleet ui` typed in your own terminal on this machine prints it signed in.\n"
+        }
+    }
+    if filled {
+        out += "If you ssh to this machine another way (a jump host, a name in ~/.ssh/config), \
+                use that in place of the last word.\n";
+    }
+    out += &format!(
+        "Port {hub_port} taken on your computer? Change the first {hub_port} and the one in the address.\n\
+         At this machine's own screen? env -u SSH_CONNECTION -u TMUX agent-fleet ui\n"
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HUB: &str = "http://127.0.0.1:7710";
+
+    fn line(connection: &str, hub: &str) -> String {
+        instructions(connection, Some("me"), hub, None)
+            .lines()
+            .find(|l| l.trim_start().starts_with("ssh -N"))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn the_line_carries_user_address_and_port() {
+        let l = |c| line(c, HUB);
+        let base = "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710";
+        assert_eq!(
+            l("198.51.100.4 5000 203.0.113.7 22"),
+            format!("{base} me@203.0.113.7")
+        );
+        assert_eq!(
+            l("198.51.100.4 5000 203.0.113.7 2222"),
+            format!("{base} -p 2222 me@203.0.113.7")
+        );
+        assert_eq!(
+            l("::ffff:198.51.100.4 5000 ::ffff:203.0.113.7 22"),
+            format!("{base} me@203.0.113.7")
+        );
+        // A LAN, or a VPN: both ends private.
+        assert_eq!(
+            l("192.168.1.9 5000 192.168.1.2 22"),
+            format!("{base} me@192.168.1.2")
+        );
+        assert_eq!(
+            line("198.51.100.4 5000 203.0.113.7 22", "http://[::1]:7799"),
+            "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7799:[::1]:7799 me@203.0.113.7"
+        );
+    }
+
+    #[test]
+    fn an_address_the_person_cannot_use_is_left_to_them() {
+        for c in [
+            "198.51.100.4 5000 10.0.0.5 22",
+            "127.0.0.1 5000 127.0.0.1 22",
+            "fe80::1%eth0 5000 fe80::2%eth0 22",
+            "nonsense",
+        ] {
+            assert!(
+                line(c, HUB).ends_with("me@<the address you ssh to>"),
+                "{c}: {}",
+                line(c, HUB)
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_given_token_is_printed_and_never_in_the_ssh_line() {
+        let c = "198.51.100.4 5000 203.0.113.7 22";
+        let person = instructions(c, None, HUB, Some("s3cret"));
+        assert!(person.contains("http://127.0.0.1:7710/#token=s3cret\n"));
+        assert_eq!(person.matches("s3cret").count(), 1, "{person}");
+        assert!(person.contains("<user>@203.0.113.7"), "{person}");
+        let other = instructions(c, None, HUB, None);
+        assert!(other.contains("http://127.0.0.1:7710/\n"), "{other}");
+        assert!(!other.contains("#token"), "{other}");
+    }
+
+    #[test]
+    fn tmux_says_who_is_attached_now() {
+        let old = || Some("a 1 b 22".to_string());
+        assert_eq!(current(old(), None), old());
+        assert_eq!(current(old(), Some("-SSH_CONNECTION\n")), None);
+        assert_eq!(
+            current(None, Some("SSH_CONNECTION=c 2 d 22\n")),
+            Some("c 2 d 22".into())
+        );
+        assert_eq!(current(Some(String::new()), None), None);
+    }
+
+    #[test]
+    fn the_docs_say_what_init_says() {
+        for (name, doc) in [
+            ("README.md", include_str!("../../README.md")),
+            ("docs/GUIDE.md", include_str!("../../docs/GUIDE.md")),
+        ] {
+            assert!(doc.contains("The hub on your own server"), "{name}");
+            assert!(doc.contains(STEPS), "{name} lacks the steps `init` prints");
+        }
+    }
+}
