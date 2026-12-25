@@ -690,7 +690,9 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
 
-`given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` for 10 minutes (the work's `finished_at`, set by the fold and cleared when the work goes on).
+A task found done already or needless is answered, not started: the root coordinator sends `msg.sent` to `human:board`, kind `DONE`, `ref` the task's `press:` ref or event id, at most 300 characters (#1902). It is mail to nobody: the fold keeps the words on the task's `phase` (`open` → `answered`, the end), the line reads `Answered` with them, and its `outcome` is `answered`. The hub answers `409` for another sender or kind, an unknown task, one an agent has taken on, or one that has ended; the first answer stands. A hub from before refuses it (`400`, not an agent id); a host from before would fold it as mail to nobody, so nothing writes it until the hub and every host read it.
+
+`given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` or `answered` for 10 minutes (the work's `finished_at`, set by the fold and cleared when the work goes on).
 
 **The work of a board task.** The `TASK`'s event id names it, and so does the `press:` ref it
 carries (#1971). A `msg.sent` of kind `GO` whose
