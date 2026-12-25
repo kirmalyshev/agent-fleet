@@ -3,6 +3,9 @@ name: Rust
 on:
   push:
     branches: [ "main" ]
+    # A version tag makes a release (#1834): the same jobs build its programs, `release` puts
+    # them out.
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
     # `labeled`: so that adding `mac` starts the run that has the macOS job.
@@ -24,7 +27,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Every job but `publish` only reads, whatever the repository's default is.
+# Every job but `publish` and `release` only reads, whatever the repository's default is.
 permissions:
   contents: read
 
@@ -461,6 +464,74 @@ jobs:
         gh release list --limit 200 --json tagName,createdAt --jq '[.[]
           | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
         while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
+
+  # The release of a version tag (#1834): the programs the jobs above built of its commit, their
+  # SHA-256 and their attestation. Nothing deletes it: `publish` keeps the newest 20 of `build-*`
+  # only. Like `publish`, it may write and runs no code of the crate or its dependencies.
+  release:
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.clippy.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.build-macos.result == 'success' &&
+      needs.web.result == 'success' &&
+      needs.host-install.result == 'success' &&
+      needs.binary.result == 'success' &&
+      needs.binary-macos.result == 'success'
+    needs: [clippy, test, build-macos, web, host-install, binary, binary-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+    # A host follows a release by its version (src/follow.rs): a tag that says another than the
+    # programs do, or names a commit that was never merged, is not released.
+    - name: The tag is the crate's version, on main
+      timeout-minutes: 3
+      run: |
+        version=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$GITHUB_SHA" |
+          sed -n '/^\[package\]/,/^$/s/^version = "\(.*\)"$/\1/p')
+        if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          echo "::error::the tag is $GITHUB_REF_NAME and Cargo.toml says version $version"
+          exit 1
+        fi
+        # How the commit stands to main: `behind` it or `identical` is a commit of main.
+        status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+        case $status in
+          behind | identical) ;;
+          *)
+            echo "::error::$GITHUB_REF_NAME is not on main ($status)"
+            exit 1
+            ;;
+        esac
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      timeout-minutes: 3
+      with:
+        pattern: agent-fleet-*
+        merge-multiple: true
+    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      timeout-minutes: 3
+      with:
+        subject-path: agent-fleet-*
+    - name: Release
+      timeout-minutes: 5
+      run: |
+        # A run cut off during the upload leaves a draft: made anew, the tag stays.
+        draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || true)
+        if [ "$draft" = false ]; then exit 0; fi
+        if [ "$draft" = true ]; then gh release delete "$GITHUB_REF_NAME" --yes; fi
+        sha256sum agent-fleet-* > SHA256SUMS
+        gh release create "$GITHUB_REF_NAME" agent-fleet-* SHA256SUMS --verify-tag --latest \
+          --title "agent-fleet $GITHUB_REF_NAME" \
+          --notes "Check a program with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
 
   # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
   lint-agents:

@@ -283,6 +283,20 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 - **What you did not verify**, for example macOS when you tested on Linux, or a multi-machine
   setup.
 
+## Releases
+
+A version tag makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
+and the attestation on the GitHub release of that tag. Only a maintainer pushes a tag.
+
+1. Raise `version` in `Cargo.toml` (and `Cargo.lock`) in a PR. A Homebrew install follows only a
+   higher version.
+2. List the wire changes of which `main` holds only the first phase (`AGENTS.md`, the wire rule;
+   such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a release
+   does not carry half of one unnoticed. Machines on a release update by hand: a writer may only
+   ship in a release after the one with its reader.
+3. Tag a commit of `main` `v<version>` and push the tag. CI refuses a tag that differs from
+   `Cargo.toml` or is not on `main`.
+
 ## CI
 
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
