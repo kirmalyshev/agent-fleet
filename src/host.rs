@@ -1194,6 +1194,7 @@ impl Host {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
+                with_cleanup: None,
             }))))
             .await;
         if sent {
@@ -1320,6 +1321,7 @@ impl Host {
                     .as_deref()
                     .and_then(crate::heavy::running_count),
                 homebrew: crate::cmdline::homebrew().map(|_| true),
+                with_cleanup: None,
             })));
             let accepted = matches!(
                 self.publish_outcome(health).await,
@@ -5241,6 +5243,7 @@ pub(crate) mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                 })),
             )
             .into_event();

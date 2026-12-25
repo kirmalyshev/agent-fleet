@@ -3642,6 +3642,7 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -3699,6 +3700,7 @@ mod tests {
         use crate::state::HostUpdate;
         let now = Utc::now();
         let host = |ago_min: i64| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -3776,6 +3778,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |commit: &str| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -3838,6 +3841,7 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -3917,6 +3921,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |reported_ago: Duration| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -3977,6 +3982,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |started_min_ago: i64| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -4592,6 +4598,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, commit: Option<&str>, since: Option<i64>| {
             let h = crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -4638,6 +4645,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, commit: Option<&str>, age: i64| {
             let h = crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -4721,6 +4729,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, behind_min: Option<i64>| {
             let h = crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -6318,6 +6327,7 @@ mod tests {
         s.hosts.insert(
             "h".into(),
             crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 1_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,

@@ -412,6 +412,9 @@ pub struct Host {
     /// Its last `host.health` said its binary was installed with Homebrew (#1834).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub homebrew: bool,
+    /// The repositories that have cleanup scripts of their own, as last looked (#1902).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with_cleanup: Vec<String>,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2320,6 +2323,11 @@ impl State {
                         scanned_at: d.scanned_at,
                         heavy_running: d.heavy_running,
                         homebrew: d.homebrew == Some(true),
+                        with_cleanup: d
+                            .with_cleanup
+                            .clone()
+                            .or_else(|| before.map(|h| h.with_cleanup.clone()))
+                            .unwrap_or_default(),
                         ts,
                         started: d
                             .stats
@@ -6552,6 +6560,7 @@ mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -6763,6 +6772,7 @@ mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                     stats: None,
                 })),
             );
@@ -7066,6 +7076,7 @@ mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                     stats: None,
                 })),
             );
@@ -7119,6 +7130,7 @@ mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                     stats: None,
                 })),
             );
@@ -7177,12 +7189,14 @@ mod tests {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: None,
+                with_cleanup: None,
                 stats: None,
             })),
         )
         .into_event();
         let now = trigger.ts;
         let host = |commit: &str| Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -7276,6 +7290,7 @@ mod tests {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: None,
+                with_cleanup: None,
                 stats: None,
             })),
         )
@@ -7353,6 +7368,7 @@ mod tests {
             scanned_at: None,
             heavy_running: None,
             homebrew: None,
+            with_cleanup: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());

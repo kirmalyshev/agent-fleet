@@ -2100,6 +2100,7 @@ mod tests {
             s.hosts.insert(
                 h.into(),
                 crate::state::Host {
+                    with_cleanup: Vec::new(),
                     disk_free: 0,
                     disk_total: 0,
                     agents: 0,

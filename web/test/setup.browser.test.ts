@@ -69,6 +69,15 @@ test('a refused press says why and is sent again under the same id', () =>
     assert.equal(sent[1].press, sent[0].press);
   }));
 
+test('a repository that has its scripts is offered none, and a task sent for it is over (#1902)', async () => {
+  data.given.repos = [served({has: true, waits: 'p1'})];
+  await open('#tab=hosts&token=good', {}, async tab => {
+    await tab.getByText('Cleanup scripts: in the repository').waitFor();
+    assert.equal(await button(tab, 'Set up cleanup…').count(), 0);
+    assert.equal(await tab.getByText('with the coordinator').count(), 0);
+  });
+});
+
 test('the hub’s answer names the agent, and no coordinator turns the button off in words', async () => {
   data.given.repos = [served({agent: 'agent:studio/storefront/scripts-acme-storefront'})];
   await open('#tab=hosts&token=good', {}, async tab => {
