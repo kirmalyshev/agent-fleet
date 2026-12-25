@@ -232,6 +232,8 @@ The phone app is not released yet (#1853); this is the hub's side of it.
    ```toml
    [phones]
    listen = "192.168.1.20:7443"
+   # name = "home-server"   # what the app calls this hub; else the host name, which the
+   #                        # pairing link then shows
    ```
 
    Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the

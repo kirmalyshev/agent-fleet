@@ -8267,6 +8267,7 @@ console.log("ok");
             link.starts_with("agentfleet://pair?v=1&a=hub.example:7443&k="),
             "{link}"
         );
+        assert!(link.ends_with("&name=desk"), "{link}");
         let (_, listed) = ask("devices", Some("shared")).await;
         assert_eq!(listed["devices"][0]["name"], "pocket", "{listed}");
         assert!(listed["devices"][0].get("key").is_none(), "{listed}");
@@ -8293,6 +8294,7 @@ console.log("ok");
         let phones = listen_for_phones.then(|| crate::fleet_config::PhonesConfig {
             listen: free(),
             address: None,
+            name: None,
         });
         let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
         let task = tokio::spawn(async move {

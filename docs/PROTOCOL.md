@@ -4419,10 +4419,14 @@ further. It closes after message 3, or later, when:
 **Pairing.** `agent-fleet pair` asks the hub for a code and prints it as a QR code and a link:
 
 ```
-agentfleet://pair?v=1&a=<address>:<port>&k=<the hub's public key>&c=<the code>
+agentfleet://pair?v=1&a=<address>:<port>&k=<the hub's public key>&c=<the code>&name=<the hub's name>
 ```
 
-`k` is 64 hex digits, `c` 32. The command refuses without a terminal and in an agent's pane, so a
+`k` is 64 hex digits, `c` 32. `name` is what the app calls the hub, 1 to 32 of
+`A-Za-z0-9._-`, taken as it is: `[phones] name`, else the machine's host name up to its first dot,
+less any other character, and no `name` at all when nothing is left. The host name tells whoever
+sees the link what the machine is called, which the board it opens shows too. A reader of the link
+must accept `name` and do without it. The command refuses without a terminal and in an agent's pane, so a
 code lands in no transcript: a guard against accidents, not a boundary, as whoever holds the shared
 token can ask the hub itself. `agent-fleet devices` lists the paired phones, and `devices remove
 <name>` removes one. A code is 128 random bits, good for 10 minutes and one use; a new one replaces the
