@@ -32,11 +32,10 @@ const refresh = (page: Page) => line(page).getByRole('button', {name: 'Refresh'}
 const nextAnswer = (page: Page) => page.waitForResponse(reply => new URL(reply.url()).pathname === '/board', {timeout: 15_000}).then(() => page.waitForTimeout(200));
 const field = (page: Page) => page.locator('[data-give-task] textarea, [data-give-task] [contenteditable="true"]').first();
 const where = async (page: Page) => (await field(page).boundingBox())!;
-const startTyping = async (page: Page, width: number) => {
+const startTyping = async (page: Page) => {
   if (!(await field(page).isVisible())) await page.getByRole('button', {name: 'Start new'}).click();
   await field(page).click();
   await page.keyboard.type('half a task');
-  assert.ok(width);
 };
 
 for (const width of [1440, 390]) {
@@ -44,7 +43,7 @@ for (const width of [1440, 390]) {
     opened(width, async (page, hub) => {
       await nextAnswer(page);
       assert.equal(await line(page).count(), 0, 'the same page is no news');
-      await startTyping(page, width);
+      await startTyping(page);
       const before = await where(page);
       hub.page('two');
       await nextAnswer(page);
@@ -56,7 +55,7 @@ for (const width of [1440, 390]) {
       assert.equal(await line(page).count(), width < 700 ? 0 : 1);
       // Out of the field, and out of its window if it is in one.
       await page.keyboard.press('Escape');
-      await field(page).evaluate(node => (node as HTMLElement).blur()).catch(() => {});
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
       await refresh(page).waitFor();
       if (width < 700) assert.ok((await refresh(page).boundingBox())!.height >= 44);
       await Promise.all([page.waitForEvent('load'), refresh(page).click()]);
@@ -87,9 +86,11 @@ test('a refresh that brings the old copy again does not ask a second time', () =
     await refresh(page).waitFor({timeout: 15_000});
   }));
 
-test('Refresh waits for an upload, and the filter is there after it', () =>
+test('Refresh waits for an upload', () =>
   opened(1440, async (page, hub) => {
-    await page.locator('[data-give-task] input[type=file]').setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
+    await startTyping(page);
+    await page.locator('input[type=file]').last().setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
+    await page.keyboard.press('Escape');
     hub.page('two');
     await line(page).getByText('a file is still uploading').waitFor({timeout: 15_000});
     assert.ok(await refresh(page).isDisabled());

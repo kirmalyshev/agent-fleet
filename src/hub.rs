@@ -4827,7 +4827,7 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(csp.contains("font-src data:"), "{csp}");
-        assert_eq!(next.text().await.unwrap(), super::BOARD);
+        assert_eq!(next.text().await.unwrap(), super::PAGE.plain);
         let anon = http.get(format!("{base}/board")).send().await.unwrap();
         assert_eq!(anon.status(), 401);
         let board: Value = http
