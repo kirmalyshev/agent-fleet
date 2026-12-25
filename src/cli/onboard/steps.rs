@@ -295,19 +295,28 @@ fn herdr_cli(session: &str) -> Command {
     c
 }
 
-/// The socket of `session`'s server, when it runs.
-fn herdr_socket(session: &str) -> Option<PathBuf> {
+/// The socket of `session`'s server; `None` only when herdr says it does not run. A server that
+/// cannot be asked is an error: it may well run.
+fn herdr_socket(session: &str) -> Result<Option<PathBuf>> {
     let mut c = herdr_cli(session);
     c.args(["status", "server", "--json"]);
-    let out = kill::limited_sync(c, ASK_LIMIT).ok()?;
-    let got: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let running = got["running"].as_bool()?;
-    got["socket"].as_str().filter(|_| running).map(Into::into)
+    let cannot = "cannot tell whether the herdr server runs (`herdr status server`)";
+    let out = kill::limited_sync(c, ASK_LIMIT).context(cannot)?;
+    socket_of(&out.stdout).context(cannot)
+}
+
+fn socket_of(status: &[u8]) -> Result<Option<PathBuf>> {
+    let got: serde_json::Value = serde_json::from_slice(status)?;
+    match (got["running"].as_bool(), got["socket"].as_str()) {
+        (Some(false), _) => Ok(None),
+        (Some(true), Some(socket)) => Ok(Some(socket.into())),
+        _ => bail!("its answer says neither running nor not"),
+    }
 }
 
 /// The session's socket, with its server started when it does not run.
 async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result<PathBuf> {
-    if let Some(socket) = herdr_socket(session) {
+    if let Some(socket) = herdr_socket(session)? {
         return Ok(socket);
     }
     use std::os::unix::process::CommandExt;
@@ -320,7 +329,10 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
         .context("start the herdr server")?;
     made.server = Proven::of(child.id());
     made.save(data_dir)?;
-    let socket = until(Duration::from_secs(30), async || herdr_socket(session)).await;
+    let socket = until(Duration::from_secs(30), async || {
+        herdr_socket(session).ok().flatten()
+    })
+    .await;
     say(good("started the herdr server"));
     socket.context("the herdr server did not come up: run `herdr` and look")
 }
@@ -339,6 +351,14 @@ fn session_of(answers: &Answers, made: &Made, kind: MuxKind) -> String {
             MuxKind::Herdr => "default".into(),
             _ => "fleet".into(),
         })
+}
+
+/// The multiplexer fleet.toml names; an error while the file cannot be read, where
+/// [`fleet_config::mux_kind`] takes herdr.
+fn multiplexer_of(dir: &Path) -> Result<MuxKind> {
+    fleet_config::registered(dir)
+        .and_then(|_| fleet_config::mux_kind(dir))
+        .with_context(|| format!("{}/fleet.toml cannot be read", dir.display()))
 }
 
 /// The multiplexer of `session`, its server up.
@@ -685,7 +705,18 @@ pub(crate) async fn run(
     missing: Vec<setup::Missing>,
 ) -> Result<()> {
     let person = remote_board::person_reads();
-    let kind = fleet_config::mux_kind(dir).unwrap_or_default();
+    // Before anything starts: the file may name another multiplexer than the usual one.
+    let kind = match multiplexer_of(dir) {
+        Ok(kind) => kind,
+        Err(e) => stop(format!("{e:#}")),
+    };
+    let before = Made::load(&ctx.paths.dir)?;
+    if before.mux.is_some_and(|was| was != kind) && !before.panes.is_empty() {
+        stop(
+            "fleet.toml names another multiplexer than the one setup's panes are in: run \
+             `agent-fleet setup --remove` first",
+        );
+    }
     // Without these nothing can start; the rest is said and left to the person.
     let (needed, rest): (Vec<_>, Vec<_>) = missing
         .into_iter()
@@ -717,6 +748,7 @@ pub(crate) async fn run(
     let mut made = Made::load(&ctx.paths.dir)?;
     let session = session_of(&answers, &made, kind);
     made.session = session.clone();
+    made.mux = Some(kind);
     let (mux, socket) = multiplexer(&ctx, kind, &session, &mut made).await?;
     let mut panes = Panes {
         mux,
@@ -773,10 +805,13 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         return Ok(());
     }
     ctx.cli.hub = Some(hub_url(&ctx, None));
-    let kind = fleet_config::mux_kind(dir).unwrap_or_default();
+    let kind = match made.mux {
+        Some(kind) => kind,
+        None => multiplexer_of(dir)?,
+    };
     let session = made.session.clone();
     let socket = match kind {
-        MuxKind::Herdr => herdr_socket(&session),
+        MuxKind::Herdr => herdr_socket(&session)?,
         _ => None,
     };
     // A herdr server that is down took its panes with it.
@@ -790,17 +825,24 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             None,
         )?),
     };
-    let mut held = Vec::new();
-    if let Some(mux) = &mux {
-        for pane in &made.panes {
-            let now = read(mux, &pane.pane).await?;
-            held.push((pane.clone(), stands(pane, now.as_ref())));
-        }
+    let at = async |pane: &MadePane| -> Result<Stands> {
+        Ok(match &mux {
+            Some(mux) => stands(pane, read(mux, &pane.pane).await?.as_ref()),
+            None => Stands::Gone,
+        })
+    };
+    let ours = match made.pane(Role::Coordinator) {
+        Some(pane) => at(pane).await? == Stands::Running,
+        None => false,
+    };
+    let known = state(&ctx).await;
+    if known.is_none() {
+        println!(
+            "The hub does not answer, so whether agents run is not known. Agents have panes of \
+             their own, which stay."
+        );
     }
-    let ours = held
-        .iter()
-        .any(|(p, s)| p.role == Role::Coordinator && *s == Stands::Running);
-    if let Some(s) = state(&ctx).await {
+    if let Some(s) = known {
         let others: Vec<&str> = s
             .agents
             .keys()
@@ -831,15 +873,17 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         }
     }
     // The coordinator first and the hub last: each can still report its end.
-    held.sort_by_key(|(p, _)| match p.role {
+    let mut panes = made.panes.clone();
+    panes.sort_by_key(|p| match p.role {
         Role::Coordinator => 0,
         Role::Host => 1,
         Role::Hub => 2,
     });
     let mut kept = Vec::new();
-    for (pane, stands) in &held {
+    for pane in &panes {
         let name = pane.role.name();
-        match stands {
+        // Read again right before it is closed: the question waits as long as the person does.
+        match at(pane).await? {
             Stands::Running | Stands::Idle => {
                 if let Some(mux) = &mux {
                     close(mux, pane).await?;
@@ -857,8 +901,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             }
         }
     }
-    made.panes
-        .retain(|p| mux.is_some() && kept.contains(&p.role));
+    made.panes.retain(|p| kept.contains(&p.role));
     if let Some(server) = made.server.filter(|p| p.alive()) {
         let empty = match &mux {
             Some(m) => herdr_call(m, "workspace.list", json!({}))
@@ -885,4 +928,20 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     made.save(&ctx.paths.dir)?;
     stays();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_clear_answer_says_that_the_server_is_down() {
+        let down = br#"{"status":"not_running","running":false,"socket":"/s"}"#;
+        assert_eq!(socket_of(down).unwrap(), None);
+        let up = br#"{"running":true,"socket":"/s"}"#;
+        assert_eq!(socket_of(up).unwrap(), Some("/s".into()));
+        for unclear in [&b""[..], b"error: busy", b"{}", br#"{"running":true}"#] {
+            assert!(socket_of(unclear).is_err());
+        }
+    }
 }

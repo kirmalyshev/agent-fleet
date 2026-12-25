@@ -57,6 +57,15 @@ setup() { (cd "$t/repo" && run agent-fleet setup "$@" </dev/null); }
 said() { grep -qF "$1" "$t/out" || { echo "setup-e2e: no \"$1\"" >&2; exit 1; }; }
 show() { echo "\$ agent-fleet setup $*"; setup "$@" >"$t/out" 2>&1 && code=0 || code=$?; cat "$t/out"; }
 
+# A fleet.toml that cannot be read stops it before anything starts.
+mkdir -p "$t/home/.config/agent-fleet"
+echo 'mux = ' >"$t/home/.config/agent-fleet/fleet.toml"
+show --port "$port"
+[ "$code" -eq 1 ]
+said "fleet.toml cannot be read"
+if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: started on an unread file" >&2; exit 1; fi
+rm "$t/home/.config/agent-fleet/fleet.toml"
+
 start=$(date +%s)
 show --port "$port"
 [ "$code" -eq 0 ]
@@ -105,15 +114,24 @@ ws=$(echo "$mine" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
 pane=$(echo "$mine" | grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
 run herdr pane run "$pane" "agent-fleet setup --remove" >/dev/null
 run herdr pane wait-output "$pane" --match "(yes/no)" --timeout 30000 >/dev/null
+# While the question waits, the host ends and its pane is used for something else.
+host=$(python3 -c 'import json, sys
+print(next(p["pane"] for p in json.load(open(sys.argv[1]))["panes"] if p["role"] == "host"))' \
+  "$t/home/.local/share/agent-fleet/setup.json")
+run herdr pane send-keys "$host" ctrl+c >/dev/null
+sleep 2
+run herdr pane run "$host" "sleep 600" >/dev/null
+sleep 2
 run herdr pane run "$pane" yes >/dev/null
 run herdr pane wait-output "$pane" --match "every worktree" --timeout 60000 >/dev/null
 run herdr pane read "$pane" | tee "$t/out"
 said "closed the coordinator's pane"
-said "closed the host's pane"
+said "left pane $host"
 said "closed the hub's pane"
 said "it holds other workspaces"
-# The person's workspace goes, and nothing is left for the server to hold.
+# The person closes what is theirs, and nothing is left for the server to hold.
 run herdr workspace close "$ws" >/dev/null
+run herdr pane close "$host" >/dev/null
 show --remove
 [ "$code" -eq 0 ]
 said "stopped the herdr server"

@@ -630,7 +630,7 @@ pub fn registered(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
 }
 
 /// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MuxKind {
     #[default]

@@ -417,8 +417,11 @@ pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Res
         return steps::remove(ctx, &dir).await;
     }
     let (dir, path, agents) = machine(&ctx)?;
-    let mux = fleet_config::mux_kind(&dir).unwrap_or_default();
-    let missing = setup::missing(&path, Some(mux));
+    // A file that cannot be read is the steps' first line, not a guess at herdr here.
+    let mux = fleet_config::registered(&dir)
+        .ok()
+        .and_then(|_| fleet_config::mux_kind(&dir).ok());
+    let missing = setup::missing(&path, mux);
     steps::run(ctx, &dir, answers, agents, missing).await
 }
 

@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::fleet_config::MuxKind;
 use crate::mux::{Mux, herdr_call};
 use crate::platform;
 
@@ -74,6 +75,9 @@ pub(crate) struct Made {
     /// The session the panes are in.
     #[serde(default)]
     pub session: String,
+    /// The multiplexer they are in: fleet.toml may say another by the time they are taken away.
+    #[serde(default)]
+    pub mux: Option<MuxKind>,
 }
 
 fn file(data_dir: &Path) -> PathBuf {
@@ -272,8 +276,10 @@ mod tests {
         let mut m = Made::load(d.path()).unwrap();
         m.put(made());
         m.put(made());
+        m.mux = Some(MuxKind::Tmux);
         m.save(d.path()).unwrap();
-        assert_eq!(Made::load(d.path()).unwrap().panes.len(), 1);
+        let read = Made::load(d.path()).unwrap();
+        assert_eq!((read.panes.len(), read.mux), (1, Some(MuxKind::Tmux)));
         // A field a later build adds, or an older one never wrote.
         std::fs::write(file(d.path()), r#"{"panes":[],"later":1}"#).unwrap();
         assert!(Made::load(d.path()).unwrap().server.is_none());
