@@ -182,6 +182,18 @@ pub enum AskMove<'a> {
     },
 }
 
+impl Ask {
+    /// A host's offer to have a repository's cleanup written (#1891), cause
+    /// `cleanup:<reason>:<owner/repo>@<host>`. No stall is behind it: the slow pass neither
+    /// withdraws it nor rings it as an escalation, and it blocks no work. Only the host that
+    /// raised it knows whether it still stands.
+    pub fn cleanup_offer(&self) -> bool {
+        self.cause
+            .as_deref()
+            .is_some_and(|c| c.starts_with("cleanup:"))
+    }
+}
+
 impl AskState {
     /// The transition table; `None`: refused — a withdrawn ask moves no more. An answered one
     /// takes a new answer (it replaces the old and waits for its own tell's ack) or the one
@@ -874,7 +886,7 @@ impl State {
     /// Whether answering `ask` unblocks work: a host's escalation (a stall only a person can
     /// clear), or its task is in the `blocked_by` of another task that is still open.
     pub fn ask_blocks(&self, ask: &Ask) -> bool {
-        ask.cause.is_some()
+        ask.cause.is_some() && !ask.cleanup_offer()
             || ask.task.as_ref().is_some_and(|t| {
                 self.tasks.values().any(|o| {
                     o.blocked_by.contains(t) && !matches!(o.phase, TaskPhase::Finished { .. })

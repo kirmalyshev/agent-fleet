@@ -399,7 +399,12 @@ roots; each reports the count and bytes freed.
 The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
 the total, the days and the averages in a terminal.
 
-<img width="600" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March, a square for every 5 GB, a split by repository with recipes-app the largest at 160.7 GB, a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+Both count only what was measured exactly. A record from before files held by a hard link
+elsewhere were left out counts those files too, so less was really freed than it says: such
+records are in no total, split, day or average, and one line names their sum, "and up to … before
+…, counted with shared files".
+
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March and up to 37.5 GB before 2 March counted with shared files, a split by repository with recipes-app the largest at 160.7 GB beside a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
 
 The card splits the same total three ways:
 
@@ -409,9 +414,8 @@ The card splits the same total three ways:
   worktrees".
 - **Machine:** the host that cleared it.
 
-Past seven names, the smallest are one row, "Other". A square stands for 5 GB, more when the total
-needs over 400 squares. The columns are UTC days, the last 60 of them. Pointing at, focusing or
-tapping a square, a row or a day shows its details.
+Past seven names, the smallest are one row, "Other". The columns are UTC days, the last 60 of
+them. Pointing at, focusing or tapping a row or a day shows its details.
 
 A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
 notice of one disk sweep on one machine. "Per cleanup" is the total by their number; "per day" is
