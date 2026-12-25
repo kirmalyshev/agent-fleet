@@ -18,13 +18,14 @@ const driver = await remote({
   capabilities: {platformName: 'Android', 'appium:automationName': 'UiAutomator2', 'appium:app': app, 'appium:autoGrantPermissions': true, 'appium:newCommandTimeout': 600},
 });
 
-// A web page's `id` is its node's resource id.
-const byId = id => driver.$(`android=new UiSelector().resourceId("${id}")`);
+// The web view gives a page's text and kinds of control, not its ids.
 const showing = text => driver.$(`//*[contains(@text, "${text}") or contains(@content-desc, "${text}")]`);
+const button = text => driver.$(`//android.widget.Button[@text="${text}" or @content-desc="${text}"]`);
+const field = () => driver.$('//android.widget.EditText');
 const see = async (element, what, timeout = 60000) => (await element).waitForDisplayed({timeout, timeoutMsg: what});
-const tap = async id => {
-  await see(byId(id), `no #${id}`);
-  await (await byId(id)).click();
+const tap = async text => {
+  await see(button(text), `no button ${text}`);
+  await (await button(text)).click();
 };
 
 const results = [];
@@ -43,15 +44,15 @@ async function step(name, run) {
 }
 
 await step('01-the-scanner-opens', async () => {
-  await tap('scan');
-  await see(byId('cancel-scan'), 'no scanner');
-  await tap('cancel-scan');
+  await tap('Scan the QR code');
+  await tap('Cancel');
 });
 await step('02-pairs-and-shows-the-board', async () => {
-  await see(byId('link'), 'no field for the link');
-  await (await byId('link')).setValue(hubs('link', 'a'));
-  await tap('read');
-  await tap('pair');
+  await see(field(), 'no field for the link');
+  await (await field()).setValue(hubs('link', 'a'));
+  await tap('Continue');
+  await see(showing('Pair with this hub?'), 'the link was not read');
+  await tap('Pair');
   await see(showing('Inbox'), 'the board never came', 90000);
 });
 await step('03-the-board-is-there-after-a-restart', async () => {
