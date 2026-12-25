@@ -247,10 +247,13 @@ pub fn unit_text(
     let path = quote(&format!(
         "PATH={home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
     ))?;
+    // With tmux the host starts the tmux server, so that server is in the unit's control group.
+    // By default systemd ends the whole group on a stop, failure or restart (self-update is one),
+    // and every agent in tmux with it.
     Ok(format!(
         "[Unit]\nDescription=agent-fleet host (sealed token)\nAfter=network-online.target\n\n\
          [Service]\nExecStart={}\nEnvironment={path}\n\
-         Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
+         Restart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n",
         words.join(" ")
     ))
 }
@@ -438,5 +441,13 @@ mod tests {
             "the launcher drops privileges, not systemd"
         );
         assert!(quote("a\nb").is_err());
+    }
+
+    #[test]
+    fn a_restart_of_the_sealed_unit_leaves_the_agents_in_tmux() {
+        let u = unit_text(LAUNCHER, "/h/agent-fleet", "me", "/h", "http://h:1", &[]).unwrap();
+        // The host starts the tmux server: under systemd's default it would end with the unit.
+        let service = u.split("[Service]").nth(1).unwrap();
+        assert!(service.contains("\nKillMode=process\n"), "{u}");
     }
 }
