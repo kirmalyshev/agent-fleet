@@ -3386,6 +3386,73 @@ mod tests {
     }
 
     #[test]
+    fn an_ownerless_finding_leaves_out_the_owned_and_names_processes_and_a_likely_maker() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        let path = |dir: &str| d.path().join(dir).to_string_lossy().into_owned();
+        for dir in ["main", "occupied", "spawned", "busy", "shots-dv-1"] {
+            let p = d.path().join(dir);
+            std::fs::create_dir_all(p.join(".git")).unwrap();
+            let mut w = tree("/x", &[], 0, 0, now);
+            w.state.path = path(dir);
+            if dir == "main" {
+                w.state.repo = path(dir);
+            }
+            s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        }
+        s.agents.insert(
+            "agent:h/s/in-1".into(),
+            agent(AgentState::Working, now, &path("occupied"), 0, 0),
+        );
+        let mut spawn = successful_cache_spawn("agent:h/s/dv-2", now);
+        spawn.set_result_for_test(Some(crate::event::SpawnResult {
+            branch: None,
+            agent: "agent:h/s/dv-2".into(),
+            ok: true,
+            pane: None,
+            worktree: Some(path("spawned")),
+            error: None,
+        }));
+        s.spawns.insert("a".into(), spawn);
+        s.spawns
+            .insert("b".into(), successful_cache_spawn("agent:h/s/dv-1", now));
+        s.worktree_procs.insert(
+            worktree_key("h", &path("busy")),
+            crate::state::Procs {
+                procs: crate::event::WorktreeProcs {
+                    host: "h".into(),
+                    path: path("busy"),
+                    procs: 1,
+                    rss_kb: 1024,
+                    cpu_pct: 1,
+                    names: vec!["bun".into()],
+                    pids: vec![42],
+                    orphaned: false,
+                    read_at: None,
+                },
+                ts: now,
+            },
+        );
+        let f = ownerless_findings(&s, "h");
+        let named: Vec<&str> = f.iter().map(|f| &f.subject[..]).collect();
+        let want = [
+            format!("h:{}", path("busy")),
+            format!("h:{}", path("shots-dv-1")),
+        ];
+        assert_eq!(
+            named, want,
+            "no main checkout, agent's or spawn's tree: {f:#?}"
+        );
+        assert!(f[0].detail.ends_with("holds: running bun"), "{f:#?}");
+        assert!(
+            f[1].detail
+                .ends_with("; likely maker by its name: agent:h/s/dv-1"),
+            "{f:#?}"
+        );
+    }
+
+    #[test]
     fn a_tree_nobody_owns_is_named_with_its_size_and_what_holds_it() {
         let now = Utc::now();
         let d = tempfile::tempdir().unwrap();
