@@ -20,6 +20,7 @@ pub(super) const PROGRAM: Program = Program {
     compaction: Compaction::Before,
     cache_dir: Some("cursor"),
     ends_turn_with: None,
+    turn_prompt: None,
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Unread,

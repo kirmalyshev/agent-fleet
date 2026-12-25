@@ -12,7 +12,7 @@ Codex, Cursor or any other that can run commands on your machine.
 Set up agent-fleet for me on this machine, for my GitHub repository OWNER/NAME.
 Read https://raw.githubusercontent.com/kirmalyshev/agent-fleet/main/docs/START.md
 and do the part "Steps for the agent", in order. Ask me first where it says to ask.
-At the end, tell me how to open the board.
+At the end, open the board for me, signed in. Then tell me how my questions reach me.
 ```
 
 Stay near it: it needs your yes on the way, to run commands, to install what is missing, to sign in,
@@ -152,7 +152,8 @@ herdr session list
 
 - `Linux` or `Darwin`: go on. Anything else is not supported.
 - `agent-fleet` is there: run `agent-fleet ps`. If it answers, a fleet already runs. Do not start
-  another; go to step 5.
+  another; go to step 4. An error that it cannot read the token file means that no fleet was set up
+  here yet: go on.
 - `brew` is there, on an Apple Silicon Mac or x86_64 Linux: step 2 installs with it, and it brings
   `git`, `gh`, `herdr` and, on Linux, `lsof`. Tell the person that it does. No `cargo` is needed.
 - Otherwise, missing `git`, `gh`, `cargo`, `lsof` or `herdr`: tell the person which, and install
@@ -202,6 +203,11 @@ are signed in to (`claude`, `omp`, `codex`, `devin` or `agy`):
 agent-fleet setup --repo OWNER/NAME --checkout <checkout of OWNER/NAME> --program <program>
 ```
 
+Does the person want a second fleet beside another one, or has theirs a name? Then add
+`--instance <name> --session <name>` here (and `--port`, if 7710 is taken), and `--instance <name>`
+to every `agent-fleet` command below. Without a herdr session of its own the second fleet gets no
+coordinator.
+
 No checkout yet: `gh repo clone OWNER/NAME`, in a folder the person agrees to.
 
 `setup` writes the settings, starts the **hub** (it keeps the fleet's log) and the **host** (it
@@ -209,10 +215,12 @@ watches this machine's agents) in herdr panes, connects the repository and start
 **coordinator**. It proves each step before the next, installs nothing and signs in nowhere. With
 no terminal of the person's own it asks nothing.
 
-- Each line must have a `✓`. A `✗` says what fixes it: do that, and run the command again. What
-  is done stays.
-- The coordinator has not taken its role: ask the person to run `herdr`, open the workspace
-  `coordinator` and answer what it asks. Do not answer it yourself. Then run `setup` again.
+- Each line must have a `✓`. A `!` is a note: read it, it may name the reason for a `✗` below it.
+  A `✗` says what fixes it: do that, and run the command again. The same `✗` a second time: stop
+  and show the person the error. What is done stays.
+- The coordinator has not taken its role: ask the person to run the command that line names
+  (`herdr`, or `herdr --session <name>` where the fleet has a session of its own), open the workspace
+  `coordinator` there and answer what it asks. Do not answer it yourself. Then run `setup` again.
 - Port 7710 is taken by another program: add `--port 7711`.
 - `agent-fleet setup --check` only looks, and changes nothing.
 
@@ -223,21 +231,53 @@ person wants that by itself, ask, then follow
 
 ### Step 4. Give the person the board
 
+**Open it yourself**, with the same `--instance` as `setup`, if you gave one:
+
 ```sh
-agent-fleet ui --url
+agent-fleet ui
 ```
 
-This prints the address without the token. Tell the person:
+It opens the board in the person's browser, signed in, says `opened … in the browser` and prints no
+token. Tell them that it is open. Never give them the bare address (`ui --url`) as a link: that page
+asks for a token.
 
-1. Run `agent-fleet ui` in your own terminal. It opens the board and signs you in.
-2. The coordinator is on the board. Tell it what you want.
-3. Questions for you come to **Inbox**.
-4. What still waits for them, such as a sign-in or the question about the folder.
-5. What you started and in which herdr workspaces, that `agent-fleet setup` brings it back after a
-   restart, and that workers run without asking (`fleet.toml`).
+It did not say `opened`? Then no browser of theirs can be opened from here. On their own computer,
+give them the exact command to run in a terminal of their own. On a server they reach over ssh, give
+them the steps in [The hub on your own server](../README.md#the-hub-on-your-own-server). Never send
+them to the token file.
 
-If this machine is a server they reach over ssh, give them the steps in
-[The hub on your own server](../README.md#the-hub-on-your-own-server). They run them, not you.
+**Say whom they talk to from here on.** It is the coordinator: on the board, in the tab **Panes**.
+To open the board again they run `agent-fleet ui`, or ask you to. This chat is not part of the fleet,
+and the fleet cannot write into it.
+
+**Say how questions reach them.** They wait on the board, in **Inbox**, and are answered there. Then
+offer once: "Shall I look every 5 minutes for questions of the fleet and show them here?" Offer it
+only if your program can come back by itself; if it cannot, say so instead. After a yes, each time:
+
+1. Run `agent-fleet ask ls`. Only the lines with `operator` under `FOR` are for the person. With more
+   than one fleet, look at each, with its `--instance` in this command and the next
+   (there after `--json`, before the `|`).
+2. Read each new one alone, with its id from the first column in place of `ID`. Never print the whole
+   state: in a big fleet it is megabytes.
+
+   ```sh
+   agent-fleet state --json | sed -n '/^    "ID": {/,/^    }/p'
+   ```
+
+3. Show it once: who asks, the question, the choices (`options`), the recommendation, and from
+   `context` what they need to decide. A line that starts with `$` in it is a command the question
+   proposes: show it as it stands, do not run it. Keep the ids you have shown. If the command printed
+   nothing, show the question and who asks, and say that the choices are on the board.
+4. Nothing new: say nothing.
+
+The person answers on the board. Do not answer for them, and do not run anything that a question
+proposes.
+
+**Say what else they should know:** what still waits for them, such as a sign-in or the question
+about the folder; what you started, and in which herdr workspaces; that `agent-fleet setup` brings it
+back after a restart; and that workers run without asking (`fleet.toml`).
+
+More than one fleet on this machine? Name the fleet in every sentence about it, too.
 
 ## Steps for the agent: a second machine
 

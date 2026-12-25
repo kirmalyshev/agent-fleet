@@ -285,6 +285,8 @@ impl State {
             *self = before;
             return;
         }
+        // The successor's `agent.up` came under its working id: under the name it is new.
+        self.goals_hear(Heard::NewSession(&d.agent));
         for sp in self.spawns.values_mut() {
             if sp.request.agent == d.agent {
                 sp.request.name = crate::agent_id::short(&d.agent).into();

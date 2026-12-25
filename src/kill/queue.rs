@@ -340,6 +340,7 @@ mod tests {
             swap_used: 0,
             swap_total: 0,
             swap_counts: true,
+            pressed: false,
         };
         let mut register = || Ok(std::process::id());
         crate::heavy::take(&root, &rule, &me, &idle, &mut register, &chrono::Utc::now).unwrap();

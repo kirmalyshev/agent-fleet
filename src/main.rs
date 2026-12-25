@@ -10,6 +10,7 @@ mod broadcast;
 mod cache;
 mod checkpoint;
 mod chores;
+mod ci_time;
 mod cleanup_watch;
 mod cleared;
 mod cli;
@@ -409,8 +410,14 @@ async fn main() -> Result<()> {
         let paths = Paths::resolve(&cli.instance)?;
         return cli::coordinator::repo_check(&Ctx { cli, paths }, repo).await;
     }
+    // Before the paths: it needs no settings, data dir or hub.
+    if let Cmd::Setup { guide: true, .. } = &cli.cmd {
+        cli::onboard::guide();
+        return Ok(());
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
+        guide: _,
         check,
         remove,
         repo,
@@ -1186,6 +1193,13 @@ async fn main() -> Result<()> {
                     Some(&d),
                 ));
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                let installed = std::env::var_os("BUN_INSTALL")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".bun"))
+                    })
+                    .map(|d| d.join("bin"));
+                f.extend(doctor::bun_findings(&c, &path, installed.as_deref()));
                 for repo in c.keys() {
                     if let Ok((rc, _)) = crate::fleet_config::find_for(&ctx.cli.instance, repo) {
                         f.extend(doctor::review_capacity(&state, repo, &rc, Utc::now()));
