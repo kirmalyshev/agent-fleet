@@ -1037,7 +1037,13 @@ impl Hub {
             .map(|(repo, hosts)| {
                 let agent = crate::repo_scripts::sample_open(&self.state, repo, now);
                 let waits = self.waiting_task(repo, ids);
-                let has = (self.state.hosts.values()).any(|h| h.with_cleanup.contains(repo));
+                // Asked of the row's hosts that report: one gone or no longer serving the
+                // repository has no say.
+                let has = self.state.hosts.iter().any(|(name, h)| {
+                    hosts.contains(&name)
+                        && crate::doctor::host_live(h.ts, now)
+                        && h.with_cleanup.contains(repo)
+                });
                 json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits, "has": has })
             })
             .collect()
@@ -7771,6 +7777,25 @@ console.log("ok");
             h.submit(&serde_json::to_value(report).unwrap()).unwrap();
             assert_eq!(row(&h)["has"], has, "{found:?}");
         }
+
+        // A host that does not serve the repository has no say, nor has one gone quiet.
+        let other = serde_json::from_value(json!({ "host": "far", "disk_free": 1,
+            "disk_total": 1, "agents": 0, "repos": ["o/other"], "with_cleanup": ["o/shop"] }))
+        .unwrap();
+        let actor = Actor {
+            kind: ActorKind::Host,
+            id: "host:far".into(),
+        };
+        let other = Envelope::new(actor, "p", Known::HostHealth(other));
+        h.submit(&serde_json::to_value(other).unwrap()).unwrap();
+        let shop = |h: &Hub, at| {
+            let repos = h.given(at)["repos"].clone();
+            let rows = repos.as_array().unwrap().iter();
+            rows.filter(|r| r["repo"] == "o/shop")
+                .map(|r| r["has"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shop(&h, chrono::Utc::now()), [json!(false)]);
 
         presence(&mut h, &worker, None);
         let gone = chrono::Utc::now() + chrono::Duration::hours(1);

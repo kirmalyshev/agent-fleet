@@ -76,6 +76,14 @@ fn is_sample(script: &str) -> bool {
     script.lines().any(|l| l.starts_with(SAMPLE_LINE))
 }
 
+/// Whether `rel`, filled in, is committed on the default branch (`origin/HEAD`, as last fetched)
+/// of the repository at `root`, wherever its checkout stands.
+pub(crate) fn on_default_branch(root: &Path, rel: &str) -> bool {
+    untrusted(root, &["show", &format!("origin/HEAD:{rel}")])
+        .output()
+        .is_ok_and(|o| o.status.success() && !is_sample(&String::from_utf8_lossy(&o.stdout)))
+}
+
 /// A script a repository hands the fleet by its place, `rel` in its checkout `root`, with no
 /// fleet.toml (#1897). Only the copy committed on the default branch (`origin/HEAD`), unmodified
 /// and inside the checkout, may run. `Ok(false)`: it is neither there nor committed there, or it

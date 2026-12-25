@@ -1751,6 +1751,13 @@ the start arguments), and scheduled tasks or monitors (claude asks before it sto
 restart then leaves the agent as it was). If claude asks a question on resume, the restart
 reports the agent as not come back.
 
+An agent whose program runs an older version than the installed one is a `behind` finding. The
+host also says, in its log and on that finding, whether it would restart it, or why not: the
+installed version is under 4 hours old, the agent is not idle for an hour, its pane was typed into
+within the hour or that cannot be told, `restart` itself refuses it (a draft, a background shell, a
+dialog), or another goes first. **Nothing is restarted by this yet.** A scheduled task is seen
+only when `/exit` is sent, so such an agent is said to be restarted and would then be left.
+
 ## Roles
 
 | Level | Does | Does not |
