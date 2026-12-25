@@ -388,7 +388,8 @@ pub(crate) enum Cmd {
         note: Option<String>,
     },
     /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
-    /// `ls` lists them, `withdraw` drops one that went stale without answering it.
+    /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
+    /// without answering it.
     Ask {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
@@ -1128,6 +1129,16 @@ pub(crate) enum TaskCmd {
 pub(crate) enum AskCmd {
     /// The open asks: id, age, task, asker and the head of each question.
     Ls,
+    /// One question for reading: who asks, the choices, the recommendation, the context, and
+    /// its answer once it has one. Changes nothing and marks nothing as read. Exit code 1 for
+    /// an id the state does not hold.
+    Show {
+        /// The `ask.raised` id, as `ask ls` prints it.
+        ask: String,
+        /// The same as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },
