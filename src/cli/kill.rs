@@ -311,7 +311,25 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         })
         .collect();
     homes.marked.extend(&hidden);
-    let is_test: std::collections::HashMap<u32, bool> = pids
+    // A hub on the caller's session scratchpad (#2033): the session is the one the caller's
+    // agent process runs, by its own record.
+    // With no list of instances nothing is proven, so no scratchpad counts either.
+    let pads: Vec<String> = kill::agent_of(&t, me)
+        .filter(|_| registered.is_some())
+        .map_or_else(Vec::new, |agent| {
+            let configs = transcripts::config_dirs_here(Ok(Vec::new()), None).unwrap_or_default();
+            transcripts::scratchpads_of(&configs, agent)
+                .iter()
+                .map(|p| scan::real(&p.to_string_lossy()))
+                .collect()
+        });
+    let clients: Vec<String> = t
+        .keys()
+        .copied()
+        .filter(|&p| kill::is_agent_program(&t, p))
+        .filter_map(|p| scan::env_value(p, "AGENT_FLEET_HUB"))
+        .collect();
+    let mut is_test: std::collections::HashMap<u32, bool> = pids
         .iter()
         .map(|&pid| {
             (
@@ -331,6 +349,15 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             )
         })
         .collect();
+    let in_pad = kill::admit_scratchpad_hubs(
+        &t,
+        pids,
+        &pads,
+        registered.as_deref().unwrap_or_default(),
+        &clients,
+        &mut homes.marked,
+        &mut is_test,
+    );
     // An `agent-fleet` command (no `hub` or `host`) the caller's own job or pane started is
     // no daemon either: a test's `dev clean` child (#1241).
     let test_daemon = |pid: u32| {
@@ -384,6 +411,9 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
                 if let Some(hint) = kill::daemon_hint(&t, pid) {
                     why = format!("{why}; {hint}");
+                }
+                if let Some(Err(no)) = in_pad.get(&pid) {
+                    why = format!("{why}; not a throwaway of your session: {no}");
                 }
                 (pid, why)
             })
