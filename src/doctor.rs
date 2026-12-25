@@ -7014,7 +7014,7 @@ profile = "devin"
 
     #[test]
     fn a_hosts_programs_are_listed_by_where_they_come_from() {
-        let report: Vec<crate::event::Envelope> = [serde_json::json!({
+        let report: Vec<_> = [serde_json::json!({
             "id": ulid::Ulid::new().to_string(), "v": 1, "ts": "2026-01-01T00:00:00Z",
             "project": "p", "actor": { "kind": "host", "id": "host:h" }, "type": "host.health",
             "data": { "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0, "programs": [
