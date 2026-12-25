@@ -4984,6 +4984,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_callers_hook_keeps_commits_on_no_branch() {
+        let f = fx();
+        sh(&f.wt, &["checkout", "-q", "--detach"]);
+        sh(
+            &f.wt,
+            &["commit", "-q", "--allow-empty", "-m", "on no branch"],
+        );
+        let wt = f.wt.to_str().unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        let why = hold(&f.co, wt, "origin/main", true, wait)
+            .await
+            .err()
+            .unwrap();
+        assert!(why.contains("commits on no branch"), "{why}");
+    }
+
     #[test]
     fn an_agent_or_a_shell_stands_in_a_tree_and_its_own_services_do_not() {
         let proc = |name: &str, args: &str, cwd: &str| crate::platform::Proc {
