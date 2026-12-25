@@ -8,7 +8,6 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Lightbox} from '@astryxdesign/core/Lightbox';
-import {Overlay} from '@astryxdesign/core/Overlay';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Thumbnail} from '@astryxdesign/core/Thumbnail';
@@ -65,24 +64,28 @@ export function PlusMenu({add, isDisabled}: {add: (files: File[]) => void; isDis
   );
 }
 
+/** How far the x's box stands out of its tile, up and to the end, to a finger (#2090). */
+const reach = () => (matchMedia('(pointer: coarse)').matches ? 16 : 0);
+
 /**
- * The x in a tile's upper corner, a 44 px box to a finger. Our own: no theme key makes a
- * thumbnail's x that large.
+ * The x in a tile's upper corner. To a finger its box is 44 px and reaches out over that corner, so
+ * a tap in the middle of the picture opens it. Our own: no theme key makes a thumbnail's x so large.
  */
 function CornerRemove({name, onRemove}: {name: string; onRemove: () => void}) {
-  const size = matchMedia('(pointer: coarse)').matches ? 44 : 28;
+  const out = reach();
+  const size = out ? 44 : 28;
   return (
     <IconButton
       label={`Remove ${name}`}
       size="sm"
       variant="ghost"
       icon={
-        <span style={{position: 'absolute', top: 0, insetInlineEnd: 0, display: 'grid', placeItems: 'center', width: 20, height: 20, background: 'var(--color-background-inverted)', color: 'var(--color-background-card)', boxShadow: '0 0 0 1px var(--color-background-card)'}}>
+        <span style={{position: 'absolute', top: out, insetInlineEnd: out, display: 'grid', placeItems: 'center', width: 20, height: 20, background: 'var(--color-background-inverted)', color: 'var(--color-background-card)', boxShadow: '0 0 0 1px var(--color-background-card)'}}>
           <Icon icon={X} size="xsm" color="inherit" />
         </span>
       }
       onClick={onRemove}
-      style={{position: 'absolute', top: 0, insetInlineEnd: 0, width: size, height: size, padding: 0, background: 'transparent'}}
+      style={{position: 'absolute', top: -out, insetInlineEnd: -out, width: size, height: size, padding: 0, background: 'transparent'}}
     />
   );
 }
@@ -99,7 +102,7 @@ function FileTile({name, isLoading, onRemove}: {name: string; isLoading?: boolea
   return (
     <div style={{position: 'relative'}}>
       <Card padding={2} maxWidth={260} height={64} style={{border: '1px solid var(--color-border)', boxSizing: 'border-box'}}>
-        <HStack gap={2} vAlign="center" style={{height: '100%', ...(onRemove && {paddingInlineEnd: 36})}}>
+        <HStack gap={2} vAlign="center" style={{height: '100%', ...(onRemove && {paddingInlineEnd: 28})}}>
           <div style={{display: 'grid', placeItems: 'center', flexShrink: 0, width: 40, height: 40, borderRadius: 'var(--radius-inner)', background: 'var(--color-background-blue)', color: 'var(--color-icon-blue)'}}>
             {isLoading ? <Spinner size="sm" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} color="inherit" />}
           </div>
@@ -130,12 +133,15 @@ function PictureTile({name, src, isLoading, onRemove}: {name: string; src?: stri
   );
 }
 
-const Row = ({children}: {children: ReactNode}) => (
-  // One line that scrolls sideways; the padding leaves room for a focus ring.
-  <HStack gap={2} wrap="nowrap" vAlign="start" role="list" aria-label="Attached files" style={{overflowX: 'auto', padding: 2}}>
-    {children}
-  </HStack>
-);
+// One line that scrolls sideways; the padding leaves room for a focus ring, and where an x stands
+// out of its tile, for that: the line clips, and the next tile keeps its own area.
+function Row({children, out = 0}: {children: ReactNode; out?: number}) {
+  return (
+    <HStack gap={out ? 4 : 2} wrap="nowrap" vAlign="start" role="list" aria-label="Attached files" style={{overflowX: 'auto', padding: 2, ...(out && {paddingTop: out, paddingInlineEnd: out})}}>
+      {children}
+    </HStack>
+  );
+}
 
 const Item = ({phase, children}: {phase?: string; children: ReactNode}) => (
   <div role="listitem" data-attached={phase} style={{flexShrink: 0}}>
@@ -146,7 +152,7 @@ const Item = ({phase, children}: {phase?: string; children: ReactNode}) => (
 /** The files of a field that has not been sent. */
 export function Tiles({files, onRemove}: {files: Attached[]; onRemove: (file: Attached) => void}) {
   return (
-    <Row>
+    <Row out={reach()}>
       {files.map(file => {
         const props = {name: file.label, isLoading: file.phase === 'uploading', onRemove: () => onRemove(file)};
         return (
@@ -267,23 +273,17 @@ export function PageDrop() {
   }, [isOver]);
   if (!isOver) return null;
   return (
-    <div ref={layer} popover="manual" data-drop-overlay="" style={{position: 'fixed', inset: 0, width: '100%', height: '100%', margin: 0, padding: 0, border: 0, background: 'var(--color-overlay)', pointerEvents: 'none'}}>
-      <Overlay
-        isOpen
-        align="center"
-        content={
-          <VStack gap={2} hAlign="center" padding={4}>
-            <Icon icon={Paperclip} size="lg" color="inherit" />
-            <Heading level={2} color="inherit" justify="center">
-              Add anything
-            </Heading>
-            <Text color="inherit" justify="center">
-              Drop any file here to add it to the conversation
-            </Text>
-          </VStack>
-        }>
-        <div style={{width: '100vw', height: '100dvh'}} />
-      </Overlay>
+    <div ref={layer} popover="manual" data-drop-overlay="" style={{position: 'fixed', inset: 0, display: 'grid', placeItems: 'center', width: '100%', height: '100%', margin: 0, padding: 0, border: 0, background: 'var(--color-overlay)', pointerEvents: 'none'}}>
+      {/* On a panel of its own: the page behind a light scrim would run through the words. */}
+      <VStack gap={2} hAlign="center" padding={4} style={{margin: 16, background: 'var(--color-background-popover)', color: 'var(--color-text-primary)', border: 'var(--border-width) solid var(--color-border-emphasized)'}}>
+        <Icon icon={Paperclip} size="lg" color="inherit" />
+        <Heading level={2} color="inherit" justify="center">
+          Add anything
+        </Heading>
+        <Text color="inherit" justify="center">
+          Drop any file here to add it to the conversation
+        </Text>
+      </VStack>
     </div>
   );
 }
