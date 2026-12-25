@@ -302,8 +302,9 @@ the agent; an instance that cannot be read keeps it, and is named.
 
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
-default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
-is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
+default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
+of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
+PR, or with commits nowhere else, is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
 Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
 an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
@@ -356,7 +357,8 @@ command is one deduplicated BLOCKED tell, not retried inside the sweep.
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
 long and not come back, with no commit on no remote — or its tip the head of a merged or
-closed PR — and nothing rooted in it but the idle shell of a pane no agent runs in. A tree a
+closed PR, or behind a merged one of its branch — and nothing rooted in it but the idle shell of a
+pane no agent runs in. A tree a
 spawn's unanswered `worktree.create` left behind counts as that agent's for a day.
 The pane is closed, uncommitted changes are stashed as a patch under the data dir
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
