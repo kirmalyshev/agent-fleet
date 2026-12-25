@@ -87,6 +87,8 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             println!("{what} {repo} {}", top.display());
             let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
             print!("{}", setup::skills_report(&found));
+            let scripts = crate::repo_scripts::check_all(&top, Some(&dir)).await;
+            print!("scripts:\n{}", crate::repo_scripts::report(&scripts));
         }
         Cmd::Coordinator { program, pane, .. } => {
             let prompt = setup::coordinator_prompt(&dir)?;
@@ -149,8 +151,58 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
         }
         Cmd::Repo { cmd: RepoCmd::Ls } => {
             for (repo, co) in crate::fleet_config::registered(&dir)? {
-                let gone = if co.is_dir() { "" } else { "  (missing)" };
-                println!("{repo:<30} {}{gone}", co.display());
+                let said = if co.is_dir() {
+                    crate::repo_scripts::word(
+                        &crate::repo_scripts::check_all(&co, Some(&dir)).await,
+                    )
+                } else {
+                    "(missing)"
+                };
+                println!("{repo:<30} {}  {said}", co.display());
+            }
+        }
+        Cmd::Repo {
+            cmd: RepoCmd::Check { repo },
+        } => {
+            let mut repos = crate::fleet_config::registered(&dir)?;
+            if let Some(one) = repo {
+                repos.retain(|r, _| r == one);
+                if repos.is_empty() {
+                    bail!("{one} is not connected (`agent-fleet repo add`)");
+                }
+            }
+            for (repo, co) in repos {
+                println!("{repo} {}", co.display());
+                let scripts = crate::repo_scripts::check_all(&co, Some(&dir)).await;
+                print!("{}", crate::repo_scripts::report(&scripts));
+            }
+        }
+        Cmd::Repo {
+            cmd: RepoCmd::Sample { print, write },
+        } => {
+            use crate::repo_scripts::Script;
+            if let Some(which) = print {
+                let text = match which.as_str() {
+                    "ready" => Script::Ready.sample(),
+                    "retire" => Script::Retire.sample(),
+                    "clean" => Script::Clean.sample(),
+                    "left" => Script::Left.sample(),
+                    _ => crate::repo_scripts::BRIEF,
+                };
+                print!("{text}");
+            } else if *write {
+                let cwd = std::env::current_dir()?;
+                let Some(top) = crate::scan::repo_of(&cwd.to_string_lossy()).await else {
+                    bail!("not in a git checkout");
+                };
+                let written = crate::repo_scripts::write(std::path::Path::new(&top))?;
+                for path in &written {
+                    println!("wrote {path}");
+                }
+                println!(
+                    "A script counts once it is filled in, its `agent-fleet:sample` line is gone \
+                     and it is committed on the default branch."
+                );
             }
         }
         _ => unreachable!(),

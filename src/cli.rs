@@ -936,8 +936,25 @@ pub(crate) enum RepoCmd {
         repo: String,
         dir: Option<PathBuf>,
     },
-    /// The connected repositories and their checkouts.
+    /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
+    /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
+    /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
+    Check {
+        /// `owner/repo` [default: every connected one].
+        repo: Option<String>,
+    },
+    /// The starting points of those scripts, and the brief for an agent that fills them in.
+    #[command(group(clap::ArgGroup::new("what").required(true).args(["print", "write"])))]
+    Sample {
+        /// Print one.
+        #[arg(long, value_parser = ["ready", "retire", "clean", "left", "brief"])]
+        print: Option<String>,
+        /// Put the missing scripts into the checkout you stand in. Overwrites, commits and
+        /// pushes nothing.
+        #[arg(long)]
+        write: bool,
+    },
     /// Disconnect a repository; its checkout is left alone. Its open tasks end canceled —
     /// the record is out of this machine's sight — unless another live host still serves it,
     /// and only what the caller's identity may end (run as the coordinator for all of it).

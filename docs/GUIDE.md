@@ -355,6 +355,21 @@ A connected repository can hand the fleet its own scripts by their place, with n
 | `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane or a failed spawn |
 | `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
 
+A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it yet.
+
+`agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
+usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
+`agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
+samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
+and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+
+| Script | Without it |
+|---|---|
+| `ready.sh` | a new worktree gets nothing prepared (dependencies, env files) |
+| `retire.sh` | only the folder goes; databases, containers and ports stay |
+| `clean.sh` | the repository's own leftovers are never cleaned |
+| `left.sh` | the fleet cannot say what stayed behind |
+
 Only the executable copy committed on the default branch (`origin/HEAD`), unmodified and inside
 the checkout, runs, read from the main checkout: keep it on its default branch. A `retire.sh`
 that does not qualify, or cannot start, refuses the retire: a retire never removes the tree

@@ -68,9 +68,18 @@ pub(crate) fn scrub_git_env(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// The line a sample keeps until somebody fills it in (#1902): a script that holds it is not one
+/// yet, so the fleet does what it does without it.
+const SAMPLE_LINE: &str = "# agent-fleet:sample";
+
+fn is_sample(script: &str) -> bool {
+    script.lines().any(|l| l.starts_with(SAMPLE_LINE))
+}
+
 /// A script a repository hands the fleet by its place, `rel` in its checkout `root`, with no
 /// fleet.toml (#1897). Only the copy committed on the default branch (`origin/HEAD`), unmodified
-/// and inside the checkout, may run. `Ok(false)`: it is neither there nor committed there.
+/// and inside the checkout, may run. `Ok(false)`: it is neither there nor committed there, or it
+/// is still the sample.
 /// `Err`: one of the two, and why it may not run.
 pub(crate) fn repo_script(root: &Path, rel: &str) -> Result<bool, String> {
     let ok = |args: &[&str]| {
@@ -81,6 +90,17 @@ pub(crate) fn repo_script(root: &Path, rel: &str) -> Result<bool, String> {
     let on_disk = root.join(rel).symlink_metadata().is_ok();
     let committed = ok(&["cat-file", "-e", &format!("origin/HEAD:{rel}")]);
     if !on_disk && !committed {
+        return Ok(false);
+    }
+    // What is committed says whether it is the sample; with nothing committed, the file.
+    let text = if committed {
+        untrusted(root, &["show", &format!("origin/HEAD:{rel}")])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    } else {
+        std::fs::read_to_string(root.join(rel))
+    };
+    if text.is_ok_and(|t| is_sample(&t)) {
         return Ok(false);
     }
     if !committed {
