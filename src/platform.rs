@@ -146,7 +146,8 @@ pub(crate) use os::environ;
 pub(crate) use os::program_file;
 
 /// The path of `pid`'s executable, links resolved; `None` when it cannot be read. Unlike
-/// `program_file` it answers on macOS too, and says nothing about deletion.
+/// `program_file` it answers on macOS too, and says nothing about deletion. There it is `None`
+/// once the file is deleted; Linux still tells the path it had.
 pub(crate) use os::program_path;
 
 /// The program file of every process whose file can be read.
@@ -293,7 +294,7 @@ pub(crate) mod running {
         }
     }
 
-    /// The updater removes old versions while agents still run them.
+    /// An updater may remove an old version while a program still runs it.
     #[test]
     fn a_programs_path_is_told_also_after_its_file_was_deleted() {
         let dir = tempfile::tempdir().unwrap();
@@ -303,7 +304,9 @@ pub(crate) mod running {
         std::fs::remove_file(&at).unwrap();
         let after = super::program_path(program.0.id());
         assert_eq!(before.as_deref(), Some(at.as_path()));
-        assert_eq!(after.as_deref(), Some(at.as_path()));
+        // macOS cannot name a deleted file, so such a program is told nothing about there.
+        let kept = (!cfg!(target_os = "macos")).then_some(at.as_path());
+        assert_eq!(after.as_deref(), kept);
     }
 }
 

@@ -1,6 +1,7 @@
 //! Whether an agent's program runs an older version than the one installed for it (#1968). Which
 //! paths tell a version is the program's (`Program::version_of`); what a process runs and with
-//! which `PATH` is the platform's. Anything unreadable says nothing.
+//! which `PATH` is the platform's. Anything unreadable says nothing: on macOS that includes a
+//! program whose version was removed while it runs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
