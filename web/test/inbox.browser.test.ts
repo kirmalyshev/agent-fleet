@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
+import {chromium, type Browser, type BrowserContext, type Locator, type Page} from 'playwright';
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
@@ -741,6 +741,8 @@ suite('the tick', {concurrency: availableParallelism()}, () => {
           const tick = scope.getByRole('checkbox', {name: TICK});
           const words = scope.getByText(TICK);
           await words.waitFor();
+          const size = (text: Locator) => text.evaluate(e => getComputedStyle(e).fontSize);
+          assert.equal(await size(words), await size(scope.getByText(/^Why you/).first()), 'the supporting size');
           const gap = async () => (await words.boundingBox())!.y - (await field.boundingBox())!.y - (await field.boundingBox())!.height;
           const before = await gap();
           assert.ok(before > 0, `under the field: ${before}`);

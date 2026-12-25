@@ -609,6 +609,12 @@ export const fleetTheme = {
         "textShadow": "-0.035em -0.014000000000000002em 0 light-dark(#3fc8e6cc, #ff4f78), 0.035em -0.014000000000000002em 0 light-dark(#e85ad4cc, #6a78ff), 0 0.0245em 0 light-dark(#f0c850cc, #3fdcae)"
       }
     },
+    "checkbox-label": {
+      "base": {
+        "fontSize": "var(--text-supporting-size)",
+        "fontWeight": "var(--font-weight-normal)"
+      }
+    },
     "link": {
       "base": {
         "display": "inline",
@@ -940,9 +946,7 @@ export const fleetTheme = {
               "base": {
                 "display": "flex",
                 "alignItems": "center",
-                "minHeight": "var(--size-element-md)",
-                "fontSize": "var(--text-supporting-size)",
-                "fontWeight": "var(--font-weight-normal)"
+                "minHeight": "var(--size-element-md)"
               }
             },
             "tab": {
