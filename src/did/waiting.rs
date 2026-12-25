@@ -236,6 +236,17 @@ impl Waiting {
         self.pr_state(repo, pr, PrPhase::Merged, None, at);
     }
 
+    /// A verdict of `lead` on the PR settles what its implementer waits on that lead for, as
+    /// `leads` counts it.
+    pub(super) fn verdict(&mut self, repo: &str, pr: u64, lead: &str, at: DateTime<Utc>) {
+        let key = (repo.to_ascii_lowercase(), pr);
+        let Some(by) = self.prs.get(&key).and_then(|p| p.by.clone()) else {
+            return;
+        };
+        self.settle(&by, at);
+        self.told.remove(&(by, lead.to_string()));
+    }
+
     pub(super) fn asked(&mut self, id: &str, by: &str, operator: bool, at: DateTime<Utc>) {
         self.settle(by, at);
         self.cards

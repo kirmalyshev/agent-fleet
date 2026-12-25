@@ -9,14 +9,14 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_id::short;
-use crate::event::{ActorKind, Body, COORDINATOR, Event, Known, Level, PrPhase};
+use crate::event::{ActorKind, Body, COORDINATOR, Event, Known, Level, PrPhase, Verdict};
 use crate::stats::Dist;
 
 mod waiting;
 pub use waiting::{On, Wait};
 
 /// The event types a `Tally` reads: a reader of the log asks for these and no others.
-pub const TYPES: [&str; 16] = [
+pub const TYPES: [&str; 17] = [
     "agent.down",
     "agent.renamed",
     "agent.role",
@@ -29,6 +29,7 @@ pub const TYPES: [&str; 16] = [
     "msg.sent",
     "pr.state",
     "review.posted",
+    "review.verdict",
     "task.assigned",
     "task.renamed",
     "task.state",
@@ -128,6 +129,9 @@ impl Tally {
                     pr.sent_back = true;
                     pr.saw(at);
                 }
+            }
+            Known::ReviewVerdict(v) if matches!(v.verdict, Verdict::Ready | Verdict::Changes) => {
+                self.waiting.verdict(&v.repo, v.pr, &e.actor.id, e.ts);
             }
             Known::ReviewPosted(r) => self.pr(&r.repo, r.pr).saw(e.ts),
             // No commit: `merge` found the PR closed.
@@ -738,5 +742,60 @@ mod tests {
             .map(|w| (w.on, w.seconds / 3600))
             .collect();
         assert_eq!(got, [(On::Lead, 2), (On::Unknown, 3)]);
+    }
+
+    #[test]
+    fn a_verdict_of_the_lead_settles_the_wait_for_it() {
+        let at = |h: u32, actor: &str, data: serde_json::Value| {
+            let v = serde_json::json!({
+                "id": format!("01J{h:023}"), "v": 1, "ts": format!("2026-03-02T{h:02}:00:00Z"),
+                "actor": {"kind": "agent", "id": actor}, "project": "p", "task": "task:p/1",
+                "type": data["type"], "data": data["data"],
+            });
+            serde_json::from_value::<Event>(v).unwrap()
+        };
+        let mut t = Tally::default();
+        t.add(&role(30, LEAD, "implementation-lead"));
+        for e in [
+            at(
+                1,
+                LEAD,
+                serde_json::json!({"type": "task.assigned", "data": {"agent": WORKER}}),
+            ),
+            at(
+                2,
+                WORKER,
+                serde_json::json!({"type": "msg.sent", "data":
+                {"to": LEAD, "kind": "READY", "ref": "o/r#1", "text": "x"}}),
+            ),
+            at(
+                2,
+                WORKER,
+                serde_json::json!({"type": "agent.state", "data":
+                {"agent": WORKER, "state": "idle"}}),
+            ),
+            at(
+                5,
+                LEAD,
+                serde_json::json!({"type": "review.verdict", "data":
+                {"repo": "o/r", "pr": 1, "sha": "a".repeat(40), "verdict": "changes"}}),
+            ),
+            at(
+                6,
+                WORKER,
+                serde_json::json!({"type": "agent.state", "data":
+                {"agent": WORKER, "state": "working"}}),
+            ),
+        ] {
+            assert!(matches!(e.body, Body::Known(_)), "{e:?}");
+            t.add(&e);
+        }
+        let got: Vec<_> = t
+            .report("2026-03-03T00:00:00Z".parse().unwrap())
+            .waits
+            .iter()
+            .map(|w| (w.on, w.seconds / 3600))
+            .collect();
+        assert_eq!(got, [(On::Lead, 3), (On::Unknown, 1)]);
     }
 }
