@@ -561,12 +561,13 @@ the total, the days and the averages in a terminal.
 Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
 picked in the browser; the command prints the three side by side.
 
-A record from before files held by a hard link elsewhere were left out counts those files too, so
-less was really freed than it says. Such space is never added to the measured one without saying
-so: a period that has any reads "up to …, … of it exact", the card draws it pale, and every
-average is of the exact part only.
+Only measured sizes are on them (#2102): the disk blocks that came free. A Mac's sizes cannot be
+measured honestly yet, since a clone shares blocks, and most cleanups from before the fleet
+measured this way were not measured exactly. One line says how many cleanups there were in all,
+how many of them have a measured size, how many were on a Mac and how many were not measured
+exactly. Only the first are counted.
 
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: for all time, up to 357.3 GB cleared on 2 machines since 1 March, 319.8 GB of it exact, a split by repository with recipes-app the largest at up to 177.1 GB beside a column a day with the part counted with shared files pale, and an exact part of 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 320 GB cleared on 2 machines, measured since 2 March, a split by repository with recipes-app the largest at 161 GB beside a column a day, 28 cleanups at 11 GB each and 15 GB a day, and a line that of 30 cleanups since 1 March 28 have a measured size and are the ones counted" src="images/disk-card.png">
 
 The card splits the period three ways:
 
