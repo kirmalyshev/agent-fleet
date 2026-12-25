@@ -234,6 +234,75 @@ pub fn plan(
     (steps, ledger)
 }
 
+/// Whether `caller` may carry out a give-up of the tree at `path`, on the host's own record of
+/// what it asked (#1830): anyone once the operator gave it up; else the one asked about it, or
+/// the root coordinator. `None`: a person at a shell.
+fn gives_up(
+    stage: Option<&Stage>,
+    caller: Option<&str>,
+    root: Option<&str>,
+) -> Result<(), &'static str> {
+    let is_root = caller.is_some() && caller == root;
+    match stage {
+        Some(Stage::GivenUp { .. }) => Ok(()),
+        Some(Stage::Kept) => Err("the operator kept it"),
+        Some(Stage::Maker { to, .. } | Stage::Lead { to, .. })
+            if is_root || caller == Some(to.as_str()) =>
+        {
+            Ok(())
+        }
+        Some(Stage::Card { .. }) if is_root => Ok(()),
+        Some(_) => Err("only the one asked about it, or the root coordinator, gives it up"),
+        None => Err("the host asked nobody about it"),
+    }
+}
+
+/// The checks of `retire --worktree <path> --give-up` that are not the retire's own: the tree
+/// still has no owner, the caller may give it up, and nothing in it is unsaved or unpushed.
+/// `data_dir` holds the host's record.
+pub fn may_give_up(
+    s: &State,
+    host: &str,
+    data_dir: &Path,
+    path: &str,
+    caller: Option<&str>,
+) -> Result<(), String> {
+    let tree = crate::scan::real(path);
+    let file = data_dir.join("ownerless.json");
+    let ledger: Ledger = std::fs::read_to_string(&file)
+        .map_err(|e| e.to_string())
+        .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let known = |p: &String| crate::scan::real(p) == tree;
+    let stage = ledger.trees.iter().find(|(p, _)| known(p)).map(|(_, s)| s);
+    gives_up(stage, caller, s.coordinator()).map_err(|why| format!("{tree}: {why}"))?;
+    if !crate::doctor::ownerless(s, host)
+        .iter()
+        .any(|(_, w)| known(&w.state.path))
+    {
+        return Err(format!("{tree} has an owner now, or is not in the scan"));
+    }
+    clean_and_pushed(Path::new(&tree))
+}
+
+/// Nothing is lost with the tree: no change and no commit that no remote has.
+fn clean_and_pushed(tree: &Path) -> Result<(), String> {
+    if crate::sweep::kept_by_name(tree) {
+        return Err(format!("{}: a `keep` holds it", tree.display()));
+    }
+    let git = |args: &[&str]| crate::worktree::git(tree, args);
+    let status = git(&["status", "--porcelain"]);
+    let ahead = git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    match (status.as_deref(), ahead.as_deref().map(str::trim)) {
+        (Some(s), Some("0")) if s.trim().is_empty() => Ok(()),
+        (Some(_), Some(_)) => Err(format!(
+            "{} holds uncommitted or unpushed work",
+            tree.display()
+        )),
+        _ => Err(format!("{}: git cannot say what it holds", tree.display())),
+    }
+}
+
 /// The trees a card's question lists, in its order: its lines `<n>. <path> | …`.
 fn listed(question: &str) -> Vec<String> {
     question
@@ -368,8 +437,9 @@ fn ask_text(path: &str, host: &str, lead: bool) -> String {
         ),
         true => format!(
             "the worktree {path} on host {host} has no owner, and the agent its name points to did not take it. \
-             Look inside: if nothing in it is needed, remove the tree with git. Leave unsaved or \
-             unpushed work; the operator gets a card for what stays."
+             Look inside: if nothing in it is needed, run `agent-fleet retire --worktree {path} \
+             --give-up` there. It takes no unsaved or unpushed work; the operator gets a card \
+             for what stays."
         ),
     }
 }
@@ -378,7 +448,7 @@ fn ask_text(path: &str, host: &str, lead: bool) -> String {
 fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> String {
     let mut out = format!(
         "Worktrees on {host} that no agent claimed. Keep or give up each: a tree given up is \
-         removed, and its branch with its commits stays. Answer one, or several like \
+         removed with `agent-fleet retire --worktree <path> --give-up`, and its branch stays. Answer one, or several like \
          `keep 1, 3; give up 2`."
     );
     for (i, path) in paths.iter().enumerate() {
@@ -870,6 +940,56 @@ mod tests {
         assert!(!busy(&s, &w, later), "shells only");
         s.worktree_procs.insert(key, procs(&["sh", "sleep"]));
         assert!(busy(&s, &w, later));
+    }
+
+    #[test]
+    fn a_give_up_is_the_asked_ones_the_roots_or_the_operators() {
+        let now = Utc::now();
+        let lead = Stage::Lead {
+            to: "l".into(),
+            at: now,
+        };
+        let ok = |stage: &Stage, caller| gives_up(Some(stage), caller, Some("root")).is_ok();
+        assert!(ok(&lead, Some("l")));
+        assert!(ok(&lead, Some("root")));
+        assert!(!ok(&lead, Some("other")));
+        assert!(!ok(&lead, None));
+        let card = Stage::Card { asked: true };
+        assert!(ok(&card, Some("root")));
+        assert!(!ok(&card, Some("l")));
+        assert!(ok(&Stage::GivenUp { at: now }, None));
+        assert!(!ok(&Stage::Kept, Some("root")));
+        assert!(gives_up(None, Some("root"), Some("root")).is_err());
+        assert!(
+            gives_up(Some(&card), None, None).is_err(),
+            "nobody is no root"
+        );
+    }
+
+    #[test]
+    fn a_give_up_takes_no_unsaved_or_unpushed_work() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("t");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tree)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir(&tree).unwrap();
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        assert!(clean_and_pushed(&tree).is_err(), "no remote has it");
+        git(&["update-ref", "refs/remotes/origin/a", "HEAD"]);
+        assert_eq!(clean_and_pushed(&tree), Ok(()));
+        std::fs::write(tree.join("x"), "x").unwrap();
+        assert!(clean_and_pushed(&tree).is_err(), "an untracked file");
     }
 
     #[test]

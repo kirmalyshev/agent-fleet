@@ -1533,7 +1533,11 @@ directory. The likely maker is the agent whose own name the directory has, else 
 whose name claims it, under its name now. The lead asked is the maker's own, else an up domain
 lead of the repository, else whoever the maker's tells escalate to. A tree carded because nobody
 was there to ask is asked about once somebody is. A tree in use goes on no card: one with something other than a shell
-running in it, or whose `worktree.state` changed in the last hour.
+running in it, or whose `worktree.state` changed in the last hour. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up`,
+on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
+takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
+still have no owner, be clean and pushed, and run nothing but idle shells untouched for a day,
+whose panes it closes.
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
