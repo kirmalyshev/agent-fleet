@@ -165,6 +165,9 @@ export const fleetTheme = defineTheme({
       // A key cap inside takes the button's ink, else it cannot be read.
       'variant:primary': {'--color-text-primary': 'var(--color-on-accent)'},
     },
+    // Somebody waits for the operator: the Inbox's count, strong where the theme's own tags are
+    // faint. The one place the board asks for the error badge.
+    badge: {'variant:error': {backgroundColor: 'var(--color-error)', color: 'var(--color-on-error)'}},
     'chat-send-button': {base: {borderRadius: 'var(--radius-element)'}},
     // The message field has an edge before anything is typed: inside its own box, as a phone's
     // screen clips what stands outside it.

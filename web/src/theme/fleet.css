@@ -490,8 +490,8 @@
   }
 
   .astryx-badge[data-variant="error"] {
-    background-color: var(--color-background-red);
-    color: var(--color-text-red);
+    background-color: var(--color-error);
+    color: var(--color-on-error);
   }
 
   .astryx-banner[data-status="info"] {
