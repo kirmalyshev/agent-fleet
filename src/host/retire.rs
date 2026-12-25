@@ -475,6 +475,37 @@ pub(super) fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<Strin
     (retired, gone, live)
 }
 
+/// When the dead `agent` ended, as far as the log tells: its down, or the last its spawn
+/// records say where that is later — an agent that never came up has no down, and the create
+/// of a lost tree on `branch` may land `LATE_CREATE` after its answer (#1390). With neither,
+/// the log has forgotten it, so it went down over `AWAY_KEPT` ago: that is the bound, never
+/// the tree's birth.
+fn ended_at(
+    state: &crate::state::State,
+    agent: &str,
+    branch: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    let spawns = state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == agent)
+        .map(|s| {
+            let last = s
+                .answered()
+                .or_else(|| s.start().map(|x| x.at))
+                .unwrap_or(s.since);
+            match branch.is_some_and(|b| s.lost_tree(b)) {
+                true => last + LATE_CREATE,
+                false => last,
+            }
+        });
+    spawns
+        .chain(state.agents.away_since(agent))
+        .max()
+        .unwrap_or(now - crate::presence::AWAY_KEPT)
+}
+
 /// A pane `agent.list` shows no agent in — a bare restored shell — with the workspace it
 /// sits in, so a dead owner can be tied to it (#438).
 struct ShellPane {
@@ -1110,15 +1141,13 @@ impl Host {
         // An idle shell counts only in a pane tied to a dead owner — the pane-name
         // memory, or the worktree's label on the workspace it sits in. A shell in any
         // other pane is a stranger's: the tree stays. So does one a person typed into
-        // after the owners ended. An owner whose down the log no longer holds went down
-        // over `AWAY_KEPT` ago: that is the bound, never the tree's birth.
-        let forgotten = cx.now - crate::presence::AWAY_KEPT;
+        // after the owners ended.
         let ended = claim
             .os
             .iter()
-            .map(|o| cx.state.agents.away_since(o).unwrap_or(forgotten))
+            .map(|o| ended_at(cx.state, o, branch.as_deref(), cx.now))
             .max()
-            .unwrap_or(forgotten);
+            .unwrap_or(cx.now - crate::presence::AWAY_KEPT);
         let tied: HashMap<u32, &str> = cx
             .shells
             .iter()
@@ -3277,16 +3306,15 @@ mod tests {
         failed("early", "o/r", silent);
         failed("elsewhere", "o/other", silent);
         // A pane shell as herdr starts it on Linux: no login dash, no argument. It reads a
-        // pipe nobody writes, so it has no child, and it is reparented like a pane's.
-        let shell = |wt: &Path, fifo: PathBuf| -> u32 {
-            let ok = std::process::Command::new("mkfifo").arg(&fifo).status();
-            assert!(ok.unwrap().success());
+        // terminal nobody types into, so it has no child, and it is reparented like a pane's.
+        // Its stderr is no terminal, so it stays non-interactive and reads no rc file.
+        let shell = |wt: &Path, tty: &Path| -> u32 {
             let out = std::process::Command::new("bash")
                 .args([
                     "-c",
                     "bash -c 'exec -a /usr/bin/zsh bash <>\"$0\"' \"$0\" >/dev/null 2>&1 & echo -n $!",
                 ])
-                .arg(&fifo)
+                .arg(tty)
                 .current_dir(wt)
                 .output()
                 .unwrap();
@@ -3300,7 +3328,10 @@ mod tests {
             }
             panic!("the fake pane shell {pid} never became zsh");
         };
-        let sh1 = shell(&wt1, root.join("in1"));
+        let pty = crate::platform::pty::Pty::open();
+        let sh1 = shell(&wt1, &pty.path);
+        // Last read when the tree was made: a terminal's time starts at its creation.
+        pty.read_at((old + soon).into());
         let pane = json!({ "pane_id": "w9", "workspace_id": "ws9", "agent": null,
             "agent_status": "unknown" });
         *fake.bare.lock().unwrap() = vec![pane];
