@@ -1040,6 +1040,29 @@
           ],
           "type": "object"
         },
+        "CiTimes": {
+          "additionalProperties": false,
+          "description": "How long one head's checks took, in seconds: from the first check's start to the end of the\nlast required one, and each job's own run.",
+          "properties": {
+            "jobs": {
+              "additionalProperties": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "secs"
+          ],
+          "type": "object"
+        },
         "DeclaredLead": {
           "additionalProperties": false,
           "description": "One standing lead: the repository it leads, its agent id on the declaring host, the profile\nit starts with and the brief file it is given there.",
@@ -1549,6 +1572,16 @@
               ],
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
+            "programs": {
+              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host; no writer sends it yet (wire phase 1).",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "The host follows `agent-fleet rename` (#711): it renames the herdr pane and its own\nrecord of it. Absent from an older host, whose agents the hub does not rename.",
               "type": [
@@ -1604,6 +1637,23 @@
             "disk_free",
             "disk_total",
             "agents"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -2283,6 +2333,18 @@
                   "type": "null"
                 }
               ]
+            },
+            "ci": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiTimes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "writers; no writer sets it yet (wire rule, step 1).",
+              "title": "2012: how long `head`'s checks took, once all are green. Absent otherwise and from older"
             },
             "head": {
               "description": "The head commit.",
@@ -6596,6 +6658,92 @@
             }
           ]
         },
+        "CiHistory": {
+          "description": "One repository's: `base` then `recent`, oldest first, one entry per head.",
+          "properties": {
+            "base": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CiRun"
+              },
+              "type": "array"
+            },
+            "recent": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CiRun"
+              },
+              "type": "array"
+            },
+            "slow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiSlow"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "CiRun": {
+          "description": "One head's checks.",
+          "properties": {
+            "head": {
+              "type": "string"
+            },
+            "times": {
+              "$ref": "#/$defs/CiTimes"
+            }
+          },
+          "required": [
+            "head",
+            "times"
+          ],
+          "type": "object"
+        },
+        "CiSlow": {
+          "description": "When the checks were first seen to be slow, and the first slow head among the ten.",
+          "properties": {
+            "head": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "since",
+            "head"
+          ],
+          "type": "object"
+        },
+        "CiTimes": {
+          "additionalProperties": false,
+          "description": "How long one head's checks took, in seconds: from the first check's start to the end of the\nlast required one, and each job's own run.",
+          "properties": {
+            "jobs": {
+              "additionalProperties": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "secs"
+          ],
+          "type": "object"
+        },
         "Compactions": {
           "description": "An agent's automatic context compactions (#457).",
           "properties": {
@@ -7568,6 +7716,16 @@
                 "null"
               ]
             },
+            "programs": {
+              "description": "The agent programs it knows, as its last `host.health` said; absent from a host that does\nnot say.",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
               "type": "boolean"
@@ -7620,6 +7778,23 @@
             "disk_total",
             "agents",
             "ts"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -9694,6 +9869,18 @@
                   "type": "null"
                 }
               ]
+            },
+            "ci": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiTimes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "writers; no writer sets it yet (wire rule, step 1).",
+              "title": "2012: how long `head`'s checks took, once all are green. Absent otherwise and from older"
             },
             "head": {
               "description": "The head commit.",
@@ -13305,6 +13492,14 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "ci": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CiHistory"
+          },
+          "description": "slow (`ci`).",
+          "title": "2012: how long each repository's checks took, keyed `owner/repo`, and whether they are",
+          "type": "object"
         },
         "compactions": {
           "additionalProperties": {

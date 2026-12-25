@@ -991,24 +991,22 @@ pub async fn run_hook(
             if let Some(why) = refused {
                 return Err(Keep::work(format!("{why}; nothing removed")).into());
             }
-            if script == REPO_RETIRE {
-                let why = match table_or_why(crate::scan::table_wait().await) {
-                    Ok(mut procs) => {
-                        procs.0.retain(|pid, _| !leave.contains(pid));
-                        stands_in(&procs, wt, &BTreeSet::new())
-                    }
-                    Err(why) => Some(why),
-                };
-                if let Some(why) = why {
-                    return Err(Keep::plain(format!("{why}; nothing removed")).into());
+            let why = match table_or_why(crate::scan::table_wait().await) {
+                Ok(mut procs) => {
+                    procs.0.retain(|pid, _| !leave.contains(pid));
+                    stands_in(&procs, wt, &BTreeSet::new())
                 }
+                Err(why) => Some(why),
+            };
+            if let Some(why) = why {
+                return Err(Keep::plain(format!("{why}; nothing removed")).into());
             }
-            let path = checkout.join(script);
+            let (path, args) = crate::fleet_config::command_in(checkout, script);
             if !path.is_file() {
                 bail!("retire script {script:?} is not in {}", checkout.display());
             }
             let mut cmd = tokio::process::Command::new(&path);
-            cmd.arg(wt).args(extra);
+            cmd.args(args).arg(wt).args(extra);
             (cmd, format!("retire script {script}"))
         }
         None => {
@@ -1081,6 +1079,8 @@ pub async fn run_hook(
 
 /// A repository's own retire script, used when no `retire` key applies (#1897).
 pub const REPO_RETIRE: &str = ".agent-fleet/retire.sh";
+/// The script of a removal that stays its caller's own (`hold`).
+const CALLER_HOOK: &str = ".agent-fleet/hook";
 
 /// The script that retires a tree of `checkout`: the `retire` key that applies, else the
 /// checkout's own `REPO_RETIRE` as soon as one is in sight. `run_hook` proves that one before it
@@ -1481,7 +1481,10 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
     if tree.join(".git").exists() {
         // A `retire` key's hook judges its own trees; `git worktree remove` keeps only what a
         // branch holds, and so does a script found by its place.
-        if plan.script.is_none_or(|s| s == REPO_RETIRE)
+        // So does the `hook` of the TUI `x` and `dev clean` (#2027).
+        if plan
+            .script
+            .is_none_or(|s| s == REPO_RETIRE || s == CALLER_HOOK)
             && git(
                 tree,
                 &[
@@ -1959,7 +1962,7 @@ fn work_refuses(tree: &Path, reviewer: bool) -> Option<String> {
         .then(|| format!("{wt} has a submodule with work removing it would delete"))
 }
 
-/// Who stands in `wt`, for a script found by its place (#1929): an agent, or a shell somebody
+/// Who stands in `wt`, for a `retire` script (#1929, #2027): an agent, or a shell somebody
 /// sits in. Not the tree's own services, which the script is there to stop; not this process's
 /// line, nor what is under `closing`, the shells of the panes this retire closes.
 fn stands_in(procs: &crate::scan::Procs, wt: &str, closing: &BTreeSet<u32>) -> Option<String> {
@@ -1998,7 +2001,7 @@ async fn clear_to_close(
         Some(_) => work_refuses(Path::new(wt), plan.reviewer),
         None => removal_refuses(wt, plan.reviewer),
     };
-    if plan.script == Some(REPO_RETIRE) && refused.is_none() {
+    if plan.script.is_some() && refused.is_none() {
         let procs = table_or_why(crate::scan::table_wait().await)?;
         let mut closing = BTreeSet::new();
         if let Some(mux) = c.sock {
@@ -2973,7 +2976,7 @@ pub async fn hold(
     let patches = PathBuf::new(); // unused: no decision is made here
     let plan = Plan {
         checkout,
-        script: hook.then_some(".agent-fleet/hook"),
+        script: hook.then_some(CALLER_HOOK),
         base,
         patches: &patches,
         decide_cmd: "agent-fleet retire --worktree <path>",
@@ -4977,6 +4980,23 @@ mod tests {
             let d = run_here(&lead_here(&state, &sp, Some("broken pane"), &data)).await;
             assert!(d.ok, "{level:?}: {}", d.text);
         }
+    }
+
+    #[tokio::test]
+    async fn the_callers_hook_keeps_commits_on_no_branch() {
+        let f = fx();
+        sh(&f.wt, &["checkout", "-q", "--detach"]);
+        sh(
+            &f.wt,
+            &["commit", "-q", "--allow-empty", "-m", "on no branch"],
+        );
+        let wt = f.wt.to_str().unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        let why = hold(&f.co, wt, "origin/main", true, wait)
+            .await
+            .err()
+            .unwrap();
+        assert!(why.contains("commits on no branch"), "{why}");
     }
 
     #[test]
@@ -7691,6 +7711,35 @@ profile = "p"
         let got = guarded(&by_place(&f), f.wt(), None, WAIT).await;
         let got = format!("{got:?}");
         assert!(got.contains("differs from origin/HEAD"), "{got}");
+        assert!(f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retire_command_gets_its_own_arguments_then_the_worktree() {
+        let f = fx();
+        crate::write_script(
+            &f.co.join("x.sh"),
+            "#!/bin/sh\n[ \"$1 $2\" = \"retire --quick\" ] && git worktree remove --force \"$3\"\n",
+        );
+        let plan = Plan {
+            script: Some("./x.sh retire --quick"),
+            ..f.plan()
+        };
+        let got = guarded(&plan, f.wt(), None, WAIT).await;
+        assert!(got.is_ok() && !f.wt.exists(), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_retire_key_script_is_given_no_tree_a_shell_stands_in() {
+        let f = fx();
+        crate::write_script(
+            &f.co.join("x.sh"),
+            "#!/bin/sh\ngit worktree remove --force \"$1\"\n",
+        );
+        let shell = standing_in(&f.wt);
+        let got = format!("{:?}", guarded(&f.plan(), f.wt(), None, WAIT).await);
+        end(shell);
+        assert!(got.contains("a shell stands in"), "{got}");
         assert!(f.wt.exists());
     }
 

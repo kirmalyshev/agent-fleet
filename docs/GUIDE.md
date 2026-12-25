@@ -293,7 +293,8 @@ agent-fleet repo rm owner/repo
 that is not a git checkout and a checkout whose `origin` is another repository. The host re-reads
 the list at each spawn and scan, so no restart is needed. It lists the repository's own terminal-driving
 skills (`.claude/skills`, `.codex/skills`) the same way. A repository with its own
-`.agent-fleet/fleet.toml` uses that file instead of the machine's rules. `repo add` also writes the
+`.agent-fleet/fleet.toml` uses that file instead of the machine's rules, unless it holds only
+`ready`, `retire`, `[sweep]` and `[heavy]`: those add to the machine's file. `repo add` also writes the
 machine's `coordinator.md` if the config dir has none. `repo rm` also ends the repository's
 open tasks `canceled` — the record is out of that machine's sight — unless another live host
 still serves it; run it as the coordinator so its identity may end every one of them.
@@ -418,9 +419,14 @@ It also takes the checkout you stand in, so a repository a host serves through `
 checked from its checkout.
 Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
 such a script likely repeats that tool. The scripts only wrap the repository's own tools.
-`agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
-there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
-the agent opens a draft pull request it never merges. A second call names the agent that is at it.
+`agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
+analyses, read-only: what the repository already has for a worktree, what is particular there, what
+it tried on a throwaway tree, and what is missing, measured. Then it proposes changes to the
+repository's own tools and waits: it builds only what the owner accepts, in one draft pull request
+it never merges. A new file is the last resort and needs a yes for exactly that file; `repo check`
+reports a `.agent-fleet/*.sh` that the default branch lacks and that carries no
+`# agent-fleet:accepted <where>` line. The command says which program and profile it starts and asks
+once (`--yes` without a terminal); a second call names the agent that is at it.
 
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
@@ -445,8 +451,8 @@ without it. The scripts get the host process's `PATH`.
 Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
 decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
 work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
-found by its place it also refuses a locked worktree, commits on no branch, and a tree an agent
-or a shell stands in (a login shell, or one started with no arguments). The script has to see to
+found by its place it also refuses a locked worktree and commits on no branch. Before either it
+refuses a tree an agent or a shell stands in (a login shell, or one started with no arguments). The script has to see to
 the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
 stop the processes it started, drop its databases and containers, and remove the worktree.
 
@@ -458,8 +464,9 @@ it since the agent ended. A typing time that cannot be told keeps it.
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
-skipped). A committed `fleet.toml` replaces the machine's whole file for spawns there, so prefer
-the script's place. Once a day,
+skipped). A committed `fleet.toml` with other keys than `ready`, `retire`, `[sweep]` and
+`[heavy]` replaces the machine's whole file for spawns there; a host on an older build takes any
+committed one that way, so until every host is current prefer the script's place. Once a day,
 and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
 with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
 short —
@@ -539,7 +546,8 @@ roots; each reports the count and bytes freed.
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
-the questions to you and to each lead. It counts only what the log records and says from which day.
+the questions to you and to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
+names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
 
 ### What the cleanups freed
@@ -1856,13 +1864,13 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root when a `READY` tell names the PR's author, the reviewer `agent-fleet reviewer` named, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the author's own is refused, naming its writer (the implementer's or, when no worker announced the PR, that of the lead that did), while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
-| `merge` | Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub |
+| `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
 | `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused. One that does not move the PR, because another agent is its implementer, is sent with a note on stderr of what is missing |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
-| `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks. The root gets the same text once a day as `DIGEST` |
-| `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody |
+| `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks, and a line for each lead over its limits. The root gets the same text once a day as `DIGEST` |
+| `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody. When a lead is overloaded, the coordinator's host tells the coordinator and that lead (`ADVICE`): a second lead is worth it, with the lead's open tasks by the hours they waited; or hold new starts, because a free lead matches the work or no host has room; for the root coordinator only what waits. Each of these is told once, until the lead has been inside its limits for 6 h |
 | `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |

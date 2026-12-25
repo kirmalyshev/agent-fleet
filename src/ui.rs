@@ -1155,6 +1155,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             },
         );
         let out = ps(&s, now, &Default::default());

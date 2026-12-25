@@ -214,6 +214,8 @@ fn tree(s: &mut State, name: &str, files: &[&str]) {
     let data = json!({"host": "h", "path": format!("/w/{name}"), "repo": "/r", "head": "abc",
         "unpushed": 0, "dirty": 0, "files": files, "last_commit": at(0)});
     put(s, 1, "host:h", "worktree.state", data);
+    let data = json!({"agent": agent, "cwd": format!("/w/{name}")});
+    put(s, 1, "host:h", "agent.usage", data);
 }
 
 #[test]
@@ -278,4 +280,134 @@ fn an_area_is_a_directory_or_a_module_of_src() {
     assert_eq!(area("scripts/gate.sh").as_deref(), Some("scripts"));
     assert_eq!(area("README.md"), None);
     assert_eq!(area("docs/GUIDE.md"), None);
+}
+
+/// `lead` over its limits of one report and one hour, as of minute 100: `n` reports waiting
+/// since minute 0, each with a task.
+fn over(n: usize) -> State {
+    let mut s = State::default();
+    up(&mut s, 0, LEAD, "domain-lead", None);
+    for i in 0..n {
+        let dv = format!("agent:h/s/dv{i}");
+        up(&mut s, 0, &dv, "implementer", Some(LEAD));
+        let task = format!("task:p/{i}");
+        let mut put = |kind: &str, data: Value| {
+            let e = json!({"id": crate::event::new_id(), "v": 1, "ts": at(0),
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p", "task": task,
+                "type": kind, "data": data});
+            s.apply(&serde_json::from_value::<Event>(e).unwrap());
+        };
+        put(
+            "task.created",
+            json!({"title": format!("the sweep, part {i}")}),
+        );
+        put("task.assigned", json!({"agent": dv, "lead": LEAD}));
+        tree(&mut s, &format!("dv{i}"), &["src/sweep.rs", "src/cli.rs"]);
+        tell(&mut s, i as i64 * 10, &dv, LEAD, "READY");
+    }
+    s
+}
+
+fn advised(s: &State, room: bool) -> Vec<Advice> {
+    advice(s, &|_| limits(), room, at(100))
+}
+
+#[test]
+fn an_overloaded_lead_gets_its_tasks_and_the_area_that_holds_the_waiting() {
+    let out = advised(&over(3), true);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].verdict, Verdict::SecondLead);
+    let text = out[0].text();
+    assert!(text.contains("a second lead is worth it"), "{text}");
+    assert!(text.contains("Proposed domain: src/sweep (100%"), "{text}");
+    let tasks: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("the sweep, part"))
+        .collect();
+    assert_eq!(tasks.len(), 3, "{text}");
+    assert!(
+        tasks[0].ends_with("part 0"),
+        "the most waited first: {text}"
+    );
+    // Two reports make no domain.
+    let text = advised(&over(2), true)[0].text();
+    assert!(!text.contains("Proposed domain"), "{text}");
+}
+
+#[test]
+fn new_starts_are_held_for_a_free_lead_or_a_full_machine() {
+    assert_eq!(advised(&over(3), false)[0].verdict, Verdict::NoRoom);
+    let mut s = over(3);
+    let other = "agent:h/s/other";
+    up(&mut s, 0, other, "domain-lead", None);
+    // It leads nothing of the repository yet, so the work is not its.
+    assert_eq!(advised(&s, true)[0].verdict, Verdict::SecondLead);
+    let data = json!({"name": "old", "agent": "agent:h/s/old", "host": "h", "session": "s",
+        "repo": "o/r", "branch": "old", "profile": "claude", "brief": "b", "lead": other,
+        "why": "w"});
+    put(&mut s, 0, other, "spawn.requested", data);
+    up(&mut s, 0, "agent:h/s/old", "implementer", Some(other));
+    let data = json!({"host": "h", "path": "/w/old", "repo": "/r", "head": "abc",
+        "unpushed": 0, "dirty": 0, "files": ["src/sweep.rs"], "last_commit": at(0)});
+    put(&mut s, 1, "host:h", "worktree.state", data);
+    let mine = |_: Option<&str>| limits();
+    let free = leads(&s, None, &mine, at(100));
+    let free = free.iter().find(|l| l.id == other).unwrap();
+    assert_eq!(free.status, Status::Busy, "it has its limit of reports");
+    let room_for_one = |_: Option<&str>| LeadLimits {
+        reports: 2,
+        ..limits()
+    };
+    let out = advice(&s, &room_for_one, true, at(100));
+    assert_eq!(out[0].verdict, Verdict::GiveTo(other.into()), "{out:?}");
+}
+
+#[test]
+fn the_roots_waits_are_named_and_no_second_lead_is_advised() {
+    let mut s = over(3);
+    let data = json!({"agent": LEAD, "level": "root-coordinator"});
+    put(&mut s, 2, "host:h", "agent.role", data);
+    let out = advised(&s, true);
+    assert_eq!(out[0].verdict, Verdict::NoCard, "{out:?}");
+    let text = out[0].text();
+    assert!(
+        text.contains("no card says for whom") && text.contains("dv0 READY"),
+        "{text}"
+    );
+    assert!(!text.contains("second lead"), "{text}");
+}
+
+#[test]
+fn a_lead_inside_its_limits_gets_no_advice() {
+    let mut s = team();
+    tell(&mut s, 1, DV, LEAD, "READY");
+    assert!(advice(&s, &|_| LeadLimits::default(), true, at(100)).is_empty());
+}
+
+#[test]
+fn a_wait_ends_with_the_pull_request_its_ref_names() {
+    let sha = "a".repeat(40);
+    let verdict = json!({"repo": "o/r", "pr": 7, "sha": sha, "verdict": "changes"});
+    let merged = json!({"repo": "o/r", "pr": 7, "sha": sha});
+    for (kind, data) in [("review.verdict", verdict), ("merge.done", merged)] {
+        let mut s = team();
+        let ready = json!({"to": LEAD, "kind": "READY", "ref": "O/r#7", "text": "t"});
+        // No implementer is bound to the PR: only the ref says which it is.
+        put(&mut s, 1, DV, "msg.sent", ready);
+        s.prs.clear();
+        put(&mut s, 2, LEAD, kind, data);
+        assert!(waiting(&s, 3).is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn the_output_says_which_leads_have_no_domain() {
+    let s = team();
+    let all = leads(&s, None, &|_| limits(), at(5));
+    assert!(render(&all, at(5)).contains("(no domain)"));
+    let out = render_for(&for_work(&s, &all, None, "anything"), &all);
+    assert!(
+        out.contains("no domain declared") && out.contains("lead"),
+        "{out}"
+    );
 }

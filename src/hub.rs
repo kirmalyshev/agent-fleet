@@ -1932,7 +1932,7 @@ async fn followable_with(
         .map_err(|e| Refusal::Retry(format!("{e:#}")))?;
     match clone {
         Some(clone) => crate::update::can_follow(clone, running, &says).await?,
-        None => version_follows(env!("CARGO_PKG_VERSION"), running, &says)?,
+        None => version_follows(crate::cmdline::VERSION, running, &says)?,
     }
     let mut check = tokio::process::Command::from(restart_command(exe));
     check.arg("--check");
@@ -6016,6 +6016,7 @@ console.log("ok");
                 homebrew: false,
                 ts: now,
                 started: Some(now),
+                programs: None,
             },
         );
         let role = |level| crate::state::Role {

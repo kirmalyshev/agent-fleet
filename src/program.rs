@@ -138,6 +138,27 @@ pub(crate) fn local() -> &'static [(&'static str, std::path::PathBuf)] {
     &file::registry().local
 }
 
+/// Why `kind` cannot be started on this machine; `None` when the fleet knows it.
+pub(crate) fn unknown(kind: &str) -> Option<String> {
+    if Program::of(kind).is_some() {
+        return None;
+    }
+    let folder = file::folder().map_or_else(
+        || "the programs folder".to_string(),
+        |d| d.display().to_string(),
+    );
+    let why = refused()
+        .iter()
+        .find(|(file, _)| file.file_stem().is_some_and(|s| s == kind))
+        .map_or_else(String::new, |(_, why)| {
+            format!(" (the file there was refused: {why})")
+        });
+    Some(format!(
+        "kind \"{kind}\" is no program the fleet knows: put {kind}.toml in {folder} and restart \
+         the host{why}"
+    ))
+}
+
 /// The files of this machine's own folder that are no program, and why.
 pub(crate) fn refused() -> &'static [(std::path::PathBuf, String)] {
     &file::registry().refused
