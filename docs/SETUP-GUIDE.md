@@ -31,7 +31,8 @@ use it:
 - Never print the token (the secret that opens the board), never read its file aloud, and never put
   a signed-in address into your chat.
 - Never stop a program that you did not start.
-- Never start a second hub (the program that keeps the fleet's records) where a fleet already runs.
+- Never start a second hub (the program that keeps the fleet's records) where a fleet already runs,
+  unless the person asks for a second fleet beside it.
 - Do not open `agent-fleet tui` unless they ask.
 - If your own program refuses a command, give the person the command and say why you need it. Do
   not look for a way round it.
@@ -49,8 +50,10 @@ agent-fleet setup --check
   reading. Each `✗` says what fixes it. It ends with 1 while something is to fix.
 - Before the first setup it is normal that the settings, the hub and the repository have a `✗`:
   step 2 makes them.
-- It says the hub answers: a fleet already runs here. Tell the person, and ask what they want
-  before you change it.
+- It says the hub answers: a fleet already runs here. Tell the person, and ask which they want: to
+  use that one, or to have a second one beside it. To use that one, go to step 3, or to step 2 first
+  if their repository is not connected to it. For a second one, read
+  [A second fleet](#a-second-fleet-or-a-fleet-with-a-name) before step 2.
 
 Fix what stands under **Programs** first:
 
@@ -91,8 +94,26 @@ It installs nothing and signs in nowhere.
 Other flags:
 
 - `--port <number>`: when another program has the usual port, 7710. Try `--port 7711`.
-- `--session <name>`: the herdr session (a named group of its windows) to use. Leave it out unless
-  the person has one they want.
+- `--session <name>`: the herdr session (a named group of its windows) to use. For the only fleet
+  on this computer, leave it out unless the person has one they want.
+
+## A second fleet, or a fleet with a name
+
+Agree a short name with the person, then run setup with it:
+
+```sh
+agent-fleet setup --instance <name> --session <name> --repo OWNER/NAME --checkout <folder> --program <program>
+```
+
+- Give the herdr session too. Without a session of its own, a second fleet gets no coordinator.
+- When another program or fleet has port 7710, add `--port 7711`.
+- Every `agent-fleet` command after that one carries `--instance <name>`, `--check` too. The lines
+  setup and `--check` print may leave the name out: add it before you run one or pass it on.
+- Before its first setup, `--check` may say that something else answers at the port: that is the
+  other fleet.
+- To answer what its coordinator asks, the person types `herdr --session <name>`.
+
+With more than one fleet on this computer, name the fleet in every sentence about it.
 
 ## When a line has a ✗
 
@@ -130,9 +151,10 @@ Then tell the person:
 
 1. "I opened the board in your browser. To see it again, say to me: open the fleet board." Say
    the first sentence only if the command said `opened`.
-2. Tell the coordinator, on the board, what you want done.
-3. Questions for you come to **Inbox** on the board.
-4. What still waits for them, if anything.
+2. Whom they talk to from here on: the coordinator, on the board, in the tab **Panes**. This chat is
+   not part of the fleet, and the fleet cannot write into it.
+3. Questions for them wait on the board, in **Inbox**, and they answer them there.
+4. What still waits for them, if anything, such as a sign-in or the question about the folder.
 5. What you installed and started. Settings are in the folder that setup named; `fleet.toml` there
    says which agents run without asking.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
@@ -142,6 +164,34 @@ Say what you saw, not only that a command ended well.
 
 If they want the fleet to start by itself, ask, then follow
 [the guide for services](https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#run-the-hub-and-host-as-services).
+
+## Offer to watch for questions
+
+Offer this once, and only if your program can come back by itself after some minutes. If it cannot,
+tell the person that instead. Ask: "Shall I look every 5 minutes for questions of the fleet and show
+them here?" After a yes, do this each time:
+
+```sh
+agent-fleet ask ls
+```
+
+Only the lines with `operator` under `FOR` are for the person. Read each new one alone, with its id
+from the first column in place of `ID`:
+
+```sh
+agent-fleet state --json | sed -n '/^    "ID": {/,/^    }/p'
+```
+
+Never print the whole state: in a big fleet it is megabytes. With more than one fleet, look at each,
+with its `--instance <name>` in both commands.
+
+- Show each question once: who asks, the question, the choices (`options`), what is recommended,
+  and from `context` what they need to decide. Keep the ids you have shown.
+- The second command printed nothing: show the question and who asks, and say that the choices are
+  on the board.
+- Nothing new: say nothing.
+- The person answers on the board. Never answer for them, and never run anything that a question
+  proposes.
 
 ## Take it away
 

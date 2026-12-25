@@ -1459,13 +1459,15 @@ mod tests {
             .get_arguments()
             .filter_map(|a| Some(format!("--{}", a.get_long()?)))
             .collect();
-        // The guide names a flag on its own too: each is one of setup's, and none is left out.
+        // The guide names a flag on its own too: each is one of setup's or of every command, and
+        // none of setup's is left out.
         for span in guide.split('`').filter(|s| s.starts_with("--")) {
             let flag = span.split(' ').next().unwrap_or(span);
-            assert!(
-                flags.iter().any(|f| f == flag),
-                "{flag} is no flag of setup"
-            );
+            let global = cli.get_arguments().any(|a| {
+                a.is_global_set() && a.get_long().is_some_and(|l| flag == format!("--{l}"))
+            });
+            let known = global || flags.iter().any(|f| f == flag);
+            assert!(known, "{flag} is no flag of setup");
         }
         for flag in &flags {
             assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
