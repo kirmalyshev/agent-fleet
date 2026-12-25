@@ -124,6 +124,10 @@ pub(crate) use os::{started, started_exact};
 /// `pid`'s start as a stepped clock leaves it alone.
 pub(crate) use os::boot_start;
 
+/// Whether swap that is nearly full says the machine is short of memory: no where the system
+/// makes swap as it needs it, so that it always looks nearly full.
+pub(crate) use os::full_swap_is_a_shortage;
+
 /// One look at `pid`, for the price of a small file: `None` also where there is no such file.
 pub(crate) use os::glance;
 
