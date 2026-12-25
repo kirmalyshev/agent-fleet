@@ -1248,33 +1248,47 @@ mod tests {
     }
 
     /// #1970: of a checkout's ownerless trees, the gate's own two are asked about by nobody. A
-    /// tree that only has such a name, or that begins with one, is asked about as any other.
-    #[test]
-    fn the_merge_gates_own_trees_are_not_asked_about() {
+    /// tree that only has such a name, or that begins with one, is asked about as any other. A
+    /// real checkout as the scan reads it, under a link, as macOS spells its temp folder.
+    #[tokio::test]
+    async fn the_merge_gates_own_trees_are_not_asked_about() {
         let d = tempfile::tempdir().unwrap();
-        let repo = d.path().join("co").display().to_string();
-        let mut s = State::default();
-        let trees = [
+        std::fs::create_dir(d.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
+        let root = d.path().join("real").canonicalize().unwrap();
+        let repo = root.join("co");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ran = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "git {args:?}: {ran:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        for name in [
             "merge-gate.result",
             "merge-gate.replay",
             "merge-gate.result-mine",
             "else/merge-gate.result",
             "mine",
-        ];
-        for (i, name) in trees.iter().enumerate() {
-            let path = d.path().join(name);
-            std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(path.join(".git"), "gitdir: /nonexistent").unwrap();
-            let body = serde_json::json!({
-                "host": "h", "path": path, "repo": repo, "head": "a", "unpushed": 0, "dirty": 0,
-                "files": [], "last_commit": "2026-01-01T00:00:00Z",
-            });
-            let body = Known::WorktreeState(serde_json::from_value(body).unwrap());
+        ] {
+            let path = root.join(name).display().to_string();
+            git(&["worktree", "add", "-q", "--detach", &path]);
+        }
+        let mut s = State::default();
+        let seen = crate::scan::worktrees("h", repo.to_str().unwrap(), None).await;
+        for (i, w) in seen.unwrap().into_iter().enumerate() {
+            let body = Known::WorktreeState(w);
             s.apply(&event(&format!("t{i}"), 0, ActorKind::Host, body, None));
         }
         let mut asked: Vec<&str> = asked_about(&s, "h")
             .iter()
-            .filter_map(|w| w.state.path.strip_prefix(d.path().to_str()?))
+            .filter_map(|w| w.state.path.strip_prefix(root.to_str()?))
             .collect();
         asked.sort_unstable();
         assert_eq!(
@@ -1285,15 +1299,16 @@ mod tests {
                 "/mine"
             ]
         );
+        // A checkout connected by another spelling is the same checkout.
+        assert!(crate::merge::is_gate_tree(
+            d.path().join("link/co").to_str().unwrap(),
+            root.join("merge-gate.replay").to_str().unwrap(),
+        ));
         // The script makes the trees the pass leaves alone.
         let script = include_str!("../scripts/merge-gate.sh");
         for path in ["/merge-gate.result\"", "/merge-gate.replay\""] {
             assert!(script.contains(path), "{path}");
         }
-        assert!(crate::merge::is_gate_tree(
-            &repo,
-            &d.path().join("merge-gate.replay").display().to_string()
-        ));
     }
 
     #[test]
