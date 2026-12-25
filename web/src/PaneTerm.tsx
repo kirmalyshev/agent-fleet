@@ -11,7 +11,8 @@ import {PlusMenu, Tiles, useDropTarget, useFailedFiles} from './Attach.tsx';
 import {moved, type Attached, type Move} from './attach.ts';
 import {keyFor, spoken} from './keys.ts';
 import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
-import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
+import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
+import {answerMs, described, paneSocket, type Typed} from './paneSocket.ts';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
 import {attached, forgetFile, upload} from './upload.ts';
 
@@ -108,7 +109,9 @@ type Props = {
 
 export function PaneTerm({agent, token, split, about, below}: Props) {
   const host = useRef<HTMLDivElement>(null);
-  const send = useRef<(input: Input) => boolean>(() => false);
+  const send = useRef<(input: Input, name?: string) => boolean>(() => false);
+  // Typed here and not confirmed by the hub: it may not have reached the pane.
+  const [unsent, setUnsent] = useState<Typed[]>([]);
   const [link, setLink] = useState<Link>({state: 'connecting'});
   const [refused, setRefused] = useState<string | null>(null);
   const [history, setHistory] = useState<string | null>(null);
@@ -139,7 +142,7 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
     const file = waiting.current.find(f => f.key === key);
     if (!file || !isDrawn.current) return;
     const next = moved(file, change);
-    if (next.phase === 'done' && send.current({type: 'file', file: next.file!})) return remove(next);
+    if (next.phase === 'done' && send.current({type: 'file', file: next.file!}, next.label)) return remove(next);
     const failed = next.phase === 'done' ? moved(file, {do: 'fail', error: 'the terminal is not connected'}) : next;
     show(waiting.current.map(f => (f.key === key ? failed : f)));
   };
@@ -163,6 +166,8 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
     };
   }, []);
 
+  useEffect(() => setUnsent([]), [agent]);
+
   useEffect(() => {
     if (!code) return;
     const term = new code.Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
@@ -170,11 +175,6 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
     prepare(term, code);
     term.open(host.current!);
     answerNothing(term);
-    let socket: WebSocket;
-    let retry: ReturnType<typeof setTimeout>;
-    let isOver = false;
-    let now: Link = {state: 'connecting'};
-    const move = (next: Link) => setLink((now = next));
     // A view lower than the terminal keeps the cursor's row, the agent's input line, in sight. It moves
     // only when the cursor or a size does, so a scroll by hand stays where it was put.
     let row = -1;
@@ -196,15 +196,25 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
       // At the smallest font a pane can be taller than its box.
       requestAnimationFrame(follow);
     };
-    const connect = () => {
-      socket = new WebSocket(paneUrl(location, agent), protocols(token));
-      socket.onmessage = event => {
-        const message = heard(event.data);
-        if (!message) return;
+    // A new socket's first frame draws a new screen.
+    let isNew = false;
+    const socket = paneSocket({
+      open: () => new WebSocket(paneUrl(location, agent), protocols(token)),
+      answerMs: answerMs(location.hostname),
+      isHidden: () => document.visibilityState === 'hidden',
+      onLink: next => {
+        setLink(next);
+        if (next.state === 'live') return;
+        isNew = true;
+        // The hub releases a held size with its socket.
+        setFitted(false);
+      },
+      onHeard: message => {
         if (message.type === 'frame') {
-          if (now.state !== 'live') move({state: 'live'});
-          if (message.cols !== term.cols || message.rows !== term.rows) {
-            term.resize(message.cols, message.rows);
+          const isResized = message.cols !== term.cols || message.rows !== term.rows;
+          if (isResized) term.resize(message.cols, message.rows);
+          if (isResized || isNew) {
+            isNew = false;
             // xterm 6 without scrollback can keep the screen scrolled by one row over a resize. The
             // reset is queued like a write, so it follows what is still unwritten; the frame redraws.
             term.write('\x1bc');
@@ -216,26 +226,18 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
         else if (message.type === 'history') setHistory(message.text);
         else if (message.type === 'fit') setFitted(message.on);
         else if (message.type === 'refused') setRefused(message.why);
-        else move({state: 'gone', why: message.why});
-      };
-      socket.onclose = () => {
-        if (isOver) return;
-        // The hub releases a held size with its socket.
-        setFitted(false);
-        move(closed(now));
-        retry = setTimeout(() => {
-          move({state: 'connecting'});
-          connect();
-        }, RETRY_MS);
-      };
+      },
+      onUnsent: more => setUnsent(before => [...before, ...more]),
+    });
+    send.current = (input, name) => {
+      const isSent = socket.send(input, name);
+      if (isSent) setRefused(null);
+      return isSent;
     };
-    // Nothing is kept to send later: what is typed at a pane that is not live goes nowhere.
-    send.current = input => {
-      if (now.state !== 'live') return false;
-      setRefused(null);
-      socket.send(JSON.stringify(input));
-      return true;
-    };
+    const seen = () => (document.visibilityState === 'hidden' ? socket.hide() : socket.wake());
+    document.addEventListener('visibilitychange', seen);
+    window.addEventListener('pageshow', seen);
+    window.addEventListener('online', seen);
     term.onData(data => send.current(typed(data)));
     term.attachCustomKeyEventHandler(event => {
       const key = event.key.toLowerCase();
@@ -256,10 +258,10 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
     element.addEventListener('paste', paste, true);
     const watch = new ResizeObserver(fit);
     watch.observe(box.current!);
-    connect();
     return () => {
-      isOver = true;
-      clearTimeout(retry);
+      document.removeEventListener('visibilitychange', seen);
+      window.removeEventListener('pageshow', seen);
+      window.removeEventListener('online', seen);
       watch.disconnect();
       element.removeEventListener('paste', paste, true);
       socket.close();
@@ -314,6 +316,15 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
         )}
       </HStack>
       {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
+      {unsent.length > 0 && (
+        <HStack gap={2} vAlign="center" data-unsent role="status">
+          <StackItem size="fill">
+            {/* It may have arrived: a lost confirmation looks the same as lost input. */}
+            <Text type="supporting" style={{overflowWrap: 'anywhere'}}>{`Not confirmed as sent: ${described(unsent)}. Check the pane before you type it again.`}</Text>
+          </StackItem>
+          <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
+        </HStack>
+      )}
       {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={remove} />}
       <div
         ref={box}

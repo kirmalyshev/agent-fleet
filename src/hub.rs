@@ -2123,7 +2123,7 @@ pub async fn serve(
     let mut set = tokio::task::JoinSet::new();
     for l in listeners {
         let app = app.clone();
-        set.spawn(async move { axum::serve(l, app).await });
+        set.spawn(async move { axum::serve(at_once(l), app).await });
     }
     for a in late {
         let app = app.clone();
@@ -2132,7 +2132,7 @@ pub async fn serve(
                 tokio::time::sleep(LATE_BIND_RETRY).await;
                 if let Ok(l) = tokio::net::TcpListener::bind(a).await {
                     eprintln!("agent-fleet hub: now also listening on http://{a}");
-                    return axum::serve(l, app).await;
+                    return axum::serve(at_once(l), app).await;
                 }
             }
         });
@@ -2141,6 +2141,19 @@ pub async fn serve(
         r??;
     }
     Ok(())
+}
+
+/// Each message leaves as it is written. A pane writes several small ones in a row, and held back
+/// for the reader's acknowledgement a frame would wait tens of milliseconds behind the word before
+/// it (#1855).
+fn at_once(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Addr = std::net::SocketAddr> {
+    use axum::serve::ListenerExt;
+    listener.tap_io(|stream| {
+        // A socket that refuses is only slower.
+        let _ = stream.set_nodelay(true);
+    })
 }
 
 /// Prints the board's Inbox address for every ask that lands there, and with `[hub] open_asks`
