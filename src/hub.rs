@@ -887,9 +887,16 @@ impl Hub {
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
+        // Of every task: one cleared from the list still counts as asked.
         let repos = self.cleanup_repos(&ids, now);
+        let dismissed = self.dismissed();
+        let is_over = |id: &String| {
+            let finished = self.state.given_work.get(id).and_then(|w| w.finished_at);
+            finished.is_some_and(|at| now - at >= DONE_SHOWN)
+        };
         let sent: Vec<Value> = ids
             .into_iter()
+            .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
             .take(GIVEN_SHOWN)
             .map(|(since, id)| {
                 let m = mail.get(id);
@@ -970,6 +977,39 @@ impl Hub {
                 json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits })
             })
             .collect()
+    }
+
+    fn dismissed(&self) -> BTreeSet<String> {
+        let kept = self.store.meta(DISMISSED).ok().flatten();
+        kept.and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// Clears the sent task `id` from the board's list. Only a listed one is taken; one cleared
+    /// already is fine. The note keeps no id the fleet has forgotten, which bounds it.
+    fn dismiss(&mut self, id: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(), Reject> {
+        let mut dismissed = self.dismissed();
+        if dismissed.contains(id) {
+            return Ok(());
+        }
+        let listed = self.given(now);
+        let is_listed = listed["sent"]
+            .as_array()
+            .is_some_and(|sent| sent.iter().any(|g| g["id"] == id));
+        if !is_listed {
+            return Err(Reject::BadRequest(format!("no sent task {id}")));
+        }
+        dismissed
+            .retain(|d| self.state.mail.contains_key(d) || self.state.given_work.contains_key(d));
+        dismissed.insert(id.to_string());
+        let note =
+            serde_json::to_string(&dismissed).map_err(|e| Reject::Internal(e.to_string()))?;
+        self.store
+            .set_meta(DISMISSED, &note)
+            .map_err(|e| Reject::Internal(e.to_string()))?;
+        // No event says so: the board is built anew.
+        self.board_cache = [None, None];
+        Ok(())
     }
 
     /// The agents of one board task's work, each under the one that linked it.
@@ -1462,6 +1502,11 @@ fn check_press(press: &str) -> Result<(), Reject> {
 const PRESS_REF: &str = "press:";
 /// How many sent tasks the board lists.
 const GIVEN_SHOWN: usize = 3;
+/// How long a finished one stays listed (#1971).
+const DONE_SHOWN: chrono::Duration = chrono::Duration::minutes(10);
+/// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
+/// The hub's own, not an event: it changes nothing about the work.
+const DISMISSED: &str = "board.dismissed";
 
 /// How often the hub looks for held answers whose time is up, and how soon it tries again after
 /// one could not be written. Polled by the wall clock: a sleep to the deadline would stand still
@@ -2115,6 +2160,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
+        .route("/board/dismiss", post(post_dismiss))
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
@@ -2658,6 +2704,11 @@ struct UndoBody {
 }
 
 #[derive(Deserialize)]
+struct DismissBody {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct TaskBody {
     text: String,
     /// The page's id of this press.
@@ -2760,6 +2811,19 @@ async fn post_task(
     let now = chrono::Utc::now();
     match operator_only(&scope).and_then(|()| hub.give(&b.text, &b.press, now)) {
         Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
+        Err(r) => board_reject(r, now, json!({})),
+    }
+}
+
+async fn post_dismiss(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Json(b): Json<DismissBody>,
+) -> Response {
+    let mut hub = hub.lock().unwrap();
+    let now = chrono::Utc::now();
+    match operator_only(&scope).and_then(|()| hub.dismiss(&b.id, now)) {
+        Ok(()) => Json(json!({ "now": now })).into_response(),
         Err(r) => board_reject(r, now, json!({})),
     }
 }
@@ -7442,6 +7506,39 @@ console.log("ok");
             (&json!("fix the login\nand test it"), &json!("read")),
             "listed while its work is unfinished"
         );
+
+        // #1971: done, it leaves after a while; the operator clears a line at once.
+        let listed = |h: &Hub, after| {
+            h.given(chrono::Utc::now() + after)["sent"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        {
+            let mut h = shared.lock().unwrap();
+            let now = chrono::Utc::now();
+            h.state.given_work.get_mut(id).unwrap().finished_at = Some(now);
+            assert_eq!(listed(&h, chrono::Duration::minutes(9)), 1);
+            assert_eq!(listed(&h, DONE_SHOWN), 0);
+            assert!(h.dismiss("nothing", now).is_err(), "only a listed one");
+        }
+        let dismiss = async |token: &str, id: &str| {
+            let r = http
+                .post(format!("{base}/board/dismiss"))
+                .bearer_auth(token)
+                .json(&json!({ "id": id }))
+                .send();
+            r.await.unwrap().status().as_u16()
+        };
+        assert_eq!(dismiss("hosttok", id).await, 403);
+        assert_eq!(given().await["sent"].as_array().unwrap().len(), 1);
+        let before = events();
+        // The board that was just read is cached: the next read shows it gone all the same.
+        assert_eq!(dismiss("tok", id).await, 200);
+        assert_eq!(given().await["sent"], json!([]));
+        assert_eq!(dismiss("tok", id).await, 200, "again is fine");
+        assert_eq!(events(), before, "nothing about the work changes");
+        assert!(shared.lock().unwrap().state.given_work.contains_key(id));
 
         // The fold drops an ended tell after a day: the log still refuses a second one.
         shared.lock().unwrap().state.mail.clear();

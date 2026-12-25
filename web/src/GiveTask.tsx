@@ -7,6 +7,7 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {ChatSendButton} from '@astryxdesign/core/Chat';
 import {Icon} from '@astryxdesign/core/Icon';
+import {IconButton} from '@astryxdesign/core/IconButton';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
@@ -16,9 +17,9 @@ import {pressId} from './answers.ts';
 import {Composer, FIELD, ROUND_SEND, SentFiles} from './Attach.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
-import type {Item} from './inbox.ts';
-import {NEW_TASK, SETUP, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
-import {ArrowRight} from 'lucide-react';
+import {settling, type Item} from './inbox.ts';
+import {NEW_TASK, SETUP, answers, dismissTask, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
+import {ArrowRight, X} from 'lucide-react';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {agentSays, startedTree, taskSays, type Says} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
@@ -79,7 +80,14 @@ function AgentRow({agent, depth}: {agent: Started; depth: number}) {
   );
 }
 
-function Sent({state, says, text, said, more, agents = []}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]}) {
+function Sent({state, says, text, said, more, agents = [], onClear}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]; onClear?: (button: HTMLElement, isKeys: boolean) => void}) {
+  // A phone's line has no room for both: what came of the task stands under its words.
+  const {isMobile} = useAppShellMobile();
+  const came = (
+    <Text type="supporting" color="secondary" textWrap="nowrap" display="block">
+      {said}
+    </Text>
+  );
   return (
     <VStack gap={1} data-given={state}>
       <SentFiles text={text} />
@@ -89,11 +97,11 @@ function Sent({state, says, text, said, more, agents = []}: {state: Given['state
           <Text display="block" maxLines={1} hasTruncateTooltip={false}>
             {plain(text)}
           </Text>
+          {isMobile && came}
         </StackItem>
         {/* One line: the task's text is what gives way, with its ellipsis. */}
-        <Text type="supporting" color="secondary" textWrap="nowrap">
-          {said}
-        </Text>
+        {!isMobile && came}
+        {onClear && <IconButton label={`Clear from the list: ${plain(text)}`} tooltip="Clear from the list; the work goes on" size="sm" variant="ghost" icon={<Icon icon={X} />} data-clear="" onClick={event => onClear(event.currentTarget, event.detail === 0)} />}
       </HStack>
       {more && (
         <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
@@ -179,6 +187,21 @@ export function GiveTask({
 }) {
   const {draft = '', files} = useKept().cards[NEW_TASK] ?? {};
   const mine = useAnswers()[NEW_TASK];
+  // Cleared here: the line goes at the press. A reason: the hub did not take it, and it is back.
+  const [cleared, setCleared] = useState<Readonly<Record<string, string | null>>>({});
+  const listed = given.sent.filter(g => cleared[g.id] !== null);
+  const clearedAt = useRef(0);
+  const clear = (id: string, button: HTMLElement, isKeys: boolean) => {
+    // The next line comes up under the pointer: the second click of a double one must not clear it.
+    if (settling(Date.now(), clearedAt.current, false)) return;
+    clearedAt.current = Date.now();
+    // The focus would fall to the page with the line.
+    const line = button.closest('[data-given]');
+    const near = [line?.nextElementSibling, line?.previousElementSibling].map(l => l?.querySelector<HTMLElement>('[data-clear]'));
+    if (isKeys) near.find(Boolean)?.focus();
+    setCleared(was => ({...was, [id]: null}));
+    dismissTask(id).catch((error: Error) => setCleared(was => ({...was, [id]: error.message})));
+  };
   const {isFocused, onFocus, onBlur} = useHeldFocus();
   const text = composed(draft, files);
   const isSending = mine?.phase === 'saving';
@@ -210,7 +233,7 @@ export function GiveTask({
 
   const isFailed = mine?.phase === 'failed' && mine.answer === text;
   // The window lists nothing: only the prompt, and a send that failed.
-  const isListed = !isDialog && (onItsWay !== null || given.sent.length > 0);
+  const isListed = !isDialog && (onItsWay !== null || listed.length > 0);
   if (!hasField && !isFailed && !isListed) return null;
 
   const write = (value: string) => setCard(NEW_TASK, {draft: value});
@@ -314,7 +337,7 @@ export function GiveTask({
           {/* Without the field above, the lines say what they are. */}
           {!hasField && <Heading level={5} accessibilityLevel={2} color="secondary">Sent to the coordinator</Heading>}
           {onItsWay && <Sent state="sent" says={taskSays({state: 'sent'})} text={mine!.answer} said={onItsWay} />}
-          {given.sent.map(g => (
+          {listed.map(g => (
             <Sent
               key={g.id}
               state={g.state}
@@ -322,7 +345,8 @@ export function GiveTask({
               text={g.text}
               said={`${taskSays(g).word} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
               agents={g.agents}
-              more={g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
+              more={cleared[g.id] ? `Not cleared: ${cleared[g.id]}` : g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
+              onClear={(button, isKeys) => clear(g.id, button, isKeys)}
             />
           ))}
         </VStack>
