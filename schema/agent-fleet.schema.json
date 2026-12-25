@@ -6675,6 +6675,13 @@
               },
               "type": "array"
             },
+            "seen": {
+              "description": "The heads counted, oldest first.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "slow": {
               "anyOf": [
                 {
@@ -6713,6 +6720,15 @@
             "since": {
               "format": "date-time",
               "type": "string"
+            },
+            "told": {
+              "description": "The seconds last told to a lead.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
