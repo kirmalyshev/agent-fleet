@@ -1858,7 +1858,7 @@ mod tests {
                 homebrew: false,
                 ts: at(),
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             },
         );
         s

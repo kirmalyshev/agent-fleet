@@ -17,6 +17,8 @@ export type Mail = {
 export type Host = {
   /** Why no agent can start there, when its multiplexer is not reached. */
   mux_down?: string | null;
+  /** The agent programs it knows; absent from a host that does not say. */
+  programs?: {kind: string; source: 'built-in' | 'shipped' | 'local' | string}[];
   agents: number; ts: string; disk_total: number; disk_free: number;
   machine?: {cores: number; load1: number; load5: number; load15: number; memory_used: number; memory_total: number} | null;
   disk?: {breakdown?: {path: string; bytes: number}[]} | null;
@@ -150,6 +152,8 @@ export function hostRows({state}: Rest, stats: Stats | null, filter: string, now
       return {
         key: name, agents: host.agents, ts: host.ts,
         cannotStart: host.mux_down,
+        // Where a program comes from stands beside it, but for one built in.
+        programs: (host.programs ?? []).map(p => p.source === 'built-in' ? p.kind : `${p.kind} (${p.source})`).join(' · '),
         load: m ? `${m.load1.toFixed(1)} / ${m.load5.toFixed(1)} / ${m.load15.toFixed(1)} · ${m.cores}c` : '',
         isLoaded: !!m && m.cores > 0 && m.load5 > 2 * m.cores,
         memory: m ? `${gb(m.memory_used)} of ${gb(m.memory_total)} GB` : '',

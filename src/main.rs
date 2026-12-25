@@ -1121,6 +1121,7 @@ async fn main() -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
                 program::local(),
                 program::refused(),
