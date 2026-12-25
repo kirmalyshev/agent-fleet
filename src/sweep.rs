@@ -2247,7 +2247,7 @@ const CLEAN_TAIL: usize = 200;
 const CLEAN_TOUCHED: &str = "skipped: modified/untracked";
 
 /// A repository's own cleanup script, run when no `[sweep] clean` is committed (#1897).
-const REPO_CLEAN_SH: &str = ".agent-fleet/clean.sh";
+pub(crate) const REPO_CLEAN_SH: &str = ".agent-fleet/clean.sh";
 
 /// The `clean` argv committed on `dir`'s default branch (`origin/HEAD`) — never the working
 /// tree's, which an agent edits (#430). No committed file or no argv is `None`. `Err` is a

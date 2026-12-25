@@ -1,0 +1,299 @@
+//! The scripts a repository hands the fleet by their place (#1902): what `repo check` says of
+//! each, and the samples to start from. Whether one may run is `git::repo_script`'s to say, as
+//! it says it to the host; nothing here runs a script.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::fleet_config::FleetConfig;
+
+/// The brief of the agent that writes or improves the scripts.
+pub const BRIEF: &str = include_str!("samples/brief.md");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Script {
+    Ready,
+    Retire,
+    Clean,
+    Left,
+}
+
+impl Script {
+    pub const ALL: [Script; 4] = [Self::Ready, Self::Retire, Self::Clean, Self::Left];
+
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Ready => crate::spawn::REPO_READY,
+            Self::Retire => crate::retire::REPO_RETIRE,
+            Self::Clean => crate::sweep::REPO_CLEAN_SH,
+            // Nothing runs it yet (#1891).
+            Self::Left => ".agent-fleet/left.sh",
+        }
+    }
+
+    pub fn sample(self) -> &'static str {
+        match self {
+            Self::Ready => include_str!("samples/ready.sh"),
+            Self::Retire => include_str!("samples/retire.sh"),
+            Self::Clean => include_str!("samples/clean.sh"),
+            Self::Left => include_str!("samples/left.sh"),
+        }
+    }
+
+    fn without(self) -> &'static str {
+        match self {
+            Self::Ready => "a new worktree gets nothing prepared (dependencies, env files)",
+            Self::Retire => "only the folder goes; databases, containers and ports stay",
+            Self::Clean => "the repository's own leftovers are never cleaned",
+            Self::Left => "the fleet cannot say what stayed behind",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Found {
+    Works,
+    Unusable(String),
+    Sample,
+    Missing,
+    /// A key of `fleet.toml` is used instead.
+    Replaced(&'static str),
+}
+
+/// What the fleet would make of `script` in `checkout`. `cfg`: the fleet.toml that applies
+/// there, the checkout's or the machine's; None: there is none.
+pub async fn check(checkout: &Path, cfg: Option<&FleetConfig>, script: Script) -> Found {
+    let rel = script.path();
+    match script {
+        Script::Ready if cfg.is_some_and(|c| c.ready.is_some()) => {
+            return Found::Replaced("ready");
+        }
+        Script::Retire if cfg.and_then(FleetConfig::retire_script).is_some() => {
+            return Found::Replaced("retire");
+        }
+        Script::Clean => match crate::sweep::repo_clean(checkout).await {
+            Ok(Some(argv)) if argv != [rel] => return Found::Replaced("[sweep] clean"),
+            Err(why) => return Found::Unusable(why.to_string()),
+            Ok(_) => {}
+        },
+        _ => {}
+    }
+    match crate::git::repo_script(checkout, rel) {
+        Err(why) => Found::Unusable(why),
+        Ok(true) => match missing_program(&checkout.join(rel), std::env::var_os("PATH")) {
+            Some(p) => Found::Unusable(format!("it starts with {p}, which is not on this PATH")),
+            None => Found::Works,
+        },
+        Ok(false) if checkout.join(rel).exists() => Found::Sample,
+        Ok(false) => Found::Missing,
+    }
+}
+
+/// The program `script`'s first line names that is not there, where that line tells.
+fn missing_program(script: &Path, path: Option<std::ffi::OsString>) -> Option<String> {
+    let text = std::fs::read_to_string(script).ok()?;
+    let mut words = text.lines().next()?.strip_prefix("#!")?.split_whitespace();
+    let mut program = words.next()?;
+    if Path::new(program).file_name()? == "env" {
+        program = words.find(|w| !w.starts_with('-') && !w.contains('='))?;
+    }
+    let found = if program.contains('/') {
+        Path::new(program).exists()
+    } else {
+        std::env::split_paths(&path?).any(|d| d.join(program).is_file())
+    };
+    (!found).then(|| program.to_string())
+}
+
+/// One word for a repository, for `repo ls`.
+pub fn word(found: &[(Script, Found)]) -> &'static str {
+    let there = |s| {
+        found
+            .iter()
+            .any(|(k, f)| *k == s && matches!(f, Found::Works | Found::Replaced(_)))
+    };
+    if found.iter().any(|(_, f)| matches!(f, Found::Unusable(_))) {
+        "scripts: broken"
+    } else if !there(Script::Retire) && !there(Script::Clean) {
+        "scripts: no cleanup"
+    } else if Script::ALL.into_iter().all(there) {
+        "scripts: all"
+    } else {
+        "scripts: some"
+    }
+}
+
+pub async fn check_all(checkout: &Path, machine: Option<&Path>) -> Vec<(Script, Found)> {
+    // No fleet.toml anywhere is one thing; one that is there and cannot be read is another, and
+    // the host refuses where its keys would say what runs.
+    let there = checkout.join(".agent-fleet/fleet.toml").exists()
+        || machine.is_some_and(|m| m.join("fleet.toml").exists());
+    let cfg = there.then(|| crate::fleet_config::load_in(checkout, machine));
+    let mut found = Vec::new();
+    for s in Script::ALL {
+        let f = match &cfg {
+            Some(Err(why)) if matches!(s, Script::Ready | Script::Retire) => {
+                Found::Unusable(format!("fleet.toml cannot be read: {why:#}"))
+            }
+            Some(Ok((c, _))) => check(checkout, Some(c), s).await,
+            _ => check(checkout, None, s).await,
+        };
+        found.push((s, f));
+    }
+    found
+}
+
+/// The lines of `repo check` for one repository.
+pub fn report(found: &[(Script, Found)]) -> String {
+    let mut out = String::new();
+    for (s, f) in found {
+        let says = match f {
+            Found::Works => "works".to_string(),
+            Found::Unusable(why) => format!("not usable: {why}"),
+            Found::Sample => format!("still the sample, not used: {}", s.without()),
+            Found::Missing => format!("not there: {}", s.without()),
+            Found::Replaced(key) => format!("replaced by `{key}` in fleet.toml"),
+        };
+        out += &format!("  {:<24} {says}\n", s.path());
+    }
+    out
+}
+
+/// Puts the samples of the scripts that are not there into `checkout`, and names them. It
+/// overwrites, commits and pushes nothing.
+pub fn write(checkout: &Path) -> Result<Vec<&'static str>> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut written = Vec::new();
+    for s in Script::ALL {
+        let path = checkout.join(s.path());
+        if path.symlink_metadata().is_ok() {
+            continue;
+        }
+        let dir = path.parent().context("a script path has a folder")?;
+        std::fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&path)
+            .and_then(|mut f| f.write_all(s.sample().as_bytes()))
+            .with_context(|| format!("write {}", path.display()))?;
+        written.push(s.path());
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let all = [&["-c", "user.name=t", "-c", "user.email=t@t"][..], args].concat();
+        let out = crate::git::command(dir, &all).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// Everything committed and `origin/HEAD` on it.
+    fn commit(dir: &Path) {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "c", "--allow-empty"]);
+        git(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let head = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
+        git(dir, &["symbolic-ref", head[0], head[1]]);
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q", "-b", "main"]);
+        commit(d.path());
+        d
+    }
+
+    #[tokio::test]
+    async fn every_state_of_the_check_comes_from_the_checkout() {
+        let d = repo();
+        let at = |s| check(d.path(), None, s);
+        for s in Script::ALL {
+            assert_eq!(at(s).await, Found::Missing, "{s:?}");
+        }
+        assert_eq!(write(d.path()).unwrap().len(), 4);
+        for s in Script::ALL {
+            assert_eq!(at(s).await, Found::Sample, "written, not committed: {s:?}");
+        }
+        commit(d.path());
+        for s in Script::ALL {
+            assert_eq!(at(s).await, Found::Sample, "committed unedited: {s:?}");
+        }
+        let script = d.path().join(Script::Retire.path());
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        commit(d.path());
+        assert_eq!(at(Script::Retire).await, Found::Works);
+        std::fs::write(&script, "#!/usr/bin/env agent-fleet-no-such\n").unwrap();
+        let Found::Unusable(why) = at(Script::Retire).await else {
+            panic!("an edit is not usable")
+        };
+        assert!(why.contains("differs"), "{why}");
+        commit(d.path());
+        let Found::Unusable(why) = at(Script::Retire).await else {
+            panic!("a missing program is not usable")
+        };
+        assert!(why.contains("agent-fleet-no-such"), "{why}");
+        let toml = "brief = \"b.md\"\nretire = \"x.sh\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n";
+        let cfg = FleetConfig::parse(toml).unwrap();
+        let got = check(d.path(), Some(&cfg), Script::Retire).await;
+        assert_eq!(got, Found::Replaced("retire"));
+    }
+
+    #[tokio::test]
+    async fn a_fleet_toml_that_cannot_be_read_is_said() {
+        let d = repo();
+        let machine = tempfile::tempdir().unwrap();
+        std::fs::write(machine.path().join("fleet.toml"), "no toml [").unwrap();
+        let found = check_all(d.path(), Some(machine.path())).await;
+        let said = report(&found);
+        assert!(said.contains("fleet.toml cannot be read"), "{said}");
+        assert_eq!(word(&found), "scripts: broken");
+    }
+
+    #[test]
+    fn write_keeps_a_file_that_is_there() {
+        let d = tempfile::tempdir().unwrap();
+        let mine = d.path().join(Script::Clean.path());
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::write(&mine, "mine\n").unwrap();
+        let written = write(d.path()).unwrap();
+        assert_eq!(written.len(), 3, "{written:?}");
+        assert_eq!(std::fs::read_to_string(mine).unwrap(), "mine\n");
+    }
+
+    #[test]
+    fn every_sample_parses_and_unedited_deletes_nothing() {
+        let d = repo();
+        write(d.path()).unwrap();
+        let wt = d.path().join("wt");
+        git(
+            d.path(),
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "f"],
+        );
+        std::fs::write(wt.join("work"), "unsaved\n").unwrap();
+        for s in Script::ALL {
+            let script = d.path().join(s.path());
+            for args in [&["-n"][..], &[]] {
+                let st = std::process::Command::new("sh")
+                    .args(args)
+                    .arg(&script)
+                    .arg(&wt)
+                    .current_dir(d.path())
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "{s:?} {args:?}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(wt.join("work")).unwrap(),
+                "unsaved\n"
+            );
+        }
+    }
+}

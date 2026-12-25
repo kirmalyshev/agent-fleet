@@ -56,6 +56,7 @@ mod recommend;
 mod red_main;
 mod rejects;
 mod replay;
+mod repo_scripts;
 mod restart;
 mod retire;
 mod retire_state;
@@ -340,7 +341,7 @@ async fn main() -> Result<()> {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
-        cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
+        cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. } | RepoCmd::Sample { .. },
     } = &cli.cmd
     {
         return machine_config(&cli).await;
@@ -380,7 +381,7 @@ async fn main() -> Result<()> {
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {
-            cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
+            cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. } | RepoCmd::Sample { .. },
         } => unreachable!(),
         Cmd::Repo {
             cmd: RepoCmd::Rm { .. },
