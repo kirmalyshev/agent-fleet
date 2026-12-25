@@ -154,6 +154,55 @@ pub(crate) type Others = (
 pub(crate) type OpenHeads =
     Arc<dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>> + Send + Sync>;
 
+/// What this host has said about a hub on another build (#1834): releases update by hand, so
+/// the two can differ for days. One line each, not one for every event.
+#[derive(Default)]
+struct Versions {
+    hub_newer: std::sync::atomic::AtomicBool,
+    refused: AtomicU64,
+}
+
+impl Versions {
+    /// An event in this host's log that it cannot read, so only a newer build wrote it.
+    fn hub_is_newer(&self) {
+        if !self.hub_newer.swap(true, Ordering::Relaxed) {
+            let update = match crate::cmdline::homebrew() {
+                Some(_) => "brew upgrade agent-fleet",
+                None => "agent-fleet self-update",
+            };
+            eprintln!(
+                "agent-fleet host: the hub is newer than this build can read: upgrade this host \
+                 ({update}). Events it cannot read are skipped."
+            );
+        }
+    }
+
+    /// Whether the hub's 400 says it cannot read the event; then it is said here, not per event.
+    fn host_is_newer(&self, why: &str) -> bool {
+        if !unreadable(why) {
+            return false;
+        }
+        let n = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            eprintln!(
+                "agent-fleet host: this host is newer than the hub: upgrade the hub. It refuses \
+                 the events it cannot read ({why})"
+            );
+        } else if n.is_power_of_two() {
+            eprintln!("agent-fleet host: the hub has refused {n} events it cannot read");
+        }
+        true
+    }
+}
+
+/// The hub's words (`event::parse_strict`) for an event a newer build wrote.
+fn unreadable(why: &str) -> bool {
+    ["unknown variant", "unknown field", "unknown envelope field"]
+        .iter()
+        .any(|w| why.starts_with(w))
+        || why.contains("is not supported (this hub speaks")
+}
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -228,6 +277,7 @@ pub(crate) struct Host {
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
+    versions: Versions,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
     pub(crate) rejects: Mutex<crate::rejects::Rejects>,
@@ -611,6 +661,7 @@ impl Host {
             health_step: Mutex::new("waiting for its first tick"),
             stream: Mutex::new(None),
             folded: Default::default(),
+            versions: Default::default(),
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
@@ -780,6 +831,9 @@ impl Host {
             // ponytail: reads every verdict each call; the file only grows on a refusal.
             let refused = self.client.verdicts()?.len();
             for v in self.client.apply_verdicts(&replica)? {
+                if v.status == 400 && self.versions.host_is_newer(&v.why) {
+                    continue;
+                }
                 eprintln!(
                     "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
                     v.id, v.status, v.why
@@ -835,6 +889,9 @@ impl Host {
             }
         }
         if let Some(n) = next {
+            if n.state.unknown > 0 {
+                self.versions.hub_is_newer();
+            }
             *cur = Arc::new(n);
         }
         Ok(cur.clone())
@@ -928,7 +985,12 @@ impl Host {
                 };
                 self.failed(Counted::Write, ty, what);
                 let text = format!("{err:#}");
-                eprintln!("agent-fleet host: {ty} NOT written: {text}");
+                let newer = err
+                    .downcast_ref::<Refused>()
+                    .is_some_and(|r| self.versions.host_is_newer(&r.message));
+                if !newer {
+                    eprintln!("agent-fleet host: {ty} NOT written: {text}");
+                }
                 return if refused {
                     PublishOutcome::Refused(text)
                 } else {
@@ -1102,7 +1164,7 @@ impl Host {
                 succeeds: Some(true),
                 scanned_at: None,
                 heavy_running: None,
-                homebrew: None,
+                homebrew: crate::cmdline::homebrew().map(|_| true),
             }))))
             .await;
         if sent {
@@ -1228,7 +1290,7 @@ impl Host {
                     .heavy_root
                     .as_deref()
                     .and_then(crate::heavy::running_count),
-                homebrew: None,
+                homebrew: crate::cmdline::homebrew().map(|_| true),
             })));
             let accepted = matches!(
                 self.publish_outcome(health).await,
@@ -3283,6 +3345,34 @@ impl<T> Job<T> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn an_event_the_hub_cannot_read_is_told_apart_from_one_it_refuses() {
+        let good = serde_json::json!({
+            "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "v": 1, "ts": "2026-01-01T00:00:00Z",
+            "type": "host.health", "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+            "data": {"host": "h", "disk_free": 1, "disk_total": 2, "agents": 0},
+        });
+        assert!(crate::event::parse_strict(&good).is_ok());
+        let why = |at: &str, key: &str, value: serde_json::Value| {
+            let mut e = good.clone();
+            e.pointer_mut(at).unwrap()[key] = value;
+            match crate::event::parse_strict(&e) {
+                Err(crate::event::Reject::BadRequest(m)) => m,
+                other => panic!("{other:?}"),
+            }
+        };
+        for newer in [
+            why("/data", "a_later_field", 1.into()),
+            why("", "type", "a.later_type".into()),
+            why("", "a_later_key", 1.into()),
+            why("", "v", 2.into()),
+        ] {
+            assert!(super::unreadable(&newer), "{newer}");
+        }
+        let other = why("", "project", "".into());
+        assert!(!super::unreadable(&other), "{other}");
+    }
+
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;

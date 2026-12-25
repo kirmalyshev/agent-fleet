@@ -491,6 +491,47 @@ pub fn alive(pid: u32) -> bool {
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
+/// What Grok Build's sandbox leaves in its own folder for every run: an empty locked file and an
+/// empty locked folder, named by the host pid of the `bwrap` around that Grok. Those of ended
+/// processes go. Even a run that still had them mounted would keep its denials
+/// (`scripts/grok-live-proof.sh`).
+/// Only an empty one can: a file with bytes is kept, and a folder is removed with `rmdir`.
+pub fn remove_sandbox_leftovers(grok_home: &Path) {
+    let Ok(entries) = std::fs::read_dir(grok_home) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((kind, pid)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if pid.parse().map_or(true, alive) {
+            continue;
+        }
+        let path = e.path();
+        let gone = match kind {
+            "sandbox-blocked-dir" => std::fs::remove_dir(&path),
+            "sandbox-blocked"
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) =>
+            {
+                std::fs::remove_file(&path)
+            }
+            _ => continue,
+        };
+        if let Err(why) = gone {
+            eprintln!("agent-fleet host: {} kept: {why}", path.display());
+        }
+    }
+}
+
+/// `GROK_HOME` as an agent the fleet starts gets it.
+pub fn grok_home(home: &Path) -> std::path::PathBuf {
+    std::env::var_os("GROK_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".grok"), Into::into)
+}
+
 fn mtime(p: &Path) -> Option<DateTime<Utc>> {
     Some(std::fs::metadata(p).ok()?.modified().ok()?.into())
 }
@@ -3182,5 +3223,32 @@ pub(crate) mod tests {
         assert_eq!(bytes(8_400), "8.4 KB");
         assert_eq!(bytes(412_000_000), "412.0 MB");
         assert_eq!(bytes(3_650_000_000), "3.6 GB");
+    }
+
+    #[test]
+    fn only_the_empty_leftovers_of_ended_processes_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let ended = child.id();
+        child.wait().unwrap();
+        let live = std::process::id();
+        let path = |name: String| t.path().join(name);
+        for pid in [ended, live] {
+            std::fs::write(path(format!("sandbox-blocked.{pid}")), "").unwrap();
+            let dir = path(format!("sandbox-blocked-dir.{pid}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        let written = path(format!("sandbox-blocked.0{ended}"));
+        std::fs::write(&written, "x").unwrap();
+        let other = path(format!("config.{ended}"));
+        std::fs::write(&other, "").unwrap();
+        remove_sandbox_leftovers(t.path());
+        assert!(!path(format!("sandbox-blocked.{ended}")).exists());
+        assert!(!path(format!("sandbox-blocked-dir.{ended}")).exists());
+        assert!(path(format!("sandbox-blocked.{live}")).exists());
+        assert!(path(format!("sandbox-blocked-dir.{live}")).exists());
+        assert!(written.exists() && other.exists());
     }
 }

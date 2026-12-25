@@ -14,6 +14,7 @@ use crate::client::Client;
 use crate::cmdline::COMMIT;
 use crate::cmdline::tail;
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
+use crate::follow::Refusal;
 use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::state::State;
@@ -194,23 +195,6 @@ pub(crate) async fn can_follow(
             ))),
         },
         Err(e) => Err(cannot(format!("{e:#}"))),
-    }
-}
-
-/// Why a replaced binary is not followed. `Definite`: it is what it is (an older build, a log it
-/// cannot read); the hub stops asking until the file is replaced again. `Retry`: nothing was
-/// proved (a timeout, git unavailable); the hub asks again later.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Refusal {
-    Definite(String),
-    Retry(String),
-}
-
-impl Refusal {
-    pub(crate) fn why(&self) -> &str {
-        match self {
-            Refusal::Definite(w) | Refusal::Retry(w) => w,
-        }
     }
 }
 
@@ -966,6 +950,153 @@ impl Timer {
     }
 }
 
+/// Sends an answer that is not written yet; whether it is now.
+async fn send_again<I: Io>(io: &I, answer: Option<(&str, &UpdateResult)>, written: bool) -> bool {
+    match answer {
+        Some((id, result)) if !written => io.publish(id, result.clone()).await,
+        _ => written,
+    }
+}
+
+/// Before a restart into another binary: waits out a running merge gate, stops new work, and
+/// waits for the spawns and handoffs in flight. Each wait has its bound. Meanwhile `answer` is
+/// sent until written; whether it is.
+async fn let_work_end<I: Io>(
+    io: &I,
+    c: &Ctx<'_>,
+    for_commit: String,
+    answer: Option<(&str, &UpdateResult)>,
+    mut written: bool,
+) -> bool {
+    // A running gate is waited out while the host still serves, up to a bound in hours
+    // (#1285); only then does the drain start.
+    let bound = tokio::time::Instant::now() + c.gate_drain_max;
+    let (mut said, mut over) = (false, false);
+    let until = loop {
+        if !over && let Some(why) = io.gate_running().await {
+            if tokio::time::Instant::now() >= bound {
+                let text = format!(
+                    "{}: an update restarts this host although {why}: it waited {} min.",
+                    c.me,
+                    c.gate_drain_max.as_secs() / 60
+                );
+                eprintln!("agent-fleet host: {text}");
+                io.warn(text).await;
+                over = true;
+                continue;
+            }
+            if !said {
+                io.note(format!(
+                    "update: the restart waits because {why}, at most {} min",
+                    c.gate_drain_max.as_secs() / 60
+                ));
+                said = true;
+            }
+            written = send_again(io, answer, written).await;
+            tokio::time::sleep(c.poll).await;
+            continue;
+        }
+        let until = tokio::time::Instant::now() + c.drain_max;
+        if io.drain(for_commit.clone(), until, over) {
+            break until;
+        }
+        tokio::time::sleep(c.poll).await;
+    };
+    while io.busy() {
+        written = send_again(io, answer, written).await;
+        if tokio::time::Instant::now() >= until {
+            let text = format!(
+                "{}: an update restarts this host after {} min with work still running: {}. A spawn cut off by it is answered \"host restarted\" and must be re-requested.",
+                c.me,
+                c.drain_max.as_secs() / 60,
+                io.busy_work().join(", ")
+            );
+            eprintln!("agent-fleet host: {text}");
+            io.warn(text).await;
+            break;
+        }
+        tokio::time::sleep(c.poll).await;
+    }
+    written
+}
+
+/// A Homebrew install's way to a new binary (#1834): it builds and writes nothing. Each request
+/// is answered with the command to run, and once `brew upgrade` put a newer version at
+/// `stable`, the host goes on to it as the hub does.
+async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
+    let (me, io) = (host.cfg.host.clone(), HostIo(host.clone()));
+    let started = crate::cmdline::running_exe()
+        .ok()
+        .and_then(|e| crate::follow::file_id(&e));
+    let at = stable.clone();
+    let (found, upgraded) = tokio::sync::oneshot::channel();
+    let follow = crate::follow::follow_binary(
+        stable,
+        started,
+        Duration::from_secs(5),
+        Duration::from_secs(60),
+        move || {
+            let exe = at.clone();
+            async move {
+                let says = binary_says(&exe)
+                    .await
+                    .map_err(|e| Refusal::Retry(format!("{e:#}")))?;
+                crate::follow::version_follows(env!("CARGO_PKG_VERSION"), COMMIT, &says)
+            }
+        },
+        move || {
+            let _ = found.send(());
+        },
+    );
+    let refuse = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            refuse_updates(&io, &me, COMMIT, crate::cmdline::HOMEBREW_UPDATE).await;
+        }
+    };
+    tokio::select! {
+        () = follow => {}
+        () = refuse => {}
+    }
+    // Followed, or nothing to follow with: the sender is dropped only unsent.
+    if upgraded.await.is_err() {
+        return;
+    }
+    eprintln!("agent-fleet host: upgraded; restarting once spawns and handoffs in flight end");
+    let exe = crate::cmdline::this_exe();
+    let c = Ctx {
+        me: &me,
+        clone: Path::new(CLONE),
+        exe: &exe,
+        running: COMMIT,
+        poll: DRAIN_POLL,
+        drain_max: DRAIN_MAX,
+        gate_drain_max: GATE_DRAIN_MAX,
+        check_every: CHECK_EVERY,
+        published_only: PUBLISHED_ONLY,
+    };
+    let_work_end(&io, &c, "a Homebrew upgrade".into(), None, false).await;
+    restart(&host, exe)
+}
+
+/// Goes on to the binary at `exe` in the same process, so that a host no supervisor watches
+/// (one started in a pane) stays up. A sealed host took its token from a keyring once: only its
+/// supervisor's launcher can give it again, so it exits for that.
+fn restart(host: &Host, exe: Result<PathBuf>) {
+    use std::os::unix::process::CommandExt;
+    host.finish_draining();
+    if crate::hostseal::held().is_none() {
+        match exe {
+            Ok(exe) => {
+                let err = crate::follow::restart_command(&exe).exec();
+                eprintln!("agent-fleet host: cannot start {}: {err}", exe.display());
+            }
+            Err(e) => eprintln!("agent-fleet host: {e:#}"),
+        }
+    }
+    std::process::exit(RESTART_STATUS)
+}
+
 /// Executes each request this host has not answered and answers `update.result`. Once the binary
 /// was replaced it stops new spawns and handoffs, waits (at most `drain_max`) for those in
 /// flight, then exits with `RESTART_STATUS`. Every request moves through `HostUpdates`' one
@@ -1070,7 +1201,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         if !replaced && !satisfied {
             io.order(OrderEvent::Clear).await;
         }
-        let mut written = io.publish(&p.id, result.clone()).await;
+        let written = io.publish(&p.id, result.clone()).await;
         if !replaced {
             if written {
                 updates.apply(&p.id, StepEvent::Published);
@@ -1090,59 +1221,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
         }
         // A spawn cut off by the exit is answered "host restarted" and not run again.
         let for_commit = result.commit().unwrap_or_default().to_string();
-        // A running gate is waited out while the host still serves, up to a bound in hours
-        // (#1285); only then does the drain start.
-        let bound = tokio::time::Instant::now() + c.gate_drain_max;
-        let (mut said, mut over) = (false, false);
-        let until = loop {
-            if !over && let Some(why) = io.gate_running().await {
-                if tokio::time::Instant::now() >= bound {
-                    let text = format!(
-                        "{}: self-update restarts this host although {why}: it waited {} min.",
-                        c.me,
-                        c.gate_drain_max.as_secs() / 60
-                    );
-                    eprintln!("agent-fleet host: {text}");
-                    io.warn(text).await;
-                    over = true;
-                    continue;
-                }
-                if !said {
-                    io.note(format!(
-                        "update: the restart waits because {why}, at most {} min",
-                        c.gate_drain_max.as_secs() / 60
-                    ));
-                    said = true;
-                }
-                if !written {
-                    written = io.publish(&p.id, result.clone()).await;
-                }
-                tokio::time::sleep(c.poll).await;
-                continue;
-            }
-            let until = tokio::time::Instant::now() + c.drain_max;
-            if io.drain(for_commit.clone(), until, over) {
-                break until;
-            }
-            tokio::time::sleep(c.poll).await;
-        };
-        while io.busy() {
-            if !written {
-                written = io.publish(&p.id, result.clone()).await;
-            }
-            if tokio::time::Instant::now() >= until {
-                let text = format!(
-                    "{}: self-update restarts this host after {} min with work still running: {}. A spawn cut off by it is answered \"host restarted\" and must be re-requested.",
-                    c.me,
-                    c.drain_max.as_secs() / 60,
-                    io.busy_work().join(", ")
-                );
-                eprintln!("agent-fleet host: {text}");
-                io.warn(text).await;
-                break;
-            }
-            tokio::time::sleep(c.poll).await;
-        }
+        let written = let_work_end(io, c, for_commit, Some((&p.id, &result)), written).await;
         // The last try: a request older than `REQUEST_MAX_AGE` is not answered after the restart.
         if !written {
             io.publish(&p.id, result).await;
@@ -1305,14 +1384,15 @@ fn overload(m: &crate::event::MachineStats, per_core: f64) -> Option<String> {
     })
 }
 
-/// A scratch host's answer to each request: it neither pulls nor builds (#1559).
-async fn refuse_updates<I: Io>(io: &I, me: &str, running: Option<&str>) {
+/// A scratch host's answer to each request (#1559), and a Homebrew install's (#1834): neither
+/// pulls nor builds.
+async fn refuse_updates<I: Io>(io: &I, me: &str, running: Option<&str>, why: &str) {
     for p in io.pending().unwrap_or_default() {
         let result = UpdateResult {
             host: me.to_string(),
             outcome: UpdateOutcome::Failed {
                 running: running.map(String::from),
-                error: "a scratch host does not self-update".into(),
+                error: why.into(),
             },
         };
         io.publish(&p.id, result).await;
@@ -1320,11 +1400,15 @@ async fn refuse_updates<I: Io>(io: &I, me: &str, running: Option<&str>) {
 }
 
 pub async fn update_loop(host: Arc<Host>) {
+    // First: a scratch host of a Homebrew install builds nothing either, and follows upgrades.
+    if let Some(stable) = crate::cmdline::homebrew() {
+        return follow_upgrades(host, stable).await;
+    }
     if host.cfg.scratch.is_some() {
         let (me, io) = (host.cfg.host.clone(), HostIo(host));
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            refuse_updates(&io, &me, COMMIT).await;
+            refuse_updates(&io, &me, COMMIT, "a scratch host does not self-update").await;
         }
     }
     let exe = crate::cmdline::this_exe();
@@ -3024,7 +3108,7 @@ chmod +x "$root/bin/agent-fleet"
     async fn a_scratch_host_answers_an_update_request_without_updating() {
         let io = Fake::default();
         *io.requests.borrow_mut() = pendings(&["r1"]);
-        refuse_updates(&io, "h", Some("abc")).await;
+        refuse_updates(&io, "h", Some("abc"), "a scratch host does not self-update").await;
         assert_eq!(*io.log.borrow(), ["publish r1 ok=false"]);
         assert_eq!(io.results.borrow()[0].commit(), Some("abc"));
     }

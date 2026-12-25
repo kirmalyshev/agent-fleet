@@ -244,8 +244,12 @@ pub fn unit_text(
     for a in host_args {
         words.push(quote(a)?);
     }
+    // Homebrew's programs, this one among them, are under its own prefix.
+    let brew = exe
+        .strip_suffix("/opt/agent-fleet/bin/agent-fleet")
+        .map_or_else(String::new, |prefix| format!("{prefix}/bin:"));
     let path = quote(&format!(
-        "PATH={home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+        "PATH={brew}{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
     ))?;
     Ok(format!(
         "[Unit]\nDescription=agent-fleet host (sealed token)\nAfter=network-online.target\n\n\
@@ -327,7 +331,7 @@ pub fn install(user: &str, token_file: &Path, hub: &str, host_args: &[String]) -
     }
     let (uid, _, home) = lookup(user)?;
     let token = read_source(token_file, uid)?;
-    let exe = std::env::current_exe()?;
+    let exe = crate::cmdline::this_exe()?;
     let launcher = Path::new(LAUNCHER);
     let unit = unit_text(
         LAUNCHER,
@@ -415,6 +419,13 @@ mod tests {
         if me != 0 {
             assert_eq!(writable_ancestor(&b, 0, &top).unwrap(), Some(b.clone()));
         }
+    }
+
+    #[test]
+    fn a_homebrew_units_path_holds_its_prefix() {
+        let exe = "/b/opt/agent-fleet/bin/agent-fleet";
+        let u = unit_text(LAUNCHER, exe, "me", "/h", "http://127.0.0.1:7777", &[]).unwrap();
+        assert!(u.contains("PATH=/b/bin:/h/.cargo/bin:"), "{u}");
     }
 
     #[test]

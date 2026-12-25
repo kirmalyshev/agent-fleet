@@ -36,6 +36,13 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             for stale in crate::shipped::stale(&dir) {
                 println!("{}", stale.line(instance));
             }
+            if let Some(block) = setup::missing_grok_block(&dir, &found) {
+                println!(
+                    "\nGrok Build is here and fleet.toml has no profile for it. Add this block to \
+                     {}:\n\n{block}\n",
+                    dir.join("fleet.toml").display()
+                );
+            }
             if found.is_empty() {
                 println!(
                     "no agent program ({}) on PATH: every profile is in; keep the ones you use",
@@ -1113,7 +1120,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         .with_context(|| format!("open {}", log_path.display()))?;
     // Its own process group: the old session's exit must not take the swap with it.
     use std::os::unix::process::CommandExt;
-    let child = std::process::Command::new(std::env::current_exe()?)
+    let child = std::process::Command::new(crate::cmdline::this_exe()?)
         .args(["--instance", &ctx.cli.instance, "coordinator", "rotate"])
         .args(["--finish", &pane])
         .stdin(std::process::Stdio::null())
