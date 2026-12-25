@@ -11,7 +11,7 @@ export const HUB = ['panes.tmux.browser.test.ts'];
 /** Needs WebKit, which only its own job installs. */
 export const WEBKIT = ['startNew.webkit.browser.test.ts'];
 /** What Safari must do too: these run in Chromium with the others, and once more in WebKit's job. */
-export const WEBKIT_TOO = ['command.browser.test.ts', 'options.browser.test.ts', 'phoneInbox.browser.test.ts'];
+export const WEBKIT_TOO = ['command.browser.test.ts', 'goals.browser.test.ts', 'goalsPresses.browser.test.ts', 'options.browser.test.ts', 'phoneInbox.browser.test.ts'];
 /**
  * The second and third machines', balanced by time. The first takes every file named in no list,
  * so a new one runs.

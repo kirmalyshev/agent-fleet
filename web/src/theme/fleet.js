@@ -767,6 +767,11 @@ export const fleetTheme = {
                 "minHeight": "44px"
               }
             },
+            "dropdown-menu-item": {
+              "base": {
+                "minHeight": "44px"
+              }
+            },
             "checkbox-label": {
               "base": {
                 "display": "flex",
@@ -803,6 +808,11 @@ export const fleetTheme = {
               }
             },
             "text-area-control": {
+              "base": {
+                "minHeight": "44px"
+              }
+            },
+            "dropdown-menu-item": {
               "base": {
                 "minHeight": "44px"
               }

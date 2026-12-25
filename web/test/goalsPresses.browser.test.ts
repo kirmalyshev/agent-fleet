@@ -1,0 +1,215 @@
+// What a person does on the Goals tab (#2166): the press the hub
+// gets, and what a failed, repeated or double one does.
+import assert from 'node:assert/strict';
+import {beforeEach, test} from 'node:test';
+import type {Page, Route} from 'playwright';
+import type {Board} from '../src/board.ts';
+import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, proposedPage, WORDS, withGoals} from './goalsFixture.ts';
+import {fakeHub, overflow} from './harness.ts';
+
+let board: Board = withGoals();
+let page = goalPage();
+const {open} = fakeHub((path, query) => {
+  if (path === '/board') return board;
+  if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? proposedPage() : page;
+});
+beforeEach(() => {
+  board = withGoals();
+  page = goalPage();
+});
+
+const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
+const COMPUTER = {viewport: {width: 1440, height: 900}};
+const at = (hash: string, options: typeof COMPUTER, run: (tab: Page, sent: Record<string, unknown>[], answer: (status: number, body: unknown) => void) => Promise<void>, expected?: RegExp) =>
+  open('#tab=goals&token=good', options, async tab => {
+    const sent: Record<string, unknown>[] = [];
+    let reply = {status: 200, json: {now: new Date().toISOString()} as unknown};
+    await tab.route('**/board/goals', (route: Route) => {
+      sent.push(route.request().postDataJSON() as Record<string, unknown>);
+      return route.fulfill(reply);
+    });
+    await tab.getByText('12 goals').waitFor();
+    await tab.evaluate(to => void (location.hash = to), hash);
+    await run(tab, sent, (status, json) => void (reply = {status, json}));
+  }, expected);
+const goal = `goals/${CHECKOUT}`;
+const fits = async (tab: Page) => assert.deepEqual(await overflow(tab), []);
+const without = ({press, ...rest}: Record<string, unknown>) => (assert.ok(press), rest);
+const until = async (tab: Page, is: () => boolean) => {
+  for (let i = 0; !is() && i < 100; i++) await tab.waitForTimeout(50);
+  assert.ok(is());
+};
+
+for (const options of [PHONE, COMPUTER]) {
+  const {width} = options.viewport;
+  test(`reword at ${width} px: a press that fails says so, and the retry is the same press`, () =>
+    at(goal, options, async (tab, sent, answer) => {
+      await tab.getByRole('button', {name: 'Change', exact: true}).click();
+      await tab.getByRole('menuitem', {name: 'Reword'}).click();
+      await tab.getByLabel('Why (you can leave it empty)').fill('Faster');
+      answer(500, {error: 'the log is locked'});
+      await tab.getByRole('button', {name: 'Save'}).click();
+      await tab.getByText('Not saved: the log is locked').waitFor();
+      await fits(tab);
+      answer(200, {now: new Date().toISOString()});
+      await tab.getByRole('button', {name: 'Save'}).click();
+      await tab.getByRole('dialog').waitFor({state: 'detached'});
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0].press, sent[1].press);
+      assert.deepEqual(without(sent[1]), {do: 'reword', goal: CHECKOUT, on: 3, text: WORDS, known: page.words.known, why: 'Faster'});
+    }, /500/));
+
+}
+
+test('a double press on yes sends one', () => {
+  page = {...page, change: change()};
+  return at(goal, COMPUTER, async (tab, sent) => {
+    await tab.getByRole('button', {name: 'Yes, change the goal'}).dblclick();
+    await tab.waitForTimeout(300);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(without(sent[0]), {do: 'change-yes', goal: CHECKOUT, proposal: 'pp1'});
+  });
+});
+
+test('no to a change, and not yet to a close, go with the words', () => {
+  page = {...page, change: change(), closing: closing()};
+  return at(goal, PHONE, async (tab, sent) => {
+    await tab.getByRole('button', {name: 'No, keep it…'}).click();
+    await tab.getByLabel('Why not?').fill('Both stores.');
+    await tab.getByRole('button', {name: 'Send to the lead'}).click();
+    await until(tab, () => sent.length === 1);
+    await tab.getByRole('button', {name: 'Not yet…'}).click();
+    await tab.getByLabel('What is missing?').fill('The fifth country.');
+    await tab.getByRole('button', {name: 'Send to the lead'}).last().click();
+    await until(tab, () => sent.length === 2);
+    assert.deepEqual(sent.map(without), [
+      {do: 'change-no', goal: CHECKOUT, proposal: 'pp1', words: 'Both stores.'},
+      {do: 'not-yet', goal: CHECKOUT, proposal: 'pc1', words: 'The fifth country.'},
+    ]);
+    await fits(tab);
+  });
+});
+
+test('yes to a close names the proposal', () => {
+  page = {...page, closing: closing()};
+  return at(goal, COMPUTER, async (tab, sent) => {
+    await tab.getByText('The size guide opens without a new page').waitFor();
+    await tab.getByRole('button', {name: 'Yes, close the goal'}).click();
+    await until(tab, () => sent.length === 1);
+    assert.deepEqual(without(sent[0]), {do: 'close', goal: CHECKOUT, outcome: 'reached', proposal: 'pc1'});
+  });
+});
+
+test('give up asks first, and says what stays', () =>
+  at(goal, COMPUTER, async (tab, sent) => {
+    await tab.getByRole('button', {name: 'Change', exact: true}).click();
+    await tab.getByRole('menuitem', {name: 'Give it up'}).click();
+    await tab.getByText('5 open tasks stay open and become work with no goal.', {exact: false}).waitFor();
+    assert.equal(sent.length, 0);
+    await tab.getByRole('button', {name: 'Give it up'}).last().click();
+    await until(tab, () => sent.length === 1);
+    assert.deepEqual(without(sent[0]), {do: 'close', goal: CHECKOUT, outcome: 'dropped'});
+  }));
+
+test('a fleet with no goal yet says what to do', () => {
+  board = {...board, goals: {...withGoals().goals!, rows: [], byLead: [], projects: []}};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('heading', {name: 'No goals yet'}).waitFor();
+    await fits(tab);
+  });
+});
+
+test('a goal’s page on a phone has Change and no Start new; its lists keep it', () =>
+  at(goal, PHONE, async tab => {
+    await tab.getByRole('button', {name: 'Change', exact: true}).waitFor();
+    assert.equal(await tab.getByRole('button', {name: 'Start new'}).count(), 0);
+    await tab.getByRole('link', {name: 'Back to Goals'}).click();
+    await tab.getByRole('button', {name: 'Start new'}).waitFor();
+  }));
+
+test('a question leads to its card in the Inbox, and an ended goal has no Change', () => {
+  page = {...page, phase: 'reached'};
+  return at(goal, COMPUTER, async tab => {
+    await tab.getByRole('link', {name: 'Answer', exact: true}).waitFor();
+    assert.equal(await tab.getByRole('link', {name: 'Answer', exact: true}).getAttribute('href'), '#inbox/q1');
+    assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), 0);
+  });
+});
+
+const proposed = `goals/${GIFT_ID}`;
+/** The board as a hub sends it while it holds "Not a goal". */
+const holding = (on: boolean) => {
+  const next = withGoals();
+  if (on) next.goals!.rows.find(r => r.id === GIFT_ID)!.notAGoal = {held: 'h1', until: new Date(Date.now() + 8000).toISOString()};
+  return next;
+};
+
+for (const options of [PHONE, COMPUTER]) {
+  const {width} = options.viewport;
+  test(`a proposed goal at ${width} px: accepted, or not a goal with an Undo and no question`, () =>
+    at(proposed, options, async (tab, sent, answer) => {
+      await tab.getByText('by the coordinator,', {exact: false}).waitFor();
+      assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), 0);
+      await fits(tab);
+      answer(200, {now: new Date().toISOString(), held: 'h1', until: new Date(Date.now() + 8000).toISOString()});
+      board = holding(true);
+      await tab.getByRole('button', {name: 'Not a goal'}).click();
+      await tab.getByRole('button', {name: 'Undo'}).waitFor();
+      assert.equal(await tab.getByRole('dialog').count(), 0);
+      assert.deepEqual(without(sent[0]), {do: 'close', goal: GIFT_ID, outcome: 'dropped', hold: true});
+      // The list folds the same row, with the same Undo, and asks nothing about it.
+      await tab.evaluate(() => void (location.hash = 'goals'));
+      await tab.getByText('Not a goal. Its tasks stay', {exact: false}).waitFor();
+      await tab.getByText(GIFT).waitFor();
+      await fits(tab);
+      answer(200, {now: new Date().toISOString()});
+      board = holding(false);
+      await tab.getByRole('button', {name: 'Undo'}).click();
+      await tab.getByRole('button', {name: 'Undo'}).waitFor({state: 'detached'});
+      assert.deepEqual(without(sent[1]), {do: 'take-back', goal: GIFT_ID, held: 'h1'});
+      await tab.evaluate(to => void (location.hash = to), proposed);
+      await tab.getByRole('button', {name: 'Accept', exact: true}).click();
+      await until(tab, () => sent.length === 3);
+      assert.deepEqual(without(sent[2]), {do: 'accept', goal: GIFT_ID, version: 1});
+    }));
+}
+
+test('“Not a goal” that fails says so, and the next try is the same press', () =>
+  at(proposed, PHONE, async (tab, sent, answer) => {
+    answer(500, {error: 'the log is locked'});
+    await tab.getByRole('button', {name: 'Not a goal'}).click();
+    await tab.getByText('Not saved: the log is locked').waitFor();
+    await tab.getByRole('button', {name: 'Try again'}).click();
+    await until(tab, () => sent.length === 2);
+    assert.equal(sent[0].press, sent[1].press);
+  }, /500/));
+
+test('a phone’s menu rows are a finger high, and a failed window keeps Save in the screen', () =>
+  at(goal, {...PHONE, viewport: {width: 390, height: 560}}, async (tab, _sent, answer) => {
+    await tab.getByRole('button', {name: 'Change', exact: true}).click();
+    await tab.getByRole('menuitem', {name: 'Reword'}).waitFor();
+    // The menu grows out of its button: measured once it has its size.
+    await tab.waitForTimeout(600);
+    for (const row of await tab.getByRole('menuitem').all()) assert.ok((await row.boundingBox())!.height >= 44, String((await row.boundingBox())!.height));
+    await tab.getByRole('menuitem', {name: 'Reword'}).click();
+    answer(500, {error: 'the log is locked'});
+    const save = tab.getByRole('button', {name: 'Save'});
+    await save.click();
+    await tab.getByText('Not saved: the log is locked').waitFor();
+    const [button, box] = [(await save.boundingBox())!, (await tab.getByRole('dialog').boundingBox())!];
+    assert.ok(box.y >= 0 && box.y + box.height <= 560, 'the window is in the screen');
+    assert.ok(box.y + box.height - (button.y + button.height) >= 8, `there is room under Save ${JSON.stringify([box, button])}`);
+    await tab.screenshot({path: process.env.SHOT ?? '/dev/null', type: 'png'});
+  }, /500/));
+
+test('rewording a proposed goal accepts it with the same press', () =>
+  at(`goals/${GIFT_ID}`, PHONE, async (tab, sent) => {
+    await tab.getByRole('button', {name: 'Reword'}).click();
+    await tab.getByText('This makes version 2 and accepts the goal.', {exact: false}).waitFor();
+    await tab.getByRole('button', {name: 'Save and accept'}).click();
+    await tab.getByRole('dialog').waitFor({state: 'detached'});
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].accept, true);
+    assert.equal(sent[0].do, 'reword');
+  }));
+

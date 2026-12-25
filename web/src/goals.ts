@@ -1,0 +1,252 @@
+// Goals (#2130): what the hub sends the page, and what the page sends back. No DOM here.
+// Counts, waits, marks and "not looked at" mean what `src/state/goals/marks.rs` means by them.
+// An optional field or block that is absent draws as nothing: the hub fills them one by one.
+// What `src/state/goals*` does not keep needs no new event: its source is said at the field.
+// The hub counts and decides: states of tasks, waits, "does not move", "gone", order, who may
+// change the words, which decision holds. The page draws it and works none of it out again.
+// Times are RFC 3339 on the hub's clock.
+
+// ---- With the board: `board.goals`. A hub that sends none has no Goals tab. ----
+
+export type GoalsBoard = {
+  /** Open, proposed and closing goals, in the order of "By project": in a project first all that
+   *  waits for the person, then the proposed, then the rest. */
+  rows: GoalRow[];
+  /** In the order of the page's sections. */
+  projects: GoalProject[];
+  /** "By lead", in order: goals with nobody (no `lead`, or a gone one), then the leads. Every
+   *  id of `rows` stands in exactly one group: that view draws the groups and nothing else. */
+  byLead: {lead?: Lead; goals: string[]; noGoalSince?: string}[];
+  /** Who a goal can be given to: the leads that are up, as agent ids. */
+  leads: string[];
+  /** The line under the title. */
+  /** `goals` are the accepted ones; `proposed` are beside them, "12 goals and 2 proposed", and in
+   *  neither `waits` nor `nobody`. */
+  counts: {goals: number; proposed?: number; waits: number; still: number; nobody: number};
+  /** The Inbox's red number: every question, and what else waits for the person on goals. */
+  inbox: number;
+  /** "Goals that wait for you". Questions are not here: they are the Inbox's cards. */
+  waiting: InboxWait[];
+  /** "New goals, written by a lead". */
+  fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string}[];
+  /** "Written down as said by you", until cleared or struck out. */
+  noted: {id: string; words: string; project: string; goal?: GoalName; by: string; said: 'chat' | 'start'; at: string}[];
+};
+
+export type GoalName = {id: string; text: string};
+/** `goneSince`: from the agent's presence. */
+export type Lead = {agent: string; goneSince?: string};
+/** The state mark beside a goal. */
+export type GoalMark = 'asking' | 'working' | 'stuck' | 'idle' | 'none';
+
+export type GoalRow = {
+  /** `goal:<slug>` */
+  id: string;
+  project: string;
+  text: string;
+  mark: GoalMark;
+  /** Absent: nobody yet. */
+  lead?: Lead;
+  /** "works to version 2, version 3 is current": the confirmed and the current. A lead that
+   *  changed its own words is confirmed at the new one, so it has none. */
+  behind?: {works: number; current: number};
+  /** "4 tasks not looked at since version 2". The line shows only where `behind` is not. */
+  notLooked?: {tasks: number; since: number};
+  /** `ask`: the cell says "Accept it?", "Close it?" or "Change it?" in place of the number.
+   *  `accept` is a proposed goal and only that: it draws with a mark and a tag of its own, and
+   *  it is in neither `counts.waits` nor `inbox`, as nothing stands still. */
+  waits?: {n: number; ask?: 'accept' | 'close' | 'change'};
+  /** "Not a goal" was pressed and the hub still holds it: nothing is written, Undo works. */
+  notAGoal?: {held: string; until: string};
+  tasks: {done: number; all: number; blocked: number};
+  moved: string;
+  /** Days without a move, only for a goal that does not move: counted from `Goal.moved`. */
+  stillDays?: number;
+};
+
+export type GoalProject = {
+  name: string;
+  decisions: {open: number; made: number};
+  noGoal: {open: number; working: number};
+  reached: number;
+};
+
+export type InboxWait = {goal: GoalName} & (
+  | {kind: 'close' | 'change'; by: string}
+  /** A wait on the operator (`goal.wait_added`), with or without a pull request. */
+  | {kind: 'wait'; what: string; pr?: Pull; since: string}
+);
+
+export type Pull = {number: number; url: string; /** "checks pass, ready to merge once you choose" */ says?: string};
+
+// ---- Asked when a page is opened, and again every few seconds while it is shown. ----
+
+/** GET. Every `id` and `project` goes as a query value. */
+export const GOAL_PATHS = {
+  goal: (id: string) => `/board/goals/goal?id=${encodeURIComponent(id)}`,
+  history: (id: string) => `/board/goals/history?id=${encodeURIComponent(id)}`,
+  decisions: (project: string) => `/board/goals/decisions?project=${encodeURIComponent(project)}`,
+  /** "23 more questions were answered by leads": asked only on "Show them". */
+  byLeads: (project: string) => `/board/goals/decisions?project=${encodeURIComponent(project)}&who=leads`,
+  noGoal: (project: string) => `/board/goals/none?project=${encodeURIComponent(project)}`,
+  reached: (project: string) => `/board/goals/reached?project=${encodeURIComponent(project)}`,
+} as const;
+
+/** A run of words; `gone` is crossed out, `new` is bold and underlined. The page puts a space
+ *  between two runs, so a run has none at its ends. */
+export type Run = {text: string; mark?: 'gone' | 'new'};
+/** A field before and after; absent where it says "not changed". */
+export type Compare = {text?: {was: Run[]; now: Run[]}; known?: {was: Run[]; now: Run[]}};
+export type Words = {version: number; text: string; known?: string};
+
+export type GoalPage = {
+  id: string;
+  project: string;
+  phase: 'proposed' | 'open' | 'closing' | 'reached' | 'dropped';
+  /** Every `by` of this file is `you` or an agent id. */
+  /** `accepted`: from the log. */
+  words: Words & {by: string; at: string; /** "you said yes" */ accepted?: boolean; /** "not accepted by you yet", with Accept. */ canAccept?: boolean};
+  /** Whether "History" shows. From the log, as the history is. */
+  versions: number;
+  waits: number;
+  /** Open questions, by the id of their Inbox card, and what each holds up. */
+  asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull}}[];
+  /** `left` is the goal's open tasks as the hub counts them; `why`, the text the lead wrote in
+   *  the proposal's `left`. */
+  closing?: {proposal: string; by: string; version: number; at: string; reached: string[]; left: {title: string; url?: string; ref?: string}[]; why?: string};
+  change?: {proposal: string; by: string; at: string; why: string; on: number; diff: Compare};
+  /** The waits on the operator: "Look at PR #221". `agentGone`: from the pull request's implementer. */
+  forYou: {id: string; what: string; pr?: Pull; since: string; agentGone?: boolean}[];
+  lead?: Lead;
+  /** The yellow lines of the lead's card; absent when there is nothing to say. No `works`: the
+   *  lead has confirmed none. `toldAt` is the time of the tell to it, from the log; absent when
+   *  none is found. */
+  behind?: {works?: number; newIn?: {was: string; now: string}[]; toldAt?: string; notLooked: number};
+  said?: {text: string; at: string};
+  counts: {done: number; all: number; working: number; blocked: number; todo: number; moved: string; stillDays?: number};
+  /** `followed` is false when the goal has no lead or a gone one. */
+  others: {id: string; what: string; on: string; since: string; followed?: boolean}[];
+  /** Grouped and ordered by the hub. */
+  tasks: GoalTask[];
+  /** The newest three, and how many there are. From the log, as every `Decision`. */
+  decisions: Decision[];
+  decisionsAll: number;
+};
+
+export type GoalTask = {
+  id: string;
+  kind: 'blocked' | 'working' | 'todo' | 'done';
+  title: string;
+  since: string;
+  url?: string;
+  ref?: string;
+  pr?: Pull;
+  why?: string;
+  notLooked?: boolean;
+  /** `does`: "writes the code". The mark and time are the agent's, from the board. */
+  agents?: {agent: string; does: string}[];
+};
+
+/** From the log. */
+export type History = {
+  text: string;
+  /** Newest first; the first is current. */
+  versions: (Words & {
+    how: 'written' | 'changed';
+    by: string;
+    at: string;
+    /** "you said yes" */
+    accepted?: boolean;
+    why?: string;
+    done: number;
+    /** Against the version before; absent for the first. */
+    diff?: Compare;
+    /** "Take this one again": current to this one. Absent on the current and where the words are the same. */
+    again?: Compare;
+  })[];
+};
+
+export type Decision = {
+  id: string;
+  /** Absent: "No question was asked". */
+  question?: string;
+  words: string;
+  /** Written down by an agent; absent: the person's press on a card. */
+  noted?: {by: string; said: 'chat' | 'start'};
+  at: string;
+  /** Only when it is not the goal's current version. */
+  version?: number;
+  changes?: {at: string; question?: string; words: string};
+  /** The words this note corrected, one press away. */
+  was?: string;
+  struck?: {id: string; at: string};
+  canStrike?: boolean;
+  canUndo?: boolean;
+};
+
+export type Decisions = {
+  project: string;
+  /** "written down from 24 Dec 2026"; absent: no chat decision yet. */
+  chatSince?: string;
+  counts: {open: number; made: number; struck: number};
+  /** Inbox cards, and goals that ask to be closed or changed. */
+  open: ({ask: string} | {goal: GoalName; kind: 'close' | 'change'})[];
+  /** By goal; no `goal`: for the whole project. */
+  groups: {goal?: GoalName & {reached?: boolean}; decisions: Decision[]}[];
+  comments: (Decision & {markedBy: string})[];
+  byLeads: number;
+};
+
+export type NoGoal = {
+  tasks: GoalTask[];
+  /** The goals a task can be put under, by project. */
+  goals: (GoalName & {project: string})[];
+};
+
+/** GET `reached`: the rows that fold under "2 goals reached". */
+export type Reached = {goals: (GoalName & {outcome: 'reached' | 'dropped'; at: string; lead?: string})[]};
+
+/** What became of a text sent with Start new: one more field of `board.given.sent`. */
+export type GivenGoal = GoalName & {project: string; isNew: boolean; version: number; known?: string};
+
+// ---- A press: POST /board/goals, one body, taken once by its `press`. ----
+// reword: a missing `known` stays as it is, an empty one takes it away. Each field is counted
+// against `MAX_CHARS`.
+
+/** `over_goal_limit` of `src/event.rs`, in characters; its `reached` is 10 lines of 200. */
+export const MAX_CHARS = {text: 500, known: 500, why: 500, what: 500, left: 500, words: 500, said: 300, name: 100} as const;
+
+/** 200. `said` 'coordinator': "The coordinator was asked", after a give without a lead. */
+/** `held` and `until` answer a press with `hold`: the hub writes it at `until`, unless it is
+ *  taken back first. */
+export type GoalDone = {now: string; duplicate?: boolean; said?: 'coordinator'; held?: string; until?: string};
+
+export type GoalPress = {press: string} & (
+  | {do: 'accept'; goal: string; version: number}
+  /** `accept`: on a proposed goal, the new words and the yes in one press. */
+  | {do: 'reword'; goal: string; on: number; text: string; known?: string; why?: string; accept?: true}
+  | {do: 'again'; goal: string; on: number; version: number}
+  | {do: 'change-yes'; goal: string; proposal: string}
+  | {do: 'change-no'; goal: string; proposal: string; words?: string}
+  /** No `lead`: the coordinator chooses. */
+  | {do: 'give'; goal: string; lead?: string}
+  | {do: 'move'; goal: string; project: string}
+  /** `hold` with `dropped`: "Not a goal", on a proposed one. The hub keeps it for Undo, as an
+   *  answer (#1269), and the goal stays proposed until then. */
+  | {do: 'close'; goal: string; outcome: 'reached' | 'dropped'; proposal?: string; hold?: boolean}
+  /** Undo of a held press. 409: written already. */
+  | {do: 'take-back'; goal: string; held: string}
+  | {do: 'not-yet'; goal: string; proposal: string; words: string}
+  | {do: 'reopen'; goal: string}
+  | {do: 'strike'; note: string}
+  | {do: 'undo'; strike: string}
+  | {do: 'clear'; note: string}
+  | {do: 'is-decision'; answer: string}
+  /** "Put under a goal"; no `goal`: take it off. */
+  | {do: 'task'; task: string; goal?: string}
+  /** "Move" under a sent text. */
+  | {do: 'given'; given: string; to: {goal: string} | {new: string} | 'none'}
+);
+
+/** 409: `error` says why (a moved "New goal" with tasks or changed words names what is under it); `newest` are the words as they are now, where the press stood on older ones. */
+export type GoalRefusal = {error: string; now: string; newest?: Words};

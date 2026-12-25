@@ -15,8 +15,8 @@ use serde_json::json;
 use super::Peer;
 use super::store::{Moment, Offered, Phones};
 use crate::hub::{
-    MAX_IMAGE_BYTES, Scope, Shared, board_page, board_term, error, files, get_board, get_image,
-    operator_only, panes, post_answer, post_image, post_task, post_undo, reject,
+    MAX_IMAGE_BYTES, Scope, Shared, board_late, board_page, board_term, error, files, get_board,
+    get_image, operator_only, panes, post_answer, post_image, post_task, post_undo, reject,
 };
 
 /// The routes a paired phone has: the board's, and no other. The hub gives them the operator's
@@ -25,6 +25,7 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
     Router::new()
         .route("/", get(board_page))
         .route("/board/term.js", get(board_term))
+        .route("/board/late.js", get(board_late))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))

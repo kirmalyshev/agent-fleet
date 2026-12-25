@@ -250,7 +250,7 @@ jobs:
     - name: The committed page is fresh
       if: matrix.shard == 3
       timeout-minutes: 1
-      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md
+      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-next.licenses.md
     - uses: ./.github/actions/playwright-cache
       timeout-minutes: 3
       continue-on-error: true

@@ -1023,6 +1023,10 @@
     min-height: 44px;
   }
 
+    .astryx-dropdown-menu-item {
+    min-height: 44px;
+  }
+
     .astryx-checkbox-label {
     display: flex;
     align-items: center;
@@ -1053,6 +1057,10 @@
   }
 
     .astryx-text-area-control {
+    min-height: 44px;
+  }
+
+    .astryx-dropdown-menu-item {
     min-height: 44px;
   }
 

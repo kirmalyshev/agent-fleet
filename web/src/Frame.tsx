@@ -30,9 +30,12 @@ import {
   Ship,
   SquareTerminal,
   Sun,
+  Target,
   type LucideIcon,
 } from 'lucide-react';
 import {TABS, type Address, type Tab} from './address.ts';
+import {Loading} from './Late.tsx';
+import {useLate, type State as LateState} from './loadLate.ts';
 import {Alerts} from './Alerts.tsx';
 import {BoardKeys} from './BoardKeys.tsx';
 import {Hinted} from './KeyHint.tsx';
@@ -65,6 +68,7 @@ import {VersionInMenu, VersionLine, VersionSaid, useNewVersion, useOnceCalm, typ
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
+  goals: {label: 'Goals', icon: Target},
   panes: {label: 'Panes', icon: SquareTerminal},
   kanban: {label: 'Kanban', icon: KanbanSquare},
   tree: {label: 'Tree', icon: ListTree},
@@ -80,8 +84,8 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   more: {label: 'More', icon: Ellipsis},
 };
 
-/** Each tab but Inbox, Panes, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
+/** Each tab but Inbox, Goals, Panes, Kanban and More, which take other props, with the width of its column. */
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
   tree: {View: TreeTab},
   agents: {View: Agents},
   worktrees: {View: WorktreesTab},
@@ -149,6 +153,7 @@ function View({
   filter,
   all,
   live: {data, skew, askedAt, error},
+  part: {late, error: lateError},
 }: {
   tab: Exclude<Tab, 'more'>;
   token: string;
@@ -156,6 +161,7 @@ function View({
   filter: string;
   all: TabProps['all'];
   live: Live;
+  part: LateState;
 }) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
   if (!data) {
@@ -168,14 +174,19 @@ function View({
     );
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
+  // Not in the page itself (#2166).
+  if (tab === 'goals') {
+    if (!late) return <Loading what="Goals" error={lateError} />;
+    return <late.GoalsTab title="Goals" token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} askedAt={askedAt} />;
+  }
   if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
   if (tab === 'kanban') return <KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
   const {View: TabView} = TAB_VIEWS[tab];
-  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} />;
+  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} askedAt={askedAt} />;
 }
 
 /** The column each tab's content is held to. */
-const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' || tab === 'panes' ? undefined : TAB_VIEWS[tab].width);
+const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'goals' ? 1080 : tab === 'kanban' || tab === 'panes' ? undefined : TAB_VIEWS[tab].width);
 
 /**
  * The tab under the shell, with Start new above it. A phone has its bar below, and Start new and the
@@ -224,6 +235,8 @@ function Body({
       </HStack>
     </div>
   );
+  // A goal's own page has Change in that place, as drawn (#2166); its lists keep the corner.
+  const hasCorner = !(tab === 'goals' && card?.startsWith('goal:'));
   // Panes fills the window; a phone's agent screen has no bar under it, as a question has none.
   if (tab === 'panes') {
     return (
@@ -263,7 +276,7 @@ function Body({
             {/* One element at every width, so a turned phone keeps what a tab holds. */}
             <div style={{position: 'relative'}}>
               {children}
-              {corner}
+              {hasCorner && corner}
             </div>
           </VStack>
         </LayoutContent>
@@ -302,6 +315,10 @@ export function Frame({
   const [isAllAsked, setAllAsked] = useState(false);
   const path = isAllAsked ? '/board?all=1' : '/board';
   const live = useBoard(token, path, onRefused);
+  // The Goals tab's file: asked for once a hub that sends goals has drawn, so that the tab pressed
+  // later is there; at once on its own address.
+  const part = useLate(tab === 'goals' || !!live.data?.goals);
+  const isComing = tab === 'goals' && !part.late;
   const version = useNewVersion(live.page);
   const calm = useOnceCalm(version.state !== null) ? version : null;
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
@@ -352,7 +369,7 @@ export function Frame({
             </>
           }>
           <SideNavSection title="Views" isHeaderHidden>
-            {TABS.filter(id => id !== 'more').map(id => {
+            {TABS.filter(id => id !== 'more' && (id !== 'goals' || live.data?.goals)).map(id => {
               const count = counts[id];
               return (
                 <Hinted key={id} label={VIEWS[id].label} of={keyFor('go', id)}>
@@ -378,7 +395,8 @@ export function Frame({
           tab={tab}
           // A Tasks address holds filters and an order, not a card to scroll to.
           card={tab === 'tasks' ? null : address.card}
-          isReady={live.data !== null}
+          // Not before the tab's code is there: the place kept for it is in what it draws.
+          isReady={live.data !== null && !isComing}
           question={
             item &&
             live.data && (
@@ -412,8 +430,8 @@ export function Frame({
         ) : (
           <VStack gap={6} height={tab === 'panes' ? '100%' : undefined}>
             {/* A tab draws its own header, once there is a board to draw. */}
-            {!live.data && <Heading level={1}>{label}</Heading>}
-            <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />
+            {(!live.data || isComing) && <Heading level={1}>{label}</Heading>}
+            <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} part={part} />
           </VStack>
         )}
       </Body>

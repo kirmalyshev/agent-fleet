@@ -75,6 +75,8 @@ const FINGER = {
     token: {'size:sm': {height: '1.25rem'}, 'size:md': {height: '1.5rem'}, 'size:lg': {height: '1.75rem'}},
     // A one-line field is a finger high too; the controls' size tokens do not reach a text area.
     'text-area-control': {base: {minHeight: '44px'}},
+    // A menu's row too (#2166): it is padded, and the size tokens do not reach it.
+    'dropdown-menu-item': {base: {minHeight: '44px'}},
     // The tick's words are a finger high to press (#1964).
     'checkbox-label': {base: {display: 'flex', alignItems: 'center', minHeight: 'var(--size-element-md)'}},
   },
