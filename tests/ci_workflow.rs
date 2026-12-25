@@ -831,6 +831,9 @@ fn superseded_rust_caches_are_deleted_and_main_never_waits_or_fails_for_it() {
 #[test]
 fn every_job_takes_buns_version_from_the_web_package() {
     assert!(include_str!("../web/package.json").contains("\"packageManager\": \"bun@"));
+    // `bunx` would fetch a tool that is not installed, unpinned, and run it where a build should
+    // fail.
+    assert!(!include_str!("../web/package.json").contains("bunx"));
     for text in [
         workflow(),
         include_str!("../.github/workflows/desktop.yml").into(),
