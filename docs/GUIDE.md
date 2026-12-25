@@ -417,9 +417,10 @@ without it. The scripts get the host process's `PATH`.
 Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
 decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
 work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
-found by its place it also refuses a locked worktree and commits on no branch. The script has to
-see to the rest itself: stop the processes it started, drop its databases and containers, and
-remove the worktree.
+found by its place it also refuses a locked worktree, commits on no branch, and a tree an agent
+or a shell stands in (a login shell, or one started with no arguments). The script has to see to
+the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
+stop the processes it started, drop its databases and containers, and remove the worktree.
 
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
