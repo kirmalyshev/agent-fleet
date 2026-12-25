@@ -9,7 +9,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useState, type KeyboardEvent} from 'react';
-import {columnsOf, dayName, groupFacts, groupsOf, macCleanups, NOT_RECORDED, periodOf, PERIODS, share, size, SPLITS, type By, type Disk, type Group, type Period, type Told, unrecorded} from '../freed.ts';
+import {columnsOf, dayName, groupFacts, groupsOf, notCounted, NOT_RECORDED, periodOf, PERIODS, share, size, SPLITS, type By, type Disk, type Group, type Period, type Told, unrecorded} from '../freed.ts';
 import {DISK_PERIOD, load, save} from '../storage.ts';
 import {BARE, COLORS, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
@@ -66,10 +66,9 @@ export function DiskCard({told}: {told: Told}) {
   const isNarrow = useMediaQuery('(max-width: 640px)');
   // A hub from before does not say what was measured: no card rather than its sums.
   const all: Disk | undefined = told.measured;
-  const macs = macCleanups(told, period);
-  if (!all || (!all.since && !macCleanups(told, 'all'))) return null;
+  if (!all || !told.cleanups) return null;
 
-  // Nothing measured yet: the period and the Macs' line still stand.
+  // Nothing measured yet: the period and the line of what is not counted still stand.
   const span = periodOf({...all, since: all.since ?? new Date().toISOString()}, period);
   const {cuts, total} = span;
   const groups = groupsOf(cuts, by);
@@ -85,7 +84,7 @@ export function DiskCard({told}: {told: Told}) {
     `${size(span.per_day)} per day`,
   ].join(' · ');
   const from = all.since?.slice(0, 10);
-  const first = told.since?.slice(0, 10);
+  const rest = notCounted(told);
   const notes = [
     "Counted from the fleet's own log.",
     ...(whole.retired > 0 ? [`${size(whole.retired)} of removed worktrees has no record of kinds and counts as a whole.`] : []),
@@ -139,8 +138,7 @@ export function DiskCard({told}: {told: Told}) {
           )}
 
           {from && <Text hasTabularNumbers>{facts}</Text>}
-          {from && first && first < from && <Text type="supporting" color="secondary">{`${told.cleanups} cleanups since ${dayName(first, false)}. Before ${dayName(from, false)} sizes were not measured exactly and are not counted.`}</Text>}
-          {macs > 0 && <Text type="supporting" color="secondary">{`Sizes on a Mac cannot be measured honestly yet and are not counted: ${macs} ${macs === 1 ? 'cleanup' : 'cleanups'}.`}</Text>}
+          {rest && <Text type="supporting" color="secondary">{rest}</Text>}
           <Text type="supporting" color="secondary">{notes}</Text>
         </VStack>
         <VisuallyHidden as="div">

@@ -563,11 +563,12 @@ Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The ca
 picked in the browser; the command prints the three side by side.
 
 Only measured sizes are on them (#2102): the disk blocks that came free. A Mac's sizes cannot be
-measured honestly yet, since a clone shares blocks, so its cleanups are counted and their sizes
-are not. Sizes from before the fleet measured this way are left out too, and the card says from
-which day it counts.
+measured honestly yet, since a clone shares blocks, and most cleanups from before the fleet
+measured this way were not measured exactly. One line says how many cleanups there were in all,
+how many of them have a measured size, how many were on a Mac and how many were not measured
+exactly. Only the first are counted.
 
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 320 GB cleared on 2 machines, measured since 2 March, a split by repository with recipes-app the largest at 161 GB beside a column a day, 28 cleanups at 11 GB each and 15 GB a day, and a line that the sizes before 2 March were not measured and are not counted" src="images/disk-card.png">
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 320 GB cleared on 2 machines, measured since 2 March, a split by repository with recipes-app the largest at 161 GB beside a column a day, 28 cleanups at 11 GB each and 15 GB a day, and a line that of 30 cleanups since 1 March 28 have a measured size and are the ones counted" src="images/disk-card.png">
 
 The card splits the period three ways:
 

@@ -557,6 +557,35 @@ fn periods(r: &Report, since: NaiveDate) -> String {
     out
 }
 
+/// The cleanups by whether their size is in the measured sum, of all time; `None` when all are.
+fn not_counted(r: &Report, since: NaiveDate) -> Option<String> {
+    let counted = r.measured.as_ref().map_or(0, |m| m.cleanups);
+    let macs: u64 = r.mac_cleanups.values().sum();
+    let rest = r.cleanups.saturating_sub(counted + macs);
+    if macs + rest == 0 {
+        return None;
+    }
+    let parts: Vec<String> = [
+        (counted, "with a measured size"),
+        (macs, "on a Mac, where sizes cannot be measured yet"),
+        (rest, "not measured exactly"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, said)| format!("{n} {said}"))
+    .collect();
+    let counts = if counted > 0 {
+        "Only the first are counted here."
+    } else {
+        "None are counted here."
+    };
+    Some(format!(
+        "{} cleanups since {since}: {}. {counts}",
+        r.cleanups,
+        parts.join(", ")
+    ))
+}
+
 pub fn render(r: &Report) -> String {
     let Some(since) = r.since.map(|s| s.date_naive()) else {
         return "nothing on record: no retire or disk sweep has freed space yet\n".into();
@@ -569,17 +598,8 @@ pub fn render(r: &Report) -> String {
         Some(from) => periods(measured, from),
         None => "no size was measured yet\n".into(),
     };
-    out.push_str(&format!("\n{} cleanups since {since}\n", r.cleanups));
-    if let Some(from) = from.filter(|from| *from > since) {
-        out.push_str(&format!(
-            "Before {from} sizes were not measured exactly and are not counted.\n"
-        ));
-    }
-    let macs: u64 = r.mac_cleanups.values().sum();
-    if macs > 0 {
-        out.push_str(&format!(
-            "Sizes on a Mac cannot be measured honestly yet and are not counted: {macs} cleanups.\n"
-        ));
+    if let Some(line) = not_counted(r, since) {
+        out.push_str(&format!("\n{line}\n"));
     }
     out
 }
@@ -822,9 +842,9 @@ mod tests {
         );
         // Its one answer from before counted shared files, and a sweep needs the marker.
         let text = render(&r);
-        assert!(
-            text.starts_with("no size was measured yet\n\n2 cleanups since 2026-03-02\n"),
-            "{text}"
+        assert_eq!(
+            text,
+            "no size was measured yet\n\n2 cleanups since 2026-03-02: 2 not measured exactly. None are counted here.\n"
         );
         // A hub from before says nothing of what was measured.
         let mut old = r.clone();
@@ -906,7 +926,11 @@ mod tests {
         assert!(m.measured.is_none() && m.mac_cleanups.is_empty());
         let text = render(&r);
         assert!(text.contains("  all time  22 GB\n"), "{text}");
-        assert!(text.contains("not counted: 2 cleanups.\n"), "{text}");
+        // The unmarked sweep of the 25th is after the first measured day, in the last part.
+        assert!(
+            text.ends_with("\n8 cleanups since 2026-12-24: 3 with a measured size, 2 on a Mac, where sizes cannot be measured yet, 3 not measured exactly. Only the first are counted here.\n"),
+            "{text}"
+        );
         assert!(!text.contains("up to"), "{text}");
     }
 

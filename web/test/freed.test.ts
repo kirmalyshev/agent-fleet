@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {columnsOf, groupFacts, groupsOf, macCleanups, periodOf, share, size, type Cut, type Disk, unrecorded} from '../src/freed.ts';
+import {columnsOf, groupFacts, groupsOf, notCounted, periodOf, share, size, type Cut, type Disk, unrecorded} from '../src/freed.ts';
 import {diskOf, TODAY} from './diskFixture.ts';
 
 const cut = (day: string, repo: string | null, bytes: number, swept = false): Cut =>
@@ -41,10 +41,13 @@ test('a period sums its own days, and averages over them', () => {
   assert.deepEqual([later.total, later.cleanups, later.per_cleanup, later.days, later.per_day], [0, 0, 0, 7, 0]);
 });
 
-test("a Mac's cleanups are counted over the period, and nothing of their size", () => {
-  const told = {cleanups: 5, mac_cleanups: {'2026-01-01': 2, '2026-01-08': 3}};
-  const now = Date.parse('2026-01-09T01:00:00Z');
-  assert.deepEqual([macCleanups(told, 'all', now), macCleanups(told, '7', now), macCleanups({cleanups: 0}, 'all', now)], [5, 3, 0]);
+test('one line says which cleanups are counted, and there is none when all are', () => {
+  const since = '2025-12-08T09:00:00Z';
+  const measured = (cleanups: number) => ({...disk, cleanups});
+  assert.equal(notCounted({since, cleanups: 431, measured: measured(46), mac_cleanups: {'2026-01-01': 2, '2026-01-08': 10}}),
+    '431 cleanups since 8 Dec: 46 with a measured size, 12 on a Mac, where sizes cannot be measured yet, 373 not measured exactly. Only the first are counted here.');
+  assert.equal(notCounted({since, cleanups: 1, measured: measured(0)}), '1 cleanup since 8 Dec: 1 not measured exactly. None are counted here.');
+  assert.equal(notCounted({since, cleanups: 3, measured: measured(3)}), null);
 });
 
 test('a column for every day up to today, the empty ones too, and weeks past sixty days', () => {

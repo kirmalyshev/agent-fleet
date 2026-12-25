@@ -31,7 +31,7 @@ test('/stats and /flow are asked only by the tabs that show them, and once', () 
     assert.equal(asked.filter(path => path === '/stats').length, 1);
     assert.equal(asked.includes('/flow'), false);
     await tab.getByRole('link', {name: /^Flow\b/}).click();
-    await tab.getByText('#431').waitFor();
+    await tab.getByText('#13867').waitFor();
     assert.equal(asked.filter(path => path === '/flow').length, 1);
   }));
 
@@ -245,15 +245,15 @@ for (const width of [390, 2560])
     }));
 
 test('a log with nothing freed shows no card', async () => {
-  const kept = DISK.measured;
-  DISK.measured = {...kept, since: null, cuts: []};
+  const kept = {...DISK};
+  Object.assign(DISK, {since: null, cleanups: 0, measured: {...kept.measured, since: null, cuts: []}});
   try {
     await open('#tab=hosts&token=good', {}, async tab => {
       await tab.getByText('events in the log').waitFor();
       assert.equal(await card(tab).count(), 0);
     });
   } finally {
-    DISK.measured = kept;
+    Object.assign(DISK, kept);
   }
 });
 
@@ -281,8 +281,8 @@ test('the filter by time goes for the whole card and is kept, and only measured 
       // All time first: 100 days, so weeks.
       await tab.getByText(size(total), {exact: true}).waitFor();
       await tab.getByText(/, measured since \d+ \w+$/).waitFor();
-      await tab.getByText(/^999 cleanups since \d+ \w+\. Before \d+ \w+ sizes were not measured exactly and are not counted\.$/).waitFor();
-      await tab.getByText('Sizes on a Mac cannot be measured honestly yet and are not counted: 5 cleanups.').waitFor();
+      const rest = tab.getByText(new RegExp(`^999 cleanups since \\d+ \\w+: ${measured.cleanups} with a measured size, 5 on a Mac, where sizes cannot be measured yet, ${999 - 5 - measured.cleanups} not measured exactly\\. Only the first are counted here\\.$`));
+      await rest.waitFor();
       assert.equal(await radio('All time').getAttribute('aria-checked'), 'true');
       await tab.getByRole('group', {name: /^Freed a week/}).waitFor();
       assert.equal(await tab.getByText(/up to|of it exact/).count(), 0);
@@ -290,7 +290,8 @@ test('the filter by time goes for the whole card and is kept, and only measured 
       const days = tab.getByRole('group', {name: /^Freed a day/}).getByRole('button');
       await tab.getByText(size(total - 500e9), {exact: true}).waitFor();
       assert.equal(await days.count(), 30);
-      await tab.getByText('are not counted: 1 cleanup.').waitFor();
+      // Of all time, whatever the period.
+      await rest.waitFor();
       await radio('7 days').click();
       assert.equal(await days.count(), 7);
       await tab.getByText('in the last 7 days', {exact: false}).waitFor();

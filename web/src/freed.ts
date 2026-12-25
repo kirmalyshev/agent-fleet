@@ -58,11 +58,18 @@ export function periodOf(disk: Disk, period: Period, now = Date.now()) {
   };
 }
 
-/** The cleanups of Macs in a period: no size of them is measured. */
-export function macCleanups(told: Told, period: Period, now = Date.now()) {
-  const today = Math.floor(now / DAY_MS);
-  const start = period === 'all' ? 0 : today - Number(period) + 1;
-  return Object.entries(told.mac_cleanups ?? {}).reduce((n, [day, count]) => n + (Date.parse(day) / DAY_MS >= start ? count : 0), 0);
+/** The cleanups by whether their size is in the measured sum, of all time; `null` when all are. */
+export function notCounted(told: Told) {
+  const counted = told.measured?.cleanups ?? 0;
+  const macs = Object.values(told.mac_cleanups ?? {}).reduce((n, count) => n + count, 0);
+  const rest = Math.max(0, told.cleanups - counted - macs);
+  if (!told.since || macs + rest === 0) return null;
+  const parts = ([
+    [counted, 'with a measured size'],
+    [macs, 'on a Mac, where sizes cannot be measured yet'],
+    [rest, 'not measured exactly'],
+  ] as const).filter(([n]) => n > 0).map(([n, said]) => `${n} ${said}`);
+  return `${told.cleanups} ${told.cleanups === 1 ? 'cleanup' : 'cleanups'} since ${dayName(told.since.slice(0, 10), false)}: ${parts.join(', ')}. ${counted ? 'Only the first are counted here.' : 'None are counted here.'}`;
 }
 export type Span = ReturnType<typeof periodOf>;
 
