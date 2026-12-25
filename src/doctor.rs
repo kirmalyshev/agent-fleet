@@ -129,9 +129,9 @@ const SHARED_BY_ALL: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
-    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
+    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
     /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven` and `missing` are added by `main`; `bug` by `self_check`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -1191,6 +1191,60 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
                     mb(crate::tmpdir::size(path) / 1024)
                 ),
             ))
+        })
+        .collect()
+}
+
+/// `ownerless` (#1830): each linked worktree on `host` that no agent is in, no spawn record names
+/// and no mark gives an owner, with its size and what holds it. A name that fits one agent is
+/// only the likely maker, not a proof (#1210).
+pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
+    let workers = workers(s);
+    s.worktrees
+        .iter()
+        .filter(|(k, w)| {
+            let path = &w.state.path;
+            w.state.host == host
+                && *path != w.state.repo
+                && !workers.contains_key(*k)
+                && !s
+                    .spawns
+                    .values()
+                    .any(|sp| sp.trees().any(|tree| tree == path))
+                && crate::scan::marked_agent(path).is_none()
+                // Gone from disk: nothing to own or free.
+                && std::path::Path::new(path).join(".git").exists()
+        })
+        .map(|(k, w)| {
+            let path = std::path::Path::new(&w.state.path);
+            let (bytes, exact) = crate::tmpdir::size_known(path);
+            let at_least = if exact { "" } else { "at least " };
+            let mut held = Vec::new();
+            if w.state.unpushed > 0 {
+                held.push(format!("{} unpushed commits", w.state.unpushed));
+            }
+            if w.state.dirty > 0 {
+                held.push(format!("{} uncommitted files", w.state.dirty));
+            }
+            if let Some(p) = s.worktree_procs.get(k).filter(|p| p.procs.procs > 0) {
+                held.push(format!("running {}", p.procs.names.join(", ")));
+            }
+            let held = match held.is_empty() {
+                true => "nothing unsaved, no process".to_string(),
+                false => held.join(", "),
+            };
+            let maker = path
+                .file_name()
+                .and_then(|n| crate::cache::tree_owner(s, n.to_str()?))
+                .map_or_else(String::new, |a| format!("; likely maker by its name: {a}"));
+            finding(
+                "ownerless",
+                k,
+                format!(
+                    "no owner, {at_least}{}; holds: {held}{maker}",
+                    mb(bytes / 1024)
+                ),
+            )
         })
         .collect()
 }
@@ -3329,6 +3383,112 @@ mod tests {
         again.set_result_for_test(None);
         s.spawns.insert("c".into(), again);
         assert!(extra_findings(&s, "h").is_empty(), "respawning");
+    }
+
+    #[test]
+    fn an_ownerless_finding_leaves_out_the_owned_and_names_processes_and_a_likely_maker() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        let path = |dir: &str| d.path().join(dir).to_string_lossy().into_owned();
+        for dir in ["main", "occupied", "spawned", "busy", "shots-dv-1"] {
+            let p = d.path().join(dir);
+            std::fs::create_dir_all(p.join(".git")).unwrap();
+            let mut w = tree("/x", &[], 0, 0, now);
+            w.state.path = path(dir);
+            if dir == "main" {
+                w.state.repo = path(dir);
+            }
+            s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        }
+        s.agents.insert(
+            "agent:h/s/in-1".into(),
+            agent(AgentState::Working, now, &path("occupied"), 0, 0),
+        );
+        let mut spawn = successful_cache_spawn("agent:h/s/dv-2", now);
+        spawn.set_result_for_test(Some(crate::event::SpawnResult {
+            branch: None,
+            agent: "agent:h/s/dv-2".into(),
+            ok: true,
+            pane: None,
+            worktree: Some(path("spawned")),
+            error: None,
+        }));
+        s.spawns.insert("a".into(), spawn);
+        s.spawns
+            .insert("b".into(), successful_cache_spawn("agent:h/s/dv-1", now));
+        s.worktree_procs.insert(
+            worktree_key("h", &path("busy")),
+            crate::state::Procs {
+                procs: crate::event::WorktreeProcs {
+                    host: "h".into(),
+                    path: path("busy"),
+                    procs: 1,
+                    rss_kb: 1024,
+                    cpu_pct: 1,
+                    names: vec!["bun".into()],
+                    pids: vec![42],
+                    orphaned: false,
+                    read_at: None,
+                },
+                ts: now,
+            },
+        );
+        let f = ownerless_findings(&s, "h");
+        let named: Vec<&str> = f.iter().map(|f| &f.subject[..]).collect();
+        let want = [
+            format!("h:{}", path("busy")),
+            format!("h:{}", path("shots-dv-1")),
+        ];
+        assert_eq!(
+            named, want,
+            "no main checkout, agent's or spawn's tree: {f:#?}"
+        );
+        assert!(f[0].detail.ends_with("holds: running bun"), "{f:#?}");
+        assert!(
+            f[1].detail
+                .ends_with("; likely maker by its name: agent:h/s/dv-1"),
+            "{f:#?}"
+        );
+    }
+
+    #[test]
+    fn a_tree_nobody_owns_is_named_with_its_size_and_what_holds_it() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        for (dir, unpushed, dirty) in [("kept", 2, 1), ("free", 0, 0), ("marked", 0, 0)] {
+            let p = d.path().join(dir);
+            let gd = d.path().join(format!("{dir}.git"));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::create_dir_all(&gd).unwrap();
+            std::fs::write(p.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+            std::fs::write(p.join("x"), vec![0u8; 2 << 20]).unwrap();
+            if dir == "marked" {
+                std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-1").unwrap();
+            }
+            let mut w = tree("/x", &[], unpushed, dirty, now);
+            w.state.path = p.to_string_lossy().into_owned();
+            s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        }
+        let f = ownerless_findings(&s, "h");
+        let detail = |dir: &str| {
+            let path = d.path().join(dir);
+            let subject = format!("h:{}", path.display());
+            f.iter()
+                .find(|f| f.subject == subject)
+                .map(|f| &f.detail[..])
+        };
+        assert_eq!(
+            detail("kept"),
+            Some("no owner, 2 MB; holds: 2 unpushed commits, 1 uncommitted files")
+        );
+        assert_eq!(
+            detail("free"),
+            Some("no owner, 2 MB; holds: nothing unsaved, no process")
+        );
+        assert_eq!(detail("marked"), None, "its mark names its owner");
+        assert!(ownerless_findings(&s, "mac").is_empty(), "another host's");
     }
 
     #[test]

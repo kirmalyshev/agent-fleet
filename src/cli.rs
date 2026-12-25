@@ -964,12 +964,22 @@ pub(crate) enum RepoCmd {
     /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
     /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
     Check {
-        /// `owner/repo` [default: every connected one].
+        /// `owner/repo` [default: every connected one, and the checkout you stand in].
         repo: Option<String>,
     },
-    /// The starting points of those scripts, and the brief for an agent that fills them in.
-    #[command(group(clap::ArgGroup::new("what").required(true).args(["print", "write"])))]
+    /// Have one of your agents write a repository's scripts, or improve them: it opens a draft
+    /// pull request. `--print` and `--write` give you their starting points instead.
+    #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
+        /// `owner/repo` [default: the checkout you stand in].
+        #[arg(conflicts_with = "what")]
+        repo: Option<String>,
+        /// The agent's profile [default: what the rules pick].
+        #[arg(long, conflicts_with = "what")]
+        profile: Option<String>,
+        /// Start it without asking.
+        #[arg(long, conflicts_with = "what")]
+        yes: bool,
         /// Print one.
         #[arg(long, value_parser = ["ready", "retire", "clean", "left", "brief"])]
         print: Option<String>,

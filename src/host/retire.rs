@@ -475,6 +475,37 @@ pub(super) fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<Strin
     (retired, gone, live)
 }
 
+/// When the dead `agent` ended, as far as the log tells: its down, or the last its spawn
+/// records say where that is later — an agent that never came up has no down, and the create
+/// of a lost tree on `branch` may land `LATE_CREATE` after its answer (#1390). With neither,
+/// the log has forgotten it, so it went down over `AWAY_KEPT` ago: that is the bound, never
+/// the tree's birth.
+fn ended_at(
+    state: &crate::state::State,
+    agent: &str,
+    branch: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    let spawns = state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == agent)
+        .map(|s| {
+            let last = s
+                .answered()
+                .or_else(|| s.start().map(|x| x.at))
+                .unwrap_or(s.since);
+            match branch.is_some_and(|b| s.lost_tree(b)) {
+                true => last + LATE_CREATE,
+                false => last,
+            }
+        });
+    spawns
+        .chain(state.agents.away_since(agent))
+        .max()
+        .unwrap_or(now - crate::presence::AWAY_KEPT)
+}
+
 /// A pane `agent.list` shows no agent in — a bare restored shell — with the workspace it
 /// sits in, so a dead owner can be tied to it (#438).
 struct ShellPane {
@@ -1093,25 +1124,7 @@ impl Host {
         // `unseen` counts only same-uid processes the probe could not read — other
         // uids' hardened daemons never land in it, as the orphan `judge` ignores.
         self.mux_trees(&mut cx.wtl, repo).await;
-        // The label an owner's spawn wrote on this worktree at `worktree.create`.
-        let wants: HashSet<String> = cx
-            .state
-            .spawns
-            .values()
-            .filter(|s| {
-                claim.os.contains(&s.request.agent)
-                    && (s
-                        .request
-                        .worktree
-                        .as_deref()
-                        .is_some_and(|w| scan::real(w) == t)
-                        || s.result()
-                            .and_then(|r| r.worktree.as_deref())
-                            .is_some_and(|w| scan::real(w) == t)
-                        || branch.as_deref().is_some_and(|b| s.lost_tree(b)))
-            })
-            .map(|s| crate::state::label_of(&s.request))
-            .collect();
+        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::agent_id::short(o)).collect();
         // herdr's `worktree.list` may label a tree with its repo's name, so the label of the
         // window it is open in counts too.
         let owned_ws = cx.wtl[repo]
@@ -1122,13 +1135,19 @@ impl Host {
                 [w["label"].as_str(), cx.windows.get(ws).map(String::as_str)]
                     .into_iter()
                     .flatten()
-                    .any(|l| wants.contains(l))
+                    .any(|l| crate::sweep::owner_window(l, &shorts, tree))
                     .then_some(ws)
             });
-        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::agent_id::short(o)).collect();
         // An idle shell counts only in a pane tied to a dead owner — the pane-name
         // memory, or the worktree's label on the workspace it sits in. A shell in any
-        // other pane is a stranger's: the tree stays.
+        // other pane is a stranger's: the tree stays. So does one a person typed into
+        // after the owners ended.
+        let ended = claim
+            .os
+            .iter()
+            .map(|o| ended_at(cx.state, o, branch.as_deref(), cx.now))
+            .max()
+            .unwrap_or(cx.now - crate::presence::AWAY_KEPT);
         let tied: HashMap<u32, &str> = cx
             .shells
             .iter()
@@ -1137,6 +1156,9 @@ impl Host {
                     .get(&p.pane)
                     .is_some_and(|n| shorts.contains(n.as_str()))
                     || owned_ws.is_some_and(|ws| !p.workspace.is_empty() && ws == p.workspace)
+            })
+            .filter(|(pid, _)| {
+                crate::sweep::untyped_since(crate::platform::terminal_input(**pid), ended)
             })
             .map(|(pid, p)| (*pid, p.pane.as_str()))
             .collect();
@@ -3284,16 +3306,15 @@ mod tests {
         failed("early", "o/r", silent);
         failed("elsewhere", "o/other", silent);
         // A pane shell as herdr starts it on Linux: no login dash, no argument. It reads a
-        // pipe nobody writes, so it has no child, and it is reparented like a pane's.
-        let shell = |wt: &Path, fifo: PathBuf| -> u32 {
-            let ok = std::process::Command::new("mkfifo").arg(&fifo).status();
-            assert!(ok.unwrap().success());
+        // terminal nobody types into, so it has no child, and it is reparented like a pane's.
+        // Its stderr is no terminal, so it stays non-interactive and reads no rc file.
+        let shell = |wt: &Path, tty: &Path| -> u32 {
             let out = std::process::Command::new("bash")
                 .args([
                     "-c",
                     "bash -c 'exec -a /usr/bin/zsh bash <>\"$0\"' \"$0\" >/dev/null 2>&1 & echo -n $!",
                 ])
-                .arg(&fifo)
+                .arg(tty)
                 .current_dir(wt)
                 .output()
                 .unwrap();
@@ -3307,7 +3328,10 @@ mod tests {
             }
             panic!("the fake pane shell {pid} never became zsh");
         };
-        let sh1 = shell(&wt1, root.join("in1"));
+        let pty = crate::platform::pty::Pty::open();
+        let sh1 = shell(&wt1, &pty.path);
+        // Last read when the tree was made: a terminal's time starts at its creation.
+        pty.read_at((old + soon).into());
         let pane = json!({ "pane_id": "w9", "workspace_id": "ws9", "agent": null,
             "agent_status": "unknown" });
         *fake.bare.lock().unwrap() = vec![pane];
@@ -3551,8 +3575,25 @@ mod tests {
         let (_co3, wt3) = repo_tree(&root, "inplace");
         let (co4, wt4) = repo_tree(&root, "foreign");
         let (_co5, wt5) = repo_tree(&root, "live");
+        let (co6, wt6) = repo_tree(&root, "typed");
+        // Forgotten by the log: the spawn mark, three days old, is all that is left of its
+        // agent. Its shell was read after the mark was written, over a day ago.
+        let (co7, wt7) = repo_tree(&root, "forgot");
+        let mark = scan::worktree_gitdir(&wt7.to_string_lossy())
+            .unwrap()
+            .join(scan::SPAWN_MARK);
+        std::fs::write(&mark, "agent:h/s/gone").unwrap();
+        let days = |n: u64| std::time::SystemTime::now() - Duration::from_secs(n * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&mark)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(days(3)))
+            .unwrap();
         spawned("agent:h/s/dv", "dv", &wt1, false, false);
         down("agent:h/s/dv");
+        spawned("agent:h/s/ty", "ty", &wt6, false, false);
+        down("agent:h/s/ty");
         spawned("agent:h/s/lead2", "lead2", &wt2, false, false);
         down("agent:h/s/lead2");
         host.replica
@@ -3573,12 +3614,13 @@ mod tests {
         .await;
         // A bare pane's shell: argv[0] `-<shell>`, no children, and reparented — its pane's
         // launcher gone — so `finish` counts it the dead agent's own and stops it.
-        let shell = |wt: &Path| -> u32 {
+        let shell = |wt: &Path, stdin: &Path| -> u32 {
             let out = std::process::Command::new("bash")
                 .args([
                     "-c",
-                    "bash -c 'exec -a -zsh sleep 600' </dev/null &>/dev/null & echo -n $!",
+                    "bash -c 'exec -a -zsh sleep 600' <\"$0\" &>/dev/null & echo -n $!",
                 ])
+                .arg(stdin)
                 .current_dir(wt)
                 .output()
                 .unwrap();
@@ -3594,22 +3636,46 @@ mod tests {
             }
             panic!("the fake pane shell {pid} never became -zsh");
         };
-        let sh1 = shell(&wt1);
-        let sh4 = shell(&wt4);
+        // Real terminals: one read last before its agent ended, one typed into since.
+        let (quiet, used) = (
+            crate::platform::pty::Pty::open(),
+            crate::platform::pty::Pty::open(),
+        );
+        let sh1 = shell(&wt1, &quiet.path);
+        let sh4 = shell(&wt4, Path::new("/dev/null"));
+        let sh6 = shell(&wt6, &used.path);
+        let left = crate::platform::pty::Pty::open();
+        let sh7 = shell(&wt7, &left.path);
+        left.read_at(days(2));
+        quiet.read_at(std::time::SystemTime::from(old) - Duration::from_secs(60));
+        used.read_at(std::time::SystemTime::now());
         *fake.bare.lock().unwrap() = vec![
             json!({ "pane_id": "w9", "workspace_id": "w9ws", "agent": null,
                 "agent_status": "unknown" }),
             json!({ "pane_id": "w10", "workspace_id": "w10ws", "agent": null,
                 "agent_status": "unknown" }),
+            json!({ "pane_id": "w11b", "workspace_id": "w11bws", "agent": null,
+                "agent_status": "unknown" }),
+            json!({ "pane_id": "w12", "workspace_id": "w12ws", "agent": null,
+                "agent_status": "unknown" }),
         ];
-        *fake.shell_pids.lock().unwrap() =
-            HashMap::from([("w9".into(), sh1 as u64), ("w10".into(), sh4 as u64)]);
-        *fake.worktrees.lock().unwrap() = vec![json!({
-            "path": wt1, "label": "dv #1", "open_workspace_id": "w9ws" })];
+        *fake.shell_pids.lock().unwrap() = HashMap::from([
+            ("w9".into(), sh1 as u64),
+            ("w10".into(), sh4 as u64),
+            ("w11b".into(), sh6 as u64),
+            ("w12".into(), sh7 as u64),
+        ]);
+        // Neither label is one a spawn record gives (`dv #1`, `ty #1`): the windows are tied by
+        // the tree's own directory, as once that record is pruned.
+        *fake.worktrees.lock().unwrap() = vec![
+            json!({ "path": wt1, "label": "ret-wt", "open_workspace_id": "w9ws" }),
+            json!({ "path": wt6, "label": "typed-wt", "open_workspace_id": "w11bws" }),
+            json!({ "path": wt7, "label": "forgot-wt", "open_workspace_id": "w12ws" }),
+        ];
         host.panes.lock().unwrap().set_name("w10", "someone-else");
-        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5]
+        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5, &wt6, &wt7]
             .into_iter()
-            .zip([&co1, &_co2, &_co3, &co4, &_co5])
+            .zip([&co1, &_co2, &_co3, &co4, &_co5, &co6, &co7])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
         // A close that lands during a drain retires nothing; the dead-tree sweep below takes
@@ -3653,7 +3719,21 @@ mod tests {
         }
         unsafe {
             libc::kill(sh4 as i32, libc::SIGKILL);
+            libc::kill(sh6 as i32, libc::SIGKILL);
+            libc::kill(sh7 as i32, libc::SIGKILL);
         }
+        // Taken; or, where this machine hides a process younger than the tree, kept for that
+        // and never for its shell.
+        let why = rep.kept.iter().find(|(p, ..)| p.contains("forgot-wt"));
+        match why {
+            None => assert!(!wt7.exists(), "{rep:?}"),
+            Some((.., why)) => assert!(why.contains("unreadable"), "{why}"),
+        }
+        assert!(wt6.exists(), "typed into after its agent ended: {rep:?}");
+        assert!(
+            !fake.closed.lock().unwrap().contains(&"w11b".to_string()),
+            "{rep:?}"
+        );
         // A same-uid process /proc hides keeps the tree only when it started after the
         // spawn landed: session daemons older than it cannot have entered it. The retire
         // case runs wherever nothing unreadable postdates it; the keep asserts either way.
@@ -3681,7 +3761,7 @@ mod tests {
                 "{:?}",
                 rep
             );
-            assert_eq!(*fake.closed.lock().unwrap(), vec!["w9".to_string()]);
+            assert!(fake.closed.lock().unwrap().contains(&"w9".to_string()));
         }
         for keep in [&wt2, &wt3, &wt4, &wt5] {
             assert!(keep.exists(), "{keep:?}");

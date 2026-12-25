@@ -160,8 +160,18 @@ pub fn pick_lsof(exists: impl Fn(&str) -> bool) -> &'static str {
 }
 
 pub(super) fn lsof_cwd(pid: u32) -> Option<String> {
+    lsof_name(pid, "cwd")
+}
+
+/// What `pid` has as its stdin.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn lsof_stdin(pid: u32) -> Option<String> {
+    lsof_name(pid, "0")
+}
+
+fn lsof_name(pid: u32, fd: &str) -> Option<String> {
     let out = std::process::Command::new(lsof_path())
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .args(["-a", "-p", &pid.to_string(), "-d", fd, "-Fn"])
         .output()
         .ok()?;
     String::from_utf8_lossy(&out.stdout)

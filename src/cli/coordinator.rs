@@ -162,23 +162,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             }
         }
         Cmd::Repo {
-            cmd: RepoCmd::Check { repo },
-        } => {
-            let mut repos = crate::fleet_config::registered(&dir)?;
-            if let Some(one) = repo {
-                repos.retain(|r, _| r == one);
-                if repos.is_empty() {
-                    bail!("{one} is not connected (`agent-fleet repo add`)");
-                }
-            }
-            for (repo, co) in repos {
-                println!("{repo} {}", co.display());
-                let scripts = crate::repo_scripts::check_all(&co, Some(&dir)).await;
-                print!("{}", crate::repo_scripts::report(&scripts));
-            }
-        }
-        Cmd::Repo {
-            cmd: RepoCmd::Sample { print, write },
+            cmd: RepoCmd::Sample { print, write, .. },
         } => {
             use crate::repo_scripts::Script;
             if let Some(which) = print {
@@ -206,6 +190,41 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             }
         }
         _ => unreachable!(),
+    }
+    Ok(())
+}
+
+/// `repo check [owner/repo]`: the connected repositories of this machine's fleet.toml, and the
+/// checkout one stands in, which a host may serve through `--repo` alone. It only looks.
+pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
+        .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+    let registered = crate::fleet_config::registered(&dir)?;
+    let cwd = std::env::current_dir()?;
+    let here = scan::repo_of(&cwd.to_string_lossy()).await.and_then(|top| {
+        let top = PathBuf::from(top);
+        Some((crate::fleet_config::slug_of(&top)?, top))
+    });
+    let repos = crate::repo_scripts::to_check(registered, here, one.as_deref());
+    if let Some(one) = one.as_deref().filter(|_| repos.is_empty()) {
+        // Asked only now: a hub that does not answer says nothing of who serves it.
+        let state = ctx.state_to_show().await.ok();
+        let host = state.and_then(|s| {
+            let serves = |repos: &[String]| repos.iter().any(|r| r == one);
+            (s.hosts.into_iter()).find_map(|(host, h)| serves(&h.repos).then_some(host))
+        });
+        match host {
+            Some(host) => bail!(
+                "{one} is not here: host {host} serves it (through `--repo` or its own \
+                 fleet.toml). Run `agent-fleet repo check` in its checkout there"
+            ),
+            None => bail!("{one} is not connected (`agent-fleet repo add`)"),
+        }
+    }
+    for (repo, co) in repos {
+        println!("{repo} {}", co.display());
+        let scripts = crate::repo_scripts::check_all(&co, Some(&dir)).await;
+        print!("{}", crate::repo_scripts::report(&scripts));
     }
     Ok(())
 }
