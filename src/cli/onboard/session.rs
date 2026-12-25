@@ -121,7 +121,8 @@ mod tests {
         s.roles
             .insert(coordinator.into(), serde_json::from_value(role).unwrap());
         let at = "2026-11-01T00:00:00Z";
-        let agent = json!({ "host": "h", "kind": null, "pane": null, "state": "idle", "since": at });
+        let agent =
+            json!({ "host": "h", "kind": null, "pane": null, "state": "idle", "since": at });
         s.agents
             .insert(coordinator.into(), serde_json::from_value(agent).unwrap());
         ("default".into(), s)
