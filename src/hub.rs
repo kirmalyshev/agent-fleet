@@ -678,27 +678,47 @@ impl Hub {
                 _ => {}
             }
         }
-        // A card answered in chat: each question it passed on hears that answer (#1750).
+        // A card answered in chat: each question it passed on hears that answer (#1750), and so
+        // does the agent that raised it, when someone else wrote it down (#2173).
         if let (Known::AskWithdrawn(d), Some(card)) = (&e.body, &e.re)
             && let Some(answer) = &d.answer
         {
-            let (actor, now) = (e.actor.clone(), e.ts);
-            let by = actor.id.clone();
-            let mut events: Vec<event::Event> = self
+            let by = e.actor.id.as_str();
+            let mut hear: Vec<(&str, &crate::state::Ask, &str)> = self
                 .state
                 .asks
                 .iter()
                 .filter_map(|(id, a)| match a {
-                    AskState::Passed(p) if p.card == *card => Some((id, &p.ask)),
+                    AskState::Passed(p) if p.card == *card => {
+                        Some((id.as_str(), &p.ask, "question"))
+                    }
                     _ => None,
                 })
-                .map(|(id, q)| {
+                .collect();
+            let raised = match self.state.asks.get(card) {
+                Some(
+                    AskState::Open(a)
+                    | AskState::Passed(crate::state::Passed { ask: a, .. })
+                    | AskState::Pending(crate::state::Pending { ask: a, .. }),
+                ) => Some(a),
+                _ => None,
+            };
+            if let Some(a) = raised
+                && a.by != by
+                && a.by.starts_with("agent:")
+                && !hear.iter().any(|(_, q, _)| q.by == a.by)
+            {
+                hear.push((card, a, "card"));
+            }
+            let mut events: Vec<event::Event> = hear
+                .into_iter()
+                .map(|(id, q, what)| {
                     let text = format!(
-                        "the operator answered your question \"{}\" in chat, as {by} reports it: {answer}",
+                        "the operator answered your {what} \"{}\" in chat, as {by} reports it: {answer}",
                         q.question
                     );
-                    let mut tell = board_event(q, now, answer_tell(&q.by, id, "ANSWER", text));
-                    tell.actor = actor.clone();
+                    let mut tell = board_event(q, e.ts, answer_tell(&q.by, id, "ANSWER", text));
+                    tell.actor = e.actor.clone();
                     checked(tell)
                 })
                 .collect::<Result<_, _>>()?;
@@ -6856,6 +6876,62 @@ console.log("ok");
         });
         post(&mut h, lead, answer, Some(&q)).unwrap();
         assert!(told(&h, &q)[0].contains("(your lead, not the operator)"));
+    }
+
+    /// #2173: a chat answer somebody else wrote down reaches the agent that raised the card.
+    #[test]
+    fn whoever_raised_a_card_hears_the_chat_answer_another_writes_down() {
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        let mut h = hub();
+        for (who, level, under) in [
+            (root, Level::RootCoordinator, None),
+            (lead, Level::DomainLead, Some(root)),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: who.into(),
+                level: Some(level),
+                lead: under.map(Into::into),
+                domain: None,
+            });
+            h.submit(&serde_json::to_value(Envelope::new(agent(who), "p", role)).unwrap())
+                .unwrap();
+        }
+        let raise = |h: &mut Hub, question: &str| {
+            let body = Known::AskRaised(
+                serde_json::from_value(serde_json::json!({ "question": question })).unwrap(),
+            );
+            let e = Envelope::new(agent(lead), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let close = |h: &mut Hub, who: &str, card: &str, answer: Option<&str>| {
+            let body = Known::AskWithdrawn(AskWithdrawn {
+                answer: answer.map(Into::into),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(who), "p", body).re(card);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        };
+        let told = |h: &Hub, card: &str| {
+            let tells = h.state.mail.values().filter(|m| m.msg.reference == card);
+            tells
+                .map(|m| (m.msg.to.clone(), m.msg.kind.clone(), m.msg.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        let card = raise(&mut h, "merge it?");
+        close(&mut h, root, &card, Some("yes, merge"));
+        let text = format!(
+            "the operator answered your card \"merge it?\" in chat, as {root} reports it: yes, merge"
+        );
+        assert_eq!(told(&h, &card), [(lead.into(), "ANSWER".into(), text)]);
+        assert!(h.state.asks[&card].withdrawal().is_some());
+
+        // Its own card, and a withdrawal with no answer, tell nobody.
+        let own = raise(&mut h, "own?");
+        close(&mut h, lead, &own, Some("no"));
+        assert!(told(&h, &own).is_empty());
+        let stale = raise(&mut h, "stale?");
+        close(&mut h, root, &stale, None);
+        assert!(told(&h, &stale).is_empty());
     }
 
     /// An `ask.withdrawn` of `ask` written by `actor`.
