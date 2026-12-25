@@ -355,6 +355,11 @@ async fn main() -> Result<()> {
         let on = fleets.iter().position(|c| c.cli.instance == cli.instance);
         return tui::run(&fleets, on.unwrap_or(0)).await;
     }
+    // Before the context: `--check` only looks, and makes no data dir.
+    if let Cmd::Setup { .. } = cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        return cli::onboard::check(&Ctx { cli, paths }).await;
+    }
     let ctx = Ctx {
         paths: Paths::from_env(&cli.instance)?,
         cli,
@@ -363,6 +368,7 @@ async fn main() -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {
             cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
