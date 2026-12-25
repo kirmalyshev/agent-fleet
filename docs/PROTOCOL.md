@@ -3927,7 +3927,8 @@ a step it does not list changes nothing.
 Every step but `stopped` is taken only from the writer of the `started`.
 
 `agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
-the repository's connected checkout.
+a checkout the host serves (`[repos]`, or its `--repo` flag, which the host notes in its data
+dir).
 
 - **A READY verdict means the PR may merge now:** a batch takes every one it finds. Whoever
   holds a PR back (the wire rule, a workflow) gives the verdict when it may go.
