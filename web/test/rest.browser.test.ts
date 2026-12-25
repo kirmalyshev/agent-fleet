@@ -187,8 +187,8 @@ const card = (tab: Page) => tab.getByRole('heading', {name: 'Disk space cleared'
 test('the card gives the total, the split by repository, kind and machine, and the days', () =>
   open('#tab=hosts&token=good', {}, async tab => {
     await card(tab).waitFor();
-    await tab.getByText(size(DISK.total), {exact: true}).waitFor();
-    await tab.getByText('cleared on 2 machines since', {exact: false}).waitFor();
+    await tab.getByText(size(DISK.measured.total), {exact: true}).waitFor();
+    await tab.getByText('cleared on 2 machines, measured since', {exact: false}).waitFor();
     await tab.getByRole('button', {name: /^storefront/}).waitFor();
     await tab.getByRole('radio', {name: 'Kind of data'}).click();
     await tab.getByRole('button', {name: /^Removed worktrees/}).waitFor();
@@ -196,7 +196,7 @@ test('the card gives the total, the split by repository, kind and machine, and t
     await tab.getByRole('radio', {name: 'Machine'}).click();
     await tab.getByRole('button', {name: /^mini/}).waitFor();
     await tab.getByRole('group', {name: /^Freed a day/}).waitFor();
-    await tab.getByText(`${size(DISK.per_cleanup)} per cleanup`).waitFor();
+    await tab.getByText(`${size(DISK.measured.per_cleanup)} per cleanup`).waitFor();
     await tab.getByRole('table', {name: 'Disk space cleared by day (UTC)'}).waitFor();
   }));
 
@@ -222,7 +222,7 @@ test('the keyboard shows a day, the arrows go to the next, and Escape hides it',
     await days.last().focus();
     await tab.keyboard.press('ArrowLeft');
     const tip = tab.getByRole('status').filter({hasText: 'Cleanups'});
-    await tip.filter({hasText: '12.0 GB'}).waitFor();
+    await tip.filter({hasText: '12 GB'}).waitFor();
     assert.equal(await days.nth((await days.count()) - 2).getAttribute('tabindex'), '0');
     await tab.keyboard.press('Escape');
     await tip.waitFor({state: 'hidden'});
@@ -245,15 +245,15 @@ for (const width of [390, 2560])
     }));
 
 test('a log with nothing freed shows no card', async () => {
-  const kept = DISK.since;
-  DISK.since = null;
+  const kept = {...DISK};
+  Object.assign(DISK, {since: null, cleanups: 0, measured: {...kept.measured, since: null, cuts: []}});
   try {
     await open('#tab=hosts&token=good', {}, async tab => {
       await tab.getByText('events in the log').waitFor();
       assert.equal(await card(tab).count(), 0);
     });
   } finally {
-    DISK.since = kept;
+    Object.assign(DISK, kept);
   }
 });
 
@@ -265,31 +265,33 @@ test('on a phone the switch has its short names, whole in a wider font too', () 
     assert.deepEqual(await tab.evaluate(shortened), []);
   }));
 
-test('the filter by time goes for the whole card, is kept, and old days are pale and said apart', async () => {
-  const kept = {since: DISK.since, cuts: DISK.cuts};
+test('the filter by time goes for the whole card and is kept, and only measured sizes are on it', async () => {
+  const kept = {...DISK};
   const day = new Date(Date.now() - 99 * 86_400_000).toISOString().slice(0, 10);
-  DISK.since = `${day}T09:00:00Z`;
-  DISK.cuts = [...DISK.cuts!, {day, host: 'studio', repo: 'storefront', swept: false, high: true, bytes: 500e9, cleanups: 1, largest: 500e9}];
-  const exact = kept.cuts!.reduce((n, c) => n + c.bytes, 0);
+  const old = {day, host: 'studio', repo: 'storefront', swept: false, bytes: 500e9, cleanups: 1, largest: 500e9};
+  const measured = {...kept.measured, since: `${day}T09:00:00Z`, cuts: [...kept.measured.cuts!, old]};
+  const total = measured.cuts.reduce((n, c) => n + c.bytes, 0);
+  Object.assign(DISK, {
+    since: new Date(Date.now() - 120 * 86_400_000).toISOString(), cleanups: 999, measured,
+    mac_cleanups: {[day]: 4, [new Date().toISOString().slice(0, 10)]: 1},
+  });
   try {
     await open('#tab=hosts&token=good', {}, async tab => {
       const radio = (name: string) => tab.getByRole('radio', {name, exact: true});
-      const shared = tab.locator('[data-shared]');
       // All time first: 100 days, so weeks.
-      await tab.getByText(`up to ${size(exact + 500e9)}`, {exact: true}).waitFor();
-      await tab.getByText(`${size(exact)} of it exact`, {exact: true}).waitFor();
-      await tab.getByText('Pale, and ≤: counted with shared files, so the real number is lower').waitFor();
-      await tab.getByText(/^Exact part only: /).waitFor();
+      await tab.getByText(size(total), {exact: true}).waitFor();
+      await tab.getByText(/, measured since \d+ \w+$/).waitFor();
+      const rest = tab.getByText(new RegExp(`^999 cleanups since \\d+ \\w+: ${measured.cleanups} with a measured size, 5 on a Mac, where sizes cannot be measured yet, ${999 - 5 - measured.cleanups} not measured exactly\\. Only the first are counted here\\.$`));
+      await rest.waitFor();
       assert.equal(await radio('All time').getAttribute('aria-checked'), 'true');
       await tab.getByRole('group', {name: /^Freed a week/}).waitFor();
-      assert.equal(await shared.count(), 1);
+      assert.equal(await tab.getByText(/up to|of it exact/).count(), 0);
       await radio('30 days').click();
       const days = tab.getByRole('group', {name: /^Freed a day/}).getByRole('button');
-      await tab.getByText(size(exact), {exact: true}).waitFor();
-      // Nothing before the log began, and nothing old in the last 30 days.
+      await tab.getByText(size(total - 500e9), {exact: true}).waitFor();
       assert.equal(await days.count(), 30);
-      assert.equal(await shared.count(), 0);
-      assert.equal(await tab.getByText('counted with shared files').count(), 0);
+      // Of all time, whatever the period.
+      await rest.waitFor();
       await radio('7 days').click();
       assert.equal(await days.count(), 7);
       await tab.getByText('in the last 7 days', {exact: false}).waitFor();
@@ -299,6 +301,7 @@ test('the filter by time goes for the whole card, is kept, and old days are pale
     });
   } finally {
     Object.assign(DISK, kept);
+    delete DISK.mac_cleanups;
   }
 });
 
@@ -362,4 +365,13 @@ test('the project list is not there before the card above it has its answer', ()
     answer();
     await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
     await project.waitFor();
+  }));
+
+test('a period says its length only once all of it is measured', () =>
+  // The fixture's log is measured since 16 days ago.
+  open('#tab=hosts&token=good', {}, async tab => {
+    await tab.getByRole('radio', {name: '30 days', exact: true}).click();
+    await tab.getByText(/^cleared on 2 machines, measured since \d+ \w+$/).waitFor();
+    await tab.getByRole('radio', {name: '7 days', exact: true}).click();
+    await tab.getByText('cleared on 2 machines in the last 7 days', {exact: true}).waitFor();
   }));

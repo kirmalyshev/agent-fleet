@@ -2182,6 +2182,22 @@ profile = "devin"
         }
         // A bad section fails its own reader, not the others of the machine file.
         assert!(registered(dir.path()).unwrap().is_empty());
+        for (name, ok) in [
+            ("home-mac_2.lan", true),
+            (&"n".repeat(32), true),
+            (&"n".repeat(33), false),
+            ("", false),
+            ("home mac", false),
+            ("a&c=1", false),
+            ("büro", false),
+        ] {
+            std::fs::write(
+                dir.path().join("fleet.toml"),
+                format!("[phones]\nlisten = \"127.0.0.1:1\"\nname = \"{name}\"\n"),
+            )
+            .unwrap();
+            assert_eq!(phones_config(dir.path()).is_ok(), ok, "{name:?}");
+        }
     }
 
     /// The machine's file is also the fleet config of a checkout with none, so `[phones]`, and

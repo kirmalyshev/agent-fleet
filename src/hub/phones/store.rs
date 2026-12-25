@@ -214,13 +214,18 @@ impl Phones {
     }
 
     /// What the app reads from a QR code: where the hub is, the key it must hold to be heard,
-    /// and the code.
-    pub(super) fn link(&self, address: &str, code: &[u8; CODE_LEN]) -> String {
-        format!(
+    /// the code, and what to call the hub.
+    pub(super) fn link(&self, address: &str, name: &str, code: &[u8; CODE_LEN]) -> String {
+        let mut link = format!(
             "agentfleet://pair?v=1&a={address}&k={}&c={}",
             hex(&self.public),
             hex(code)
-        )
+        );
+        if !name.is_empty() {
+            link += "&name=";
+            link += name;
+        }
+        link
     }
 
     /// What a phone must know before it can say anything to this hub.
@@ -661,6 +666,15 @@ mod tests {
         let names: Vec<String> = phones.devices().into_iter().map(|d| d.name).collect();
         assert_eq!(names[..3], ["a_2Jb", "same", "same 2"]);
         assert!(names[3].len() <= MAX_NAME);
+    }
+
+    #[test]
+    fn a_link_carries_the_hubs_name_when_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let link = |name| phones.link("hub:1", name, &[0; CODE_LEN]);
+        assert!(link("desk-1.lan_x").ends_with("&name=desk-1.lan_x"));
+        assert!(!link("").contains("name="));
     }
 
     #[test]
