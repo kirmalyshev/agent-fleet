@@ -687,7 +687,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
-| `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept` (every size as written, measured or not: for a page from before), `high` (of them, what was counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new. `measured` is the same report of only the measured bytes (#2102), the one the card and `stats --disk` show: what a record names as `measured=<bytes>` after a freed size (the disk blocks that came free, where no clone shares them; no writer yet), and, before 2027-01-01, the tree of a retire's answer with `unshared` from a host none of whose retires name a path under `/Users/`. `mac_cleanups` counts by day the unmarked cleanups of the other hosts, whose sizes are in no measured sum |
+| `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept` (every size as written, measured or not: for a page from before), `high` (of them, what was counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new. `measured` is the same report of only the measured bytes (#2102), the one the card and `stats --disk` show: what a record names as `measured=<bytes>` after a freed size (the disk blocks that came free, where no clone shares them: ext2, ext3, ext4 and tmpfs on Linux, never macOS; every pass writes it after each size, 0 where nothing was measured, and never counts Docker's own figure or the disk's difference around a repository's `clean`), and, before 2027-01-01, the tree of a retire's answer with `unshared` from a host none of whose retires name a path under `/Users/`. `mac_cleanups` counts by day the unmarked cleanups of the other hosts, whose sizes are in no measured sum |
 | `GET` | `/did` | what the fleet did (#2008), read off the log: `today`, `since` (the first day `merges`, `reviews`, `asked_operator`, `asked_leads` are recorded), `prs` (each `{repo, pr, merged, ready_min, reviewed, sent_back}`: merged by `merge.done` or `pr.state`, reviewed by a `CHANGES` tell, a `review.posted` or a `merge.done`, `sent_back` by a `CHANGES` tell, `ready_min` from the first `READY` tell) and `questions` (`{day, lead, n}`; `lead` null: an agent's `ask.raised` to the operator; else an `ASK`/`QUESTION` tell of one declared no lead to one an agent reports to, or an `ask.raised` to one, under the name now of the lead declared of a lead level: that one, else the first above it, else `Others`) and `waits` (`{day, on, lead, seconds}`, `lead`: the one that waited leads others: the time an agent was up, had a task that had not ended and was `idle`, `done` or `blocked`; `on` is the first of `operator` (its open question), `ci` (pending checks of its PR, which is the PR its tells first named), `lead` (its open question card to one, or a tell that waits on its lead as `agent-fleet leads` counts it, unsettled by a tell or the lead's `review.verdict` and with no merge), else `unknown`; nothing for one `idle` or `done` whose last tell is a `DONE` or whose PRs are all merged or closed, until its next task). UTC days; the reader picks the period. Token as for `/disk` |
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
@@ -3938,7 +3938,7 @@ a step it does not list changes nothing.
 
 Every step but `stopped` is taken only from the writer of the `started`.
 
-`agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
+`agent-fleet merge --batch <owner/repo> [--only <pr>,<pr>] [--max 4] [--dry-run]` runs one, on the merge host, from
 a checkout the host serves (`[repos]`, or its `--repo` flag, which the host notes in its data
 dir).
 
@@ -3947,10 +3947,15 @@ dir).
 - **Gathered:** open PRs of the repository with a kept `ready` that pass every rule of a single
   merge that needs no gate, with green required checks, no draft, and not already blamed by a
   batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
-  `up_to_date`.
-- **Order:** `Fixes-main` first, then the oldest READY. While the base is red only its fix, alone.
+  `up_to_date`. With `--only`, the PRs it names and no other, under the same rules.
+- **Order:** `Fixes-main` first, then as `--only` names them, else the oldest READY. While the base
+  is red only its fix, alone.
   A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or
   `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
+- **One owner:** at most one PR of a batch changes a file the base's `rebuild.sh --list` names
+  (two built files that merge without a conflict may match no source, and the stack builds only
+  on a conflict), and, under `merge-gate.sh`, at most one changes the reducer's paths, so a replay
+  difference is one PR's. The others are said and wait.
 - **One PR** is the plain merge, with no batch.
 - **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`, built
   files rebuilt). A PR that conflicts is left out. The gate gets the tip and

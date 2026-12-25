@@ -13,7 +13,7 @@
 //! `retire/serve.rs`.
 
 use crate::cleared::Cleared;
-use crate::freed::UNSHARED;
+use crate::freed::{MEASURED, UNSHARED};
 use crate::mux::Mux;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
@@ -1366,7 +1366,8 @@ pub async fn sweep(
     for x in &found.take {
         match take_extra(&plan, x, None).await {
             Ok((size, repo, _)) => {
-                clean.extra_freed += size.freed;
+                clean.extra_freed += size.disk;
+                clean.extra_measured += size.measured();
                 clean.cleared.tree_freed(repo.as_deref(), &size);
                 clean.extra_taken.push(x.display().to_string());
             }
@@ -2139,6 +2140,11 @@ pub struct Clean {
     pub stopped: String,
     /// Bytes removing the tree freed: measured before, reported only once it is gone.
     pub freed: Option<u64>,
+    /// Of `freed`, `cache_freed`, `extra_freed` and `transcripts_freed`, what was measured.
+    pub measured: u64,
+    pub cache_measured: u64,
+    pub extra_measured: u64,
+    pub transcripts_measured: u64,
     /// The tree that is still there after its removal answered success, and what it holds.
     pub left: Option<(String, Option<u64>)>,
     /// Bytes in agent-named cache dirs removed with the tree.
@@ -2158,6 +2164,12 @@ pub struct Clean {
     pub cleared: Cleared,
 }
 
+/// One size of a retire's answer, as `freed` reads it back.
+fn freed_said(bytes: u64, measured: u64) -> String {
+    let size = crate::scan::bytes(bytes);
+    format!("freed {size} {UNSHARED} {MEASURED}{measured}")
+}
+
 impl Clean {
     /// The one-line account, e.g. "stopped 12 TERM; freed 3.6 GB"; empty when it did neither.
     pub fn text(&self) -> String {
@@ -2166,7 +2178,7 @@ impl Clean {
             if !out.is_empty() {
                 out += "; ";
             }
-            out += &format!("freed {} {UNSHARED}", crate::scan::bytes(b));
+            out += &freed_said(b, self.measured);
         }
         if let Some((path, held)) = &self.left {
             if !out.is_empty() {
@@ -2187,10 +2199,8 @@ impl Clean {
             if !out.is_empty() {
                 out += "; ";
             }
-            out += &format!(
-                "cache freed {} {UNSHARED}",
-                crate::scan::bytes(self.cache_freed)
-            );
+            out += "cache ";
+            out += &freed_said(self.cache_freed, self.cache_measured);
         }
         if !self.cache_notes.is_empty() {
             if !out.is_empty() {
@@ -2203,9 +2213,9 @@ impl Clean {
                 out += "; ";
             }
             out += &format!(
-                "worktrees taken: {} (freed {} {UNSHARED})",
+                "worktrees taken: {} ({})",
                 self.extra_taken.join(", "),
-                crate::scan::bytes(self.extra_freed)
+                freed_said(self.extra_freed, self.extra_measured)
             );
         }
         if !self.extra_left.is_empty() {
@@ -2218,10 +2228,8 @@ impl Clean {
             if !out.is_empty() {
                 out += "; ";
             }
-            out += &format!(
-                "transcripts freed {} {UNSHARED}",
-                crate::scan::bytes(self.transcripts_freed)
-            );
+            out += "transcripts ";
+            out += &freed_said(self.transcripts_freed, self.transcripts_measured);
         }
         out
     }
@@ -2445,6 +2453,7 @@ async fn finish_leaving(
     match tree.try_exists() {
         Ok(false) => {
             clean.freed = before.map(|s| s.disk);
+            clean.measured = before.map_or(0, |s| s.measured());
             // A script's tree: what it left running is stopped once the tree is gone.
             let after = own_services(plan.protect.as_deref(), &real);
             stop_services(&real, &after, &mut clean).await;
@@ -2455,9 +2464,7 @@ async fn finish_leaving(
                 Err(e) => clean.slot = Some(format!("dev slot not freed yet: {e:#}")),
             }
             if let Some(s) = before {
-                clean
-                    .cleared
-                    .tree(repo.as_deref(), s.disk, s.built.disk, s.packages.disk);
+                clean.cleared.tree_freed(repo.as_deref(), &s);
             }
         }
         _ => clean.left = Some((wt.to_string(), before.map(|s| s.disk))),
@@ -2471,7 +2478,8 @@ async fn finish_leaving(
     for x in plan.extra {
         match take_extra(plan, x, decide).await {
             Ok((size, repo, stashed)) => {
-                clean.extra_freed += size.freed;
+                clean.extra_freed += size.disk;
+                clean.extra_measured += size.measured();
                 clean.cleared.tree_freed(repo.as_deref(), &size);
                 clean.extra_taken.push(match stashed {
                     Some(f) => format!("{} (changes stashed in {})", x.display(), f.display()),
@@ -2491,6 +2499,7 @@ async fn finish_leaving(
         match crate::cache::remove_unused(dir).await {
             Ok(Some(f)) => {
                 clean.cache_freed += f.bytes;
+                clean.cache_measured += f.measured;
                 clean
                     .cleared
                     .add(None, crate::sweep::cache_kind(dir), f.bytes);
@@ -2505,7 +2514,8 @@ async fn finish_leaving(
     // also encodes a live path stays (`remove_dead` proves the negative itself).
     for dir in plan.transcripts {
         if let Some(b) = crate::transcripts::remove_dead(dir) {
-            clean.transcripts_freed += b;
+            clean.transcripts_freed += b.disk;
+            clean.transcripts_measured += b.measured();
         }
     }
     Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
@@ -8103,8 +8113,9 @@ profile = "p"
         assert_eq!(
             clean.text(),
             format!(
-                "freed {} unshared",
-                crate::scan::bytes(clean.freed.unwrap())
+                "freed {} unshared measured={}",
+                crate::scan::bytes(clean.freed.unwrap()),
+                clean.measured
             )
         );
     }
@@ -11095,6 +11106,7 @@ profile = "p"
             std::fs::create_dir_all(d).unwrap();
             std::fs::write(d.join("s.jsonl"), "x".repeat(64)).unwrap();
         }
+        let held: u64 = folders.iter().map(|d| crate::tmpdir::sizes(d).disk).sum();
         let plan = Plan {
             transcripts: &folders,
             devin: &[],
@@ -11105,7 +11117,7 @@ profile = "p"
         for d in &folders {
             assert!(!d.exists(), "{} still there", d.display());
         }
-        assert_eq!(clean.transcripts_freed, 128);
+        assert_eq!(clean.transcripts_freed, held);
         let t = clean.text();
         assert!(t.contains("transcripts freed"), "{t}");
     }

@@ -1015,6 +1015,7 @@ impl Host {
             let trep =
                 crate::sweep::reap_retired(agent, &job.live_names, cache.as_deref(), probe).await;
             rep.freed += trep.freed;
+            rep.measured += trep.measured;
             rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
@@ -1229,6 +1230,7 @@ impl Host {
                 .await;
             }
             rep.freed += pads.freed + trep.freed;
+            rep.measured += pads.measured + trep.measured;
             rep.cleared.absorb(&pads.cleared);
             rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(pads.removed);
@@ -1315,6 +1317,7 @@ impl Host {
                     tdirs.push(job.scratch.clone());
                     let got = crate::transcripts::sweep(&tdirs, &roots, &job.transcript_claimed);
                     rep.freed += got.bytes;
+                    rep.measured += got.measured;
                     rep.cleared
                         .add(None, crate::cleared::TRANSCRIPTS, got.bytes);
                     rep.transcripts = got;
@@ -1447,9 +1450,10 @@ impl Host {
                     } else {
                         format!("; processes nothing could be read of: {unseen:?}")
                     };
-                    let bytes = size.freed;
+                    let bytes = size.disk;
                     eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
                     rep.freed += bytes;
+                    rep.measured += size.measured();
                     let repo = repo.file_name().and_then(|n| n.to_str());
                     rep.cleared.tree_freed(repo, &size);
                     rep.removed
