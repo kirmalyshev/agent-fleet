@@ -1,15 +1,18 @@
 //! What waits on each lead (#2009): a direct report's message that asks something of its lead,
 //! kept until a reply settles it, and where the reports' trees were changing files. Read by
 //! `lead_advice`.
+//!
+//! One wait per report and lead (a card is its own): a `GO` on one task also ends the wait on
+//! another, so the hours waited are a lower bound.
 
 use super::*;
 use crate::event::{PrPhase, Verdict};
 use chrono::Duration;
 
 /// The `msg.sent` kinds with which a report waits on its lead.
-const WAIT_KINDS: [&str; 6] = ["READY", "QUESTION", "ASK", "BLOCKED", "DECIDE", "PLAN"];
+pub(crate) const WAIT_KINDS: [&str; 6] = ["READY", "QUESTION", "ASK", "BLOCKED", "DECIDE", "PLAN"];
 /// The kinds that settle a wait, told to the one who waits. An `ACK` or `INFO` does not.
-const SETTLE_KINDS: [&str; 4] = ["GO", "CHANGES", "ANSWER", "MERGED"];
+pub(crate) const SETTLE_KINDS: [&str; 4] = ["GO", "CHANGES", "ANSWER", "MERGED"];
 /// The kind of a wait on a card (`ask.raised` addressed to the lead).
 pub const CARD: &str = "CARD";
 

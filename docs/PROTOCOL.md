@@ -2353,7 +2353,7 @@ read a fleet.toml that sets them. Set them only once the new binary runs on ever
 reads that file; absent, they change nothing.
 
 `[lead_limits."owner/repo"]` in the machine's fleet.toml (#2009) sets when `agent-fleet leads`
-calls a lead of the repository overloaded: `reports` (10), `waited_hours` (4.0), `oldest_min`
+calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0), `oldest_min`
 (30), `hold_min` (30). Rollout of the key `lead_limits`: a binary from before refuses a
 fleet.toml with the table, so set it only once every `agent-fleet` on the machine knows it, and
 remove it before a rollback.

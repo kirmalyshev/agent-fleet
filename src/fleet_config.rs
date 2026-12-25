@@ -698,7 +698,7 @@ impl Default for LeadLimits {
     fn default() -> Self {
         Self {
             reports: 10,
-            waited_hours: 4.0,
+            waited_hours: 3.0,
             oldest_min: 30,
             hold_min: 30,
         }
