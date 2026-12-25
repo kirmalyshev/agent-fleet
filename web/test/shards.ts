@@ -49,7 +49,11 @@ export function short(report: string, names: string[], source: (name: string) =>
   });
 }
 
+/** `true` runs the tests under Node, as before #1989: the way back, if Bun fails them. */
+export const ON_NODE: boolean = false;
+
 function run(files: string[], env = process.env): number {
+  if (ON_NODE) return spawnSync('node', ['--test', ...files.map(name => here + name)], {stdio: 'inherit', env}).status ?? 1;
   const dir = mkdtempSync(join(tmpdir(), 'shard-'));
   try {
     const report = join(dir, 'junit.xml');
