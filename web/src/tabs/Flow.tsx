@@ -3,9 +3,11 @@ import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age} from '../board.ts';
+import type {Did} from '../did.ts';
 import {Page} from '../Page.tsx';
 import {flowFacts, type Flow} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
+import {DidCard} from './DidCard.tsx';
 import {Facts} from './Facts.tsx';
 import type {TabProps} from './tab.ts';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
@@ -21,10 +23,13 @@ const COLUMNS: Column<Row>[] = [
 
 export function FlowTab({title, filter, onFilter, token}: TabProps) {
   const flow = useAsked<Flow>('/flow', token, 300_000);
+  // A hub from before has no `/did`: then there is no card.
+  const did = useAsked<Did>('/did', token, 300_000);
   const projects = Object.entries(flow ?? {}).filter(([name]) => matches(filter, name));
   return (
     <Page title={title} summary="For each project: how long a ready change takes to merge, and what waits for a review." filter={filter} onFilter={onFilter}>
       <VStack gap={6}>
+        {did && <DidCard did={did} />}
         {!flow ? (
           <Text color="secondary">Reading the log…</Text>
         ) : !projects.length ? (

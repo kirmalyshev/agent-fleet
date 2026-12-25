@@ -424,13 +424,15 @@ pub fn render(r: &Report) -> String {
         });
     }
     // The last row is apart: a lead with nothing else to wait for waits for its team's work.
-    for (label, on, lead) in [
+    let waiting = [
         ("hours waiting for you", On::Operator, None),
         ("hours waiting for CI", On::Ci, None),
         ("hours waiting for a lead", On::Lead, None),
         ("hours waiting, not known", On::Unknown, Some(false)),
         ("hours a lead stood, team", On::Unknown, Some(true)),
-    ] {
+    ];
+    // A hub from before counts no waiting: no rows, not zeros.
+    for (label, on, lead) in waiting.into_iter().filter(|_| r.since.waiting.is_some()) {
         row(label, &|w| {
             let seconds: u64 = r
                 .waits
@@ -595,6 +597,9 @@ mod tests {
             text.contains("questions to you                     0         1         1\n"),
             "{text}"
         );
+        let mut before = r.clone();
+        before.since.waiting = None;
+        assert!(!render(&before).contains("hours"), "{}", render(&before));
     }
 
     /// One agent with a task stands still for a day: each hour counts once, for the first of the
