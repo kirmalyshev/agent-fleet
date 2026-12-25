@@ -7,3 +7,9 @@ All data is invented. Seen only on an iPhone simulator and an Android emulator.
   the board's ordinary text box, in the same run, lost none. Cyrillic was not typed on Android:
   the driver did not switch the keyboard's language.
 - `*-results.json`: each step of those runs, with what the program in the pane read.
+
+## Second Android round: an ordinary field types into the pane (run 51733876960)
+
+`android-field-*`: Gboard told to make no suggestions; every step passed, 220 characters and
+Cyrillic included. `android-field-stock-*`: Gboard as shipped; only Cyrillic failed. One run each,
+emulator only. iOS was not run with the field.
