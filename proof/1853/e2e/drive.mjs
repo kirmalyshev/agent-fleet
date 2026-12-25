@@ -14,6 +14,7 @@ const driver = await remote({
   hostname: '127.0.0.1',
   port: 4723,
   logLevel: 'warn',
+  strictSelectors: false,
   connectionRetryTimeout: 900000,
   capabilities: isIos
     ? {platformName: 'iOS', 'appium:automationName': 'XCUITest', 'appium:udid': process.env.UDID, 'appium:app': app, 'appium:wdaLaunchTimeout': 600000, 'appium:forceAppLaunch': true, 'appium:newCommandTimeout': 600}
@@ -55,7 +56,7 @@ const fleet = (...args) =>
   execFileSync(hubBin, ['--instance', 'proof', '--token-file', `${work}/token`, '--hub', 'http://127.0.0.1:17710', '--as', `agent:${host}/demo/shop-lead`, ...args], {env: {...process.env, AGENT_FLEET_HOME: `${work}/fleet`}});
 function ask(id, question) {
   fleet('task', 'add', id, '--title', question);
-  fleet('ask', id, question);
+  fleet('ask', id, question, '--rule', 'demo rule', '--why', 'The proof needs a question on the board.');
 }
 
 const typed = () => (existsSync(`${work}/coordinator.typed`) ? readFileSync(`${work}/coordinator.typed`, 'utf8') : '');
@@ -85,16 +86,23 @@ const keys = async text => {
 };
 const bar = label => tap(isIos ? containing(label) : containing(label));
 
-async function openPane() {
-  await bar('Panes');
-  await sleep(1000);
-  await tap(containing('Coordinator'));
-  await sleep(3000);
+/** The keyboard up over the pane, without moving from the page it is on. */
+async function focusTerminal() {
+  if (await driver.$(keyboardRoot).isExisting()) return;
   // The terminal is what fills the middle of the screen.
   const {width, height} = await driver.getWindowSize();
   await driver.action('pointer', {parameters: {pointerType: 'touch'}}).move({x: Math.round(width / 2), y: Math.round(height * 0.3)}).down().up().perform();
   await driver.$(keyboardRoot).waitForExist({timeout: 15000, timeoutMsg: 'the keyboard did not open'});
 }
+async function openPane() {
+  await bar('Panes');
+  await sleep(1000);
+  await tap(containing('Coordinator'));
+  await sleep(3000);
+  await focusTerminal();
+}
+const gatewayPid = () => Number(readFileSync(`${work}/gateway.pid`, 'utf8'));
+const onApp = what => driver.execute(`mobile: ${what}`, isIos ? {bundleId: appId} : {appId});
 
 await step('01-board-loads', async () => {
   await see('Inbox', 90000);
@@ -138,44 +146,62 @@ await step('08-key-row', async () => {
 await step('09-after-background', async () => {
   await driver.execute('mobile: backgroundApp', {seconds: 60});
   await sleep(3000);
-  await openPane().catch(async () => {
-    // Already on the pane: the tap alone brings the keyboard back.
-    await driver.$(keyboardRoot).waitForExist({timeout: 5000});
-  });
+  await focusTerminal();
   const from = typed().length;
   await keys('back\r');
   return got(from, 'back\r');
 });
-await step('10-gateway-gone', async () => {
+await step('10-pane-after-gateway', async () => {
+  process.kill(gatewayPid());
+  await sleep(5000);
+  await shot('10-pane-gateway-gone');
+  await sleep(60000);
+  execFileSync(scratch, ['gateway', work]);
+  await sleep(8000);
+  await focusTerminal();
+  const from = typed().length;
+  await keys('again\r');
+  return got(from, 'again\r');
+});
+await step('11-board-after-gateway', async () => {
   await driver.hideKeyboard().catch(() => {});
-  await driver.execute('mobile: terminateApp', isIos ? {bundleId: appId} : {appId});
-  await driver.execute('mobile: activateApp', isIos ? {bundleId: appId} : {appId});
+  await onApp('terminateApp');
+  await onApp('activateApp');
   await see('Inbox', 60000);
   await bar('Inbox');
-  process.kill(Number(readFileSync(`${work}/gateway.pid`, 'utf8')));
+  process.kill(gatewayPid());
   await see('unreachable', 30000);
-  await shot('10-gateway-gone-said');
+  await shot('11-board-gateway-gone');
   await sleep(60000);
   execFileSync(scratch, ['gateway', work]);
   ask('green', 'Ship the green button?');
   await see('Ship the green button?', 60000);
   return 'said unreachable, then showed a new question with no reload';
 });
-await step('11-pane-after-gateway', async () => {
-  await openPane();
-  const from = typed().length;
-  await keys('again\r');
-  return got(from, 'again\r');
-});
 await step('12-start-with-no-gateway', async () => {
-  await driver.execute('mobile: terminateApp', isIos ? {bundleId: appId} : {appId});
-  process.kill(Number(readFileSync(`${work}/gateway.pid`, 'utf8')));
-  await driver.execute('mobile: activateApp', isIos ? {bundleId: appId} : {appId});
+  await onApp('terminateApp');
+  process.kill(gatewayPid());
+  await onApp('activateApp');
   await see('hub not reachable', 60000);
   await shot('12-start-said');
   execFileSync(scratch, ['gateway', work]);
   await see('Inbox', 60000);
   return 'said hub not reachable, then loaded by itself';
+});
+// A link that goes silent and is not closed, as after sleep or a change of network. What is
+// typed waits in the stopped process here; on a real network it would be lost.
+await step('13-silent-link', async () => {
+  await openPane();
+  const from = typed().length;
+  process.kill(gatewayPid(), 'SIGSTOP');
+  try {
+    await keys('silent\r');
+    await sleep(75000);
+    await shot('13-silent-link-after-75s');
+  } finally {
+    process.kill(gatewayPid(), 'SIGCONT');
+  }
+  return got(from, 'silent\r');
 });
 
 await driver.deleteSession();

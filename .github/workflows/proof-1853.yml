@@ -38,7 +38,7 @@ jobs:
     - name: Drive it on the emulator
       uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
       with:
-        api-level: 34
+        api-level: 35
         target: google_apis
         arch: x86_64
         profile: pixel_6
