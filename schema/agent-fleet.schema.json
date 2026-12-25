@@ -1326,6 +1326,43 @@
           ],
           "type": "string"
         },
+        "GiveupRequested": {
+          "additionalProperties": false,
+          "description": "A give-up of a tree nobody owns (#1830), asked of the host the tree is on. That host checks\nthe event's actor against its own record, as for `retire --worktree --give-up` run there.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "description": "The tree, as that host spells it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "path"
+          ],
+          "type": "object"
+        },
+        "GiveupResult": {
+          "additionalProperties": false,
+          "description": "The `giveup.requested` named by `re`, answered by the host it names.",
+          "properties": {
+            "ok": {
+              "description": "Whether the tree is gone.",
+              "type": "boolean"
+            },
+            "text": {
+              "description": "What `retire` prints on that host.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "text"
+          ],
+          "type": "object"
+        },
         "Handoff": {
           "additionalProperties": false,
           "properties": {
@@ -5199,6 +5236,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/GiveupRequested"
+            },
+            "type": {
+              "const": "giveup.requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GiveupResult"
+            },
+            "type": {
+              "const": "giveup.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/TreesRequested"
             },
             "type": {
@@ -5900,6 +5969,15 @@
     },
     "state": {
       "$defs": {
+        "ActorKind": {
+          "enum": [
+            "agent",
+            "human",
+            "host",
+            "hub"
+          ],
+          "type": "string"
+        },
         "Agent": {
           "properties": {
             "bg_job": {
@@ -7257,6 +7335,78 @@
           "required": [
             "text",
             "since"
+          ],
+          "type": "object"
+        },
+        "Giveup": {
+          "description": "A give-up asked of a host, keyed in `State.giveups` by its `giveup.requested` event id.",
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "by_kind": {
+              "$ref": "#/$defs/ActorKind"
+            },
+            "request": {
+              "$ref": "#/$defs/GiveupRequested"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GiveupResult"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "by",
+            "by_kind",
+            "since"
+          ],
+          "type": "object"
+        },
+        "GiveupRequested": {
+          "additionalProperties": false,
+          "description": "A give-up of a tree nobody owns (#1830), asked of the host the tree is on. That host checks\nthe event's actor against its own record, as for `retire --worktree --give-up` run there.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "description": "The tree, as that host spells it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "path"
+          ],
+          "type": "object"
+        },
+        "GiveupResult": {
+          "additionalProperties": false,
+          "description": "The `giveup.requested` named by `re`, answered by the host it names.",
+          "properties": {
+            "ok": {
+              "description": "Whether the tree is gone.",
+              "type": "boolean"
+            },
+            "text": {
+              "description": "What `retire` prints on that host.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "text"
           ],
           "type": "object"
         },
@@ -13491,6 +13641,13 @@
             "$ref": "#/$defs/GivenWork"
           },
           "description": "What came of each task given on the board (#1535), keyed by the `TASK`'s event id; at\nmost `MAX_GIVEN_WORK`.",
+          "type": "object"
+        },
+        "giveups": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Giveup"
+          },
+          "description": "`giveup.requested` and its answer, keyed by the request's event id.",
           "type": "object"
         },
         "gone": {
