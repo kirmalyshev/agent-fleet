@@ -6,10 +6,11 @@
 //! job — so a host watching `--lock heavy=<dir>` reports the queue with no wire change.
 //!
 //! Admission is local, never through the hub: each waiter re-runs the same rule under a flock
-//! on `heavy.flock`. The oldest live waiter goes first; it is admitted when no heavy job runs,
-//! or when the machine's 1-minute load per core is under `[heavy] max_load_per_core`, the last
-//! admission is at least 60 s old (the load already shows that job) and memory is not
-//! critically low. A dead ticket — its pid gone, or its recorded start no longer matching — is
+//! on `heavy.flock`. The oldest live waiter goes first. No job is admitted while the machine is
+//! under the memory floor (little memory available, or swap nearly full), except one: a waiter
+//! of 15 minutes goes while no heavy job runs. A job beyond the first also needs the 1-minute
+//! load per core under `[heavy] max_load_per_core` and the last admission at least 60 s old
+//! (the load already shows that job). A dead ticket — its pid gone, or its recorded start no longer matching — is
 //! pruned by whichever process next takes the lock.
 
 use std::path::{Path, PathBuf};
@@ -26,6 +27,11 @@ const POLL: std::time::Duration = std::time::Duration::from_secs(5);
 /// The gap an admission after the first needs from the previous one, so the load has had a
 /// minute to show that job.
 const ADMIT_EVERY_S: i64 = 60;
+/// A waiter this old goes under the memory floor while no heavy job runs, so a machine that
+/// stays short of memory still works through its queue.
+const RELEASE_AFTER_S: i64 = 15 * 60;
+/// Swap this full counts as under the memory floor.
+const SWAP_FULL: f64 = 0.9;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
 
@@ -34,7 +40,7 @@ const SCOPE_MAX: usize = 200;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rule {
     pub max_load_per_core: f64,
-    /// Bytes the machine must still have available for a job beyond the first to be admitted.
+    /// Bytes the machine must still have available for a job to be admitted.
     pub min_memory_free: u64,
 }
 
@@ -46,6 +52,16 @@ pub struct Measure {
     /// Bytes the machine still has available. `None` — the platform cannot say — never reads
     /// as critical.
     pub memory_free: Option<u64>,
+    pub swap_used: u64,
+    /// 0 where the machine has no swap, or cannot say.
+    pub swap_total: u64,
+}
+
+impl Measure {
+    fn under_floor(&self, rule: &Rule) -> bool {
+        self.memory_free.is_some_and(|f| f < rule.min_memory_free)
+            || (self.swap_total > 0 && self.swap_used as f64 >= SWAP_FULL * self.swap_total as f64)
+    }
 }
 
 /// The machine read for one admission check (`crate::stats::machine_usage`).
@@ -57,6 +73,8 @@ pub fn measure() -> Measure {
             c => m.load1 / c as f64,
         },
         memory_free: (m.memory_total > 0).then(|| m.memory_total.saturating_sub(m.memory_used)),
+        swap_used: m.swap_used,
+        swap_total: m.swap_total,
     }
 }
 
@@ -141,7 +159,8 @@ pub fn admit(
 
 /// One admission pass under the queue lock — the whole rule every waiter re-runs: dead
 /// tickets and dead running marks go, `me`'s ticket is made to stand, and `me` is admitted
-/// when it is the oldest live waiter and the machine has room for one more job. `register`
+/// when it is the oldest live waiter and the machine has room for one more job (or it has
+/// waited `RELEASE_AFTER_S` with no job running). `register`
 /// runs inside the lock and names the job's pid. `Some(pid)` means `me` may run.
 pub(crate) fn take(
     root: &Path,
@@ -163,21 +182,30 @@ pub(crate) fn take(
         enqueue(root, me.pid, me.scope, me.cwd, now)?;
         waiting = tickets(root);
     }
-    if waiting.first().map(|t| t.pid) != Some(me.pid) {
+    let Some(mine) = waiting.first().filter(|t| t.pid == me.pid) else {
         return Ok(None);
-    }
-    let admit = running(root).is_empty() || {
-        let m = measure();
-        m.load_per_core < rule.max_load_per_core
+    };
+    let m = measure();
+    let low = m.under_floor(rule);
+    let admit = if running(root).is_empty() {
+        !low || now.timestamp() - mine.at >= RELEASE_AFTER_S
+    } else {
+        !low && m.load_per_core < rule.max_load_per_core
             && last_admission(root).is_none_or(|t| {
                 // A `last` in the future — the clock stepped back — reads as spaced, never
                 // as a wall the queue sits behind until real time catches up.
                 t > now.timestamp() || now.timestamp() - t >= ADMIT_EVERY_S
             })
-            && m.memory_free.is_none_or(|f| f >= rule.min_memory_free)
     };
     if !admit {
         return Ok(None);
+    }
+    if low {
+        eprintln!(
+            "agent-fleet: memory is still under the floor after 15 minutes and no heavy job \
+             runs: {} goes through",
+            me.scope
+        );
     }
     let hdir = dir(root);
     std::fs::create_dir_all(hdir.join("running"))?;
@@ -571,6 +599,8 @@ mod tests {
         Measure {
             load_per_core: 99.0,
             memory_free: Some(u64::MAX),
+            swap_used: 0,
+            swap_total: 0,
         }
     }
 
@@ -578,6 +608,8 @@ mod tests {
         Measure {
             load_per_core: 0.1,
             memory_free: Some(u64::MAX),
+            swap_used: 0,
+            swap_total: 0,
         }
     }
 
@@ -686,6 +718,61 @@ mod tests {
             Some(j3.pid())
         );
         j3.stop();
+    }
+
+    #[test]
+    fn the_first_job_waits_for_memory_and_one_goes_after_15_minutes() {
+        let floor = Rule {
+            max_load_per_core: 2.0,
+            min_memory_free: 100,
+        };
+        let short = || Measure {
+            memory_free: Some(99),
+            ..calm()
+        };
+        let swapped = || Measure {
+            swap_used: 90,
+            swap_total: 100,
+            ..calm()
+        };
+        for low in [&short as &dyn Fn() -> Measure, &swapped] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (w1, w2) = (Sleeper::new(), Sleeper::new());
+            let (one, two) = (waiter(w1.pid(), "a", "/w"), waiter(w2.pid(), "b", "/w"));
+            enqueue(root, one.pid, "a", "/w", at(100)).unwrap();
+            enqueue(root, two.pid, "b", "/w", at(100)).unwrap();
+            // Equal ages: the lower pid heads the queue.
+            let (one, two) = if one.pid < two.pid {
+                (one, two)
+            } else {
+                (two, one)
+            };
+            let none = take(root, &floor, &one, low, &mut not_now(), &|| at(999));
+            assert_eq!(none.unwrap(), None);
+            let mut job = Sleeper::new();
+            let got = take(root, &floor, &one, low, &mut || Ok(job.pid()), &|| at(1000));
+            assert_eq!(got.unwrap(), Some(job.pid()));
+            // One only: the next one, as old, waits while that job runs.
+            let none = take(root, &floor, &two, low, &mut not_now(), &|| at(2000));
+            assert_eq!(none.unwrap(), None);
+            job.stop();
+            let next = Sleeper::new();
+            let got = take(root, &floor, &two, low, &mut || Ok(next.pid()), &|| {
+                at(2000)
+            });
+            assert_eq!(got.unwrap(), Some(next.pid()));
+        }
+    }
+
+    #[test]
+    fn swap_under_nearly_full_is_not_under_the_floor() {
+        let m = Measure {
+            swap_used: 89,
+            swap_total: 100,
+            ..calm()
+        };
+        assert!(!m.under_floor(&rule()));
     }
 
     #[test]
@@ -849,16 +936,15 @@ mod tests {
         enqueue(root, w1.pid(), "a", "/w", at(100)).unwrap();
         enqueue(root, w2.pid(), "b", "/w", at(200)).unwrap();
         let tight = || Measure {
-            load_per_core: 0.1,
             memory_free: Some(1),
+            ..calm()
         };
-        // The first job is always admitted; memory rules nothing while nothing runs.
         assert_eq!(
             take(
                 root,
                 &rule,
                 &waiter(w1.pid(), "a", "/w"),
-                &tight,
+                &calm,
                 &mut || Ok(j1.pid()),
                 &|| at(1000)
             )
@@ -881,8 +967,8 @@ mod tests {
         // A machine that cannot say is not condemned: the load and spacing still decide.
         let mut j2 = Sleeper::new();
         let unknown = || Measure {
-            load_per_core: 0.1,
             memory_free: None,
+            ..calm()
         };
         assert_eq!(
             take(

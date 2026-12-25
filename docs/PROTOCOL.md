@@ -1473,11 +1473,12 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `heavy.waiting/`; an admitted job is a mark in `heavy/running/<pid>` under the held lock, whose
   `owner` names the oldest running job and `last` the last admission's unix second. Admission is
   local, never through the hub: every waiter re-runs the same rule under a flock on
-  `heavy.flock`, every 5 s. The oldest live ticket goes first, admitted when no heavy job runs,
-  or when the 1-minute load per core is under `[heavy] max_load_per_core` (default 0: one job at
-  a time), the last admission is
-  60 s old (the load has had a minute to show that job) and the machine's memory is not under the
-  report's floor. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  `heavy.flock`, every 5 s. The oldest live ticket goes first. No job is
+  admitted while the machine is under the memory floor — less available than the report's floor,
+  or swap 90% full or more — except that a ticket 15 minutes old goes while no heavy job runs,
+  and says so. A job beyond the first also needs the 1-minute load per core under
+  `[heavy] max_load_per_core` (default 0: one job at a time) and the last admission 60 s old (the
+  load has had a minute to show that job). A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
@@ -2637,6 +2638,19 @@ command), and a repo the command redirects with `--git-dir` or a `GIT_DIR` assig
 guarded). The HEAD movers it does not match pass too: `pull --rebase`,
 `merge`, `cherry-pick`, `branch -f`, `update-ref`.
 
+On a machine whose fleet.toml sets `[heavy]`, `hook bash` also refuses a heavy command that
+does not go through the queue, and prints it as `agent-fleet run --heavy -- <command>`:
+`cargo build|b|test|t|clippy`, `xcodebuild` (its `-version`, `-list`, `-showsdks`,
+`-showBuildSettings`, `-help` and `-usage` pass), `bun run check`, `test:pg`, `maestro test`,
+`detox test`, `expo run:*`, `react-native run-*`, and whatever `[heavy] commands` lists in the
+nearest `.agent-fleet/fleet.toml` at or above the call's `cwd`. A pattern is the words a command
+starts with; the first is the program, by name or the end of its path, and `*` stands for any
+characters; `bun run`, `npm run`, `pnpm`, `yarn`, `npx`, `bunx`, `xcrun` and a shell before a
+script are also read without themselves. `agent-fleet run` without `--heavy` does not count as
+the queue. A call whose `AGENT_FLEET_HEAVY` names a live job passes, as do a command for another
+machine (`ssh <host> …`) and anything the hook cannot read. A heavy command inside a script the
+hook does not see runs unqueued, unless the script queues it itself.
+
 ```json
 { "hooks": { "PreToolUse": [ { "matcher": "Bash|exec",
   "hooks": [ { "type": "command",
@@ -2965,8 +2979,8 @@ seat released. Any actor may run the foreground mode — the job needs no agent 
 no `[heavy]` section the queue is off and `--heavy` runs at once. A binary from before
 `[heavy]` refuses a fleet.toml that has the section (`FleetConfig` refuses unknown fields):
 remove `[heavy]` from the machine's fleet.toml before rolling a host back.
-`[heavy] commands = [..]` lists the command lines a repository counts as heavy. It is read and
-nothing acts on it yet. A binary from before the key refuses the whole file, so no fleet.toml
+`[heavy] commands = [..]` in a repository's fleet.toml lists the commands it counts as heavy
+(`hook bash`, below). A binary from before the key refuses the whole file, so no fleet.toml
 takes it until the hub and every host run one that knows it.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
