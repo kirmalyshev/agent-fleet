@@ -5,7 +5,8 @@ set -euo pipefail
 system=$1 app=$2 work=$3
 here=$(cd "$(dirname "$0")" && pwd)
 "$here/hubs.sh" up a "$work"
-"$here/hubs.sh" up b "$work"
+# The release run pairs one hub alone.
+[ "$system" = android-release ] || "$here/hubs.sh" up b "$work"
 (cd "$here" && npm install --no-fund --no-audit)
 npm install -g appium@4.1.0
 if [ "$system" = ios ]; then
