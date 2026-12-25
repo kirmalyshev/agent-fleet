@@ -1,5 +1,5 @@
 // Takes the README's picture of the disk card (#1821): the built page on its Hosts tab, dark, fed
-// the invented data of `diskFixture.ts`. `npm run picture:disk` writes docs/images/disk-card.png.
+// the invented data of `diskFixture.ts`. `bun run picture:disk` writes docs/images/disk-card.png.
 // Needs ffmpeg and Playwright's Chromium, as `docs/images/render-diagrams.py` does.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';

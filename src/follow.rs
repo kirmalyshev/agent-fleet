@@ -1,6 +1,6 @@
 //! Following this program's own file: when another build stands at its path, check it and go on
 //! to it. The hub does it after a self-update; a Homebrew install's hub and host after
-//! `brew upgrade` (#1834). Uses no other module.
+//! `brew upgrade` (#1834). Uses no module but `version`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -228,15 +228,6 @@ impl Refusal {
     }
 }
 
-/// The version triple in `agent-fleet <version> [<commit>]` or a bare version.
-pub(crate) fn triple(v: &str) -> Option<(u64, u64, u64)> {
-    let mut n = v.split('.').map(|p| p.parse().ok());
-    match (n.next()?, n.next()?, n.next()?, n.next()) {
-        (Some(a), Some(b), Some(c), None) => Some((a, b, c)),
-        _ => None,
-    }
-}
-
 /// Whether a program of `version`, built from `commit`, may go on to the build that `says` (its
 /// `--version` line) with no clone to ask git in: the same commit or a higher version. A release
 /// is one version; anything else is not proved newer and refused.
@@ -250,7 +241,10 @@ pub(crate) fn version_follows(
     if built.is_some() && built == commit {
         return Ok(());
     }
-    match (triple(version), new.and_then(triple)) {
+    match (
+        crate::version::triple(version),
+        new.and_then(crate::version::triple),
+    ) {
         (Some(old), Some(new)) if new > old => Ok(()),
         _ => Err(Refusal::Definite(format!(
             "it is not a newer version than {version} ({says:?})"
@@ -277,5 +271,9 @@ mod tests {
             assert!(!ok(says), "{says}");
         }
         assert!(version_follows("0.2.0", None, "agent-fleet 0.2.0").is_err());
+        // Releases (#2003): the number must be higher, or the commit the same.
+        let homebrew = |says| version_follows("0.1.2", Some("aaa"), says).is_ok();
+        assert!(homebrew("agent-fleet 0.1.3 bbb"));
+        assert!(!homebrew("agent-fleet 0.1.2 bbb"));
     }
 }

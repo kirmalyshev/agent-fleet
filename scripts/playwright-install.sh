@@ -11,7 +11,7 @@
 limit=${PLAYWRIGHT_TRY_SECONDS:-90}
 [ $# -gt 0 ] || set -- --only-shell chromium
 for try in 1 2; do
-  timeout -k 10 "$limit" npx playwright install "$@" 2>&1 | cat
+  timeout -k 10 "$limit" bun run --bun playwright install "$@" 2>&1 | cat
   [ "${PIPESTATUS[0]}" = 0 ] && exit 0
   echo "::warning::browser install, try $try of 2: failed, or not done in ${limit} s"
 done
