@@ -313,12 +313,17 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and installs it by its full name on
    Linux and Apple Silicon (jobs `homebrew` and `homebrew-proof`). It needs a deploy key with
    write access to the tap, the secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment
-   `homebrew-tap`, which admits only `v*` tags. Without the key, or when the job fails, do it by
-   hand:
+   `homebrew-tap`, which admits only `v*` tags.
+
+   A job of the tag's run that failed for no fault of the commit (a flaky test stops the release
+   too) is run again with `gh run rerun <run> --failed`: the tag stays. Without the key, or when
+   the `homebrew` job cannot do it, do its work by hand from a checkout of the tag, then push:
 
    ```sh
    gh release download v<version> -p SHA256SUMS
-   scripts/homebrew-formula.sh <version> SHA256SUMS > agent-fleet.rb
+   git clone https://github.com/kirmalyshev/homebrew-tap ../homebrew-tap
+   scripts/homebrew-tap-update.sh <version> SHA256SUMS ../homebrew-tap
+   git -C ../homebrew-tap push
    ```
 
 To try the formula before a release, give the script a `file://` folder that holds the two
