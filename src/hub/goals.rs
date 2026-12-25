@@ -13,8 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{Reject, Scope, Shared, operator_only, reject};
 use crate::event::{BOARD_ACTOR, TaskState};
+
 use crate::pr_lifecycle::PrLifecycle;
 use crate::state::{Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level};
+
+pub(super) mod press;
 
 #[derive(Serialize)]
 pub(super) struct GoalsBoard {
@@ -84,9 +87,18 @@ struct Row {
     moved: DateTime<Utc>,
     #[serde(rename = "stillDays", skip_serializing_if = "Option::is_none")]
     still_days: Option<i64>,
+    /// "Not a goal" was pressed and waits for an Undo.
+    #[serde(rename = "notAGoal", skip_serializing_if = "Option::is_none")]
+    not_a_goal: Option<NotAGoal>,
     /// Its place in its project and in "By lead"; not sent.
     #[serde(skip)]
     rank: u8,
+}
+
+#[derive(Serialize)]
+struct NotAGoal {
+    held: String,
+    until: DateTime<Utc>,
 }
 
 #[derive(Serialize, Default, Clone, Copy)]
@@ -275,6 +287,7 @@ impl<'a> Index<'a> {
             tasks,
             moved: g.moved,
             still_days: marks.does_not_move.then(|| (now - g.moved).num_days()),
+            not_a_goal: None,
             rank,
         }
     }
@@ -309,13 +322,23 @@ fn pull(reference: &str) -> Option<Pull> {
 }
 
 /// `board.goals`; `None` while there is no goal, so the board is as it was.
-pub(super) fn board(state: &State, now: DateTime<Utc>) -> Option<GoalsBoard> {
+pub(super) fn board(
+    state: &State,
+    held: &BTreeMap<String, press::HeldClose>,
+    now: DateTime<Utc>,
+) -> Option<GoalsBoard> {
     if state.goals.is_empty() {
         return None;
     }
     let index = Index::new(state);
     let open = || state.goals.iter().filter(|(_, g)| !g.phase().ended());
     let mut rows: Vec<Row> = open().map(|(id, g)| index.row(id, g, now)).collect();
+    for row in &mut rows {
+        row.not_a_goal = held.get(&row.id).map(|h| NotAGoal {
+            held: h.held.clone(),
+            until: h.until,
+        });
+    }
     // What moved last is first among equals.
     rows.sort_by(|a, b| (a.rank, b.moved, &a.id).cmp(&(b.rank, a.moved, &b.id)));
     let projects = projects(state, &rows);
