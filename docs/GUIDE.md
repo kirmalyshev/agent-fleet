@@ -591,6 +591,16 @@ merges on a busy day, typically more than an hour after the merge, so wait for t
 two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
 `doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
+A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
+
+```toml
+[update]
+follow = "releases"   # default: "main"
+```
+
+It then takes the newest release after the commit it runs, a merge alone changes nothing on it, and
+it never goes back to an older one ([details](PROTOCOL.md#self-update)). Remove the table before
+rolling the machine back to a binary from before this setting: that one refuses the file.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself

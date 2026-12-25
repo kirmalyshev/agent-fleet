@@ -438,6 +438,9 @@ struct Machine {
     /// Raw for the same reason (`phones_config`).
     #[serde(default)]
     phones: Option<toml::Value>,
+    /// Raw for the same reason (`update_follows`).
+    #[serde(default)]
+    update: Option<toml::Value>,
 }
 
 impl Machine {
@@ -541,6 +544,35 @@ pub fn tick_config(dir: &Path) -> Result<TickConfig> {
         .unwrap_or_default();
     c.check()?;
     Ok(c)
+}
+
+/// What `[update] follow` names: the commits this machine's self-update takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Follows {
+    /// `origin/main` (on macOS, its newest published build).
+    #[default]
+    Main,
+    /// The newest release tag.
+    Releases,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct UpdateConfig {
+    follow: Follows,
+}
+
+/// The machine's `[update] follow`, `main` when there is no fleet.toml or no table. An unknown
+/// value is an error: taking `main` for it would move a machine past every release, for good.
+pub fn update_follows(dir: &Path) -> Result<Follows> {
+    let Some(v) = machine(dir)?.and_then(|m| m.update) else {
+        return Ok(Follows::Main);
+    };
+    let c: UpdateConfig = v
+        .try_into()
+        .with_context(|| file(dir).display().to_string())?;
+    Ok(c.follow)
 }
 
 /// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or

@@ -134,6 +134,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
+    /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
+    /// `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub update: Option<toml::Value>,
     /// `[watch_prs]` (`fleet_config::watch_prs`). Read only from the machine's own fleet.toml; accepted
     /// and ignored in a checkout's, as `repos` is.
     #[serde(default)]
