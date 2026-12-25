@@ -703,7 +703,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             .filter(|t| state.as_ref().and_then(|s| finished_by(s, &task)).as_ref() == Some(t));
         match owner.as_deref() {
             _ if reopens.is_some() => {
-                let claim = assign.clone().re(&reopens.unwrap_or_default());
+                let claim = assign.clone().re(reopens.unwrap_or_default());
                 match ctx.client()?.write_exclusive(&claim).await {
                     Ok(_) => println!("task.assigned {task} (opened again)"),
                     Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
