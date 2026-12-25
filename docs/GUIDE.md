@@ -465,8 +465,7 @@ it since the agent ended. A typing time that cannot be told keeps it.
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
 skipped). A committed `fleet.toml` with other keys than `ready`, `retire`, `[sweep]` and
-`[heavy]` replaces the machine's whole file for spawns there; a host on an older build takes any
-committed one that way, so until every host is current prefer the script's place. Once a day,
+`[heavy]` replaces the machine's whole file for spawns there. Once a day,
 and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
 with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
 short —
@@ -487,7 +486,7 @@ minutes, by host and repository, and none starts while an agent is being started
 It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
 (`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
 keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
-on the Inbox, "Have an agent write the cleanup" or "No"; on a yes the coordinator starts that
+on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 
@@ -1319,7 +1318,7 @@ A press on one of the three examples puts its text in the field and sends nothin
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
-Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. One with no
+Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. A task the coordinator found done or needless reads `Answered` with its words (`agent-fleet tell human:board DONE press:<press> "…"`), and stays a day unless cleared. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
