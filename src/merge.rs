@@ -23,6 +23,7 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod rebuild;
 mod serve;
+pub(crate) mod stack;
 
 pub(crate) use serve::serve;
 
@@ -1251,6 +1252,7 @@ async fn gate_output(
     base_sha: &str,
     merge_pr: &str,
     allow_pin_rewind: Option<&str>,
+    stack: Option<&str>,
     pr: u64,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<std::process::Output> {
@@ -1262,6 +1264,10 @@ async fn gate_output(
     if let Some(r) = allow_pin_rewind {
         cmd.env("AGENT_FLEET_ALLOW_PIN_REWIND", r);
     }
+    match stack {
+        Some(s) => cmd.env("AGENT_FLEET_MERGE_STACK", s),
+        None => cmd.env_remove("AGENT_FLEET_MERGE_STACK"),
+    };
     scrub_git_env(&mut cmd);
     grouped(cmd, &format!("the merge gate {gate}"), pr, say).await
 }
@@ -1464,14 +1470,16 @@ fn holder(lock: &Path) -> crate::event::MergeWait {
 /// The repository's gate, `<base tree>/<gate> <head>`. A checkout already on the base branch is
 /// proven and used in place; any other checkout only lends its git objects to a detached
 /// worktree of the base, so neither its branch nor its local edits can judge the PR.
+/// `stack`: `head` is a batch's stack of these `<pr>:<head>`. Ok is the end of its output.
 async fn run_gate(
     a: &Ask<'_>,
     gate: &str,
     base: &str,
     head: &str,
+    stack: Option<&str>,
     say: &(dyn Fn(String) + Sync),
     on: &(dyn Fn(GateStep) + Sync),
-) -> Result<()> {
+) -> Result<String> {
     let checkout = (a.checkout)()?;
     let checkout = checkout
         .canonicalize()
@@ -1532,6 +1540,7 @@ async fn run_gate(
                 &base_sha,
                 &merge_pr,
                 a.allow_pin_rewind,
+                stack,
                 a.pr,
                 say,
             )
@@ -1561,12 +1570,12 @@ async fn run_gate(
         .map(|l| format!(": {l}"))
         .unwrap_or_default();
     if !said.is_empty() {
-        say(said);
+        say(said.clone());
     }
     if !out.status.success() {
         bail!("#{}: MERGE GATE FAILED ({}){step}", a.pr, out.status);
     }
-    Ok(())
+    Ok(said)
 }
 
 /// The gate of one `agent-fleet job-run` (#1412).
@@ -1589,7 +1598,9 @@ pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync
         gh_limit: crate::gh::LIMIT,
     };
     let say = |l| println!("{l}");
-    run_gate(&ask, &s.gate, &s.base, &s.head, &say, on).await
+    run_gate(&ask, &s.gate, &s.base, &s.head, None, &say, on)
+        .await
+        .map(drop)
 }
 
 /// Where the host runs a gate apart from itself: its data dir and the request it serves.
@@ -1649,6 +1660,9 @@ impl Detach<'_> {
 
 /// The lock a gate run holds, in its checkout's git common dir.
 const GATE_LOCK: &str = "agent-fleet-merge.lock";
+
+/// The lock a batch's runner holds in its checkout's git common dir for as long as it lives.
+const BATCH_LOCK: &str = "agent-fleet-batch.lock";
 
 /// A gate not started because a host holds `UPDATE_LOCK` at this path.
 #[derive(Debug)]
@@ -1986,34 +2000,18 @@ impl std::fmt::Display for NotOpen {
 
 impl std::error::Error for NotOpen {}
 
-/// Every check, then `gh pr merge`. Err is the refusal, as `agent-fleet merge` prints it.
-pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
-    run_detaching(a, None, say).await
+/// What `admit` proved of an open PR.
+struct Admitted {
+    head: String,
+    cfg: BaseConfig,
+    /// The base merges between the READY and the head, proven once.
+    proven: HashSet<String>,
 }
 
-/// `run`, with the gate run as a job of its own when `detach` says where (#1412).
-pub(crate) async fn run_detaching(
-    a: &Ask<'_>,
-    detach: Option<&Detach<'_>>,
-    say: &(dyn Fn(String) + Sync),
-) -> Result<Merged> {
+/// Every rule of one PR that needs no gate: the head asked for, no brake, the verdict, the
+/// review due and the pins.
+async fn admit(a: &Ask<'_>, pr: &Pr, say: &(dyn Fn(String) + Sync)) -> Result<Admitted> {
     let n = a.pr;
-    let pr = pr_view(a).await?;
-    // A repeated request (a host restarted before its answer went out) finds its own merge.
-    if pr.state == "MERGED" && head_matches(&pr.head, a.sha).is_ok() {
-        return Ok(Merged {
-            head: pr.head,
-            commit: pr.commit,
-            already: true,
-        });
-    }
-    if pr.state != "OPEN" {
-        return Err(NotOpen {
-            pr: n,
-            state: pr.state,
-        }
-        .into());
-    }
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
     if let (Some(s), Some(me)) = (a.hub, a.caller)
         && let Some((id, m)) = s.unread_brake(a.repo, n, me)
@@ -2024,7 +2022,7 @@ pub(crate) async fn run_detaching(
             m.from
         );
     }
-    let mut head = pr.head;
+    let head = pr.head.clone();
     let mut cfg = base_config(a.gh, a.repo, &pr.base, a.machine).await?;
     // The worker's repository defines the worker and reviewer profiles `review::want` reads;
     // one that cannot be read counts as not loaded, so the gate refuses it as misplaced.
@@ -2056,6 +2054,44 @@ pub(crate) async fn run_detaching(
     let approved_sha = approved(a, a.hub, &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
+    Ok(Admitted { head, cfg, proven })
+}
+
+/// Every check, then `gh pr merge`. Err is the refusal, as `agent-fleet merge` prints it.
+pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
+    run_detaching(a, None, None, say).await
+}
+
+/// `run`, with the gate run as a job of its own when `detach` says where (#1412).
+pub(crate) async fn run_detaching(
+    a: &Ask<'_>,
+    detach: Option<&Detach<'_>>,
+    covered: Option<&stack::Covered>,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<Merged> {
+    let n = a.pr;
+    let pr = pr_view(a).await?;
+    // A repeated request (a host restarted before its answer went out) finds its own merge.
+    if pr.state == "MERGED" && head_matches(&pr.head, a.sha).is_ok() {
+        return Ok(Merged {
+            head: pr.head,
+            commit: pr.commit,
+            already: true,
+        });
+    }
+    if pr.state != "OPEN" {
+        return Err(NotOpen {
+            pr: n,
+            state: pr.state,
+        }
+        .into());
+    }
+    let Admitted {
+        mut head,
+        cfg,
+        mut proven,
+        ..
+    } = admit(a, &pr, say).await?;
     let gated = cfg.merge.gate.is_some();
     if gated {
         main_gate(a, &pr.base, say).await?;
@@ -2068,16 +2104,26 @@ pub(crate) async fn run_detaching(
         tokio::time::sleep(a.tick * 6).await;
         mergeable = pr_view(a).await?.mergeable;
     }
-    let pushed = mergeable == "CONFLICTING";
+    // GitHub may still answer for the base as it was before the batch's last merge.
+    let conflicts = match covered {
+        Some(c) => c.conflicts(a, &pr.base, &head).await?,
+        None => false,
+    };
+    let pushed = conflicts || mergeable == "CONFLICTING";
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
         proven.insert(head.clone());
     }
     // The gate adds to the head's required checks and does not replace them (#1051).
-    if let Some(g) = &cfg.merge.gate {
+    // A batch ran it on the stack; what it covered is proven right before the merge.
+    if let Some(g) = &cfg.merge.gate
+        && covered.is_none()
+    {
         match detach {
             Some(d) => d.run_gate(a, g, &pr.base, &head, say).await,
-            None => run_gate(a, g, &pr.base, &head, say, &|_| {}).await,
+            None => run_gate(a, g, &pr.base, &head, None, say, &|_| {})
+                .await
+                .map(drop),
         }
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
@@ -2126,6 +2172,9 @@ pub(crate) async fn run_detaching(
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
     if gated {
         main_gate(a, &pr.base, say).await?;
+    }
+    if let Some(c) = covered {
+        c.holds(a, &pr.base, &head).await?;
     }
     let nn = n.to_string();
     let issued = a

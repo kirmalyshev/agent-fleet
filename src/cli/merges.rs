@@ -380,19 +380,132 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// The hub as a batch's runner reads and writes it.
+struct BatchHub<'a>(&'a Ctx);
+
+impl merge::stack::Hub for BatchHub<'_> {
+    async fn state(&self) -> Result<State> {
+        self.0.state().await
+    }
+
+    async fn write(&self, re: Option<&str>, body: Known) -> Result<String> {
+        let mut e = Envelope::new(self.0.me().await?, &self.0.cli.project, body);
+        if let Some(re) = re {
+            e = e.re(re);
+        }
+        self.0.write(e).await
+    }
+}
+
+async fn merge_batch(ctx: &Ctx, repo: &str, max: usize, dry_run: bool) -> Result<()> {
+    let gh = crate::gh::bin();
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let machine_cfg = merge::machine_config(machine.as_deref(), repo)?;
+    if let Some(there) = machine_cfg.host.as_ref().filter(|h| **h != ctx.host_name()) {
+        bail!("a batch runs on the merge host: run it on {there}");
+    }
+    // The connected checkout only: the host that ends a dead batch finds its lock there.
+    let co = || merge::checkout(repo, machine.as_deref(), None);
+    let caller = ctx.me().await?.id;
+    let hub_now = {
+        let client = ctx.client().ok();
+        move || {
+            let client = client.clone();
+            Box::pin(async move {
+                match client {
+                    Some(c) => c.state().await.ok(),
+                    None => None,
+                }
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
+        }
+    };
+    let setup = merge::stack::Setup {
+        gh: &gh,
+        repo,
+        caller: &caller,
+        project: &ctx.cli.project,
+        machine: &machine_cfg,
+        checkout: &co,
+        hub_now: &hub_now,
+        tick: std::time::Duration::from_secs(1),
+    };
+    let say = |l: String| eprintln!("{l}");
+    let state = brake_state(ctx).await?;
+    let members = merge::stack::gather(&setup, &state, max, &say).await?;
+    let listed: Vec<String> = members
+        .iter()
+        .map(|m| format!("#{} {}", m.pr, m.sha))
+        .collect();
+    println!("batch of {}: {}", members.len(), listed.join(", "));
+    if dry_run {
+        return Ok(());
+    }
+    match members.as_slice() {
+        [] => Ok(()),
+        // One approved PR is the plain merge, at the same cost.
+        [one] => merge_one(ctx, repo, one.pr, &one.sha, None, None).await,
+        _ => {
+            let ran = merge::stack::run(&setup, &BatchHub(ctx), &members, &say).await?;
+            println!(
+                "batch done: {} checks, merged {:?}, broke {:?}",
+                ran.checks, ran.merged, ran.broke
+            );
+            for flake in &ran.flakes {
+                println!("flake: the stack of {flake:?} was red once and green on the same tree");
+            }
+            if !ran.broke.is_empty() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     let Cmd::Merge {
         target,
         sha,
+        batch,
+        max,
+        dry_run,
         allow_pin_rewind,
         skip_review,
     } = &ctx.cli.cmd
     else {
         unreachable!()
     };
+    if *batch {
+        let (repo, None) = spawn::parse_target(target)? else {
+            bail!("--batch takes <owner/repo>, not one PR: {target}");
+        };
+        return merge_batch(ctx, &repo, *max, *dry_run).await;
+    }
     let (repo, Some(pr)) = spawn::parse_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
+    let sha = sha.as_deref().context("the approved head sha")?;
+    let skip_review = skip_review.as_deref();
+    merge_one(
+        ctx,
+        &repo,
+        pr,
+        sha,
+        allow_pin_rewind.as_deref(),
+        skip_review,
+    )
+    .await
+}
+
+async fn merge_one(
+    ctx: &Ctx,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    allow_pin_rewind: Option<&str>,
+    skip_review: Option<&str>,
+) -> Result<()> {
+    let repo = repo.to_string();
     let gh = crate::gh::bin();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
@@ -402,10 +515,10 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         let body = Known::MergeRequested(event::MergeRequested {
             repo: repo.clone(),
             pr,
-            sha: sha.clone(),
+            sha: sha.to_string(),
             host: there.clone(),
-            allow_pin_rewind: allow_pin_rewind.clone(),
-            skip_review: skip_review.clone(),
+            allow_pin_rewind: allow_pin_rewind.map(str::to_string),
+            skip_review: skip_review.map(str::to_string),
         });
         let id = ctx
             .write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
@@ -442,8 +555,8 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         repo: &repo,
         pr,
         sha,
-        allow_pin_rewind: allow_pin_rewind.as_deref(),
-        skip_review: skip_review.as_deref(),
+        allow_pin_rewind,
+        skip_review,
         caller: Some(&caller),
         hub: Some(&hub),
         hub_now: Some(&hub_now),
@@ -468,7 +581,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     match merged {
         Ok(m) => {
             println!("{}", merge::merged_line(&repo, pr, &m));
-            if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review.as_deref()) {
+            if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review) {
                 let body = Known::MergeDone(done);
                 if let Err(e) = async {
                     ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
@@ -489,7 +602,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
                 let body = Known::MergeDone(event::MergeDone {
                     repo: repo.clone(),
                     pr,
-                    sha: sha.clone(),
+                    sha: sha.to_string(),
                     commit: None,
                     skip_review: None,
                 });
