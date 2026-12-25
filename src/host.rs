@@ -620,6 +620,10 @@ fn locked_trees(
     assigned.chain(named).collect()
 }
 
+/// How often the connected repositories are looked at for cleanup scripts (#1902): a merge is on
+/// the board within this.
+const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
+
 impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
@@ -1221,6 +1225,9 @@ impl Host {
         // One breakdown at a time; a panicked task is collected as the job's `Err` and the
         // job goes `Idle` — never a flag stuck running (the bug the `Job` replaced).
         let mut dust: Job<()> = Job::default();
+        // What `repo_scripts` last found; none until the first look ends.
+        let cleanup = Arc::new(Mutex::new(None::<Vec<String>>));
+        let mut look: Job<()> = Job::default();
         let mut listed: Option<Listed> = None;
         let mut files_pruned: Option<Instant> = None;
         loop {
@@ -1262,6 +1269,22 @@ impl Host {
                     *sizes.lock().unwrap() = known;
                     if !entries.is_empty() {
                         *cache.lock().unwrap() = Some((Utc::now(), entries));
+                    }
+                });
+            }
+            if let Some(Err(e)) = look.take_finished().await {
+                eprintln!("agent-fleet host: cleanup scripts task: {e}");
+            }
+            if !look.running() && look.last().is_none_or(|t| t.elapsed() >= CLEANUP_EVERY) {
+                // Off the loop: it fetches.
+                let (found, host) = (cleanup.clone(), self.clone());
+                look.start(async move {
+                    let looked = tokio::task::spawn_blocking(move || {
+                        let checkouts = host.cfg.checkouts_now().ok()?;
+                        Some(crate::repo_scripts::with_cleanup(&checkouts))
+                    });
+                    if let Ok(Some(repos)) = looked.await {
+                        *found.lock().unwrap() = Some(repos);
                     }
                 });
             }
@@ -1322,7 +1345,7 @@ impl Host {
                     .as_deref()
                     .and_then(crate::heavy::running_count),
                 homebrew: crate::cmdline::homebrew().map(|_| true),
-                with_cleanup: None,
+                with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: None,
             })));
             let accepted = matches!(

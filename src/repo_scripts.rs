@@ -315,6 +315,31 @@ pub fn sample_name(repo: &str) -> String {
     format!("scripts-{}", crate::brief::title_slug(&words, 24))
 }
 
+/// How long one fetch may take.
+const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The connected repositories whose default branch has both cleanup scripts, so the board offers
+/// to write none (#1902). One that lacks them is fetched first, so a merge is seen.
+pub fn with_cleanup(checkouts: &BTreeMap<String, PathBuf>) -> Vec<String> {
+    let has = |at: &Path| {
+        [Script::Clean, Script::Left]
+            .iter()
+            .all(|s| crate::git::on_default_branch(at, s.path()))
+    };
+    let fetched = |at: &Path| {
+        let mut fetch = crate::git::untrusted(at, &["fetch", "--quiet", "origin"]);
+        fetch.env("GIT_TERMINAL_PROMPT", "0");
+        // A fetch that fails leaves what was fetched before to say it.
+        let _ = crate::kill::limited_sync(fetch, FETCH_LIMIT);
+        has(at)
+    };
+    checkouts
+        .iter()
+        .filter(|(_, at)| has(at) || fetched(at))
+        .map(|(repo, _)| repo.clone())
+        .collect()
+}
+
 /// The agent already at `repo`'s scripts, up or being started: there is one at a time. By the
 /// repository of its spawn, so two names cut to the same words are not taken for one. The
 /// command and the board both ask here.
@@ -422,6 +447,29 @@ mod tests {
         let cfg = FleetConfig::parse(toml).unwrap();
         let got = check(d.path(), Some(&cfg), Script::Retire).await;
         assert_eq!(got, Found::Replaced("retire"));
+    }
+
+    #[test]
+    fn a_merge_of_the_cleanup_scripts_is_seen_by_the_next_look() {
+        let origin = repo();
+        let clone = tempfile::tempdir().unwrap();
+        let from = origin.path().to_str().unwrap();
+        git(clone.path(), &["clone", "-q", from, "."]);
+        let checkouts = BTreeMap::from([("o/shop".to_string(), clone.path().to_path_buf())]);
+        assert!(with_cleanup(&checkouts).is_empty());
+        write(origin.path()).unwrap();
+        commit(origin.path());
+        assert!(
+            with_cleanup(&checkouts).is_empty(),
+            "the samples are no scripts"
+        );
+        for s in [Script::Clean, Script::Left] {
+            std::fs::write(origin.path().join(s.path()), "#!/bin/sh\n").unwrap();
+        }
+        commit(origin.path());
+        // The clone's own files are still those of the day it was made.
+        assert_eq!(with_cleanup(&checkouts), ["o/shop"]);
+        assert!(!clone.path().join(Script::Clean.path()).exists());
     }
 
     #[tokio::test]
