@@ -59,3 +59,60 @@ fn a_release_without_a_programs_sum_gives_no_formula() {
     assert!(!ok, "{said}");
     assert!(said.contains("agent-fleet-aarch64-apple-darwin"), "{said}");
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn the_tap_takes_a_release_once_and_never_an_older_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let tap = dir.path().join("tap");
+    std::fs::create_dir(&tap).unwrap();
+    git(&tap, &["init", "-q"]);
+    let sums = dir.path().join("SHA256SUMS");
+    let both = format!(
+        "{a}  agent-fleet-aarch64-apple-darwin\n{a}  agent-fleet-x86_64-unknown-linux-gnu\n",
+        a = "a".repeat(64)
+    );
+    std::fs::write(&sums, &both).unwrap();
+    let update = |version: &str| {
+        Command::new("sh")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/homebrew-tap-update.sh"
+            ))
+            .arg(version)
+            .args([&sums, &tap])
+            .env_remove("MAC_TARGET")
+            .envs(["AUTHOR", "COMMITTER"].into_iter().flat_map(|who| {
+                [
+                    (format!("GIT_{who}_NAME"), "t"),
+                    (format!("GIT_{who}_EMAIL"), "t@example.invalid"),
+                ]
+            }))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let log = || git(&tap, &["log", "--format=%s"]);
+    assert!(update("0.9.0"));
+    assert!(update("0.10.0"));
+    // Run again, and an older release's job run again.
+    assert!(update("0.10.0"));
+    assert!(update("0.9.0"));
+    assert_eq!(log(), "agent-fleet 0.10.0\nagent-fleet 0.9.0\n");
+    std::fs::write(&sums, "").unwrap();
+    assert!(!update("0.11.0"));
+    let formula = std::fs::read_to_string(tap.join("Formula/agent-fleet.rb")).unwrap();
+    assert!(formula.contains("/releases/download/v0.10.0/"), "{formula}");
+}
