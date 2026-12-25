@@ -82,7 +82,7 @@ export function DidCard({did}: {did: Did}) {
   const {tip, setTip, point} = useTip();
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const shown = didOf(did, period);
-  const top = Math.max(1, shown.toYou, ...shown.leads.map(l => l.n));
+  const top = Math.max(1, ...shown.leads.map(l => l.n));
   const said = period === 'all' ? 'in all the log' : `in the last ${period} days`;
   const since = ([['merges', did.since.merges], ['reviews', did.since.reviews], ['questions to you', did.since.asked_operator],
     ['questions to leads', did.since.asked_leads], ['waiting', did.since.waiting]] as const)
@@ -119,10 +119,9 @@ export function DidCard({did}: {did: Did}) {
               <Heading level={4}>Questions</Heading>
               <HStack gap={3} wrap="wrap">
                 <Count n={shown.toLeads} said="from implementers to a lead" />
-                <Count n={shown.toYou} said="reached you" />
+                <Count n={shown.toYou} said="reached you, from leads and agents" />
               </HStack>
               {shown.leads.map(l => <Asked key={l.name} name={l.name} n={l.n} top={top} color={l.name === OTHERS ? 'var(--color-data-neutral)' : COLORS[0]} />)}
-              {shown.toYou > 0 && <Asked name="you" n={shown.toYou} top={top} color={COLORS[2]} />}
             </VStack>
           </div>
 
@@ -151,7 +150,7 @@ export function DidCard({did}: {did: Did}) {
             )}
           </div>
 
-          <Text type="supporting" color="secondary">{`From the fleet's own log.${since.length ? ` Counted from: ${since.join(' · ')}.` : ''}`}</Text>
+          <Text type="supporting" color="secondary">{`From the fleet's own log.${since.length ? ` Counted from: ${since.join(' · ')}.` : ''}${waiting ? ' Waiting for CI is counted only where the log names it.' : ''}`}</Text>
         </VStack>
         <VisuallyHidden as="div">
           <table>
