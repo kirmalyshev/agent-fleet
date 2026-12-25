@@ -185,7 +185,7 @@ the ack. `approve`
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
 question text it applies to. The answer to a host's escalation goes to `coordinator` (whoever
 holds the role when it is delivered), its text naming the host and its question: a host has no
-inbox (#1758). For a cleanup offer answered "Have an agent write the cleanup" the text ends with
+inbox (#1758). For a cleanup offer answered "Have an agent analyse the cleanup" the text ends with
 the `repo sample` command to run (#1891). With nobody in the role it waits, and it is never handed on. Every ask from an
 agent with a declared role is in the Inbox and
 answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
