@@ -109,7 +109,7 @@ test('Agents and Worktrees link the task and show its title on hover and on focu
 
 test('on a phone the task title shows without hover', () =>
   open('#tab=agents&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
-    const title = () => tab.getByRole('main').getByText('redirects back without a session · working').first();
+    const title = () => tab.getByRole('main').getByText('redirects back without a session · working').filter({visible: true}).first();
     await title().waitFor();
     await tab.goto(tab.url().replace(/#.*/, '#worktrees'));
     await title().waitFor();
@@ -175,6 +175,8 @@ for (const width of [390, 1440, 2529]) {
       await tab.goto(tab.url().replace(/#.*/, '#worktrees'));
       await tab.getByText('2 quiet worktrees').click();
       await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
+      // A fold slides open (Astryx 0.7.11), and a table in it does not scroll until the slide ends.
+      await tab.waitForFunction(() => [...document.querySelectorAll('.astryx-table-scroll-wrapper')].every(box => box.scrollWidth <= box.clientWidth || getComputedStyle(box).overflowX !== 'clip'));
       assert.deepEqual(await overflow(tab), []);
       assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       // A phone scrolls inside the table; a desktop shows every column.
