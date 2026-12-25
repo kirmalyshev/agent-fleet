@@ -336,10 +336,30 @@ test('a hub from before: no card without `/did`, and no waiting rows without the
     did = undefined;
     // The page keeps no answer of a load before.
     await open('#tab=flow&token=good', {}, async tab => {
-      await tab.getByText('storefront-checkout-and-payments-service').first().waitFor();
+      // A failed `/did` holds the list back no longer.
+      await tab.getByRole('heading', {name: 'storefront-checkout-and-payments-service'}).waitFor();
       assert.equal(await tab.getByRole('heading', {name: 'What the fleet did'}).count(), 0);
     }, /404/);
   } finally {
     did = didOfDays();
   }
 });
+
+test('the project list is not there before the card above it has its answer', () =>
+  open('#tab=flow&token=good', {}, async tab => {
+    let answer = () => {};
+    const held = new Promise<void>(done => (answer = done));
+    await tab.route('**/did', async route => {
+      await held;
+      await route.continue();
+    });
+    const listed = tab.waitForResponse(reply => reply.url().endsWith('/flow'));
+    await tab.reload();
+    await tab.getByText('Reading the log…').waitFor();
+    const project = tab.getByRole('heading', {name: 'storefront-checkout-and-payments-service'});
+    await (await listed).finished();
+    assert.equal(await project.count(), 0);
+    answer();
+    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
+    await project.waitFor();
+  }));
