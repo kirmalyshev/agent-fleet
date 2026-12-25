@@ -1,6 +1,6 @@
 [package]
 name = "agent-fleet"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Run several AI coding agents at once: start them on GitHub issues, see what each one does, give each task one owner, message them, and find stuck or forgotten work."
