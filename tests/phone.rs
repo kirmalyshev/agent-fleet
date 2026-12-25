@@ -69,7 +69,8 @@ fn terminal() -> (std::fs::File, OwnedFd) {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut size,
+            // macOS wants it mutable, Linux does not.
+            &raw mut size,
         )
     };
     assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
