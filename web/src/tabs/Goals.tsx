@@ -190,22 +190,40 @@ function ByLead({goals, filter, paneOf, now, board}: ListProps & {board: Board})
   };
   const noGoal = (since: string) => <Tagged label={`No goal, started ${ago(since, now)}`} />;
   if (isMobile) {
+    // Nobody answers for these: one card, above the leads.
+    const isNobody = (g: (typeof groups)[number]) => g.rows.length > 0 && (!g.lead || !!g.lead.goneSince);
+    const nobody = groups.filter(isNobody).flatMap(g => g.rows.map(row => ({row, lead: g.lead})));
     return (
       <VStack gap={3}>
-        {groups.map(g => (
-          <Card key={g.at} padding={0}>
+        {nobody.length > 0 && (
+          <Card padding={0}>
+            <div style={{padding: 'var(--spacing-3)'}}>
+              <Heading level={4} accessibilityLevel={2}><span style={{color: 'var(--color-text-yellow)'}}>{`Nobody answers for ${plural(nobody.length, 'goal')}`}</span></Heading>
+            </div>
+            <Divider />
             <List hasDividers density="spacious">
-              <ListItem
-                align="first-line"
-                startContent={g.lead && !g.lead.goneSince ? mark(g.lead) : undefined}
-                href={g.lead && !g.lead.goneSince ? (paneOf(g.lead.agent) ?? undefined) : undefined}
-                label={g.lead ? <Text type="code" weight="semibold" wordBreak="break-word">{short(g.lead.agent)}</Text> : <Tagged label="Nobody yet" />}
-                description={g.lead?.goneSince ? <Tagged label={`Gone for ${brief(g.lead.goneSince, now)}`} /> : g.noGoalSince ? noGoal(g.noGoalSince) : undefined}
-              />
-              {g.rows.map(r => <PhoneGoal key={r.id} row={r} lead={g.lead} now={now} isLeadNamed={false} />)}
+              {nobody.map(({row, lead}) => <PhoneGoal key={row.id} row={row} lead={lead} now={now} />)}
             </List>
           </Card>
-        ))}
+        )}
+        {groups.filter(g => !isNobody(g)).map(g => {
+          const pane = g.lead && !g.lead.goneSince ? paneOf(g.lead.agent) : null;
+          return (
+            <Card key={g.at} padding={0}>
+              <List hasDividers density="spacious">
+                <ListItem
+                  align="first-line"
+                  startContent={g.lead && !g.lead.goneSince ? mark(g.lead) : undefined}
+                  href={pane ?? undefined}
+                  label={g.lead ? <Text type="code" weight="semibold" wordBreak="break-word">{short(g.lead.agent)}</Text> : <Tagged label="Nobody yet" />}
+                  description={g.lead?.goneSince ? <Tagged label={`Gone for ${brief(g.lead.goneSince, now)}`} /> : g.noGoalSince ? noGoal(g.noGoalSince) : undefined}
+                  endContent={pane ? <HStack gap={1} vAlign="center"><Text type="supporting" color="secondary">Open pane</Text><Icon icon={ChevronRight} color="secondary" size="sm" /></HStack> : undefined}
+                />
+                {g.rows.map(r => <PhoneGoal key={r.id} row={r} lead={g.lead} now={now} isLeadNamed={false} />)}
+              </List>
+            </Card>
+          );
+        })}
       </VStack>
     );
   }
@@ -330,7 +348,7 @@ function WaitsForYou({goal, board, now}: {goal: GoalPage; board: Board; now: num
               <Dim>
                 {`Holds up: ${holds.title}`}
                 {/* A phone's whole row is a link already: a link does not stand in a link. */}
-                {holds.url && holds.ref && <>{', '}{isMobile ? holds.ref.slice(holds.ref.indexOf('#')) : <ExtLink href={holds.url} type="supporting">{holds.ref}</ExtLink>}</>}
+                {holds.url && holds.ref && <>{', '}{isMobile ? holds.ref.slice(holds.ref.indexOf('#')) : <ExtLink href={holds.url} type="supporting">{holds.ref.slice(holds.ref.indexOf('#'))}</ExtLink>}</>}
                 {holds.pr && <>{', '}{isMobile ? `PR #${holds.pr.number}` : <PullLink pr={holds.pr} />}{holds.pr.says ? `: ${holds.pr.says}` : ''}</>}
               </Dim>
             )}
@@ -417,6 +435,7 @@ function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: num
 }
 
 function Facts({goal, now}: {goal: GoalPage; now: number}) {
+  const {isMobile} = useAppShellMobile();
   const c = goal.counts;
   const facts = [
     {is: String(goal.waits), says: goal.waits === 1 ? 'waits for you' : 'wait for you', hue: goal.waits ? 'orange' : undefined},
@@ -430,7 +449,7 @@ function Facts({goal, now}: {goal: GoalPage; now: number}) {
     <Card padding={4}>
       <HStack gap={4} hAlign="between" wrap="wrap">
         {facts.map(f => (
-          <VStack key={f.says} gap={0.5} style={{minWidth: 90}}>
+          <VStack key={f.says} gap={0.5} style={isMobile ? {minWidth: 'calc(var(--spacing-12) * 2)'} : undefined}>
             <Text size="lg" weight="semibold" hasTabularNumbers>
               <span style={f.hue ? {color: `var(--color-text-${f.hue})`} : undefined}>{f.is}</span>
             </Text>

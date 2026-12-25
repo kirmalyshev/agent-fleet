@@ -48,6 +48,14 @@ for (const options of WIDTHS) {
       await tab.getByRole('radio', {name: 'By lead'}).click();
       await tab.getByText('No goal, started 3h ago').waitFor();
       assert.match(tab.url(), /#goals\/leads$/);
+      // A phone: the two that nobody answers for stand together, and a lead's row opens its pane.
+      if (width === 390) {
+        await tab.getByRole('heading', {name: 'Nobody answers for 2 goals'}).waitFor();
+        assert.equal(await tab.getByText('Gone for 6h').count(), 1);
+        await tab.getByRole('link', {name: /checkout-lead/}).and(tab.locator('[href^="#panes/"]')).waitFor();
+        await tab.getByText('Open pane').waitFor();
+        assert.deepEqual(await small(tab), []);
+      }
       await fits(tab);
       if (width === 390) assert.deepEqual(await small(tab), []);
     }));
