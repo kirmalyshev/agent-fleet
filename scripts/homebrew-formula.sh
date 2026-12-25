@@ -18,9 +18,15 @@ sum_of() {
   [ ${#s} -eq 64 ] || { echo "$sums has no SHA-256 of agent-fleet-$1" >&2; return 1; }
   printf %s "$s"
 }
+# Homebrew reads the version out of a release's URL, and `brew audit` refuses it said twice.
+case $base in
+  */v"$version") version_line='/^  version "@VERSION@"$/d' ;;
+  *) version_line= ;;
+esac
 mac_sha=$(sum_of "$mac")
 linux_sha=$(sum_of x86_64-unknown-linux-gnu)
-sed -e "s|@VERSION@|$version|g" \
+sed -e "$version_line" \
+  -e "s|@VERSION@|$version|g" \
   -e "s|@BASE@|$base|g" \
   -e "s|@MAC_TARGET@|$mac|g" \
   -e "s|@MAC_ON@|$mac_on|g" \

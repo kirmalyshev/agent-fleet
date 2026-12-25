@@ -3,7 +3,7 @@
 
 use std::process::Command;
 
-fn formula(sums: &str, mac: Option<&str>) -> (bool, String) {
+fn formula(sums: &str, base: Option<&str>) -> (bool, String) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("SHA256SUMS");
     std::fs::write(&file, sums).unwrap();
@@ -13,10 +13,8 @@ fn formula(sums: &str, mac: Option<&str>) -> (bool, String) {
         "/scripts/homebrew-formula.sh"
     ))
     .args(["1.2.3", &file.display().to_string()])
+    .args(base)
     .env_remove("MAC_TARGET");
-    if let Some(mac) = mac {
-        c.env("MAC_TARGET", mac);
-    }
     let out = c.output().unwrap();
     let said = if out.status.success() {
         out.stdout
@@ -37,7 +35,6 @@ fn the_formula_names_each_program_of_the_release_with_its_sum() {
     assert!(ok, "{f}");
     let base = "https://github.com/kirmalyshev/agent-fleet/releases/download/v1.2.3";
     for line in [
-        "  version \"1.2.3\"\n".to_string(),
         format!("  url \"{base}/agent-fleet-x86_64-unknown-linux-gnu\"\n"),
         format!("  sha256 \"{linux}\"\n"),
         format!(
@@ -49,6 +46,10 @@ fn the_formula_names_each_program_of_the_release_with_its_sum() {
     }
     let left = f.split('@').skip(1).step_by(2).next();
     assert_eq!(left, None, "a placeholder is left");
+    // The release's URL says the version, a folder's does not.
+    assert!(!f.contains("\n  version "), "{f}");
+    let (ok, f) = formula(&sums, Some("file:///somewhere"));
+    assert!(ok && f.contains("\n  version \"1.2.3\"\n"), "{f}");
 }
 
 #[test]
