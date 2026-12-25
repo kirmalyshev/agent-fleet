@@ -1129,6 +1129,7 @@ async fn main() -> Result<()> {
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
+            f.extend(doctor::ownerless_findings(&state, &ctx.host_name()));
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).
             doctor::self_check(&state, &ctx.host_name(), &mut f);
