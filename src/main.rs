@@ -10,6 +10,7 @@ mod broadcast;
 mod cache;
 mod checkpoint;
 mod chores;
+mod ci_time;
 mod cleanup_watch;
 mod cleared;
 mod cli;
