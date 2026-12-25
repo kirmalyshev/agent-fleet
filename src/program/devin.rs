@@ -60,6 +60,7 @@ pub(super) const DEVIN: Program = Program {
         endpoint: None,
         sessions: Sessions::Devin,
     },
+    version_of: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::No,

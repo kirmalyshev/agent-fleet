@@ -2130,6 +2130,7 @@ mod tests {
                 procs: None,
                 cwd: Some(path.clone()),
                 ts: at(),
+                behind: None,
             });
             s.agents.insert(id.into(), a);
             s.worktrees.insert(
@@ -2751,6 +2752,7 @@ printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"headRefOid\"
             procs: None,
             cwd: Some("/w/c-1".into()),
             ts: at(),
+            behind: None,
         });
         s.agents.insert("agent:h/s/c-1".into(), a);
         s.worktrees.insert(

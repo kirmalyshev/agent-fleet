@@ -3500,6 +3500,7 @@ mod tests {
                 procs: Some(3),
                 cwd: None,
                 ts: Utc::now(),
+                behind: None,
             });
             state.agents.insert(format!("agent:h/s/{id}"), a);
         }
@@ -3787,6 +3788,7 @@ mod tests {
                 procs: None,
                 cwd: Some("/w/x/src".into()),
                 ts: Utc::now(),
+                behind: None,
             })
         });
         let fleets = [

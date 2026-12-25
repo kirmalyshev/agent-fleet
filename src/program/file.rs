@@ -96,6 +96,7 @@ const CAREFUL: Program = Program {
         endpoint: None,
         sessions: Sessions::Unknown,
     },
+    version_of: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::No,
@@ -303,6 +304,7 @@ mod tests {
             screen,
             start,
             account,
+            version_of,
             commands,
             sign_in,
         } = parse(kind, text, true).unwrap();
@@ -310,6 +312,7 @@ mod tests {
         assert!(offered == Offer::Alone && !queues_input);
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
+        assert!(version_of.is_none());
 
         let ProgramScreen {
             blocking,

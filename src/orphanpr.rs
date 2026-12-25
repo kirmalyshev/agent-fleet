@@ -1136,6 +1136,7 @@ esac
                         procs: None,
                         cwd: cwd.map(String::from),
                         ts: now(),
+                        behind: None,
                     }),
                 },
             );

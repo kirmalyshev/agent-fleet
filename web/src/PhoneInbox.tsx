@@ -257,7 +257,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                 <Heading level={2} accessibilityLevel={1}><PlainWords text={heading} /></Heading>
                 <OpenPane to={pane} isFinger />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
-                {ask.context && <Context text={ask.context} />}
+                <Context text={ask.context} question={ask.question} />
                 {shots.map(name => (
                   <Shot key={name} ask={id} name={name} token={token} />
                 ))}

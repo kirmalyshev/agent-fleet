@@ -46,6 +46,9 @@ pub(crate) struct Program {
     pub start: start::Start,
     /// Where its quota is read, and whose sessions it leaves.
     pub account: account::Account,
+    /// The version of the program whose executable is `path`, for an installation that keeps one
+    /// per version side by side; `None` when its path does not tell.
+    pub version_of: Option<fn(&std::path::Path) -> Option<String>>,
     /// Which of its command lines are no session.
     pub commands: Commands,
     /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.

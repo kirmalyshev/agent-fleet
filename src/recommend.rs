@@ -214,6 +214,7 @@ mod tests {
                     procs: None,
                     cwd: Some("/w/a".into()),
                     ts: now,
+                    behind: None,
                 }),
                 session: String::new(),
                 life: String::new(),

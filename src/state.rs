@@ -874,6 +874,8 @@ pub struct Usage {
     pub procs: Option<u32>,
     pub cwd: Option<String>,
     pub ts: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<crate::event::Behind>,
 }
 
 /// Whether a retire owns the tree this spawn claims: by its worktree path — inside the
@@ -1931,6 +1933,7 @@ impl State {
                         procs: d.procs,
                         cwd: d.cwd.clone(),
                         ts,
+                        behind: d.behind.clone(),
                     },
                 };
                 let took = self.agents.apply(&d.agent, usage);
@@ -3065,7 +3068,7 @@ impl State {
         self.apply_pr_lifecycle(e, k, agent_down_counted);
         self.apply_leads(e, k, agent_down_counted, retire_was);
         self.follow_given(e, k);
-        self.mark_finished(e.ts);
+        self.mark_finished(k, e.ts);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -3279,6 +3282,37 @@ mod tests {
         );
         e.re = Some(re.into());
         e.into_event()
+    }
+
+    #[test]
+    fn a_usage_sample_reads_with_and_without_what_it_is_behind() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        let up = Known::AgentUp(AgentUp {
+            agent: a.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: None,
+        });
+        s.apply(&ev(ActorKind::Host, up).into_event());
+        let mut sample = |v: serde_json::Value| {
+            let u: AgentUsage = serde_json::from_value(v).unwrap();
+            s.apply(&ev(ActorKind::Host, Known::AgentUsage(u)).into_event());
+            let behind = s.agents[a].usage.as_ref().unwrap().behind.clone();
+            let ps = crate::ui::ps(&s, Utc::now(), &Default::default());
+            let said = crate::doctor::behind_findings(&s, &Default::default());
+            (behind, ps.contains("BEHIND"), said.len())
+        };
+        let behind = serde_json::json!({ "running": "1.0.0", "installed": "2.0.0" });
+        let (got, shown, said) = sample(serde_json::json!({ "agent": a, "behind": behind }));
+        assert_eq!(got.unwrap().installed, "2.0.0");
+        assert!(shown && said == 1);
+        // An older writer's sample, and one of an agent that was restarted since.
+        assert_eq!(
+            sample(serde_json::json!({ "agent": a, "cwd": "/w" })),
+            (None, false, 0)
+        );
     }
 
     /// #458: `agent.usage` `context_tokens` folds into `State.context`, an old-shape usage still

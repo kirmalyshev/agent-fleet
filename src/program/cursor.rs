@@ -48,6 +48,7 @@ pub(super) const PROGRAM: Program = Program {
         endpoint: None,
         sessions: Sessions::Unknown,
     },
+    version_of: None,
     commands: Commands {
         admin: &["status", "whoami", "about", "--list-models"],
         one_shot: OneShot::Option(&["-p", "--print"]),
