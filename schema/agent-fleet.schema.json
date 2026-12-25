@@ -461,7 +461,7 @@
                   "type": "null"
                 }
               ],
-              "description": "installed one, when that cannot be told, and from older writers; no writer sets it yet\n(wire rule, step 1).",
+              "description": "installed one, when that cannot be told, and from older writers. The host's scan sets it.",
               "title": "1968: the program runs an older version than the one installed. Absent when it runs the"
             },
             "context_session": {

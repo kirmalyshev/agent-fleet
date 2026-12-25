@@ -1066,8 +1066,7 @@ pub struct AgentUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_session: Option<String>,
     /// #1968: the program runs an older version than the one installed. Absent when it runs the
-    /// installed one, when that cannot be told, and from older writers; no writer sets it yet
-    /// (wire rule, step 1).
+    /// installed one, when that cannot be told, and from older writers. The host's scan sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<Behind>,
 }
