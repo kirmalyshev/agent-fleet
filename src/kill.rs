@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 mod hidden;
 mod hook;
 mod limited;
+mod queue;
 
 #[cfg(target_os = "linux")]
 pub(crate) use hidden::{hides, own_hidden_host};
@@ -24,6 +25,7 @@ pub(crate) use hook::{
 pub(crate) use limited::{
     TimedOut, limited, limited_cap, limited_filed, limited_in_group, limited_sync,
 };
+pub(crate) use queue::heavy_guard;
 
 #[derive(Debug, Clone)]
 pub struct Proc {
