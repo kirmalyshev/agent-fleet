@@ -2564,12 +2564,13 @@ pub(crate) fn bare_shell(p: &crate::platform::Proc) -> bool {
 const PROMPT_SLACK: chrono::Duration = chrono::Duration::seconds(5);
 
 /// Whether nothing was typed into a terminal after `since`; `input` is when it was last read
-/// (`platform::terminal_input`), `since` the end of the agent.
+/// (`platform::terminal_input`), `since` the end of the agent. A time that cannot be told is no
+/// proof of that (#902): such a shell keeps its tree, until the shell is gone.
 pub fn untyped_since(
     input: Option<std::time::SystemTime>,
     since: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    input.is_none_or(|at| chrono::DateTime::<chrono::Utc>::from(at) <= since + PROMPT_SLACK)
+    input.is_some_and(|at| chrono::DateTime::<chrono::Utc>::from(at) <= since + PROMPT_SLACK)
 }
 
 /// Whether the window labelled `label` is the one the fleet opened on a tree at `tree`: named
@@ -3106,7 +3107,7 @@ mod tests {
         assert!(untyped_since(at(-3600), ended));
         assert!(untyped_since(at(5), ended), "the prompt's own query");
         assert!(!untyped_since(at(300), ended), "a person typed");
-        assert!(untyped_since(None, ended), "no terminal to type into");
+        assert!(!untyped_since(None, ended), "cannot be told keeps the tree");
     }
 
     #[test]
