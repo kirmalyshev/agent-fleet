@@ -467,6 +467,7 @@ fn invisible(c: char) -> bool {
                 | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
                 | '\u{ffa0}'
+                | '\u{1bca0}'..='\u{1bca3}'
                 | '\u{fff0}'..='\u{fffb}'
                 | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e0fff}'
@@ -479,7 +480,8 @@ fn free_name(given: &str, devices: &[Device]) -> String {
     let seen: String = given.chars().filter(|&c| !invisible(c)).collect();
     // Every kind of space is the one a keyboard types.
     let words = seen.split_whitespace().collect::<Vec<_>>().join(" ");
-    let clean = match words.as_str() {
+    // A leading `-` would read as an option of `devices remove`.
+    let clean = match words.trim_start_matches(['-', ' ']) {
         "" => "phone".to_owned(),
         words => crate::files::clean_name(words),
     };
@@ -672,6 +674,7 @@ mod tests {
             "po\u{ad}ck\u{61c}et",
             "a\u{a0}\u{3000}b",
             "\u{200b}\u{e0041}",
+            "- --x\u{1bca0}",
         ];
         for (i, name) in given.into_iter().enumerate() {
             let code = offer(&phones, now).unwrap();
@@ -679,7 +682,7 @@ mod tests {
         }
         let names: Vec<String> = phones.devices().into_iter().map(|d| d.name).collect();
         let cut = "n".repeat(MAX_NAME - 1);
-        assert_eq!(names, [cut.as_str(), "pocket", "a b", "phone"]);
+        assert_eq!(names, [cut.as_str(), "pocket", "a b", "phone", "x"]);
     }
 
     /// A directory that takes files and cannot be opened: the rename works, its sync does not.

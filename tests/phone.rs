@@ -181,6 +181,10 @@ fn pair(home: &Path, addr: &str, token: &str) -> String {
         .unwrap();
     if !status.success() {
         assert!(said.contains("in a terminal of your own"), "{said}");
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "no agent is above CI: {said}"
+        );
         let made = post(addr, token, "/phones/pair", &json!({}));
         return made["link"].as_str().unwrap().to_string();
     }
