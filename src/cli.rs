@@ -5,6 +5,7 @@ pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod gate;
 pub(crate) mod kill;
+pub(crate) mod leads;
 pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod peek;
@@ -782,6 +783,16 @@ pub(crate) enum Cmd {
     /// Slow work now: per lead the five open tasks furthest past their expected time, the
     /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
     Digest,
+    /// The leads that are up: whether each is free, busy or overloaded, with its numbers, and
+    /// which is no longer needed. `--for` names the lead new work goes to. It starts nobody.
+    Leads {
+        /// Only the leads of this repository, `owner/name`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// An issue (`owner/name#12`, or `12` with `--repo`), or what is to be done, in words.
+        #[arg(long = "for", value_name = "WHAT")]
+        work: Option<String>,
+    },
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
     /// instead: doorbell latency and loss, event lag, host and hub load.

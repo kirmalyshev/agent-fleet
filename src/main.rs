@@ -38,6 +38,7 @@ mod idle;
 mod idle_state;
 mod job;
 mod kill;
+mod lead_advice;
 mod lean;
 mod leftovers;
 mod lock;
@@ -855,6 +856,9 @@ async fn main() -> Result<()> {
             waited?;
         }
         Cmd::Sweep { .. } => return cli::teardown::sweep(&ctx, now).await,
+        Cmd::Leads { repo, work } => {
+            return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
+        }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
             println!(
