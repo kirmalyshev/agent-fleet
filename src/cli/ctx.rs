@@ -705,6 +705,61 @@ mod tests {
         assert!(s.agents.contains_key("agent:h/s/b"));
     }
 
+    #[tokio::test]
+    async fn a_hub_slow_once_is_asked_again_before_the_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, url) = hung_hub().await;
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_once = axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        tokio::time::sleep(SLOW_HUB * 3).await;
+                    }
+                    next.run(req).await
+                }
+            },
+        );
+        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into()).layer(slow_once);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ctx = ctx_with_replica(dir.path(), &url, &["ps"]);
+        let (s, note) = ctx.snapshot_state().await.unwrap();
+        assert_eq!(note, None);
+        assert!(
+            !s.agents.contains_key("agent:h/s/b"),
+            "the hub's, not the replica's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replica_longer_than_a_page_is_folded_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_with_replica(dir.path(), "http://127.0.0.1:1", &["ps"]);
+        let replica = Store::open(&ctx.paths.replica()).unwrap();
+        for i in 0..1000 {
+            let up = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::AgentUp(crate::event::AgentUp {
+                    agent: format!("agent:h/s/n-{i}"),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                }),
+            );
+            replica.append(&up.into_event()).unwrap();
+        }
+        let (s, note) = ctx.snapshot_state().await.unwrap();
+        assert!(note.is_some());
+        assert_eq!(s.agents.len(), 1001);
+    }
+
     /// An agent seldom repeats a tell that failed: a hub that hangs must not lose it (#1374).
     #[tokio::test]
     async fn a_tell_to_a_hub_that_never_answers_is_spooled() {
