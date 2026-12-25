@@ -1522,7 +1522,7 @@ pub fn deaf(
     Some((
         start,
         format!(
-            "{} {} from {} unread for {}m",
+            "{} {} from {} delivered, not acknowledged for {}m",
             m.kind,
             m.reference,
             crate::agent_id::short(&m.from),

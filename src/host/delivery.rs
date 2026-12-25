@@ -199,6 +199,24 @@ impl Host {
                     self.wake.notify_one();
                 }
             }
+            // The tells of this host's agents that are unread and never rung again say why.
+            for (id, u) in &unread {
+                let Some(to) = view.state.recipient(&u.msg.to).filter(|to| self.mine(to)) else {
+                    continue;
+                };
+                let why = if u.rings >= u.msg.max_rings() {
+                    format!("rung {} times and not read: not rung again", u.rings)
+                } else if view.state.merge_already_said(u.msg) {
+                    "merge.done already says it".to_string()
+                } else if view.state.stopped_on_account(to) {
+                    "it is stopped on its account".to_string()
+                } else {
+                    continue;
+                };
+                hold(&mut rings, id, to, why);
+            }
+            // Recipients a ring was typed to this pass: one is enough to make them read.
+            let mut woke: HashSet<String> = HashSet::new();
             // Delivered and not read (`msg.read`) once its backoff is up: rung again, like a first
             // ring, except that its old ring on the screen proves nothing. An expired one rests.
             let due = unread
@@ -220,30 +238,51 @@ impl Host {
                 .map(|(id, u)| (id, u.msg, (u.rings > 0).then_some(u.rings)));
             for (id, msg, cycle) in pending.iter().map(|(id, m)| (id, *m, None)).chain(due) {
                 let again = cycle.is_some();
-                if dead.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
+                // Handed to the coordinator, or dropped, above: each says so there.
+                if dead.contains(id) || msg.expired(now) {
                     continue;
                 }
-                // A host's status line waits for the recipient's next `read` (`Msg::silent`).
-                if msg.silent() {
+                // Resolved per pass: a message to `coordinator` follows the role to its holder now.
+                let Some(to) = view.state.recipient(&msg.to) else {
+                    hold(&mut rings, id, &msg.to, "nobody holds that role");
+                    continue;
+                };
+                let mine = self.mine(to);
+                // Says why this host's ring waits; another host's tell is not this one's to say.
+                let skip = |rings: &mut HashMap<String, Ring>, why: &str| {
+                    if mine {
+                        hold(rings, id, to, why);
+                    }
+                };
+                if digest_plan.held.contains(id) {
+                    skip(&mut rings, "it goes in the coordinator's next digest");
+                    continue;
+                }
+                // A host's status line waits for the recipient's next `read` (`Msg::silent`);
+                // the ones that ring do so once (`Msg::rings_at_rest`).
+                if msg.silent() && (again || !msg.rings_at_rest()) {
+                    skip(
+                        &mut rings,
+                        "a status line, it waits for the recipient's read",
+                    );
                     continue;
                 }
                 // A digest whose batched tells all moved on — read, as their acks written
                 // before the window closed land after it — stands for nothing: it never
                 // rings, first time or again (#456).
                 if view.state.digest_spent(id) {
+                    skip(&mut rings, "its digest stands for nothing anymore");
                     continue;
                 }
-                // Resolved per pass: a message to `coordinator` follows the role to its holder now.
-                let Some(to) = view.state.recipient(&msg.to) else {
-                    continue;
-                };
                 // Its successor is about to take the name: the tell waits for that one (#1356).
                 if view.state.rings_held(to, now) {
+                    skip(&mut rings, "its successor is about to take the name");
                     continue;
                 }
                 // A pane outside the fleet tree is rung for its tell once, never again
                 // on the fleet's own initiative.
                 if again && view.state.outside_tree(to) {
+                    skip(&mut rings, "outside the fleet tree, it is rung once");
                     continue;
                 }
                 // A status report that waited out a reconnect went in this pass's digest.
@@ -262,6 +301,10 @@ impl Host {
                     .as_ref()
                     .is_some_and(|(pane, ..)| view.state.earlier_pane(to, pane))
                 {
+                    skip(
+                        &mut rings,
+                        "this host still has the pane of its earlier session",
+                    );
                     continue;
                 }
                 // A restart's pane takes no doorbell: it rings once the agent is back.
@@ -269,6 +312,7 @@ impl Host {
                     .as_ref()
                     .is_some_and(|(pane, ..)| self.restart_holds(pane))
                 {
+                    skip(&mut rings, "a restart holds its pane");
                     continue;
                 }
                 // Its files are here before the text that names them is typed; while they are
@@ -276,7 +320,10 @@ impl Host {
                 let text = match &target {
                     Some(_) => match self.brought(&msg.text) {
                         Some(text) => text,
-                        None => continue,
+                        None => {
+                            skip(&mut rings, "its files are still on their way");
+                            continue;
+                        }
                     },
                     None => String::new(),
                 };
@@ -377,7 +424,10 @@ impl Host {
                     ring.apply(id, Move::TakeBack);
                 }
                 match &ring.state {
-                    Delivery::Handed => continue,
+                    Delivery::Handed => {
+                        ring.skip(id, to, "it is in a digest the log does not show yet");
+                        continue;
+                    }
                     // Said already, and the fold does not show it yet: write it again only after
                     // `RETRY_AFTER` (a lost or refused write); never type it again.
                     Delivery::Delivered { written, .. } => {
@@ -389,9 +439,11 @@ impl Host {
                     }
                     // Typed once and not seen: acknowledged if it shows, never typed again.
                     // A retransmit's id is there already (its first ring): no proof.
-                    Delivery::Unseen { cycle: Some(_), .. } => continue,
-                    Delivery::Unseen { .. } => {
-                        let Some((pane, ..)) = &target else {
+                    Delivery::Unseen { cycle: seen, .. } => {
+                        let first = seen.is_none();
+                        ring.skip(id, to, "typed once and not seen, it is not typed again");
+                        // A retransmit's id is on the screen from its first ring: no proof.
+                        let Some((pane, ..)) = target.as_ref().filter(|_| first) else {
                             continue;
                         };
                         let shown = crate::stuck::screen_of(&self, pane).await;
@@ -401,6 +453,20 @@ impl Host {
                         continue;
                     }
                     _ => {}
+                }
+                if msg.silent() {
+                    // Never queued into a turn, nor left in its mailbox.
+                    if let Some((_, state, ..)) = &target
+                        && !matches!(state, AgentState::Idle | AgentState::Done)
+                    {
+                        let why = format!("{state:?}: a status line waits until it is idle");
+                        ring.skip(id, to, why);
+                        continue;
+                    }
+                    if woke.contains(to) {
+                        ring.skip(id, to, "another ring was just typed to it");
+                        continue;
+                    }
                 }
                 if let Some(file) = mailbox {
                     let text = doorbell(
@@ -436,6 +502,9 @@ impl Host {
                     continue;
                 }
                 let Some((pane, state, before, _)) = target else {
+                    if mine {
+                        ring.skip(id, to, "no pane on this host runs it");
+                    }
                     continue;
                 };
                 // Never type into a blocked agent, or a busy one that cannot queue input; retry a
@@ -449,9 +518,8 @@ impl Host {
                     (ring.held, ring.alerted) = (None, false);
                 }
                 if !queue && !matches!(state, AgentState::Idle | AgentState::Done) {
-                    if ring.apply(id, Move::Block) {
-                        eprintln!("agent-fleet host: {id} waits: {} is {state:?}", msg.to);
-                    }
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, format!("it is {state:?}"));
                     continue;
                 }
                 if ring.tried.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
@@ -466,6 +534,7 @@ impl Host {
                         .running(&pane)
                         .is_none_or(|l| l.state != AgentState::Working)
                 {
+                    ring.skip(id, to, "its turn ended while the ring was prepared");
                     continue;
                 }
                 // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
@@ -475,12 +544,8 @@ impl Host {
                     .as_deref()
                     .is_none_or(crate::program::screen::dialog_open)
                 {
-                    if ring.apply(id, Move::Block) {
-                        eprintln!(
-                            "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
-                            msg.to
-                        );
-                    }
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
                     let since = *ring.held.get_or_insert_with(Instant::now);
                     if !ring.alerted && since.elapsed() >= HELD_ALERT {
                         let why = if shown.is_some() {
@@ -494,6 +559,7 @@ impl Host {
                             .or_else(|| view.state.coordinator())
                         {
                             ring.alerted = true;
+                            eprintln!("agent-fleet host: {id} to {to}: held, {lead} is told");
                             self.publish(self.presence(Known::MsgSent(MsgSent {
                                 to: lead.to_string(),
                                 kind: "STALLED".into(),
@@ -522,9 +588,8 @@ impl Host {
                     .as_deref()
                     .is_some_and(|t| crate::stuck::at_limit(&view.state, to, t, now))
                 {
-                    if ring.apply(id, Move::Block) {
-                        eprintln!("agent-fleet host: {id} waits: {} is at its limit", msg.to);
-                    }
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, "it is at its limit");
                     continue;
                 }
                 // Already on the screen (a retry after a missed check, or a lost
@@ -564,14 +629,17 @@ impl Host {
                     .view()
                     .is_ok_and(|v| v.state.recipient(&msg.to) == Some(to));
                 if !holds || !role || !self.still(&key) {
+                    ring.skip(id, to, "its pane, role or session changed under the ring");
                     ring.tried = None;
                     continue;
                 }
                 // The type and its record are work a restart would cut short; in `Draining`
                 // the new process rings it again, as no `msg.delivered` was written.
-                let Some(_busy) = self.busy_guard(format!("doorbell {id}")) else {
+                let Some(_busy) = self.ring_guard(format!("doorbell {id}")) else {
+                    ring.skip(id, to, "this host restarts for an update");
                     continue;
                 };
+                woke.insert(to.to_string());
                 ring.attempts += 1;
                 let attempt = ring.attempts;
                 bump(&self.n.rings);
@@ -713,6 +781,11 @@ impl Host {
             }
             self.save_unseen(&rings, &mut saved);
         }
+    }
+
+    /// Whether `agent` is one of this host's.
+    fn mine(&self, agent: &str) -> bool {
+        crate::agent_id::agent_host(agent) == Some(self.cfg.host.as_str())
     }
 
     /// `agent`'s program left: every attempt made on it is an older one now.
@@ -858,6 +931,8 @@ impl Host {
         let mut owed = owed.clone();
         // The log still has the session before the change: a stamp from it would mislead.
         if self.owes_up(&owed.to) {
+            let why = "typed; msg.delivered waits for the agent.up of its new session";
+            ring.skip(id, &owed.to, why);
             return;
         }
         owed.session = self.view().ok().and_then(|v| {
@@ -991,9 +1066,27 @@ struct Ring {
     /// Since when a dialog or an unreadable screen has held the ring, and whether its lead was told.
     held: Option<Instant>,
     alerted: bool,
+    /// The last reason said for not ringing it: each is logged once.
+    said: Option<String>,
+}
+
+/// `Ring::skip` for a tell that may have no ring yet.
+fn hold(rings: &mut HashMap<String, Ring>, id: &str, to: &str, why: impl Into<String>) {
+    rings.entry(id.to_string()).or_default().skip(id, to, why);
 }
 
 impl Ring {
+    /// Says why `id` is not rung, unless that was the last thing said of it; `true`: said.
+    fn skip(&mut self, id: &str, to: &str, why: impl Into<String>) -> bool {
+        let why = why.into();
+        if self.said.as_ref() == Some(&why) {
+            return false;
+        }
+        eprintln!("agent-fleet host: {id} to {to} waits: {why}");
+        self.said = Some(why);
+        true
+    }
+
     /// Moves, or changes nothing: a move `tell::next_delivery` does not list is refused.
     fn apply(&mut self, id: &str, event: Move) -> bool {
         let next = next_delivery(&self.state, &event);
@@ -1220,6 +1313,7 @@ pub fn doorbell(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::ActorKind;
     use crate::host::tests::{
         DIALOG, FakeHerdr, agent_info, break_writes, caught_up, coordinator_role, devin_screen,
         fake_host, host_on_fake, host_on_fake_msg, host_on_fake_prog, host_with_delivered,
@@ -2360,6 +2454,84 @@ mod tests {
         }
         assert_eq!(observed(&host), vec![AgentState::Working]);
         assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 0);
+    }
+
+    /// A tell from this host's watch to `a`, sent `ago_min` ago.
+    fn host_line(host: &Host, kind: &str, ago_min: i64) {
+        let mut e = tell(kind).into_event();
+        e.actor = crate::event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        e.ts -= chrono::Duration::minutes(ago_min);
+        host.replica.lock().unwrap().append(&e).unwrap();
+        host.wake.notify_one();
+    }
+
+    /// #1930: an agent idle at its prompt has no next turn to read a status line at.
+    #[tokio::test]
+    async fn a_status_line_rings_an_agent_that_has_been_idle_for_long() {
+        for kind in ["IDLE", "SLOW", "UNREAD"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+            host_line(&host, kind, 20);
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+            let typed = fake.prompts.lock().unwrap()[0].clone();
+            assert!(typed.contains(&format!(" {kind} ")), "{typed}");
+            fake.set("working").await;
+            assert!(until(|| types(&host).contains(&"msg.delivered".to_string())).await);
+        }
+    }
+
+    /// #1930, #1162: a working agent is not typed a status line; it rings when the turn ends.
+    #[tokio::test]
+    async fn a_status_line_waits_while_the_agent_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        host_line(&host, "IDLE", 1);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        // The agent's own tell is queued: the pass that typed it left the line.
+        assert!(until(|| types(&host).contains(&"msg.delivered".to_string())).await);
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        assert!(fake.prompts.lock().unwrap()[0].contains(" ASK "));
+        fake.set("idle").await;
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+        assert!(fake.prompts.lock().unwrap()[1].contains(" IDLE "));
+    }
+
+    /// #1930: a host that drains for an update still rings while it waits for other work.
+    #[tokio::test]
+    async fn a_draining_host_rings_while_other_work_holds_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let _spawn = host.busy_guard("spawn of x");
+        let until_at = tokio::time::Instant::now() + Duration::from_secs(600);
+        assert!(host.drain("abc".into(), until_at));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+    }
+
+    #[test]
+    fn a_skip_is_said_once_for_each_reason() {
+        let mut ring = Ring::default();
+        assert!(ring.skip("e", "agent:h/s/a", "it is Blocked"));
+        assert!(!ring.skip("e", "agent:h/s/a", "it is Blocked"));
+        assert!(ring.skip("e", "agent:h/s/a", "it is at its limit"));
     }
 
     #[tokio::test]
