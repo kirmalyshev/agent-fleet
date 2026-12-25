@@ -5145,6 +5145,51 @@ mod tests {
         .into_event()
     }
 
+    /// #2198: `/assess?repo=` sends that repository's titles and no other's.
+    #[tokio::test]
+    async fn assess_gives_one_repository_its_own_tasks_alone() {
+        let store = Store::memory().unwrap();
+        let mut events = vec![];
+        for (task, project) in [("task:p/1", "o/a"), ("task:p/2", "o/b")] {
+            let title = format!("a title of {project}");
+            let created = TaskCreated { title, url: None };
+            let assigned = TaskAssigned {
+                agent: "agent:h/s/a".into(),
+                lead: None,
+                expect: None,
+            };
+            let done = TaskStateChanged {
+                state: TaskState::Completed,
+            };
+            for body in [
+                Known::TaskCreated(created),
+                Known::TaskAssigned(assigned),
+                Known::TaskState(done),
+            ] {
+                let e = Envelope::new(agent("agent:h/s/a"), project, body).task(task);
+                events.push(e.into_event());
+            }
+        }
+        store.bulk(&events).unwrap();
+        let app = router(Hub::new(store).unwrap(), "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let get = |query: &'static str| {
+            let url = format!("{base}/assess{query}");
+            async move {
+                let r = reqwest::Client::new().get(url).bearer_auth("tok").send();
+                r.await.unwrap().text().await.unwrap()
+            }
+        };
+        let one = get("?repo=O/A").await;
+        assert!(
+            one.contains("a title of o/a") && !one.contains("o/b"),
+            "{one}"
+        );
+        assert!(get("").await.contains("a title of o/b"));
+    }
+
     /// #774: `/stats` folds the whole log; on a fleet's log that is seconds, all of it spent
     /// holding the hub lock if the fold reads the live store. A board poll must not wait on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

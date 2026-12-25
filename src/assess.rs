@@ -379,14 +379,16 @@ pub struct Score {
     pub every: Guesses,
     /// Those of them with alike tasks enough, so that all guesses meet the same tasks.
     pub with_alike: Guesses,
+    /// Those of them started with an `--expect`, the same way.
+    pub with_expect: Guesses,
 }
 
 /// Judge each of the newest `newest` of `records` by what had ended before it began, and set
 /// what it took against it.
 pub fn score(rules: &Rules, records: &[Record], newest: usize) -> Score {
     let from = records.len().saturating_sub(newest);
-    // (repo, all, alike, expect) as (guess, took), for every task and for those with alike.
-    let mut sets: [[Vec<(u64, u64)>; 4]; 2] = Default::default();
+    // (repo, all, alike, expect) as (guess, took): every task, those with alike, with expect.
+    let mut sets: [[Vec<(u64, u64)>; 4]; 3] = Default::default();
     for r in &records[from..] {
         let past: Vec<&Record> = records.iter().filter(|p| p.end < r.start).collect();
         let of_repo: Vec<&Record> = past
@@ -403,14 +405,15 @@ pub fn score(rules: &Rules, records: &[Record], newest: usize) -> Score {
         let all = median(past.iter().map(|p| p.took_s()).collect()).unwrap_or(repo.usual_s);
         let near = alike(rules, &r.title, &of_repo);
         let near = times(near.iter().map(|p| p.took_s()).collect(), rules.alike.min);
-        for set in sets.iter_mut().take(1 + usize::from(near.is_some())) {
+        let of = [true, near.is_some(), r.expect_s.is_some()];
+        for (set, _) in sets.iter_mut().zip(of).filter(|(_, of)| *of) {
             set[0].push((repo.usual_s, r.took_s()));
             set[1].push((all, r.took_s()));
             set[2].extend(near.map(|n| (n.usual_s, r.took_s())));
             set[3].extend(r.expect_s.map(|e| (e, r.took_s())));
         }
     }
-    let [every, with_alike] = sets.map(|[repo, all, alike, expect]| Guesses {
+    let [every, with_alike, with_expect] = sets.map(|[repo, all, alike, expect]| Guesses {
         repo: off(&repo),
         all: off(&all),
         alike: off(&alike),
@@ -421,6 +424,7 @@ pub fn score(rules: &Rules, records: &[Record], newest: usize) -> Score {
         judged: records.len() - from,
         every,
         with_alike,
+        with_expect,
     }
 }
 
@@ -433,6 +437,7 @@ pub fn render_score(s: &Score) -> String {
     for (name, g) in [
         ("with a history of the repository", &s.every),
         ("with 3 or more alike", &s.with_alike),
+        ("started with an --expect", &s.with_expect),
     ] {
         let _ = writeln!(o, "{name}:");
         for (guess, x) in [

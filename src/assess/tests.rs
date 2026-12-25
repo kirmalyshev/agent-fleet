@@ -91,4 +91,8 @@ fn a_task_is_judged_only_by_what_had_ended_before_it_began() {
     let s = score(&rules, &records, 1);
     // Three had ended by minute 50; the one that ran to 90 had not.
     assert_eq!((s.judged, s.every.repo.n, s.with_alike.repo.n), (1, 1, 0));
+    assert_eq!(s.with_expect.repo.n, 0);
+    records[4].expect_s = Some(600);
+    let s = score(&rules, &records, 1);
+    assert_eq!((s.with_expect.repo.n, s.with_expect.expect.n), (1, 1));
 }
