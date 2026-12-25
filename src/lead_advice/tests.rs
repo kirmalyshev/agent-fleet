@@ -383,3 +383,31 @@ fn a_lead_inside_its_limits_gets_no_advice() {
     tell(&mut s, 1, DV, LEAD, "READY");
     assert!(advice(&s, &|_| LeadLimits::default(), true, at(100)).is_empty());
 }
+
+#[test]
+fn a_wait_ends_with_the_pull_request_its_ref_names() {
+    let sha = "a".repeat(40);
+    let verdict = json!({"repo": "o/r", "pr": 7, "sha": sha, "verdict": "changes"});
+    let merged = json!({"repo": "o/r", "pr": 7, "sha": sha});
+    for (kind, data) in [("review.verdict", verdict), ("merge.done", merged)] {
+        let mut s = team();
+        let ready = json!({"to": LEAD, "kind": "READY", "ref": "O/r#7", "text": "t"});
+        // No implementer is bound to the PR: only the ref says which it is.
+        put(&mut s, 1, DV, "msg.sent", ready);
+        s.prs.clear();
+        put(&mut s, 2, LEAD, kind, data);
+        assert!(waiting(&s, 3).is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn the_output_says_which_leads_have_no_domain() {
+    let s = team();
+    let all = leads(&s, None, &|_| limits(), at(5));
+    assert!(render(&all, at(5)).contains("(no domain)"));
+    let out = render_for(&for_work(&s, &all, None, "anything"), &all);
+    assert!(
+        out.contains("no domain declared") && out.contains("lead"),
+        "{out}"
+    );
+}

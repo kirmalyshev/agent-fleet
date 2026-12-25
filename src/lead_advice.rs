@@ -541,8 +541,11 @@ pub fn render(leads: &[Lead], now: DateTime<Utc>) -> String {
     let mut o = String::new();
     for l in leads {
         let _ = write!(o, "{}: {}", name(&l.id), status(l.status));
-        if let Some(d) = &l.domain {
-            let _ = write!(o, " (domain: {d})");
+        match &l.domain {
+            Some(d) => {
+                let _ = write!(o, " (domain: {d})");
+            }
+            None => o.push_str(" (no domain)"),
         }
         let _ = writeln!(o, ": {}", numbers(l));
         if !l.repos.is_empty() {
@@ -591,6 +594,18 @@ pub fn render_for(matches: &[Match], leads: &[Lead]) -> String {
         0 => o.push_str("no lead's domain or areas match: pick one yourself\n"),
         1 => {}
         _ => o.push_str("about equal: you pick\n"),
+    }
+    let bare: Vec<&str> = leads
+        .iter()
+        .filter(|l| l.domain.is_none())
+        .map(|l| name(&l.id))
+        .collect();
+    if !bare.is_empty() {
+        let _ = writeln!(
+            o,
+            "no domain declared, so only their areas can match: {}",
+            bare.join(", ")
+        );
     }
     o
 }
