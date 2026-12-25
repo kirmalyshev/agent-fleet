@@ -6,6 +6,8 @@
   ([desktop/README.md](desktop/README.md)).
 - Who owns which rule, and words with several meanings: [docs/CONTEXTS.md](docs/CONTEXTS.md).
   A rule of a context lives in one place there; the others ask it.
+- Adding a program, a provider, a platform, an event type, a host pass or a number:
+  [docs/EXTENDING.md](docs/EXTENDING.md) has the steps.
 - Two modules of `src/` do not use each other both ways: what both need goes below both.
   `tests/module_pairs.rs` refuses a new pair and says what to do; a pair you undo leaves
   `tests/module_pairs.txt`.
