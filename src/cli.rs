@@ -5,6 +5,7 @@ pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod gate;
 pub(crate) mod kill;
+pub(crate) mod leads;
 pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod peek;
@@ -594,7 +595,8 @@ pub(crate) enum Cmd {
         worktree: Option<String>,
         /// With --worktree: carry out a give-up of a tree with no owner, on the host's record
         /// that you were asked about it, that you are the root coordinator, or that the operator
-        /// gave it up. It must be clean and pushed; an idle shell's pane in it is closed.
+        /// gave it up. It must be clean and pushed. An idle shell's pane in it is closed; an idle
+        /// shell outside every pane is left running.
         #[arg(long, requires = "worktree", conflicts_with = "decide")]
         give_up: bool,
         /// What to do with real uncommitted changes: delete, keep, or stash.
@@ -702,7 +704,7 @@ pub(crate) enum Cmd {
         /// The findings count the review comment's last line carries.
         findings: u64,
     },
-    /// Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` READY at the
+    /// Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` READY at the
     /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
     /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
     /// still `sha`, a due independent reviewer has written `review.posted` (unless
@@ -712,10 +714,21 @@ pub(crate) enum Cmd {
     /// merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host`
     /// names the host it runs on, asked through the hub.
     Merge {
-        /// `<owner/repo>#<pr>`.
+        /// `<owner/repo>#<pr>`; with `--batch`, `<owner/repo>`.
         target: String,
         /// The approved head sha (7 to 40 hex digits).
-        sha: String,
+        #[arg(required_unless_present = "batch")]
+        sha: Option<String>,
+        /// Check the repository's approved PRs as one stack and merge those it covers, instead
+        /// of one PR.
+        #[arg(long, conflicts_with_all = ["sha", "allow_pin_rewind", "skip_review"])]
+        batch: bool,
+        /// The most PRs one batch takes.
+        #[arg(long, default_value_t = 4, requires = "batch")]
+        max: usize,
+        /// Print the batch this run would take, and do nothing.
+        #[arg(long, requires = "batch")]
+        dry_run: bool,
         /// Let a submodule pin move backwards, with the reason printed.
         #[arg(long, value_name = "REASON")]
         allow_pin_rewind: Option<String>,
@@ -782,6 +795,16 @@ pub(crate) enum Cmd {
     /// Slow work now: per lead the five open tasks furthest past their expected time, the
     /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
     Digest,
+    /// The leads that are up: whether each is free, busy or overloaded, with its numbers, and
+    /// which is no longer needed. `--for` names the lead new work goes to. It starts nobody.
+    Leads {
+        /// Only the leads of this repository, `owner/name`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// An issue (`owner/name#12`, or `12` with `--repo`), or what is to be done, in words.
+        #[arg(long = "for", value_name = "WHAT")]
+        work: Option<String>,
+    },
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
     /// instead: doorbell latency and loss, event lag, host and hub load.
@@ -803,6 +826,10 @@ pub(crate) enum Cmd {
         /// cleanups and the averages. All of the log, not a window.
         #[arg(long, conflicts_with_all = ["log", "flow", "wakes", "since"])]
         disk: bool,
+        /// What the fleet did over 7 days, 30 days and all of the log: PRs merged and sent back,
+        /// READY to merged, and the questions to the operator and to each lead.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "wakes", "since"])]
+        did: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -999,8 +1026,8 @@ pub(crate) enum RepoCmd {
         /// `owner/repo` [default: every connected one, and the checkout you stand in].
         repo: Option<String>,
     },
-    /// Have one of your agents write a repository's scripts, or improve them: it opens a draft
-    /// pull request. `--print` and `--write` give you their starting points instead.
+    /// Have one of your agents analyse how a repository cleans up and propose changes to its own
+    /// tools: it builds only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
     #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
         /// `owner/repo` [default: the checkout you stand in].

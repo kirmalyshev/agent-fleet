@@ -5,7 +5,7 @@
 //! window, marked `@fleet` when the fleet made it (only such a window or its panes is ever
 //! closed); a pane is a tmux pane (`%N`), its fleet name the pane option `@fleet_name`.
 //!
-//! tmux knows no agents: a pane's agent is the shallowest `kill::AGENTS` program of its process
+//! tmux knows no agents: a pane's agent is the shallowest `kill::agents` program of its process
 //! tree (its own process first), its state the screen's verdict (`screen_status`), else
 //! `unknown`. Only programs whose screen tells their state (`screen::readable`) are started. tmux pushes
 //! no events, so presence is the shared poller's diffs (`mux::feed`), as on Orca. No agent
@@ -80,7 +80,7 @@ impl Row {
 }
 
 /// The agent program running in the pane whose process is `pid`: the shallowest
-/// `kill::AGENTS` process of its tree, `pid` itself first, so an agent's own child program (a
+/// `kill::agents` process of its tree, `pid` itself first, so an agent's own child program (a
 /// codex under claude) is not taken for the pane's agent.
 fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
     agent_proc(t, pid).map(|(_, kind)| kind)
@@ -127,7 +127,7 @@ fn still_under(pane: u32, agent: u32) -> bool {
     let Some((comm, dead, mut parent)) = stat(agent) else {
         return false;
     };
-    if dead || !crate::kill::AGENTS.contains(&comm.as_str()) {
+    if dead || !crate::kill::agents().contains(&comm.as_str()) {
         return false;
     }
     let mut at = agent;

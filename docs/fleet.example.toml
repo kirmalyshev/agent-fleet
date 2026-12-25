@@ -7,7 +7,8 @@
 # chain to the first program that is there. These are the machine's rules: every connected
 # repository uses them, unless the repository has its own `.agent-fleet/fleet.toml`, which then
 # replaces this file wholesale for that repository ([repos] below is only ever read from the
-# machine's file). A commented-out key shows its default or an example: uncomment it to use it.
+# machine's file). A repository file with only `ready`, `retire`, `[sweep]` and `[heavy]` adds to
+# this file instead. A commented-out key shows its default or an example: uncomment it to use it.
 
 # session = "work"               # herdr session agents run in; absent = the session the CLI runs in (HERDR_SESSION)
 # base = "origin/main"           # branch point for a new worktree
@@ -24,6 +25,8 @@
 brief = "brief.md"               # brief template next to this file; @@KEY@@ placeholders: NAME, KIND, PROGRAM,
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`
+# `ready` and `retire` take arguments too (`"./dev ready"`): split at spaces, no shell, the
+# fleet's own after them.
 # ready = "scripts/worktree-ready.sh"   # run inside a NEW worktree with its path as $1, before the agent starts
 #                                       # absent: the new tree's .agent-fleet/ready.sh, as committed on origin/HEAD
 # retire = "scripts/worktree-retire.sh" # run with a closed agent's worktree as $1, under the retire locks;

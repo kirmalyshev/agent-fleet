@@ -249,7 +249,7 @@ pub type Table = HashMap<u32, Proc>;
 
 /// The agent programs, wherever they run: anything running one of these outside a herdr pane is
 /// unmanaged.
-pub(crate) use crate::program::{CURSOR, GROK, PROCESSES as AGENTS};
+pub(crate) use crate::program::{CURSOR, GROK, processes as agents};
 /// Terminal multiplexers whose panes hold agents.
 const MUX: &[&str] = &["herdr"];
 
@@ -413,12 +413,12 @@ fn is_pane(t: &Table, pid: u32) -> bool {
 
 /// Whether `pid` goes by an agent program's name.
 pub fn is_agent_program(t: &Table, pid: u32) -> bool {
-    AGENTS.contains(&name(t, pid))
+    agents().contains(&name(t, pid))
 }
 
 /// An agent: a known agent program, or whatever a pane's shell runs.
 fn is_agent(t: &Table, pid: u32) -> bool {
-    AGENTS.contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))
+    agents().contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))
 }
 
 /// The agent whose process tree holds `pid`: its nearest agent ancestor.
@@ -2739,7 +2739,7 @@ mod tests {
         assert_eq!(named("agent-host-2.0.", file.to_str().unwrap()), GROK);
         assert_eq!(named("agent", "agent"), "agent");
         assert_eq!(named("agent", "/usr/bin/ssh-agent"), "agent");
-        assert!(AGENTS.contains(&GROK));
+        assert!(agents().contains(&GROK));
         assert!(agent_start("grok 'fix it'", true).is_some());
         for admin in [
             "grok --version",

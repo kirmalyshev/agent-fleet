@@ -1,6 +1,7 @@
-//! The agent programs the fleet knows, one file each under `program/`: what is true of a program
-//! stands there and nowhere else (#1823). A `Program` has no default, so a new one does not
-//! compile until it answers every question.
+//! The agent programs the fleet knows: what is true of a program stands in one file and nowhere
+//! else (#1823). Most can be a data file, `programs/<kind>.toml` (`file.rs`); one that needs code
+//! is a module under `program/`. A `Program` has no default, so a new module does not compile
+//! until it answers every question.
 //!
 //! In events, state and fleet.toml a program is its `kind`, a string. An unknown kind is allowed
 //! there and has no `Program`: the caller says what holds for it.
@@ -13,8 +14,8 @@ mod claude;
 mod codex;
 pub(crate) mod cursor;
 pub(crate) mod devin;
+mod file;
 pub(crate) mod grok;
-mod omp;
 pub(crate) mod screen;
 pub(crate) mod start;
 #[cfg(test)]
@@ -108,47 +109,82 @@ pub(crate) enum Compaction {
 impl Compaction {
     /// The compaction signal of the program of `kind`; an unknown one's is `Before`.
     pub fn of(kind: &str) -> Self {
-        Program::of(kind).map_or(Compaction::Before, |p| p.compaction)
+        Program::in_code(kind).map_or(Compaction::Before, |p| p.compaction)
     }
 }
 
-/// In the order `init` lists them.
-pub(crate) const PROGRAMS: &[&Program] = &[
+/// The programs that are code, each because a file cannot say all of it (its module's head).
+const IN_CODE: [&Program; 6] = [
     &claude::CLAUDE,
     &codex::CODEX,
     &devin::DEVIN,
     &agy::AGY,
-    &omp::OMP,
     &cursor::PROGRAM,
     &grok::PROGRAM,
 ];
 
+/// Every program this machine knows, in the order `init` lists them.
+pub(crate) fn all() -> &'static [&'static Program] {
+    &file::registry().all
+}
+
 /// The process name of every program: anything running one outside a pane is unmanaged.
-pub(crate) const PROCESSES: [&str; PROGRAMS.len()] = {
-    let mut out = [""; PROGRAMS.len()];
-    let mut i = 0;
-    while i < out.len() {
-        out[i] = PROGRAMS[i].process;
-        i += 1;
+pub(crate) fn processes() -> &'static [&'static str] {
+    &file::registry().processes
+}
+
+/// The programs of this machine's own folder, with their files.
+pub(crate) fn local() -> &'static [(&'static str, std::path::PathBuf)] {
+    &file::registry().local
+}
+
+/// Why `kind` cannot be started on this machine; `None` when the fleet knows it.
+pub(crate) fn unknown(kind: &str) -> Option<String> {
+    if Program::of(kind).is_some() {
+        return None;
     }
-    out
-};
+    let folder = file::folder().map_or_else(
+        || "the programs folder".to_string(),
+        |d| d.display().to_string(),
+    );
+    let why = refused()
+        .iter()
+        .find(|(file, _)| file.file_stem().is_some_and(|s| s == kind))
+        .map_or_else(String::new, |(_, why)| {
+            format!(" (the file there was refused: {why})")
+        });
+    Some(format!(
+        "kind \"{kind}\" is no program the fleet knows: put {kind}.toml in {folder} and restart \
+         the host{why}"
+    ))
+}
+
+/// The files of this machine's own folder that are no program, and why.
+pub(crate) fn refused() -> &'static [(std::path::PathBuf, String)] {
+    &file::registry().refused
+}
 
 /// The kinds `init` looks for.
 pub(crate) fn offered() -> Vec<&'static str> {
-    let offered = PROGRAMS.iter().copied().filter(|p| p.offered != Offer::No);
+    let offered = all().iter().copied().filter(|p| p.offered != Offer::No);
     offered.map(|p| p.kind).collect()
 }
 
 impl Program {
     pub fn of(kind: &str) -> Option<&'static Program> {
-        PROGRAMS.iter().copied().find(|p| p.kind == kind)
+        all().iter().copied().find(|p| p.kind == kind)
+    }
+
+    /// As `of`, among the programs in code alone, and reading no file: for the reducer, which
+    /// asks only what no file may set.
+    pub fn in_code(kind: &str) -> Option<&'static Program> {
+        IN_CODE.iter().copied().find(|p| p.kind == kind)
     }
 
     /// The program a process of this name runs. Cursor's and Grok's processes get their name
     /// from `kill::name_program` first.
     pub fn of_process(name: &str) -> Option<&'static Program> {
-        PROGRAMS.iter().copied().find(|p| p.process == name)
+        all().iter().copied().find(|p| p.process == name)
     }
 }
 
@@ -158,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_program_is_found_by_its_kind_and_by_its_process() {
-        for p in PROGRAMS {
+        for p in all() {
             assert_eq!(Program::of(p.kind).unwrap().kind, p.kind);
             assert_eq!(Program::of_process(p.process).unwrap().kind, p.kind);
         }

@@ -1,6 +1,6 @@
 //! `agent-fleet doctor`: what needs a human look, read off the state. Pure, like the reducer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -141,8 +141,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -171,6 +171,52 @@ pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
         .into_iter()
         .map(|s| finding("shipped", s.path.display().to_string(), s.detail(instance)))
         .collect()
+}
+
+/// The programs of this machine's own folder: where each comes from, and why a file there is no
+/// program. A refused file protects no process of its program from being stopped.
+pub fn program_findings(
+    local: &[(&str, std::path::PathBuf)],
+    refused: &[(std::path::PathBuf, String)],
+) -> Vec<Finding> {
+    let local = local.iter().map(|(kind, file)| {
+        let detail = format!("a program of this machine, from {}", file.display());
+        finding("program", *kind, detail)
+    });
+    let refused = refused.iter().map(|(file, why)| {
+        let detail = format!("refused, so the fleet does not know its program: {why}");
+        finding("program-refused", file.display().to_string(), detail)
+    });
+    local.chain(refused).collect()
+}
+
+/// The profiles of the connected repositories whose kind this machine does not know, so that
+/// its host refuses to spawn them.
+pub fn unknown_kind_findings(
+    host: &str,
+    checkouts: &BTreeMap<String, std::path::PathBuf>,
+    machine: Option<&std::path::Path>,
+) -> Vec<Finding> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (repo, checkout) in checkouts {
+        // A fleet.toml that does not load is another finding's to tell.
+        let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, machine) else {
+            continue;
+        };
+        for (name, profile) in &cfg.profiles {
+            if let Some(why) = crate::program::unknown(&profile.kind)
+                && seen.insert((name.clone(), profile.kind.clone()))
+            {
+                out.push(finding(
+                    "program-unknown",
+                    format!("profile {name}"),
+                    format!("{repo}: a spawn of it on host {host} is refused: {why}"),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// This machine's Grok Build is of another major version than the fleet's guard was proven on.
@@ -943,6 +989,29 @@ pub fn behind_findings(s: &State, looked: &BTreeMap<String, Option<Behind>>) -> 
                 format!(
                     "runs {kind} {}, {} is installed: `agent-fleet restart {id}`",
                     b.running, b.installed
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// #2012: the repositories whose checks got slower.
+pub fn ci_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
+    s.ci.iter()
+        .filter_map(|(repo, h)| {
+            let c = h.slower(now)?;
+            let job = c.job.map_or(String::new(), |(j, more)| {
+                format!("; {j} grew most (+{more} s)")
+            });
+            Some(finding(
+                "slow-ci",
+                repo.clone(),
+                format!(
+                    "checks take {} s, {} s before{job}; from head {}, seen {}",
+                    c.now,
+                    c.before,
+                    c.slow.head.get(..8).unwrap_or(&c.slow.head),
+                    c.slow.since.format("%d %b %H:%M UTC"),
                 ),
             ))
         })
@@ -2505,15 +2574,18 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     }
     for sp in s.spawns.values() {
         match sp.result() {
-            None if now - sp.since >= SPAWN_UNANSWERED => out.push(finding(
-                "spawn",
-                &sp.request.agent,
-                format!(
+            None if now - sp.since >= SPAWN_UNANSWERED => {
+                let r = &sp.request;
+                let mut why = format!(
                     "host {} has not picked it up ({} ago)",
-                    sp.request.host,
+                    r.host,
                     ago(now, sp.since)
-                ),
-            )),
+                );
+                if let Some(w) = crate::spawn::session_refused(s, &r.host, &r.session) {
+                    why = format!("{why}: {w}");
+                }
+                out.push(finding("spawn", &r.agent, why));
+            }
             Some(r)
                 if !r.ok
                     && sp.answered().is_some_and(|t| now - t < SPAWN_FAILED)
@@ -2654,6 +2726,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ),
         ));
     }
+    out.extend(ci_findings(s, now));
     out
 }
 
@@ -3683,6 +3756,7 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -3701,6 +3775,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             },
         );
         s.updates.insert(
@@ -3741,6 +3816,7 @@ mod tests {
         use crate::state::HostUpdate;
         let now = Utc::now();
         let host = |ago_min: i64| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -3759,6 +3835,7 @@ mod tests {
             homebrew: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
+            programs: None,
         };
         let up = |mins: i64, results: Vec<(String, HostUpdate)>| crate::state::Update {
             by: "host:ops".into(),
@@ -3819,6 +3896,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |commit: &str| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -3837,6 +3915,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: None,
+            programs: None,
         };
         let failed = HostUpdate::Failed {
             commit: Some("aaa".into()),
@@ -3882,6 +3961,7 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -3900,6 +3980,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
+                programs: None,
             },
         );
         let result = |ok: bool, commit: &str| {
@@ -3962,6 +4043,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |reported_ago: Duration| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -3980,6 +4062,7 @@ mod tests {
             homebrew: false,
             ts: now - reported_ago,
             started: None,
+            programs: None,
         };
         s.updates.insert(
             "a".into(),
@@ -4023,6 +4106,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |started_min_ago: i64| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -4041,6 +4125,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
+            programs: None,
         };
         s.updates.insert(
             "r".into(),
@@ -4639,6 +4724,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, commit: Option<&str>, since: Option<i64>| {
             let h = crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -4657,6 +4743,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             };
             s.hosts.insert(name.into(), h);
         };
@@ -4717,6 +4804,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, commit: Option<&str>, age: i64| {
             let h = crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -4735,6 +4823,7 @@ mod tests {
                 homebrew: false,
                 ts: now - Duration::minutes(age),
                 started: None,
+                programs: None,
             };
             s.hosts.insert(name.into(), h);
         };
@@ -4801,6 +4890,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, behind_min: Option<i64>| {
             let h = crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -4819,6 +4909,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             };
             s.hosts.insert(name.into(), h);
         };
@@ -6399,6 +6490,7 @@ mod tests {
         s.hosts.insert(
             "h".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 1_000_000_000,
                 disk_total: 100_000_000_000,
@@ -6434,6 +6526,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             },
         );
         let f = findings(&s, now);
@@ -6935,6 +7028,27 @@ profile = "devin"
         std::fs::create_dir(&path).unwrap();
         let bad = find(&s, "h").unwrap();
         assert!(bad.starts_with("unknown whether"), "{bad}");
+    }
+
+    #[test]
+    fn a_profile_of_an_unknown_kind_is_listed_once() {
+        let d = tempfile::tempdir().unwrap();
+        let fleet = d.path().join(".agent-fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        std::fs::write(
+            fleet.join("fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.ok]\nkind = \"claude\"\n\
+             [profiles.odd]\nkind = \"no-such-program\"\n[[rules]]\nprofile = \"ok\"\n",
+        )
+        .unwrap();
+        let checkouts = ["o/a", "o/b"]
+            .map(|r| (r.to_string(), d.path().to_path_buf()))
+            .into();
+        let got = unknown_kind_findings("h", &checkouts, None);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].subject, "profile odd");
+        assert!(got[0].detail.contains("on host h is refused"), "{got:?}");
+        assert!(got[0].detail.contains("no-such-program.toml"), "{got:?}");
     }
 
     #[test]

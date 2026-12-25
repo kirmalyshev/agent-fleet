@@ -1,9 +1,10 @@
-//! Cursor's CLI.
+//! Cursor's CLI. In code, not a file: its trust dialog is told by its shape, and its process is
+//! renamed from its argv (`kill::name_program`).
 
 use anyhow::Result;
 
 use super::account::{Account, Gate, Quota, Sessions};
-use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
+use super::screen::{Blocking, ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program};
 
@@ -20,7 +21,7 @@ pub(super) const PROGRAM: Program = Program {
     cache_dir: Some("cursor"),
     ends_turn_with: None,
     screen: ProgramScreen {
-        blocking: Some(blocking),
+        blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Unread,
         input_box: prompt_glyph_shows,
         typed: None,
@@ -35,7 +36,8 @@ pub(super) const PROGRAM: Program = Program {
         log_flag: None,
         resume: None,
         resume_word: "--resume",
-        coordinator: Coordinator::Args(coordinator),
+        // It has no flag for a system prompt: the rules open its first message.
+        coordinator: Coordinator::Args(&["{prompt}\n\n{opening}"]),
         t3code: None,
     },
     account: Account {
@@ -104,11 +106,6 @@ fn cursor_trust_dialog(lines: &[String]) -> bool {
 fn args(at: &At<'_>) -> Result<Vec<String>> {
     let given = at.args.iter().any(|a| a == "--trust");
     Ok((!given).then(|| "--trust".into()).into_iter().collect())
-}
-
-/// It has no flag for a system prompt: the rules open its first message.
-fn coordinator(prompt: String, opening: &str) -> Vec<String> {
-    vec![format!("{prompt}\n\n{opening}")]
 }
 
 #[cfg(test)]

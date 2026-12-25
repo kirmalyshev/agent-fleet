@@ -1,8 +1,10 @@
-//! Claude Code.
+//! Claude Code. In code, not a file: its settings, dialogs, screen and quota are formats of its
+//! own.
 
 use super::account::{Account, Endpoint, Gate, Quota, Sessions};
 use super::screen::{
-    Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open, draft,
+    Blocking, Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open,
+    draft,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, Program, SignIn};
@@ -20,7 +22,7 @@ pub(super) const CLAUDE: Program = Program {
     cache_dir: Some("claude"),
     ends_turn_with: None,
     screen: ProgramScreen {
-        blocking: Some(blocking),
+        blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Plain(state),
         input_box: claude_ready,
         typed: Some(typed),

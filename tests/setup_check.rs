@@ -53,3 +53,104 @@ fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
     assert!(!said.contains("example.com"), "{said}");
     assert!(!config.exists() && !data.exists(), "{said}");
 }
+
+/// `await_gone` of scripts/setup-e2e.sh, run alone against `port` and the processes `pids`, with
+/// one second to wait. Whether it returned success, and what it said.
+fn await_gone(port: u16, pids: &[u32]) -> (bool, String) {
+    let script = include_str!("../scripts/setup-e2e.sh");
+    let (_, rest) = script.split_once("\nawait_gone() {\n").expect("await_gone");
+    let (body, _) = rest.split_once("\n}\n").expect("its end");
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            &format!("set -eu\nport={port}\nawait_gone() {{\n{body}\n}}\nawait_gone \"$@\""),
+            "sh",
+        ])
+        .args(pids.iter().map(u32::to_string))
+        .env("SETUP_E2E_GONE_SECONDS", "1")
+        .output()
+        .unwrap();
+    (out.status.success(), String::from_utf8(out.stderr).unwrap())
+}
+
+/// #1563: the wait before the restart ends when the old fleet is gone, and fails by name when its
+/// time runs out.
+#[test]
+fn the_setup_test_waits_for_the_old_hub_and_host_and_names_what_stayed() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = held.local_addr().unwrap().port();
+    // Nothing listens on port 1, and no other test is given it, as a port freed here could be.
+    let refused = 1;
+    let mut old = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = old.id();
+
+    let (ok, said) = await_gone(up, &[]);
+    assert!(!ok && said.contains("still does not refuse"), "{said}");
+    let (ok, said) = await_gone(refused, &[pid]);
+    assert!(
+        !ok && said.contains(&format!("the old host still runs: {pid}")),
+        "{said}"
+    );
+    old.kill().unwrap();
+    old.wait().unwrap();
+    let (ok, said) = await_gone(refused, &[pid]);
+    assert!(ok, "{said}");
+}
+
+/// Waits until `ps` shows each process's command line: right after a spawn it can still be empty.
+fn listed(running: &[std::process::Child]) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let shown = |child: &std::process::Child| {
+        let out = Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &child.id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains("bin/agent-fleet ")
+    };
+    while !running.iter().all(shown) {
+        assert!(std::time::Instant::now() < until, "ps never showed them");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The host is found by its command line, as `setup` types it: not by what another fleet runs.
+#[test]
+fn the_setup_test_finds_the_hosts_that_run_its_own_program_only() {
+    let script = include_str!("../scripts/setup-e2e.sh");
+    let (_, rest) = script.split_once("\nhosts() {\n").expect("hosts");
+    let (body, _) = rest.split_once("\n}\n").expect("its end");
+    let t = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    // `sh` under the program's name, running a file called as the command is: it waits on stdin.
+    let start = |dir: &std::path::Path, command: &str| {
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let program = dir.join("bin/agent-fleet");
+        if !program.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        }
+        std::fs::write(dir.join(command), "read x\n").unwrap();
+        Command::new(program)
+            .args([command, "--session", "default"])
+            .current_dir(dir)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut running = [
+        start(t.path(), "host"),
+        start(t.path(), "hub"),
+        start(other.path(), "host"),
+    ];
+    listed(&running);
+    let out = Command::new("sh")
+        .args(["-c", &format!("set -eu\nhosts() {{\n{body}\n}}\nhosts")])
+        .env("t", t.path())
+        .output()
+        .unwrap();
+    let found = String::from_utf8(out.stdout).unwrap();
+    for child in &mut running {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert_eq!(found, format!("{}\n", running[0].id()));
+}

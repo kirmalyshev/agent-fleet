@@ -18,6 +18,7 @@ mod cmdline;
 mod context_snapshot;
 mod dev;
 mod devin;
+mod did;
 mod doctor;
 mod event;
 mod files;
@@ -39,6 +40,8 @@ mod idle;
 mod idle_state;
 mod job;
 mod kill;
+mod lead_advice;
+mod lead_watch;
 mod lean;
 mod leftovers;
 mod lock;
@@ -863,14 +866,17 @@ async fn main() -> Result<()> {
             waited?;
         }
         Cmd::Sweep { .. } => return cli::teardown::sweep(&ctx, now).await,
+        Cmd::Leads { repo, work } => {
+            return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
+        }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
-            println!(
-                "{}",
-                crate::slow::digest(&state, chrono::Utc::now(), &|_| {
-                    crate::fleet_config::SlowConfig::default()
-                })
-            );
+            let digest = crate::slow::digest(&state, chrono::Utc::now(), &|_| {
+                crate::fleet_config::SlowConfig::default()
+            });
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            let leads = crate::slow::lead_lines(&state, dir.as_deref());
+            println!("{}", crate::slow::with_leads(digest, &leads));
         }
         Cmd::Stats {
             wakes: Some(db),
@@ -899,11 +905,19 @@ async fn main() -> Result<()> {
             log,
             flow,
             disk,
+            did,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *disk {
+            if *did {
+                let v = client.did().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", did::render(&v));
+                }
+            } else if *disk {
                 let v = client.disk().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1115,6 +1129,10 @@ async fn main() -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::program_findings(
+                program::local(),
+                program::refused(),
+            ));
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
@@ -1146,6 +1164,11 @@ async fn main() -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 && let Ok(c) = crate::fleet_config::registered(&d)
             {
+                f.extend(doctor::unknown_kind_findings(
+                    &ctx.host_name(),
+                    &c,
+                    Some(&d),
+                ));
                 f.extend(doctor::stale_fleet_toml_findings(&c));
                 for repo in c.keys() {
                     if let Ok((rc, _)) = crate::fleet_config::find_for(&ctx.cli.instance, repo) {

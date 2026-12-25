@@ -1,4 +1,5 @@
-//! Google's Antigravity CLI.
+//! Google's Antigravity CLI. In code, not a file: it writes agy's settings to trust a tree, and
+//! reads its box layout and JSON quota.
 
 use std::path::Path;
 use std::time::Duration;

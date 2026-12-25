@@ -367,12 +367,12 @@ async fn repo_ready(wt: &Path) -> bool {
 }
 
 async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
-    let script = checkout.join(ready);
+    let (script, args) = crate::fleet_config::command_in(checkout, ready);
     if !script.is_file() {
         bail!("ready script {ready:?} is not in {}", checkout.display());
     }
     let mut cmd = tokio::process::Command::new(&script);
-    cmd.arg(worktree).current_dir(worktree);
+    cmd.args(args).arg(worktree).current_dir(worktree);
     let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
         .await
         .with_context(|| "ready script did not finish".to_string())?;
@@ -529,6 +529,9 @@ async fn run_spawn(
     // The profile and its launch config always come from the HOST's checkout — a handoff's
     // worktree is the agent's own tree and is never read for config.
     let (cfg, mut prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
+    if let Some(why) = crate::program::unknown(&prof.kind) {
+        bail!("profile {:?} on host {}: {why}", r.profile, host.cfg.host);
+    }
     log_arg(host, &r.name, &mut prof)?;
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
@@ -3056,6 +3059,7 @@ pub(crate) mod tests {
 
     pub(crate) fn machine_host(load5: f64) -> crate::state::Host {
         crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -3082,6 +3086,7 @@ pub(crate) mod tests {
             homebrew: false,
             ts: Utc::now(),
             started: None,
+            programs: None,
         }
     }
 
@@ -5900,6 +5905,21 @@ profile = "devin"
         let e = r.error.unwrap_or_default();
         assert!(!r.ok);
         assert!(e.contains("is Grok Build"), "{e}");
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
+
+    /// #2007: a host that does not know a profile's program says so before it makes a tree.
+    #[tokio::test]
+    async fn a_kind_the_host_does_not_know_is_refused_before_a_tree() {
+        let (calls, r) = program_spawn("no-such-program", &[]).await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok);
+        for said in ["profile \"", "on host h:", "no-such-program.toml in "] {
+            assert!(e.contains(said), "{said}: {e}");
+        }
         assert!(
             !calls.iter().any(|(m, _)| m == "worktree.create"),
             "{calls:?}"
@@ -11550,10 +11570,17 @@ profile = "devin"
         let d = co.join(".agent-fleet");
         std::fs::write(
             d.join("fleet.toml"),
-            HOST_CFG.replacen("brief = \"b.md\"", "brief = \"b.md\"\nready = \"r.sh\"", 1),
+            HOST_CFG.replacen(
+                "brief = \"b.md\"",
+                "brief = \"b.md\"\nready = \"./r.sh ready\"",
+                1,
+            ),
         )
         .unwrap();
-        crate::write_script(&co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n");
+        crate::write_script(
+            &co.join("r.sh"),
+            "#!/bin/sh\n[ \"$1\" = ready ] && touch \"$2/ready-ran\"\n",
+        );
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
         // A worktree copy that would fail proves the checkout's copy is the one that runs.

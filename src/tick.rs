@@ -719,6 +719,7 @@ pub fn observe(
         checks: crate::prs::checks(pr),
         review: (!pr.review.is_empty()).then(|| pr.review.to_ascii_lowercase()),
         mergeable,
+        ci: None,
     }
 }
 
@@ -1109,6 +1110,7 @@ pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<crate::eve
         checks: None,
         review: None,
         mergeable: None,
+        ci: None,
     }))
 }
 
@@ -1840,6 +1842,7 @@ mod tests {
         s.hosts.insert(
             "h".into(),
             Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 100_000_000_000,
                 disk_total: 200_000_000_000,
@@ -1858,6 +1861,7 @@ mod tests {
                 homebrew: false,
                 ts: at(),
                 started: None,
+                programs: None,
             },
         );
         s
@@ -2498,6 +2502,7 @@ esac
                     checks: None,
                     review: None,
                     mergeable: None,
+                    ci: None,
                 },
                 by: "host:h".into(),
                 at: Utc::now(),

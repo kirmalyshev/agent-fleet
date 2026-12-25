@@ -11,7 +11,7 @@ use super::{Ask, GATE_LOCK, GATE_MAX, GateTree, git, grouped, reap_scratch, shor
 /// The base branch's script: `--list` prints the built paths, without arguments it builds them.
 const SCRIPT: &str = ".agent-fleet/rebuild.sh";
 
-const AS_FLEET: [&str; 4] = [
+pub(super) const AS_FLEET: [&str; 4] = [
     "-c",
     "user.name=agent-fleet",
     "-c",
@@ -81,7 +81,7 @@ pub(super) async fn merge_tree(
 }
 
 /// `git merge-tree --write-tree`: its tree and the paths that conflict.
-async fn git_merge_tree(
+pub(super) async fn git_merge_tree(
     co: &Path,
     ours: &str,
     theirs: &str,

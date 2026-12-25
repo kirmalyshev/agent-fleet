@@ -5,7 +5,7 @@ where a recipe says otherwise. What a word means and who owns a rule: [CONTEXTS.
 
 | To add | Its own file | Beside it |
 |---|---|---|
-| [an agent program](#an-agent-program) | `src/program/<kind>.rs` | 2 lines in `src/program.rs`, 2 docs |
+| [an agent program](#an-agent-program) | `programs/<kind>.toml`, or `src/program/<kind>.rs` | a line in `src/program/file.rs`, or 2 in `src/program.rs`; 2 docs |
 | [a provider of API keys](#a-provider-of-api-keys) | `src/provider/<name>.rs` | 2 lines in `src/provider.rs` |
 | [a platform](#a-platform) | `src/platform/<name>.rs` | the `cfg` lines in `src/platform.rs` |
 | [an event type](#an-event-type) | none | `src/event.rs`, the fold, `docs/PROTOCOL.md`, the schema |
@@ -14,17 +14,58 @@ where a recipe says otherwise. What a word means and who owns a rule: [CONTEXTS.
 
 ## An agent program
 
+A file, when the fleet needs to know no more of the program than a file can say; else Rust.
+
+### As a file
+
+The file is `<kind>.toml`. Its name is the kind. Every key is optional, and a question it does not
+answer gets the careful answer, the one an unknown program gets:
+
+| Key | Says | Left out |
+|---|---|---|
+| `process` | its process's name and its executable on `PATH`, at most 15 characters | the kind |
+| `coordinator.args` | the arguments that start it as the coordinator, with `{prompt}` and `{opening}` in them | it is no coordinator |
+| `offered = "alone"` | `init` writes it a profile. Shipped files only | `init` does not look for it |
+| `screen.state` | the phrases of its screen, in `working` and `idle` (both needed), `asking` and `limited` | the screen tells nothing, and tmux does not start it |
+| `screen.blocking` | a screen that holds it before its brief: a `cause` and the `lines` that all show | no such screen is known |
+
+`programs/opencode.toml` shows both tables; its words are read off its source, not off a pane. A phrase set
+matches when one of the screen's last 15 lines holds every phrase of it, case ignored. Read the
+words off real panes: a wrong one leaves an agent `unknown`, or rings it while it works.
+
+**What a file's word proves:** nothing. On tmux it is all the fleet has of the state, so it rings
+and shows the agent, and no rule retires the agent on it: not `idle.auto_retire` for a finished
+task or a recorded review, and not the release of an implementer's pane. Its lead is rung and
+retires it. herdr reads states itself, and there those rules act as for any program.
+
+- **On one machine:** put it in `programs/` in that machine's agent-fleet config folder
+  (`AGENT_FLEET_CONFIG_DIR`, else the platform's; the default instance's, for every instance).
+  The host reads the folder when it starts. No file replaces a program the fleet already has, or
+  names a shell, an interpreter or a tool of the fleet as its process. A file is taken whole or
+  refused whole; `agent-fleet doctor` names the programs from the folder and why a file was
+  refused. The kill guard protects no process of a refused file.
+- **For every machine:** put it in `programs/`, add it to `SHIPPED` and to `build` in
+  `src/program/file.rs`, then do steps 3 and 4 below.
+
+On herdr, only a kind `herdr agent start --kind` takes can be spawned. tmux starts only a program
+whose screen tells its state. A host refuses to spawn a kind it knows no program for, and
+`agent-fleet doctor` lists the profiles that name one.
+
+### In Rust
+
 1. Copy `src/program/template.rs` to `src/program/<kind>.rs` and delete its test. Every answer in
    it is the careful one, with a comment on what another answer changes. Change only what you saw
-   the program do.
-2. In `src/program.rs` add `mod <kind>;` and a line in `PROGRAMS`.
+   the program do. Say at its head why a file cannot.
+2. In `src/program.rs` add `mod <kind>;` and a line in `IN_CODE`.
 3. Give it a profile in `docs/fleet.example.toml` and a row in the table of `docs/START.md`, which
    says what was tried and what was not.
 4. Set `offered` once it has run on a fleet; until then `init` does not suggest it.
 
-The kill guard protects its process from the moment it stands in `PROGRAMS`. Do not compare a kind
-with a name anywhere else: `tests/program_names.rs` refuses it. If the fleet has to know something
-new about programs, add a field to `Program`; the build then asks every program, the template too.
+The kill guard protects its process from the moment the fleet knows it. Do not compare a kind with
+a name anywhere else: `tests/program_names.rs` refuses it. If the fleet has to know something new
+about programs, add a field to `Program`; the build then asks every program in code, the template
+too, and the careful answer in `src/program/file.rs`. A field the reducer reads is asked of
+`Program::in_code` alone, and no file sets it.
 
 ## A provider of API keys
 
