@@ -116,7 +116,10 @@ export function Path({path}: {path: string}) {
   return cut === path ? text : <Tooltip content={path}>{text}</Tooltip>;
 }
 
-/** A text folded after three lines; a tap or Enter opens it. A short one is just text. */
+/**
+ * A text folded after three lines; a tap or Enter opens it. A short one is just text. Ours: the
+ * library's collapsible has a trigger of its own, and here the text is the trigger.
+ */
 export function Fold({children, type, color}: {children: string; type?: 'supporting'; color?: 'secondary'}) {
   const [isOpen, setOpen] = useState(false);
   const [isCut, setCut] = useState(false);

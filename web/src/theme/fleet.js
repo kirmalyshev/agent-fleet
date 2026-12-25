@@ -768,6 +768,13 @@ export const fleetTheme = {
                 "minHeight": "44px"
               }
             },
+            "table-header-cell": {
+              "base": {
+                ":has(button)": {
+                  "height": "44px"
+                }
+              }
+            },
             "checkbox-label": {
               "base": {
                 "display": "flex",
@@ -806,6 +813,13 @@ export const fleetTheme = {
             "text-area-control": {
               "base": {
                 "minHeight": "44px"
+              }
+            },
+            "table-header-cell": {
+              "base": {
+                ":has(button)": {
+                  "height": "44px"
+                }
               }
             },
             "checkbox-label": {

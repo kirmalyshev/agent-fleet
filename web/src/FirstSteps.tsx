@@ -10,6 +10,7 @@ import type {Board} from './board.ts';
 import {CommandBlock} from './CommandBlock.tsx';
 import {firstSteps} from './firstSteps.ts';
 
+// A plain list, not the library's stepper: these steps can be done in any order.
 export function FirstSteps({board, hasField}: {board: Board; hasField: boolean}) {
   const steps = firstSteps(board, hasField);
   if (!steps.length) return null;

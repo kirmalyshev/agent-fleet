@@ -20,6 +20,7 @@ const presses = new Map<string, {press: string; openedAt: number}>();
 /** A finger's target on a phone. */
 const TOUCH = {minHeight: 44};
 
+// Not a list item of the library: a row grows into a question with buttons of its own.
 function Repository({served, isUp}: {served: Served; isUp: boolean}) {
   const {repo, hosts, agent, waits, has} = served;
   const ask = `${SETUP}${repo}`;

@@ -49,10 +49,10 @@ function Columns({shown, point}: {shown: Shown; point: Point}) {
         {columns.map((c, i) => (
           <button key={c.day} type="button" tabIndex={i === Math.min(stop, columns.length - 1) ? 0 : -1}
             aria-label={`${name(c.day)}: ${prs(c.total)}`} onKeyDown={event => move(event, i)}
-            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column-reverse', gap: 2, borderRadius: 4}}
+            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column-reverse', gap: 2, borderRadius: 'var(--radius-data-key)'}}
             {...point(`${name(c.day, false)}: ${prs(c.total)}`, c.parts.flatMap((n, r) => (n ? [[repos[r].name, String(n)] as [string, string]] : [])))}>
             {c.parts.map((n, r) => n > 0 && (
-              <span key={repos[r].name} style={{display: 'block', minHeight: 2, height: `${(100 * n) / top}%`, borderRadius: 3, background: colorOf(repos[r].name, r)}} />
+              <span key={repos[r].name} style={{display: 'block', minHeight: 2, height: `${(100 * n) / top}%`, borderRadius: 'var(--radius-data-key)', background: colorOf(repos[r].name, r)}} />
             ))}
           </button>
         ))}
@@ -69,8 +69,8 @@ function Asked({name, n, top, color}: {name: string; n: number; top: number; col
   return (
     <div style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1.4fr) 44px', gap: 8, alignItems: 'center'}}>
       <Text wordBreak="break-word">{name}</Text>
-      <span aria-hidden="true" style={{display: 'block', height: 6, borderRadius: 3, background: RAIL, overflow: 'hidden'}}>
-        <span style={{display: 'block', height: '100%', borderRadius: 3, width: `${(100 * n) / top}%`, background: color}} />
+      <span aria-hidden="true" style={{display: 'block', height: 6, borderRadius: 'var(--radius-data-key)', background: RAIL, overflow: 'hidden'}}>
+        <span style={{display: 'block', height: '100%', borderRadius: 'var(--radius-data-key)', width: `${(100 * n) / top}%`, background: color}} />
       </span>
       <span style={{textAlign: 'right'}}><Text type="supporting" color="secondary" hasTabularNumbers>{n}</Text></span>
     </div>
