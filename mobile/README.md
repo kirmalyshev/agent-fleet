@@ -51,13 +51,18 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
 
 ## The Android APK for your own phones
 
-CI's `android-release` job builds it, runs it on an emulator and keeps it, unsigned, as the
-artifact `phone-android-release-unsigned` for 7 days. Sign it on your own machine; the key never
-goes into a repository or CI:
+CI's `android-release` job builds it, runs it on an emulator and, on a push to `main`, keeps it
+unsigned as the artifact `phone-android-release-unsigned` for 7 days. Sign it on your own machine;
+the key never goes into a repository or CI.
+
+**Sign only the APK of a successful `push` run on `main`, at a commit you mean to ship.** Whoever
+chooses the bytes that are signed gets a phone that can type into your terminals. A pull request's
+run, a fork's too, is built from unreviewed code, and so is a fork's branch that is called `main`.
 
 ```sh
 mobile/app/platform/sign_apk.sh new-key                     # once
-gh run download <run id> -n phone-android-release-unsigned
+gh run list -w mobile.yml -e push -b main -s success --json databaseId,headSha
+gh run download <run id from that list> -n phone-android-release-unsigned
 mobile/app/platform/sign_apk.sh unsigned.apk agent-fleet.apk
 ```
 

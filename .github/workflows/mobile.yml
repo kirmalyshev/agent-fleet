@@ -179,6 +179,15 @@ jobs:
     - name: What the package says of cleartext, backups and debugging
       timeout-minutes: 3
       run: mobile/app/platform/check_apk.sh --release "$RUNNER_TEMP/unsigned.apk"
+    # What its owner signs. Only of a merged commit, and before the emulator step, whose npm
+    # packages could otherwise change the file that was checked.
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      timeout-minutes: 3
+      with:
+        name: phone-android-release-unsigned
+        path: ${{ runner.temp }}/unsigned.apk
+        retention-days: 7
     - name: Sign it with a key of this run
       timeout-minutes: 3
       env:
@@ -200,12 +209,6 @@ jobs:
         ram-size: 4096M
         disable-animations: true
         script: mobile/app/e2e/run.sh android-release "$RUNNER_TEMP/signed.apk" "$RUNNER_TEMP/work"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      timeout-minutes: 3
-      with:
-        name: phone-android-release-unsigned
-        path: ${{ runner.temp }}/unsigned.apk
-        retention-days: 7
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: always()
       timeout-minutes: 3
