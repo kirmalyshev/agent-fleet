@@ -1,0 +1,66 @@
+name: Phone app
+
+# A workspace of its own (mobile/), which rust.yml never builds. Only what can change it runs
+# this: the app, and the hub's side of the phones, which its tests run against.
+on:
+  push:
+    branches: [ "main" ]
+    paths: &paths
+      - 'mobile/**'
+      - 'src/hub/phones.rs'
+      - 'src/hub/phones/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/mobile.yml'
+  pull_request:
+    branches: [ "main" ]
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - name: Format
+      timeout-minutes: 3
+      run: cargo fmt --check --manifest-path mobile/Cargo.toml --all
+    - name: Build the hub the tests run against
+      timeout-minutes: 15
+      run: cargo build --locked
+    - name: Clippy
+      timeout-minutes: 8
+      run: cargo clippy --locked --manifest-path mobile/Cargo.toml --all-targets -- -D warnings
+    - name: Tests
+      timeout-minutes: 8
+      run: cargo test --locked --manifest-path mobile/Cargo.toml
+
+  # What only a phone compiles: its key store. Checked, not linked, so no SDK and no Mac.
+  targets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ aarch64-linux-android, aarch64-apple-ios ]
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - name: The target's library
+      timeout-minutes: 4
+      run: rustup target add ${{ matrix.target }}
+    - name: Clippy
+      timeout-minutes: 8
+      run: cargo clippy --locked --manifest-path mobile/Cargo.toml --all-targets --target ${{ matrix.target }} -- -D warnings
