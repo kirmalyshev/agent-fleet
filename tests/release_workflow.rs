@@ -205,19 +205,36 @@ fn only_what_started_on_both_systems_is_published_under_the_commit_it_names() {
 }
 
 #[test]
-fn workflow_files_changed_since_the_pick_are_said_before_anything_is_signed() {
+fn a_refusal_after_mains_workflow_files_moved_is_said_in_a_sentence() {
     let text = workflow("release-build");
     let publish = job(&text, "publish");
-    let name = "Main still has this commit's workflow files";
-    assert!(publish.find(name).unwrap() < publish.find("uses: ").unwrap());
-    let gh = r#"gh() { case "$2" in *ref=main) echo "$MAIN" ;; *) echo ours ;; esac; }"#;
-    let run = |main: &str| step(publish, name, gh, &[("MAIN", main)], &[]);
-    assert_eq!(run("ours").0, 0);
-    let (code, _, summary) = run("other");
+    // GitHub is asked first: it takes some such commits (#2103).
+    let gh = r#"gh() {
+      case "$1 $2" in
+        "release view") return 1 ;;
+        "release list") ;;
+        "release create") return "$CREATE" ;;
+        *ref=main) echo "$MAIN" ;;
+        *) echo ours ;;
+      esac
+    }"#;
+    let run = |create: &str, main: &str| {
+        let env = [("CREATE", create), ("MAIN", main), ("VERSION", "0.1.2")];
+        let files = ["agent-fleet-x", "notes.md"];
+        let (code, _, summary) = step(publish, "Release", gh, &env, &files);
+        (code, summary)
+    };
+    assert_eq!(run("0", "other"), (0, String::new()));
+    let (code, said) = run("1", "other");
     assert_eq!(code, 1);
     assert!(
-        summary.contains("nothing was released. Pressing again is safe."),
-        "{summary}"
+        said.contains("nothing was released. Pressing again is safe."),
+        "{said}"
+    );
+    assert_eq!(
+        run("1", "ours"),
+        (1, String::new()),
+        "another refusal says itself"
     );
 }
 

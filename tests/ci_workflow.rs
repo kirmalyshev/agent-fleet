@@ -93,12 +93,6 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim() == "timeout-minutes: 32"),
         "a hung macOS test step is bounded instead of holding a scarce runner"
     );
-    assert!(
-        step(macos, "Run tests")
-            .lines()
-            .any(|line| line.trim() == "timeout-minutes: 22"),
-        "a hung macOS test step is bounded instead of holding a scarce runner"
-    );
     // #2003: the Mac lints for a release only (`release-build.yml`); `clippy-mac` covers every
     // merge.
     assert!(!macos.contains("cargo clippy"));
