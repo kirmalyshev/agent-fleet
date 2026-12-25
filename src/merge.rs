@@ -2099,9 +2099,6 @@ pub(crate) async fn run_detaching(
         ..
     } = admit(a, &pr, say).await?;
     let gated = cfg.merge.gate.is_some();
-    if gated {
-        main_gate(a, &pr.base, say).await?;
-    }
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
         if mergeable != "UNKNOWN" {
@@ -2116,6 +2113,11 @@ pub(crate) async fn run_detaching(
         None => false,
     };
     let pushed = conflicts || mergeable == "CONFLICTING";
+    // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
+    // asked here only before a push, and always again right before the merge.
+    if gated && (covered.is_none() || pushed) {
+        main_gate(a, &pr.base, say).await?;
+    }
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
         proven.insert(head.clone());

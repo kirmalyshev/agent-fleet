@@ -4098,7 +4098,9 @@ dir).
   batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
   `up_to_date`. With `--only`, the PRs it names and no other, under the same rules.
 - **Order:** `Fixes-main` first, then as `--only` names them, else the oldest READY. While the base
-  is red only its fix, alone.
+  is red only its fix, alone. The one PR that changes a built file goes last, under `--only` too
+  (the command says so): rebuilt, it waits for its new head's checks with nothing behind it. A
+  batch's merge reads the base's CI right before `gh pr merge`, and earlier only before a push.
   A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or
   `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
 - **One owner:** at most one PR of a batch changes a file the base's `rebuild.sh --list` names
