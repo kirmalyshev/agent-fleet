@@ -15,7 +15,7 @@ type Row = Flow[string]['waiting'][number] & {key: string};
 const COLUMNS: Column<Row>[] = [
   {key: 'pr', header: 'PR', width: 80, phoneWidth: 60, cell: w => <Words>{`#${w.pr}`}</Words>},
   {key: 'state', header: 'State', width: 120, cell: w => <Plain>{w.state}</Plain>},
-  {key: 'waiting', header: 'Waiting', width: 90, phoneWidth: 80, isFirstOnPhone: true, end: true, cell: w => <Plain>{age(w.age_s * 1000)}</Plain>},
+  {key: 'waiting', header: 'Waiting', width: 90, phoneWidth: 90, isFirstOnPhone: true, end: true, cell: w => <Plain>{age(w.age_s * 1000)}</Plain>},
   {key: 'why', header: 'Why no reviewer', width: 260, phoneWidth: 180, isFirstOnPhone: true, cell: w => <Dim>{w.why ?? ''}</Dim>},
 ];
 

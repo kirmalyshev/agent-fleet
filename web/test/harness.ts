@@ -97,6 +97,9 @@ export const shortened = () =>
     .filter(node => getComputedStyle(node).textOverflow === 'ellipsis' && node.scrollWidth > node.clientWidth)
     .map(node => node.textContent!.slice(0, 80));
 
+/** Letters 6% wider than this machine's, as on a machine with other fonts, CI's runner among them. */
+export const widen = (page: Page) => page.addStyleTag({content: '* { letter-spacing: 0.06em !important; }'});
+
 /** How many tables are wider than the box they are in. One for a screen reader only is in a box of 1 px. */
 export const cutTables = () =>
   [...document.querySelectorAll('table')].filter(table => {
