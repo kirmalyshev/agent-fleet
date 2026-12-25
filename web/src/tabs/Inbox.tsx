@@ -36,6 +36,7 @@ import {keepPictures, usePicture} from '../pictures.ts';
 import {OpenPane, usePanes} from '../OpenPane.tsx';
 import {PlainWords} from '../PlainWords.tsx';
 import {markOf, StateMark} from '../StateMark.tsx';
+import {FirstSteps} from '../FirstSteps.tsx';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
@@ -876,6 +877,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
           <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
         </div>
       )}
+      <FirstSteps board={board} />
       {isEmpty ? (
         <Text type="supporting" color="secondary" display="block" justify="center">
           No questions for you right now.

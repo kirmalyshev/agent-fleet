@@ -1,6 +1,7 @@
 // The Inbox on a phone (#1504): a list, and one question a screen at the card's own address,
 // `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
 import {useLayoutEffect, useRef, type ReactNode} from 'react';
+import {FirstSteps} from './FirstSteps.tsx';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -141,6 +142,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
       {board.given && (
         <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
       )}
+      <FirstSteps board={board} />
       {/* What was just chosen, with its Undo, and what did not go through. */}
       {all.map(item => {
         const answer = mine[item.id];

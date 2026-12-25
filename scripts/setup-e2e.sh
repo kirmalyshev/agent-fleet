@@ -77,6 +77,17 @@ done
 token=$(cat "$t/home/.local/share/agent-fleet/token")
 if grep -qF "$token" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 
+# The board's First steps: the machine, the repository and the coordinator are ticked.
+ticked() {
+  printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -sf -K - "http://127.0.0.1:$port/state" |
+    python3 -c 'import json, sys
+f = json.load(sys.stdin).get("first_steps", {})
+sys.exit(not (f.get("machine") and f.get("repository") and f.get("coordinator")))'
+}
+for _ in $(seq 30); do ticked && break; sleep 1; done
+ticked || { echo "setup-e2e: the first steps are not ticked" >&2; exit 1; }
+
 panes() { run herdr pane list | grep -o '"pane_id"' | wc -l; }
 before=$(panes)
 show
