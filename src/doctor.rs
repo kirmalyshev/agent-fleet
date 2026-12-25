@@ -729,13 +729,14 @@ pub const SCRATCHPAD_MIN: u64 = 100 * 1024 * 1024;
 
 /// `scratchpad` (#1179): each Claude scratchpad (`<root>/s/<id>/scratchpad`, `root` being
 /// `transcripts::scratch_root`) of at least `min` bytes, with its size and its owner: the
-/// processes holding it open (`probe`), else "owner gone". Only a listing: the disk sweep
-/// decides what goes, with its own proofs (`sweep::sweep_scratchpads`).
+/// processes holding it open (`probe`), else by the live sessions of `configs`
+/// (`transcripts::live_owners`, the sweep's own proof). Only a listing: the disk sweep decides
+/// what goes (`sweep::sweep_scratchpads`).
 pub async fn scratchpad_findings(
     root: &std::path::Path,
     min: u64,
     probe: crate::sweep::Prober,
-    owner: fn(&str) -> Result<bool, String>,
+    configs: Result<Vec<std::path::PathBuf>, String>,
 ) -> Vec<Finding> {
     let mut pads: Vec<_> = std::fs::read_dir(root.join("s"))
         .into_iter()
@@ -745,25 +746,35 @@ pub async fn scratchpad_findings(
         .filter(|p| p.is_dir())
         .collect();
     pads.sort();
+    let id = |pad: &std::path::Path| {
+        pad.parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let big: Vec<_> = pads
+        .into_iter()
+        .filter_map(|pad| {
+            let (b, exact) = crate::tmpdir::size_known(&pad);
+            (b >= min).then_some((pad, b, exact))
+        })
+        .collect();
+    if big.is_empty() {
+        return Vec::new();
+    }
+    // Asked once for all of them: it reads every live session's transcript.
+    let ids: Vec<String> = big.iter().map(|p| id(&p.0)).collect();
+    let owned = configs.and_then(|c| crate::transcripts::live_owners(&c, &ids));
     let mut out = Vec::new();
-    for pad in pads {
-        let (b, exact) = crate::tmpdir::size_known(&pad);
-        if b < min {
-            continue;
-        }
+    for (pad, b, exact) in big {
         let owner = match probe(&pad).await {
-            Ok(p) if p.holders.is_empty() => {
-                let id = pad
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                match owner(&id) {
-                    Ok(false) => "owner gone".to_string(),
-                    Ok(true) => "owner up, its Claude session is live".to_string(),
-                    Err(e) => format!("owner unproven: {e}"),
+            Ok(p) if p.holders.is_empty() => match &owned {
+                Ok(l) if l.contains(&id(&pad)) => {
+                    "owner up, its Claude session is live".to_string()
                 }
-            }
+                Ok(_) => "owner gone".to_string(),
+                Err(e) => format!("owner unproven: {e}"),
+            },
             Ok(p) => format!(
                 "owner up, held by pid {}",
                 p.holders
@@ -6664,8 +6675,24 @@ profile = "devin"
         let small = d.path().join("s/def/scratchpad");
         std::fs::create_dir_all(&small).unwrap();
         std::fs::write(small.join("x"), "x").unwrap();
+        // One live session, this process: its transcript says `said`.
+        let config = d.path().join("claude");
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        std::fs::create_dir_all(config.join("projects/p")).unwrap();
+        let me = std::process::id();
+        std::fs::write(
+            config.join(format!("sessions/{me}.json")),
+            format!(r#"{{"pid":{me},"sessionId":"live"}}"#),
+        )
+        .unwrap();
+        let said = |text: &str| {
+            std::fs::write(config.join("projects/p/live.jsonl"), text).unwrap();
+        };
+        let configs = || Ok(vec![config.clone()]);
         let idle: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
-        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(false)).await;
+        // It only quotes the id: its own recorded scratchpad is another one (#1956).
+        said(r#"{"scratchpadDirectory":"/tmp/claude-1/s/xyz/scratchpad","out":"s/abc"}"#);
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, configs()).await;
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(f[0].detail.contains("3 MB") && f[0].detail.contains("owner gone"));
         let busy: crate::sweep::Prober = |_| {
@@ -6676,10 +6703,13 @@ profile = "devin"
                 })
             })
         };
-        let f = scratchpad_findings(d.path(), 1 << 20, busy, |_| Ok(false)).await;
+        let f = scratchpad_findings(d.path(), 1 << 20, busy, configs()).await;
         assert!(f[0].detail.contains("owner up, held by pid 42"), "{f:?}");
-        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(true)).await;
+        said(r#"{"scratchpadDirectory":"/tmp/claude-1/s/abc/scratchpad"}"#);
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, configs()).await;
         assert!(f[0].detail.contains("session is live"), "{f:?}");
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, Err("no repos".into())).await;
+        assert!(f[0].detail.contains("owner unproven: no repos"), "{f:?}");
     }
 
     #[test]
