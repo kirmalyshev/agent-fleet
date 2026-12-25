@@ -335,6 +335,8 @@ pub enum Known {
     MergeResult(MergeResult),
     #[serde(rename = "merge.done")]
     MergeDone(MergeDone),
+    #[serde(rename = "merge.batch")]
+    MergeBatch(BatchStep),
     #[serde(rename = "review.verdict")]
     ReviewVerdict(ReviewVerdict),
     #[serde(rename = "review.posted")]
@@ -2274,6 +2276,56 @@ pub struct MergeResult {
     pub text: String,
 }
 
+/// A PR of a batch merge and the approved head it is merged at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchMember {
+    pub pr: u64,
+    pub sha: String,
+}
+
+/// One step of a batch merge (#2006). `started` opens it and its event id is the batch's; every
+/// later step has `re` = that id. Which step may follow which: `batch::Batch::apply`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BatchStep {
+    /// `members` in merge order.
+    Started {
+        /// `owner/repo`.
+        repo: String,
+        members: Vec<BatchMember>,
+    },
+    LeftOut {
+        pr: u64,
+        why: String,
+    },
+    /// Check number `round` of the stack `prs`, the front of the queued ones, whose tree is
+    /// `tree`.
+    Checking {
+        round: u32,
+        prs: Vec<u64>,
+        tree: String,
+    },
+    Checked {
+        round: u32,
+        ok: bool,
+    },
+    Merged {
+        pr: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+    },
+    /// The PR that breaks the check, with the failing step's output.
+    Broke {
+        pr: u64,
+        report: String,
+    },
+    Stopped {
+        why: String,
+    },
+    Done {},
+}
+
 /// A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2700,6 +2752,7 @@ impl Known {
             Self::MergeStarted(_) => "merge.started",
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
+            Self::MergeBatch(_) => "merge.batch",
             Self::ReviewVerdict(_) => "review.verdict",
             Self::ReviewPosted(_) => "review.posted",
             Self::ReviewerNamed(_) => "review.named",
@@ -2852,6 +2905,15 @@ impl Known {
                 | Self::MergeWaiting(_)
                 | Self::MergeStarted(_)
                 | Self::MergeResult(_)
+                | Self::MergeBatch(
+                    BatchStep::LeftOut { .. }
+                        | BatchStep::Checking { .. }
+                        | BatchStep::Checked { .. }
+                        | BatchStep::Merged { .. }
+                        | BatchStep::Broke { .. }
+                        | BatchStep::Stopped { .. }
+                        | BatchStep::Done {}
+                )
                 | Self::UpdateResult(_)
                 | Self::SweepResult(_)
                 | Self::DiskFreed(_)

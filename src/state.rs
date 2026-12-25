@@ -31,6 +31,7 @@ pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 pub use restarts::Restart;
 
 mod asks;
+mod batches;
 mod episodes;
 mod first_steps;
 mod gates;
@@ -198,6 +199,10 @@ pub struct State {
     /// Merge requests by their `merge.requested` id, kept for 24 h.
     #[serde(default)]
     pub merges: BTreeMap<String, Merge>,
+    /// Batch merges by the id of their `started`: the open ones and each repository's last
+    /// ended ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub batches: BTreeMap<String, crate::batch::Batch>,
     /// The canonical lifecycle of each `<owner/repo>#<pr>`, from READY evidence through
     /// independent review, verdict and merge. Terminal `Ended` refuses late events of the
     /// merged or closed attempt.
@@ -2999,6 +3004,7 @@ impl State {
             // `merge.done` ends the PR lifecycle in `apply_pr_lifecycle`; no flat slots remain
             // for a late verdict or READY to resurrect.
             Known::MergeDone(_) => {}
+            Known::MergeBatch(_) => self.fold_batches(e, k),
             // The canonical lifecycle owns the verdict slot and its ordering. `refused` is
             // judged here because the writer rules read roles, implementer and reviewer spawns.
             Known::ReviewVerdict(_) => {}
@@ -8054,6 +8060,7 @@ mod tests {
         }
         let files = [
             include_str!("state/asks.rs"),
+            include_str!("state/batches.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
             include_str!("state/jobs.rs"),
