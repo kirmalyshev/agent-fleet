@@ -218,17 +218,27 @@ pub fn mounts() -> HashSet<PathBuf> {
         .unwrap_or_default()
 }
 
-pub fn in_memory(p: &Path) -> bool {
+fn filesystem(p: &Path) -> Option<u32> {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
-        return false;
-    };
+    let path = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
     // SAFETY: `statfs` is plain integers, for which all-zero is a value.
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `path` is NUL-terminated and `s` is a `statfs` the call writes.
     let ok = unsafe { libc::statfs(path.as_ptr(), &mut s) } == 0;
-    // TMPFS_MAGIC.
-    ok && s.f_type as u32 == 0x0102_1994
+    ok.then_some(s.f_type as u32)
+}
+
+const TMPFS_MAGIC: u32 = 0x0102_1994;
+/// ext2, ext3 and ext4.
+const EXT_MAGIC: u32 = 0xEF53;
+
+pub fn in_memory(p: &Path) -> bool {
+    filesystem(p) == Some(TMPFS_MAGIC)
+}
+
+/// The filesystems with no reflinks; any other counts as one that may have them.
+pub fn frees_its_blocks(p: &Path) -> bool {
+    matches!(filesystem(p), Some(EXT_MAGIC | TMPFS_MAGIC))
 }
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
