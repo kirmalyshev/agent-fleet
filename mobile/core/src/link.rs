@@ -79,7 +79,7 @@ impl FromStr for PairLink {
             return Err(LinkError::NotALink);
         }
         let query = text.strip_prefix(PREFIX).ok_or(LinkError::NotALink)?;
-        let [mut v, mut a, mut k, mut c, mut name] = [None; 5];
+        let [mut v, mut a, mut k, mut c, mut called] = [None; 5];
         for part in query.split('&') {
             let (name, value) = part.split_once('=').ok_or(LinkError::Malformed)?;
             let slot = match name {
@@ -87,7 +87,7 @@ impl FromStr for PairLink {
                 "a" => &mut a,
                 "k" => &mut k,
                 "c" => &mut c,
-                "name" => &mut name,
+                "name" => &mut called,
                 _ => return Err(LinkError::Malformed),
             };
             if slot.replace(value).is_some() {
@@ -100,11 +100,11 @@ impl FromStr for PairLink {
         let address = a.filter(|a| is_address(a)).ok_or(LinkError::Malformed)?;
         let hub_key = k.and_then(unhex::<32>).ok_or(LinkError::Malformed)?;
         let code = c.and_then(unhex::<16>).ok_or(LinkError::Malformed)?;
-        if name.is_some_and(|n| !is_name(n)) {
+        if called.is_some_and(|n| !is_name(n)) {
             return Err(LinkError::Malformed);
         }
         Ok(PairLink {
-            name: name.map(str::to_owned),
+            name: called.map(str::to_owned),
             address: address.to_owned(),
             hub_key,
             code: Zeroizing::new(code),
