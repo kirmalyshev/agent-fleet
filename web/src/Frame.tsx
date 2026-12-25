@@ -34,6 +34,8 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import {TABS, type Address, type Tab} from './address.ts';
+import {Loading} from './Late.tsx';
+import {useLate, type Late, type State as LateState} from './loadLate.ts';
 import {Alerts} from './Alerts.tsx';
 import {BoardKeys} from './BoardKeys.tsx';
 import {Hinted} from './KeyHint.tsx';
@@ -41,27 +43,15 @@ import {keyFor} from './keys.ts';
 import {age, tabCounts} from './board.ts';
 import {useTaskTruth} from './GiveTask.tsx';
 import {HasStart, StartButton, StartNew} from './StartNew.tsx';
-import {DoorbellsTab} from './tabs/Doorbells.tsx';
-import {FlowTab} from './tabs/Flow.tsx';
-import {GoalsTab} from './tabs/Goals.tsx';
-import {HostsTab} from './tabs/Hosts.tsx';
-import {ResourcesTab} from './tabs/Resources.tsx';
-import {TreeTab} from './tabs/Tree.tsx';
-import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
 import {isEmptyInbox} from './inbox.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {More, TabBar} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
-import {Agents} from './tabs/Agents.tsx';
-import {Findings} from './tabs/Findings.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
-import {KanbanTab} from './tabs/Kanban.tsx';
-import {PanesTab} from './tabs/Panes.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {tabAddress} from './taskView.ts';
-import {Tasks} from './tabs/Tasks.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 import {VersionInMenu, VersionLine, VersionSaid, useNewVersion, useOnceCalm, type NewVersion} from './newVersion.tsx';
 
@@ -84,17 +74,17 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 };
 
 /** Each tab but Inbox, Panes, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
-  goals: {View: GoalsTab, width: 1100},
-  tree: {View: TreeTab},
-  agents: {View: Agents},
-  worktrees: {View: WorktreesTab},
-  tasks: {View: Tasks},
-  findings: {View: Findings, width: 1000},
-  resources: {View: ResourcesTab},
-  flow: {View: FlowTab},
-  doorbells: {View: DoorbellsTab},
-  hosts: {View: HostsTab},
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {View: (late: Late) => ComponentType<TabProps>; width?: number}> = {
+  goals: {View: late => late.GoalsTab, width: 1100},
+  tree: {View: late => late.TreeTab},
+  agents: {View: late => late.Agents},
+  worktrees: {View: late => late.WorktreesTab},
+  tasks: {View: late => late.Tasks},
+  findings: {View: late => late.Findings, width: 1000},
+  resources: {View: late => late.ResourcesTab},
+  flow: {View: late => late.FlowTab},
+  doorbells: {View: late => late.DoorbellsTab},
+  hosts: {View: late => late.HostsTab},
 };
 
 /** Puts an orange dot on the tab's icon, and gives back what takes it off. */
@@ -153,6 +143,7 @@ function View({
   filter,
   all,
   live: {data, skew, askedAt, error},
+  part: {late, error: lateError},
 }: {
   tab: Exclude<Tab, 'more'>;
   token: string;
@@ -160,6 +151,7 @@ function View({
   filter: string;
   all: TabProps['all'];
   live: Live;
+  part: LateState;
 }) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
   if (!data) {
@@ -172,9 +164,10 @@ function View({
     );
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
-  if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
-  if (tab === 'kanban') return <KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
-  const {View: TabView} = TAB_VIEWS[tab];
+  if (!late) return <Loading what={VIEWS[tab].label} error={lateError} />;
+  if (tab === 'panes') return <late.PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
+  if (tab === 'kanban') return <late.KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
+  const TabView = TAB_VIEWS[tab].View(late);
   return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} />;
 }
 
@@ -306,6 +299,10 @@ export function Frame({
   const [isAllAsked, setAllAsked] = useState(false);
   const path = isAllAsked ? '/board?all=1' : '/board';
   const live = useBoard(token, path, onRefused);
+  // Asked for once the first board is drawn, so that a tab pressed later is there; at once for an
+  // address that needs it.
+  const part = useLate((tab !== 'inbox' && tab !== 'more') || live.data !== null);
+  const isComing = tab !== 'inbox' && tab !== 'more' && !part.late;
   const version = useNewVersion(live.page);
   const calm = useOnceCalm(version.state !== null) ? version : null;
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
@@ -382,7 +379,8 @@ export function Frame({
           tab={tab}
           // A Tasks address holds filters and an order, not a card to scroll to.
           card={tab === 'tasks' ? null : address.card}
-          isReady={live.data !== null}
+          // Not before the tab's code is there: the place kept for it is in what it draws.
+          isReady={live.data !== null && !isComing}
           question={
             item &&
             live.data && (
@@ -416,8 +414,8 @@ export function Frame({
         ) : (
           <VStack gap={6} height={tab === 'panes' ? '100%' : undefined}>
             {/* A tab draws its own header, once there is a board to draw. */}
-            {!live.data && <Heading level={1}>{label}</Heading>}
-            <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />
+            {(!live.data || isComing) && <Heading level={1}>{label}</Heading>}
+            <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} part={part} />
           </VStack>
         )}
       </Body>

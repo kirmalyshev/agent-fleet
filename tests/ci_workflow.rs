@@ -344,7 +344,7 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
         .output()
         .unwrap();
     let listed = String::from_utf8(out.stdout).unwrap();
-    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md";
+    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-next.licenses.md";
     assert!(
         workflow().contains(proved),
         "the web job changed: check --list"

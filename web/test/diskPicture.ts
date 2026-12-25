@@ -27,6 +27,7 @@ try {
   await page.route('**/*', route => {
     const {pathname} = new URL(route.request().url());
     if (pathname === '/') return route.fulfill({contentType: 'text/html; charset=utf-8', body: readFileSync(new URL('../../src/board-next.html', import.meta.url))});
+    if (pathname === '/board/late.js') return route.fulfill({contentType: 'text/javascript', body: readFileSync(new URL('../../src/board-late.js', import.meta.url))});
     return pathname in answers ? route.fulfill({json: answers[pathname]}) : route.fulfill({status: 404});
   });
   await page.goto(`${HUB}#tab=hosts&token=picture`);

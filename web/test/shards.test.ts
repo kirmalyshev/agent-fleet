@@ -12,7 +12,10 @@ test("WebKit's job runs its own file, and again the ones Safari must do too", ()
   assert.deepEqual(filesOf('webkit'), [...WEBKIT, ...WEBKIT_TOO]);
   for (const name of WEBKIT_TOO) {
     // Else the job would run it in Chromium once more.
-    assert.match(readFileSync(new URL(name, import.meta.url), 'utf8'), /await engine\.launch\(\)/, name);
+    const source = readFileSync(new URL(name, import.meta.url), 'utf8');
+    // Or through the harness, which launches it.
+    const launcher = /from '\.\/harness\.ts'/.test(source) ? readFileSync(new URL('harness.ts', import.meta.url), 'utf8') : source;
+    assert.match(launcher, /await engine\.launch\(\)/, name);
   }
 });
 
