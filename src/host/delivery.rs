@@ -3304,12 +3304,22 @@ done
             .output()
             .is_err()
         {
-            assert!(std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none());
+            assert!(
+                std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+                "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+            );
+            eprintln!("tmux unavailable: skipped");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
+        // A host knows an agent by its process's name. Linux takes a script's from its file, macOS
+        // from the interpreter as the `#!` line spells it (#1940), so that is named `claude` too.
         let claude = dir.path().join("claude");
-        crate::write_script(&claude, SHORT_TURN);
+        let shell = dir.path().join("sh").join("claude");
+        std::fs::create_dir(dir.path().join("sh")).unwrap();
+        std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
+        let script = SHORT_TURN.replacen("/bin/bash", &shell.to_string_lossy(), 1);
+        crate::write_script(&claude, &script);
         let run = dir.path().file_name().unwrap().to_string_lossy();
         let tmux = Arc::new(
             crate::mux::Tmux::new(&format!("d{}", run.trim_start_matches(".tmp")), "s").unwrap(),

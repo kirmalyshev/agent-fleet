@@ -17,7 +17,7 @@ import {Composer, FIELD, ROUND_SEND, SentFiles} from './Attach.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
 import type {Item} from './inbox.ts';
-import {NEW_TASK, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
+import {NEW_TASK, SETUP, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {ArrowRight} from 'lucide-react';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {agentSays, startedTree, taskSays, type Says} from './started.ts';
@@ -137,7 +137,14 @@ function useHeldFocus() {
  * whose reply was lost is on the board all the same.
  */
 export function useTaskTruth(board: Board | null, askedAt: number) {
-  const mine = useAnswers()[NEW_TASK];
+  const all = useAnswers();
+  const mine = all[NEW_TASK];
+  // A repository row's presses (#1902) are tasks too: the board settles them the same way.
+  useEffect(() => {
+    if (!board) return;
+    const rows = Object.values(all).filter(a => a.ask.startsWith(SETUP));
+    answers.seen(rows.map(a => ({id: a.ask, answer: board.given?.repos?.some(r => a.ask === SETUP + r.repo && (r.waits === a.press || r.agent)) ? {answer: a.answer} : undefined}) as Item), askedAt);
+  }, [board, all, askedAt]);
   useEffect(() => {
     if (!board) return;
     const arrived = mine && board.given?.sent.some(g => g.press === mine.press) ? {answer: mine.answer} : undefined;
@@ -155,6 +162,7 @@ export function GiveTask({
   skew,
   isPrompt,
   isDialog,
+  isAboveSteps,
   onSent,
   titleRow,
 }: {
@@ -162,6 +170,8 @@ export function GiveTask({
   skew: number;
   isPrompt: boolean;
   isDialog?: boolean;
+  /** The First steps stand below (#1899): they say how, so no command of the prompt's own. */
+  isAboveSteps?: boolean;
   /** The hub took a press made here. */
   onSent?: () => void;
   /** The window's title row, drawn with what belongs in it: a phone's Send. */
@@ -260,7 +270,13 @@ export function GiveTask({
     <>
       {hasField && !isUp && (
         <Text type="supporting" display="block" wordBreak="break-word">
-          No coordinator is up. Start one on a connected machine with <Text type="code">agent-fleet coordinator claude</Text>. What you type here is kept.
+          {isAboveSteps ? (
+            'No coordinator is up. The first steps are below. What you type here is kept.'
+          ) : (
+            <>
+              No coordinator is up. Start one on a connected machine with <Text type="code">agent-fleet coordinator claude</Text>. What you type here is kept.
+            </>
+          )}
         </Text>
       )}
       {isFailed && <Banner status="error" title={`Not sent: ${mine.error}`} description={`Your text is kept. ${hasField ? 'Send' : 'Start new, then Send,'} tries again.`} />}

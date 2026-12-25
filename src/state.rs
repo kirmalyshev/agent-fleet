@@ -23,7 +23,7 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
-pub use given::{BOARD_TASK, GivenWork};
+pub use given::{BOARD_TASK, GivenWork, Outcome};
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -32,6 +32,7 @@ pub use restarts::Restart;
 
 mod asks;
 mod episodes;
+mod first_steps;
 mod gates;
 mod given;
 mod jobs;
@@ -337,6 +338,9 @@ pub struct State {
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
+    /// The *First steps* of an empty board (#1899).
+    #[serde(default)]
+    pub first_steps: first_steps::FirstSteps,
 }
 
 /// The earliest end among the ended tells in `State::mail` and how many tells the map held when
@@ -1419,6 +1423,7 @@ impl State {
             stuck: cloned_entries(&self.stuck, |id, _| up.contains(id)),
             signals: cloned_entries(&self.signals, |id, _| up.contains(id)),
             unknown: self.unknown,
+            first_steps: self.first_steps,
             ..State::default()
         }
     }
@@ -1715,6 +1720,7 @@ impl State {
         ) {
             self.forget_held(e.ts);
         }
+        self.note_first_steps(e);
     }
 
     fn fold_renamed(&mut self, e: &Event) {
