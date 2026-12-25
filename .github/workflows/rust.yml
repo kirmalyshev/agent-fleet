@@ -5,7 +5,7 @@ on:
     branches: [ "main" ]
     # A version tag makes a release (#1834): the same jobs build its programs, `release` puts
     # them out.
-    tags: [ "v*" ]
+    tags: [ "[0-9]+.[0-9]+.[0-9]+" ]
   pull_request:
     branches: [ "main" ]
     # `labeled`: so that adding `mac` starts the run that has the macOS job.
@@ -164,7 +164,7 @@ jobs:
     # For a version tag only (#2003): it was 4 to 9 of the job's minutes on main, and
     # `clippy-mac` lints the same target on Linux, on every PR and every merge.
     - name: Clippy
-      if: startsWith(github.ref, 'refs/tags/v')
+      if: startsWith(github.ref, 'refs/tags/')
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
     # 25 Dec, seven runs of this step: 885, 980, 1128, 1204 and 1289 s, then 1325 and 1333 s cut
@@ -576,7 +576,7 @@ jobs:
   # only. Like `publish`, it may write and runs no code of the crate or its dependencies.
   release:
     if: >-
-      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
       needs.clippy.result == 'success' &&
       needs.test.result == 'success' &&
       needs.build-macos.result == 'success' &&
@@ -605,7 +605,7 @@ jobs:
       run: |
         version=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$GITHUB_SHA" |
           sed -n '/^\[package\]/,/^$/s/^version = "\(.*\)"$/\1/p')
-        if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+        if [ "$GITHUB_REF_NAME" != "$version" ]; then
           echo "::error::the tag is $GITHUB_REF_NAME and Cargo.toml says version $version"
           exit 1
         fi
@@ -644,7 +644,7 @@ jobs:
   # Without the key the job says so and the hand steps in CONTRIBUTING.md stand.
   homebrew:
     if: >-
-      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
       needs.release.result == 'success'
     needs: [release]
     runs-on: ubuntu-24.04
@@ -677,14 +677,14 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        version=${GITHUB_REF_NAME#v}
+        version=$GITHUB_REF_NAME
         tap="$RUNNER_TEMP/tap"
         gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -D "$RUNNER_TEMP/release"
         git clone -q "https://github.com/$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" "$tap"
         git -C "$tap" config user.name 'github-actions[bot]'
         git -C "$tap" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         scripts/homebrew-tap-update.sh "$version" "$RUNNER_TEMP/release/SHA256SUMS" "$tap"
-        if grep -q "/releases/download/v$version/" "$tap/Formula/agent-fleet.rb"; then
+        if grep -q "/releases/download/$version/" "$tap/Formula/agent-fleet.rb"; then
           echo "current=true" >>"$GITHUB_OUTPUT"
         fi
     - name: Push it to the tap
@@ -720,7 +720,7 @@ jobs:
         if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"; fi
         brew install kirmalyshev/tap/agent-fleet
         brew test kirmalyshev/tap/agent-fleet
-        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet ${GITHUB_REF_NAME#v} "
+        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet $GITHUB_REF_NAME "
 
   # Each push to main saves a full set of Rust caches, so a few merges fill the 10 GB and the one
   # read least, the Mac's, is dropped (#1563). Only the newest 2 of each job stay. It may delete,
