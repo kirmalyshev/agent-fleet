@@ -465,8 +465,7 @@ it since the agent ended. A typing time that cannot be told keeps it.
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
 skipped). A committed `fleet.toml` with other keys than `ready`, `retire`, `[sweep]` and
-`[heavy]` replaces the machine's whole file for spawns there; a host on an older build takes any
-committed one that way, so until every host is current prefer the script's place. Once a day,
+`[heavy]` replaces the machine's whole file for spawns there. Once a day,
 and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
 with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
 short —
@@ -487,7 +486,7 @@ minutes, by host and repository, and none starts while an agent is being started
 It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
 (`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
 keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
-on the Inbox, "Have an agent write the cleanup" or "No"; on a yes the coordinator starts that
+on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 
@@ -562,12 +561,13 @@ the total, the days and the averages in a terminal.
 Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
 picked in the browser; the command prints the three side by side.
 
-A record from before files held by a hard link elsewhere were left out counts those files too, so
-less was really freed than it says. Such space is never added to the measured one without saying
-so: a period that has any reads "up to …, … of it exact", the card draws it pale, and every
-average is of the exact part only.
+Only measured sizes are on them (#2102): the disk blocks that came free. A Mac's sizes cannot be
+measured honestly yet, since a clone shares blocks, and most cleanups from before the fleet
+measured this way were not measured exactly. One line says how many cleanups there were in all,
+how many of them have a measured size, how many were on a Mac and how many were not measured
+exactly. Only the first are counted.
 
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: for all time, up to 357.3 GB cleared on 2 machines since 1 March, 319.8 GB of it exact, a split by repository with recipes-app the largest at up to 177.1 GB beside a column a day with the part counted with shared files pale, and an exact part of 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 320 GB cleared on 2 machines, measured since 2 March, a split by repository with recipes-app the largest at 161 GB beside a column a day, 28 cleanups at 11 GB each and 15 GB a day, and a line that of 30 cleanups since 1 March 28 have a measured size and are the ones counted" src="images/disk-card.png">
 
 The card splits the period three ways:
 
@@ -1319,7 +1319,7 @@ A press on one of the three examples puts its text in the field and sends nothin
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
-Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. One with no
+Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. A task the coordinator found done or needless reads `Answered` with its words (`agent-fleet tell human:board DONE press:<press> "…"`), and stays a day unless cleared. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
@@ -1750,6 +1750,13 @@ What a resume does not carry over: a mode or model changed inside the session (t
 the start arguments), and scheduled tasks or monitors (claude asks before it stops them, and the
 restart then leaves the agent as it was). If claude asks a question on resume, the restart
 reports the agent as not come back.
+
+An agent whose program runs an older version than the installed one is a `behind` finding. The
+host also says, in its log and on that finding, whether it would restart it, or why not: the
+installed version is under 4 hours old, the agent is not idle for an hour, its pane was typed into
+within the hour or that cannot be told, `restart` itself refuses it (a draft, a background shell, a
+dialog), or another goes first. **Nothing is restarted by this yet.** A scheduled task is seen
+only when `/exit` is sent, so such an agent is said to be restarted and would then be left.
 
 ## Roles
 

@@ -102,7 +102,8 @@ test1440('a refused or unconfirmed message stays with its reason, over a lost so
   await page.getByText('Not confirmed as sent').waitFor();
   assert.equal(await field(page).inputValue(), 'keep me');
   await page.clock.runFor(2000);
-  await page.waitForFunction(() => !document.querySelector('[aria-label="Send"]')?.hasAttribute('disabled'));
+  // Astryx says a disabled button with `aria-disabled` and keeps it in the tab order (0.7.12).
+  await page.waitForFunction(() => !document.querySelector('[aria-label="Send"]')?.matches('[disabled], [aria-disabled="true"]'));
   assert.equal(pane.sockets, 2);
   assert.equal(pane.sent().length, 2, 'nothing is sent again by itself');
 

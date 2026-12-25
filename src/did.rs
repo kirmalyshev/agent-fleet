@@ -40,6 +40,9 @@ pub const TYPES: [&str; 17] = [
 /// the same lead, so no question moves.
 const SUCCEED: &str = crate::state::SUCCEED;
 
+/// The questions to one that is no lead and reports to none.
+pub const OTHERS: &str = "Others";
+
 #[derive(Debug, Default, Clone)]
 struct Pr {
     /// The first `READY` an agent told for it.
@@ -72,8 +75,10 @@ pub struct Tally {
     /// By `owner/repo` in lower case and number.
     prs: BTreeMap<(String, u64), Pr>,
     asked: Vec<Asked>,
-    /// The agents declared a lead or named as one, under the name they have now.
+    /// The agents declared of a lead level, now or before, under the name they have now.
     leads: BTreeSet<String>,
+    /// Whom each agent reports to; one named there is not a lead by that alone.
+    reports_to: BTreeMap<String, String>,
     /// Who holds the root coordinator's role: what the role name `coordinator` means.
     root: Option<String>,
     waiting: waiting::Waiting,
@@ -102,7 +107,7 @@ impl Tally {
                         self.waiting.named(&repo, n, &e.actor.id, lead, e.ts);
                     }
                 }
-                let waits_on = !lead && (self.leads.contains(&to) || to == COORDINATOR);
+                let waits_on = !lead && self.is_reported_to(&to);
                 self.waiting
                     .told(&e.actor.id, &to, &m.kind, agent, waits_on, e.ts);
                 let is = |kind: &str| m.kind.eq_ignore_ascii_case(kind);
@@ -197,8 +202,7 @@ impl Tally {
                     }
                 }
                 if let Some(lead) = &r.lead {
-                    self.leads.insert(lead.clone());
-                    self.waiting.leads(lead, e.ts);
+                    self.reports_to.insert(r.agent.clone(), lead.clone());
                 }
             }
             Known::AgentRenamed(r) => {
@@ -228,11 +232,35 @@ impl Tally {
             Some(root) if to == COORDINATOR => root,
             _ => to,
         };
-        if to == COORDINATOR || self.leads.contains(to) {
+        if self.is_reported_to(to) {
             self.asked.push(Asked {
                 day: e.ts.date_naive(),
                 lead: Some(to.to_string()),
             });
+        }
+    }
+
+    /// A lead, or one an agent reports to, or the role name of the root.
+    fn is_reported_to(&self, agent: &str) -> bool {
+        agent == COORDINATOR
+            || self.leads.contains(agent)
+            || self.reports_to.values().any(|lead| lead == agent)
+    }
+
+    /// Under whom a question to `to` counts: `to` if it was declared a lead, else the first lead
+    /// above it, else `OTHERS`.
+    fn counted_under<'a>(&'a self, mut to: &'a str) -> &'a str {
+        let mut seen = BTreeSet::new();
+        while !self.leads.contains(to) && to != COORDINATOR && seen.insert(to) {
+            match self.reports_to.get(to) {
+                Some(lead) => to = lead,
+                None => return OTHERS,
+            }
+        }
+        if self.leads.contains(to) || to == COORDINATOR {
+            to
+        } else {
+            OTHERS
         }
     }
 
@@ -244,6 +272,12 @@ impl Tally {
         }
         if self.leads.remove(from) {
             self.leads.insert(to.to_string());
+        }
+        if let Some(lead) = self.reports_to.remove(from) {
+            self.reports_to.insert(to.to_string(), lead);
+        }
+        for lead in self.reports_to.values_mut().filter(|l| *l == from) {
+            *lead = to.to_string();
         }
         if self.root.as_deref() == Some(from) {
             self.root = Some(to.to_string());
@@ -271,7 +305,8 @@ impl Tally {
             .collect();
         let mut asked: BTreeMap<(NaiveDate, Option<&str>), u64> = BTreeMap::new();
         for a in &self.asked {
-            *asked.entry((a.day, a.lead.as_deref())).or_default() += 1;
+            let under = a.lead.as_deref().map(|to| self.counted_under(to));
+            *asked.entry((a.day, under)).or_default() += 1;
         }
         let waits = self.waiting.report(now);
         let first = |to_lead: bool| {
@@ -344,7 +379,7 @@ pub struct Done {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Questions {
     pub day: NaiveDate,
-    /// `None`: the operator.
+    /// `None`: the operator; `OTHERS`: an agent under no lead.
     pub lead: Option<String>,
     pub n: u64,
 }
@@ -689,6 +724,39 @@ mod tests {
             [2.0, 4.0, 4.0, 3.0]
         );
         assert!(render(&r).contains("hours waiting for CI"));
+    }
+
+    /// An implementer that another reports to is no lead: a question to it counts under its own
+    /// lead, or with none under `Others`, and its own questions are still an implementer's.
+    #[test]
+    fn one_only_named_as_a_lead_is_no_lead() {
+        let under = |n, agent: &str, lead: &str| {
+            let body = serde_json::json!({"type": "agent.role",
+                "data": {"agent": agent, "level": "implementer", "lead": lead}});
+            event(n, 1, "host", "host:h", body)
+        };
+        let r = tally(vec![
+            role(1, LEAD, "implementation-lead"),
+            under(2, WORKER, LEAD),
+            under(3, "agent:h/s/helper", WORKER),
+            under(4, "agent:h/s/lone-helper", "agent:h/s/lone"),
+            tell(5, 5, "agent:h/s/helper", WORKER, "ASK", "to my maker"),
+            tell(
+                6,
+                5,
+                "agent:h/s/lone-helper",
+                "agent:h/s/lone",
+                "ASK",
+                "to mine",
+            ),
+            tell(7, 5, WORKER, LEAD, "ASK", "mine"),
+        ]);
+        let got: Vec<_> = r
+            .questions
+            .iter()
+            .map(|q| (q.lead.as_deref(), q.n))
+            .collect();
+        assert_eq!(got, [(Some(OTHERS), 1), (Some(LEAD), 2)]);
     }
 
     /// Nothing counts for one whose work has ended: it stands `done` or `idle` after its `DONE`

@@ -60,6 +60,8 @@ suite('a command on a card', () => {
       assert.match(await block(page, 0).innerText(), /Run on laptop/);
       // As written: no link, no markup.
       assert.equal(await block(page, 1).locator('a, b').count(), 0);
+      // From here its clock moves only by `runFor`, so the two seconds cannot pass by themselves.
+      await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
       for (const [i, command] of [KILL, SECOND].entries()) {
         await copy(page, i).click();
         await block(page, i).getByRole('button', {name: 'Copied'}).waitFor();
@@ -67,7 +69,8 @@ suite('a command on a card', () => {
         await block(page, i).getByRole('status').filter({hasText: 'Copied'}).waitFor({state: 'attached'});
       }
       await page.clock.runFor(2100);
-      assert.equal(await card(page).getByRole('button', {name: 'Copied'}).count(), 0);
+      // The page draws after the timer, over a channel the clock does not drive: a read at once can be early.
+      await card(page).getByRole('button', {name: 'Copied'}).first().waitFor({state: 'detached'});
     }));
 
   test('Y copies the command, the focused one when it has the focus, and is in the keyboard help', () =>

@@ -54,6 +54,9 @@ decision from them.
   lead you start for it needs nothing more. A lead that was already running passes the same
   `GO <id>` on to each agent it starts for this work, so say that in your `GO` to it.
 - Answer the person in your reply: what you started and where, in one or two plain sentences.
+- A task you find done already or needless, so that you start nothing: `agent-fleet tell
+  human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
+  Never in place of doing it, and never in place of a card that asks something.
 
 ## Routing and spawning
 
