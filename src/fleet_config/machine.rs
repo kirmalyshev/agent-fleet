@@ -82,6 +82,36 @@ pub fn hub_config(dir: &Path) -> Result<HubConfig> {
     Ok(machine(dir)?.map(|m| m.hub).unwrap_or_default())
 }
 
+/// `[phones]` in the machine's fleet.toml: the hub's port for paired phones (#1853). Only the
+/// machine's file sets it, and without it the hub opens none.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhonesConfig {
+    /// The address the hub listens on: one of this machine's, never every one.
+    pub listen: std::net::SocketAddr,
+    /// What a pairing code names instead, when phones reach the hub at another address.
+    #[serde(default)]
+    #[allow(dead_code)] // `agent-fleet pair` (#1853, the next PR).
+    pub address: Option<String>,
+}
+
+/// The machine's `[phones]`; `None` when there is no fleet.toml or no section.
+pub fn phones_config(dir: &Path) -> Result<Option<PhonesConfig>> {
+    let Some(section) = machine(dir)?.and_then(|m| m.phones) else {
+        return Ok(None);
+    };
+    let c = PhonesConfig::deserialize(section)
+        .with_context(|| format!("{}: phones", file(dir).display()))?;
+    let ip = c.listen.ip().to_canonical();
+    if ip.is_unspecified() || ip.is_multicast() || c.listen.port() == 0 {
+        bail!(
+            "phones.listen = \"{}\": name one address of this machine and a port",
+            c.listen
+        );
+    }
+    Ok(Some(c))
+}
+
 /// `[sweep]` in the machine's fleet.toml: when the host drops stale standing cargo target caches
 /// under `~/.cache` (#428). Only the machine's file sets it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -398,6 +428,9 @@ struct Machine {
     /// Raw for the same reason (`idle_repos`).
     #[serde(default)]
     idle: Option<toml::Value>,
+    /// Raw for the same reason (`phones_config`).
+    #[serde(default)]
+    phones: Option<toml::Value>,
 }
 
 impl Machine {

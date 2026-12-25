@@ -37,6 +37,7 @@ use crate::store::{Store, UnknownCursor};
 
 mod files;
 mod panes;
+mod phones;
 mod wait;
 
 /// How many recent `POST /events` timings the hub keeps for its percentiles.
@@ -1796,6 +1797,7 @@ pub fn hub_file_for(db: Option<&Path>, paths: &crate::client::Paths) -> Option<P
 /// look: the loopback one when given, so a client on this host does not
 /// depend on the network the other addresses ride (3 Nov: a Tailscale blip cut the hub off from
 /// its own host).
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listen: &[SocketAddr],
     db: &Path,
@@ -1804,6 +1806,7 @@ pub async fn serve(
     open_asks: bool,
     host: String,
     instance: String,
+    phones: Option<SocketAddr>,
 ) -> Result<()> {
     if let Some(a) = listen.iter().find(|a| a.ip().is_unspecified()) {
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
@@ -1887,6 +1890,12 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
+    if let Some(a) = phones
+        && hub_file.is_some()
+    {
+        phones::start(a, db.parent().unwrap_or(Path::new(".")));
+    }
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -7587,6 +7596,7 @@ console.log("ok");
                 false,
                 "h".into(),
                 "i".into(),
+                None,
             )
             .await
         });
@@ -7648,6 +7658,7 @@ console.log("ok");
                 false,
                 "h".into(),
                 "i".into(),
+                None,
             )
             .await
             .unwrap_err();

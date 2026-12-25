@@ -1,0 +1,280 @@
+//! The phones' port (#1853): a listener of its own that speaks only Noise XK
+//! (docs/PROTOCOL.md, "Phones"). Inside a connection that passed goes HTTP, served by the router
+//! given to `serve`, which has no route of the hub's. Who may pass is `store`'s to say.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use axum::Router;
+use snow::{Builder, StatelessTransportState};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore, mpsc};
+
+mod store;
+
+use store::{Moment, Phones, PublicKey};
+
+const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
+/// Mixed into the handshake: a phone of another version of this protocol does not get past the
+/// first message.
+const PROLOGUE: &[u8] = b"agent-fleet-phone/1";
+/// The longest Noise message there is.
+const MAX_MESSAGE: usize = 65535;
+const TAG: usize = 16;
+/// The longest handshake message taken: room for a code and a device's name.
+const MAX_HANDSHAKE: usize = 512;
+/// How long a refused address is tried again (a private network that is not up yet).
+const BIND_RETRY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct Limits {
+    /// For the whole handshake.
+    handshake: Duration,
+    /// Connections that have not passed yet; a new one beyond them is dropped.
+    pending: usize,
+    /// Connections that passed and are still open.
+    open: usize,
+    /// A connection that carries nothing this long is ended. A pane's socket is pinged every
+    /// 30 s, so a live one never is.
+    idle: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            handshake: Duration::from_secs(10),
+            pending: 32,
+            open: 256,
+            idle: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+/// Listens for phones at `addr`, keeping their keys in `dir`, until the process ends. Nothing
+/// here takes the hub down: a key or device file that does not read leaves the port closed, and
+/// an address that will not bind is tried again.
+pub fn start(addr: SocketAddr, dir: &Path) {
+    let phones = match Phones::open(dir) {
+        Ok(phones) => phones,
+        Err(e) => {
+            eprintln!("agent-fleet hub: phones: {e:#}; not listening for phones");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        let mut said = false;
+        let listener = loop {
+            match TcpListener::bind(addr).await {
+                Ok(listener) => break listener,
+                Err(e) => {
+                    if !std::mem::replace(&mut said, true) {
+                        eprintln!(
+                            "agent-fleet hub: phones: bind {addr}: {e}; retrying every {BIND_RETRY:?}"
+                        );
+                    }
+                    tokio::time::sleep(BIND_RETRY).await;
+                }
+            }
+        };
+        eprintln!("agent-fleet hub: listening for phones on {addr}");
+        // No route yet: the board's own for a phone come with pairing (#1853, the next PR).
+        if let Err(e) = serve(listener, phones, Router::new(), Limits::default()).await {
+            eprintln!("agent-fleet hub: phones: {e:#}");
+        }
+    });
+}
+
+/// The connections that passed, as `axum::serve` takes them.
+struct Passed {
+    streams: mpsc::Receiver<DuplexStream>,
+    addr: SocketAddr,
+}
+
+impl axum::serve::Listener for Passed {
+    type Io = DuplexStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (DuplexStream, SocketAddr) {
+        match self.streams.recv().await {
+            Some(stream) => (stream, self.addr),
+            // The accept loop is gone: there is no next one.
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.addr)
+    }
+}
+
+async fn serve(
+    listener: TcpListener,
+    phones: Arc<Phones>,
+    app: Router,
+    limits: Limits,
+) -> Result<()> {
+    let (pass, streams) = mpsc::channel(16);
+    let passed = Passed {
+        streams,
+        addr: listener.local_addr()?,
+    };
+    let accept = async move {
+        let pending = Arc::new(Semaphore::new(limits.pending));
+        let open = Arc::new(Semaphore::new(limits.open));
+        // Dropped with this future, and every connection with it.
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            while connections.try_join_next().is_some() {}
+            let wire = match listener.accept().await {
+                Ok((wire, _)) => wire,
+                // Out of file descriptors, say: not a reason to stop for good.
+                Err(e) => {
+                    eprintln!("agent-fleet hub: phones: accept: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            let Ok(unproven) = pending.clone().try_acquire_owned() else {
+                continue;
+            };
+            let (phones, open, pass) = (phones.clone(), open.clone(), pass.clone());
+            connections.spawn(async move {
+                let mut wire = wire;
+                let _ = wire.set_nodelay(true);
+                // A refusal is silent, here and in the log.
+                let done = tokio::time::timeout(limits.handshake, handshake(&mut wire, &phones));
+                let Ok(Ok((noise, key))) = done.await else {
+                    return;
+                };
+                drop(unproven);
+                let Ok(_open) = open.try_acquire_owned() else {
+                    return;
+                };
+                let (near, far) = tokio::io::duplex(64 * 1024);
+                if pass.send(far).await.is_err() {
+                    return;
+                }
+                let _ = carry(wire, near, noise, &phones, key, limits.idle).await;
+            });
+        }
+    };
+    tokio::select! {
+        () = accept => Ok(()),
+        done = axum::serve(passed, app) => Ok(done?),
+    }
+}
+
+async fn send<W: AsyncWrite + Unpin>(w: &mut W, message: &[u8]) -> Result<()> {
+    let mut framed = Vec::with_capacity(2 + message.len());
+    framed.extend_from_slice(&u16::try_from(message.len())?.to_be_bytes());
+    framed.extend_from_slice(message);
+    w.write_all(&framed).await?;
+    Ok(())
+}
+
+/// One frame of at most `max` bytes; a longer one is refused before it is read.
+async fn receive<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> Result<Vec<u8>> {
+    let mut len = [0; 2];
+    r.read_exact(&mut len).await?;
+    let len = usize::from(u16::from_be_bytes(len));
+    if len > max {
+        bail!("frame too long");
+    }
+    let mut message = vec![0; len];
+    r.read_exact(&mut message).await?;
+    Ok(message)
+}
+
+/// The hub's side of XK. Nothing is written before the first message proves its sender knows
+/// this hub's public key, and nothing after the third unless the store admits the phone. The
+/// empty transport message at the end says it did.
+async fn handshake(
+    wire: &mut TcpStream,
+    phones: &Phones,
+) -> Result<(StatelessTransportState, PublicKey)> {
+    let mut noise = Builder::new(PATTERN.parse()?)
+        .prologue(PROLOGUE)?
+        .local_private_key(phones.private_key())?
+        .build_responder()?;
+    let mut clear = [0; MAX_HANDSHAKE];
+    let first = receive(wire, MAX_HANDSHAKE).await?;
+    noise.read_message(&first, &mut clear)?;
+    let mut out = [0; MAX_HANDSHAKE];
+    let n = noise.write_message(&[], &mut out)?;
+    send(wire, &out[..n]).await?;
+    let third = receive(wire, MAX_HANDSHAKE).await?;
+    let n = noise.read_message(&third, &mut clear)?;
+    let Some(Ok(key)) = noise.get_remote_static().map(PublicKey::try_from) else {
+        bail!("no phone key");
+    };
+    let noise = noise.into_stateless_transport_mode()?;
+    if !phones.admit(key, &clear[..n], Moment::now()) {
+        bail!("refused");
+    }
+    let n = noise.write_message(0, &[], &mut out)?;
+    send(wire, &out[..n]).await?;
+    Ok((noise, key))
+}
+
+/// Carries `plain` over `wire` until either side ends, the device is removed or nothing moves
+/// for `idle`.
+async fn carry(
+    wire: TcpStream,
+    plain: DuplexStream,
+    noise: StatelessTransportState,
+    phones: &Phones,
+    key: PublicKey,
+    idle: Duration,
+) -> Result<()> {
+    // Before the first look: a removal between the handshake and here is seen.
+    let mut removals = phones.removals();
+    let moved = Notify::new();
+    let (mut plain_in, mut plain_out) = tokio::io::split(plain);
+    let (mut wire_in, mut wire_out) = wire.into_split();
+    // A counter for each direction, which has a key of its own. The hub's 0 said "admitted".
+    let seal = async {
+        let mut clear = vec![0; MAX_MESSAGE - TAG];
+        let mut sealed = vec![0; MAX_MESSAGE];
+        for nonce in 1u64.. {
+            let n = plain_in.read(&mut clear).await?;
+            if n == 0 {
+                break;
+            }
+            let m = noise.write_message(nonce, &clear[..n], &mut sealed)?;
+            send(&mut wire_out, &sealed[..m]).await?;
+            moved.notify_one();
+        }
+        anyhow::Ok(())
+    };
+    let open = async {
+        let mut clear = vec![0; MAX_MESSAGE];
+        for nonce in 0u64.. {
+            let sealed = receive(&mut wire_in, MAX_MESSAGE).await?;
+            let n = noise.read_message(nonce, &sealed, &mut clear)?;
+            // Nothing a removed phone sent reaches the router from here on.
+            if !phones.is_paired(&key) {
+                break;
+            }
+            plain_out.write_all(&clear[..n]).await?;
+            moved.notify_one();
+        }
+        anyhow::Ok(())
+    };
+    let removed = async { while phones.is_paired(&key) && removals.changed().await.is_ok() {} };
+    let quiet = async { while tokio::time::timeout(idle, moved.notified()).await.is_ok() {} };
+    // Removal first: it wins over bytes that are ready in the same moment.
+    tokio::select! {
+        biased;
+        () = removed => Ok(()),
+        done = seal => done,
+        done = open => done,
+        () = quiet => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

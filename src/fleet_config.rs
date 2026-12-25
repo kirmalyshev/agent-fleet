@@ -95,6 +95,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub hub: HubConfig,
+    /// `[phones]`: the port the hub opens for paired phones (`fleet_config::phones_config`).
+    /// Read only from the machine's own fleet.toml. Untyped here: a later key inside it must not
+    /// make this binary refuse the whole file.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub phones: Option<toml::Value>,
     /// `[sweep]`: stale cargo target caches under disk pressure (the machine's fleet.toml only)
     /// and `clean`, a checkout's own cleanup argv, honored only from its committed file (#430).
     #[serde(default)]
@@ -1959,5 +1965,42 @@ profile = "devin"
         }
         assert_eq!(slug_from_url("git@example.org:acme/thing"), None);
         assert_eq!(slug_from_url("/local/path"), None);
+    }
+
+    #[test]
+    fn phones_are_off_unless_one_address_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |src: &str| {
+            std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
+            phones_config(dir.path())
+        };
+        assert_eq!(phones_config(dir.path()).unwrap(), None);
+        assert_eq!(with("mux = \"tmux\"\n").unwrap(), None);
+        let on = with("[phones]\nlisten = \"127.0.0.1:7443\"\n").unwrap();
+        assert_eq!(on.unwrap().listen.port(), 7443);
+        for bad in [
+            "0.0.0.0:7443",
+            "[::]:7443",
+            "[::ffff:0.0.0.0]:7443",
+            "224.0.0.1:7443",
+            "127.0.0.1:0",
+            "localhost:7443",
+        ] {
+            let e = with(&format!("[phones]\nlisten = \"{bad}\"\n"));
+            assert!(e.is_err(), "{bad}");
+        }
+        assert!(with("[phones]\nlisten = \"127.0.0.1:1\"\nport = 2\n").is_err());
+        // A bad section fails its own reader, not the others of the machine file.
+        assert!(registered(dir.path()).unwrap().is_empty());
+    }
+
+    /// The machine's file is also the fleet config of a checkout with none, so `[phones]`, and
+    /// a key a later version puts in it, must not make the whole file unreadable.
+    #[test]
+    fn a_fleet_config_reads_with_a_phones_section() {
+        let src = "brief = \"b.md\"\n[profiles.a]\nkind = \"claude\"\n[[rules]]\nprofile = \"a\"\n";
+        FleetConfig::parse(src).unwrap();
+        let with = format!("{src}[phones]\nlisten = \"127.0.0.1:7443\"\nlater = true\n");
+        FleetConfig::parse(&with).unwrap();
     }
 }
