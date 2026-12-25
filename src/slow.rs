@@ -491,7 +491,7 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
 
 /// A host's escalation (#567): rung at once, not after `ask_min`.
 fn escalation(a: &crate::state::Ask) -> bool {
-    a.by.starts_with("host:") && a.cause.is_some()
+    a.by.starts_with("host:") && a.cause.is_some() && !a.cleanup_offer()
 }
 
 /// Who an ask the Inbox does not hold goes to at once: the asker's lead when it is up, else
@@ -1127,6 +1127,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
     {
         if let Some(key) = a.cause.as_deref()
             && a.by.starts_with("host:")
+            && !a.cleanup_offer()
             && !cards.contains_key(key)
         {
             out.push(Step::Withdraw {
@@ -3646,6 +3647,28 @@ mod tests {
         sent.re = None;
         log.push(sent);
         assert!(asks(&fold(&log), &log, "h", at(16), &SlowConfig::default()).is_empty());
+    }
+
+    /// #1891: a host's offer to write a cleanup is no stall: the root's host leaves it open,
+    /// nobody is rung at once, and it blocks no work.
+    #[test]
+    fn a_cleanup_offer_is_neither_withdrawn_nor_rung_as_an_escalation() {
+        let mut log = fixture();
+        log.push(raised(
+            "c1",
+            0,
+            &Step::Raise {
+                to: ROOT.into(),
+                cause: "cleanup:fails:o/r@h".into(),
+                question: "o/r: its cleanup fails".into(),
+                action: "have an agent write it".into(),
+            },
+        ));
+        let s = fold(&log);
+        let cfg = SlowConfig::default();
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty());
+        assert!(asks(&s, &log, "h", at(1), &cfg).is_empty());
+        assert!(!s.ask_blocks(s.asks["c1"].ask()));
     }
 
     #[test]
