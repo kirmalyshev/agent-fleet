@@ -965,8 +965,11 @@ draft, and failing a check or conflicting (`branch=<b> health=failing|conflict t
 whoever's PR it is, since a lead has no tick of its own. A green PR's new heads, its opening and
 its merge are its agent's to report and are not in the snapshot, unless no live agent of this
 fleet works on its branch (an agent of another fleet, or one that retired): then nobody here would
-report it, and a PR that is not red stays in as `health=unowned`. While some agent's branch cannot
-be named, no PR counts as unowned.
+report it, and a PR that is not red stays in as `health=unowned`. While an agent's branch cannot be
+named, it may hold any PR of the repository its tree record's checkout names, or, with no record,
+on another host or in a checkout that names none, of any repository. Of such a PR the snapshot
+keeps what was last said of it being unowned: a listed one stays, an unlisted one is not added,
+and neither is a change to wake on (#2097).
 
 Which open PRs are watched is `[watch_prs]` of the machine's fleet.toml (#1360), `"owner/repo" =
 "ours"` (the default, also for a repository it does not name) or `"all"`, slugs compared without
