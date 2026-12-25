@@ -814,6 +814,10 @@ pub(crate) enum Cmd {
         /// cleanups and the averages. All of the log, not a window.
         #[arg(long, conflicts_with_all = ["log", "flow", "wakes", "since"])]
         disk: bool,
+        /// What the fleet did over 7 days, 30 days and all of the log: PRs merged and sent back,
+        /// READY to merged, and the questions to the operator and to each lead.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "wakes", "since"])]
+        did: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.

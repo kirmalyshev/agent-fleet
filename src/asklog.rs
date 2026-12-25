@@ -17,7 +17,7 @@ pub const TYPES: [&str; 4] = ["ask.raised", "ask.answered", "ask.withdrawn", "ms
 const NO_RULE: &str = "not given";
 
 /// The mark the hub's card puts into the `ASK` tell it came from: that tell is the question.
-const CARD_MARK: &str = "--reason answered`]";
+pub(crate) const CARD_MARK: &str = "--reason answered`]";
 
 /// One reader's judgement of a question: a guess, never the operator's tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

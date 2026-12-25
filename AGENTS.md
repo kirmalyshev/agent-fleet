@@ -2,8 +2,9 @@
 
 - One crate, one binary. `src/` holds the code, `docs/PROTOCOL.md` the spec, `schema/` the
   generated JSON Schema.
-  The desktop app is the exception: `desktop/`, a workspace of its own with its own checks
-  ([desktop/README.md](desktop/README.md)).
+  The apps are the exception: `desktop/` and `mobile/` (the phone app), each a workspace of its
+  own with its own checks ([desktop/README.md](desktop/README.md),
+  [mobile/README.md](mobile/README.md)).
 - Who owns which rule, and words with several meanings: [docs/CONTEXTS.md](docs/CONTEXTS.md).
   A rule of a context lives in one place there; the others ask it.
 - Adding a program, a provider, a platform, an event type, a host pass or a number:
@@ -12,7 +13,8 @@
   `tests/module_pairs.rs` refuses a new pair and says what to do; a pair you undo leaves
   `tests/module_pairs.txt`.
 - What is true of one agent program is a field of `Program` (`src/program.rs`), answered in
-  `src/program/<kind>.rs`; a new program starts as a copy of `src/program/template.rs`. Do not
+  `programs/<kind>.toml` when a file can say it, else in `src/program/<kind>.rs`; a new one in
+  code starts as a copy of `src/program/template.rs`. Do not
   compare a kind with a name elsewhere: `tests/program_names.rs` counts the names and refuses
   more. A provider of API keys is a file in `src/provider/` and a line in `PROVIDERS`.
 - What depends on the operating system is asked of `src/platform.rs` and answered in each file of

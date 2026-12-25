@@ -356,6 +356,18 @@ pub(super) fn test_peer(dir: &Path) -> (Peer, Arc<Phones>) {
     (peer, phones)
 }
 
+/// Pairing paused, as five wrong codes leave it.
+#[cfg(test)]
+pub(super) fn test_pause(phones: &Phones) {
+    let now = Moment::now();
+    let store::Offered::Code(_) = phones.offer(now).unwrap() else {
+        panic!("paused already");
+    };
+    for _ in 0..5 {
+        assert!(!phones.admit([8; 32], &[0; store::CODE_LEN], now));
+    }
+}
+
 /// What a listening hub holds, for the hub's own tests of the operator's routes.
 #[cfg(test)]
 pub(super) fn test_door(phones: Arc<Phones>) -> Door {

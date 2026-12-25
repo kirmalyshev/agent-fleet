@@ -164,6 +164,8 @@ struct Devices {
 struct Inner {
     devices: Vec<Device>,
     pairing: Pairing,
+    /// Names removed whose removal is not on disk yet, so asking again says it was one.
+    unwritten: HashSet<String>,
 }
 
 pub struct Phones {
@@ -200,6 +202,7 @@ impl Phones {
             inner: Mutex::new(Inner {
                 devices,
                 pairing: Pairing::Closed { wrong: 0 },
+                unwritten: HashSet::new(),
             }),
             paired: RwLock::new(paired),
             removed: watch::Sender::new(0),
@@ -276,17 +279,22 @@ impl Phones {
             last_seen: Some(at),
         };
         inner.devices.push(device);
-        let stored = self.save(&inner.devices);
-        match &stored {
-            Ok(()) => {
+        match self.save(&inner.devices) {
+            // Once the file names the device it is admitted: a refusal here would leave a
+            // refused phone stored.
+            Ok(unsynced) => {
+                if let Some(e) = unsynced {
+                    eprintln!("agent-fleet hub: phones: a power loss may unpair the device: {e:#}");
+                }
                 self.paired_mut().insert(key);
+                true
             }
             Err(e) => {
                 inner.devices.pop();
                 eprintln!("agent-fleet hub: phones: cannot store the device: {e:#}");
+                false
             }
         }
-        stored.is_ok()
     }
 
     fn paired_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashSet<PublicKey>> {
@@ -309,8 +317,8 @@ impl Phones {
     }
 
     /// Forgets the device called `name` and ends its connections; `false` when there is none.
-    /// The device is out at once. An error says the file could not be written, so a restart
-    /// would bring it back: asking again writes it again.
+    /// The device is out at once. An error says the removal is not safely on disk: asking
+    /// again writes it, and answers `true`.
     pub fn remove(&self, name: &str) -> Result<bool> {
         let mut inner = self.inner();
         let before = inner.devices.len();
@@ -320,17 +328,32 @@ impl Phones {
             *self.paired_mut() = keys_of(&inner.devices)?;
             self.removed.send_modify(|n| *n += 1);
         }
-        // Also with nothing found: an earlier removal may still be waiting for the disk.
-        self.save(&inner.devices)
-            .context("the device list could not be written")?;
-        Ok(found)
+        let pending = inner.unwritten.contains(name);
+        if !found && !pending {
+            return Ok(false);
+        }
+        let failed = match self.save(&inner.devices) {
+            Ok(unsynced) => unsynced,
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            inner.unwritten.insert(name.to_owned());
+            return Err(e.context(
+                "the phone is removed and cut off, but that is not safely on disk, so a restart \
+                 of the hub could bring it back: run this again",
+            ));
+        }
+        inner.unwritten.remove(name);
+        Ok(true)
     }
 
     pub(super) fn removals(&self) -> watch::Receiver<u64> {
         self.removed.subscribe()
     }
 
-    fn save(&self, devices: &[Device]) -> Result<()> {
+    /// `Err`: the file is as it was. `Ok(Some(why))`: it is replaced, but a power loss could
+    /// bring the old one back.
+    fn save(&self, devices: &[Device]) -> Result<Option<anyhow::Error>> {
         let all = Devices {
             devices: devices.to_vec(),
         };
@@ -338,7 +361,7 @@ impl Phones {
         let tmp = staged(&self.dir, &serde_json::to_vec_pretty(&all)?)?;
         tmp.persist(&path)
             .with_context(|| format!("write {}", path.display()))?;
-        sync_dir(&self.dir)
+        Ok(sync_dir(&self.dir).err())
     }
 }
 
@@ -428,14 +451,44 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// The phone's own name for itself, fit for a terminal and unlike any other device's.
+/// Shows as nothing, or changes how its neighbours show: a name holding one could not be typed
+/// as it is listed.
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// The phone's own name for itself, fit for a terminal, typed as it is listed and unlike any
+/// other device's.
 fn free_name(given: &str, devices: &[Device]) -> String {
-    let clean = match given.trim() {
+    let seen: String = given.chars().filter(|&c| !invisible(c)).collect();
+    // Every kind of space is the one a keyboard types.
+    let words = seen.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A leading `-` would read as an option of `devices remove`.
+    let clean = match words.trim_start_matches(['-', ' ']) {
         "" => "phone".to_owned(),
-        given => crate::files::clean_name(given),
+        words => crate::files::clean_name(words),
     };
     let clean: String = clean.chars().take(MAX_NAME).collect();
-    let mut name = clean.clone();
+    // The cut can end on a space, which nobody would type.
+    let clean = clean.trim_end();
+    let mut name = clean.to_owned();
     let mut n = 1;
     while devices.iter().any(|d| d.name == name) {
         n += 1;
@@ -608,6 +661,72 @@ mod tests {
         let names: Vec<String> = phones.devices().into_iter().map(|d| d.name).collect();
         assert_eq!(names[..3], ["a_2Jb", "same", "same 2"]);
         assert!(names[3].len() <= MAX_NAME);
+    }
+
+    #[test]
+    fn a_listed_name_is_one_that_can_be_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let cut_at_a_space = format!("{} x", "n".repeat(MAX_NAME - 1));
+        let given = [
+            cut_at_a_space.as_str(),
+            "po\u{ad}ck\u{61c}et",
+            "a\u{a0}\u{3000}b",
+            "\u{200b}\u{e0041}",
+            "- --x\u{1bca0}",
+        ];
+        for (i, name) in given.into_iter().enumerate() {
+            let code = offer(&phones, now).unwrap();
+            assert!(phones.admit([i as u8; 32], &payload(&code, name), now));
+        }
+        let names: Vec<String> = phones.devices().into_iter().map(|d| d.name).collect();
+        let cut = "n".repeat(MAX_NAME - 1);
+        assert_eq!(names, [cut.as_str(), "pocket", "a b", "phone", "x"]);
+    }
+
+    /// A directory that takes files and cannot be opened: the rename works, its sync does not.
+    #[test]
+    fn a_failed_directory_sync_refuses_no_stored_phone_and_a_retry_says_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let code = offer(&phones, now).unwrap();
+        let may = |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        may(0o300);
+        // Root opens it all the same: then there is nothing to see here.
+        if fs::File::open(dir.path()).is_ok() {
+            may(0o700);
+            return;
+        }
+        assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
+        let e = phones.remove("pocket").unwrap_err();
+        assert!(format!("{e:#}").contains("removed and cut off"), "{e:#}");
+        assert!(!phones.admit(KEY, &[], now));
+        may(0o700);
+        assert!(phones.remove("pocket").unwrap());
+        assert!(!phones.remove("pocket").unwrap());
+    }
+
+    #[test]
+    fn a_failed_write_admits_nobody_and_keeps_a_removal_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let may = |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        let code = offer(&phones, now).unwrap();
+        assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
+        let code = offer(&phones, now).unwrap();
+        may(0o500);
+        if tempfile::NamedTempFile::new_in(dir.path()).is_ok() {
+            may(0o700);
+            return;
+        }
+        assert!(!phones.admit([8; 32], &payload(&code, "second"), now));
+        assert!(phones.remove("pocket").is_err());
+        may(0o700);
+        assert!(phones.remove("pocket").unwrap());
+        assert!(Phones::open(dir.path()).unwrap().devices().is_empty());
     }
 
     #[test]

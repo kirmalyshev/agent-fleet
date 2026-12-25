@@ -21,13 +21,13 @@ const presses = new Map<string, {press: string; openedAt: number}>();
 const TOUCH = {minHeight: 44};
 
 function Repository({served, isUp}: {served: Served; isUp: boolean}) {
-  const {repo, hosts, agent, waits} = served;
+  const {repo, hosts, agent, waits, has} = served;
   const ask = `${SETUP}${repo}`;
   const mine = useAnswers()[ask];
   const isOpen = useKept().open[ask] ?? false;
   const {isMobile} = useAppShellMobile();
   const line = useRef<HTMLDivElement>(null);
-  const isAsking = !agent && !waits && (isOpen || mine?.phase === 'saving' || mine?.phase === 'failed');
+  const isAsking = !agent && !has && !waits && (isOpen || mine?.phase === 'saving' || mine?.phase === 'failed');
   /** Cancelled here: the focus goes back to the offer, not to the page's body. */
   const isBack = useRef(false);
   // To Cancel, never to Start it: a second Enter must not send.
@@ -78,6 +78,8 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
         </Text>
       );
     }
+    // Before what was sent: a task whose work is in the repository already is over (#1902).
+    if (has) return <Text type="supporting" color="secondary">Cleanup scripts: in the repository</Text>;
     if (waits || mine?.phase === 'sent') return <Text type="supporting" color="secondary">Cleanup scripts: with the coordinator</Text>;
     if (isAsking) return null;
     return (
