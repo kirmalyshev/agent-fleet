@@ -464,7 +464,8 @@ there after its removal is named, with nothing counted for it.
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. `agent-fleet doctor` names them all as `ownerless`.
+give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+`scripts/merge-gate.sh` beside a checkout are asked about by nobody.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or

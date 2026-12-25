@@ -1509,7 +1509,8 @@ how many worktrees may hold any of a set of resources at once.
 | `build` | each host that sent `host.health` in the last 10 min whose `behind_since` is 15 min old or more (it left a commit binary-affecting `origin/main` commits have passed; its self-update did not take), with how long, and the other hosts' commits when they differ. A host that reports no commit is one too when the others report one. That hosts differ is no finding by itself: a macOS host follows only published commits, and reports `behind_since` only once there is a newer published one to take, or after 2 hours with none. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
 
 **Worktrees nobody owns** (#1830). Once a minute the host takes its `ownerless` trees at least
-15 minutes old. It tells the likely maker, while up, to run `agent-fleet worktree claim` (a tell
+15 minutes old, but not the two warm trees of `scripts/merge-gate.sh` beside a checkout
+(`merge-gate.result`, `merge-gate.replay`; #1970). It tells the likely maker, while up, to run `agent-fleet worktree claim` (a tell
 of type `OWNERLESS`, `ref` the path), and after 30 minutes the maker's lead, or the root
 coordinator, to look inside and remove what nothing needs. A tree neither answered for, or with
 no likely maker, goes on the host's one card: an `ask.raised` with cause `ownerless@<host>`
