@@ -5,14 +5,14 @@ import {useEffect, useState} from 'react';
 const TICK_MS = 3000;
 /** A request that hangs must not keep the next one from being made. */
 const ANSWER_MS = 120_000;
-type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; listeners: Set<() => void>};
+type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; isSettled: boolean; listeners: Set<() => void>};
 const kept = new Map<string, Kept>();
 
 /** The last answer for `path`, or null until the first one lands. */
 export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true): T | null {
   const key = `${token} ${path}`;
   let entry = kept.get(key);
-  if (!entry) kept.set(key, (entry = {data: null, at: 0, readAt: 0, isBusy: false, listeners: new Set()}));
+  if (!entry) kept.set(key, (entry = {data: null, at: 0, readAt: 0, isBusy: false, isSettled: false, listeners: new Set()}));
   const mine = entry;
   const [, setSeen] = useState(0);
   useEffect(() => {
@@ -29,12 +29,13 @@ export function useAsked<T>(path: string, token: string, everyMs: number, isWant
         const asked = mine.at;
         mine.data = await reply.json();
         mine.readAt = asked;
-        mine.listeners.forEach(listener => listener());
       } catch {
         // Asked again at the next tick; what was there stays.
         mine.at = 0;
       } finally {
         mine.isBusy = false;
+        mine.isSettled = true;
+        mine.listeners.forEach(listener => listener());
       }
     };
     void ask();
@@ -46,6 +47,9 @@ export function useAsked<T>(path: string, token: string, everyMs: number, isWant
   }, [mine, path, token, everyMs, isWanted]);
   return mine.data as T | null;
 }
+
+/** Whether `path` has answered or failed once: `useAsked` gives null before, and for a failure. */
+export const isSettled = (path: string, token: string): boolean => kept.get(`${token} ${path}`)?.isSettled ?? false;
 
 /** When what `useAsked` holds was asked for. */
 export const readAt = (path: string, token: string): number => kept.get(`${token} ${path}`)?.readAt ?? 0;

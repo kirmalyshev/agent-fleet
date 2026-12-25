@@ -537,9 +537,10 @@ jobs:
         # A run cut off during the upload leaves a draft, maybe with a file missing: made anew.
         draft=$(gh release view "build-$GITHUB_SHA" --json isDraft --jq .isDraft 2>/dev/null || true)
         if [ "$draft" = false ]; then exit 0; fi
-        # GitHub refuses this job's token a tag on a commit whose workflow files differ from
-        # main's: that needs the `workflows` permission, which the token cannot have (docs, "Create
-        # a release"). Such a commit has no build, and that is no failure: its checks passed.
+        # GitHub's docs ("Create a release") say the token, which cannot have the `workflows`
+        # permission, may be refused a commit whose workflow files differ from main's. It takes an
+        # older commit of main all the same (run 51830126265), so GitHub is asked first. A refusal
+        # of such a commit is no failure: its checks passed, and a later one holds its changes.
         workflows() {
           gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
         }
@@ -551,13 +552,11 @@ jobs:
           echo "::notice::no build for $GITHUB_SHA: main has other workflow files by now"
           exit 0
         }
-        if behind; then skip; fi
         if [ "$draft" = true ]; then gh release delete "build-$GITHUB_SHA" --yes; fi
         if ! gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
           --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
           --notes "Made by CI for self-update, not a product release. Check one with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
         then
-          # main may have moved since the look above.
           if behind; then skip; fi
           exit 1
         fi

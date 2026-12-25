@@ -9,52 +9,17 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
-import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type FocusEvent} from 'react';
+import {useState, type KeyboardEvent} from 'react';
 import {columnsOf, dayName, groupFacts, groupsOf, NOT_RECORDED, periodOf, PERIODS, share, size, SPLITS, upTo, type By, type Disk, type Group, type Period, unrecorded} from '../freed.ts';
 import {DISK_PERIOD, load, save} from '../storage.ts';
+import {BARE, COLORS, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
-const COLORS = ['indigo', 'cyan', 'orange', 'teal', 'pink', 'green', 'brown'].map(name => `var(--color-data-categorical-${name})`);
-const colorOf = (groups: Group[], i: number) => (groups[i].name === NOT_RECORDED ? 'var(--color-data-neutral)' : COLORS[i]);
 /** The same colour, clearly weaker: counted with shared files. */
 const pale = (color: string) => `color-mix(in srgb, ${color} 38%, transparent)`;
 const SHARED = 'counted with shared files, so the real number is lower';
-const RAIL = 'var(--color-background-muted)';
+const colorOf = (groups: Group[], i: number) => (groups[i].name === NOT_RECORDED ? 'var(--color-data-neutral)' : COLORS[i]);
 const GREEN = 'light-dark(var(--color-data-shamrock-4), var(--color-data-shamrock-3))';
 const TEAL = 'light-dark(var(--color-data-teal-5), var(--color-data-teal-3))';
-
-/** A button that looks like what is in it. */
-const BARE: CSSProperties = {font: 'inherit', color: 'inherit', border: 0, background: 'none', padding: 0, cursor: 'default', minWidth: 0};
-
-type Tip = {title: string; facts: [string, string][]; group?: number; x: number; y: number};
-type Point = (title: string, facts: [string, string][], group?: number) => Record<string, unknown>;
-
-/** Beside the point, and inside the window. */
-function TipBox({tip}: {tip: Tip}) {
-  const box = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const node = box.current!;
-    const {width, height} = node.getBoundingClientRect();
-    node.style.left = `${Math.max(8, Math.min(tip.x + 14, innerWidth - width - 8))}px`;
-    node.style.top = `${tip.y + 18 + height > innerHeight ? Math.max(8, tip.y - height - 12) : tip.y + 18}px`;
-  }, [tip]);
-  return (
-    <div ref={box} role="status" style={{position: 'fixed', zIndex: 10, pointerEvents: 'none', maxWidth: 290, padding: '12px 14px', borderRadius: 12, background: 'var(--color-background-popover)', border: '1px solid var(--color-border-emphasized)', boxShadow: '0 6px 24px #0004'}}>
-      <VStack gap={0.5}>
-        <Text weight="bold">{tip.title}</Text>
-        {tip.facts.map(([label, value]) => (
-          <HStack key={label} gap={4} hAlign="between">
-            <Text type="supporting" color="secondary">{label}</Text>
-            <Text type="supporting" hasTabularNumbers>{value}</Text>
-          </HStack>
-        ))}
-      </VStack>
-    </div>
-  );
-}
-
-const Swatch = ({color}: {color: string}) => (
-  <span aria-hidden="true" style={{display: 'block', width: 10, height: 10, borderRadius: 3, background: color, flexShrink: 0}} />
-);
 
 /** One column takes Tab, the arrows go to the others. */
 function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columnsOf>; groups: Group[]; point: Point; dim: (g: number) => number}) {
@@ -102,13 +67,8 @@ function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columns
 export function DiskCard({disk: all}: {disk: Disk}) {
   const [by, setBy] = useState<By>('repo');
   const [period, setPeriod] = useState<Period>(() => PERIODS.find(p => p.period === load(DISK_PERIOD))?.period ?? 'all');
-  const [tip, setTip] = useState<Tip | null>(null);
+  const {tip, setTip, point} = useTip();
   const isNarrow = useMediaQuery('(max-width: 640px)');
-  useEffect(() => {
-    const hide = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape') setTip(null); };
-    addEventListener('keydown', hide);
-    return () => removeEventListener('keydown', hide);
-  }, []);
   if (!all.since || !all.cuts?.length) return null;
 
   const span = periodOf(all, period);
@@ -118,21 +78,6 @@ export function DiskCard({disk: all}: {disk: Disk}) {
   const columns = columnsOf(span, groups, all.by_day);
   const machines = new Set(cuts.map(c => c.host)).size;
   const dim = (group: number) => (tip?.group === undefined || tip.group === group ? 1 : 0.22);
-  const point: Point = (title, facts, group) => {
-    const at = (x: number, y: number) => setTip({title, facts, group, x, y});
-    const under = (node: Element) => {
-      const box = node.getBoundingClientRect();
-      at(box.left, box.bottom - 10);
-    };
-    return {
-      onPointerMove: (event: PointerEvent) => at(event.clientX, event.clientY),
-      onPointerLeave: () => setTip(null),
-      // A tap, and Enter.
-      onClick: (event: {currentTarget: Element; clientX: number; clientY: number}) => (event.clientX || event.clientY ? at(event.clientX, event.clientY) : under(event.currentTarget)),
-      onFocus: (event: FocusEvent) => { if (event.target.matches(':focus-visible')) under(event.target); },
-      onBlur: () => setTip(null),
-    };
-  };
   const about = (i: number) => point(groups[i].name, groupFacts(groups[i], total), i);
   const facts = [
     `${span.cleanups} ${span.cleanups === 1 ? 'cleanup' : 'cleanups'}`,

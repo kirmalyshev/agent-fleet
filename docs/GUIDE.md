@@ -544,6 +544,10 @@ roots; each reports the count and bytes freed.
 
 ### What the fleet did
 
+The Flow tab of the board starts with the card **What the fleet did**, with the same filter by
+time. It names the leads, leaves out the hours a lead stood while its team worked, and gives the
+hours with no reason in the log as one line.
+
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
 the questions to you and to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
@@ -1746,6 +1750,13 @@ What a resume does not carry over: a mode or model changed inside the session (t
 the start arguments), and scheduled tasks or monitors (claude asks before it stops them, and the
 restart then leaves the agent as it was). If claude asks a question on resume, the restart
 reports the agent as not come back.
+
+An agent whose program runs an older version than the installed one is a `behind` finding. The
+host also says, in its log and on that finding, whether it would restart it, or why not: the
+installed version is under 4 hours old, the agent is not idle for an hour, its pane was typed into
+within the hour or that cannot be told, `restart` itself refuses it (a draft, a background shell, a
+dialog), or another goes first. **Nothing is restarted by this yet.** A scheduled task is seen
+only when `/exit` is sent, so such an agent is said to be restarted and would then be left.
 
 ## Roles
 
