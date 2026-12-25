@@ -75,6 +75,13 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # (a --heavy run inside an admitted job runs at once)
 #                                # (an older binary refuses this table: remove it before a rollback)
 
+# [phones]                       # the hub's port for paired phones (docs/GUIDE.md, A phone); only
+#                                # this machine file sets it, and without it there is none.
+#                                # A paired phone is as good as a shell on this machine
+# listen = "192.168.1.20:7443"   # one address of this machine, never 0.0.0.0 or ::
+# address = "hub.example:7443"   # what `agent-fleet pair` names instead, if phones use another
+#                                # (an older binary refuses this table: remove it before a rollback)
+
 # [hub]                          # the hub on this machine; only this machine file sets it
 # open_asks = false              # open the board's Inbox in this machine's browser when an ask lands there
 #                                # (an older binary refuses this table: remove it before a rollback)

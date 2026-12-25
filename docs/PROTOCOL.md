@@ -679,6 +679,9 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/files/<file>` | one attached file, for any fleet token, as a picture or `text/plain` with `nosniff`; `404` for a name the hub does not have |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
+| `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
+| `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
+| `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
 | `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept`, `high` (counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day`, and `cuts` (the same bytes by day, host, repository and whether a sweep wrote them, with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new |
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
@@ -4143,7 +4146,7 @@ phones only when the machine's `fleet.toml` says so; without the section it open
 ```toml
 [phones]
 listen = "192.168.1.20:7443"   # one address of this machine, never 0.0.0.0 or ::
-# address = "hub.example:7443" # what a pairing code names instead; no reader yet
+# address = "hub.example:7443" # what a pairing code names instead: a host or address, and a port
 ```
 
 This is a port of its own, beside the board's. The hub reads the section when it starts, and only
@@ -4153,8 +4156,7 @@ again every 5 s. An `agent-fleet` from before this section refuses a whole `flee
 it (and the machine's file is also the fleet config of a checkout with none), so take the section
 out before going back to such a build.
 
-No command pairs a phone yet, so every connection is refused. Nothing here is in the event log,
-and there is no new event.
+Nothing here is in the event log, and there is no new event.
 
 **Wire.** `Noise_XK_25519_ChaChaPoly_BLAKE2s` (the `snow` crate), one session for one TCP
 connection, with the prologue `agent-fleet-phone/1`. Each Noise message follows its length in two
@@ -4168,8 +4170,17 @@ bytes, big-endian. The phone is the initiator and knows the hub's public key bef
 
 A handshake message is at most 512 bytes. After message 4 each direction carries a byte stream in
 transport messages, counted from 0 (the hub's 0 is message 4). The stream is HTTP/1.1, WebSockets
-included. Its router is not the hub's: it has no route to events, state or anything about
-pairing. It has no route at all yet, so every request answers `404`.
+included.
+
+**What a paired phone reaches** is a router of its own: `/`, `/board/term.js`, `GET /board`,
+`POST /board/answer`, `/board/undo` and `/board/task`, `GET /board/panes`, the WebSocket
+`/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
+each as under HTTP API. Every other path is `404`: no events, state, numbers (`/stats`, `/flow`,
+`/disk`, `/kept`) or anything about pairing, so what the board draws from those is absent on a
+phone. The hub gives each request the operator's right itself: no token is asked, one sent is not
+read, and the shared token never leaves the machine. The board's page keeps a token and sends it,
+so an app opens it with any placeholder (`/#token=phone`). The `Origin` checks of `/board/pane`
+and `POST /files` stand: it must name the request's own `Host`.
 
 **Refusals** are a closed connection, with no reason sent and nothing logged. The hub writes not
 one byte to a peer whose first message does not verify: without its public key, or with another
@@ -4188,7 +4199,16 @@ further. It closes after message 3, or later, when:
   arrives, or 256 connections are open;
 - nothing moved on the connection for 10 minutes.
 
-**Pairing.** A code is 128 random bits, good for 10 minutes and one use; a new one replaces the
+**Pairing.** `agent-fleet pair` asks the hub for a code and prints it as a QR code and a link:
+
+```
+agentfleet://pair?v=1&a=<address>:<port>&k=<the hub's public key>&c=<the code>
+```
+
+`k` is 64 hex digits, `c` 32. The command refuses without a terminal and in an agent's pane, so a
+code lands in no transcript: a guard against accidents, not a boundary, as whoever holds the shared
+token can ask the hub itself. `agent-fleet devices` lists the paired phones, and `devices remove
+<name>` removes one. A code is 128 random bits, good for 10 minutes and one use; a new one replaces the
 last. The hub keeps only its BLAKE2s hash, in memory, so a restart ends it. It is compared in
 constant time and taken under the same lock that stores the device. The name is cut to 64
 characters, without control or direction characters, and numbered when another device has it.

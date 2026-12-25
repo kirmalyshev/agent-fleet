@@ -215,6 +215,31 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710 you@203.0.11
 - herdr keeps the `SSH_CONNECTION` it was started with. At the server's own screen,
   `env -u SSH_CONNECTION -u TMUX agent-fleet ui` opens the browser there.
 
+### A phone
+
+**A paired phone is as good as a shell on the hub's machine**: it types into your agents' panes.
+The phone app is not released yet (#1853); this is the hub's side of it.
+
+1. In the `fleet.toml` of the hub's machine, name the one address the phone will reach: that of
+   your own network or VPN.
+
+   ```toml
+   [phones]
+   listen = "192.168.1.20:7443"
+   ```
+
+   Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the
+   whole file, so take the section out before you roll a machine back.
+2. Restart the hub.
+3. In a terminal of your own on any machine that reaches the hub: `agent-fleet pair`. Scan the
+   code with the app, or open the link on the phone. It pairs one phone, within 10 minutes.
+4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
+   `agent-fleet devices remove <name>`, which closes its connections at once.
+
+The connection is encrypted end to end and the port answers nobody who does not have the hub's
+key. The board's own port stays as it was. A phone has the board and its panes, not the event log,
+the state or the numbers. [PROTOCOL.md](PROTOCOL.md#phones) has the wire and every refusal.
+
 ## Sessions you started yourself
 
 An agent you already run in your own terminal, your own tmux server included, is not a fleet
@@ -1690,6 +1715,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
 | `state` | The folded state |
 | `ui` | The board in the browser (live, every status), or with --text here. Over ssh: the line that opens it on your own computer |
+| `pair` | Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one phone. Only in a terminal of your own |
+| `devices` | The phones paired with this hub and when each was last seen |
 
 ## Security
 
@@ -1698,6 +1725,8 @@ Agents run as the same Unix user as their host and can read its token. `agent-fl
 other agents' processes and checks every hung report against the live process before it signals.
 An agent can also read an `env_file` key, and print it: protect yourself with a key made for the
 fleet, with a spending cap at the provider, never your main key.
+A paired phone ([A phone](#a-phone)) is as good as a shell; the port for phones is closed unless
+you open it.
 [SECURITY.md](../SECURITY.md) has the trust model and how to report a vulnerability.
 
 ## More
