@@ -341,7 +341,7 @@ async fn main() -> Result<()> {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
-        cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. },
+        cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
     } = &cli.cmd
     {
         return machine_config(&cli).await;
@@ -371,6 +371,15 @@ async fn main() -> Result<()> {
         let fleets = every_instance(&matches, &Paths::base()?)?;
         let on = fleets.iter().position(|c| c.cli.instance == cli.instance);
         return tui::run(&fleets, on.unwrap_or(0)).await;
+    }
+    // Before the context, as `setup --check`: it only looks.
+    if let Cmd::Repo {
+        cmd: RepoCmd::Check { repo },
+    } = &cli.cmd
+    {
+        let repo = repo.clone();
+        let paths = Paths::resolve(&cli.instance)?;
+        return cli::coordinator::repo_check(&Ctx { cli, paths }, repo).await;
     }
     // Before the context: `--check` only looks, and makes no data dir.
     if let Cmd::Setup { .. } = cli.cmd {
