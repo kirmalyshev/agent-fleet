@@ -1168,7 +1168,13 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_else(|| "origin/main".into());
     let show = |f: &str| git(&["show", &format!("{base}:.agent-fleet/{f}")]);
     // `cfg_dir`: where the brief is read when the base branch has no fleet.toml.
-    let (mut cfg, cfg_dir, mut note) = match show("fleet.toml") {
+    // One that only adds to the machine's file holds no profiles: the working tree's load reads
+    // both.
+    let at_base = show("fleet.toml");
+    let adds = at_base
+        .as_deref()
+        .is_some_and(crate::fleet_config::is_addition);
+    let (mut cfg, cfg_dir, mut note) = match at_base.filter(|_| !adds) {
         Some(src) => (
             FleetConfig::parse(&src).with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?,
             None,
@@ -1176,7 +1182,7 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         ),
         None => {
             let (cfg, cfg_dir) = load_in(dir, machine)?;
-            let note = dir.join(".agent-fleet/fleet.toml").exists().then(|| {
+            let note = (!adds && dir.join(".agent-fleet/fleet.toml").exists()).then(|| {
                 format!(
                     "{base}:.agent-fleet/fleet.toml unreadable in {}, using the working tree's",
                     dir.display()

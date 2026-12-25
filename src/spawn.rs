@@ -367,12 +367,12 @@ async fn repo_ready(wt: &Path) -> bool {
 }
 
 async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
-    let script = checkout.join(ready);
+    let (script, args) = crate::fleet_config::command_in(checkout, ready);
     if !script.is_file() {
         bail!("ready script {ready:?} is not in {}", checkout.display());
     }
     let mut cmd = tokio::process::Command::new(&script);
-    cmd.arg(worktree).current_dir(worktree);
+    cmd.args(args).arg(worktree).current_dir(worktree);
     let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
         .await
         .with_context(|| "ready script did not finish".to_string())?;

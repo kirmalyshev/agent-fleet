@@ -409,7 +409,8 @@ async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<Strin
     )
     .await
     {
-        Ok(src) => Ok(Some(src)),
+        // One that only adds to the machine's file has no `[merge]` or routing to win with.
+        Ok(src) => Ok(Some(src).filter(|s| !crate::fleet_config::is_addition(s))),
         Err(e) if not_found(&e) => Ok(None),
         Err(e) => Err(e.context(format!("read {repo}'s fleet.toml on {base}"))),
     }
