@@ -88,8 +88,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down, but a scoped token's is refused (#574); one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
 | | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell), so the tells rung to it have had no ring; written by its host | | host |
 | | `agent.renamed` | agent, pane, from?, rule, prev? (rule `succeed` only, see "A successor takes the name") — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`; `rename`: `agent-fleet rename <agent> <new-name>` (#711), see below); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
-| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it; a report with no `breakdown` and the `breakdown_at` of the one before leaves the list out, and the fold keeps the one it has; with a new `breakdown_at` it was measured and is empty: #1526. A host leaves it out only while the hub accepted a report with that list itself, not from the spool, under the event stream still followed now, less than 30 minutes ago), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home and its connected repositories, absent otherwise; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude review profiles (a profile another names as its `review`), or whose fleet.toml does not load: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse; a report with no `repos` and no `claude_untrusted` does not know its repositories, as the one a host sends while it starts: the fold keeps both as reported before, and from that start report, which has no `disk` or `stats` either, the agent count too, #1332), stats? (the host's own vitals and counters since its start; `recent`? lists what failed behind `ring_failures`, `herdr_errors` and `write_failures`: at most 10 `{at, kind, subject, text, recovered_at?}`, newest last, in the host's memory, plain words only, never the text of a message, a screen or a multiplexer's answer; `subject` is the agent's short name, else the pane, event type or host task that failed; a repeat of the same kind and subject (for herdr, of the same `text` too) replaces its earlier entry; `recovered_at` once a later ring of that agent, or the same herdr call for it, ended well, never for a write; when an agent leaves its pane, its ring and herdr entries without `recovered_at` are dropped, #1353), commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute), renames? (`true`: the host follows `agent-fleet rename`, #711; absent from older hosts, whose agents the hub does not rename), succeeds? (`true`: the host follows a successor that takes a name, #1356), scanned_at? (when its last worktree scan began; sent after that scan's `worktree.state`/`worktree.gone` events, so a tree missing from the fold is gone: #801. Sent by every host that scans; absent only when no scan has had every repository answer), heavy_running? (how many jobs of the machine's heavy queue run, #1646; each report replaces it, one without it clears it; sent with each full report by a host whose machine has `[heavy]`, counting the running marks whose process is alive with the recorded start; absent when the marks cannot be read, and from the report a host sends as it starts), homebrew? (`true`: its binary was installed with Homebrew, which alone updates it, so `doctor` says `brew upgrade agent-fleet` in place of `self-update`, #1834), with_cleanup? (the connected repositories whose default branch has cleanup scripts, so the board offers to write none, #1902; absent: this report did not look, and the last answer stands. No host writes it yet) | | host |
-| | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd?, session? (the `agent.up` id the sample is of; one naming another session changes nothing, one naming none is folded), context_tokens?, context_session?, behind? (#1968: `{running, installed}`, the versions when the agent's program runs an older one than the one installed for it; absent when it does not or that cannot be told, and no writer sets it yet; each taken sample replaces it. `ps` lists them under `BEHIND`, `doctor` as `behind` findings; `doctor` looks at its own machine's agents itself, over what the samples say) (#458: the program's live context size and its own session id; a taken sample with them sets `State.context[agent]`. The size is one incarnation's: a re-up of the same life (a host restart) keeps it; a new life (another pane or program, or an up after a down), an `agent.cleared` and the agent going drop it, and for the snapshot freshness (10 min) and a minute (`State.context_dropped[agent]`; #855: a session Claude keeps across `--resume` is no longer refused) a sample whose `context_session` is the dropped size's is not taken. The host sends both from the agent's statusline snapshot, the file `<data dir>/claude-context/<agent id>.json`, if written in the last 10 min; that file is keyed by agent id, not by session, so after a handoff or `/clear` it can still hold the predecessor's size until the fresh session's first statusline, which is what the refusal covers. `ps` (a `CONTEXT` section) and `doctor` (a `context` finding past the machine's `rotate_at_tokens`) also read this host's fresh snapshot of an agent the wire has no size for, unless its session is the dropped one) (each scan) | | host |
+| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it; a report with no `breakdown` and the `breakdown_at` of the one before leaves the list out, and the fold keeps the one it has; with a new `breakdown_at` it was measured and is empty: #1526. A host leaves it out only while the hub accepted a report with that list itself, not from the spool, under the event stream still followed now, less than 30 minutes ago), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home and its connected repositories, absent otherwise; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude review profiles (a profile another names as its `review`), or whose fleet.toml does not load: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse; a report with no `repos` and no `claude_untrusted` does not know its repositories, as the one a host sends while it starts: the fold keeps both as reported before, and from that start report, which has no `disk` or `stats` either, the agent count too, #1332), stats? (the host's own vitals and counters since its start; `recent`? lists what failed behind `ring_failures`, `herdr_errors` and `write_failures`: at most 10 `{at, kind, subject, text, recovered_at?}`, newest last, in the host's memory, plain words only, never the text of a message, a screen or a multiplexer's answer; `subject` is the agent's short name, else the pane, event type or host task that failed; a repeat of the same kind and subject (for herdr, of the same `text` too) replaces its earlier entry; `recovered_at` once a later ring of that agent, or the same herdr call for it, ended well, never for a write; when an agent leaves its pane, its ring and herdr entries without `recovered_at` are dropped, #1353), commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute), renames? (`true`: the host follows `agent-fleet rename`, #711; absent from older hosts, whose agents the hub does not rename), succeeds? (`true`: the host follows a successor that takes a name, #1356), scanned_at? (when its last worktree scan began; sent after that scan's `worktree.state`/`worktree.gone` events, so a tree missing from the fold is gone: #801. Sent by every host that scans; absent only when no scan has had every repository answer), heavy_running? (how many jobs of the machine's heavy queue run, #1646; each report replaces it, one without it clears it; sent with each full report by a host whose machine has `[heavy]`, counting the running marks whose process is alive with the recorded start; absent when the marks cannot be read, and from the report a host sends as it starts), homebrew? (`true`: its binary was installed with Homebrew, which alone updates it, so `doctor` says `brew upgrade agent-fleet` in place of `self-update`, #1834), with_cleanup? (the connected repositories whose default branch has cleanup scripts, so the board offers to write none, #1902; absent: this report did not look, and the last answer stands. No host writes it yet), programs[]? (`{kind, source}`: the agent programs the host knows, `source` one of `built-in`, `shipped`, `local`; no host sends it yet, #2007) | | host |
+| | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd?, session? (the `agent.up` id the sample is of; one naming another session changes nothing, one naming none is folded), context_tokens?, context_session?, behind? (#1968: `{running, installed}`, the versions when the agent's program runs an older one than the one installed for it; absent when it does not or that cannot be told; the host's scan sets it and each taken sample replaces it. `ps` lists them under `BEHIND`, `doctor` as `behind` findings; `doctor` looks at its own machine's agents itself, over what the samples say) (#458: the program's live context size and its own session id; a taken sample with them sets `State.context[agent]`. The size is one incarnation's: a re-up of the same life (a host restart) keeps it; a new life (another pane or program, or an up after a down), an `agent.cleared` and the agent going drop it, and for the snapshot freshness (10 min) and a minute (`State.context_dropped[agent]`; #855: a session Claude keeps across `--resume` is no longer refused) a sample whose `context_session` is the dropped size's is not taken. The host sends both from the agent's statusline snapshot, the file `<data dir>/claude-context/<agent id>.json`, if written in the last 10 min; that file is keyed by agent id, not by session, so after a handoff or `/clear` it can still hold the predecessor's size until the fresh session's first statusline, which is what the refusal covers. `ps` (a `CONTEXT` section) and `doctor` (a `context` finding past the machine's `rotate_at_tokens`) also read this host's fresh snapshot of an agent the wire has no size for, unless its session is the dropped one) (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
 | | `worktree.gone` | host, path (a `worktree.state` not newer than it does not bring the tree back) | | host |
@@ -134,6 +134,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
 | | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell) | | agent, host |
 | | `restart.result` | agent, outcome (`restarted`; `refused`: the agent was left as it was; `failed`: it did not come back), text — folds only from the host the request names, once. A restart writes no `agent.down` or `agent.up`, so the agent's session, role, lead, tasks and keeps are untouched | re = the request | host |
+| | `giveup.requested` | host, path — a give-up of a tree with no owner, asked of the host the tree is on (#1830); that host checks the event's actor as for `retire --worktree --give-up` run there, and carries out a request up to 10 min old. Where a machine runs several host agents, one works at a time and a refusal is held 3 min, so that the one that can close the panes answers. No command writes it yet | | agent, host |
+| | `giveup.result` | ok (the tree is gone), text — folds only from the host the request names, once | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
@@ -141,7 +143,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.started` | — the gate of the asked merge started, so it waits no more. The host writes it when it sees the gate start, and no `job.started` is written for one; a gate that ends within a second may have none, and its result clears the wait. Read by every reader | re = the request | host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. One with no `commit` is of a PR found closed: its end is a close, not a merge, and `flow` counts no lead time for it (#1223). The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change. A merge is for good: a READY after it changes nothing | | agent, host |
-| | `merge.batch` | step, and by it: `started` {repo, members: [{pr, sha}]}, `left_out` {pr, why}, `checking` {round, prs, tree}, `checked` {round, ok}, `merged` {pr, commit?}, `broke` {pr, report}, `stopped` {why}, `done` — one step of a batch merge ([Batches](#batches)). Folded into `State.batches`. No writer yet | re = the `started` (none on `started` itself) | agent, host |
+| | `merge.batch` | step, and by it: `started` {repo, members: [{pr, sha}]}, `left_out` {pr, why}, `checking` {round, prs, tree}, `checked` {round, ok}, `merged` {pr, commit?}, `broke` {pr, report}, `stopped` {why}, `done` — one step of a batch merge ([Batches](#batches)). Folded into `State.batches`. Written by `agent-fleet merge --batch`; `stopped` also by the runner's host | re = the `started` (none on `started` itself) | agent, host |
 | | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`), at_head? — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment (it names the writer and, when the verdict rests on another agent's review logged at that sha, that reviewer, #1268); `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included) while the PR's author is known, the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule, or the reviewer a lead or root named before it (`review.named`); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work. While no implementer is bound, each lead or root that sent a READY tell on the PR is its author (`lead_authors`; not an agent spawned as its reviewer), so is whoever a successful handoff put in its place, and their verdicts are refused; once a worker's READY binds it as the implementer, a lead's READY tell only passes it on. A PR nobody sent a READY tell on has no known author: a lead's or root's rank does not count there, only the reviewer spawned or named for it, and the refusal says how to get one (#1265). Known limit: tells are the only evidence, so when another lead or a worker sends the READY tell, an author that sent none is not seen. A refused verdict is kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. The newest accepted verdict at the PR's live head decides. The hub reads that head with `gh` as it takes the event and writes `at_head` (true or false) itself, dropping any value the writer sent. When the lookup fails the hub refuses the verdict (409, `hub could not read the PR head: <cause>`); it is absent only on events logged before the field. A verdict at the live head replaces a kept one at another sha, and a verdict the hub saw was not at the live head never does. An unobserved one does not erase a kept verdict at the live head or at the newest READY's sha unless it names the sha of a newer READY. A `changes` at a sha is replaced by a `ready` at that sha only from the same writer, the root, or a reviewer spawned or named for the PR. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The hub refuses (409) a `completed` `task.state` on the task of a requested or running review attempt until this event moved it on (a post of that reviewer kept pending until its spawn result lands counts), so a reviewer stopped on its account, or one that ends without posting, is never done (#460); `canceled` and `failed` stay the lead's call, and an older log replays as written. The PR lifecycle counts it from the reviewer a lead or root named (`review.named`), else only from the reviewer it names for the PR at that sha, and only once that reviewer spawn has answered ok; because replica order is not causal, the fold keeps a post that arrives before that proof and promotes it when the proof lands; `review-posted` then says the post is pending until the spawn result lands and exits 0, and exits non-zero only when the post does not count. That refusal names the reviewer the lifecycle names at the sha, or the sha that reviewer is really reviewing when one exists and the sha moved; when no reviewer exists and the command's fleet.toml for the repository proves the READY writer's profile has no `review`, it says none is owed for that profile, and it says a lead or the root may give the verdict. A fresh READY starts a new attempt, which a prior attempt's post cannot satisfy. The comment remains the human-readable trail. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `review.named` | repo, pr, reviewer — a lead or the root names the PR's reviewer (`agent-fleet reviewer`, #1265). The fold keeps it only from a lead or the root, never naming the PR's author (its implementer, a predecessor of it, another worker that wrote a READY for it or, with no implementer bound, any READY writer and the replacement of a lead that is one) or the namer itself; a later naming replaces an earlier one. It holds for every later head until the PR ends: that agent's `review.posted` at the sha of the newest READY, written after it, settles a review that is due, requested, running or gone — and on a PR a lead wrote (no implementer, so no attempt), one at the sha of its author's newest READY (#1451); named after another's review settled that sha, its post there written after the naming replaces that review (#1493) — and its `review.verdict`, written after the naming, counts as a reviewer's, unless it has since become the PR's author. A refused verdict or review names the command (#1268). A hub older than the event refuses it at write time, and does not start on a log that holds it | | agent |
@@ -173,7 +175,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `gate.finished` | sha (7 to 40 hex), verdict (`green` `red`) — the run ended at `sha`; the first one is final (`GateRun::Finished`), a second or a later lane changes nothing. Same actor and project as the start. A red one is followed by one unowned `task.created` (`gate-red-<run>`, written by `agent-fleet gate finished`, only for the run's first finish) so the root cause is one task, not a watcher | re = the `gate.started` | agent |
 | job | `job.started` | kind (e.g. `gate`), target, pid, started, output — a host detached long work from itself (#1412); its event id names the job, kept in `State.jobs` as `running` (over 64 the oldest finished one goes; a running one is never dropped). Read by every reader; no host writes it yet | re? = the request it serves | host |
 | | `job.ended` | code? — the job's process ended with `code` (`ended`), or is gone and left none (`lost`, never run again on its own). Folds only from the actor that started the job; the first end is final, so a late end of an older attempt changes nothing | re = the `job.started` | host |
-| | `pr.state` | repo, pr, state (`open`, `draft`, `merged`, `closed`), head?, checks? (`pending`, `pass`, `fail`), review? (GitHub's review decision), mergeable? — what the PR looked like when the writer read it (#456). The fold keeps the newest observation per `<repo>#<pr>` in `State.pr_states` and refuses an older one and a move the phase table (`PrPhase::may_become`) lacks: open and draft move freely, closed may reopen, merged is terminal; a merged or closed PR's is pruned 24 h later, an open or draft one 30 days after its last observation (the tick writes only a change, so a live PR is observed anew; one of a disconnected repository or whose lookup keeps failing ends). The coordinator tick (`coordinator tick`, as its host) writes one per watched open PR (`[watch_prs]`) whose observation differs from the folded one (a mergeability GitHub is still computing keeps the last value at the same head), and for a PR the fold holds open that left the open list, the `merged` or `closed` one `gh pr view` reports. It writes them after its TICK, and none on `--dry-run` or when the hub is unreachable (the replica lacks the host's spool, so each tick would spool the same ones again). Its wake stays on the red/unowned PR entries (#803). A `merged` or `closed` observation also ends the PR's lifecycle (#1215), as `merge.done` does; a `closed` one older than the attempt's READY, verdict or merge request does not. After a close a READY written later opens the reopened PR's new attempt, and the close is not a merge: it silences no `MERGED` and proves no tree. The tick needs a scheduler, so every host also asks `gh pr view` every ten minutes about the open lifecycles of its connected repositories, and writes the `merged` or `closed` it finds. `agent-fleet tell` refuses a READY whose number `gh pr view` says is no pull request (an issue), so it opens no lifecycle; the host writes `closed` for such a number that already holds one | | agent, host |
+| | `pr.state` | repo, pr, state (`open`, `draft`, `merged`, `closed`), head?, checks? (`pending`, `pass`, `fail`), review? (GitHub's review decision), mergeable?, ci? — what the PR looked like when the writer read it (#456). `ci` (#2012: `{secs, jobs}`, how long `head`'s checks took once all are green, from the first check's start to the end of the last required one, and each job's run; no writer sets it yet) goes into `State.ci[<repo>]`, one entry per head, whatever becomes of the observation. There the median of the last 10 heads at least half as long again, and 30 s more, than that of the 100 before them (at least 30) is slow: the baseline stands, no slow head enters it, it ends under 1.2 times of it, and after 2 days the history starts anew. `doctor` says it as `slow-ci`. The fold keeps the newest observation per `<repo>#<pr>` in `State.pr_states` and refuses an older one and a move the phase table (`PrPhase::may_become`) lacks: open and draft move freely, closed may reopen, merged is terminal; a merged or closed PR's is pruned 24 h later, an open or draft one 30 days after its last observation (the tick writes only a change, so a live PR is observed anew; one of a disconnected repository or whose lookup keeps failing ends). The coordinator tick (`coordinator tick`, as its host) writes one per watched open PR (`[watch_prs]`) whose observation differs from the folded one (a mergeability GitHub is still computing keeps the last value at the same head), and for a PR the fold holds open that left the open list, the `merged` or `closed` one `gh pr view` reports. It writes them after its TICK, and none on `--dry-run` or when the hub is unreachable (the replica lacks the host's spool, so each tick would spool the same ones again). Its wake stays on the red/unowned PR entries (#803). A `merged` or `closed` observation also ends the PR's lifecycle (#1215), as `merge.done` does; a `closed` one older than the attempt's READY, verdict or merge request does not. After a close a READY written later opens the reopened PR's new attempt, and the close is not a merge: it silences no `MERGED` and proves no tree. The tick needs a scheduler, so every host also asks `gh pr view` every ten minutes about the open lifecycles of its connected repositories, and writes the `merged` or `closed` it finds. `agent-fleet tell` refuses a READY whose number `gh pr view` says is no pull request (an issue), so it opens no lifecycle; the host writes `closed` for such a number that already holds one | | agent, host |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -686,11 +688,13 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
 | `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept`, `high` (counted before shared files were left out, so less was really freed; the card and `stats --disk` leave it out of their totals and name it apart), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new |
-| `GET` | `/did` | what the fleet did (#2008), read off the log: `today`, `since` (the first day `merges`, `reviews`, `asked_operator`, `asked_leads` are recorded), `prs` (each `{repo, pr, merged, ready_min, reviewed, sent_back}`: merged by `merge.done` or `pr.state`, reviewed by a `CHANGES` tell, a `review.posted` or a `merge.done`, `sent_back` by a `CHANGES` tell, `ready_min` from the first `READY` tell) and `questions` (`{day, lead, n}`; `lead` null: an agent's `ask.raised` to the operator; else an `ASK`/`QUESTION` tell of one who leads nobody to a lead, or an `ask.raised` to one, under the lead's name now). UTC days; the reader picks the period. Token as for `/disk` |
+| `GET` | `/did` | what the fleet did (#2008), read off the log: `today`, `since` (the first day `merges`, `reviews`, `asked_operator`, `asked_leads` are recorded), `prs` (each `{repo, pr, merged, ready_min, reviewed, sent_back}`: merged by `merge.done` or `pr.state`, reviewed by a `CHANGES` tell, a `review.posted` or a `merge.done`, `sent_back` by a `CHANGES` tell, `ready_min` from the first `READY` tell) and `questions` (`{day, lead, n}`; `lead` null: an agent's `ask.raised` to the operator; else an `ASK`/`QUESTION` tell of one who leads nobody to a lead, or an `ask.raised` to one, under the lead's name now) and `waits` (`{day, on, lead, seconds}`, `lead`: the one that waited leads others: the time an agent was up, had a task that had not ended and was `idle`, `done` or `blocked`; `on` is the first of `operator` (its open question), `ci` (pending checks of its PR, which is the PR its tells first named), `lead` (its open question card to one, or a tell that waits on its lead as `agent-fleet leads` counts it, unsettled by a tell or the lead's `review.verdict` and with no merge), else `unknown`; nothing for one `idle` or `done` whose last tell is a `DONE` or whose PRs are all merged or closed, until its next task). UTC days; the reader picks the period. Token as for `/disk` |
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
 
-`given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` for 10 minutes (the work's `finished_at`, set by the fold and cleared when the work goes on).
+A task found done already or needless is answered, not started: the root coordinator sends `msg.sent` to `human:board`, kind `DONE`, `ref` the task's `press:` ref or event id, at most 300 characters (#1902). It is mail to nobody: the fold keeps the words on the task's `phase` (`open` → `answered`, the end), the line reads `Answered` with them, and its `outcome` is `answered`. The hub answers `409` for another sender or kind, an unknown task, one an agent has taken on, or one that has ended; the first answer stands. A hub from before refuses it (`400`, not an agent id); a host from before would fold it as mail to nobody, so nothing writes it until the hub and every host read it.
+
+`given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` or `answered` for 10 minutes (the work's `finished_at`, set by the fold and cleared when the work goes on).
 
 **The work of a board task.** The `TASK`'s event id names it, and so does the `press:` ref it
 carries (#1971). A `msg.sent` of kind `GO` whose
@@ -1471,11 +1475,12 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `heavy.waiting/`; an admitted job is a mark in `heavy/running/<pid>` under the held lock, whose
   `owner` names the oldest running job and `last` the last admission's unix second. Admission is
   local, never through the hub: every waiter re-runs the same rule under a flock on
-  `heavy.flock`, every 5 s. The oldest live ticket goes first, admitted when no heavy job runs,
-  or when the 1-minute load per core is under `[heavy] max_load_per_core` (default 0: one job at
-  a time), the last admission is
-  60 s old (the load has had a minute to show that job) and the machine's memory is not under the
-  report's floor. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  `heavy.flock`, every 5 s. The oldest live ticket goes first. No job is
+  admitted while the machine is under the memory floor — less available than the report's floor,
+  or swap 90% full or more — except that a ticket 15 minutes old goes while no heavy job runs,
+  and says so. A job beyond the first also needs the 1-minute load per core under
+  `[heavy] max_load_per_core` (default 0: one job at a time) and the last admission 60 s old (the
+  load has had a minute to show that job). A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
@@ -1811,7 +1816,7 @@ only key. For the spawn repo of an agent, the first of these decides:
 
 1. the machine's `[idle.repos]` entry, over the repository's own `.agent-fleet/fleet.toml` too;
 2. the `[idle] auto_retire` of the file the repository is read from: its own fleet.toml when it
-   has one (which replaces the machine's whole file), else the machine's;
+   has one (which replaces the machine's whole file, unless it only adds to it), else the machine's;
 3. `true`.
 
 An entry never turns on the retire for a repository whose fleet.toml does not load. A bad value,
@@ -2192,7 +2197,8 @@ the host re-reads it each minute.
   name no live agent's tree claims. The count and bytes join the full sweep report, the bytes
   part of the notice's total freed. The folder a
   live agent's retire takes is under the same switch, read from the fleet.toml that routed the
-  agent (a checkout's own file replaces the machine's wholesale, as for every key).
+  agent (a checkout's own file replaces the machine's wholesale, as for every key, unless it only
+  adds to it).
 
 
 ## Signals
@@ -2634,6 +2640,19 @@ command), and a repo the command redirects with `--git-dir` or a `GIT_DIR` assig
 guarded). The HEAD movers it does not match pass too: `pull --rebase`,
 `merge`, `cherry-pick`, `branch -f`, `update-ref`.
 
+On a machine whose fleet.toml sets `[heavy]`, `hook bash` also refuses a heavy command that
+does not go through the queue, and prints it as `agent-fleet run --heavy -- <command>`:
+`cargo build|b|test|t|clippy`, `xcodebuild` (its `-version`, `-list`, `-showsdks`,
+`-showBuildSettings`, `-help` and `-usage` pass), `bun run check`, `test:pg`, `maestro test`,
+`detox test`, `expo run:*`, `react-native run-*`, and whatever `[heavy] commands` lists in the
+nearest `.agent-fleet/fleet.toml` at or above the call's `cwd`. A pattern is the words a command
+starts with; the first is the program, by name or the end of its path, and `*` stands for any
+characters; `bun run`, `npm run`, `pnpm`, `yarn`, `npx`, `bunx`, `xcrun` and a shell before a
+script are also read without themselves. `agent-fleet run` without `--heavy` does not count as
+the queue. A call whose `AGENT_FLEET_HEAVY` names a live job passes, as do a command for another
+machine (`ssh <host> …`) and anything the hook cannot read. A heavy command inside a script the
+hook does not see runs unqueued, unless the script queues it itself.
+
 ```json
 { "hooks": { "PreToolUse": [ { "matcher": "Bash|exec",
   "hooks": [ { "type": "command",
@@ -2962,8 +2981,8 @@ seat released. Any actor may run the foreground mode — the job needs no agent 
 no `[heavy]` section the queue is off and `--heavy` runs at once. A binary from before
 `[heavy]` refuses a fleet.toml that has the section (`FleetConfig` refuses unknown fields):
 remove `[heavy]` from the machine's fleet.toml before rolling a host back.
-`[heavy] commands = [..]` lists the command lines a repository counts as heavy. It is read and
-nothing acts on it yet. A binary from before the key refuses the whole file, so no fleet.toml
+`[heavy] commands = [..]` in a repository's fleet.toml lists the commands it counts as heavy
+(`hook bash`, below). A binary from before the key refuses the whole file, so no fleet.toml
 takes it until the hub and every host run one that knows it.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
@@ -3105,12 +3124,15 @@ inside a new worktree before the agent starts (absent: the new tree's own
 committed on `origin/HEAD`, the trust rule of a repo's `[sweep] clean`; a copy that differs or is
 not committed there is logged and skipped, and a run that fails fails the spawn. So a repository
 brings its hook to a fleet.toml several repositories share, and a `ready` in fleet.toml replaces
-it), an optional `retire` script (same path rules; the
+it). `ready` and `retire` take a program of the checkout and arguments (`"./dev retire"`), split
+at spaces with no shell, the fleet's own arguments after them; a value that names a file as a
+whole is that file. An optional `retire` script (same path rules; the
 scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: the repository's own `.agent-fleet/retire.sh`,
 #1897, only as committed on `origin/HEAD`, unmodified, executable and inside the checkout; one
 that does not qualify or cannot start refuses the retire. A closed pane runs the key only. A repository inside the tree or a
-submodule with unpushed work refuses before any script; a script found by its place also gets
+submodule with unpushed work refuses before any script, and so does a tree an agent or a shell
+stands in; a script found by its place also gets
 no locked tree and no commit on no branch. With no script at all, `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
 processes still in the tree and unpushed submodule work, and forces only past changes
@@ -3328,6 +3350,10 @@ tmux's accepts only claude, codex, devin and agy, and Orca's detection of it is 
 that name herdr, tmux or cmux, and warns that in a fleet agents message each other with `tell`
 and start agents with `spawn`; it changes nothing about them. A checkout with its own
 `.agent-fleet/fleet.toml` uses that file instead, wholesale; otherwise the machine's applies.
+One that holds only `ready`, `retire`, `[sweep]` and `[heavy]` adds to the machine's file: its
+`ready`, `retire` and `[heavy]` stand over the machine's (a `retire` script keeps the machine's
+`[retire] transcripts`), its `[sweep]` is read as below, and `[merge]` and review routing stay the
+machine's. A machine with no file refuses it, as it has no profiles.
 Config errors name the file that was read.
 
 **Connected repositories.** The machine's `fleet.toml` has a `[repos]` table, `"owner/repo" =
@@ -3742,7 +3768,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    that runs the merge; `up_to_date = true` (default false) refuses a head that does not contain
    the base's tip, and is set only once every host runs a binary that knows it. Only GitHub's 404 means no file; then the
    `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
-   wholesale and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
+   wholesale (one that only adds to the machine's file counts as none here) and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
    is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
    `cargo clippy --all-targets -- -D warnings` and `cargo test` (which builds the binary too; `tests/two_hosts.rs` runs beside the other test binaries, #1790), printing the machine's load before the tests, how long each
@@ -3821,8 +3847,12 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    name passes in a newer push run, which may still be going; cancelled, skipped or still running
    proves nothing, so every failed job must pass, and a later job that fails is red from that run on.
    A failed run whose failed jobs are not known stands, as does any failure, until a whole newer
-   run is green. The jobs of running and cancelled runs are read only while a failed run is newer
-   than the last green one. The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
+   run is green. The jobs are read of every run since a workflow's last
+   green one that failed, was cancelled or is still going: GitHub can end a run `cancelled` with a
+   failed job in it. A finished run's jobs never change, so the tick keeps them in `ci-jobs.json`
+   beside its snapshot, by run and attempt, and only what it last asked for. Jobs not read, and a
+   list of 50 with no green run, are said: by the tick on stderr, by the merge in its output.
+   The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
@@ -3876,7 +3906,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
 ### Batches
 
 A batch merge (#2006) stacks several approved PRs of one repository in merge order and checks
-them together. `merge.batch` records it; nothing writes one yet. `State.batches` holds each by
+them together. `merge.batch` records it. `State.batches` holds each by
 the id of its `started`: the members with their state (`queued`, `merged`, `broke`, `left_out`),
 the phase, `round` (the newest check), `proven` (how many queued PRs from the front a green check
 covers), `red` (the shortest queued stack that was red twice) and `flakes`. A repository keeps
@@ -3898,12 +3928,52 @@ a step it does not list changes nothing.
 
 Every step but `stopped` is taken only from the writer of the `started`.
 
+`agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
+the repository's connected checkout.
+
+- **A READY verdict means the PR may merge now:** a batch takes every one it finds. Whoever
+  holds a PR back (the wire rule, a workflow) gives the verdict when it may go.
+- **Gathered:** open PRs of the repository with a kept `ready` that pass every rule of a single
+  merge that needs no gate, with green required checks, no draft, and not already blamed by a
+  batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
+  `up_to_date`.
+- **Order:** `Fixes-main` first, then the oldest READY. While the base is red only its fix, alone.
+  A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or
+  `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
+- **One PR** is the plain merge, with no batch.
+- **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`, built
+  files rebuilt). A PR that conflicts is left out. The gate gets the tip and
+  `AGENT_FLEET_MERGE_STACK="<pr>:<head> ..."`, and must print `passed tree <tree>` of that tip,
+  so a gate that does not know stacks merges nothing.
+- **Merging** goes through the single merge's rules again for each PR. Before `gh pr merge` the
+  base must have the tree of the stack under the PR and the merge must give the tree with it;
+  after it the base must have that tree. Else the batch stops: a merge that is not the batch's
+  voids the proof.
+- **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
+  parts merging at once. If the last red stack held more than that PR, the gate first runs on it
+  alone on the base as it is: the gate also compares with the base and asks things of single PRs
+  (the replay's line). Green alone, it is left out (`red only together with #n`) and nobody is
+  told; such a pair costs the red rounds. Red, that PR's implementer is told `CHANGES` with the end of the gate's
+  output (4 KiB). No verdict is written. A batch leaves a blamed PR out until its head moves;
+  a plain `merge` of it still runs, which is the way on when the gate failed for the host's
+  reasons (a host that fails every check gets each PR blamed in turn). A gate that did not fail a step (a timeout, a fetch, a
+  script that does not know stacks) stops the batch and blames nobody.
+- **The hub restarts** after each merge moved main. The runner waits up to 10 minutes for its
+  state, never taking the replica's; what it writes meanwhile is spooled.
+- **A dead runner:** it holds a lock on `agent-fleet-batch.lock` in the checkout's git common dir
+  while it lives. Its host ends an open batch of its own runners whose lock is free
+  (`stopped`), and so does the next batch of the repository. A batch leaves nothing else on disk:
+  the stack's commits are loose objects for `git gc`.
+
 ## Self-update
 
 A host runs the binary `cargo install --path <clone>` built from its own clone. The build embeds
 the clone's commit (`build.rs`, `git rev-parse HEAD`) and the clone's path (`CARGO_MANIFEST_DIR`);
 `host.health` reports the commit, `agent-fleet ps` shows it, `agent-fleet --version` prints it
-after the crate version, and `doctor` reports `build` when live hosts disagree, or agree on a
+after the version (#2003: `AGENT_FLEET_RELEASE`, which the update sets when it builds a release,
+else the highest release tag on the built commit, else `Cargo.toml`'s; the version is only shown,
+and a commit tagged after it was built keeps the old number until the next release, so the commit
+beside it is what counts), and `doctor` reports `build` when live hosts disagree, or agree on a
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
 A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is
@@ -3963,8 +4033,10 @@ build; one a killed update left goes once it is 45 min old. The build is told th
 variable is not built this way. A clone that is dirty, off `main` or holds commits `origin/main`
 does not have refuses as above: a person may be holding the host back. When the pulled head is the commit it already runs — or the request's
 `target` is — it answers `current` with that commit and does nothing else. Otherwise it compares the
-commit its binary reports with that head. When every changed path is outside `src/`, is not a
-root `Cargo.*` file and is not `rust-toolchain.toml` or `build.rs`, the update ends there: the clone has fast-forwarded, but the
+commit its binary reports with that head. What the binary is built from is `src/`, a root
+`Cargo.*` file, `rust-toolchain.toml`, `build.rs`, and what is compiled in from elsewhere:
+`agents/coordinator.md`, `docs/brief.example.md`, `docs/fleet.example.toml`, `docs/shipped/` and
+`programs/`. When no changed path is one of those, the update ends there: the clone has fast-forwarded, but the
 host does not build, replace its binary or restart, and its `skipped` answer names the commit it still
 runs and the `target` it pulled. Anything not proved to be outside those paths rebuilds. The comparison starts at the
 binary's own commit, not merely at the clone's `HEAD`, because a failed or skipped update can
@@ -4019,7 +4091,7 @@ its repositories also writes what the agent program keeps in `HOME` (folder trus
 
 **Automatic trigger.** Every 5 minutes a host fetches `origin/main` of its clone. When the commit
 its binary was built from is an ancestor of `origin/main`, not equal to it, and the difference
-touches `src/`, a root `Cargo.*` file, `rust-toolchain.toml` or `build.rs`, it writes `update.requested` with `host`
+touches what the binary is built from (above), it writes `update.requested` with `host`
 set to itself and `target` to that `origin/main` head, so no other host runs it; it runs like
 any other request. A target without such a
 change is not behind and does not start `behind_since`. It asks once per `origin/main` commit,

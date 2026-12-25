@@ -7,7 +7,8 @@
 # chain to the first program that is there. These are the machine's rules: every connected
 # repository uses them, unless the repository has its own `.agent-fleet/fleet.toml`, which then
 # replaces this file wholesale for that repository ([repos] below is only ever read from the
-# machine's file). A commented-out key shows its default or an example: uncomment it to use it.
+# machine's file). A repository file with only `ready`, `retire`, `[sweep]` and `[heavy]` adds to
+# this file instead. A commented-out key shows its default or an example: uncomment it to use it.
 
 # session = "work"               # herdr session agents run in; absent = the session the CLI runs in (HERDR_SESSION)
 # base = "origin/main"           # branch point for a new worktree
@@ -24,6 +25,8 @@
 brief = "brief.md"               # brief template next to this file; @@KEY@@ placeholders: NAME, KIND, PROGRAM,
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`
+# `ready` and `retire` take arguments too (`"./dev ready"`): split at spaces, no shell, the
+# fleet's own after them.
 # ready = "scripts/worktree-ready.sh"   # run inside a NEW worktree with its path as $1, before the agent starts
 #                                       # absent: the new tree's .agent-fleet/ready.sh, as committed on origin/HEAD
 # retire = "scripts/worktree-retire.sh" # run with a closed agent's worktree as $1, under the retire locks;
@@ -71,10 +74,19 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # dir — shared by every instance; absent, --heavy runs at once
 # max_load_per_core = 0.0        # a job beyond the first is admitted only while the 1-minute
 #                                # load per core is under this, the last admission is 60 s old
-#                                # and memory is not under the machine report's floor;
+#                                # and memory is not under the floor: the machine report's floor
+#                                # available, and swap under 90% full. The first job waits for the
+#                                # floor too, for 15 minutes at most;
 #                                # 0.0, the default, runs one job at a time
 #                                # (a --heavy run inside an admitted job runs at once)
 #                                # (an older binary refuses this table: remove it before a rollback)
+# commands = ["node scripts/fit.mjs", "test:e2e"]
+#                                # in a repository's own .agent-fleet/fleet.toml: its heavy commands,
+#                                # which `hook bash` refuses outside the queue on a machine with
+#                                # [heavy]. A pattern is the words a command starts with; the first
+#                                # is the program, by name or the end of its path; `*` stands for any
+#                                # characters. (A binary from before this key refuses the whole file:
+#                                # set it only once the hub and every host run one that knows it)
 
 # [phones]                       # the hub's port for paired phones (docs/GUIDE.md, A phone); only
 #                                # this machine file sets it, and without it there is none.

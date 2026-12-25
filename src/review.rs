@@ -1168,7 +1168,13 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_else(|| "origin/main".into());
     let show = |f: &str| git(&["show", &format!("{base}:.agent-fleet/{f}")]);
     // `cfg_dir`: where the brief is read when the base branch has no fleet.toml.
-    let (mut cfg, cfg_dir, mut note) = match show("fleet.toml") {
+    // One that only adds to the machine's file holds no profiles: the working tree's load reads
+    // both.
+    let at_base = show("fleet.toml");
+    let adds = at_base
+        .as_deref()
+        .is_some_and(crate::fleet_config::is_addition);
+    let (mut cfg, cfg_dir, mut note) = match at_base.filter(|_| !adds) {
         Some(src) => (
             FleetConfig::parse(&src).with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?,
             None,
@@ -1176,7 +1182,7 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         ),
         None => {
             let (cfg, cfg_dir) = load_in(dir, machine)?;
-            let note = dir.join(".agent-fleet/fleet.toml").exists().then(|| {
+            let note = (!adds && dir.join(".agent-fleet/fleet.toml").exists()).then(|| {
                 format!(
                     "{base}:.agent-fleet/fleet.toml unreadable in {}, using the working tree's",
                     dir.display()
@@ -4077,6 +4083,32 @@ mod tests {
     }
 
     #[test]
+    fn a_base_file_that_only_adds_to_the_machines_still_has_its_reviewers() {
+        let d = tempfile::tempdir().unwrap();
+        let co = d.path().join("co");
+        let machine = d.path().join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), TOML).unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "ready = \"./dev ready\"\n",
+        )
+        .unwrap();
+        sh(&co, &["add", "."]);
+        sh(&co, &["commit", "-q", "-m", "keys"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        sh(&co, &["fetch", "-q", "origin"]);
+        let (repo, note) = load(&co, Some(&machine)).unwrap();
+        assert_eq!(note, None);
+        assert!(!repo.cfg.profiles["devin"].review.is_empty());
+        assert_eq!(repo.cfg.ready.as_deref(), Some("./dev ready"));
+    }
+
+    #[test]
     fn a_base_branch_review_profile_the_working_tree_lacks_is_dropped_and_said() {
         let d = tempfile::tempdir().unwrap();
         let co = d.path().join("co");
@@ -4161,7 +4193,12 @@ mod tests {
         let (_d, tree, sha) = git_tree();
         let t = tree.to_string_lossy().into_owned();
         let (s, r) = running_review(&t, &sha, RELEASE_TOML);
-        let got = release::due(&s, "h", "s", &r);
+        // #902: an idle that only a file's words told releases no pane.
+        assert!(
+            release::due(&s, "h", "s", &r, &|_| true).is_empty(),
+            "unproven"
+        );
+        let got = release::due(&s, "h", "s", &r, &|_| false);
         let [d] = got.as_slice() else {
             panic!("{got:?}")
         };
@@ -4174,14 +4211,26 @@ mod tests {
         for sp in adopted.spawns.values_mut() {
             sp.adopted = sp.request.agent == "agent:h/s/dv-7";
         }
-        assert!(release::due(&adopted, "h", "s", &r).is_empty(), "adopted");
+        assert!(
+            release::due(&adopted, "h", "s", &r, &|_| false).is_empty(),
+            "adopted"
+        );
         // `keep` (the default) changes nothing; another host's tick owes nothing.
         let (keep, kr) = running_review(&t, &sha, TOML);
-        assert!(release::due(&keep, "h", "s", &kr).is_empty(), "keep");
-        assert!(release::due(&s, "other", "s", &r).is_empty(), "other host");
+        assert!(
+            release::due(&keep, "h", "s", &kr, &|_| false).is_empty(),
+            "keep"
+        );
+        assert!(
+            release::due(&s, "other", "s", &r, &|_| false).is_empty(),
+            "other host"
+        );
         // A reviewer in its own light tree is no reason to close the author's pane.
         let (light, lr) = running_review("/w/not-a-git-tree", &sha, RELEASE_TOML);
-        assert!(release::due(&light, "h", "s", &lr).is_empty(), "light");
+        assert!(
+            release::due(&light, "h", "s", &lr, &|_| false).is_empty(),
+            "light"
+        );
         // A claude author reviews itself: its profile names no `review`.
         let claude = RELEASE_TOML.replace(
             "[[rules]]\nprofile = \"devin\"",
@@ -4194,7 +4243,7 @@ mod tests {
             }
         }
         assert!(
-            release::due(&cs, "h", "s", &repos(&claude, None)).is_empty(),
+            release::due(&cs, "h", "s", &repos(&claude, None), &|_| false).is_empty(),
             "claude"
         );
         // Mid-turn (working or blocked): not at rest, not released.
@@ -4205,19 +4254,25 @@ mod tests {
         ] {
             let mut busy = s.clone();
             busy.agents.get_mut("agent:h/s/dv-7").unwrap().state = state;
-            assert!(release::due(&busy, "h", "s", &r).is_empty(), "{state:?}");
+            assert!(
+                release::due(&busy, "h", "s", &r, &|_| false).is_empty(),
+                "{state:?}"
+            );
         }
         let mut done = s.clone();
         done.agents.get_mut("agent:h/s/dv-7").unwrap().state = AgentState::Done;
         assert_eq!(
-            release::due(&done, "h", "s", &r).len(),
+            release::due(&done, "h", "s", &r, &|_| false).len(),
             1,
             "done is at rest"
         );
         // Already released (its pane gone, so it is not up): never closed twice.
         let mut down = s.clone();
         down.agents.remove("agent:h/s/dv-7");
-        assert!(release::due(&down, "h", "s", &r).is_empty(), "down");
+        assert!(
+            release::due(&down, "h", "s", &r, &|_| false).is_empty(),
+            "down"
+        );
     }
 
     #[tokio::test]

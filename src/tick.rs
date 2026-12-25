@@ -719,6 +719,7 @@ pub fn observe(
         checks: crate::prs::checks(pr),
         review: (!pr.review.is_empty()).then(|| pr.review.to_ascii_lowercase()),
         mergeable,
+        ci: None,
     }
 }
 
@@ -1109,6 +1110,7 @@ pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<crate::eve
         checks: None,
         review: None,
         mergeable: None,
+        ci: None,
     }))
 }
 
@@ -1132,21 +1134,36 @@ fn open_lifecycles<'a>(
         .collect()
 }
 
+/// The first pass comes this soon after a start, once the replica can be read: a host restarts
+/// at each update, and a first pass as late as `PR_END_EVERY` may never come.
+const PR_END_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How GitHub says the open lifecycles of the repositories this host serves ended: the same
+/// repositories the merges use, `[repos]` and `--repo`. Only GitHub's answer about a PR ends
+/// it; a look that fails says nothing.
+async fn pr_end_pass(
+    gh: &str,
+    cfg: &crate::host::Config,
+    state: &crate::state::State,
+) -> Result<Vec<crate::event::PrState>> {
+    let open = open_lifecycles(state, cfg.checkouts_now()?.keys());
+    Ok(ended_observations(gh, &open).await)
+}
+
 /// A host's watch for PRs merged or closed outside the queue: the coordinator tick's `pr.state`
 /// needs a scheduler the machine may not have. Two hosts may write the same end; the fold takes
 /// the first.
 pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
+    let mut wait = PR_END_FIRST;
     loop {
-        tokio::time::sleep(PR_END_EVERY).await;
-        let (Some(dir), Ok(view)) = (host.cfg.config_dir.as_deref(), host.view()) else {
-            continue;
-        };
-        let Ok(repos) = crate::fleet_config::registered(dir) else {
-            continue;
-        };
+        tokio::time::sleep(wait).await;
+        let Ok(view) = host.view() else { continue };
         let gh = crate::gh::bin();
-        let open = open_lifecycles(&view.state, repos.keys());
-        for o in ended_observations(&gh, &open).await {
+        let Ok(ended) = pr_end_pass(&gh, &host.cfg, &view.state).await else {
+            continue;
+        };
+        wait = PR_END_EVERY;
+        for o in ended {
             // An unwritten end is asked again on the next pass.
             host.publish(host.presence(crate::event::Known::PrState(o)))
                 .await;
@@ -1859,6 +1876,7 @@ mod tests {
                 homebrew: false,
                 ts: at(),
                 started: None,
+                programs: None,
             },
         );
         s
@@ -1983,6 +2001,70 @@ mod tests {
             open_lifecycles(&s, slugs.iter()),
             vec![("o/r".to_string(), 1)]
         );
+    }
+
+    /// #2074: a repository the host serves by `--repo` alone is polled, and each open lifecycle
+    /// ends as GitHub says, or not at all.
+    #[test]
+    fn the_end_watch_ends_what_github_ended_in_a_repository_known_only_by_flag() {
+        use crate::pr_lifecycle::PrLifecycle;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::host::Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr("/nonexistent"),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: [("o/r".to_string(), dir.path().to_path_buf())].into(),
+            // No fleet.toml here: `[repos]` names nothing.
+            config_dir: Some(dir.path().to_path_buf()),
+            locks: Vec::new(),
+            heavy_root: None,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        // #1 closed, #2 merged, #3 an issue, #4 open, #5 no answer.
+        let gh = dir.path().join("gh");
+        crate::write_script(
+            &gh,
+            r#"#!/bin/sh
+case $3 in
+  1) echo '{"state":"CLOSED","headRefOid":"a"}' ;;
+  2) echo '{"state":"MERGED","headRefOid":"b"}' ;;
+  3) echo 'GraphQL: Could not resolve to a PullRequest with the number of 3.' >&2; exit 1 ;;
+  4) echo '{"state":"OPEN","headRefOid":"d"}' ;;
+  *) echo 'error connecting to api.github.com' >&2; exit 1 ;;
+esac
+"#,
+        );
+        let mut s = crate::state::State::default();
+        for n in 1..=5 {
+            s.prs.insert(format!("o/r#{n}"), PrLifecycle::default());
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ended = rt
+            .block_on(pr_end_pass(gh.to_str().unwrap(), &cfg, &s))
+            .unwrap();
+        assert_eq!(ended.len(), 3, "{ended:?}");
+        for body in ended {
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let body = crate::event::Known::PrState(body);
+            s.apply(&crate::event::Envelope::new(by, "p", body).into_event());
+        }
+        for n in [1, 3] {
+            let key = format!("o/r#{n}");
+            assert!(s.pr_ended(&key) && !s.pr_merged(&key), "{key} closed");
+        }
+        assert!(s.pr_merged("o/r#2"));
+        for n in [4, 5] {
+            assert!(!s.pr_ended(&format!("o/r#{n}")), "#{n} stays open");
+        }
     }
 
     #[test]
@@ -2499,6 +2581,7 @@ esac
                     checks: None,
                     review: None,
                     mergeable: None,
+                    ci: None,
                 },
                 by: "host:h".into(),
                 at: Utc::now(),

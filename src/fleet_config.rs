@@ -121,9 +121,9 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub doctor: DoctorConfig,
-    /// `[heavy]`: the machine's heavy-job queue ceiling (`fleet_config::heavy_config`). Read only from
-    /// the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
-    /// the machine file stays a valid `FleetConfig`.
+    /// `[heavy]`: in the machine's fleet.toml, the heavy-job queue (`fleet_config::heavy_config`);
+    /// in a checkout's, the repository's heavy `commands` (`fleet_config::repo_heavy_commands`).
+    /// Both read the file themselves, so nothing reads this field.
     #[serde(default)]
     #[allow(dead_code)]
     // lint-allow(wire): an old key; only the path of its type changed.
@@ -864,6 +864,66 @@ pub fn no_checkout(repo: &str) -> anyhow::Error {
     )
 }
 
+/// The top keys a repository's fleet.toml may hold and still add to the machine's file (#2027).
+const ADDED: [&str; 4] = ["ready", "retire", "sweep", "heavy"];
+
+/// Whether `src` is a repository's fleet.toml that adds to the machine's and does not replace
+/// it: it holds `ADDED` keys only. Its `[sweep]` is read from the file itself (`sweep`).
+pub(crate) fn is_addition(src: &str) -> bool {
+    src.parse::<toml::Table>()
+        .is_ok_and(|t| !t.is_empty() && t.keys().all(|k| ADDED.contains(&k.as_str())))
+}
+
+/// What an addition puts over the machine's `cfg`.
+fn add(cfg: &mut FleetConfig, src: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Added {
+        ready: Option<String>,
+        retire: Option<Retire>,
+        heavy: Option<HeavyConfig>,
+    }
+    let added: Added = toml::from_str(src).context("fleet.toml")?;
+    for (key, value) in [
+        ("ready", added.ready.as_deref()),
+        ("retire", added.retire.as_ref().and_then(Retire::script)),
+    ] {
+        if let Some(v) = value {
+            check_command(v).with_context(|| format!("fleet.toml: {key} {v:?}"))?;
+        }
+    }
+    cfg.ready = added.ready.or(cfg.ready.take());
+    cfg.retire = match (cfg.retire.take(), added.retire) {
+        // `retire = "…"` over the machine's `[retire]` keeps its transcripts switch.
+        (Some(Retire::Table(mut t)), Some(Retire::Script(s))) => {
+            t.script = Some(s);
+            Some(Retire::Table(t))
+        }
+        (machine, added) => added.or(machine),
+    };
+    cfg.heavy = added.heavy.or(cfg.heavy.take());
+    Ok(())
+}
+
+/// A `ready` or `retire` value: a program of the checkout, then arguments, split at spaces, with
+/// no shell. The program is a `check_ready` path, `./` before it allowed.
+fn check_command(value: &str) -> Result<()> {
+    let program = value.split_whitespace().next().unwrap_or_default();
+    check_ready(program.strip_prefix("./").unwrap_or(program))
+}
+
+/// The program of a `ready` or `retire` value in `checkout`, and the arguments that go before the
+/// fleet's own. A value that names a file as a whole is that file, spaces and all.
+pub(crate) fn command_in<'a>(checkout: &Path, value: &'a str) -> (PathBuf, Vec<&'a str>) {
+    let whole = checkout.join(value);
+    if whole.is_file() {
+        return (whole, Vec::new());
+    }
+    let mut words = value.split_whitespace();
+    let program = words.next().unwrap_or_default();
+    let program = program.strip_prefix("./").unwrap_or(program);
+    (checkout.join(program), words.collect())
+}
+
 /// A `ready` path is relative and made only of normal components — no `..`, no root.
 pub(crate) fn check_ready(r: &str) -> Result<()> {
     let p = Path::new(r);
@@ -908,11 +968,11 @@ impl FleetConfig {
             bail!("fleet.toml: no [profiles] section");
         }
         if let Some(r) = &self.ready {
-            check_ready(r)
+            check_command(r)
                 .with_context(|| format!("fleet.toml: ready {r:?}{}", line_of(src, "ready")))?;
         }
         if let Some(r) = self.retire_script() {
-            check_ready(r)
+            check_command(r)
                 .with_context(|| format!("fleet.toml: retire {r:?}{}", line_of(src, "retire")))?;
         }
         if !self.max_load_per_core.is_finite() || self.max_load_per_core <= 0.0 {
@@ -1174,7 +1234,8 @@ pub fn load(dir: &Path, instance: &str) -> Result<(FleetConfig, PathBuf)> {
 }
 
 /// `load` with the machine's config dir given: the checkout's own fleet.toml replaces the
-/// machine's wholesale whenever it exists. Errors name the file that was read.
+/// machine's wholesale whenever it exists, unless it only adds to it (`is_addition`). Errors name
+/// the file that was read.
 pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathBuf)> {
     let mut dir = dir.join(".agent-fleet");
     if !dir.join("fleet.toml").exists()
@@ -1184,6 +1245,16 @@ pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathB
     }
     let file = dir.join("fleet.toml");
     let src = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+    if let Some(m) = machine.filter(|m| *m != dir && m.join("fleet.toml").exists())
+        && is_addition(&src)
+    {
+        let base = m.join("fleet.toml");
+        let read =
+            std::fs::read_to_string(&base).with_context(|| format!("read {}", base.display()))?;
+        let mut cfg = FleetConfig::parse(&read).with_context(|| base.display().to_string())?;
+        add(&mut cfg, &src).with_context(|| file.display().to_string())?;
+        return Ok((cfg, m.to_path_buf()));
+    }
     let cfg = FleetConfig::parse(&src).with_context(|| file.display().to_string())?;
     Ok((cfg, dir))
 }
@@ -1769,6 +1840,61 @@ digest_sec = 0
             let e = format!("{:#}", with(kind, &format!("mcp = [{names}]")).unwrap_err());
             assert!(e.contains("mcp") && e.contains("\"p\""), "{e}");
         }
+    }
+
+    #[test]
+    fn ready_and_retire_take_arguments() {
+        let src = CFG.replacen(
+            "brief = \"b.md\"",
+            "brief = \"b.md\"\nready = \"dev ready\"\nretire = \"./dev retire --quick\"",
+            1,
+        );
+        let c = cfg(&src).unwrap();
+        let co = tempfile::tempdir().unwrap();
+        let at = |v| command_in(co.path(), v);
+        assert_eq!(
+            at(c.ready.as_deref().unwrap()),
+            (co.path().join("dev"), vec!["ready"])
+        );
+        let got = at(c.retire_script().unwrap());
+        assert_eq!(got, (co.path().join("dev"), vec!["retire", "--quick"]));
+        // The old shape: one file, though its name has a space.
+        std::fs::write(co.path().join("a script"), "").unwrap();
+        assert_eq!(at("a script"), (co.path().join("a script"), vec![]));
+    }
+
+    #[test]
+    fn a_repository_file_of_keys_only_adds_to_the_machines() {
+        let machine = tempfile::tempdir().unwrap();
+        let co = tempfile::tempdir().unwrap();
+        let base = "[retire]\ntranscripts = \"delete\"\n";
+        let whole = CFG.replacen("brief = \"b.md\"", "brief = \"b.md\"\nready = \"r.sh\"", 1);
+        std::fs::write(
+            machine.path().join("fleet.toml"),
+            format!("{whole}\n{base}"),
+        )
+        .unwrap();
+        std::fs::create_dir(co.path().join(".agent-fleet")).unwrap();
+        let own = co.path().join(".agent-fleet/fleet.toml");
+        let load = |src: &str| {
+            std::fs::write(&own, src).unwrap();
+            load_in(co.path(), Some(machine.path()))
+        };
+        let (c, dir) =
+            load("retire = \"./dev retire\"\n[sweep]\nclean = [\"./dev\", \"clean\"]\n").unwrap();
+        assert_eq!(dir, machine.path());
+        assert_eq!(c.ready.as_deref(), Some("r.sh"));
+        assert_eq!(c.retire_script(), Some("./dev retire"));
+        assert!(c.transcripts_delete());
+        assert!(!c.profiles.is_empty());
+        let e = load("retire = \"../x\"\n").unwrap_err();
+        assert!(
+            format!("{e:#}").contains(".agent-fleet/fleet.toml"),
+            "{e:#}"
+        );
+        // Any other key makes it a whole file, refused for what one lacks.
+        let e = load("base = \"origin/main\"\n[sweep]\nclean = [\"c\"]\n").unwrap_err();
+        assert!(format!("{e:#}").contains("missing field `brief`"), "{e:#}");
     }
 
     #[test]

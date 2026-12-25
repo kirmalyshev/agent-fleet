@@ -9,7 +9,7 @@
 import { stoneTheme } from '@astryxdesign/theme-stone/built';
 const themeIcons = stoneTheme["icons"];
 /**
- * fleet theme — built by `npx astryx theme build`
+ * fleet theme — built by `bunx astryx theme build`
  * Import the CSS file alongside this module:
  *
  *   import { fleetTheme } from './fleet';

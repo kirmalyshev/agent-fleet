@@ -461,7 +461,7 @@
                   "type": "null"
                 }
               ],
-              "description": "installed one, when that cannot be told, and from older writers; no writer sets it yet\n(wire rule, step 1).",
+              "description": "installed one, when that cannot be told, and from older writers. The host's scan sets it.",
               "title": "1968: the program runs an older version than the one installed. Absent when it runs the"
             },
             "context_session": {
@@ -1040,6 +1040,29 @@
           ],
           "type": "object"
         },
+        "CiTimes": {
+          "additionalProperties": false,
+          "description": "How long one head's checks took, in seconds: from the first check's start to the end of the\nlast required one, and each job's own run.",
+          "properties": {
+            "jobs": {
+              "additionalProperties": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "secs"
+          ],
+          "type": "object"
+        },
         "DeclaredLead": {
           "additionalProperties": false,
           "description": "One standing lead: the repository it leads, its agent id on the declaring host, the profile\nit starts with and the brief file it is given there.",
@@ -1303,6 +1326,43 @@
           ],
           "type": "string"
         },
+        "GiveupRequested": {
+          "additionalProperties": false,
+          "description": "A give-up of a tree nobody owns (#1830), asked of the host the tree is on. That host checks\nthe event's actor against its own record, as for `retire --worktree --give-up` run there.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "description": "The tree, as that host spells it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "path"
+          ],
+          "type": "object"
+        },
+        "GiveupResult": {
+          "additionalProperties": false,
+          "description": "The `giveup.requested` named by `re`, answered by the host it names.",
+          "properties": {
+            "ok": {
+              "description": "Whether the tree is gone.",
+              "type": "boolean"
+            },
+            "text": {
+              "description": "What `retire` prints on that host.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "text"
+          ],
+          "type": "object"
+        },
         "Handoff": {
           "additionalProperties": false,
           "properties": {
@@ -1512,6 +1572,16 @@
               ],
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
+            "programs": {
+              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host; no writer sends it yet (wire phase 1).",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "The host follows `agent-fleet rename` (#711): it renames the herdr pane and its own\nrecord of it. Absent from an older host, whose agents the hub does not rename.",
               "type": [
@@ -1567,6 +1637,23 @@
             "disk_free",
             "disk_total",
             "agents"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -2246,6 +2333,18 @@
                   "type": "null"
                 }
               ]
+            },
+            "ci": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiTimes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "writers; no writer sets it yet (wire rule, step 1).",
+              "title": "2012: how long `head`'s checks took, once all are green. Absent otherwise and from older"
             },
             "head": {
               "description": "The head commit.",
@@ -5137,6 +5236,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/GiveupRequested"
+            },
+            "type": {
+              "const": "giveup.requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GiveupResult"
+            },
+            "type": {
+              "const": "giveup.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/TreesRequested"
             },
             "type": {
@@ -5838,6 +5969,15 @@
     },
     "state": {
       "$defs": {
+        "ActorKind": {
+          "enum": [
+            "agent",
+            "human",
+            "host",
+            "hub"
+          ],
+          "type": "string"
+        },
         "Agent": {
           "properties": {
             "bg_job": {
@@ -6518,6 +6658,92 @@
             }
           ]
         },
+        "CiHistory": {
+          "description": "One repository's: `base` then `recent`, oldest first, one entry per head.",
+          "properties": {
+            "base": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CiRun"
+              },
+              "type": "array"
+            },
+            "recent": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CiRun"
+              },
+              "type": "array"
+            },
+            "slow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiSlow"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "CiRun": {
+          "description": "One head's checks.",
+          "properties": {
+            "head": {
+              "type": "string"
+            },
+            "times": {
+              "$ref": "#/$defs/CiTimes"
+            }
+          },
+          "required": [
+            "head",
+            "times"
+          ],
+          "type": "object"
+        },
+        "CiSlow": {
+          "description": "When the checks were first seen to be slow, and the first slow head among the ten.",
+          "properties": {
+            "head": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "since",
+            "head"
+          ],
+          "type": "object"
+        },
+        "CiTimes": {
+          "additionalProperties": false,
+          "description": "How long one head's checks took, in seconds: from the first check's start to the end of the\nlast required one, and each job's own run.",
+          "properties": {
+            "jobs": {
+              "additionalProperties": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "secs"
+          ],
+          "type": "object"
+        },
         "Compactions": {
           "description": "An agent's automatic context compactions (#457).",
           "properties": {
@@ -7030,6 +7256,46 @@
           ],
           "type": "string"
         },
+        "GivenPhase": {
+          "description": "Where a task from the board stands, but for what its agents' tasks say (#1902).\n\n| from \\ move | link an agent | answer |\n|---|---|---|\n| `Open` | `Open` | `Answered` |\n| `Answered` | refused | refused |",
+          "oneOf": [
+            {
+              "description": "What came of it is what its agents' tasks say.",
+              "properties": {
+                "kind": {
+                  "const": "open",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The coordinator found nothing to do, and said so.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "answered",
+                  "type": "string"
+                },
+                "words": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "words",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "GivenWork": {
           "description": "One task given on the board.",
           "properties": {
@@ -7047,6 +7313,9 @@
                 "string",
                 "null"
               ]
+            },
+            "phase": {
+              "$ref": "#/$defs/GivenPhase"
             },
             "press": {
               "description": "The `ref` of the `TASK` itself: a `GO` may name the work by it.",
@@ -7066,6 +7335,78 @@
           "required": [
             "text",
             "since"
+          ],
+          "type": "object"
+        },
+        "Giveup": {
+          "description": "A give-up asked of a host, keyed in `State.giveups` by its `giveup.requested` event id.",
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "by_kind": {
+              "$ref": "#/$defs/ActorKind"
+            },
+            "request": {
+              "$ref": "#/$defs/GiveupRequested"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GiveupResult"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "by",
+            "by_kind",
+            "since"
+          ],
+          "type": "object"
+        },
+        "GiveupRequested": {
+          "additionalProperties": false,
+          "description": "A give-up of a tree nobody owns (#1830), asked of the host the tree is on. That host checks\nthe event's actor against its own record, as for `retire --worktree --give-up` run there.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "description": "The tree, as that host spells it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "path"
+          ],
+          "type": "object"
+        },
+        "GiveupResult": {
+          "additionalProperties": false,
+          "description": "The `giveup.requested` named by `re`, answered by the host it names.",
+          "properties": {
+            "ok": {
+              "description": "Whether the tree is gone.",
+              "type": "boolean"
+            },
+            "text": {
+              "description": "What `retire` prints on that host.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "text"
           ],
           "type": "object"
         },
@@ -7375,6 +7716,16 @@
                 "null"
               ]
             },
+            "programs": {
+              "description": "The agent programs it knows, as its last `host.health` said; absent from a host that does\nnot say.",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
               "type": "boolean"
@@ -7427,6 +7778,23 @@
             "disk_total",
             "agents",
             "ts"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -9501,6 +9869,18 @@
                   "type": "null"
                 }
               ]
+            },
+            "ci": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiTimes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "writers; no writer sets it yet (wire rule, step 1).",
+              "title": "2012: how long `head`'s checks took, once all are green. Absent otherwise and from older"
             },
             "head": {
               "description": "The head commit.",
@@ -13113,6 +13493,14 @@
           "type": "array",
           "uniqueItems": true
         },
+        "ci": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CiHistory"
+          },
+          "description": "slow (`ci`).",
+          "title": "2012: how long each repository's checks took, keyed `owner/repo`, and whether they are",
+          "type": "object"
+        },
         "compactions": {
           "additionalProperties": {
             "$ref": "#/$defs/Compactions"
@@ -13253,6 +13641,13 @@
             "$ref": "#/$defs/GivenWork"
           },
           "description": "What came of each task given on the board (#1535), keyed by the `TASK`'s event id; at\nmost `MAX_GIVEN_WORK`.",
+          "type": "object"
+        },
+        "giveups": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Giveup"
+          },
+          "description": "`giveup.requested` and its answer, keyed by the request's event id.",
           "type": "object"
         },
         "gone": {

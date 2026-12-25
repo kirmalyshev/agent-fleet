@@ -1,5 +1,7 @@
 //! The event envelope and the v1 core types. Strict on write, tolerant on read.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -321,6 +323,10 @@ pub enum Known {
     RestartRequested(RestartRequested),
     #[serde(rename = "restart.result")]
     RestartResult(RestartResult),
+    #[serde(rename = "giveup.requested")]
+    GiveupRequested(GiveupRequested),
+    #[serde(rename = "giveup.result")]
+    GiveupResult(GiveupResult),
     #[serde(rename = "trees.requested")]
     TreesRequested(TreesRequested),
     #[serde(rename = "trees.result")]
@@ -702,6 +708,20 @@ pub struct PrState {
     pub review: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeable: Option<bool>,
+    /// #2012: how long `head`'s checks took, once all are green. Absent otherwise and from older
+    /// writers; no writer sets it yet (wire rule, step 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<CiTimes>,
+}
+
+/// How long one head's checks took, in seconds: from the first check's start to the end of the
+/// last required one, and each job's own run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CiTimes {
+    pub secs: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub jobs: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -918,6 +938,18 @@ pub struct HostHealth {
     /// board offers none (#1902). None: this report did not look, and the last answer stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with_cleanup: Option<Vec<String>>,
+    /// The agent programs the host knows, and where each comes from (#2007). Absent from an
+    /// older host; no writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs: Option<Vec<HostProgram>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostProgram {
+    pub kind: String,
+    /// `built-in`, `shipped` or `local`.
+    pub source: String,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;
@@ -1038,8 +1070,7 @@ pub struct AgentUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_session: Option<String>,
     /// #1968: the program runs an older version than the one installed. Absent when it runs the
-    /// installed one, when that cannot be told, and from older writers; no writer sets it yet
-    /// (wire rule, step 1).
+    /// installed one, when that cannot be told, and from older writers. The host's scan sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<Behind>,
 }
@@ -2142,6 +2173,26 @@ pub struct RetireResult {
     pub text: String,
 }
 
+/// A give-up of a tree nobody owns (#1830), asked of the host the tree is on. That host checks
+/// the event's actor against its own record, as for `retire --worktree --give-up` run there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GiveupRequested {
+    pub host: String,
+    /// The tree, as that host spells it.
+    pub path: String,
+}
+
+/// The `giveup.requested` named by `re`, answered by the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GiveupResult {
+    /// Whether the tree is gone.
+    pub ok: bool,
+    /// What `retire` prints on that host.
+    pub text: String,
+}
+
 /// `agent-fleet restart` asks the agent's host to end its program and resume the same session
 /// in the same pane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2745,6 +2796,8 @@ impl Known {
             Self::RetireResult(_) => "retire.result",
             Self::RestartRequested(_) => "restart.requested",
             Self::RestartResult(_) => "restart.result",
+            Self::GiveupRequested(_) => "giveup.requested",
+            Self::GiveupResult(_) => "giveup.result",
             Self::TreesRequested(_) => "trees.requested",
             Self::TreesResult(_) => "trees.result",
             Self::MergeRequested(_) => "merge.requested",
@@ -2835,13 +2888,14 @@ impl Known {
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_)
             | Self::SweepResult(_)
+            | Self::GiveupResult(_)
             | Self::SweepKept(_)
             | Self::DiskFreed(_)
             | Self::TokensUsed(_)
             | Self::JobStarted(_)
             | Self::JobEnded(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
-            Self::RestartRequested(_) => &[Agent, Host],
+            Self::RestartRequested(_) | Self::GiveupRequested(_) => &[Agent, Host],
             Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
@@ -2901,6 +2955,7 @@ impl Known {
                 | Self::SpawnUnqueued(_)
                 | Self::SpawnRetry(_)
                 | Self::RetireResult(_)
+                | Self::GiveupResult(_)
                 | Self::TreesResult(_)
                 | Self::MergeWaiting(_)
                 | Self::MergeStarted(_)
@@ -3082,7 +3137,8 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         )));
     }
     let recipients: Vec<&String> = match &e.body {
-        Known::MsgSent(m) if m.to == COORDINATOR => vec![],
+        // The board is told only the answer to a task; `State::refuses_board_answer` says which.
+        Known::MsgSent(m) if m.to == COORDINATOR || m.to == BOARD_ACTOR => vec![],
         Known::MsgSent(m) => vec![&m.to],
         Known::Handoff(h) => vec![&h.to],
         Known::TaskAssigned(a) => vec![&a.agent],

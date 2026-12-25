@@ -202,6 +202,7 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
         let top = PathBuf::from(top);
         Some((crate::fleet_config::slug_of(&top)?, top))
     });
+    let stands = here.clone();
     let repos = crate::repo_scripts::to_check(registered, here, one.as_deref());
     if let Some(one) = one.as_deref().filter(|_| repos.is_empty()) {
         // Asked only now: a hub that does not answer says nothing of who serves it.
@@ -223,6 +224,11 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
         let scripts = crate::repo_scripts::check_all(&co, Some(&dir)).await;
         print!("{}", crate::repo_scripts::report(&scripts));
         print!("{}", crate::repo_scripts::long_scripts(&co));
+        print!("{}", crate::repo_scripts::new_scripts(&co));
+        // A pull request's scripts are in the worktree one stands in, not the connected checkout.
+        if let Some((_, top)) = stands.as_ref().filter(|(r, top)| *r == repo && *top != co) {
+            print!("{}", crate::repo_scripts::new_scripts(top));
+        }
     }
     Ok(())
 }
@@ -629,20 +635,28 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         let spooled = tick::spooled_tells(&ctx.paths.spool());
         rings = tick::checks_rings(&state, results, &spooled);
         // #1433: a red default branch, asked for all repositories at once.
+        let jobs_file = dir.join("ci-jobs.json");
+        let jobs = red_main::Cache::load(&jobs_file);
         let reds = futures_util::future::join_all(results.iter().map(|(slug, _)| {
-            let (gh, dir) = (&gh, &dir);
+            let (gh, dir, jobs) = (&gh, &dir, &jobs);
             async move {
                 let read = async {
                     let machine = merge::machine_config(Some(dir), slug)?;
-                    red_main::read_gated(gh, slug, &machine).await
+                    red_main::read_gated(gh, slug, &machine, jobs).await
                 };
                 (slug, read.await)
             }
         }))
         .await;
+        if let Err(e) = jobs.save(&jobs_file) {
+            eprintln!("agent-fleet: tick: CI jobs not kept: {e:#}");
+        }
         for (slug, read) in reds {
             match read {
                 Ok(Some((branch, ci))) => {
+                    for note in &ci.unread {
+                        eprintln!("agent-fleet: tick: CI of {slug} {branch}: {note}");
+                    }
                     rings.extend(red_main::rings(&state, slug, &branch, &ci.red, &spooled));
                     let dropped = &ci.dropped;
                     rings.extend(red_main::dropped_rings(

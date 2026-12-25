@@ -16,7 +16,7 @@ pub(crate) struct ProgramScreen {
     /// The cause of a startup screen that holds the agent before its brief, off the screen's
     /// lines in lower case; it names who must act. Answering one is a security decision for the
     /// operator: the fleet never types into it. `None`: no such screen of it is known.
-    pub blocking: Option<BlockingScreen>,
+    pub blocking: Option<Blocking>,
     pub state: StateReader,
     /// Whether the composer shows: the only place a brief can land.
     pub input_box: fn(&str) -> bool,
@@ -28,7 +28,75 @@ pub(crate) struct ProgramScreen {
     pub lines: &'static Lines,
 }
 
-pub(crate) type BlockingScreen = fn(&[String]) -> Option<&'static str>;
+/// How a program's blocking screens are told: by code, or by the lines a file names.
+#[derive(Clone, Copy)]
+pub(crate) enum Blocking {
+    Code(fn(&[String]) -> Option<&'static str>),
+    Lines(&'static [BlockingLines]),
+}
+
+/// One blocking screen of a file: every one of `lines` shows on a line.
+pub(crate) struct BlockingLines {
+    pub cause: &'static str,
+    pub lines: &'static [&'static str],
+}
+
+/// Phrase sets: one shows when a line holds every phrase of one of them. Lower case.
+pub(crate) type Phrases = &'static [&'static [&'static str]];
+
+/// The words of a file for what its program's screen says.
+pub(crate) struct StatePhrases {
+    /// It waits on a person, or on a limit: `Blocked`.
+    pub asking: Phrases,
+    pub limited: Phrases,
+    pub working: Phrases,
+    pub idle: Phrases,
+}
+
+/// The lines of a screen that a file's words are looked for in.
+const FILE_LINES: usize = 15;
+
+/// The last lines of `lines` that say anything, lower case already.
+fn file_lines(lines: &[String]) -> Vec<&str> {
+    let said = lines.iter().rev().filter(|l| !l.trim().is_empty());
+    said.take(FILE_LINES).map(String::as_str).collect()
+}
+
+impl Blocking {
+    fn of(self, lines: &[String]) -> Option<&'static str> {
+        match self {
+            Blocking::Code(told) => told(lines),
+            Blocking::Lines(screens) => {
+                let tail = file_lines(lines);
+                let shows = |b: &&BlockingLines| {
+                    b.lines
+                        .iter()
+                        .all(|words| tail.iter().any(|l| l.contains(words)))
+                };
+                screens.iter().find(shows).map(|b| b.cause)
+            }
+        }
+    }
+}
+
+impl StatePhrases {
+    /// What `screen` says; a blocked one outranks a working one, and that an idle one.
+    fn read(&self, screen: &str) -> Option<AgentState> {
+        let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
+        let tail = file_lines(&lines);
+        let shows = |sets: Phrases| {
+            sets.iter()
+                .any(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
+        };
+        if shows(self.asking) || shows(self.limited) {
+            Some(AgentState::Blocked)
+        } else if shows(self.working) {
+            Some(AgentState::Working)
+        } else {
+            shows(self.idle).then_some(AgentState::Idle)
+        }
+    }
+}
 
 /// Whether the screen tells the program's state, and when that counts.
 #[derive(Clone, Copy)]
@@ -43,6 +111,9 @@ pub(crate) enum StateReader {
     /// As `Notice`, and it answers only while its notice shows: it tells no other state, so a
     /// multiplexer with none of its own cannot run this program.
     LimitOnly(ScreenReader),
+    /// As `Plain`, by the words of a file. Such a word rings an agent and is shown; it is no
+    /// proof for closing or restarting one (`word_of_a_file`).
+    Words(&'static StatePhrases),
 }
 
 /// What a program's screen says when herdr's status does not follow its notices: the state,
@@ -137,14 +208,14 @@ impl Lines {
 pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'static str> {
     let blocking = Program::of(kind?)?.screen.blocking?;
     let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
-    blocking(&lines)
+    blocking.of(&lines)
 }
 
 /// The classifier for `kind` that outranks herdr's status, if it has one.
 pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
     match Program::of(kind)?.screen.state {
         StateReader::Notice(read) | StateReader::LimitOnly(read) => Some(read),
-        StateReader::Plain(_) | StateReader::Unread => None,
+        StateReader::Plain(_) | StateReader::Words(_) | StateReader::Unread => None,
     }
 }
 
@@ -153,10 +224,17 @@ pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
     match Program::of(kind)?.screen.state {
         StateReader::Unread => None,
         StateReader::Plain(read) => read(screen),
+        StateReader::Words(words) => words.read(screen),
         StateReader::Notice(read) | StateReader::LimitOnly(read) => {
             read(screen, Utc::now(), *chrono::Local::now().offset()).map(|s| s.state)
         }
     }
+}
+
+/// Whether all the fleet has of a `kind` program's screen is the words of a file.
+pub(crate) fn word_of_a_file(kind: Option<&str>) -> bool {
+    kind.and_then(Program::of)
+        .is_some_and(|p| matches!(p.screen.state, StateReader::Words(_)))
 }
 
 /// The programs whose state the screen tells.

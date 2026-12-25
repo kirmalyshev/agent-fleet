@@ -34,8 +34,47 @@ const PASSED_OVER: [&str; 11] = [
     "msg.delivered",
     "msg.read",
 ];
+/// The kind of the tell that answers a board task with words, and starts nothing (#1902).
+pub const ANSWERS: &str = "DONE";
+/// How long such an answer may be, in characters.
+pub const MAX_ANSWER: usize = 300;
 /// How many board tasks are followed at most.
 pub const MAX_GIVEN_WORK: usize = 64;
+
+/// Where a task from the board stands, but for what its agents' tasks say (#1902).
+///
+/// | from \ move | link an agent | answer |
+/// |---|---|---|
+/// | `Open` | `Open` | `Answered` |
+/// | `Answered` | refused | refused |
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum GivenPhase {
+    /// What came of it is what its agents' tasks say.
+    #[default]
+    Open,
+    /// The coordinator found nothing to do, and said so.
+    Answered { words: String, at: DateTime<Utc> },
+}
+
+enum Move {
+    Link,
+    Answer { words: String, at: DateTime<Utc> },
+}
+
+impl GivenPhase {
+    fn is_open(&self) -> bool {
+        *self == Self::Open
+    }
+
+    fn next(&self, m: Move) -> Option<Self> {
+        match (self, m) {
+            (Self::Open, Move::Link) => Some(Self::Open),
+            (Self::Open, Move::Answer { words, at }) => Some(Self::Answered { words, at }),
+            (Self::Answered { .. }, _) => None,
+        }
+    }
+}
 
 /// One task given on the board.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -50,6 +89,8 @@ pub struct GivenWork {
     /// Since when the work reads `Done` (#1971); none again once it goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "GivenPhase::is_open")]
+    pub phase: GivenPhase,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -74,6 +115,7 @@ pub enum Outcome {
     Working,
     Done,
     Failed,
+    Answered,
 }
 
 impl State {
@@ -89,16 +131,30 @@ impl State {
                         agents: BTreeMap::new(),
                         press: Some(m.reference.clone()).filter(|r| r.starts_with("press:")),
                         finished_at: None,
+                        phase: GivenPhase::Open,
                     },
                 );
             }
+            Known::MsgSent(m) if m.to == BOARD_ACTOR => {
+                if self.refuses_board_answer(e).is_some() {
+                    return;
+                }
+                let answer = Move::Answer {
+                    words: m.text.trim().to_string(),
+                    at: e.ts,
+                };
+                let Some(id) = self.given_named(&m.reference).map(|(id, _)| id.clone()) else {
+                    return;
+                };
+                if let Some(work) = self.given_work.get_mut(&id)
+                    && let Some(next) = work.phase.next(answer)
+                {
+                    work.phase = next;
+                }
+            }
             Known::MsgSent(m) if m.kind == PASSES && m.to.starts_with("agent:") => {
                 let from = e.actor.id.as_str();
-                let named = |w: &GivenWork| w.press.as_ref() == Some(&m.reference);
-                let found = self.given_work.get_key_value(&m.reference);
-                let Some((id, work)) =
-                    found.or_else(|| self.given_work.iter().find(|(_, w)| named(w)))
-                else {
+                let Some((id, work)) = self.given_named(&m.reference) else {
                     return;
                 };
                 let may_pass = self.is_root(from) || work.agents.contains_key(from);
@@ -159,6 +215,57 @@ impl State {
         }
     }
 
+    /// The board task `reference` names, by its `TASK`'s event id or `press:` ref.
+    fn given_named(&self, reference: &str) -> Option<(&String, &GivenWork)> {
+        let named = |w: &GivenWork| w.press.as_deref() == Some(reference);
+        let found = self.given_work.get_key_value(reference);
+        found.or_else(|| self.given_work.iter().find(|(_, w)| named(w)))
+    }
+
+    /// Why `e`, a tell to the board, does not answer a task there. None for every other event.
+    /// The hub refuses it with this; the fold passes it over.
+    pub fn refuses_board_answer(&self, e: &Event) -> Option<String> {
+        let crate::event::Body::Known(Known::MsgSent(m)) = &e.body else {
+            return None;
+        };
+        if m.to != BOARD_ACTOR {
+            return None;
+        }
+        if m.kind != ANSWERS {
+            return Some(format!(
+                "the board takes only a {ANSWERS}, not a {}",
+                m.kind
+            ));
+        }
+        let from = e.actor.id.as_str();
+        if e.actor.kind != crate::event::ActorKind::Agent || !self.is_root(from) {
+            return Some(format!(
+                "only the root coordinator answers the board, not {from}"
+            ));
+        }
+        let length = m.text.trim().chars().count();
+        if length == 0 || length > MAX_ANSWER {
+            return Some(format!(
+                "an answer is 1 to {MAX_ANSWER} characters, not {length}"
+            ));
+        }
+        let task = &m.reference;
+        let Some((id, work)) = self.given_named(task) else {
+            return Some(format!("no board task {task}"));
+        };
+        if let Some(agent) = work.agents.keys().next() {
+            return Some(format!(
+                "{agent} has taken {task} on; its work says how it ends"
+            ));
+        }
+        let is_dead = self
+            .mail
+            .get(id)
+            .is_some_and(|m| matches!(m.state(), crate::tell::MailState::DeadLettered { .. }));
+        let is_over = work.phase.next(Move::Link).is_none() || work.finished_at.is_some();
+        (is_over || is_dead).then(|| format!("{task} has ended already"))
+    }
+
     /// Keeps each work's `finished_at` with its outcome: any event that ends a linked task sets
     /// it, and a new task or agent of the work clears it.
     pub(super) fn mark_finished(&mut self, k: &Known, at: DateTime<Utc>) {
@@ -173,7 +280,7 @@ impl State {
         let done: BTreeSet<String> = self
             .given_work
             .iter()
-            .filter(|(_, w)| self.outcome_of(w) == Outcome::Done)
+            .filter(|(_, w)| matches!(self.outcome_of(w), Outcome::Done | Outcome::Answered))
             .map(|(id, _)| id.clone())
             .collect();
         for (id, work) in &mut self.given_work {
@@ -228,7 +335,9 @@ impl State {
         } else {
             BTreeSet::new()
         };
-        if let Some(work) = self.given_work.get_mut(work) {
+        if let Some(work) = self.given_work.get_mut(work)
+            && work.phase.next(Move::Link).is_some()
+        {
             work.agents
                 .entry(agent.to_string())
                 .or_insert_with(|| Linked {
@@ -243,6 +352,9 @@ impl State {
     /// `Done` only when at least one linked agent has a task and every linked one's work is
     /// finished: its tasks, or with none of its own, that it passed the work on.
     pub fn outcome_of(&self, work: &GivenWork) -> Outcome {
+        if matches!(work.phase, GivenPhase::Answered { .. }) {
+            return Outcome::Answered;
+        }
         if work.agents.is_empty() {
             return Outcome::Unlinked;
         }
@@ -285,7 +397,9 @@ impl State {
         let gone: Vec<String> = self
             .given_work
             .iter()
-            .filter(|(id, w)| !self.mail.contains_key(*id) && !self.unfinished(w))
+            .filter(|(id, w)| {
+                !self.mail.contains_key(*id) && !self.unfinished(w) && w.phase.is_open()
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
@@ -313,6 +427,15 @@ mod tests {
         TaskStateChanged,
     };
     use crate::state::succession::tests::{Fleet, NAME, NEXT};
+
+    /// #1902: a state written before tasks had a phase reads as open.
+    #[test]
+    fn a_board_task_from_before_reads_as_open() {
+        let old = r#"{"text":"t","since":"2026-01-01T00:00:00Z","agents":{}}"#;
+        let work: GivenWork = serde_json::from_str(old).unwrap();
+        assert_eq!(work.phase, GivenPhase::Open);
+        assert!(!serde_json::to_string(&work).unwrap().contains("phase"));
+    }
     use crate::state::tests::role;
     use serde_json::json;
 
@@ -493,6 +616,8 @@ mod tests {
             "retire.result",
             "restart.requested",
             "restart.result",
+            "giveup.requested",
+            "giveup.result",
             "trees.requested",
             "trees.result",
             "merge.requested",
