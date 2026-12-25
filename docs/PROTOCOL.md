@@ -4223,7 +4223,11 @@ token can ask the hub itself. `agent-fleet devices` lists the paired phones, and
 <name>` removes one. A code is 128 random bits, good for 10 minutes and one use; a new one replaces the
 last. The hub keeps only its BLAKE2s hash, in memory, so a restart ends it. It is compared in
 constant time and taken under the same lock that stores the device. The name is cut to 64
-characters, without control or direction characters, and numbered when another device has it.
+characters, without control, direction or invisible characters, each space a plain one and none at
+its ends, and numbered when another device has it, so it can be typed as `devices` lists it. A
+pairing whose file cannot be written is refused; one written but not yet safe against a power loss
+stands. `devices remove` takes effect at once; when it cannot be written safely it says so, and
+running it again writes it.
 
 **Files**, mode 0600 in the hub's data directory: `phone-key` (the hub's private and public key,
 made on first use) and `phones.json` (each device's name, public key, `paired_at` and

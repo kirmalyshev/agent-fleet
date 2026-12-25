@@ -66,6 +66,13 @@ pub(in crate::hub) struct Door {
     pub(super) address: String,
 }
 
+#[cfg(test)]
+impl Door {
+    pub(in crate::hub) fn phones(&self) -> &Phones {
+        &self.phones
+    }
+}
+
 /// The operator's three, to go behind the board port's token check.
 pub(in crate::hub) fn operator_routes() -> Router<Shared> {
     Router::new()

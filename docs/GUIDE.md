@@ -236,6 +236,10 @@ The phone app is not released yet (#1853); this is the hub's side of it.
 4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
+   **If somebody else had the phone, that is not enough.** They could type into your agents' panes,
+   so also replace the shared token (delete the hub's `token` file, restart the hub, copy the new
+   one to every machine that used the old) and look at what ran on the machine meanwhile.
+
 The connection is encrypted end to end and the port answers nobody who does not have the hub's
 key. The board's own port stays as it was. A phone has the board and its panes, not the event log,
 the state or the numbers. [PROTOCOL.md](PROTOCOL.md#phones) has the wire and every refusal.
