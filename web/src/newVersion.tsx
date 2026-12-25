@@ -113,7 +113,7 @@ export function VersionLine({version: {state, text, isHeld, refresh}, isTouch}: 
       <StackItem size="fill" style={{minWidth: 0}}>
         <Text type="supporting">{text}</Text>
       </StackItem>
-      {state === 'ready' && <Button size="sm" label="Refresh" isDisabled={isHeld} onClick={refresh} style={isTouch ? {minHeight: 44} : undefined} />}
+      {state === 'ready' && <Button size="sm" label="Refresh" isDisabled={isHeld} onClick={refresh} style={isTouch ? {height: 44, alignItems: 'center'} : undefined} />}
     </HStack>
   );
 }
@@ -124,8 +124,10 @@ export function VersionInMenu({version, isFolded}: {version: NewVersion; isFolde
   if (!state) return null;
   if (!isFolded) {
     return (
-      <VStack gap={0}>
-        <VersionLine version={version} />
+      // Under its words: beside them the menu cuts the button's label off.
+      <VStack gap={2} hAlign="start" padding={2} data-new-version="">
+        <Text type="supporting">{text}</Text>
+        {state === 'ready' && <Button size="sm" label="Refresh" isDisabled={isHeld} onClick={refresh} />}
       </VStack>
     );
   }
