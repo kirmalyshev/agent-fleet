@@ -1,4 +1,4 @@
-import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -279,6 +279,13 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
   );
 }
 
+/**
+ * A label's box from its capitals' top to its baseline, so that the button centres what is seen: some
+ * fonts put their letters high in the line. The equal padding holds what goes below the baseline,
+ * which the button would cut off.
+ */
+const CAPS_MIDDLE = {textBox: 'trim-both cap alphabetic', paddingBlock: '0.35em'} as CSSProperties;
+
 type Choice = {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean; isFinger?: boolean};
 
 /**
@@ -312,16 +319,17 @@ function OptionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) 
         variant={isFinger && i === recommended ? 'primary' : 'secondary'}
         label={[shown(label), marks, detail && shown(detail)].filter(Boolean).join(', ')}
         aria-keyshortcuts={isFinger || i > 8 ? undefined : String(i + 1)}
-        style={{height: 'auto', minHeight: 'var(--size-element-sm)', minWidth: 'var(--size-element-sm)', maxWidth: '100%', paddingBlock: detail ? 'var(--spacing-2)' : 'var(--spacing-1)', borderRadius: 16, whiteSpace: 'normal', textAlign: 'start'}}
+        style={{height: 'auto', minHeight: 'var(--size-element-sm)', minWidth: 'var(--size-element-sm)', maxWidth: '100%', paddingBlock: 'var(--spacing-2)', borderRadius: 16, whiteSpace: 'normal', textAlign: 'start'}}
         onClick={() => onChoose(option)}>
-        <HStack gap={1.5} vAlign="start">
+        {/* By the baseline: the number stands on the first line of a long label. */}
+        <HStack gap={1.5} style={{alignItems: 'baseline'}}>
           {!isFinger && (
             <span aria-hidden="true" style={{display: 'inline-flex', flexShrink: 0}}>
               <Caps keys={String(i + 1)} />
             </span>
           )}
           <VStack gap={0} style={{minWidth: 0}}>
-            <Text display="block" color="inherit" wordBreak="break-word">
+            <Text display="block" color="inherit" wordBreak="break-word" style={detail ? undefined : CAPS_MIDDLE}>
               <Text color="inherit" weight="semibold">{shown(label)}</Text>
               {/* A star, which costs a finger's row less than the word; the button's name says it. */}
               {isRecommended && (

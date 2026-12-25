@@ -155,6 +155,102 @@ suite('the options of a question', {concurrency: availableParallelism()}, () => 
       ));
   }
 
+  /** Where the drawn word starts and ends, in CSS px from its button's middle. */
+  async function ink(page: Page, button: Locator, word: string) {
+    const x = await button.getByText(word, {exact: true}).evaluate(n => {
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      const r = range.getBoundingClientRect();
+      return [r.left - n.closest('button')!.getBoundingClientRect().left, r.width];
+    });
+    const shot = (await button.screenshot({animations: 'disabled'})).toString('base64');
+    const reader = await page.context().browser()!.newPage();
+    try {
+      return await reader.evaluate(async ([shot, left, width, high]) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${shot}`;
+        await image.decode();
+        const canvas = Object.assign(document.createElement('canvas'), {width: image.width, height: image.height});
+        const ctx = canvas.getContext('2d')!;
+        ctx.drawImage(image, 0, 0);
+        const scale = image.height / (high as number);
+        const [from, wide] = [Math.round((left as number) * scale), Math.round((width as number) * scale)];
+        // Inside the button's own border.
+        const skip = Math.round(3 * scale);
+        const {data} = ctx.getImageData(from, skip, wide, image.height - 2 * skip);
+        const rows: number[] = [];
+        for (let y = 0; y < image.height - 2 * skip; y++) {
+          for (let i = y * wide * 4; i < (y + 1) * wide * 4; i += 4) {
+            if (Math.abs(data[i] - data[0]) + Math.abs(data[i + 1] - data[1]) + Math.abs(data[i + 2] - data[2]) > 200) {
+              rows.push(y + skip);
+              break;
+            }
+          }
+        }
+        return [rows[0], rows.at(-1)! + 1].map(y => (y - image.height / 2) / scale);
+      }, [shot, ...x, (await box(button)).height] as const);
+    } finally {
+      await reader.close();
+    }
+  }
+
+  for (const width of [1440, 390]) {
+    test(`a short button's word is in its middle, on Send's row, above the field and stretched, at ${width} px`, async () => {
+      const few = ['Hold', 'Wait'];
+      // Nine go above the field.
+      const nine = [...few, 'Halt', 'Lift', 'Fell', 'Hunt', 'Tell', 'Mute', 'Drop it all at once'];
+      // A detail beside it stretches the short one to two lines' height.
+      const stretched = ['Hold', 'Wait — until Monday'];
+      for (const set of [few, nine, stretched]) {
+        await open(
+          width,
+          set,
+          async (page, _, card) => {
+            for (const word of set === stretched ? ['Hold'] : few) {
+              const [top, bottom] = await ink(page, card.getByRole('button', {name: new RegExp(`^${word}`)}), word);
+              const off = (top + bottom) / 2;
+              assert.ok(Math.abs(off) <= 1, `${word}, one of ${set.length}, is ${off} px off the middle`);
+            }
+          },
+          'Hold',
+        );
+      }
+    });
+  }
+
+  for (const width of [1440, 390]) {
+    test(`a letter that goes below the line is drawn whole at ${width} px`, () =>
+      open(width, ['Hold', 'Pay'], async (page, _, card) => {
+        const [, capitals] = await ink(page, card.getByRole('button', {name: /^Hold/}), 'Hold');
+        const [, tail] = await ink(page, card.getByRole('button', {name: /^Pay/}), 'Pay');
+        assert.ok(tail - capitals >= 2.5, `the y goes ${tail - capitals} px below the line`);
+      }));
+  }
+
+  test('the key cap of a one-line button is drawn whole', () =>
+    open(1440, ['Hold', 'Pay'], async (_, __, card) => {
+      const over = await card.locator('[data-choices] kbd').first().evaluate(kbd => {
+        let cut: Element = kbd.parentElement!;
+        while (getComputedStyle(cut).overflowY === 'visible') cut = cut.parentElement!;
+        const [inner, outer] = [kbd, cut].map(n => n.getBoundingClientRect());
+        return Math.max(outer.top - inner.top, inner.bottom - outer.bottom);
+      });
+      assert.ok(over <= 0.1, `${over} px of the cap are cut off`);
+    }));
+
+  test('the number stands on the first line of a long label', () =>
+    open(1440, [LONG[0].replace(' — ', ', and '), 'No'], async (_, __, card) => {
+      const button = card.getByRole('button', {name: /^Ship/});
+      const first = await button.getByText('Ship the new checkout', {exact: false}).last().evaluate(n => {
+        const range = document.createRange();
+        range.selectNodeContents(n);
+        const [line, ...rest] = range.getClientRects();
+        return {middle: line.top + line.height / 2, lines: rest.length + 1};
+      });
+      assert.ok(first.lines > 1, 'the label wraps');
+      assert.ok(Math.abs((await middle(button.locator('kbd'))) - first.middle) <= 3, `the number at ${await middle(button.locator('kbd'))}, the line at ${first.middle}`);
+    }));
+
   test('a detail line puts even short options above the field, and the key is shown on a desktop', () =>
     open(1440, ['Yes — today', 'No'], async (_, __, card) => {
       const yes = card.getByRole('button', {name: /^Yes/});
