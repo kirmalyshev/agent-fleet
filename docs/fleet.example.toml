@@ -29,8 +29,9 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # retire = "scripts/worktree-retire.sh" # run with a closed agent's worktree as $1, under the retire locks;
 #                                       # `--decide=delete` follows when uncommitted changes were accepted,
 #                                       # and AGENT_FLEET_RETIRE_LOCK_FD names the repo lock it may re-enter;
-#                                       # absent: `agent-fleet retire` runs `git worktree remove`, and a
-#                                       # closed pane leaves its tree
+#                                       # absent: the repository's .agent-fleet/retire.sh, as committed
+#                                       # on origin/HEAD; with none, `agent-fleet retire` runs
+#                                       # `git worktree remove`, and a closed pane leaves its tree
 # retire_patches = "~/retired-patches"  # where `agent-fleet retire --decide=stash` writes (default: data dir)
 
 # [retire]                            # the table form: `script` is the scalar `retire` above;
@@ -61,9 +62,9 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # (never volumes); machine-wide, local builds are lost
 #
 #                                # (a checkout's own .agent-fleet/fleet.toml may also set
-#                                # `clean = ["./dev", "clean", "--yes"]`: its own cleanup, read
-#                                # as committed on the default branch and run by the disk sweep
-#                                # under pressure — never run from this file)
+#                                # `clean`: its own cleanup, read as committed on the default branch
+#                                # and run by the disk sweep under pressure — never run from this
+#                                # file; with no key, its committed .agent-fleet/clean.sh)
 
 # [heavy]                        # the machine-wide heavy-job queue (`agent-fleet run --heavy`);
 #                                # read from this root fleet.toml — the default instance's config

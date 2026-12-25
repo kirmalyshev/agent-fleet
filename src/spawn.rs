@@ -356,21 +356,14 @@ async fn repo_ready(wt: &Path) -> bool {
     if !wt.join(REPO_READY).is_file() {
         return false;
     }
-    let key = format!("origin/HEAD:{REPO_READY}");
-    let checked = match crate::sweep::git(wt, &["cat-file", "-e", &key]).await {
-        Err(e) => Err(format!("not committed on origin/HEAD ({e})")),
-        Ok(_) => crate::sweep::git(wt, &["diff", "--quiet", "origin/HEAD", "--", REPO_READY])
-            .await
-            .map_err(|_| "differs from origin/HEAD".to_string()),
-    };
+    let checked = crate::git::repo_script(wt, REPO_READY);
     if let Err(why) = &checked {
         eprintln!(
-            "agent-fleet host: {} not run in {}: {why}",
-            REPO_READY,
+            "agent-fleet host: {REPO_READY} not run in {}: {why}",
             wt.display()
         );
     }
-    checked.is_ok()
+    checked == Ok(true)
 }
 
 async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {

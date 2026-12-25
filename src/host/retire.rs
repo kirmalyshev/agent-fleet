@@ -1279,7 +1279,7 @@ impl Host {
         });
         let plan = crate::retire::Plan {
             checkout: Path::new(repo),
-            script: cfg.as_ref().and_then(|c| c.retire_script()),
+            script: crate::retire::script_of(cfg.as_ref(), Path::new(repo)),
             base: &base,
             patches: &patches,
             decide_cmd: &decide_cmd,

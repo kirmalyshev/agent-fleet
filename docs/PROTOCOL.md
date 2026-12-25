@@ -2104,8 +2104,9 @@ the host re-reads it each minute.
   daemon down, a remote one or a disk with room says nothing; a failing prune is a `kept` line
   told once.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
-  branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g. `["./dev", "clean",
-  "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in
+  branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g.
+  `[".agent-fleet/clean.sh"]`. With no key, a committed `.agent-fleet/clean.sh` is that argv
+  (#1897), proven the same way. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in
   the repo's main checkout on its own task (never inside the reaping job) — argv as committed,
   never a shell, 15-minute process-group limit, capped output. argv[0] must be a path inside
   the checkout that is tracked, unmodified, not ignored and identical to the default branch's
@@ -3031,7 +3032,11 @@ not committed there is logged and skipped, and a run that fails fails the spawn.
 brings its hook to a fleet.toml several repositories share, and a `ready` in fleet.toml replaces
 it), an optional `retire` script (same path rules; the
 scalar key or `[retire] script`) run
-with a closed agent's worktree as `$1` (absent: `agent-fleet retire` runs `git worktree remove`,
+with a closed agent's worktree as `$1` (absent: the repository's own `.agent-fleet/retire.sh`,
+#1897, only as committed on `origin/HEAD`, unmodified, executable and inside the checkout; one
+that does not qualify or cannot start refuses the retire. A repository inside the tree or a
+submodule with unpushed work refuses before any script; a script found by its place also gets
+no locked tree and no commit on no branch. With no script at all, `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
 processes still in the tree and unpushed submodule work, and forces only past changes
 `--decide` accepted or clean, pushed submodules. Before any removal, forced or not (a plain one

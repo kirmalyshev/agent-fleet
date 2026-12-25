@@ -827,7 +827,7 @@ pub(crate) async fn retire_in(
         return Err(crate::fleet_config::no_checkout(repo));
     };
     let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    match cfg.retire_script() {
+    match crate::retire::script_of(Some(&cfg), &checkout) {
         Some(r) => {
             // No view, no proof: the caches, extra trees and claude leftovers stay (doctor
             // names them once the view is back), and no process stop is proved safe.

@@ -2230,6 +2230,9 @@ const CLEAN_TAIL: usize = 200;
 
 const CLEAN_TOUCHED: &str = "skipped: modified/untracked";
 
+/// A repository's own cleanup script, run when no `[sweep] clean` is committed (#1897).
+const REPO_CLEAN_SH: &str = ".agent-fleet/clean.sh";
+
 /// The `clean` argv committed on `dir`'s default branch (`origin/HEAD`) — never the working
 /// tree's, which an agent edits (#430). No committed file or no argv is `None`. `Err` is a
 /// reported skip: argv[0] must be a path inside the checkout, and both it and
@@ -2248,14 +2251,28 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
     }
     let skipped = |why: String| Keep::problem(format!("skipped: {why}"));
     let key = "origin/HEAD:.agent-fleet/fleet.toml";
-    if git(dir, &["cat-file", "-e", key]).await.is_err() {
-        return Ok(None);
+    let mut argv = Vec::new();
+    if git(dir, &["cat-file", "-e", key]).await.is_ok() {
+        let src = git(dir, &["show", key]).await.map_err(skipped)?;
+        let f: Fleet = toml::from_str(&src).map_err(|e| skipped(format!("{key}: {e}")))?;
+        argv = f.sweep.clean;
     }
-    let src = git(dir, &["show", key]).await.map_err(skipped)?;
-    let f: Fleet = toml::from_str(&src).map_err(|e| skipped(format!("{key}: {e}")))?;
-    let argv = f.sweep.clean;
     let Some(prog) = argv.first() else {
-        return Ok(None);
+        // By its place, with no fleet.toml: the same proof, and nothing to skip aloud when
+        // none is committed.
+        let own = git(
+            dir,
+            &["cat-file", "-e", &format!("origin/HEAD:{REPO_CLEAN_SH}")],
+        )
+        .await;
+        if own.is_err() {
+            return Ok(None);
+        }
+        return match crate::git::repo_script(dir, REPO_CLEAN_SH) {
+            Ok(true) => Ok(Some(vec![REPO_CLEAN_SH.to_string()])),
+            Ok(false) => Ok(None),
+            Err(why) => Err(skipped(why).stable(CLEAN_TOUCHED)),
+        };
     };
     let prog_path = Path::new(prog);
     let root = std::fs::canonicalize(dir).map_err(|e| skipped(format!("checkout: {e}")))?;
@@ -5667,6 +5684,30 @@ mod tests {
             ],
         );
         repo
+    }
+
+    /// #1897: `clean.sh` is found by its place, and `[sweep] clean` wins over it.
+    #[tokio::test]
+    async fn a_repos_clean_script_is_found_by_its_place() {
+        let root = tmp("t1897clean");
+        let repo = repo_with_clean(&root);
+        let script = repo.join(REPO_CLEAN_SH);
+        crate::write_script(&script, "#!/bin/sh\n");
+        let commit = || {
+            sh(&repo, &["add", "-A"]);
+            sh(&repo, &["commit", "-q", "-m", "x"]);
+            sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        };
+        commit();
+        let argv = repo_clean(&repo).await.unwrap().unwrap();
+        assert_eq!(argv, ["./clean.sh", "x"], "the key wins");
+        std::fs::remove_file(repo.join(".agent-fleet/fleet.toml")).unwrap();
+        commit();
+        let argv = repo_clean(&repo).await.unwrap().unwrap();
+        assert_eq!(argv, [REPO_CLEAN_SH]);
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        let e = repo_clean(&repo).await.unwrap_err();
+        assert!(e.contains("differs from origin/HEAD"), "{e}");
     }
 
     #[tokio::test]
