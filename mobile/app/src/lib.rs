@@ -199,7 +199,7 @@ fn count_launch_cookies<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<
     // Android gives cookies only for an address. iOS gives all, and its filter by address
     // matches no IP.
     #[cfg(target_os = "android")]
-    let cookies = window.cookies_for_url(Url::parse("http://127.0.0.1/")?)?;
+    let cookies = window.cookies_for_url(Url::parse("http://127.0.0.1/").expect("an address"))?;
     #[cfg(not(target_os = "android"))]
     let cookies = window.cookies()?;
     Ok(cookies
