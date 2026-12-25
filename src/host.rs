@@ -1723,6 +1723,11 @@ impl Host {
         }
         let mut agent_pids: HashSet<u32> = HashSet::new();
         let mut sampled = HashSet::new();
+        // #1968: which of this host's agents run an older program than the one installed.
+        let looked = self.view().map_or_else(
+            |_| BTreeMap::new(),
+            |v| crate::behind::look(&v.state, &self.cfg.host, procs),
+        );
         // Each agent's process cwds' git toplevels, for the extra-tree attribution (#424).
         let mut tops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for a in list["agents"].as_array().into_iter().flatten() {
@@ -1759,6 +1764,7 @@ impl Host {
                 continue;
             }
             let agent = local.agent.clone();
+            let behind = looked.get(&agent).cloned().flatten();
             // #458: the context size goes on the wire, so every machine and the hub see it.
             let context = crate::rotate::fresh_context(&self.cfg.data_dir, &agent, Utc::now());
             let (context_tokens, context_session) = match context {
@@ -1794,7 +1800,7 @@ impl Host {
                         session: Some(local.session.clone()),
                         context_tokens,
                         context_session,
-                        behind: None,
+                        behind,
                     })))
                     .await;
                 }
@@ -1821,7 +1827,7 @@ impl Host {
                 session: Some(local.session.clone()),
                 context_tokens,
                 context_session,
-                behind: None,
+                behind,
             })))
             .await;
         }
@@ -4853,6 +4859,45 @@ pub(crate) mod tests {
             })
             .expect("a usage sample");
         assert_eq!(usage.session.as_deref(), Some(session.as_str()));
+    }
+
+    /// #1968: the sample says what the pane's program is behind.
+    #[tokio::test]
+    async fn a_usage_sample_says_what_the_panes_program_is_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let env = [
+            ("HERDR_SESSION", "s"),
+            ("HERDR_PANE_ID", "w:1"),
+            ("PATH", bin.as_str()),
+        ];
+        let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), u64::from(program.0.id()));
+        host.scan_once(
+            &mut HashMap::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Sweeps::load(dir.path()),
+            &mut Default::default(),
+        )
+        .await
+        .unwrap();
+        let behind = host.view().unwrap().state.agents["agent:h/s/a"]
+            .usage
+            .as_ref()
+            .and_then(|u| u.behind.clone());
+        let want = crate::event::Behind {
+            running: "1.0.0".into(),
+            installed: "2.0.0".into(),
+        };
+        assert_eq!(behind, Some(want));
     }
 
     /// #801: a scan that every repository answered leaves its start time for `host.health`.
