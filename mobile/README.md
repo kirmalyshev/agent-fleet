@@ -84,5 +84,9 @@ mobile/app/platform/testflight.sh                    # later uploads: --build-nu
 
 It builds, signs with the distribution certificate already in the keychain and uploads for
 internal testers only; signing is manual, so it makes no certificate. The App ID, the app record,
-the testers and the export compliance answer are made in Apple's pages by the owner. What it
+the testers are made in Apple's pages by the owner. What it
 needs, and where the API key goes, is in the script's first lines.
+
+`Info.ios.plist` answers export compliance for every build (`ITSAppUsesNonExemptEncryption` is
+`false`), as the owner answered it: standard algorithms, not offered in France. **Ask again before
+distribution in France, any store release or a change of algorithms.**

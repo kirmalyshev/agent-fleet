@@ -75,11 +75,11 @@ quietly build env APPLE_DEVELOPMENT_TEAM="$team" tauri ios build --export-method
 archive=$(find gen/apple/build -maxdepth 1 -name '*.xcarchive' | head -1)
 [ -n "$archive" ]
 
-# What is uploaded: this app, its export compliance left for its owner to answer.
+# What is uploaded: this app, with the export compliance answer of Info.ios.plist.
 info=$(find "$archive/Products/Applications" -maxdepth 2 -name Info.plist | head -1)
 [ "$(plutil -extract CFBundleIdentifier raw "$info")" = "$bundle" ]
-if plutil -extract ITSAppUsesNonExemptEncryption raw "$info" >/dev/null 2>&1; then
-  echo 'testflight: the app answers export compliance by itself' >&2
+if [ "$(plutil -extract ITSAppUsesNonExemptEncryption raw "$info" 2>/dev/null)" != false ]; then
+  echo 'testflight: the app does not carry the export compliance answer of Info.ios.plist' >&2
   exit 1
 fi
 echo "testflight: version $(plutil -extract CFBundleShortVersionString raw "$info") ($(plutil -extract CFBundleVersion raw "$info"))"
