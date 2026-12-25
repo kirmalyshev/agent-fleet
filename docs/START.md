@@ -231,6 +231,9 @@ person wants that by itself, ask, then follow
 
 ### Step 4. Give the person the board
 
+If `setup` said that it opened the board in their browser, it is open: do not run `agent-fleet ui`
+again, which would open a second tab.
+
 **Open it yourself**, with the same `--instance` as `setup`, if you gave one:
 
 ```sh
