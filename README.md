@@ -1,6 +1,6 @@
 # agent-fleet
 
-Run a team of AI agents. Get the most from your machines. Save your attention and tokens.
+Run a team of AI agents. Get the most from your machines. Save your attention.
 
 ## The problem
 
