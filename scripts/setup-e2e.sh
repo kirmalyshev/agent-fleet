@@ -31,7 +31,16 @@ esac
 # The coordinator takes its role and starts the one agent; that agent only stays at its prompt.
 case "$*" in *"agent-fleet role me root-coordinator"*)
   (for i in $(seq 1 30); do agent-fleet role me root-coordinator && break; sleep 2; done
-    [ -e "$HOME/spawned" ] || { : >"$HOME/spawned"; agent-fleet spawn o/r --title "First agent"; }
+    [ -e "$HOME/spawned" ] || {
+      : >"$HOME/spawned"
+      # A runner fresh from its build is over the spawn's load limit for minutes, and the spawn
+      # would wait in the queue.
+      for f in "$HOME/.config/agent-fleet/fleet.toml" "$HOME/Library/Application Support/agent-fleet/fleet.toml"; do
+        [ -e "$f" ] || continue
+        { echo 'max_load_per_core = 1000'; cat "$f"; } >"$f.new" && mv "$f.new" "$f"
+      done
+      agent-fleet spawn o/r --title "First agent"
+    }
   ) >>"$HOME/coordinator.log" 2>&1 & ;;
 esac
 box() { printf '%s\n──────────────────────────────\n❯ \n──────────────────────────────\n' "$1"; }
@@ -45,6 +54,12 @@ cat >/dev/null
 sleep 3600
 CLAUDE
 chmod +x "$t/bin/gh" "$t/bin/claude"
+
+# Where the program itself puts them in that HOME: a Mac has one folder for both.
+case $(uname) in
+Darwin) config="$t/home/Library/Application Support/agent-fleet" data=$config ;;
+*) config=$t/home/.config/agent-fleet data=$t/home/.local/share/agent-fleet ;;
+esac
 
 # Nothing of the caller's: not its fleet, not its herdr.
 run() { env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm "$@"; }
@@ -88,25 +103,26 @@ port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0));
 setup() { (cd "$t/repo" && run agent-fleet setup "$@" </dev/null); }
 said() { grep -qF "$1" "$t/out" || { echo "setup-e2e: no \"$1\"" >&2; exit 1; }; }
 show() { echo "\$ agent-fleet setup $*"; setup "$@" >"$t/out" 2>&1 && code=0 || code=$?; cat "$t/out"; }
+exits() { [ "$code" -eq "$1" ] || { echo "setup-e2e: exit $code, not $1" >&2; exit 1; }; }
 
 # A fleet.toml that cannot be read stops it before anything starts.
-mkdir -p "$t/home/.config/agent-fleet"
-echo 'mux = ' >"$t/home/.config/agent-fleet/fleet.toml"
+mkdir -p "$config"
+echo 'mux = ' >"$config/fleet.toml"
 show --port "$port"
-[ "$code" -eq 1 ]
+exits 1
 said "fleet.toml cannot be read"
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: started on an unread file" >&2; exit 1; fi
-rm "$t/home/.config/agent-fleet/fleet.toml"
+rm "$config/fleet.toml"
 
 start=$(date +%s)
 show --port "$port"
-[ "$code" -eq 0 ]
+exits 0
 echo "setup-e2e: first run took $(($(date +%s) - start)) s"
 for line in "started the herdr server" "started the hub" "started the host" "connected o/r" \
   "the host serves o/r" "the coordinator is up" "The board: http://127.0.0.1:$port/"; do
   said "$line"
 done
-token=$(cat "$t/home/.local/share/agent-fleet/token")
+token=$(cat "$data/token")
 if grep -qF "$token" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 
 # Every one of the board's First steps is ticked: the coordinator has started the agent.
@@ -124,7 +140,7 @@ echo "setup-e2e: every first step ticked $(($(date +%s) - start)) s after setup 
 panes() { run herdr pane list | grep -o '"pane_id"' | wc -l; }
 before=$(panes)
 show
-[ "$code" -eq 0 ]
+exits 0
 said "kept the settings"
 said "the hub answers"
 said "the coordinator is up"
@@ -132,12 +148,12 @@ if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: a second run started s
 [ "$(panes)" -eq "$before" ]
 
 show --check
-[ "$code" -eq 0 ]
+exits 0
 said "Nothing to fix."
 
 # The agent the coordinator started runs: it is named and nothing goes.
 show --remove
-[ "$code" -eq 1 ]
+exits 1
 said "The fleet runs agents, so nothing was taken away"
 said "s-first-agent"
 [ "$(panes)" -eq "$before" ]
@@ -175,7 +191,7 @@ run herdr server stop >/dev/null
 # shellcheck disable=SC2086
 await_gone $old
 show
-[ "$code" -eq 0 ]
+exits 0
 for line in "started the herdr server" "started the hub" "started the host" "the coordinator is up"; do
   said "$line"
 done
@@ -184,7 +200,7 @@ done
 
 # The coordinator runs and there is no terminal to say yes in: nothing goes.
 show --remove
-[ "$code" -eq 1 ]
+exits 1
 said "nothing was taken away"
 [ "$(panes)" -eq "$before" ]
 
@@ -208,7 +224,7 @@ run herdr pane wait-output "$pane" --match "(yes/no)" --timeout 30000 >/dev/null
 # While the question waits, the host ends and its pane is used for something else.
 host=$(python3 -c 'import json, sys
 print(next(p["pane"] for p in json.load(open(sys.argv[1]))["panes"] if p["role"] == "host"))' \
-  "$t/home/.local/share/agent-fleet/setup.json")
+  "$data/setup.json")
 run herdr pane send-keys "$host" ctrl+c >/dev/null
 sleep 2
 run herdr pane run "$host" "sleep 600" >/dev/null
@@ -224,7 +240,7 @@ said "it holds other workspaces"
 run herdr workspace close "$ws" >/dev/null
 run herdr pane close "$host" >/dev/null
 show --remove
-[ "$code" -eq 0 ]
+exits 0
 said "stopped the herdr server"
-[ ! -e "$t/home/.local/share/agent-fleet/setup.json" ]
+[ ! -e "$data/setup.json" ]
 echo "setup-e2e: ok"
