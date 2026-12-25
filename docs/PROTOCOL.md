@@ -1489,7 +1489,7 @@ how many worktrees may hold any of a set of resources at once.
 | `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
-| `ownerless` | a linked worktree on this host that no agent is in, no spawn record names and no mark gives an owner (#1830): its size, the unpushed commits, uncommitted files and running processes that hold it, and the likely maker when its name fits one agent — a hint, not a proof. Report only |
+| `ownerless` | a linked worktree on this host that no agent is in, no spawn record names and no mark gives an owner (#1830): its size, the unpushed commits, uncommitted files and running processes that hold it, and the likely maker when its name fits one agent — a hint, not a proof. The host follows them up (below) |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
 | `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself). A keep or service claim is a different state of the same proof record, never a second record beside it; a covered descendant's scan record stands until the host's scan clears it |
 | `kept` | a `proc.kept` still holding (an `until` keep to its deadline, an `until`-less one while its owner is up or only briefly down), with the pid, its `why`, the owner — and the writer when it was the owner's lead or the lead naming an owner for an unowned pid — and `until` when set; or a `proc.service` ownership, shown `service <unit>`; either carries no kill hint |
@@ -1507,6 +1507,20 @@ how many worktrees may hold any of a set of resources at once.
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 2 hours, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 75 min after it was asked (the wait for another update's lock, 35 min, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
 | `build` | each host that sent `host.health` in the last 10 min whose `behind_since` is 15 min old or more (it left a commit binary-affecting `origin/main` commits have passed; its self-update did not take), with how long, and the other hosts' commits when they differ. A host that reports no commit is one too when the others report one. That hosts differ is no finding by itself: a macOS host follows only published commits, and reports `behind_since` only once there is a newer published one to take, or after 2 hours with none. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
+
+**Worktrees nobody owns** (#1830). Once a minute the host takes its `ownerless` trees at least
+15 minutes old. It tells the likely maker, while up, to run `agent-fleet worktree claim` (a tell
+of type `OWNERLESS`, `ref` the path), and after 30 minutes the maker's lead, or the root
+coordinator, to look inside and remove what nothing needs. A tree neither answered for, or with
+no likely maker, goes on the host's one card: an `ask.raised` with cause `ownerless@<host>`
+listing up to 12 trees, one line each with size, age, likely maker and contents, answered
+`keep <n>` or `give up <n>` (several as `keep 1, 3; give up 2`, or `all`; a part with a word it
+cannot read, or a tree answered both ways, says nothing and is carded again). The answer reaches the
+root coordinator, which carries out a give up; the host removes nothing. A kept tree is not
+asked about again, a given up one still standing a day later is listed again, and after an answer
+the rest are carded at once. A tree that joins replaces the open card with one listing both, at
+most once an hour. The host remembers where each tree stands in `ownerless.json` in its data
+directory.
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
