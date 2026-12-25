@@ -131,6 +131,8 @@ pub fn about(repo: &str, host: &str) -> String {
     format!(":{repo}@{host}")
 }
 
+const RAN: &str = "The fleet ran the repository's own cleanup.";
+
 pub const WRITE: &str = "Have an agent write the cleanup";
 
 /// What the coordinator is told to do when this card is answered with a yes: it reads the
@@ -146,13 +148,23 @@ pub fn order(cause: &str, answer: &str) -> Option<String> {
     })
 }
 
-/// The card's question and its context: what was seen, and what a yes starts.
-pub fn card(reason: Reason, seen: &Seen, host: &str) -> (String, String) {
+pub struct Card {
+    pub question: String,
+    /// How the fleet knows.
+    pub why: String,
+    /// What was seen, and what a yes starts.
+    pub context: String,
+}
+
+pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
     let repo = &seen.repo;
-    let what = match reason {
-        Reason::Fails => "its cleanup fails",
-        Reason::Leftovers => "its cleanup leaves things behind",
-        Reason::Missing => "it has no cleanup of its own, and things stay",
+    let (what, why) = match reason {
+        Reason::Fails => ("its cleanup fails", RAN),
+        Reason::Leftovers => ("its cleanup leaves things behind", RAN),
+        Reason::Missing => (
+            "it has no cleanup of its own, and things stay",
+            "The fleet looked at what stays behind.",
+        ),
     };
     let mut context = Vec::new();
     if let Clean::Failed(line) = &seen.clean {
@@ -171,10 +183,11 @@ pub fn card(reason: Reason, seen: &Seen, host: &str) -> (String, String) {
         "On \"{WRITE}\": `agent-fleet repo sample {repo} --yes` starts one of your agents, which \
          opens a draft pull request with the scripts and never merges it."
     ));
-    (
-        format!("{repo} on {host}: {what}. Have an agent write it?"),
-        context.join("\n"),
-    )
+    Card {
+        question: format!("{repo} on {host}: {what}. Have an agent write it?"),
+        why: why.into(),
+        context: context.join("\n"),
+    }
 }
 
 #[cfg(test)]
@@ -251,7 +264,17 @@ mod tests {
             left: Left::Listed((0..25).map(|n| format!("- db_{n}")).collect()),
             ..Seen::default()
         };
-        let (question, context) = card(Reason::Leftovers, &seen, "h");
+        let Card {
+            question,
+            why,
+            context,
+        } = card(Reason::Leftovers, &seen, "h");
+        assert_eq!(why, RAN);
+        assert_ne!(
+            card(Reason::Missing, &seen, "h").why,
+            RAN,
+            "there is none to run"
+        );
         assert!(
             question.starts_with("o/r on h: its cleanup leaves"),
             "{question}"

@@ -538,9 +538,6 @@ impl Schedule {
         Some(why)
     }
 
-    /// Whether the repos' own `[sweep] clean` commands run at `now` (#430): only under disk
-    /// pressure, at most once a pressure interval. The claim is saved like `due`'s, so a host
-    /// restart does not rerun them.
     /// The repositories of `repos` whose daily cleanup run is due now, each claimed: a day after
     /// its last one, and the first some minutes after this host first looked (`daily_offset`).
     pub fn daily_due<'r>(
@@ -596,6 +593,9 @@ impl Schedule {
         }
     }
 
+    /// Whether the repos' own `[sweep] clean` commands run at `now` (#430): the run a disk
+    /// short of space adds to the daily one, at most once a pressure interval. The claim is saved like `due`'s, so a host
+    /// restart does not rerun them.
     pub fn clean_due(&mut self, disk_pressure: bool, now: i64, dir: &Path) -> bool {
         let stale = self
             .clean

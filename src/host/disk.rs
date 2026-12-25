@@ -1608,7 +1608,7 @@ impl Host {
                     // Another reason's card is open: this one waits as a suspect for its turn.
                     Some(Act::Raise) if is_asked => false,
                     Some(Act::Raise) => {
-                        let (question, context) = card(reason, &seen, host);
+                        let card = card(reason, &seen, host);
                         is_asked = self
                             .publish(self.presence(Known::AskRaised(crate::event::AskRaised {
                                 addressee: None,
@@ -1616,13 +1616,13 @@ impl Host {
                                 note_options: vec![],
                                 not_urgent: true,
                                 rule: Some("only a person decides to add a cleanup".into()),
-                                why: Some("The fleet ran the repository's own cleanup.".into()),
+                                why: Some(card.why),
                                 lead: None,
                                 reference: None,
-                                question,
+                                question: card.question,
                                 options: vec![crate::cleanup_watch::WRITE.into(), "No".into()],
                                 recommendation: Some(crate::cleanup_watch::WRITE.into()),
-                                context: Some(context),
+                                context: Some(card.context),
                                 cause: Some(cause.clone()),
                             })))
                             .await;
