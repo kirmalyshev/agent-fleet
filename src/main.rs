@@ -100,6 +100,7 @@ mod treelock;
 mod tui;
 mod ui;
 mod update;
+mod version;
 mod wakes;
 mod watch;
 mod worktree;
