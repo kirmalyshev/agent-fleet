@@ -17,7 +17,7 @@ cargo build
 
 ## Build, test, lint
 
-Run all three before every commit. CI runs all three on Linux, and clippy and tests on macOS.
+Run all three before every commit. CI runs all three on Linux, and the tests on macOS.
 
 ```sh
 cargo fmt
@@ -337,7 +337,7 @@ programs and their sums as a third argument, and install the result from a local
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
 (`test`), both required of a PR; on macOS it runs
-clippy and tests on the Intel macOS runner image, without debug info, with the whole job bounded at
+the tests (and, for a version tag, clippy) on the Intel macOS runner image, without debug info, with the whole job bounded at
 34 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
@@ -347,7 +347,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check.
 A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
-finds what a Mac would not compile, not what it would do differently.
+finds what a Mac would not compile or lint, not what it would do differently.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
 macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a

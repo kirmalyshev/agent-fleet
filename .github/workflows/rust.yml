@@ -161,7 +161,10 @@ jobs:
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
+    # For a version tag only (#2003): it was 4 to 9 of the job's minutes on main, and
+    # `clippy-mac` lints the same target on Linux, on every PR and every merge.
     - name: Clippy
+      if: startsWith(github.ref, 'refs/tags/v')
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
     - name: Run tests
