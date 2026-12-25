@@ -148,7 +148,8 @@ jobs:
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
     # The formula on a Mac (#1834), from the binary the tests built. Only on a PR that changes it,
     # so that Homebrew never holds up main's builds. This runner is Intel, which no release is
-    # built for, hence MAC_TARGET. Its dependencies are left out: Intel may have no bottles.
+    # built for, hence MAC_TARGET. Its dependencies are left out, and so are `brew style` and
+    # `brew audit`: on Intel, Homebrew builds them and their lint tools from source.
     - name: The Homebrew formula installs
       if: github.event_name == 'pull_request'
       timeout-minutes: 8
@@ -168,8 +169,6 @@ jobs:
         scripts/homebrew-formula.sh "$version" "$d/SHA256SUMS" "file://$d" \
           >"$(brew --repository local/fleet)/Formula/agent-fleet.rb"
         brew trust --formula local/fleet/agent-fleet
-        brew style local/fleet
-        brew audit --strict --formula local/fleet/agent-fleet
         brew install --ignore-dependencies local/fleet/agent-fleet
         brew test local/fleet/agent-fleet
         brew uninstall --ignore-dependencies agent-fleet
