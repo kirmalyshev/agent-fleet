@@ -18,6 +18,7 @@ mod cmdline;
 mod context_snapshot;
 mod dev;
 mod devin;
+mod did;
 mod doctor;
 mod event;
 mod files;
@@ -892,11 +893,19 @@ async fn main() -> Result<()> {
             log,
             flow,
             disk,
+            did,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *disk {
+            if *did {
+                let v = client.did().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", did::render(&v));
+                }
+            } else if *disk {
                 let v = client.disk().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);

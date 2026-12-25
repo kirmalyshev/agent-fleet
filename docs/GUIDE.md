@@ -512,6 +512,13 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### What the fleet did
+
+`agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
+reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
+the questions to you and to each lead. It counts only what the log records and says from which day.
+A question told to a lead has no id of its own, so the number says where it went, not who answered.
+
 ### What the cleanups freed
 
 The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
@@ -595,6 +602,16 @@ merges on a busy day, typically more than an hour after the merge, so wait for t
 two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
 `doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
+A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
+
+```toml
+[update]
+follow = "releases"   # default: "main"
+```
+
+It then takes the newest release after the commit it runs, a merge alone changes nothing on it, and
+it never goes back to an older one ([details](PROTOCOL.md#self-update)). Remove the table before
+rolling the machine back to a binary from before this setting: that one refuses the file.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself

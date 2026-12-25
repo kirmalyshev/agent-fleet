@@ -229,7 +229,7 @@ impl Refusal {
 }
 
 /// The version triple in `agent-fleet <version> [<commit>]` or a bare version.
-fn triple(v: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn triple(v: &str) -> Option<(u64, u64, u64)> {
     let mut n = v.split('.').map(|p| p.parse().ok());
     match (n.next()?, n.next()?, n.next()?, n.next()) {
         (Some(a), Some(b), Some(c), None) => Some((a, b, c)),

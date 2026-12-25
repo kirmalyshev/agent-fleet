@@ -686,6 +686,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
 | `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept`, `high` (counted before shared files were left out, so less was really freed; the card and `stats --disk` leave it out of their totals and name it apart), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new |
+| `GET` | `/did` | what the fleet did (#2008), read off the log: `today`, `since` (the first day `merges`, `reviews`, `asked_operator`, `asked_leads` are recorded), `prs` (each `{repo, pr, merged, ready_min, reviewed, sent_back}`: merged by `merge.done` or `pr.state`, reviewed by a `CHANGES` tell, a `review.posted` or a `merge.done`, `sent_back` by a `CHANGES` tell, `ready_min` from the first `READY` tell) and `questions` (`{day, lead, n}`; `lead` null: an agent's `ask.raised` to the operator; else an `ASK`/`QUESTION` tell of one who leads nobody to a lead, or an `ask.raised` to one, under the lead's name now). UTC days; the reader picks the period. Token as for `/disk` |
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
 
@@ -2954,6 +2955,9 @@ seat released. Any actor may run the foreground mode — the job needs no agent 
 no `[heavy]` section the queue is off and `--heavy` runs at once. A binary from before
 `[heavy]` refuses a fleet.toml that has the section (`FleetConfig` refuses unknown fields):
 remove `[heavy]` from the machine's fleet.toml before rolling a host back.
+`[heavy] commands = [..]` lists the command lines a repository counts as heavy. It is read and
+nothing acts on it yet. A binary from before the key refuses the whole file, so no fleet.toml
+takes it until the hub and every host run one that knows it.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
 group between the scan's two samples; a group at or over 50% of one core in three scans whose
@@ -3926,8 +3930,24 @@ first-parent commit of `origin/main` that has a `build-<commit>` tag on the remo
 release CI publishes once every check is green, the macOS one too. With no such commit after its
 own it answers `failed` and says so. Linux hosts take the head of `origin/main`.
 
+**Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read
+again each few seconds; `main`, the default, is what the paragraph above says), a host takes the
+release with the highest version whose commit is on `origin/main` and comes after the one it runs,
+and never an older one; `origin/main` moving alone changes nothing, `behind_since` is measured
+against that release, and with none after its commit an update answers `current`. A release is a
+tag of the remote named by a version, `0.1.2` or `v0.1.2`. A macOS host takes only a release that
+also has its `build-<commit>` tag: a tag pushed by hand exists before CI has tested the commit.
+Only the `[update]` table is read, so a mistake in another does not stop updates. With a wrong
+one, or a file that is no TOML, the host takes nothing: once per reason it writes an
+`update.requested` for itself and answers it, as every request, `failed` with the reason, which
+`doctor` shows as `update` from any machine; `agent-fleet self-update` after the fix clears it.
+Until a release workflow tags only what passed (#2003), a Linux host on releases takes a tag pushed
+by hand before CI has finished, also one whose release then fails. An older binary
+refuses a fleet.toml with `[update]`, so take the table out before rolling a machine back past
+this.
+
 The running commit decides, not the clone's (#1993). A clone on `main`, clean, already pulled
-past a macOS host's published commit along `origin/main` stays where it is: the host clones it
+along `origin/main` past the published commit or release a host is to take stays where it is: the host clones it
 (`git clone --shared`, so its branch, files and worktrees are untouched) into the update's
 `.agent-fleet-update-<pid>` directory beside the binary, checks that commit out there and builds it
 with its own `--target-dir` in the same directory, a cold build. The directory goes after the
