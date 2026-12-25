@@ -2,6 +2,7 @@
 //! and never-started ladders, and hot and hung process reports, each with its transition table.
 
 use super::*;
+use crate::program::account::{floors, shares_rate_limit};
 use crate::program::screen::{RL_DEFAULT, retry_in};
 use chrono::Duration;
 
@@ -1315,8 +1316,8 @@ pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     own || s.agents.get(id).is_some_and(|a| {
         a.state != crate::event::AgentState::Working
             && match a.kind.as_deref() {
-                Some("devin") => {
-                    crate::state::quota_block_reason(s, &a.host, "devin", now).is_some()
+                Some(k) if shares_rate_limit(k) => {
+                    crate::state::quota_block_reason(s, &a.host, k, now).is_some()
                 }
                 Some(k) => s
                     .quotas
@@ -1333,25 +1334,11 @@ pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
 pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
     reset_of(stop.cause, stop.since)
 }
-/// agy's 5-hour Gemini bucket must have at least this much left to start a session when its
-/// reset is far away. The weekly bucket must have at least 15% left. The figures are the issue's
-/// measured operating floor: two heavy agents can drain half a 5-hour bucket in under an hour.
-pub const AGY_5H_MIN_REMAINING_PCT: f64 = 50.0;
-
-pub const AGY_WEEK_MIN_REMAINING_PCT: f64 = 15.0;
-
-pub const AGY_FAR_RESET: chrono::Duration = chrono::Duration::minutes(30);
-
-pub const AGY_QUOTA_STALE: chrono::Duration = chrono::Duration::minutes(10);
-
-fn agy_window<'a>(q: &'a crate::state::Quota, name: &str) -> Option<&'a QuotaWindow> {
-    q.windows.iter().find(|w| w.name == name)
-}
 
 /// Why `kind` cannot start on `host` for lack of quota or login. Most kinds are blocked only by
-/// their generic exhausted state. agy is stricter because its account is shared per host and its
-/// CLI tells us both buckets: no fresh login/quota row, a logged-out probe, a 5-hour Gemini bucket
-/// under 50% with a reset over 30 minutes away, or a Gemini week under 15% all refuse the spawn.
+/// their generic exhausted state. One with `Floors` (agy) is stricter because its account is
+/// shared per host and its CLI tells us each bucket: no fresh login/quota row, a logged-out
+/// probe, or a bucket under its floor all refuse the spawn.
 pub(crate) fn quota_block_reason(
     state: &State,
     host: &str,
@@ -1360,10 +1347,11 @@ pub(crate) fn quota_block_reason(
 ) -> Option<String> {
     // Devin's free-model rate limit, read off one agent's screen, is the host's login: every
     // devin there waits for its reset (#297). Another program's `rate_limit` is its turn's.
+    let shares = shares_rate_limit(kind);
     let limited = state
         .agents
         .iter()
-        .filter(|(_, a)| kind == "devin" && a.host == host && a.kind.as_deref() == Some(kind))
+        .filter(|(_, a)| shares && a.host == host && a.kind.as_deref() == Some(kind))
         .filter_map(|(id, _)| state.episodes.get(id)?.program.as_ref())
         .filter(|p| matches!(p.cause, crate::state::EpisodeCause::RateLimit { .. }))
         .map(crate::state::recorded_reset)
@@ -1376,11 +1364,8 @@ pub(crate) fn quota_block_reason(
         ));
     }
     let q = state.quotas.get(&format!("{host}:{kind}"));
-    if kind == "agy" && q.is_none() {
-        return Some("no agy quota/login report on this host".into());
-    }
-    let q = q?;
-    if kind != "agy" {
+    let Some(floors) = floors(kind) else {
+        let q = q?;
         return if q.exhausted_at(now) {
             Some(format!("{kind} quota exhausted"))
         } else if q.state_at(now) == crate::state::QuotaState::Unknown {
@@ -1389,37 +1374,34 @@ pub(crate) fn quota_block_reason(
         } else {
             None
         };
-    }
-    if now - q.read_at > AGY_QUOTA_STALE {
-        return Some("agy quota report is stale".into());
+    };
+    let Some(q) = q else {
+        return Some(format!("no {kind} quota/login report on this host"));
+    };
+    if now - q.read_at > floors.stale {
+        return Some(format!("{kind} quota report is stale"));
     }
     if q.windows.is_empty() && q.exhausted {
-        return Some("agy is not logged in".into());
+        return Some(format!("{kind} is not logged in"));
     }
-    // Claude/GPT buckets share the report but not this profile's model: only the Gemini rows
-    // gate an agy spawn.
-    let Some(five_h) = agy_window(q, "gemini 5h") else {
-        return Some("agy quota report has no Gemini 5-hour bucket".into());
-    };
-    let five_h_remaining = 100.0 - five_h.used_pct;
-    let far = five_h
-        .resets_at
-        .is_none_or(|reset| reset - now > AGY_FAR_RESET);
-    if five_h_remaining < AGY_5H_MIN_REMAINING_PCT && far {
-        return Some(format!(
-            "agy Gemini 5-hour quota has {five_h_remaining:.0}% left and resets too far out"
-        ));
-    }
-    let Some(week) = agy_window(q, "gemini week") else {
-        return Some("agy quota report has no Gemini weekly bucket".into());
-    };
-    let week_remaining = 100.0 - week.used_pct;
-    if week_remaining < AGY_WEEK_MIN_REMAINING_PCT {
-        return Some(format!(
-            "agy Gemini weekly quota has {week_remaining:.0}% left"
-        ));
-    }
-    None
+    floors.windows.iter().find_map(|floor| {
+        let Some(w) = q.windows.iter().find(|w| w.name == floor.window) else {
+            return Some(format!("{kind} quota report has no {} bucket", floor.label));
+        };
+        let left = 100.0 - w.used_pct;
+        let near = |within| w.resets_at.is_some_and(|reset| reset - now <= within);
+        if left >= floor.min_left || floor.near_reset.is_some_and(near) {
+            return None;
+        }
+        let far = match floor.near_reset {
+            Some(_) => " and resets too far out",
+            None => "",
+        };
+        Some(format!(
+            "{kind} {} quota has {left:.0}% left{far}",
+            floor.label
+        ))
+    })
 }
 
 #[cfg(test)]

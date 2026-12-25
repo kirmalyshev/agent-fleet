@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::event::Level;
+use crate::program::account::own_account;
 use crate::program::start::{browser_arg_conflict, chosen_log, claude_setup};
 
 mod machine;
@@ -807,14 +808,8 @@ pub(crate) fn quota_kind(profile: &Profile) -> String {
         let labels: Vec<String> = files.iter().map(|f| quota_account_label(f)).collect();
         return format!("{KEY_ACCOUNT}{}", labels.join("+"));
     }
-    if profile.kind == "claude"
-        && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
-        && !dir.is_empty()
-        // `Path` equality ignores a trailing slash. Only the tilde spelling: every machine
-        // must compute the same key, and an absolute home path means something on one of them.
-        && Path::new(dir) != Path::new("~/.claude")
-    {
-        return format!("claude@{}", quota_account_label(dir));
+    if let Some(dir) = own_account(&profile.kind, &profile.env) {
+        return format!("{}@{}", profile.kind, quota_account_label(dir));
     }
     profile.kind.clone()
 }
@@ -1243,15 +1238,21 @@ pub(crate) fn config_for_repo_checkout(instance: &str, repo: &str) -> Result<Opt
 /// profile from another repo's file (#249). With no checkout of `repo` here, the current
 /// checkout's, and a note that the host routes by its own.
 pub fn find_for(instance: &str, repo: &str) -> Result<(FleetConfig, PathBuf)> {
-    let top = toplevel()?;
+    // Outside a checkout (a coordinator in the folder above them, #1828) the registered one serves.
+    let top = toplevel();
     let machine = machine_dir(instance);
     let registered = match &machine {
         Some(m) => registered(m)?,
         None => BTreeMap::new(),
     };
-    let found = match checkout_for(repo, &registered, &top, slug_of(&top).as_deref()) {
+    let checkout = match &top {
+        Ok(top) => checkout_for(repo, &registered, top, slug_of(top).as_deref()),
+        Err(_) => registered.get(repo).cloned(),
+    };
+    let found = match checkout {
         Some(c) => load_in(&c, machine.as_deref())?,
         None => {
+            let top = top?;
             let found = load_in(&top, machine.as_deref())?;
             eprintln!(
                 "agent-fleet: no checkout of {repo} on this machine: routing by {}; the host routes by its own checkout of {repo} (`agent-fleet repo add {repo} <dir>` here makes them one)",

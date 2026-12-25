@@ -43,6 +43,7 @@ mod pr_lifecycle;
 mod presence;
 mod program;
 mod proof;
+mod provider;
 mod prs;
 mod queued;
 mod quiet;
@@ -324,13 +325,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
-        return machine_config(&cli);
+        return machine_config(&cli).await;
     }
     if let Cmd::Repo {
         cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
     } = &cli.cmd
     {
-        return machine_config(&cli);
+        return machine_config(&cli).await;
     }
     if let Cmd::Dev { cmd } = &cli.cmd
         && !matches!(
