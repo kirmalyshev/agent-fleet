@@ -26,10 +26,11 @@ const WIDTHS = [1440, 390, 320];
 const isPhone = (width: number) => width < 768;
 
 /** The third question of the fake hub with `options`: a card on a desktop, its own screen on a phone. */
-async function open(width: number, options: string[], run: (page: Page, hub: Hub, card: Locator) => Promise<void>) {
+async function open(width: number, options: string[], run: (page: Page, hub: Hub, card: Locator) => Promise<void>, recommendation?: string) {
   const hub = await fakeHub();
   hub.change(items => {
     items[2].ask.options = options;
+    items[2].ask.recommendation = recommendation;
   });
   const context = await browser.newContext({viewport: {width, height: 900}, ...(isPhone(width) && {hasTouch: true, isMobile: true})});
   try {
@@ -133,6 +134,22 @@ suite('the options of a question', {concurrency: availableParallelism()}, () => 
         });
       }
     });
+  }
+
+  for (const width of [1440, 390]) {
+    test(`the recommended one is a star, and a word on a desktop, and still stands beside Send at ${width} px`, () =>
+      open(
+        width,
+        ['Merge', 'Wait'],
+        async (_, __, card) => {
+          const merge = card.getByRole('button', {name: /^Merge, recommended$/});
+          assert.ok(Math.abs((await middle(merge)) - (await middle(send(card)))) <= 2, 'on Send’s row');
+          assert.equal(await merge.locator('svg[aria-hidden="true"]').count(), 1);
+          assert.equal(/recommended/.test(await merge.innerText()), !isPhone(width));
+          assert.equal(await card.getByRole('button', {name: 'Wait'}).locator('svg').count(), 0);
+        },
+        'Merge',
+      ));
   }
 
   test('a detail line puts even short options above the field, and the key is shown on a desktop', () =>

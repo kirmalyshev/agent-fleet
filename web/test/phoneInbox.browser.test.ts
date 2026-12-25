@@ -95,7 +95,8 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByText('Blocks work ·', {exact: false}).waitFor();
       // The recommended option first and filled, each a finger high, all on the screen.
       const options = await screen(page).getByRole('button', {name: /first|Something/}).all();
-      assert.match((await options[0].innerText()), /Yearly first · recommended/);
+      assert.match((await options[0].getAttribute('aria-label'))!, /^Yearly first, recommended/);
+      assert.equal(await options[0].locator('svg[aria-hidden="true"]').count(), 1);
       for (const o of options) {
         assert.ok((await box(o)).height >= 44);
         await onScreen(page, o);

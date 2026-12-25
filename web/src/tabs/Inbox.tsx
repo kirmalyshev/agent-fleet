@@ -16,6 +16,7 @@ import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
+import {Star} from 'lucide-react';
 import {AnswerCard} from '../AnswerCard.tsx';
 import {Composer, SentFiles} from '../Attach.tsx';
 import {isUploading, plain} from '../attach.ts';
@@ -300,7 +301,9 @@ function OptionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) 
   if (isFinger) order.sort((a, b) => Number(b.i === recommended) - Number(a.i === recommended));
   return order.map(({option, i}) => {
     const {label, detail} = optParts(option);
-    const marks = [i === recommended && 'recommended', i === at && 'current', needsNote(option, item.ask) && 'write a note'].filter(Boolean).join(' · ');
+    const isRecommended = i === recommended;
+    const words = [i === at && 'current', needsNote(option, item.ask) && 'write a note'].filter(Boolean);
+    const marks = [isRecommended && 'recommended', ...words].filter(Boolean).join(' · ');
     return (
       <Button
         key={i}
@@ -320,7 +323,17 @@ function OptionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) 
           <VStack gap={0} style={{minWidth: 0}}>
             <Text display="block" color="inherit" wordBreak="break-word">
               <Text color="inherit" weight="semibold">{shown(label)}</Text>
-              {marks && ` · ${marks}`}
+              {/* A star, which costs a finger's row less than the word; the button's name says it. */}
+              {isRecommended && (
+                <>
+                  {isFinger ? '\u00a0' : ' · '}
+                  <span style={{whiteSpace: 'nowrap'}}>
+                    <Star size={14} fill="currentColor" aria-hidden="true" style={{verticalAlign: '-2px'}} />
+                    {!isFinger && '\u00a0recommended'}
+                  </span>
+                </>
+              )}
+              {words.map(word => ` · ${word}`).join('')}
             </Text>
             {detail && (
               <Text type="supporting" color="inherit" display="block" wordBreak="break-word">
