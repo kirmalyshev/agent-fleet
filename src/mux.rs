@@ -26,7 +26,9 @@ pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
-pub(crate) use t3code::{Settings as T3Settings, T3Code};
+#[cfg(test)]
+pub(crate) use t3code::tests::{SIGNED_OUT, signed_out};
+pub(crate) use t3code::{FirstRun, Settings as T3Settings, T3Code};
 pub(crate) use tmux::Tmux;
 
 /// Which multiplexer a host runs its agents in: machine fleet.toml
@@ -81,6 +83,24 @@ impl Mux {
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {
         !matches!(self, Mux::T3Code(_))
+    }
+
+    /// What became of the run the brief started, on a multiplexer that runs the agent itself and
+    /// so can fail it with no screen to show it; a terminal's screen is read instead.
+    pub(crate) async fn first_run(&self, target: &str) -> Result<FirstRun> {
+        match self {
+            Mux::T3Code(t) => t.first_run(target).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Ok(FirstRun::Started),
+        }
+    }
+
+    /// Why the latest run in `pane` failed, where the multiplexer says so (T3 Code); `None`
+    /// when it did not fail, and on every terminal.
+    pub(crate) async fn run_failure(&self, pane: &str) -> Result<Option<String>> {
+        match self {
+            Mux::T3Code(t) => t.run_failure(pane).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Ok(None),
+        }
     }
 
     /// Whether a `kind` agent's state here is nothing but the words of a file: tmux knows no
