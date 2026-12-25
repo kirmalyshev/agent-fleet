@@ -296,7 +296,8 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
   `.agent-fleet/rebuild.sh --list` names; a machine that merges needs that Bun). `bun run dev`
   serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
   components and theme tokens, no CSS of our own; `bun run --bun astryx component <Name>` prints a
-  component's props.
+  component's props. `web/test/look.test.ts` counts the raw controls, colours and corners that
+  stand outside them and refuses more.
 - **This repo is public.** No hostnames, user names, home paths, tokens, or private project names
   in code, docs, tests, commit messages or PR text. Use `owner/repo`, `/path/to/checkout`,
   `laptop`, `/Users/you`.
