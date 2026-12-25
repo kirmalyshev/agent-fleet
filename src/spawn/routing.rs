@@ -183,6 +183,7 @@ fn choose_host(
     cfg: &FleetConfig,
     state: &State,
     repo: &str,
+    profile: &str,
     kind: &str,
     rule: &HostRule,
     why: &mut Vec<String>,
@@ -258,7 +259,10 @@ fn choose_host(
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
             continue;
         }
-        if let Some(reason) = quota_gate(cfg, state, host, kind, Utc::now()) {
+        let now = Utc::now();
+        if let Some(reason) = quota_gate(cfg, state, host, kind, now)
+            .or_else(|| state.profile_held(host, profile, now))
+        {
             why.push(format!("{host} skipped: {reason}"));
             continue;
         }
@@ -429,13 +433,9 @@ pub fn decide(
     let load = |profile: &str| profile_load(state, profile, &issue.repo);
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
-        quota_gate(
-            cfg,
-            state,
-            &host,
-            &quota_kind(&cfg.profiles[profile]),
-            Utc::now(),
-        )
+        let now = Utc::now();
+        quota_gate(cfg, state, &host, &quota_kind(&cfg.profiles[profile]), now)
+            .or_else(|| state.profile_held(&host, profile, now))
     };
     // A rule that lists several profiles: the least-loaded one with a seat and quota; the list
     // order breaks ties. Load counts this repo's agents and pending requests on every host,
@@ -472,6 +472,7 @@ pub fn decide(
                 cfg,
                 state,
                 &issue.repo,
+                &profile,
                 &quota_kind(&cfg.profiles[&profile]),
                 &rule_for(&profile),
                 &mut why,
@@ -529,6 +530,7 @@ pub fn decide(
         cfg,
         state,
         &issue.repo,
+        &profile,
         &quota_kind(&cfg.profiles[&profile]),
         &rule_for(&profile),
         &mut why,
@@ -545,6 +547,44 @@ pub fn decide(
 mod tests {
     use super::*;
     use crate::spawn::tests::{CFG, actor, agy_valid, cfg, issue, machine_host, req};
+
+    /// #1881: a profile whose agents never start is routed round, like one out of quota.
+    #[test]
+    fn a_held_profile_falls_back_or_is_refused_with_the_reason() {
+        let c = cfg(CFG).unwrap();
+        let mut s = State::default();
+        let pick = |s: &State, profile: Option<&str>| {
+            let o = Overrides {
+                profile,
+                ..Default::default()
+            };
+            decide(&c, &issue("x", &[]), &o, s, "h")
+        };
+        let usual = pick(&s, None).unwrap();
+        let fallback = c.profiles[&usual.profile].fallback.clone();
+        s.breakers.insert(
+            format!("{}:{}", usual.host, usual.profile),
+            crate::stall::Breaker::Open {
+                opened: Utc::now(),
+                since: Utc::now(),
+            },
+        );
+        let e = format!("{:#}", pick(&s, Some(&usual.profile)).unwrap_err());
+        assert!(e.contains("never started work"), "{e}");
+        let got = pick(&s, None).unwrap();
+        assert_eq!(Some(got.profile), fallback);
+        assert!(got.why.contains("never started work"), "{}", got.why);
+
+        // Half an hour on, the probe goes through.
+        s.breakers.insert(
+            format!("{}:{}", usual.host, usual.profile),
+            crate::stall::Breaker::Open {
+                opened: Utc::now() - crate::stall::BREAKER_WAIT,
+                since: Utc::now() - crate::stall::BREAKER_WAIT,
+            },
+        );
+        assert_eq!(pick(&s, None).unwrap().profile, usual.profile);
+    }
 
     #[test]
     fn a_name_herdr_would_refuse_is_refused_with_the_rule_and_an_example() {

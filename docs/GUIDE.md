@@ -76,7 +76,8 @@ protocol can still change without notice.
 
 ## Prerequisites
 
-- **Rust** (stable, with `cargo`) to build. A host that runs `self-update` needs `cargo` too.
+- **Rust** (stable, with `cargo`) to build from source. A host that runs `self-update` needs
+  `cargo` too. A Homebrew install needs neither.
 - **[herdr](https://herdr.dev)**: the agents run in its panes, and the host reads presence from it.
   Or **[Orca](https://orca.dev)** or **tmux** instead, per machine: see [Run on Orca](#run-on-orca)
   and [Run on tmux](#run-on-tmux).
@@ -91,8 +92,13 @@ hub up too. Neither installs or signs in anything.
 
 ## Install
 
-The commands are in [Start with the fleet, step 2](START.md#step-2-install). `self-update` later
-pulls `main` in the same clone and rebuilds, so keep the clone on `main`.
+The commands are in [Start with the fleet, step 2](START.md#step-2-install): Homebrew, which
+installs a release and updates by hand with `brew upgrade agent-fleet`, or a build from source.
+There `self-update` later pulls `main` in the same clone and rebuilds, so keep the clone on
+`main`. In the service files below, a Homebrew install's program is
+`$(brew --prefix)/opt/agent-fleet/bin/agent-fleet` (write the path out), and `PATH` needs
+`$(brew --prefix)/bin`. `brew uninstall` removes the program only: stop the hub, the host and their
+services first.
 
 `agent-fleet init` writes this machine's `fleet.toml`, `brief.md` and `coordinator.md` into the user config dir
 (`~/.config/agent-fleet` on Linux, `instances/<name>` under it for an instance other than
@@ -645,8 +651,8 @@ Three steps on the machine that is to run them:
 The fleet does the rest. Each agent gets a `HOME` of its own, its guard hook in its tree and Grok's
 kernel sandbox. Where herdr's integration for grok is missing, the fleet installs it into your
 `GROK_HOME` (`~/.grok`). A spawn says before it starts when Grok is not installed, is another
-program of that name, or is signed out. A used-up account cannot be asked beforehand: the start
-fails and shows Grok's screen.
+program of that name, or is signed out. A used-up account cannot be asked beforehand: the agent
+starts, meets the limit and shows as blocked on quota, with its lead told.
 
 The profile may pick the model, the reasoning effort and `--permission-mode`. `init` writes
 `auto`: Grok's own review reads each command that needs one and stops what looks dangerous to
@@ -660,7 +666,9 @@ Know before the first spawn:
 - Grok does not ask before every command: in `default` mode `touch` runs unasked. What bounds an
   agent is the sandbox and the guard hook, not the prompt.
 - `git push -u` pushes, but cannot record the upstream: the sandbox keeps `.git/config`.
-- No usage limit is reported, so nothing hands an agent off when the account runs out.
+- A usage limit is seen only once Grok shows it, at the start or later: `ps` shows QUOTA and the
+  lead is told. The screen names no reset, so no `on_quota` handoff runs on a guess, and the fleet
+  reads the screen again after 30 minutes. `Try Again` there is yours to press.
 - It needs herdr for its state; a tmux host does not read its screen.
 - The guard was proven on Grok Build 2.0.25, on Linux, in both modes with a stand-in model
   (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version

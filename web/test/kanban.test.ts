@@ -66,6 +66,18 @@ test('a column is oldest first, done is newest first, and the filter reads what 
   assert.equal(matching(cards, s, '').length, cards.length);
 });
 
+test('a question another card passes on has no card of its own, and its task keeps one', () => {
+  const s = fleet({
+    agents: {w: agent('working'), lead: agent()},
+    tasks: {'task:r/1': task('owned', {owner: 'w', sub: 'working'})},
+    asks: {low: {task: 'task:r/1', by: 'w', question: '?', since: AT}, card: {by: 'lead', question: '?', since: AT}},
+    passed: {low: 'card'},
+  });
+  assert.deepEqual(columns(s), {card: 'you', 'task:r/1': 'working'});
+  // The card withdrawn: the question is its lead's again.
+  assert.deepEqual(columns({...s, passed: undefined, asks: {low: s.asks!.low}}), {low: 'you', lead: 'idle'});
+});
+
 test('a lead’s question comes after the person’s and is not in their count', () => {
   const ask = (since: string) => ({by: 'a', question: '?', since});
   const cards = column(kanbanCards(fleet({asks: {low: ask(AT), mine: ask('2026-01-01T01:00:00Z')}}), NOW), 'you');

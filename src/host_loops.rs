@@ -45,6 +45,7 @@ async fn requests_loop(host: Arc<Host>) {
     let mut leads_seen = crate::standing::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
     let mut unblocked_told = HashSet::new();
+    let mut profiles_told = HashSet::new();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         // A self-update restart is waiting for the work in flight: start none.
@@ -72,6 +73,7 @@ async fn requests_loop(host: Arc<Host>) {
         host.program_screens(state).await;
         host.background_jobs(state).await;
         crate::stuck::handoffs(&host, state, events, &mut warned).await;
+        crate::stuck::tell_held_profiles(&host, state, &mut profiles_told).await;
         crate::stuck::stuck(&host, state, events, &mut stuck_seen).await;
         crate::idle::still_waiting(&host, state).await;
         crate::idle::tell_unblocked(&host, state, &mut unblocked_told).await;

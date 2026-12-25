@@ -13,8 +13,8 @@ before(async () => {
 });
 after(() => browser.close());
 
-async function open(run: (page: Page, hub: Awaited<ReturnType<typeof fakeHub>>) => Promise<void>, width = 1440) {
-  const hub = await fakeHub(600_000, fleet());
+async function open(run: (page: Page, hub: Awaited<ReturnType<typeof fakeHub>>) => Promise<void>, width = 1440, state: object = fleet()) {
+  const hub = await fakeHub(600_000, state);
   const context = await browser.newContext({viewport: {width, height: 900}});
   const problems: string[] = [];
   context.on('weberror', error => problems.push(error.error().message));
@@ -91,6 +91,26 @@ suite('the Kanban tab', {concurrency: availableParallelism()}, () => {
       await low.click();
       assert.equal(await page.getByRole('button', {name: /Keep the name/}).count(), 0);
     }));
+
+  test('a question a card passes on is not shown, nor counted on the tab; with the card withdrawn it is its lead’s again', () => {
+    const state = {...fleet(), passed: {low: 'second'} as Record<string, string>};
+    return open(async (page, hub) => {
+      const tab = page.getByRole('link', {name: /^Kanban/});
+      const count = async () => Number((await tab.innerText()).match(/\d+/)![0]);
+      await question(page, 'Delete the').waitFor();
+      assert.equal(await question(page, 'Rename the column').count(), 0);
+      const before = await count();
+      // Withdrawn unanswered: the hub drops the card and its mark.
+      delete state.passed.low;
+      delete (state.asks as Record<string, unknown>).second;
+      hub.change(items => items.filter(i => i.id !== 'second'));
+      await soon(page, question(page, 'Rename the column').getByText('Its lead answers this one.').waitFor());
+      assert.equal(await question(page, 'Delete the').count(), 0);
+      // The card out, the question it passed on in: as many as before.
+      assert.equal(await count(), before);
+      assert.match((await page.getByRole('button', {name: /^Waiting on you/}).innerText()).replace(/\s+/g, ' '), /Waiting on you 2$/);
+    }, 1440, state);
+  });
 
   test('done and needs-an-owner start closed; a long column shows 50, then all', () =>
     open(async page => {

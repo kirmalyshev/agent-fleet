@@ -11,6 +11,7 @@ mod cleared;
 mod cli;
 mod client;
 mod cmdline;
+mod context_snapshot;
 mod dev;
 mod devin;
 mod doctor;
