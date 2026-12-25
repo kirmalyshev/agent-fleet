@@ -1,13 +1,13 @@
 //! #1402: the scratchpads of ended Claude sessions (`<root>/s/<id>/scratchpad`). Unlike every
 //! other pass, this one takes a whole scratchpad. It goes only when no live session owns it,
-//! nothing holds a file in it and every git repository in it holds no unique work: its clones
-//! and worktrees go at once, what git cannot judge (logs, builds, downloads) once nothing in the
+//! nothing holds a file in it and every git repository in it, and every plain copy of a connected
+//! one (`copies`, #1956), holds no unique work: its clones, copies and worktrees go at once, what git cannot judge (logs, builds, downloads) once nothing in the
 //! scratchpad was written for `LEFTOVER_IDLE`. Unique work keeps the scratchpad at any age.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::{Keep, Phrase, PrHead, Prober, Report};
+use super::{Keep, Phrase, PrHead, Prober, Report, copies};
 
 const LEFTOVER_IDLE: Duration = super::DAILY;
 
@@ -206,6 +206,7 @@ pub(super) async fn remove_trees(
 pub async fn sweep_scratchpads(
     root: &Path,
     configs: &[PathBuf],
+    repos: &[PathBuf],
     probe: Prober,
     pr_head: PrHead,
     rep: &mut Report,
@@ -292,16 +293,23 @@ pub async fn sweep_scratchpads(
             keep(rep, &at, why);
             continue;
         }
+        if let Err((at, why)) = copies::prove(&pad, repos).await {
+            keep(rep, &at, why);
+            continue;
+        }
         // The PR lookups take time: the session and the proof are read again before removing.
         let mut again = Found::default();
         let still = match owned(configs, std::slice::from_ref(&id)).await {
             Ok(l) if l.is_empty() => !kept_by_name(&pad) && walk(&pad, &mut again).is_ok(),
             _ => false,
         };
-        if !still || prove(&pad, &again, pr_head).await.is_err() {
-            keep(rep, &pad, Keep::plain("changed since the proof"));
-            continue;
-        }
+        let copies = match copies::prove(&pad, repos).await {
+            Ok(c) if still && prove(&pad, &again, pr_head).await.is_ok() => c,
+            _ => {
+                keep(rep, &pad, Keep::plain("changed since the proof"));
+                continue;
+            }
+        };
         // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
         if let Err((at, why)) = remove_trees(&again.trees, pr_head, rep).await {
             keep(rep, &at, why);
@@ -314,7 +322,7 @@ pub async fn sweep_scratchpads(
             super::reap_target(&pad, probe, None, rep, crate::cleared::TEMPORARY).await;
             continue;
         }
-        for c in &again.clones {
+        for c in again.clones.iter().chain(&copies) {
             if c.exists() && *c != pad {
                 super::reap_target(c, probe, None, rep, crate::cleared::TEMPORARY).await;
             }
@@ -424,8 +432,133 @@ pub(super) mod tests {
     async fn run(r: &Rig, probe: Prober) -> Report {
         let mut rep = Report::default();
         let configs = std::slice::from_ref(&r.config);
-        sweep_scratchpads(&r.root, configs, probe, no_pr, &mut rep).await;
+        let repos = [r.root.parent().unwrap().join("connected")];
+        sweep_scratchpads(&r.root, configs, &repos, probe, no_pr, &mut rep).await;
         rep
+    }
+
+    /// A connected checkout of two pushed commits, and then one that is not. The second commit
+    /// changes `src/lib.rs`. Returns it and the first commit.
+    fn connected(r: &Rig) -> (PathBuf, String) {
+        let repo = r.root.parent().unwrap().join("connected");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let put = |f: &str, s: &str| std::fs::write(repo.join(f), s).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        put("README.md", "readme");
+        put("src/lib.rs", "one");
+        put("run.sh", "#!/bin/sh\n");
+        let exec = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(repo.join("run.sh"), exec).unwrap();
+        std::os::unix::fs::symlink("README.md", repo.join("link")).unwrap();
+        let commit = |m: &str| {
+            sh(&repo, &["add", "-A"]);
+            sh(&repo, &["commit", "-qm", m]);
+        };
+        commit("first");
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let first = String::from_utf8(head.stdout).unwrap().trim().to_string();
+        put("src/lib.rs", "two");
+        commit("second");
+        sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        put("src/lib.rs", "local");
+        commit("not pushed");
+        sh(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        (repo, first)
+    }
+
+    /// The files of `commit`, without `.git`, at `to`.
+    fn export(repo: &Path, commit: &str, to: &Path) {
+        let from = repo.to_str().unwrap();
+        let at = to.to_str().unwrap();
+        sh(repo.parent().unwrap(), &["clone", "-q", from, at]);
+        sh(to, &["checkout", "-q", commit]);
+        std::fs::remove_dir_all(to.join(".git")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_copy_of_a_pushed_commit_goes_at_once() {
+        let r = rig();
+        let (repo, first) = connected(&r);
+        export(&repo, "origin/main", &r.pad.join("whole"));
+        // An older commit, with a file gone and build output added.
+        let part = r.pad.join("review/part");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        export(&repo, &first, &part);
+        std::fs::remove_file(part.join("run.sh")).unwrap();
+        for dir in ["node_modules", "src/target"] {
+            std::fs::create_dir_all(part.join(dir)).unwrap();
+            std::fs::write(part.join(dir).join("built"), "x").unwrap();
+        }
+        std::fs::write(r.pad.join("notes.md"), format!("reviewed {first}")).unwrap();
+        let rep = run(&r, idle()).await;
+        assert!(!r.pad.join("whole").exists(), "{rep:?}");
+        assert!(!part.exists(), "{rep:?}");
+        assert!(r.pad.join("notes.md").exists(), "a fresh leftover stays");
+    }
+
+    #[tokio::test]
+    async fn a_copy_with_anything_of_its_own_keeps_the_scratchpad_and_names_it() {
+        let changes: [(fn(&Path), &str); 5] = [
+            (
+                |c| std::fs::write(c.join("probe.py"), "x").unwrap(),
+                "probe.py",
+            ),
+            (
+                |c| std::fs::write(c.join("src/lib.rs"), "edited").unwrap(),
+                "src/lib.rs",
+            ),
+            // The content of the commit that was never pushed.
+            (
+                |c| std::fs::write(c.join("src/lib.rs"), "local").unwrap(),
+                "src/lib.rs",
+            ),
+            (
+                |c| {
+                    let none = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+                    std::fs::set_permissions(c.join("run.sh"), none).unwrap();
+                },
+                "run.sh",
+            ),
+            (
+                |c| {
+                    std::fs::remove_file(c.join("link")).unwrap();
+                    std::os::unix::fs::symlink("run.sh", c.join("link")).unwrap();
+                },
+                "link",
+            ),
+        ];
+        for (change, named) in changes {
+            let r = rig();
+            let (repo, _) = connected(&r);
+            let copy = r.pad.join("copy");
+            export(&repo, "origin/main", &copy);
+            change(&copy);
+            let rep = run(&r, idle()).await;
+            assert!(copy.exists(), "{named}: {rep:?}");
+            assert_eq!(
+                rep.kept[0].2,
+                format!("a copy of a connected repository, added or changed: {named}"),
+                "{rep:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_is_no_copy_is_a_leftover_as_before() {
+        let r = rig();
+        connected(&r);
+        // One file in common is not a copy.
+        std::fs::create_dir_all(r.pad.join("out")).unwrap();
+        std::fs::write(r.pad.join("out/README.md"), "readme").unwrap();
+        std::fs::write(r.pad.join("out/log"), "x").unwrap();
+        let rep = run(&r, idle()).await;
+        assert!(r.pad.join("out/log").exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::FreshLeftovers.text(), "{rep:?}");
     }
 
     #[tokio::test]

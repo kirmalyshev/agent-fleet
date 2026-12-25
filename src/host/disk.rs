@@ -1034,6 +1034,7 @@ impl Host {
                     crate::sweep::sweep_scratchpads(
                         &crate::transcripts::scratch_root(),
                         configs,
+                        &job.repos.iter().map(PathBuf::from).collect::<Vec<_>>(),
                         probe,
                         crate::sweep::real_pr_head,
                         &mut pads,

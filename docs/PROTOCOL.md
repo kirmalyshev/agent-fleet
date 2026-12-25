@@ -1968,7 +1968,14 @@ the host re-reads it each minute.
   other layout (a git dir in the checkout or elsewhere, a deinited or removed module, anything
   unknown) keeps the whole clone with that reason. A submodule checkout whose clone is not
   around it stays unproven.
-  Repositories go at once. What git cannot judge (logs, builds,
+  A plain copy of a connected repository (#1956: no `.git`) is judged too. A directory is one
+  when at least two of its files are as in the repository's `origin/HEAD` (or in a pushed commit
+  named beside it), and they are half of its files or half of the commit's. It goes with the
+  repositories when every file in it is as in one pushed commit (a named one, or one of the 200
+  newest on a remote ref), files missing and extra `target/`, `node_modules/`, `.venv/`
+  allowed; else it keeps the scratchpad, with the added or changed files named. A directory
+  that does not look like a copy is a leftover, below.
+  Repositories and such copies go at once. What git cannot judge (logs, builds,
   downloads) keeps the rest of the scratchpad until nothing in it was written for 24 h. Unique
   work, a bare repository or anything unreadable keeps the whole scratchpad at any age, named
   with its reason in the report.

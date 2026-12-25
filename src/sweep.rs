@@ -18,6 +18,7 @@ use crate::state::State;
 
 pub(crate) use keep::{Class, Keep};
 
+mod copies;
 mod keep;
 mod scratchpad;
 mod tmp;
