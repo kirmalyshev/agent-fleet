@@ -868,7 +868,10 @@ A ring is not proof the agent saw it: Claude Code can drop queued input. So ever
 recipient pulls its own mail with `agent-fleet read` at every turn start: it prints each tell sent
 to it (or to a role it holds) that it has not read and that has not expired, delivered or not, oldest first with the
 **original** sender and send time, then writes one `msg.read` per tell (`re` = the send). Only the
-recipient's own `msg.read` counts; one from any other actor is ignored. A tell read before its
+recipient's own `msg.read` counts; one from any other actor is ignored. A tell that started a
+`claude` turn is read when the turn ends (#2160): the `Stop` hook writes its `msg.read` when the
+session's transcript has its doorbell line as that turn's prompt. A line queued behind a running
+turn, a compaction or an interrupt since, a failed turn and any other program leave it unread. A tell read before its
 ring is never rung.
 
 A ring that asks for the ack writes `msg.delivered` with `ack: true`; only such a delivery leaves
