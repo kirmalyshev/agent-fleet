@@ -356,6 +356,17 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
     }));
 
 
+  // A finger's taps are held while a window comes in: 150 ms of that, not the theme's 400 (#2090).
+  test('a tap soon after Start new opens its window lands', () =>
+    open(async page => {
+      await page.getByRole('button', {name: 'Start new'}).tap();
+      const dialog = page.getByRole('dialog');
+      // Real time: the page's clock is the test's, its animations are not.
+      await page.waitForTimeout(250);
+      await dialog.getByText('Build an iOS app for my recipes').tap({force: true});
+      assert.equal(await dialog.getByRole('textbox').inputValue(), 'Build an iOS app for my recipes');
+    }));
+
   test('the toast after Send comes once the window has gone, and a moment later (#1683)', () =>
     open(async page => {
       await page.getByRole('button', {name: 'Start new'}).click();

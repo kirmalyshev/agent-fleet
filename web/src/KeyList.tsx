@@ -6,7 +6,6 @@ import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Keys, Quiet} from './KeyHint.tsx';
 import {KEYS} from './keys.ts';
-import {useEntrance} from './overlay.ts';
 
 /** Two columns of about one height: the tabs' long group alone, the short ones beside it. */
 const COLUMNS = [['Go to'], ['Anywhere', 'In a list', 'On a question', 'In a terminal', 'In Panes']];
@@ -15,9 +14,8 @@ const COLUMNS = [['Go to'], ['Anywhere', 'In a list', 'On a question', 'In a ter
 const FACE = {'--font-family-heading': 'var(--font-family-body)'} as CSSProperties;
 
 export function KeyList({isOpen, onOpenChange}: {isOpen: boolean; onOpenChange: (isOpen: boolean) => void}) {
-  const ref = useEntrance(isOpen);
   return (
-    <Dialog ref={ref} isOpen={isOpen} aria-label="Keyboard shortcuts" onOpenChange={onOpenChange} width={720} maxHeight="85dvh" style={FACE}>
+    <Dialog isOpen={isOpen} aria-label="Keyboard shortcuts" onOpenChange={onOpenChange} width={720} maxHeight="85dvh" style={FACE}>
       {/* Drawn only while open, so no key sits on the page unseen. */}
       {isOpen && (
         <Layout
