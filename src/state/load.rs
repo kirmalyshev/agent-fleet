@@ -6,10 +6,11 @@ use super::*;
 use crate::event::{PrPhase, Verdict};
 use chrono::Duration;
 
-/// The `msg.sent` kinds with which a report waits on its lead.
-const WAIT_KINDS: [&str; 6] = ["READY", "QUESTION", "ASK", "BLOCKED", "DECIDE", "PLAN"];
+/// The `msg.sent` kinds with which a report waits on its lead. `leads` and the time lost
+/// waiting (#2008) read this list and the next one, so they agree on what waiting for a lead is.
+pub(crate) const WAIT_KINDS: [&str; 6] = ["READY", "QUESTION", "ASK", "BLOCKED", "DECIDE", "PLAN"];
 /// The kinds that settle a wait, told to the one who waits. An `ACK` or `INFO` does not.
-const SETTLE_KINDS: [&str; 4] = ["GO", "CHANGES", "ANSWER", "MERGED"];
+pub(crate) const SETTLE_KINDS: [&str; 4] = ["GO", "CHANGES", "ANSWER", "MERGED"];
 /// The kind of a wait on a card (`ask.raised` addressed to the lead).
 pub const CARD: &str = "CARD";
 

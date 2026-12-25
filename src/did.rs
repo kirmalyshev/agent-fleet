@@ -89,13 +89,21 @@ impl Tally {
         let person = e.actor.kind != ActorKind::Host;
         match k {
             Known::MsgSent(m) if person => {
-                self.waiting.replied(&e.actor.id, &m.to, e.ts);
-                if e.actor.kind == ActorKind::Agent
-                    && let Some((repo, n)) = crate::state::pr::pr_of(&m.reference, &m.text)
-                {
-                    let lead = self.leads.contains(&e.actor.id);
-                    self.waiting.named(&repo, n, e, &m.kind, lead);
+                let agent = e.actor.kind == ActorKind::Agent;
+                let lead = self.leads.contains(&e.actor.id);
+                let to = match &self.root {
+                    Some(root) if m.to == COORDINATOR => root.clone(),
+                    _ => m.to.clone(),
+                };
+                if agent {
+                    self.waiting.said(&e.actor.id, &m.kind, e.ts);
+                    if let Some((repo, n)) = crate::state::pr::pr_of(&m.reference, &m.text) {
+                        self.waiting.named(&repo, n, &e.actor.id, lead, e.ts);
+                    }
                 }
+                let waits_on = !lead && (self.leads.contains(&to) || to == COORDINATOR);
+                self.waiting
+                    .told(&e.actor.id, &to, &m.kind, agent, waits_on, e.ts);
                 let is = |kind: &str| m.kind.eq_ignore_ascii_case(kind);
                 if is("ASK") || is("QUESTION") {
                     // The card the hub makes of a question is counted as `ask.raised`.
@@ -217,11 +225,9 @@ impl Tally {
             _ => to,
         };
         if to == COORDINATOR || self.leads.contains(to) {
-            let to = to.to_string();
-            self.waiting.told(&e.actor.id, &to, e.ts);
             self.asked.push(Asked {
                 day: e.ts.date_naive(),
-                lead: Some(to),
+                lead: Some(to.to_string()),
             });
         }
     }
@@ -674,5 +680,63 @@ mod tests {
             [2.0, 4.0, 4.0, 3.0]
         );
         assert!(render(&r).contains("hours waiting for CI"));
+    }
+
+    /// Nothing counts for one whose work has ended: it stands `done` or `idle` after its `DONE`
+    /// or with its PR merged, the task only never closed. New work counts again, and an `ACK`
+    /// settles nothing.
+    #[test]
+    fn an_agent_whose_work_ended_waits_for_nobody() {
+        let at = |h: u32, actor: &str, data: serde_json::Value| {
+            let kind = if actor == "host:h" { "host" } else { "agent" };
+            let v = serde_json::json!({
+                "id": format!("01J{h:023}"), "v": 1, "ts": format!("2026-03-02T{h:02}:00:00Z"),
+                "actor": {"kind": kind, "id": actor}, "project": "p",
+                "task": format!("task:p/{}", h / 10), "type": data["type"], "data": data["data"],
+            });
+            serde_json::from_value::<Event>(v).unwrap()
+        };
+        let task = |h| {
+            let d = serde_json::json!({"type": "task.assigned", "data": {"agent": WORKER}});
+            at(h, LEAD, d)
+        };
+        let state = |h, state: &str| {
+            let d = serde_json::json!({"type": "agent.state",
+                "data": {"agent": WORKER, "state": state}});
+            at(h, "host:h", d)
+        };
+        let said = |h, from: &str, to: &str, kind: &str| {
+            let d = serde_json::json!({"type": "msg.sent",
+                "data": {"to": to, "kind": kind, "ref": "o/r#1", "text": "x"}});
+            at(h, from, d)
+        };
+        let merged = serde_json::json!({"type": "pr.state",
+            "data": {"repo": "o/r", "pr": 1, "state": "merged"}});
+        let mut t = Tally::default();
+        t.add(&role(30, LEAD, "implementation-lead"));
+        for e in [
+            task(1),
+            // 2-4 for the lead: the ACK at 3 is no answer.
+            said(2, WORKER, LEAD, "READY"),
+            state(2, "done"),
+            said(3, LEAD, WORKER, "ACK"),
+            // Merged at 4: nothing until new work at 10.
+            at(4, "host:h", merged),
+            task(10),
+            // 10-12 nobody known; its DONE at 12 ends that.
+            said(12, WORKER, LEAD, "DONE"),
+            // Blocked is waiting, whatever it said: 14-15.
+            state(14, "blocked"),
+            state(15, "done"),
+        ] {
+            t.add(&e);
+        }
+        let got: Vec<_> = t
+            .report("2026-03-03T00:00:00Z".parse().unwrap())
+            .waits
+            .iter()
+            .map(|w| (w.on, w.seconds / 3600))
+            .collect();
+        assert_eq!(got, [(On::Lead, 2), (On::Unknown, 3)]);
     }
 }

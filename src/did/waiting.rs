@@ -1,13 +1,14 @@
 //! Time lost waiting (#2008): the seat-hours in which an agent was up, had a task and stood still,
 //! and whom it waited for. A second counts once: for the operator, else CI, else its lead or a
-//! reviewer, else nobody the log names.
+//! reviewer, else nobody the log names. Nothing counts for one whose work has ended.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{AgentState, Event, PrChecks, PrPhase};
+use crate::event::{AgentState, PrChecks, PrPhase};
+use crate::state::{SETTLE_KINDS, WAIT_KINDS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +33,10 @@ pub struct Wait {
 struct Seat {
     /// Up and not working since then; `None` while it works, or is down or unknown.
     still: Option<DateTime<Utc>>,
+    /// Stood `idle` or `done`, not `blocked`.
+    free: bool,
+    /// Its last tell was a `DONE`.
+    said_done: bool,
     tasks: BTreeSet<String>,
 }
 
@@ -40,8 +45,8 @@ struct Pr {
     /// The first agent, no lead, whose tell named it.
     by: Option<String>,
     pending: bool,
-    /// It told `READY` and no verdict or merge came yet.
-    ready: bool,
+    /// Merged or closed.
+    over: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -50,7 +55,7 @@ pub(super) struct Waiting {
     prs: BTreeMap<(String, u64), Pr>,
     /// Open questions by the id of their event: who asked, and whether the operator.
     cards: BTreeMap<String, (String, bool)>,
-    /// Questions told to a lead and not yet followed by a tell back: (asker, lead).
+    /// What one waits on its lead for, told and not settled: (who, lead).
     told: BTreeSet<(String, String)>,
     leads: BTreeSet<String>,
     lost: BTreeMap<(NaiveDate, On, bool), u64>,
@@ -81,14 +86,22 @@ impl Waiting {
             On::Operator
         } else if mine().any(|p| p.pending) {
             On::Ci
-        } else if card(false)
-            || mine().any(|p| p.ready)
-            || self.told.iter().any(|(by, _)| by == agent)
-        {
+        } else if card(false) || self.told.iter().any(|(by, _)| by == agent) {
             On::Lead
         } else {
             On::Unknown
         }
+    }
+
+    /// It stands `idle` or `done` after its `DONE`, or with its PRs all merged or closed: the
+    /// task was only never closed, and it waits for nobody.
+    fn work_ended(&self, agent: &str, seat: &Seat) -> bool {
+        let mut mine = self
+            .prs
+            .values()
+            .filter(|p| p.by.as_deref() == Some(agent))
+            .peekable();
+        seat.free && (seat.said_done || (mine.peek().is_some() && mine.all(|p| p.over)))
     }
 
     /// Counts what `agent` lost up to `at`, under what it waited for until now. Called before
@@ -100,11 +113,13 @@ impl Waiting {
         }) else {
             return;
         };
-        let on = self.on(agent);
-        let lead = self.leads.contains(agent);
-        by_day(since, at, |day, s| {
-            *self.lost.entry((day, on, lead)).or_default() += s;
-        });
+        if !self.work_ended(agent, &self.seats[agent]) {
+            let on = self.on(agent);
+            let lead = self.leads.contains(agent);
+            by_day(since, at, |day, s| {
+                *self.lost.entry((day, on, lead)).or_default() += s;
+            });
+        }
         if let Some(seat) = self.seats.get_mut(agent) {
             seat.still = Some(at);
         }
@@ -125,7 +140,9 @@ impl Waiting {
             state,
             Some(AgentState::Idle | AgentState::Done | AgentState::Blocked)
         );
-        self.seats.entry(agent.to_string()).or_default().still = still.then_some(at);
+        let seat = self.seats.entry(agent.to_string()).or_default();
+        seat.still = still.then_some(at);
+        seat.free = matches!(state, Some(AgentState::Idle | AgentState::Done));
     }
 
     /// `task` is `agent`'s from now on, or nobody's.
@@ -143,12 +160,18 @@ impl Waiting {
             }
         }
         if let Some(agent) = agent {
+            // What it stood until now is counted by what held until now.
+            self.settle(agent, at);
             // A seat with no task has nothing to count; its time starts with the task.
             let seat = self.seats.entry(agent.to_string()).or_default();
             if seat.tasks.is_empty() {
                 seat.still = seat.still.map(|s| s.max(at));
             }
             seat.tasks.insert(task.to_string());
+            // New work: what was over before it says nothing of this.
+            seat.said_done = false;
+            self.prs
+                .retain(|_, p| !(p.over && p.by.as_deref() == Some(agent)));
         }
     }
 
@@ -160,18 +183,31 @@ impl Waiting {
         }
     }
 
-    /// An agent's tell that names a PR; `lead`: the sender is one.
-    pub(super) fn named(&mut self, repo: &str, pr: u64, e: &Event, kind: &str, lead: bool) {
+    /// An agent's tell names a PR; `lead`: the sender is one.
+    pub(super) fn named(
+        &mut self,
+        repo: &str,
+        pr: u64,
+        agent: &str,
+        lead: bool,
+        at: DateTime<Utc>,
+    ) {
+        if lead {
+            return;
+        }
         let key = (repo.to_ascii_lowercase(), pr);
-        let ready = kind.eq_ignore_ascii_case("READY");
-        let verdict = kind.eq_ignore_ascii_case("CHANGES");
-        let by = self.prs.get(&key).and_then(|p| p.by.clone());
-        let sender = (!lead && !verdict).then(|| e.actor.id.clone());
-        let Some(by) = by.or(sender) else { return };
-        self.settle(&by, e.ts);
-        let p = self.prs.entry(key).or_default();
-        p.by = Some(by);
-        p.ready = (p.ready || ready) && !verdict;
+        if self.prs.get(&key).is_none_or(|p| p.by.is_none()) {
+            self.settle(agent, at);
+            self.prs.entry(key).or_default().by = Some(agent.to_string());
+        }
+    }
+
+    /// What an agent said last: a `DONE` ends its work until it says something else.
+    pub(super) fn said(&mut self, agent: &str, kind: &str, at: DateTime<Utc>) {
+        self.settle(agent, at);
+        if let Some(seat) = self.seats.get_mut(agent) {
+            seat.said_done = kind.eq_ignore_ascii_case("DONE");
+        }
     }
 
     pub(super) fn pr_state(
@@ -189,7 +225,11 @@ impl Waiting {
         let p = self.prs.entry(key).or_default();
         let open = matches!(phase, PrPhase::Open | PrPhase::Draft);
         p.pending = open && checks == Some(PrChecks::Pending);
-        p.ready &= open;
+        p.over = !open;
+        // A merge or a close is the lead's answer to what waited on the PR.
+        if let Some(by) = p.by.clone().filter(|_| !open) {
+            self.told.retain(|(who, _)| *who != by);
+        }
     }
 
     pub(super) fn merged(&mut self, repo: &str, pr: u64, at: DateTime<Utc>) {
@@ -210,17 +250,27 @@ impl Waiting {
         }
     }
 
-    pub(super) fn told(&mut self, by: &str, lead: &str, at: DateTime<Utc>) {
-        self.settle(by, at);
-        self.told.insert((by.to_string(), lead.to_string()));
-    }
-
-    /// Any tell from `lead` to `to` ends what `to` waited for after asking it.
-    pub(super) fn replied(&mut self, lead: &str, to: &str, at: DateTime<Utc>) {
-        let pair = (to.to_string(), lead.to_string());
-        if self.told.contains(&pair) {
-            self.settle(to, at);
-            self.told.remove(&pair);
+    /// A tell of `from` to `to`; `waits_on`: `to` is a lead and `from` none. A kind that
+    /// opens a wait opens one, a kind that settles ends what `to` waits for, from its lead or
+    /// from a person.
+    pub(super) fn told(
+        &mut self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        agent: bool,
+        waits_on: bool,
+        at: DateTime<Utc>,
+    ) {
+        if SETTLE_KINDS.contains(&kind) {
+            let ends = |(who, lead): &(String, String)| who == to && (!agent || lead == from);
+            if self.told.iter().any(ends) {
+                self.settle(to, at);
+                self.told.retain(|w| !ends(w));
+            }
+        } else if agent && waits_on && WAIT_KINDS.contains(&kind) {
+            self.settle(from, at);
+            self.told.insert((from.to_string(), to.to_string()));
         }
     }
 
@@ -256,7 +306,10 @@ impl Waiting {
     pub(super) fn report(&self, now: DateTime<Utc>) -> Vec<Wait> {
         let mut lost = self.lost.clone();
         for (agent, seat) in &self.seats {
-            let Some(since) = seat.still.filter(|_| !seat.tasks.is_empty()) else {
+            let Some(since) = seat
+                .still
+                .filter(|_| !seat.tasks.is_empty() && !self.work_ended(agent, seat))
+            else {
                 continue;
             };
             let (on, lead) = (self.on(agent), self.leads.contains(agent));

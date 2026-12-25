@@ -31,6 +31,7 @@ pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 #[cfg(test)]
 pub use load::area;
 pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
+pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
 pub use restarts::Restart;
 
 mod asks;
