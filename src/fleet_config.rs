@@ -134,6 +134,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
+    /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
+    /// `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub update: Option<toml::Value>,
     /// `[watch_prs]` (`fleet_config::watch_prs`). Read only from the machine's own fleet.toml; accepted
     /// and ignored in a checkout's, as `repos` is.
     #[serde(default)]
@@ -698,7 +704,7 @@ impl Default for LeadLimits {
     fn default() -> Self {
         Self {
             reports: 10,
-            waited_hours: 4.0,
+            waited_hours: 3.0,
             oldest_min: 30,
             hold_min: 30,
         }
@@ -1186,11 +1192,11 @@ pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathB
 /// outright, else the platform's user config dir for agent-fleet for the default instance and
 /// `instances/<name>` under it for every other one, as with the data dirs (`client::Paths`).
 pub fn machine_dir(instance: &str) -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("AGENT_FLEET_CONFIG_DIR") {
-        return Some(PathBuf::from(d));
+    let dir = crate::tmpdir::config_dir()?;
+    if std::env::var_os("AGENT_FLEET_CONFIG_DIR").is_some() {
+        return Some(dir);
     }
-    directories::ProjectDirs::from("", "", "agent-fleet")
-        .map(|p| crate::client::instance_dir(p.config_dir(), instance))
+    Some(crate::client::instance_dir(&dir, instance))
 }
 
 /// The top of the git checkout holding the current directory.

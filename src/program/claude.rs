@@ -1,4 +1,5 @@
-//! Claude Code.
+//! Claude Code. In code, not a file: its settings, dialogs, screen and quota are formats of its
+//! own.
 
 use super::account::{Account, Endpoint, Gate, Quota, Sessions};
 use super::screen::{

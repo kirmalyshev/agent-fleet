@@ -30,7 +30,9 @@ pub(crate) use leads::CLAIM_LAPSE;
 pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 #[cfg(test)]
 pub use load::area;
+// For the time lost waiting (#2045).
 pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
+#[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
 pub use restarts::Restart;
 

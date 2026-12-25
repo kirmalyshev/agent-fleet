@@ -1,5 +1,5 @@
 //! A pattern for a new agent program, not a program: copy this file to `<kind>.rs`, add `mod` and
-//! a line in `PROGRAMS` (`src/program.rs`), and the kind can stand in a profile. Every answer here
+//! a line in `IN_CODE` (`src/program.rs`), and the kind can stand in a profile. Every answer here
 //! is the careful one, the same an unknown kind gets, so each may stay until a live run of the
 //! program shows better. Compiled in tests only: no build of the fleet holds it.
 

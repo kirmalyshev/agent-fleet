@@ -73,7 +73,8 @@ for PR states.
 
 One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated JSON Schema.
 The desktop app is apart, in `desktop/` ([its README](desktop/README.md)): a Tauri window on the
-board, built and tested by `.github/workflows/desktop.yml`, not by the commands above.
+board, built and tested by `.github/workflows/desktop.yml`, not by the commands above. So is the
+phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobile.yml`).
 
 | File | What |
 |---|---|
@@ -115,7 +116,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/state/succession.rs` | A successor takes its predecessor's name (`agent.renamed` rule `succeed`): the hub's check, the fold, and the one place that says which agent an id or a short name means now (`State::current`, `State::agents_named`). |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
-| `src/program.rs` | The agent programs the fleet knows (#1823): `Program`, what is true of one (its names, whether `init` offers it, whether it queues typed input, what proves a compaction, its cache directory, the limit that ends its turn, how its screen is read, how it is started, where its quota is read, which of its command lines are no session), with no default, and the lists made of them. `src/program/<kind>.rs`: one program each. `src/program/screen.rs`: what the programs' screens share, and one function per question the fleet asks a screen (blocked at start, state, input box, typed text, notices), which asks the program's own file. Pure. `src/program/start.rs`: the same for the start: whose settings the fleet replaces, what must show before the brief, the arguments of a start, a resume and a coordinator. `src/program/account.rs`: the same for its account: where its quota is read (`Quota`), when that holds a spawn (`Gate`), which provider a profile is pointed at, whose session files it leaves. `src/program/template.rs`: the file to copy for a new program; its answers are those of an unknown kind, and only tests compile it. |
+| `src/program.rs` | The agent programs the fleet knows (#1823): `Program`, what is true of one (its names, whether `init` offers it, whether it queues typed input, what proves a compaction, its cache directory, the limit that ends its turn, how its screen is read, how it is started, where its quota is read, which of its command lines are no session), with no default, and the lists made of them. `src/program/<kind>.rs`: one program each, where a file cannot say it. `src/program/file.rs`: a program as a file, `programs/<kind>.toml`, shipped or in this machine's config folder; the list of all programs, and why a file was refused. `src/program/screen.rs`: what the programs' screens share, and one function per question the fleet asks a screen (blocked at start, state, input box, typed text, notices), which asks the program's own file. Pure. `src/program/start.rs`: the same for the start: whose settings the fleet replaces, what must show before the brief, the arguments of a start, a resume and a coordinator. `src/program/account.rs`: the same for its account: where its quota is read (`Quota`), when that holds a spawn (`Gate`), which provider a profile is pointed at, whose session files it leaves. `src/program/template.rs`: the file to copy for a new program; its answers are those of an unknown kind, and only tests compile it. |
 | `src/behind.rs` | Whether an agent's program runs an older version than the one installed for it (#1968): which paths tell a version is `Program::version_of`, the process's executable and `PATH` are asked of the platform, the agent is found by its herdr pane. `doctor` asks it for its own machine. |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
@@ -367,7 +368,7 @@ macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` th
 time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The web tests
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
-did. One of the three builds the page from `web/` and fails if the committed file differs.
+did, and `setup-e2e`, which runs `agent-fleet setup` on a clean machine beside them. One of the three builds the page from `web/` and fails if the committed file differs.
 A PR that changes `setup`, its scripts or the Homebrew formula also runs `setup-clean.yml`:
 `scripts/setup-brew.sh` in Homebrew's Linux container. Its Apple Silicon job runs only when the
 workflow is started by hand (`gh workflow run setup-clean.yml`). No publish waits for either.
