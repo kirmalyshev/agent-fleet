@@ -22,6 +22,7 @@ pub(super) const DEVIN: Program = Program {
     compaction: Compaction::After,
     cache_dir: Some("devin"),
     ends_turn_with: Some(StuckCause::RateLimit),
+    turn_prompt: None,
     screen: ProgramScreen {
         blocking: None,
         state: StateReader::Notice(read),
