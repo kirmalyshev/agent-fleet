@@ -4,12 +4,16 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import {BOARD} from './fixture.ts';
+import {inbox} from './fakeHub.ts';
 import {fakeHub} from './harness.ts';
 
 /** What the hub sends as the late part; `undefined`: the page's own. */
 let otherLate: string | undefined;
 const OTHER = '/* agent-fleet late 0000000000000000 */\n';
-const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/late.js' ? otherLate : undefined));
+const SEAT = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
+/** The coordinator's own question: its card stands in the Inbox and beside its pane. */
+const board = {...BOARD, inbox: [{...inbox()[0], id: 'q9'}]};
+const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes: [SEAT]} : path === '/board/late.js' ? otherLate : undefined));
 
 const DESK = {viewport: {width: 1440, height: 900}};
 const LATE = '**/board/late.js';
@@ -134,4 +138,35 @@ test('another build never loads the page again over typed text', async () => {
   } finally {
     otherLate = undefined;
   }
+});
+
+test('what the page’s stores hold is what a late part shows: there is one of each', () =>
+  hub.open(
+    '#tab=inbox&token=good',
+    DESK,
+    async page => {
+      // The hub holds the press and its board does not say so: only the page's own store knows.
+      await page.route('**/board/answer', route => route.fulfill({json: {held: 'h1', until: new Date(Date.now() + 600_000).toISOString()}}));
+      await page.locator('[data-card="q9"]').getByRole('button', {name: /^Yearly first/}).click();
+      await page.locator('[data-card="q9"]').getByRole('button', {name: 'Undo'}).waitFor();
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await page.locator('[data-talk] [data-card="q9"]').getByRole('button', {name: 'Undo'}).waitFor();
+    },
+    // The pane's socket has no hub behind it here.
+    /status of 404|WebSocket/,
+  ));
+
+test('while it is on its way, an answer goes out and the board is asked again', () => {
+  hub.asked.length = 0;
+  return hub.open('#tab=inbox&token=good', DESK, async page => {
+    const go = await held(page);
+    let answered = 0;
+    await page.route('**/board/answer', route => (answered++, route.fulfill({json: {}})));
+    await page.reload();
+    await page.locator('[data-card="q9"]').getByRole('button', {name: /^Yearly first/}).click();
+    const polls = () => hub.asked.filter(path => path === '/board').length;
+    const before = polls();
+    await until(page, async () => answered === 1 && polls() > before);
+    await go();
+  });
 });
