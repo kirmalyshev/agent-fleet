@@ -40,7 +40,7 @@ const toHubs = async () => {
 const listed = () => page(`return [...document.querySelectorAll('#list li button:first-child')].map(b => b.textContent)`);
 const openHub = name => page(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith(${JSON.stringify(name)})).click()`);
 /** What `script` resolves to in the page. */
-const awaited = script => driver.executeAsync(`const done = arguments[arguments.length - 1]; (async () => { ${script} })().then(done, e => done('threw: ' + e));`);
+const awaited = script => driver.execute(`return (async () => { ${script} })().catch(e => "threw: " + e)`);
 
 async function pair(which) {
   const link = `${hubs('link', which)}&name=demo-${which}`;
