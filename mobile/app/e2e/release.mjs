@@ -24,7 +24,8 @@ const driver = await remote({
 });
 
 // The web view gives a page's text and kinds of control, not its ids.
-const showing = text => driver.$(`//*[contains(@text, "${text}") or contains(@content-desc, "${text}")]`);
+// The first of them: a board says "Inbox" more than once.
+const showing = text => driver.$(`(//*[contains(@text, "${text}") or contains(@content-desc, "${text}")])[1]`);
 const button = text => driver.$(`//android.widget.Button[@text="${text}" or @content-desc="${text}"]`);
 const field = () => driver.$('//android.widget.EditText');
 const see = async (element, what, timeout = 60000) => (await element).waitForDisplayed({timeout, timeoutMsg: what});
