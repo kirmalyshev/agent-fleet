@@ -548,7 +548,7 @@ fn pr_that_writes(work: &Path, file: &str) -> String {
 }
 
 /// A change of the page runs WebKit in the container, five times for a change of the web
-/// packages; a red run or a missing image refuses, and only a red run blames the PR.
+/// packages or the theme; a red run or a missing image refuses, and only a red run blames the PR.
 #[test]
 fn a_change_of_the_board_page_runs_webkit_before_it_passes() {
     let t = tempfile::tempdir().unwrap();
@@ -605,8 +605,10 @@ fn a_change_of_the_board_page_runs_webkit_before_it_passes() {
         "{err}"
     );
 
-    let head = pr_that_writes(&work, "web/bun.lock");
-    let (ok, out, err) = gate(&head, &[]);
-    assert!(ok && out.contains("passed 5 of 5"), "{out}{err}");
-    assert_eq!(runs(), 5);
+    for big in ["web/bun.lock", "web/src/theme/fleetTheme.ts"] {
+        let head = pr_that_writes(&work, big);
+        let (ok, out, err) = gate(&head, &[]);
+        assert!(ok && out.contains("passed 5 of 5"), "{big}: {out}{err}");
+        assert_eq!(runs(), 5, "{big}");
+    }
 }

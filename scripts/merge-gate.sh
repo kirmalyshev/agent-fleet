@@ -168,11 +168,11 @@ AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents trip
 mkdir -p "$logs"
 find "$logs" -type f -name '*.log' -mtime +7 -delete
 # The board page (#2113): before the build, as it takes seconds. A change of the web packages
-# runs five times.
+# or the theme runs five times.
 changed=$(git diff --name-only "$base_tip" HEAD)
 if echo "$changed" | grep -Eq '^(src/board-next\.html$|web/)'; then
     runs=1
-    if echo "$changed" | grep -Eq '^web/(package\.json|bun\.lock)$'; then runs=5; fi
+    if echo "$changed" | grep -Eq '^web/(package\.json$|bun\.lock$|src/theme/)'; then runs=5; fi
     step "the board page changed: WebKit, $runs run(s)"
     sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit" || exit 1
 fi
