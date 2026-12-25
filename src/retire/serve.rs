@@ -604,7 +604,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             machine: host.cfg.config_dir.clone(),
                             data_dir: &host.cfg.data_dir,
                             rule: req.request.rule.is_some(),
-                            given_up: false,
+                            given_up: None,
                             prs: &crate::retire::gh_prs,
                         };
                         (

@@ -1460,6 +1460,132 @@ fn service_pids_in(dir: &Path, root: &Path, procs: &Procs) -> HashSet<u32> {
         .collect()
 }
 
+/// A service of one worktree that a retire stops with its tree (#2014): recorded in that
+/// tree's own dev state, its leader still running with the recorded start time. Stricter than
+/// `down`, which also takes a group whose leader is gone.
+pub struct Provable {
+    pub name: String,
+    /// The members of its process group.
+    pub pids: BTreeSet<u32>,
+}
+
+/// Where a retire reads the dev claims: the machine's data dir, nothing created. A test names
+/// its own, and reads none otherwise, never the claims of whoever runs it.
+fn retire_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return TEST_DIR.with_borrow(Clone::clone);
+    #[cfg(not(test))]
+    client::Paths::resolve(client::DEFAULT_INSTANCE)
+        .ok()
+        .map(|p| p.dir.join("dev"))
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) });
+
+/// The state dir of the slot the worktree at `root` holds, under `dir`.
+fn state_of(dir: &Path, root: &Path) -> Option<PathBuf> {
+    let claims = claims_in(dir).ok()?;
+    let (key, slot) = keys(root)
+        .into_iter()
+        .find_map(|k| claims.get(&k).and_then(|c| c.slot().map(|s| (k, s))))?;
+    Some(dir.join(format!("{slot}-{}", id_of(Path::new(&key)))))
+}
+
+/// What `dev up` recorded as running for the worktree at `root`, provable or not.
+fn recorded_of(root: &Path) -> Option<(PathBuf, Recorded)> {
+    let state = state_of(&retire_dir()?, root)?;
+    let rec = read_json(&state.join("state.json")).ok()?;
+    Some((state, rec))
+}
+
+fn leads(g: &Group, procs: &Procs) -> bool {
+    procs.0.contains_key(&(g.pid as u32)) && ours(g, procs)
+}
+
+/// Whether the worktree at `root` has `dev up` services on record.
+pub fn has_services(root: &Path) -> bool {
+    recorded_of(root).is_some_and(|(_, r)| r.running.values().any(|r| r.group().is_some()))
+}
+
+/// The services of the worktree at `root` that `procs` proves (`Provable`).
+pub fn provable(root: &Path, procs: &Procs) -> Vec<Provable> {
+    let Some((_, rec)) = recorded_of(root) else {
+        return Vec::new();
+    };
+    rec.running
+        .iter()
+        .filter_map(|(name, r)| {
+            let g = r.group().filter(|g| leads(g, procs))?;
+            let pids = procs
+                .0
+                .iter()
+                .filter(|(_, p)| p.pgid == Some(g.pid as u32))
+                .map(|(&pid, _)| pid)
+                .collect();
+            Some(Provable {
+                name: name.clone(),
+                pids,
+            })
+        })
+        .collect()
+}
+
+/// Stops those of `names` still proven, as `down` does (`stop`), and drops them from the
+/// record; the ones that are gone.
+pub async fn stop_services(root: &Path, names: Vec<String>) -> Result<Vec<String>> {
+    let Some((state, _)) = recorded_of(root) else {
+        return Ok(Vec::new());
+    };
+    tokio::task::spawn_blocking(move || {
+        let _l = crate::lock::lock_blocking(&state.join("lock"))?;
+        let mut rec: Recorded = read_json(&state.join("state.json"))?;
+        let mut stopped = Vec::new();
+        for name in names {
+            let procs = Procs::read();
+            let Some(g) = rec.running.get(&name).and_then(Run::group) else {
+                continue;
+            };
+            if !leads(g, &procs) {
+                continue;
+            }
+            stop(g);
+            if !alive(g.pid) {
+                rec.running.remove(&name);
+                stopped.push(name);
+            }
+        }
+        write_json(&state.join("state.json"), &rec)?;
+        Ok(stopped)
+    })
+    .await?
+}
+
+/// The record `up` leaves for a service `name` of the worktree at `root`, under `dir`.
+#[cfg(test)]
+pub(crate) fn record_for_test(
+    dir: &Path,
+    slot: u32,
+    root: &str,
+    name: &str,
+    pid: u32,
+    started: DateTime<Utc>,
+) {
+    let mut claims: BTreeMap<String, u32> = read_json(&dir.join("slots.json")).unwrap();
+    claims.insert(root.to_string(), slot);
+    write_json(&dir.join("slots.json"), &claims).unwrap();
+    let state = dir.join(format!("{slot}-{}", id_of(Path::new(root))));
+    fs::create_dir_all(&state).unwrap();
+    let mut rec = Recorded::default();
+    let group = Group {
+        pid: pid as i32,
+        started,
+        env: BTreeMap::new(),
+    };
+    rec.running.insert(name.to_string(), Run::Running(group));
+    write_json(&state.join("state.json"), &rec).unwrap();
+}
+
 /// `dev ls`'s line for the worktree at `root` (`main`: the main checkout, slot 0): its slot,
 /// ports and running services. `None` when it has no slot.
 pub fn line(root: &Path, main: bool, procs: &Procs) -> Option<String> {

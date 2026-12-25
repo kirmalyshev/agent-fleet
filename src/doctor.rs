@@ -141,8 +141,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -171,6 +171,23 @@ pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
         .into_iter()
         .map(|s| finding("shipped", s.path.display().to_string(), s.detail(instance)))
         .collect()
+}
+
+/// The programs of this machine's own folder: where each comes from, and why a file there is no
+/// program. A refused file protects no process of its program from being stopped.
+pub fn program_findings(
+    local: &[(&str, std::path::PathBuf)],
+    refused: &[(std::path::PathBuf, String)],
+) -> Vec<Finding> {
+    let local = local.iter().map(|(kind, file)| {
+        let detail = format!("a program of this machine, from {}", file.display());
+        finding("program", *kind, detail)
+    });
+    let refused = refused.iter().map(|(file, why)| {
+        let detail = format!("refused, so the fleet does not know its program: {why}");
+        finding("program-refused", file.display().to_string(), detail)
+    });
+    local.chain(refused).collect()
 }
 
 /// This machine's Grok Build is of another major version than the fleet's guard was proven on.

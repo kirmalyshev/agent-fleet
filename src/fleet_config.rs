@@ -134,6 +134,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
+    /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
+    /// `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub update: Option<toml::Value>,
     /// `[watch_prs]` (`fleet_config::watch_prs`). Read only from the machine's own fleet.toml; accepted
     /// and ignored in a checkout's, as `repos` is.
     #[serde(default)]
@@ -144,6 +150,11 @@ pub struct FleetConfig {
     /// starts it when it is missing, and by `doctor` (`fleet_config::leads`). Ignored in a checkout's.
     #[serde(default)]
     pub leads: BTreeMap<String, LeadDecl>,
+    /// `[lead_limits."owner/repo"]`: when a lead of the repository is overloaded (#2009). Read
+    /// by `agent-fleet leads` from the machine's own fleet.toml; ignored in a checkout's.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub lead_limits: BTreeMap<String, LeadLimits>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
     /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
     /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
@@ -674,6 +685,32 @@ pub struct LeadDecl {
     pub brief: String,
 }
 
+/// One `[lead_limits."owner/repo"]` entry (#2009): when `agent-fleet leads` calls a lead of that
+/// repository overloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LeadLimits {
+    /// At least this many reports up.
+    pub reports: usize,
+    /// And more agent-hours waited in 4 hours than this,
+    pub waited_hours: f64,
+    /// or three waiting, the oldest longer than this.
+    pub oldest_min: i64,
+    /// Either for this long, not for a moment.
+    pub hold_min: i64,
+}
+
+impl Default for LeadLimits {
+    fn default() -> Self {
+        Self {
+            reports: 10,
+            waited_hours: 3.0,
+            oldest_min: 30,
+            hold_min: 30,
+        }
+    }
+}
+
 pub(crate) fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged, expecting = "a profile name or a list of profile names")]
@@ -1155,11 +1192,11 @@ pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathB
 /// outright, else the platform's user config dir for agent-fleet for the default instance and
 /// `instances/<name>` under it for every other one, as with the data dirs (`client::Paths`).
 pub fn machine_dir(instance: &str) -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("AGENT_FLEET_CONFIG_DIR") {
-        return Some(PathBuf::from(d));
+    let dir = crate::tmpdir::config_dir()?;
+    if std::env::var_os("AGENT_FLEET_CONFIG_DIR").is_some() {
+        return Some(dir);
     }
-    directories::ProjectDirs::from("", "", "agent-fleet")
-        .map(|p| crate::client::instance_dir(p.config_dir(), instance))
+    Some(crate::client::instance_dir(&dir, instance))
 }
 
 /// The top of the git checkout holding the current directory.

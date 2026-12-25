@@ -8230,6 +8230,11 @@ console.log("ok");
         assert!(listed["devices"][0].get("key").is_none(), "{listed}");
         assert_eq!(ask("remove", Some("shared")).await.1["removed"], true);
         assert_eq!(ask("remove", Some("shared")).await.1["removed"], false);
+        let door = hub.lock().unwrap().phones.clone().unwrap();
+        phones::test_pause(door.phones());
+        let (status, said) = ask("pair", Some("shared")).await;
+        assert_eq!(status, 409, "{said}");
+        assert!(said["error"].as_str().unwrap().contains("paused"), "{said}");
     }
 
     /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes
