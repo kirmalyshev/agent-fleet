@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, rejection};
-use axum::extract::{Extension, Query, State as AxState};
+use axum::extract::{ConnectInfo, Extension, Query, State as AxState};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
@@ -251,12 +251,37 @@ pub(super) async fn open_pane(
     if let Err(r) = operator_only(&scope) {
         return reject(r);
     }
-    let (local, fleet, Some(seat)) = seat_of(&hub, &q.agent) else {
+    open(hub, &q.agent, ws, None).await
+}
+
+/// The same on the phones' port: the Noise handshake said who this is, so no token is asked and
+/// one offered is not read.
+pub(super) async fn open_for_phone(
+    AxState(hub): AxState<Shared>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Query(q): Query<PaneQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    if !same_origin(&headers) {
+        return error(StatusCode::FORBIDDEN, "not this hub's own page");
+    }
+    open(hub, &q.agent, ws, Some(peer)).await
+}
+
+async fn open(
+    hub: Shared,
+    agent: &str,
+    ws: Result<WebSocketUpgrade, rejection::WebSocketUpgradeRejection>,
+    peer: Option<Peer>,
+) -> Response {
+    let (local, fleet, Some(mut seat)) = seat_of(&hub, agent) else {
         return error(
             StatusCode::FORBIDDEN,
             "only the coordinator and the domain leads that are up can be opened",
         );
     };
+    seat.peer = peer;
     let sessions = sessions(&local.herdr).await;
     let orca = OrcaPanes::new();
     let target = match locate(&local, fleet.as_deref(), &seat, &sessions, &orca).await {

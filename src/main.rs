@@ -413,7 +413,7 @@ async fn main() -> Result<()> {
                 .map(|d| crate::fleet_config::phones_config(&d))
                 .transpose()
             {
-                Ok(c) => c.flatten().map(|c| c.listen),
+                Ok(c) => c.flatten(),
                 Err(e) => {
                     eprintln!("agent-fleet hub: [phones]: {e:#}; not listening for phones");
                     None
@@ -689,6 +689,8 @@ async fn main() -> Result<()> {
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
+        Cmd::Pair => return cli::phones::pair(&ctx).await,
+        Cmd::Devices { cmd } => return cli::phones::devices(&ctx, cmd.as_ref()).await,
         Cmd::SelfUpdate { host: only } => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.

@@ -91,7 +91,6 @@ pub struct PhonesConfig {
     pub listen: std::net::SocketAddr,
     /// What a pairing code names instead, when phones reach the hub at another address.
     #[serde(default)]
-    #[allow(dead_code)] // `agent-fleet pair` (#1853, the next PR).
     pub address: Option<String>,
 }
 
@@ -108,6 +107,14 @@ pub fn phones_config(dir: &Path) -> Result<Option<PhonesConfig>> {
             "phones.listen = \"{}\": name one address of this machine and a port",
             c.listen
         );
+    }
+    if let Some(a) = &c.address {
+        // It goes into a link as it is.
+        let plain = |ch: char| ch.is_ascii_alphanumeric() || ".-:[]".contains(ch);
+        let port = a.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
+        if !a.chars().all(plain) || !port.is_some_and(|p| p != 0) {
+            bail!("phones.address = {a:?}: a host or an address, a colon and a port");
+        }
     }
     Ok(Some(c))
 }

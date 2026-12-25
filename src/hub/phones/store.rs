@@ -90,6 +90,13 @@ enum Input {
     Present(CodeHash),
 }
 
+/// What asking for a code gives.
+pub enum Offered {
+    /// Shown once: only its hash stays.
+    Code([u8; CODE_LEN]),
+    Paused,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Move {
     Offered,
@@ -203,8 +210,18 @@ impl Phones {
         &self.private
     }
 
+    /// What the app reads from a QR code: where the hub is, the key it must hold to be heard,
+    /// and the code.
+    pub(super) fn link(&self, address: &str, code: &[u8; CODE_LEN]) -> String {
+        format!(
+            "agentfleet://pair?v=1&a={address}&k={}&c={}",
+            hex(&self.public),
+            hex(code)
+        )
+    }
+
     /// What a phone must know before it can say anything to this hub.
-    #[allow(dead_code)] // `agent-fleet pair` (#1853, the next PR).
+    #[cfg(test)]
     pub fn public_key(&self) -> PublicKey {
         self.public
     }
@@ -213,16 +230,17 @@ impl Phones {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A new code, which replaces any earlier one; `None` while pairing is paused. The caller
-    /// shows it once: only its hash stays.
-    #[allow(dead_code)] // `agent-fleet pair` (#1853, the next PR).
-    pub fn offer(&self, now: Moment) -> Result<Option<[u8; CODE_LEN]>> {
+    /// A new code, which replaces any earlier one.
+    pub fn offer(&self, now: Moment) -> Result<Offered> {
         let mut code = [0; CODE_LEN];
         getrandom::fill(&mut code).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
         let mut inner = self.inner();
         let (next, moved) = inner.pairing.next(Input::Offer(hash(&code)), now);
         inner.pairing = next;
-        Ok((moved == Move::Offered).then_some(code))
+        Ok(match moved {
+            Move::Offered => Offered::Code(code),
+            Move::Paired | Move::Refused => Offered::Paused,
+        })
     }
 
     /// Whether the phone that proved it holds `key` may stay. `payload` is what it sent with its
@@ -286,7 +304,6 @@ impl Phones {
         self.paired_mut().remove(key);
     }
 
-    #[allow(dead_code)] // `agent-fleet devices` (#1853, the next PR).
     pub fn devices(&self) -> Vec<Device> {
         self.inner().devices.clone()
     }
@@ -294,7 +311,6 @@ impl Phones {
     /// Forgets the device called `name` and ends its connections; `false` when there is none.
     /// The device is out at once. An error says the file could not be written, so a restart
     /// would bring it back: asking again writes it again.
-    #[allow(dead_code)] // `agent-fleet devices remove` (#1853, the next PR).
     pub fn remove(&self, name: &str) -> Result<bool> {
         let mut inner = self.inner();
         let before = inner.devices.len();
@@ -434,6 +450,13 @@ mod tests {
 
     const KEY: PublicKey = [7; 32];
 
+    fn offer(phones: &Phones, now: Moment) -> Option<[u8; CODE_LEN]> {
+        match phones.offer(now).unwrap() {
+            Offered::Code(code) => Some(code),
+            Offered::Paused => None,
+        }
+    }
+
     fn payload(code: &[u8], name: &str) -> Vec<u8> {
         [code, name.as_bytes()].concat()
     }
@@ -447,7 +470,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let phones = Phones::open(dir.path()).unwrap();
         let now = Moment::now();
-        let code = phones.offer(now).unwrap().unwrap();
+        let code = offer(&phones, now).unwrap();
         assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
         assert!(!phones.admit([8; 32], &payload(&code, "thief"), now));
         // The paired one needs no code.
@@ -460,7 +483,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let phones = Phones::open(dir.path()).unwrap();
         let made = Moment::now();
-        let code = phones.offer(made).unwrap().unwrap();
+        let code = offer(&phones, made).unwrap();
         let late = made.after(CODE_LIFE);
         assert!(!phones.admit(KEY, &payload(&code, "pocket"), late));
         // And it does not come back.
@@ -472,8 +495,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let phones = Phones::open(dir.path()).unwrap();
         let now = Moment::now();
-        let old = phones.offer(now).unwrap().unwrap();
-        let new = phones.offer(now).unwrap().unwrap();
+        let old = offer(&phones, now).unwrap();
+        let new = offer(&phones, now).unwrap();
         assert!(!phones.admit(KEY, &payload(&old, "pocket"), now));
         assert!(phones.admit(KEY, &payload(&new, "pocket"), now));
     }
@@ -483,20 +506,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let phones = Phones::open(dir.path()).unwrap();
         let now = Moment::now();
-        let first = phones.offer(now).unwrap().unwrap();
+        let first = offer(&phones, now).unwrap();
         assert!(phones.admit(KEY, &payload(&first, "pocket"), now));
-        let code = phones.offer(now).unwrap().unwrap();
+        let code = offer(&phones, now).unwrap();
         for _ in 0..MAX_WRONG {
             assert!(!phones.admit([8; 32], &payload(&[0; CODE_LEN], "x"), now));
         }
         // The right code is refused too, and no new one is made.
         assert!(!phones.admit([8; 32], &payload(&code, "x"), now));
-        assert!(phones.offer(now).unwrap().is_none());
+        assert!(offer(&phones, now).is_none());
         assert!(phones.admit(KEY, &[], now));
         // After the pause a new code works; the old one is gone.
         let later = now.after(PAUSE);
         assert!(!phones.admit([8; 32], &payload(&code, "x"), later));
-        let next = phones.offer(later).unwrap().unwrap();
+        let next = offer(&phones, later).unwrap();
         assert!(phones.admit([8; 32], &payload(&next, "x"), later));
     }
 
@@ -510,11 +533,11 @@ mod tests {
             assert!(!phones.admit(KEY, &wrong, now));
         }
         // Nor after a code's time is up.
-        phones.offer(now).unwrap().unwrap();
+        offer(&phones, now).unwrap();
         for _ in 0..4 * MAX_WRONG {
             assert!(!phones.admit(KEY, &wrong, now.after(CODE_LIFE)));
         }
-        let code = phones.offer(now).unwrap().unwrap();
+        let code = offer(&phones, now).unwrap();
         assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
     }
 
@@ -524,10 +547,10 @@ mod tests {
         let phones = Phones::open(dir.path()).unwrap();
         let now = Moment::now();
         for _ in 0..MAX_WRONG {
-            phones.offer(now).unwrap().unwrap();
+            offer(&phones, now).unwrap();
             assert!(!phones.admit(KEY, &payload(&[0; CODE_LEN], "x"), now));
         }
-        assert!(phones.offer(now).unwrap().is_none());
+        assert!(offer(&phones, now).is_none());
     }
 
     #[test]
@@ -535,7 +558,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let phones = Phones::open(dir.path()).unwrap();
         let now = Moment::now();
-        let code = phones.offer(now).unwrap().unwrap();
+        let code = offer(&phones, now).unwrap();
         for _ in 0..=MAX_WRONG {
             assert!(!phones.admit(KEY, &code[..CODE_LEN - 1], now));
             assert!(!phones.admit(KEY, &[], now));
@@ -549,9 +572,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let now = Moment::now();
         let phones = Phones::open(dir.path()).unwrap();
-        let code = phones.offer(now).unwrap().unwrap();
+        let code = offer(&phones, now).unwrap();
         assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
-        let unused = phones.offer(now).unwrap().unwrap();
+        let unused = offer(&phones, now).unwrap();
         let again = Phones::open(dir.path()).unwrap();
         assert_eq!(again.public_key(), phones.public_key());
         assert!(again.admit(KEY, &[], now));
@@ -563,7 +586,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let now = Moment::now();
         let phones = Phones::open(dir.path()).unwrap();
-        let code = phones.offer(now).unwrap().unwrap();
+        let code = offer(&phones, now).unwrap();
         assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
         assert!(!phones.remove("other").unwrap());
         assert!(phones.remove("pocket").unwrap());
@@ -579,7 +602,7 @@ mod tests {
         let long = "n".repeat(500);
         let given = ["a\u{1b}[2J\n\u{202e}b", "same", "same", long.as_str()];
         for (i, name) in given.into_iter().enumerate() {
-            let code = phones.offer(now).unwrap().unwrap();
+            let code = offer(&phones, now).unwrap();
             assert!(phones.admit([i as u8; 32], &payload(&code, name), now));
         }
         let names: Vec<String> = phones.devices().into_iter().map(|d| d.name).collect();
@@ -592,7 +615,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let phones = Phones::open(dir.path()).unwrap();
         let now = Moment::now();
-        let code = phones.offer(now).unwrap().unwrap();
+        let code = offer(&phones, now).unwrap();
         assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
         for file in [KEY_FILE, DEVICES_FILE] {
             assert_eq!(mode(&dir.path().join(file)), 0o600, "{file}");

@@ -1,6 +1,6 @@
 //! The phones' port (#1853): a listener of its own that speaks only Noise XK
-//! (docs/PROTOCOL.md, "Phones"). Inside a connection that passed goes HTTP, served by the router
-//! given to `serve`, which has no route of the hub's. Who may pass is `store`'s to say.
+//! (docs/PROTOCOL.md, "Phones"). Inside a connection that passed goes HTTP, served by the
+//! phones' own router (`routes`). Who may pass is `store`'s to say.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -10,13 +10,19 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use axum::Router;
+use axum::extract::connect_info::Connected;
+use axum::serve::IncomingStream;
 use snow::{Builder, StatelessTransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
+mod routes;
 mod store;
 
+use super::{Scope, Shared};
+use crate::fleet_config::PhonesConfig;
+pub(super) use routes::{Door, operator_routes};
 use store::{Moment, Phones, PublicKey};
 
 const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
@@ -55,14 +61,11 @@ impl Default for Limits {
     }
 }
 
-/// Listens for phones at `addr`, keeping their keys in `dir`, until the process ends. Nothing
-/// here takes the hub down: a key or device file that does not read leaves the port closed, and
-/// an address that will not bind is tried again.
-pub fn start(addr: SocketAddr, dir: &Path) {
-    start_retrying(addr, dir, BIND_RETRY);
-}
-
-fn start_retrying(addr: SocketAddr, dir: &Path, retry: Duration) {
+/// Listens for phones as `config` says, keeping their keys in `dir`, until the process ends.
+/// Nothing here takes the hub down: a key or device file that does not read leaves the port
+/// closed, and an address that will not bind is tried again. `operator` is what a paired phone
+/// may do.
+pub fn start(hub: &Shared, config: PhonesConfig, dir: &Path, operator: Scope) {
     let phones = match Phones::open(dir) {
         Ok(phones) => phones,
         Err(e) => {
@@ -70,6 +73,16 @@ fn start_retrying(addr: SocketAddr, dir: &Path, retry: Duration) {
             return;
         }
     };
+    let address = config.address.unwrap_or_else(|| config.listen.to_string());
+    hub.lock().unwrap().phones = Some(Door {
+        phones: phones.clone(),
+        address,
+    });
+    let app = routes::phone_router(hub.clone(), operator);
+    listen(config.listen, phones, app, BIND_RETRY);
+}
+
+fn listen(addr: SocketAddr, phones: Arc<Phones>, app: Router, retry: Duration) {
     tokio::spawn(async move {
         let mut said = false;
         let listener = loop {
@@ -86,8 +99,7 @@ fn start_retrying(addr: SocketAddr, dir: &Path, retry: Duration) {
             }
         };
         eprintln!("agent-fleet hub: listening for phones on {addr}");
-        // No route yet: the board's own for a phone come with pairing (#1853, the next PR).
-        if let Err(e) = serve(listener, phones, Router::new(), Limits::default()).await {
+        if let Err(e) = serve(listener, phones, app, Limits::default()).await {
             eprintln!("agent-fleet hub: phones: {e:#}");
         }
     });
@@ -122,24 +134,29 @@ impl std::fmt::Debug for Peer {
 
 /// The connections that passed, as `axum::serve` takes them.
 struct Passed {
-    streams: mpsc::Receiver<DuplexStream>,
-    addr: SocketAddr,
+    streams: mpsc::Receiver<(DuplexStream, Peer)>,
 }
 
 impl axum::serve::Listener for Passed {
     type Io = DuplexStream;
-    type Addr = SocketAddr;
+    type Addr = Peer;
 
-    async fn accept(&mut self) -> (DuplexStream, SocketAddr) {
+    async fn accept(&mut self) -> (DuplexStream, Peer) {
         match self.streams.recv().await {
-            Some(stream) => (stream, self.addr),
+            Some(passed) => passed,
             // The accept loop is gone: there is no next one.
             None => std::future::pending().await,
         }
     }
 
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        Ok(self.addr)
+    fn local_addr(&self) -> std::io::Result<Peer> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl Connected<IncomingStream<'_, Passed>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, Passed>) -> Self {
+        stream.remote_addr().clone()
     }
 }
 
@@ -150,10 +167,7 @@ async fn serve(
     limits: Limits,
 ) -> Result<()> {
     let (pass, streams) = mpsc::channel(16);
-    let passed = Passed {
-        streams,
-        addr: listener.local_addr()?,
-    };
+    let passed = Passed { streams };
     let accept = async move {
         // The unfinished handshakes, oldest first; dropping one's end ends it.
         let mut unfinished = VecDeque::<oneshot::Sender<()>>::new();
@@ -197,7 +211,11 @@ async fn serve(
                     return;
                 };
                 let (near, far) = tokio::io::duplex(64 * 1024);
-                if pass.send(far).await.is_err() {
+                let peer = Peer {
+                    phones: phones.clone(),
+                    key,
+                };
+                if pass.send((far, peer)).await.is_err() {
                     return;
                 }
                 let _ = carry(wire, near, noise, &phones, key, limits.idle).await;
@@ -206,7 +224,7 @@ async fn serve(
     };
     tokio::select! {
         () = accept => Ok(()),
-        done = axum::serve(passed, app) => Ok(done?),
+        done = axum::serve(passed, app.into_make_service_with_connect_info::<Peer>()) => Ok(done?),
     }
 }
 
@@ -320,6 +338,26 @@ async fn carry(
         () = quiet => Ok(()),
     }
 }
+
+/// A phone paired in `dir`, for the hub's own tests of what it may do.
+#[cfg(test)]
+pub(super) fn test_peer(dir: &Path) -> (Peer, Arc<Phones>) {
+    let phones = Phones::open(dir).unwrap();
+    let now = Moment::now();
+    let store::Offered::Code(code) = phones.offer(now).unwrap() else {
+        panic!("paused");
+    };
+    let key = [7; 32];
+    assert!(phones.admit(key, &[&code[..], b"pocket"].concat(), now));
+    let peer = Peer {
+        phones: phones.clone(),
+        key,
+    };
+    (peer, phones)
+}
+
+#[cfg(test)]
+pub(super) use routes::phone_router;
 
 #[cfg(test)]
 mod tests;

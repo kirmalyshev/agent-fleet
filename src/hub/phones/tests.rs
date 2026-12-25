@@ -114,9 +114,16 @@ async fn join(hub: &Hub, key: &snow::Keypair, payload: &[u8]) -> Result<Phone> {
     connect(hub.addr, &hub.phones.public_key(), PROLOGUE, key, payload).await
 }
 
+fn code_of(hub: &Hub, now: Moment) -> [u8; store::CODE_LEN] {
+    match hub.phones.offer(now).unwrap() {
+        store::Offered::Code(code) => code,
+        store::Offered::Paused => panic!("paused"),
+    }
+}
+
 /// A payload that pairs: a fresh code and a name.
 fn invite(hub: &Hub, name: &str) -> Vec<u8> {
-    let code = hub.phones.offer(Moment::now()).unwrap().unwrap();
+    let code = code_of(&hub, Moment::now());
     [&code[..], name.as_bytes()].concat()
 }
 
@@ -241,7 +248,7 @@ async fn an_expired_code_is_refused() {
     let hub = hub(Limits::default()).await;
     let then = Moment::now();
     // Made as if the machine's clocks stood eleven minutes earlier.
-    let code = hub.phones.offer(then).unwrap().unwrap();
+    let code = code_of(&hub, then);
     let late = then.after(Duration::from_secs(11 * 60));
     assert!(!hub.phones.admit([1; 32], &code, late));
     assert!(join(&hub, &phone_key(), &code).await.is_err());
@@ -351,7 +358,8 @@ async fn an_address_already_taken_is_bound_once_it_is_free() {
     let dir = tempfile::tempdir().unwrap();
     let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = held.local_addr().unwrap();
-    start_retrying(addr, dir.path(), Duration::from_millis(20));
+    let phones = Phones::open(dir.path()).unwrap();
+    listen(addr, phones, Router::new(), Duration::from_millis(20));
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(held);
     // The port answers again, and as the phones' port: not a byte to a stranger.

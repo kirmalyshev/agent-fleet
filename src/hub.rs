@@ -56,6 +56,8 @@ pub struct Hub {
     images: Option<PathBuf>,
     /// Where the board's uploaded files are kept (#1713); `None`: nowhere.
     files: Option<PathBuf>,
+    /// The phones this hub listens for (#1853); `None`: none.
+    phones: Option<phones::Door>,
     /// The hosts that said they bring those files to their agents, and when.
     fetchers: std::collections::HashMap<String, Instant>,
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
@@ -342,6 +344,7 @@ impl Hub {
             outcomes: BTreeMap::new(),
             images: None,
             files: None,
+            phones: None,
             fetchers: Default::default(),
             images_version: 0,
             events,
@@ -1806,7 +1809,7 @@ pub async fn serve(
     open_asks: bool,
     host: String,
     instance: String,
-    phones: Option<SocketAddr>,
+    phones: Option<crate::fleet_config::PhonesConfig>,
 ) -> Result<()> {
     if let Some(a) = listen.iter().find(|a| a.ip().is_unspecified()) {
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
@@ -1891,10 +1894,12 @@ pub async fn serve(
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
-    if let Some(a) = phones
+    if let Some(config) = phones
         && hub_file.is_some()
     {
-        phones::start(a, db.parent().unwrap_or(Path::new(".")));
+        let dir = db.parent().unwrap_or(Path::new("."));
+        let operator = Scope::Shared(tokens.own.clone());
+        phones::start(&shared, config, dir, operator);
     }
     let app = router_shared(shared.clone(), tokens);
     match exe {
@@ -2064,6 +2069,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         )
         .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
+        .merge(phones::operator_routes())
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
@@ -7651,7 +7657,11 @@ console.log("ok");
                 .local_addr()
                 .unwrap()
         };
-        let (board, phones) = (free(), listen_for_phones.then(free));
+        let board = free();
+        let phones = listen_for_phones.then(|| crate::fleet_config::PhonesConfig {
+            listen: free(),
+            address: None,
+        });
         let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
         let task = tokio::spawn(async move {
             serve(

@@ -7,6 +7,7 @@ pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod merges;
 pub(crate) mod peek;
+pub(crate) mod phones;
 pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -824,6 +825,20 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with = "text")]
         url: bool,
     },
+    /// Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one
+    /// phone. Only in a terminal of your own.
+    Pair,
+    /// The phones paired with this hub and when each was last seen.
+    Devices {
+        #[command(subcommand)]
+        cmd: Option<DevicesCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DevicesCmd {
+    /// Forget a phone: its open connections close at once.
+    Remove { name: String },
 }
 
 fn parse_expect(s: &str) -> Result<i64, String> {
