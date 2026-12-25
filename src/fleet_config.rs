@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::event::Level;
+use crate::program::account::own_account;
 use crate::program::start::{browser_arg_conflict, chosen_log, claude_setup};
 
 mod machine;
@@ -807,14 +808,8 @@ pub(crate) fn quota_kind(profile: &Profile) -> String {
         let labels: Vec<String> = files.iter().map(|f| quota_account_label(f)).collect();
         return format!("{KEY_ACCOUNT}{}", labels.join("+"));
     }
-    if profile.kind == "claude"
-        && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
-        && !dir.is_empty()
-        // `Path` equality ignores a trailing slash. Only the tilde spelling: every machine
-        // must compute the same key, and an absolute home path means something on one of them.
-        && Path::new(dir) != Path::new("~/.claude")
-    {
-        return format!("claude@{}", quota_account_label(dir));
+    if let Some(dir) = own_account(&profile.kind, &profile.env) {
+        return format!("{}@{}", profile.kind, quota_account_label(dir));
     }
     profile.kind.clone()
 }

@@ -43,6 +43,7 @@ mod pr_lifecycle;
 mod presence;
 mod program;
 mod proof;
+mod provider;
 mod prs;
 mod queued;
 mod quiet;
