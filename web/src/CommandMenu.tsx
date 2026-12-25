@@ -9,7 +9,6 @@ import {Bot, ListChecks, LogOut, MessageCircleQuestion, Moon, type LucideIcon} f
 import type {Tab} from './address.ts';
 import {first, search, type Command} from './commands.ts';
 import {Caps, Keys, Quiet} from './KeyHint.tsx';
-import {useEntrance} from './overlay.ts';
 
 type Item = {id: string; label: string; auxiliaryData: {group: string; command: Command}};
 
@@ -51,7 +50,6 @@ export function CommandMenu({
   icons: Record<Tab, {icon: LucideIcon}>;
   onRun: (command: Command) => void;
 }) {
-  const ref = useEntrance(isOpen);
   const {isMobile} = useAppShellMobile();
   const source = useMemo(() => ({search: (query: string) => search(all, query).map(item), bootstrap: () => first(all).map(item)}), [all]);
   const iconOf = ({go}: Command) =>
@@ -78,7 +76,6 @@ export function CommandMenu({
   );
   return (
     <CommandPalette
-      ref={ref}
       isOpen={isOpen}
       onOpenChange={onOpenChange}
       label="Command menu"

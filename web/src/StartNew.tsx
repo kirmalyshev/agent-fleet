@@ -14,7 +14,6 @@ import {GiveTask} from './GiveTask.tsx';
 import {Caps} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
 import {openStartNew, setOpener} from './opener.ts';
-import {useEntrance} from './overlay.ts';
 import {useSeen} from './seen.ts';
 
 const ASKS = 'What should the fleet do?';
@@ -53,7 +52,6 @@ export function TitleStart() {
 export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board['given']>; skew: number; isPromptPage: boolean}) {
   const {isMobile} = useAppShellMobile();
   const [isOpen, setOpen] = useState(false);
-  const ref = useEntrance(isOpen);
   const toast = useToast();
   // With a phone's keyboard up, the window has what is seen above it.
   const covered = useSeen();
@@ -81,7 +79,6 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
   if (!isOpen) return null;
   return (
     <Dialog
-      ref={ref}
       isOpen
       purpose="form"
       aria-label={ASKS}

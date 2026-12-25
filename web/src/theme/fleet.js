@@ -665,7 +665,8 @@ export const fleetTheme = {
     },
     "dialog": {
       "base": {
-        "border": "var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))"
+        "border": "var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))",
+        "--duration-medium-max": "150ms"
       }
     },
     "tab-indicator": {

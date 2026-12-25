@@ -815,6 +815,7 @@
 
   .astryx-dialog {
     border: var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized));
+    --duration-medium-max: 150ms;
   }
 
   .astryx-tab-indicator {
