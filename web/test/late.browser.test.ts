@@ -1,9 +1,11 @@
+import {readFileSync} from 'node:fs';
 // The part of the page the first screen does not need (#2090): when it is asked for, and what a
 // person sees and can do while it is on its way, fails to come, or is another build's.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import {BOARD} from './fixture.ts';
+import {TABS} from '../src/address.ts';
 import {inbox} from './fakeHub.ts';
 import {fakeHub} from './harness.ts';
 
@@ -172,4 +174,29 @@ test('while it is on its way, an answer goes out and the board is asked again', 
     await until(page, async () => answered === 1 && polls() > before);
     await go();
   });
+});
+
+test('an address that names a late tab asks for the late part at once, and once; Inbox does not', async () => {
+  // index.html holds the names itself: they are the tabs but the two the first part draws.
+  const names = /\^\(([a-z|]+)\)\$/.exec(readFileSync(new URL('../index.html', import.meta.url), 'utf8'))![1];
+  assert.deepEqual(names.split('|'), TABS.filter(tab => tab !== 'inbox' && tab !== 'more'));
+  for (const [hash, early] of [['#tab=flow&token=good', true], ['#panes/coordinator', true], ['#tab=inbox&token=good', false]] as const) {
+    hub.asked.length = 0;
+    await hub.open(
+      '#tab=inbox&token=good',
+      DESK,
+      async page => {
+        // The board is held back: only index.html can have asked by then.
+        await page.route('**/board', () => {});
+        const origin = new URL(page.url()).origin;
+        // Away first, so that nothing the first visit still asks is counted.
+        await page.goto('about:blank');
+        hub.asked.length = 0;
+        await page.goto(`${origin}/${hash}`);
+        await page.waitForTimeout(1000);
+        assert.equal(hub.asked.filter(path => path === '/board/late.js').length, early ? 1 : 0, hash);
+      },
+      /status of 404|WebSocket/,
+    );
+  }
 });

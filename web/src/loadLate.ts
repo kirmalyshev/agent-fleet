@@ -45,8 +45,12 @@ function reloadOnce() {
 async function fetched(): Promise<Late> {
   // The dev server builds it as any module.
   if (import.meta.env.DEV) return import('./late.ts');
+  // Asked by index.html already, for an address that names a late tab: used once.
+  const page = window as {earlyLate?: Promise<Response>; agentFleetLate?: Late};
+  const early = page.earlyLate;
+  delete page.earlyLate;
   // Low: a poll of the board and an answer on its way go first.
-  const reply = await fetch('/board/late.js', {signal: AbortSignal.timeout(30000), priority: 'low'});
+  const reply = await (early ?? fetch('/board/late.js', {signal: AbortSignal.timeout(30000), priority: 'low'}));
   // Not found is a hub from before this file; any other failure may pass.
   if (!reply.ok && reply.status !== 404) throw new Error(`the hub answered ${reply.status}`);
   const text = reply.ok ? await reply.text() : '';
@@ -59,7 +63,7 @@ async function fetched(): Promise<Late> {
   script.textContent = text;
   document.head.append(script);
   script.remove();
-  const late = (window as {agentFleetLate?: Late}).agentFleetLate;
+  const late = page.agentFleetLate;
   if (!late) throw new Error('the late part did not run');
   try {
     sessionStorage.removeItem(RELOADED);
