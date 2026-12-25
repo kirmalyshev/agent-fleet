@@ -887,6 +887,7 @@ impl Hub {
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
+        let repos = self.cleanup_repos(&ids, now);
         let sent: Vec<Value> = ids
             .into_iter()
             .take(GIVEN_SHOWN)
@@ -916,7 +917,59 @@ impl Hub {
                 })
             })
             .collect();
-        json!({ "coordinator": self.state.coordinator(), "sent": sent })
+        json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos })
+    }
+
+    /// Each repository a host serves, for the board's offer to have its cleanup scripts written
+    /// (#1902): the agent on them, else the press of the board's task that still waits for one.
+    /// `ids` is every board task, newest first: the one asked for is found however many came
+    /// after it.
+    fn cleanup_repos(
+        &self,
+        ids: &[(chrono::DateTime<chrono::Utc>, &String)],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<Value> {
+        let mut repos: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+        for (host, h) in &self.state.hosts {
+            for repo in &h.repos {
+                repos.entry(repo).or_default().push(host);
+            }
+        }
+        repos
+            .into_iter()
+            .map(|(repo, hosts)| {
+                let agent = crate::repo_scripts::sample_open(&self.state, repo, now);
+                let waits = ids.iter().find_map(|&(since, id)| {
+                    let mail = self.state.mail.get(id);
+                    let work = self.state.given_work.get(id);
+                    let text = mail
+                        .map(|m| m.msg.text.as_str())
+                        .or_else(|| work.map(|w| w.text.as_str()))?;
+                    if !crate::repo_scripts::asks_for_scripts(text, repo) {
+                        return None;
+                    }
+                    let is_dead = mail.is_some_and(|m| {
+                        matches!(m.state(), crate::tell::MailState::DeadLettered { .. })
+                    });
+                    let has_ended = work.is_some_and(|w| {
+                        use crate::state::Outcome;
+                        matches!(self.state.outcome_of(w), Outcome::Done | Outcome::Failed)
+                    });
+                    // An agent started for the repository since: the task has been acted on,
+                    // and what became of it is that agent's to say.
+                    let was_started = self.state.spawns.values().any(|s| {
+                        s.since >= since
+                            && s.request.repo == *repo
+                            && s.request
+                                .agent
+                                .ends_with(&format!("/{}", crate::repo_scripts::sample_name(repo)))
+                    });
+                    let press = mail.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF));
+                    (!is_dead && !has_ended && !was_started).then(|| press.unwrap_or(id))
+                });
+                json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits })
+            })
+            .collect()
     }
 
     /// The agents of one board task's work, each under the one that linked it.
@@ -1081,6 +1134,13 @@ impl Hub {
                     "{text} [the operator's answer to the escalation of host {host}; see to it. Question: \"{}\"]",
                     open.question
                 );
+                if let Some(order) = open
+                    .cause
+                    .as_deref()
+                    .and_then(|c| crate::cleanup_watch::order(c, answer))
+                {
+                    text = format!("{text} {order}");
+                }
                 event::COORDINATOR
             }
             None => open.by.as_str(),
@@ -2139,7 +2199,12 @@ impl Page {
     }
 }
 
-static PAGE: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD));
+/// Which page this binary serves (#1963): the built page's own hash, so an update that leaves
+/// the page as it is names the same one. It is written into the page and sent with `/board`.
+static PAGE_NAME: LazyLock<String> =
+    LazyLock::new(|| format!("{:016x}", fnv1a(FNV_START, BOARD.as_bytes())));
+static PAGE: LazyLock<Page> =
+    LazyLock::new(|| Page::new(BOARD.replacen("__BOARD_PAGE__", &PAGE_NAME, 1).leak()));
 static TERM: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD_TERM));
 
 /// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
@@ -2323,6 +2388,7 @@ async fn get_board(
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    name_page(h);
     h.insert(
         header::ETAG,
         HeaderValue::from_str(&etag).expect("the hub builds ASCII etags"),
@@ -2338,6 +2404,13 @@ async fn get_board(
 
 /// On a `/board` answer: the seconds this hub keeps a `wait`.
 const BOARD_WAIT: header::HeaderName = header::HeaderName::from_static("board-wait");
+const BOARD_PAGE: header::HeaderName = header::HeaderName::from_static("board-page");
+
+/// Tells an open board which page the hub serves now (`PAGE_NAME`).
+fn name_page(h: &mut HeaderMap) {
+    let name = HeaderValue::from_str(&PAGE_NAME).expect("a hex name");
+    h.insert(BOARD_PAGE, name);
+}
 
 fn content_etag(body: &[u8]) -> String {
     format!("W/\"{:016x}\"", fnv1a(FNV_START, body))
@@ -2409,6 +2482,7 @@ fn not_modified(etag: &str, holds: bool) -> Response {
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    name_page(h);
     if holds {
         h.insert(BOARD_WAIT, HeaderValue::from(wait::HOLD.as_secs()));
     }
@@ -4700,10 +4774,10 @@ mod tests {
                     &mut plain,
                 )
                 .unwrap();
-                assert_eq!(plain, super::BOARD);
+                assert_eq!(plain, super::PAGE.plain);
             } else {
                 assert!(!headers.contains_key(header::CONTENT_ENCODING));
-                assert_eq!(body, super::BOARD.as_bytes());
+                assert_eq!(body, super::PAGE.plain.as_bytes());
             }
             let again = get()
                 .header(header::IF_NONE_MATCH, &etag)
@@ -4765,6 +4839,35 @@ mod tests {
         assert_eq!(again.status(), 304);
     }
 
+    /// #1963: the page says which it is, and every `/board` answer which the hub serves.
+    #[tokio::test]
+    async fn the_page_carries_the_name_the_board_answers_with() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let page = http.get(format!("{base}/")).send().await.unwrap();
+        let page = page.text().await.unwrap();
+        let get = || http.get(format!("{base}/board")).bearer_auth("tok");
+        let board = get().send().await.unwrap();
+        let name = board.headers()["board-page"].to_str().unwrap().to_string();
+        assert_eq!(name.len(), 16);
+        let meta = format!("<meta name=\"board-page\" content=\"{name}\"");
+        assert!(page.contains(&meta), "the page names itself");
+        assert!(!page.contains("__BOARD_PAGE__"));
+        // The built file holds the place for it, once.
+        assert_eq!(super::BOARD.matches("__BOARD_PAGE__").count(), 1);
+        let tag = board.headers()[header::ETAG].clone();
+        let same = get()
+            .header(header::IF_NONE_MATCH, tag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same.status(), 304);
+        assert_eq!(same.headers()["board-page"], name.as_str());
+    }
+
     #[tokio::test]
     async fn the_board_page_is_open_and_its_data_is_not() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4774,17 +4877,17 @@ mod tests {
         let http = reqwest::Client::new();
         let page = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(page.status(), 200);
-        assert_eq!(page.text().await.unwrap(), super::BOARD);
+        assert_eq!(page.text().await.unwrap(), super::PAGE.plain);
         for before in ["/?old", "/?new"] {
             let old = http.get(format!("{base}{before}")).send().await.unwrap();
-            assert_eq!(old.text().await.unwrap(), super::BOARD, "{before}");
+            assert_eq!(old.text().await.unwrap(), super::PAGE.plain, "{before}");
         }
         let next = http.get(format!("{base}/?next")).send().await.unwrap();
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap();
         assert!(csp.contains("font-src data:"), "{csp}");
-        assert_eq!(next.text().await.unwrap(), super::BOARD);
+        assert_eq!(next.text().await.unwrap(), super::PAGE.plain);
         let anon = http.get(format!("{base}/board")).send().await.unwrap();
         assert_eq!(anon.status(), 401);
         let board: Value = http
@@ -7346,6 +7449,61 @@ console.log("ok");
         let (status, late) = post("tok", "fix the login", "p1").await;
         assert_eq!((status, &late["duplicate"]), (200, &json!(true)));
         assert_eq!(events(), before);
+    }
+
+    /// #1902: the board's offer for a repository follows the press, then the agent `repo sample`
+    /// would find, however many tasks came after, and comes back when that agent is gone.
+    #[test]
+    fn a_repository_on_the_board_names_its_scripts_agent() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let health = serde_json::from_value(json!({
+            "host": "h", "disk_free": 1, "disk_total": 1, "agents": 1, "repos": ["o/shop"] }))
+        .unwrap();
+        let health = Envelope::new(host, "p", Known::HostHealth(health));
+        h.submit(&serde_json::to_value(health).unwrap()).unwrap();
+        let t0 = chrono::Utc::now();
+        let row = |h: &Hub| h.given(chrono::Utc::now())["repos"][0].clone();
+        assert_eq!(row(&h)["hosts"], json!(["h"]));
+        assert_eq!(
+            (&row(&h)["agent"], &row(&h)["waits"]),
+            (&Value::Null, &Value::Null)
+        );
+        let text = "Set up cleanup for o/shop on h: start one agent";
+        h.give(text, "p1", t0).unwrap();
+        for n in 2..6 {
+            h.give("other work", &format!("p{n}"), t0 + secs(n))
+                .unwrap();
+        }
+        assert_eq!(row(&h)["waits"], "p1");
+
+        let name = crate::repo_scripts::sample_name("o/shop");
+        let worker = format!("agent:h/s/{name}");
+        let request = serde_json::from_value(json!({
+            "host": "h", "repo": "o/shop", "issue": null, "agent": worker, "name": name,
+            "session": "s", "branch": name, "profile": "p", "brief": "b", "why": "",
+        }))
+        .unwrap();
+        let spawn = Envelope::new(agent(root), "p", Known::SpawnRequested(Box::new(request)));
+        h.submit(&serde_json::to_value(spawn).unwrap()).unwrap();
+        presence(&mut h, &worker, Some(AgentState::Working));
+        assert_eq!(row(&h)["agent"], json!(worker));
+        assert_eq!(row(&h)["waits"], Value::Null);
+
+        presence(&mut h, &worker, None);
+        let gone = chrono::Utc::now() + chrono::Duration::hours(1);
+        let after = h.given(gone)["repos"][0].clone();
+        assert_eq!(
+            (&after["agent"], &after["waits"]),
+            (&Value::Null, &Value::Null)
+        );
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.

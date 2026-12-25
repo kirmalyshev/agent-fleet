@@ -182,7 +182,8 @@ the ack. `approve`
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
 question text it applies to. The answer to a host's escalation goes to `coordinator` (whoever
 holds the role when it is delivered), its text naming the host and its question: a host has no
-inbox (#1758). With nobody in the role it waits, and it is never handed on. Every ask from an
+inbox (#1758). For a cleanup offer answered "Have an agent write the cleanup" the text ends with
+the `repo sample` command to run (#1891). With nobody in the role it waits, and it is never handed on. Every ask from an
 agent with a declared role is in the Inbox and
 answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
 tells its lead (`msg.sent`, kind `FYI`, `ref` = the ask). An implementer's ask takes one answer:
@@ -666,7 +667,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state; gzip-encoded when the client accepts it. The CLI and the host ask for that unless the hub runs on their machine: its URL is written as loopback (`localhost`, `127.*`, `::1`) and the instance's own `hub.db` or its write-ahead log was written in the last 10 minutes. The near end of a tunnel has the address but no such log |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag is of the body without its `now`, so an event that changes nothing on the board leaves it; time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it. `?wait=<seconds>` (at most 20) with the board's `ETag` is kept until the board is another one (`200`) or the time is over (`304`); a kept request builds the board at most once a second, for all of them together. An answer says `Board-Wait: 20` when the hub keeps requests; it says nothing on a `wait` refused at once: 32 are kept already, or the hub is about to replace itself |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow; `repos` in it is one `{repo, hosts, agent, waits}` for each repository a host serves: `agent` is the one on its scripts, from the function `repo sample` asks, or null; `waits` is the press of the newest `TASK` asking for them (`Set up cleanup for <owner/repo> on <host>…`), whose work has not ended and that no such agent was started since, or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag is of the body without its `now`, so an event that changes nothing on the board leaves it; time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it. `?wait=<seconds>` (at most 20) with the board's `ETag` is kept until the board is another one (`200`) or the time is over (`304`); a kept request builds the board at most once a second, for all of them together. An answer says `Board-Wait: 20` when the hub keeps requests; it says nothing on a `wait` refused at once: 32 are kept already, or the hub is about to replace itself. Every `200` and `304` has `Board-Page`, the name of the page `GET /` serves now (#1963): a hash of the built page, so only a changed page changes it |
 | `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
 | `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
 | `POST` | `/board/task` | `{text, press}`: the operator gives the fleet work (#1496); shared token only. The hub writes `msg.sent` from `human:board` to `coordinator`, kind `TASK`, `ref` `press:<press>` (1 to 64 characters), `project` the coordinator's session: `200 {id, duplicate, now}`. The same `press` again writes nothing (`duplicate: true`; `id` is empty once the fold has dropped the tell). `400` for an empty text or an event over 64 KiB, `409` when no coordinator is up |
@@ -677,7 +678,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `POST` | `/files?name=<given name>` | the raw bytes of one file for a text to an agent; shared token and the hub's own page (`Origin`) only. `200 {file, name, marker}`; `400` (neither a picture nor UTF-8 text), `403`, `409` (the 512 MiB it shares with the asks' pictures is full, or the hub's disk floor), `413` (over 10 MiB). See Attached files |
 | `GET` | `/files?host=<host>` | a host says it brings attached files; its own token or the shared one |
 | `GET` | `/files/<file>` | one attached file, for any fleet token, as a picture or `text/plain` with `nosniff`; `404` for a name the hub does not have |
-| `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded |
+| `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded. The hub writes the page's own name into it; when `Board-Page` names another, the open board says that a new version is ready and offers Refresh, which fetches `/` past the browser's copy before it reloads. It asks once: if the page it then gets is still the old one, it says so and offers no button |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
 | `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
@@ -1013,6 +1014,13 @@ the recipient's mail or this host's spool stops it). A `READY` written after an 
 `agent-fleet sent` shows the sender each of its tells as `sent`, `unread <age since the last
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
 last three stay in the state for 24 h.
+
+A host's status line (a `HELD`, `IDLE`, `SLOW`, `RATE_LIMIT`, `INFO`, `FYI`, `UNMANAGED` or
+`UNREAD` from a host) is never typed to a working recipient, never left in its mailbox and never
+digested: it waits for the recipient's next `agent-fleet read` (#1162). An `IDLE`, `SLOW` or
+`UNREAD` is also rung once when its recipient is idle or done, which has no next turn to read it
+at (#1930); one ring a pass, as the recipient reads them all on it. The host logs, once per tell
+and reason, why a tell for one of its agents is not rung.
 
 No unread tell is silently discarded. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
 down (`agent.down`) for 10 min (a listing flap that comes back up is not), is a **dead letter**:
@@ -1509,7 +1517,8 @@ how many worktrees may hold any of a set of resources at once.
 | `build` | each host that sent `host.health` in the last 10 min whose `behind_since` is 15 min old or more (it left a commit binary-affecting `origin/main` commits have passed; its self-update did not take), with how long, and the other hosts' commits when they differ. A host that reports no commit is one too when the others report one. That hosts differ is no finding by itself: a macOS host follows only published commits, and reports `behind_since` only once there is a newer published one to take, or after 2 hours with none. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
 
 **Worktrees nobody owns** (#1830). Once a minute the host takes its `ownerless` trees at least
-15 minutes old. It tells the likely maker, while up, to run `agent-fleet worktree claim` (a tell
+15 minutes old, but not the two warm trees of `scripts/merge-gate.sh` beside a checkout
+(`merge-gate.result`, `merge-gate.replay`; #1970). It tells the likely maker, while up, to run `agent-fleet worktree claim` (a tell
 of type `OWNERLESS`, `ref` the path), and after 30 minutes the maker's lead, or the root
 coordinator, to look inside and remove what nothing needs. A tree neither answered for, or with
 no likely maker, goes on the host's one card: an `ask.raised` with cause `ownerless@<host>`
@@ -1985,7 +1994,15 @@ the host re-reads it each minute.
   other layout (a git dir in the checkout or elsewhere, a deinited or removed module, anything
   unknown) keeps the whole clone with that reason. A submodule checkout whose clone is not
   around it stays unproven.
-  Repositories go at once. What git cannot judge (logs, builds,
+  A plain copy of a connected repository (#1956: no `.git`) is judged too. A directory is one
+  when at least two of its files are as in the repository's `origin/HEAD` (or in a pushed commit
+  that the notes name: a directory's name, or a file of at most 64 KiB at the top of the
+  scratchpad or one directory down), and they are half of its files or half of the commit's. It goes with the
+  repositories when every file in it is as in one pushed commit (a named one, or one of the 200
+  newest on a remote ref), files missing and extra `target/`, `node_modules/`, `.venv/`
+  allowed; else it keeps the scratchpad, with the added or changed files named. A directory
+  that does not look like a copy is a leftover, below.
+  Repositories and such copies go at once. What git cannot judge (logs, builds,
   downloads) keeps the rest of the scratchpad until nothing in it was written for 24 h. Unique
   work, a bare repository or anything unreadable keeps the whole scratchpad at any age, named
   with its reason in the report.
@@ -2133,7 +2150,7 @@ the host re-reads it each minute.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g.
   `[".agent-fleet/clean.sh"]`. With no key, a committed `.agent-fleet/clean.sh` is that argv
-  (#1897), proven the same way. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in
+  (#1897), proven the same way. Once a day (#1891), and on a disk-pressure sweep at most once per 30-minute interval, the host runs it in
   the repo's main checkout on its own task (never inside the reaping job) — argv as committed,
   never a shell, 15-minute process-group limit, capped output. argv[0] must be a path inside
   the checkout that is tracked, unmodified, not ignored and identical to the default branch's
@@ -2144,7 +2161,17 @@ the host re-reads it each minute.
   freed. A skipped, failing or hanging command is a kept `clean owner/repo` line there and
   one deduplicated BLOCKED tell, never retried inside a sweep; its dedupe key names the
   repo and failure class, not the changing delta or output tail. In the machine's fleet.toml
-  the key parses but is never run.
+  the key parses but is never run. The script reads `AGENT_FLEET_CLEAN`: `daily` or `pressure`.
+- A sweep or a daily clean whose result was not recorded was cut by what stopped the host: the
+  host that starts again gives its claim in `sweep-last.json` back and runs it again, at most
+  three times in a row, then waits the interval (#1896).
+- `[sweep] left` (the same committed file; else `.agent-fleet/left.sh`; #1891): run after the
+  daily `clean`, proven and bounded the same way. It only lists, one thing a stdout line.
+  The host judges each daily run for three reasons (`fails`, `leftovers`, `missing`), each with
+  its own state in `sweep-last.json`: absent, `suspect` (one bad day), `asked{good}`. The second
+  bad day in a row raises `ask.raised` with `cause` `cleanup:<reason>:<owner/repo>@<host>`,
+  `not_urgent`, at most one open a repository; the seventh good day withdraws it. A run that was
+  skipped, or a failed `left`, moves nothing.
 - `[retire] transcripts` (the machine's fleet.toml; `script` shares the table): with `"delete"`
   a due disk sweep also takes dead claude transcript folders — every `projects` dir of the
   default config dir and each claude profile's, and the per-uid scratch root itself; the
@@ -3951,8 +3978,9 @@ The update is hardened:
   its run mode from `serving` to `draining` — one explicit state behind the one lock the work
   list lives in, so a guard's registration and the mode change cannot slip apart. No new guard
   is handed out: not to a spawn or handoff, not to a removal task (a worktree retire, the disk
-  sweep, the repos' cleans) or a doorbell typing, The restarted process's sweep and
-  delivery loop take these up again; a retire refused here waits for its dead-tree sweep. The host waits until the running ones end, then moves to
+  sweep, the repos' cleans). A doorbell is still typed while the drain waits for other work and
+  more than a minute of it is left, and the drain then waits for that ring too (#1930); after that,
+  none is. The restarted process's sweep and delivery loop take these up again; a retire refused here waits for its dead-tree sweep. The host waits until the running ones end, then moves to
   `exiting` and exits. It waits at most 10 minutes (under the
   15 at which a spawn request is answered `expired`, so one that arrived as the drain began is
   still fresh for the new process), then tells the root coordinator what was cut off and exits

@@ -479,6 +479,8 @@ fn full_sweep_report(
 /// What a sweep task found, applied by the next scan.
 #[derive(Default)]
 struct SweepDone {
+    /// The sweep ran to its end, so its claim stands.
+    ran: bool,
     /// Per reaped agent, the trees still kept.
     reaped: Vec<(String, BTreeSet<String>)>,
     /// Keys of kept lines and asks whose tells were sent.
@@ -494,11 +496,17 @@ struct SweepDone {
     answer: String,
     /// What the due sweep kept (`(path, bytes, why)`): one `sweep.kept` event each (#619).
     kept: Vec<(String, u64, crate::sweep::Keep)>,
+    /// The trees a due sweep kept for files it could not read; `None` when none ran.
+    unreadable: Option<BTreeSet<String>>,
 }
 
 /// What a repo-clean task found, applied by the next scan.
 #[derive(Default, Debug)]
 struct CleanDone {
+    /// The cleans ran to their end, so the daily claims stand.
+    ran: bool,
+    /// What the daily run saw, one entry a repository (#1891).
+    seen: Vec<crate::cleanup_watch::Seen>,
     /// The full clean report, kept in `sweep-last.json`.
     report: Option<String>,
     /// Keys of clean failures whose BLOCKED tells were sent.
@@ -507,7 +515,7 @@ struct CleanDone {
 
 impl Sweeps {
     pub(super) fn load(dir: &Path) -> Self {
-        let schedule = crate::sweep::Schedule::load(dir);
+        let schedule = crate::sweep::Schedule::resume(dir);
         let told = schedule.told().iter().cloned().collect();
         Self {
             attr: crate::sweep::load(dir),
@@ -645,7 +653,14 @@ impl Host {
                         }
                         sw.sent.insert(id);
                     }
-                    sw.apply(done, &self.cfg.data_dir)
+                    if let Some(trees) = done.unreadable.take() {
+                        sw.schedule.note_unreadable(trees, &self.cfg.data_dir);
+                    }
+                    let is_run = done.ran;
+                    sw.apply(done, &self.cfg.data_dir);
+                    if is_run {
+                        sw.schedule.swept(&self.cfg.data_dir);
+                    }
                 }
                 Err(e) => eprintln!("agent-fleet host: disk sweep task: {e}"),
             }
@@ -657,6 +672,11 @@ impl Host {
                     sw.told.extend(done.told);
                     if let Some(r) = done.report {
                         sw.schedule.note_clean(r, &self.cfg.data_dir)
+                    }
+                    self.offer_cleanups(state, &mut sw.schedule, done.seen)
+                        .await;
+                    if done.ran {
+                        sw.schedule.cleaned(&self.cfg.data_dir);
                     }
                 }
                 Err(e) => eprintln!("agent-fleet host: repo clean task: {e}"),
@@ -817,33 +837,41 @@ impl Host {
             now,
             &self.cfg.data_dir,
         );
-        if gone.is_empty() && why.is_none() {
-            return;
-        }
         let registered = self.cfg.checkouts_now();
-        let claude_configs = crate::transcripts::config_dirs_here(
-            registered
-                .as_ref()
-                .map(|c| c.values().cloned().collect())
-                .map_err(|e| format!("connected repos: {e:#}")),
-            self.cfg.config_dir.as_deref(),
-        );
         let checkouts: Vec<(String, PathBuf)> = registered
-            .map(|c| c.into_iter().collect())
+            .as_ref()
+            .map(|c| c.iter().map(|(r, p)| (r.clone(), p.clone())).collect())
             .unwrap_or_else(|e| {
                 eprintln!("agent-fleet host: disk sweep: connected repos: {e:#}");
                 Vec::new()
             });
         // The repos' own `[sweep] clean` joins a due sweep under pressure, at most once an
-        // interval (#430); nobody to run it, or a clean still running, spends no claim. It
-        // goes on its own task: 15 minutes of it must not hold the reaping below.
-        let clean = why.is_some()
-            && !checkouts.is_empty()
-            && !sw.clean_job.running()
-            && sw.schedule.clean_due(home_disk, now, &self.cfg.data_dir);
-        if clean && let Some(w) = why {
-            let dirs = checkouts.clone();
+        // interval (#430), and runs once a day with room on the disk too, with `left` (#1891).
+        // Nobody to run it, or a clean still running, spends no claim. It goes on its own task:
+        // 15 minutes of it must not hold the reaping below.
+        let idle = !checkouts.is_empty() && !sw.clean_job.running();
+        let pressure =
+            why.is_some() && idle && sw.schedule.clean_due(home_disk, now, &self.cfg.data_dir);
+        // Not while an agent is being started here: a cleanup must not race its setup.
+        let is_spawning = state
+            .spawns
+            .values()
+            .any(|s| s.request.host == self.cfg.host && state.spawn_pending(s, Utc::now()));
+        let daily = if idle && !is_spawning {
+            let repos = checkouts.iter().map(|(r, _)| r.as_str());
+            (sw.schedule).daily_due(repos, &self.cfg.host, now, &self.cfg.data_dir)
+        } else {
+            BTreeSet::new()
+        };
+        if pressure || !daily.is_empty() {
+            let dirs: Vec<(String, PathBuf)> = checkouts
+                .iter()
+                .filter(|(r, _)| pressure || daily.contains(r))
+                .cloned()
+                .collect();
             let told = sw.told.clone();
+            let trees = sw.schedule.unreadable().clone();
+            let w = if pressure { "disk pressure" } else { "daily" };
             let host = self.clone();
             sw.clean_job.start(async move {
                 let Some(_busy) = host.busy_guard("repo cleans") else {
@@ -852,9 +880,19 @@ impl Host {
                     );
                     return CleanDone::default();
                 };
-                host.run_repo_cleans(dirs, w, told).await
+                host.run_repo_cleans(dirs, w, told, daily, trees).await
             });
         }
+        if gone.is_empty() && why.is_none() {
+            return;
+        }
+        let claude_configs = crate::transcripts::config_dirs_here(
+            registered
+                .as_ref()
+                .map(|c| c.values().cloned().collect())
+                .map_err(|e| format!("connected repos: {e:#}")),
+            self.cfg.config_dir.as_deref(),
+        );
         let scratch = crate::transcripts::scratch_root();
         let leads: BTreeMap<String, String> = gone
             .iter()
@@ -1034,6 +1072,7 @@ impl Host {
                     crate::sweep::sweep_scratchpads(
                         &crate::transcripts::scratch_root(),
                         configs,
+                        &job.repos.iter().map(PathBuf::from).collect::<Vec<_>>(),
                         probe,
                         crate::sweep::real_pr_head,
                         &mut pads,
@@ -1318,6 +1357,13 @@ impl Host {
             }
             done.report = Some(full.text(why));
             done.kept = full.kept.clone();
+            done.unreadable = Some(
+                full.kept
+                    .iter()
+                    .filter(|(.., why)| why.class() == crate::sweep::Class::Unreadable)
+                    .map(|(p, ..)| p.clone())
+                    .collect(),
+            );
             let cleared = &rep.cleared;
             let sent = crate::sweep::send_selected(&rep, why, &run_told, |kind, text| {
                 let host = self;
@@ -1349,6 +1395,7 @@ impl Host {
             done.answer = answer;
             done.asked = job.asked;
         }
+        done.ran = true;
         done
     }
 
@@ -1465,7 +1512,12 @@ impl Host {
         checkouts: Vec<(String, PathBuf)>,
         why: &'static str,
         told: HashSet<String>,
+        daily: BTreeSet<String>,
+        unreadable: BTreeSet<String>,
     ) -> CleanDone {
+        use crate::cleanup_watch::{Clean, Left, Seen};
+        let pass = if why == "daily" { "daily" } else { "pressure" };
+        let mut looked = Vec::new();
         let mut rep = crate::sweep::Report::default();
         let mut seen = BTreeSet::new();
         for (repo, dir) in &checkouts {
@@ -1473,14 +1525,51 @@ impl Host {
             if !seen.insert(scan::real(&dir.to_string_lossy())) {
                 continue;
             }
-            match crate::sweep::repo_clean(dir).await {
-                Ok(Some(argv)) => crate::sweep::run_repo_clean(repo, dir, &argv, &mut rep).await,
-                Ok(None) => {}
-                Err(e) => rep.keep(format!("clean {repo}"), 0, e),
+            let clean = match crate::sweep::repo_clean(dir).await {
+                Ok(Some(argv)) => {
+                    crate::sweep::run_repo_clean(repo, dir, &argv, pass, &mut rep).await
+                }
+                Ok(None) => Clean::None,
+                Err(e) => {
+                    rep.keep(format!("clean {repo}"), 0, e);
+                    Clean::Unknown
+                }
+            };
+            if !daily.contains(repo) {
+                continue;
             }
+            // After `clean`, so it lists only what that leaves.
+            let left = match crate::sweep::repo_left(dir).await {
+                Ok(Some(argv)) => crate::sweep::run_repo_left(repo, dir, &argv, &mut rep).await,
+                Ok(None) => Left::None,
+                Err(e) => {
+                    rep.keep(format!("left {repo}"), 0, e);
+                    Left::Unknown
+                }
+            };
+            let cfg = crate::fleet_config::load_in(dir, self.cfg.config_dir.as_deref()).ok();
+            let main = scan::real(&dir.to_string_lossy());
+            looked.push(Seen {
+                repo: repo.clone(),
+                clean,
+                left,
+                has_retire: crate::retire::script_of(cfg.as_ref().map(|c| &c.0), dir).is_some(),
+                unreadable: unreadable
+                    .iter()
+                    .filter(|t| {
+                        crate::retire::main_of(Path::new(t))
+                            .is_some_and(|m| scan::real(&m.to_string_lossy()) == main)
+                    })
+                    .cloned()
+                    .collect(),
+            });
         }
         if rep.empty() {
-            return CleanDone::default();
+            return CleanDone {
+                ran: true,
+                seen: looked,
+                ..CleanDone::default()
+            };
         }
         let text = rep.text(why);
         // ponytail: a lost tell is not retried; the report lands in sweep-last.json anyway.
@@ -1493,8 +1582,84 @@ impl Host {
         })
         .await;
         CleanDone {
+            ran: true,
+            seen: looked,
             report: Some(text),
             told: sent,
+        }
+    }
+
+    /// Moves each repository's offers by what the daily run saw, raising or withdrawing the card.
+    /// A card the hub did not take leaves its offer where it was, for the next day.
+    async fn offer_cleanups(
+        &self,
+        state: &State,
+        schedule: &mut crate::sweep::Schedule,
+        seen: Vec<crate::cleanup_watch::Seen>,
+    ) {
+        use crate::cleanup_watch::{Act, Reason, about, card, cause, next, verdict};
+        use crate::state::AskState;
+        let host = &self.cfg.host;
+        let open = || {
+            state.asks.iter().filter_map(|(id, a)| {
+                // Passed on or with an answer on its way is still a card before the operator.
+                let a = match a {
+                    AskState::Open(a) => a,
+                    AskState::Passed(p) => &p.ask,
+                    AskState::Pending(p) => &p.ask,
+                    AskState::Answered(_) | AskState::Withdrawn(_) => return None,
+                };
+                Some((id, a.cause.as_deref()?))
+            })
+        };
+        for seen in seen {
+            // One card of a repository at a time, the one raised just now counted.
+            let mut is_asked = open()
+                .any(|(_, c)| c.starts_with("cleanup:") && c.ends_with(&about(&seen.repo, host)));
+            for reason in Reason::ALL {
+                let cause = cause(reason, &seen.repo, host);
+                let (to, act) = next(schedule.offer(&cause), verdict(reason, &seen));
+                let is_done = match act {
+                    // Another reason's card is open: this one waits as a suspect for its turn.
+                    Some(Act::Raise) if is_asked => false,
+                    Some(Act::Raise) => {
+                        let card = card(reason, &seen, host);
+                        is_asked = self
+                            .publish(self.presence(Known::AskRaised(crate::event::AskRaised {
+                                addressee: None,
+                                passes: vec![],
+                                note_options: vec![],
+                                not_urgent: true,
+                                rule: Some("only a person decides to add a cleanup".into()),
+                                why: Some(card.why),
+                                lead: None,
+                                reference: None,
+                                question: card.question,
+                                options: vec![crate::cleanup_watch::WRITE.into(), "No".into()],
+                                recommendation: Some(crate::cleanup_watch::WRITE.into()),
+                                context: Some(card.context),
+                                cause: Some(cause.clone()),
+                            })))
+                            .await;
+                        is_asked
+                    }
+                    Some(Act::Withdraw) => {
+                        let mut is_all = true;
+                        for (id, _) in open().filter(|(_, c)| *c == cause) {
+                            let body = Known::AskWithdrawn(crate::event::AskWithdrawn {
+                                answer: None,
+                                reason: "the repository's cleanup has been good for a week".into(),
+                            });
+                            is_all &= self.publish(self.presence(body).re(id)).await;
+                        }
+                        is_all
+                    }
+                    _ => true,
+                };
+                if is_done {
+                    schedule.set_offer(&cause, to, &self.cfg.data_dir);
+                }
+            }
         }
     }
 }
@@ -1734,6 +1899,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_bad_days_of_a_repository_raise_one_card() {
+        use crate::cleanup_watch::{Clean, Left, Offer};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        let script = |name: &str, body: &str| {
+            crate::write_script(&repo.join(".agent-fleet").join(name), body);
+        };
+        script(
+            "clean.sh",
+            "#!/bin/sh\n[ \"$AGENT_FLEET_CLEAN\" = daily ]\n",
+        );
+        script("left.sh", "#!/bin/sh\necho '- db_of_a_gone_tree'\n");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "c"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        }
+        let done = host
+            .run_repo_cleans(
+                vec![("o/r".to_string(), repo)],
+                "daily",
+                HashSet::new(),
+                BTreeSet::from(["o/r".to_string()]),
+                BTreeSet::new(),
+            )
+            .await;
+        assert!(done.ran, "a finished run keeps its claim");
+        let seen = done.seen.clone();
+        assert_eq!(seen[0].clean, Clean::Ok, "{:?}", done.report);
+        assert_eq!(
+            seen[0].left,
+            Left::Listed(vec!["- db_of_a_gone_tree".into()])
+        );
+        let mut schedule = crate::sweep::Schedule::default();
+        let state = State::default();
+        let cause = "cleanup:leftovers:o/r@h";
+        host.offer_cleanups(&state, &mut schedule, seen.clone())
+            .await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Suspect));
+        host.offer_cleanups(&state, &mut schedule, seen).await;
+        assert_eq!(schedule.offer(cause), Some(Offer::Asked { good: 0 }));
+        let cards: Vec<String> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                crate::event::Body::Known(Known::AskRaised(a)) => a.cause.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards, [cause]);
+        // With that card open, a second reason waits and raises nothing.
+        let mut open = State::default();
+        for e in &host.replica.lock().unwrap().all().unwrap() {
+            open.apply(e);
+        }
+        let mut failing = done.seen.clone();
+        failing[0].clean = Clean::Failed("exit 1".into());
+        for _ in 0..2 {
+            host.offer_cleanups(&open, &mut schedule, failing.clone())
+                .await;
+        }
+        assert_eq!(schedule.offer("cleanup:fails:o/r@h"), Some(Offer::Suspect));
+    }
+
+    #[tokio::test]
     async fn a_repo_clean_failure_is_told_once_by_the_clean_task() {
         let dir = tempfile::tempdir().unwrap();
         let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
@@ -1770,7 +2021,13 @@ mod tests {
 
         let checkouts = vec![("owner/repo".to_string(), repo)];
         let first = host
-            .run_repo_cleans(checkouts.clone(), "daily", HashSet::new())
+            .run_repo_cleans(
+                checkouts.clone(),
+                "daily",
+                HashSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            )
             .await;
         assert_eq!(first.told.len(), 1, "one failure tell: {first:?}");
         assert!(
@@ -1786,6 +2043,8 @@ mod tests {
                 checkouts,
                 "daily",
                 first.told.iter().cloned().collect::<HashSet<_>>(),
+                BTreeSet::new(),
+                BTreeSet::new(),
             )
             .await;
         assert!(

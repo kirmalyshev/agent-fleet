@@ -9,6 +9,8 @@ import {askBoard} from './useBoard.ts';
 
 /** The task field's place among the presses and the drafts (#1496); an ask's id is never this. */
 export const NEW_TASK = 'new-task';
+/** A repository row's place among the presses (#1902); `Start new`'s text stays its own. */
+export const SETUP = 'setup:';
 
 const DRAFTS = 'agent-fleet-inbox-cards';
 const UNSAVED = 'agent-fleet-inbox-presses';
@@ -52,7 +54,7 @@ async function give({press, answer}: Press): Promise<Reply> {
 }
 
 async function post(press: Press): Promise<Reply> {
-  if (press.ask === NEW_TASK) return give(press);
+  if (press.ask === NEW_TASK || press.ask.startsWith(SETUP)) return give(press);
   // The hub holds it for Undo; one that does not (a rollback past #1276) sends it at once.
   const {status, said} = await call('/board/answer', {...press, hold: true});
   if (status === 409 && said.pending) return {kind: 'other', pending: said.pending};
@@ -70,7 +72,7 @@ async function undo(ask: string, held: string): Promise<Undone> {
 export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), keep: unsaved => write(UNSAVED, unsaved)});
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
+export type Card = {draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
 /** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
 export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};
@@ -90,11 +92,27 @@ function reread(cards: Record<string, Card>) {
   return cards;
 }
 
-let kept: Kept = {filter: '', cards: reread(read<Card>(DRAFTS)), open: {}};
+/** The filter and what was opened, kept for this tab, so a refresh brings them back (#1963). */
+const VIEW = 'agent-fleet-view';
+function view(): Pick<Kept, 'filter' | 'open'> {
+  try {
+    const {filter = '', open = {}} = JSON.parse(sessionStorage.getItem(VIEW) ?? '{}') as Partial<Kept>;
+    return {filter, open};
+  } catch {
+    return {filter: '', open: {}};
+  }
+}
+
+let kept: Kept = {...view(), cards: reread(read<Card>(DRAFTS))};
 const listeners = new Set<() => void>();
 const set = (next: Kept) => {
   kept = next;
   write(DRAFTS, kept.cards);
+  try {
+    sessionStorage.setItem(VIEW, JSON.stringify({filter: kept.filter, open: kept.open}));
+  } catch {
+    // Kept while the page lives.
+  }
   listeners.forEach(tell => tell());
 };
 const subscribe = (listener: () => void) => {
