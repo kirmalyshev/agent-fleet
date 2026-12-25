@@ -302,6 +302,17 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    `Cargo.toml` or is not on `main`.
 4. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
+5. When the release is out, fill the formula from its sums and push it to the tap
+   (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`):
+
+   ```sh
+   gh release download v<version> -p SHA256SUMS
+   scripts/homebrew-formula.sh <version> SHA256SUMS > agent-fleet.rb
+   ```
+
+To try the formula before a release, give the script a `file://` folder that holds the two
+programs and their sums as a third argument, and install the result from a local tap
+(`brew tap-new`).
 
 ## CI
 
