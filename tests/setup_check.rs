@@ -79,11 +79,8 @@ fn await_gone(port: u16, pids: &[u32]) -> (bool, String) {
 fn the_setup_test_waits_for_the_old_hub_and_host_and_names_what_stayed() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let up = held.local_addr().unwrap().port();
-    // Freed at once: it refuses.
-    let refused = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
+    // Nothing listens on port 1, and no other test is given it, as a port freed here could be.
+    let refused = 1;
     let mut old = Command::new("sleep").arg("30").spawn().unwrap();
     let pid = old.id();
 
@@ -98,6 +95,22 @@ fn the_setup_test_waits_for_the_old_hub_and_host_and_names_what_stayed() {
     old.wait().unwrap();
     let (ok, said) = await_gone(refused, &[pid]);
     assert!(ok, "{said}");
+}
+
+/// Waits until `ps` shows each process's command line: right after a spawn it can still be empty.
+fn listed(running: &[std::process::Child]) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let shown = |child: &std::process::Child| {
+        let out = Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &child.id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains("bin/agent-fleet ")
+    };
+    while !running.iter().all(shown) {
+        assert!(std::time::Instant::now() < until, "ps never showed them");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// The host is found by its command line, as `setup` types it: not by what another fleet runs.
@@ -128,6 +141,7 @@ fn the_setup_test_finds_the_hosts_that_run_its_own_program_only() {
         start(t.path(), "hub"),
         start(other.path(), "host"),
     ];
+    listed(&running);
     let out = Command::new("sh")
         .args(["-c", &format!("set -eu\nhosts() {{\n{body}\n}}\nhosts")])
         .env("t", t.path())
