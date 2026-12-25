@@ -1227,6 +1227,7 @@ impl Host {
         let mut dust: Job<()> = Job::default();
         // What `repo_scripts` last found; none until the first look ends.
         let cleanup = Arc::new(Mutex::new(None::<Vec<String>>));
+        let failed = Arc::new(Mutex::new(crate::repo_scripts::FailedFetches::new()));
         let mut look: Job<()> = Job::default();
         let mut listed: Option<Listed> = None;
         let mut files_pruned: Option<Instant> = None;
@@ -1277,11 +1278,17 @@ impl Host {
             }
             if !look.running() && look.last().is_none_or(|t| t.elapsed() >= CLEANUP_EVERY) {
                 // Off the loop: it fetches.
-                let (found, host) = (cleanup.clone(), self.clone());
+                let (found, failed, host) = (cleanup.clone(), failed.clone(), self.clone());
                 look.start(async move {
                     let looked = tokio::task::spawn_blocking(move || {
                         let checkouts = host.cfg.checkouts_now().ok()?;
-                        Some(crate::repo_scripts::with_cleanup(&checkouts))
+                        let now = std::time::Instant::now();
+                        let mut failed = failed.lock().unwrap();
+                        Some(crate::repo_scripts::with_cleanup(
+                            &checkouts,
+                            &mut failed,
+                            now,
+                        ))
                     });
                     if let Ok(Some(repos)) = looked.await {
                         *found.lock().unwrap() = Some(repos);

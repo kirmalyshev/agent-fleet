@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 
@@ -318,19 +319,39 @@ pub fn sample_name(repo: &str) -> String {
 /// How long one fetch may take.
 const FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a checkout whose fetch failed is left alone: where the remote needs a person (a key's
+/// passphrase or touch, a keychain window), every try may ask them again.
+const FETCH_AGAIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// When each checkout's fetch last failed.
+pub type FailedFetches = BTreeMap<PathBuf, Instant>;
+
 /// The connected repositories whose default branch has both cleanup scripts, so the board offers
 /// to write none (#1902). One that lacks them is fetched first, so a merge is seen.
-pub fn with_cleanup(checkouts: &BTreeMap<String, PathBuf>) -> Vec<String> {
+pub fn with_cleanup(
+    checkouts: &BTreeMap<String, PathBuf>,
+    failed: &mut FailedFetches,
+    now: Instant,
+) -> Vec<String> {
     let has = |at: &Path| {
         [Script::Clean, Script::Left]
             .iter()
             .all(|s| crate::git::on_default_branch(at, s.path()))
     };
-    let fetched = |at: &Path| {
+    let mut fetched = |at: &Path| {
+        if failed
+            .get(at)
+            .is_some_and(|&then| now.duration_since(then) < FETCH_AGAIN)
+        {
+            return has(at);
+        }
         let mut fetch = crate::git::untrusted(at, &["fetch", "--quiet", "origin"]);
         fetch.env("GIT_TERMINAL_PROMPT", "0");
         // A fetch that fails leaves what was fetched before to say it.
-        let _ = crate::kill::limited_sync(fetch, FETCH_LIMIT);
+        match crate::kill::limited_sync(fetch, FETCH_LIMIT) {
+            Ok(out) if out.status.success() => failed.remove(at),
+            _ => failed.insert(at.to_path_buf(), now),
+        };
         has(at)
     };
     checkouts
@@ -456,20 +477,63 @@ mod tests {
         let from = origin.path().to_str().unwrap();
         git(clone.path(), &["clone", "-q", from, "."]);
         let checkouts = BTreeMap::from([("o/shop".to_string(), clone.path().to_path_buf())]);
-        assert!(with_cleanup(&checkouts).is_empty());
+        let mut failed = FailedFetches::new();
+        let mut look = || with_cleanup(&checkouts, &mut failed, Instant::now());
+        assert!(look().is_empty());
         write(origin.path()).unwrap();
         commit(origin.path());
-        assert!(
-            with_cleanup(&checkouts).is_empty(),
-            "the samples are no scripts"
-        );
+        assert!(look().is_empty(), "the samples are no scripts");
         for s in [Script::Clean, Script::Left] {
             std::fs::write(origin.path().join(s.path()), "#!/bin/sh\n").unwrap();
         }
         commit(origin.path());
         // The clone's own files are still those of the day it was made.
-        assert_eq!(with_cleanup(&checkouts), ["o/shop"]);
+        assert_eq!(look(), ["o/shop"]);
         assert!(!clone.path().join(Script::Clean.path()).exists());
+    }
+
+    #[test]
+    fn a_failed_fetch_is_not_tried_again_for_an_hour() {
+        let origin = repo();
+        let clone = tempfile::tempdir().unwrap();
+        let from = origin.path().to_str().unwrap();
+        git(clone.path(), &["clone", "-q", from, "."]);
+        let checkouts = BTreeMap::from([("o/shop".to_string(), clone.path().to_path_buf())]);
+        std::fs::create_dir_all(origin.path().join(".agent-fleet")).unwrap();
+        for s in [Script::Clean, Script::Left] {
+            std::fs::write(origin.path().join(s.path()), "#!/bin/sh\n").unwrap();
+        }
+        commit(origin.path());
+        let url = |to: &str| git(clone.path(), &["remote", "set-url", "origin", to]);
+        url("/no/such/remote");
+        let (mut failed, t0) = (FailedFetches::new(), Instant::now());
+        assert!(with_cleanup(&checkouts, &mut failed, t0).is_empty());
+        // The remote answers again, and the next look does not ask it.
+        url(from);
+        let soon = t0 + FETCH_AGAIN / 12;
+        assert!(with_cleanup(&checkouts, &mut failed, soon).is_empty());
+        // What something else fetches is seen all the same.
+        git(clone.path(), &["fetch", "-q", "origin"]);
+        assert_eq!(with_cleanup(&checkouts, &mut failed, soon), ["o/shop"]);
+    }
+
+    #[test]
+    fn a_failed_fetch_is_tried_again_after_the_hour() {
+        let origin = repo();
+        let clone = tempfile::tempdir().unwrap();
+        let from = origin.path().to_str().unwrap();
+        git(clone.path(), &["clone", "-q", from, "."]);
+        let checkouts = BTreeMap::from([("o/shop".to_string(), clone.path().to_path_buf())]);
+        std::fs::create_dir_all(origin.path().join(".agent-fleet")).unwrap();
+        for s in [Script::Clean, Script::Left] {
+            std::fs::write(origin.path().join(s.path()), "#!/bin/sh\n").unwrap();
+        }
+        commit(origin.path());
+        let t0 = Instant::now();
+        let mut failed = FailedFetches::from([(clone.path().to_path_buf(), t0)]);
+        let later = with_cleanup(&checkouts, &mut failed, t0 + FETCH_AGAIN);
+        assert_eq!(later, ["o/shop"]);
+        assert!(failed.is_empty());
     }
 
     #[tokio::test]
