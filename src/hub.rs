@@ -7641,6 +7641,51 @@ console.log("ok");
         assert!(hub_file_addr(&[]).is_err());
     }
 
+    /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes
+    /// its key before anything else is served.
+    async fn phones_opened(own_db: bool, listen_for_phones: bool) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let free = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        };
+        let (board, phones) = (free(), listen_for_phones.then(free));
+        let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        let task = tokio::spawn(async move {
+            serve(
+                &[board],
+                &db,
+                own_db.then_some(hub_file.as_path()),
+                Tokens::new("t".into()),
+                false,
+                "h".into(),
+                "i".into(),
+                phones,
+            )
+            .await
+        });
+        let page = format!("http://{board}/");
+        for _ in 0..500 {
+            if reqwest::get(&page).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reqwest::get(&page).await.is_ok(), "the hub serves");
+        let opened = dir.path().join("phone-key").exists();
+        task.abort();
+        opened
+    }
+
+    #[tokio::test]
+    async fn only_the_instances_own_hub_with_a_phones_section_listens_for_phones() {
+        assert!(phones_opened(true, true).await);
+        assert!(!phones_opened(false, true).await);
+        assert!(!phones_opened(true, false).await);
+    }
+
     #[tokio::test]
     async fn refuses_unspecified_listen_address() {
         let dir = tempfile::tempdir().unwrap();

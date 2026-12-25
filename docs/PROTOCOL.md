@@ -4178,11 +4178,14 @@ further. It closes after message 3, or later, when:
 
 - the key is not paired and the payload holds no code that is open: none was made, it was used,
   or it is 10 minutes old;
-- pairing is paused: 5 wrong codes, counted until one succeeds, pause it for 10 minutes and end
-  the open code. Paired phones go on;
+- pairing is paused: 5 wrong codes, shown while a code is open and counted until one succeeds,
+  pause it for 10 minutes and end the open code. Paired phones go on. Who knows the hub's public
+  key, a removed phone included, can do this while a code is open; a hub restart ends the pause,
+  and only a new `phone-key` shuts them out;
 - the device is removed: its open connections end at once, and it is unknown from then on;
 - a frame does not decrypt (altered, replayed or out of order);
-- the handshake takes over 10 s, 32 others are unfinished, or 256 connections are open;
+- the handshake takes over 10 s, or it is the oldest of 32 unfinished ones when one more
+  arrives, or 256 connections are open;
 - nothing moved on the connection for 10 minutes.
 
 **Pairing.** A code is 128 random bits, good for 10 minutes and one use; a new one replaces the

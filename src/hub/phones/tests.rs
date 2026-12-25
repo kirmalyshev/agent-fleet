@@ -303,20 +303,20 @@ async fn a_handshake_that_stalls_is_dropped() {
 }
 
 #[tokio::test]
-async fn unfinished_handshakes_are_capped() {
+async fn silent_connections_do_not_keep_a_phone_out() {
     let hub = hub(Limits {
         pending: 1,
+        // Long, so only the newcomer can end the silent one in time.
+        handshake: Duration::from_secs(60),
         ..Limits::default()
     })
     .await;
-    let key = phone_key();
-    let code = invite(&hub, "pocket");
     let mut silent = TcpStream::connect(hub.addr).await.unwrap();
-    // The one place is taken: the next is closed without a byte.
-    assert!(join(&hub, &key, &code).await.is_err());
-    silent.shutdown().await.unwrap();
-    until_closed(&mut silent).await;
-    join(&hub, &key, &code).await.unwrap();
+    let mut phone = join(&hub, &phone_key(), &invite(&hub, "pocket"))
+        .await
+        .unwrap();
+    assert!(phone.get("/ping").await.ends_with("pong"));
+    assert_eq!(until_closed(&mut silent).await, b"");
 }
 
 #[tokio::test]
@@ -347,9 +347,36 @@ async fn a_connection_that_carries_nothing_is_ended() {
 }
 
 #[tokio::test]
-async fn an_address_already_taken_is_tried_again_and_the_key_is_made_anyway() {
+async fn an_address_already_taken_is_bound_once_it_is_free() {
     let dir = tempfile::tempdir().unwrap();
     let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    start(held.local_addr().unwrap(), dir.path());
-    assert!(dir.path().join("phone-key").exists());
+    let addr = held.local_addr().unwrap();
+    start_retrying(addr, dir.path(), Duration::from_millis(20));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    // The port answers again, and as the phones' port: not a byte to a stranger.
+    let mut wire = loop {
+        match TcpStream::connect(addr).await {
+            Ok(wire) => break wire,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    wire.write_all(&[0, 0]).await.unwrap();
+    assert_eq!(until_closed(&mut wire).await, b"");
+}
+
+/// The look at each frame, without the removal's own notice.
+#[tokio::test]
+async fn a_frame_from_a_phone_no_longer_paired_goes_nowhere() {
+    let hub = hub(Limits::default()).await;
+    let key = phone_key();
+    let mut phone = join(&hub, &key, &invite(&hub, "pocket")).await.unwrap();
+    phone.get("/ping").await;
+    let public = PublicKey::try_from(key.public.as_slice()).unwrap();
+    hub.phones.forget_unannounced(&public);
+    phone
+        .write(b"GET /ping HTTP/1.1\r\nHost: hub\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(until_closed(&mut phone.wire).await, b"");
 }

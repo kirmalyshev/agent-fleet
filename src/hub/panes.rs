@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OnceCell, mpsc, watch};
 
+use super::phones::Peer;
 use super::{Scope, Shared, Tokens, error, operator_only, reject};
 use crate::event::AgentState;
 use crate::event::Level;
@@ -102,6 +103,9 @@ pub struct Seat {
     pub state: AgentState,
     #[serde(skip)]
     pub pane: Option<String>,
+    /// The paired phone that opened it; `None` on the board's own port.
+    #[serde(skip)]
+    pub peer: Option<Peer>,
 }
 
 /// The root coordinator, then the domain leads that are up, by declared role and never by name.
@@ -120,6 +124,7 @@ pub fn seats(state: &State) -> Vec<Seat> {
                 life: a.life.clone(),
                 state: a.state,
                 pane: a.pane.clone(),
+                peer: None,
             })
         })
         .collect()
@@ -370,7 +375,12 @@ async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), Str
     }
     target
         .occupied(session_and_name(&seat.agent).map(|(_, n)| n))
-        .await
+        .await?;
+    // Last, right before the write: what a removed phone sent may still wait in the hub.
+    if seat.peer.as_ref().is_some_and(|p| !p.still_paired()) {
+        return Err("this device was removed".into());
+    }
+    Ok(())
 }
 
 fn gone(why: &str) -> String {
