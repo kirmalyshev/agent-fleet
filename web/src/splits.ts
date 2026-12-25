@@ -1,4 +1,4 @@
-// Talk's splits (#1465): the agents whose panes are on the screen, in order. The focused one is the
+// The splits of Panes (#1465): the agents whose panes are on the screen, in order. The focused one is the
 // agent the address names. No DOM here.
 
 export const MOST = 3;

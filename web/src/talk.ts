@@ -1,4 +1,4 @@
-// The Talk tab's logic (#1465): the rows of its list, what is unread, and its chords. No DOM here.
+// The Panes tab's logic (#1465): the rows of its list, what is unread, and its chords. No DOM here.
 import type {Item} from './inbox.ts';
 import {heading, stateOf, type Slot} from './panes.ts';
 
@@ -72,7 +72,7 @@ export type TalkKey = {do: 'row'; n: number} | {do: 'next'} | {do: 'back'} | {do
 type Press = {code: string; altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean};
 
 /**
- * The chords Talk takes, listed in `keys.ts`; every other one reaches the pane. Read by the physical
+ * The chords Panes takes, listed in `keys.ts`; every other one reaches the pane. Read by the physical
  * key: Alt types another character on a Mac.
  */
 export function talkKey(press: Press, isMac: boolean): TalkKey | null {

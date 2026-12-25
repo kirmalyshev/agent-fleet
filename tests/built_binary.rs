@@ -258,7 +258,7 @@ fn init_brings_the_person_to_the_web_board() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
-    for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Talk"] {
+    for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Panes"] {
         assert!(text.contains(want), "{want}: {text}");
     }
     for want in ["The hub on your own server", "Remote SSH", "`ssh -N`"] {
