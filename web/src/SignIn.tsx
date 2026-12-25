@@ -8,9 +8,12 @@ import {Code, CodeBlock} from '@astryxdesign/core/CodeBlock';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
+import {ExtLink} from './ExtLink.tsx';
 
-/** Why a one-time link did not sign in: used or old, or the hub refused the page's address. */
-export type LinkFailure = 'dead' | 'refused';
+/** Why a one-time link did not sign in: used or old, the page's address refused, or no answer from the hub. */
+export type LinkFailure = 'dead' | 'refused' | 'unanswered';
+
+const NEW_TOKEN = 'https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#a-new-token-for-the-hub';
 
 const LOOPBACK = /^(localhost|127(\.\d+){3}|\[::1\])$/;
 
@@ -45,8 +48,16 @@ export function SignIn({isRefused, linkFailure, onSignIn}: {isRefused: boolean; 
               <Banner
                 status="warning"
                 title="This link was used already or is older than 10 minutes."
-                description="If you did not open it yourself, somebody else on this computer may be signed in. Change the hub’s token: docs/GUIDE.md, “A new token for the hub”."
+                description={
+                  <>
+                    If you did not open it yourself, somebody else on this computer may be signed in. Then change the hub’s token:{' '}
+                    <ExtLink href={NEW_TOKEN}>A new token for the hub</ExtLink>
+                  </>
+                }
               />
+            )}
+            {linkFailure === 'unanswered' && (
+              <Banner status="warning" title="The hub did not answer." description="Is the fleet running? Then ask for a new link: this one may be used up." />
             )}
             {linkFailure === 'refused' && (
               <Banner

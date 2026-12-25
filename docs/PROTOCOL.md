@@ -4496,8 +4496,9 @@ needs a loopback connection too: a proxy on the hub's machine connects from loop
 the page is open to others. A proxy that rewrites `Host` to loopback and adds no forwarding header
 passes the hub's check; the page's own check of its address still keeps the name off the screen,
 but not from a request made by hand. While a code is swapped the page says `Connecting…`. A code
-that did not sign in is named on that page: used or too old (with the way to a new token), or a
-`403`, a proxy that changes the address. The page refreshes every 3 s with a conditional
+that did not sign in is named on that page: a `410` as used or too old (with a link to the way to
+a new token), a `403` as a proxy that changes the address, and anything else, no answer within 30 s
+included, as a hub that did not answer. The page refreshes every 3 s with a conditional
 request: the hub answers `304` without rebuilding the JSON when neither the log nor an open
 ask's picture listing changed, and compresses a changed answer for a client that accepts gzip.
 `/board` is a projection for the page, not another `/state`: it carries the views' current

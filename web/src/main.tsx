@@ -4,6 +4,7 @@ import './theme/fleet.css';
 import './theme/fleet.fonts.css';
 import {useEffect, useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import {AppShell} from '@astryxdesign/core/AppShell';
 import {Center} from '@astryxdesign/core/Center';
 import {LayerProvider} from '@astryxdesign/core/Layer';
 import {Text} from '@astryxdesign/core/Text';
@@ -38,9 +39,12 @@ function Page() {
     <Theme theme={fleetTheme} mode={mode}>
       <LayerProvider toast={TOASTS}>
         {linkFailure === undefined ? (
-          <Center axis="both" height="100vh">
-            <Text color="secondary">Connecting…</Text>
-          </Center>
+          // The sign-in page's own ground, so that it does not flash when that page follows.
+          <AppShell variant="wash" mobileNav={false}>
+            <Center axis="both" height="100%">
+              <Text color="secondary">Connecting…</Text>
+            </Center>
+          </AppShell>
         ) : (
           <>
             <App onAppearance={choose} linkFailure={linkFailure} />

@@ -50,6 +50,8 @@ const server = createServer((request, reply) => {
     return void request.on('end', () => {
       const {code} = JSON.parse(body);
       if (code === 'proxied') return reply.writeHead(403).end();
+      if (code === 'broken') return reply.writeHead(500).end();
+      if (code === 'silent') return request.socket.destroy();
       if (!unused.delete(code)) return reply.writeHead(410).end();
       reply.writeHead(200, {'content-type': 'application/json'}).end('{"token":"good"}');
     });
@@ -579,4 +581,12 @@ test('the sign-in page names the command with the fleet, and says why a link did
     await tab.getByText(/not the one the hub sees/).waitFor();
     assert.equal(await tab.getByText(/used already/).count(), 0);
   });
+});
+
+test('a hub that fails or does not answer is not told as a used link', async () => {
+  for (const code of ['broken', 'silent'])
+    await open(`#code=${code}`, {}, async tab => {
+      await tab.getByText('The hub did not answer.').waitFor();
+      assert.equal(await tab.getByText(/used already|the hub sees/).count(), 0);
+    });
 });

@@ -15,13 +15,13 @@
           // the token. main.tsx draws once that is over; a code that fails leaves an old sign-in as it is.
           history.replaceState(null, '', location.pathname + location.search);
           window.signingIn = fetch('/ui/sign-in', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code}), cache: 'no-store', signal: AbortSignal.timeout(30000)})
-            // What it resolves to is what the sign-in page says: nothing, the hub's 403, or a dead link.
+            // What it resolves to is what the sign-in page says: nothing, a 403, a 410 (a dead link), or no answer.
             .then(async reply => {
               const answer = reply.ok ? await reply.json() : null;
-              if (!answer?.token) return reply.status === 403 ? 'refused' : 'dead';
+              if (!answer?.token) return reply.status === 410 ? 'dead' : reply.status === 403 ? 'refused' : 'unanswered';
               localStorage.setItem('agent-fleet-token', answer.token);
             })
-            .catch(() => 'dead');
+            .catch(() => 'unanswered');
         }
         if (token) {
           const early = {token, askedAt: Date.now(), answeredAt: 0};
