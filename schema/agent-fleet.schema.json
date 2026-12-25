@@ -452,6 +452,18 @@
             "agent": {
               "type": "string"
             },
+            "behind": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Behind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "installed one, when that cannot be told, and from older writers; no writer sets it yet\n(wire rule, step 1).",
+              "title": "1968: the program runs an older version than the one installed. Absent when it runs the"
+            },
             "context_session": {
               "title": "458: the program's own session id (claude's `session_id`) the context size is of.",
               "type": [
@@ -718,6 +730,23 @@
           },
           "required": [
             "reason"
+          ],
+          "type": "object"
+        },
+        "Behind": {
+          "additionalProperties": false,
+          "description": "The version an agent's program runs and the newer one installed for it.",
+          "properties": {
+            "installed": {
+              "type": "string"
+            },
+            "running": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "running",
+            "installed"
           ],
           "type": "object"
         },
@@ -5894,6 +5923,23 @@
             "question",
             "options",
             "since"
+          ],
+          "type": "object"
+        },
+        "Behind": {
+          "additionalProperties": false,
+          "description": "The version an agent's program runs and the newer one installed for it.",
+          "properties": {
+            "installed": {
+              "type": "string"
+            },
+            "running": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "running",
+            "installed"
           ],
           "type": "object"
         },
@@ -11856,6 +11902,16 @@
         },
         "Usage": {
           "properties": {
+            "behind": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Behind"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "cpu_pct": {
               "format": "uint32",
               "minimum": 0,

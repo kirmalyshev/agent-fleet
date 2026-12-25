@@ -162,6 +162,10 @@ pub fn program_file(pid: u32) -> Option<(String, bool)> {
     })
 }
 
+pub fn program_path(pid: u32) -> Option<PathBuf> {
+    program_file(pid).map(|(p, _)| p.into())
+}
+
 pub fn program_files() -> Vec<PathBuf> {
     pids()
         .filter_map(|p| std::fs::read_link(format!("/proc/{p}/exe")).ok())
