@@ -207,6 +207,14 @@ impl Ledger {
             .cloned()
     }
 
+    /// The fleet name of the agent in `thread`, empty for one not named yet; `None` when the
+    /// fleet runs no such thread.
+    pub(crate) fn agent_in(&self, thread: &str) -> Option<String> {
+        let all = self.entries.lock().unwrap();
+        let entry = all.iter().find(|e| e.life.thread() == Some(thread));
+        entry.map(|e| e.name.clone().unwrap_or_default())
+    }
+
     /// Changes the fields of `key`'s entry other than its life.
     fn edit(&self, key: &str, f: impl FnOnce(&mut Entry)) -> Result<()> {
         let mut all = self.entries.lock().unwrap();

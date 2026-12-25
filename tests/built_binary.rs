@@ -312,7 +312,11 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
             .env("USER", "me")
             .env_remove("AGENT_FLEET_INSTANCE")
             .env_remove("TMUX")
-            .env_remove("BROWSER");
+            .env_remove("BROWSER")
+            // Whoever runs the tests may be an agent: `--link` looks.
+            .env_remove("HERDR_ENV")
+            .env_remove("AGENT_FLEET_AGENT")
+            .env_remove("T3CODE_THREAD_ID");
         if let Some(b) = browser {
             cmd.env("BROWSER", b);
         }
@@ -364,6 +368,42 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
         assert!(said.contains(want), "{want}: {said}");
         assert!(!said.contains("s3cret"), "{said}");
         assert!(!opened.exists(), "{want}: the browser was run");
+    }
+
+    // `--link` prints a code and no token; a hub older than the codes gets no address at all.
+    let link = |hub: &str| {
+        let mut cmd = command(hub, None, None);
+        cmd.arg("--link");
+        cmd
+    };
+    let out = link(&code).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        said.contains(&format!("{code}/#code=0123456789abcdef\n")),
+        "{said}"
+    );
+    assert!(!said.contains("s3cret"), "{said}");
+    let out = link(&older).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr) + String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("older than sign-in links"), "{said}");
+    assert!(!said.contains("s3cret"), "{said}");
+
+    // In T3 Code an agent has no identity in its environment: its thread in the fleet's ledger
+    // refuses it.
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(
+        dir.join("data/t3code-ledger.json"),
+        r#"{"entries":[{"key":"k","name":"worker","life":{"state":"open","thread":"th-1"}}]}"#,
+    )
+    .unwrap();
+    for (thread, refused) in [("th-1", true), ("th-of-a-person", false)] {
+        let out = link(&code)
+            .env("T3CODE_THREAD_ID", thread)
+            .output()
+            .unwrap();
+        assert_eq!(!out.status.success(), refused, "{thread}: {out:?}");
     }
 
     for browser in [None, Some(std::path::Path::new("false"))] {

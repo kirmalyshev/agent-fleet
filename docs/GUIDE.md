@@ -207,7 +207,12 @@ Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `ag
 runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
 computer and forwards the port. That helper takes an address with a one-time sign-in code on its
 command line, which other users of the server can see while it runs: whoever uses it first is
-signed in, and you then are not. Without `$BROWSER`, or when it fails, `ui` opens no
+signed in for good, and you are not.
+
+The same holds at your own computer's screen. Who is concerned is another user of the same
+computer, not people on the network: they can read the code in
+the opener's arguments and use it before your browser does. That is one race within minutes,
+where before the token could be read at any time: better, not closed. Without `$BROWSER`, or when it fails, `ui` opens no
 browser and prints a line such as this and the board's address. It does the same on a Linux server
 with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
 herdr run as a service, and leaves the address to you:

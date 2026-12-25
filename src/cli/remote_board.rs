@@ -7,6 +7,7 @@
 use super::ctx::{Ctx, open_address, open_board, read_token, sign_in_code, signed_in_address};
 use crate::client::{DEFAULT_INSTANCE, Refused};
 use crate::event::Level;
+use crate::mux::T3Ledger;
 use crate::state::State;
 use anyhow::{Context, Result, bail};
 use std::net::IpAddr;
@@ -162,6 +163,15 @@ pub(crate) async fn link(ctx: &Ctx, hub: &str) -> Result<()> {
 /// Whether this command runs for an agent of the fleet that is not the coordinator. With no
 /// `--as` or `AGENT_FLEET_AGENT` and outside herdr, it is no agent the fleet knows.
 async fn fleet_agent_here(ctx: &Ctx) -> Result<bool> {
+    // T3 Code gives an agent no identity in its environment, only its thread.
+    if let Ok(thread) = std::env::var("T3CODE_THREAD_ID") {
+        let ledger = T3Ledger::load(&ctx.paths.dir.join("t3code-ledger.json"))?;
+        if let Some(name) = ledger.agent_in(&thread) {
+            let state = ctx.state().await?;
+            let root = state.coordinator().and_then(|id| id.rsplit('/').next());
+            return Ok(root != Some(name.as_str()));
+        }
+    }
     if ctx.cli.me.is_none() && std::env::var_os("HERDR_ENV").is_none() {
         return Ok(false);
     }

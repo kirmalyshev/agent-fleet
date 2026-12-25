@@ -4454,10 +4454,15 @@ restart drops it, and it is in no event, log or file. It works once, within 10 m
 gone at its first use, also when the answer never arrives. At most 3 are open; a fourth ends the
 oldest. Wrong codes are not limited: they cannot be guessed, and a limit would shut out a good
 link. A code wins over an earlier sign-in of that browser; when it fails, that sign-in stays.
-Whoever opens the address first, and reaches the hub, is signed in as the operator.
+Whoever opens the address first, and reaches the hub, is signed in as the operator. That holds
+also for `ui` at the machine's own screen: another user of the same computer (not people on the
+network) can read the code in the opener's arguments and use it before the browser does. They are then signed in for good, and
+you are not. This is better than a token readable there at any time (one race within minutes),
+and it is not closed.
 
-`ui --link` prints such an address, for a chat. It refuses a fleet agent (one with a role or a
-spawn record) other than a root coordinator: a guard against accidents, not a boundary, since
+`ui --link` prints such an address, for a chat. It refuses a fleet agent other than a root
+coordinator, known by the identity in its environment (a role or a spawn record) or, in T3 Code,
+by its thread in the fleet's `t3code-ledger.json`: a guard against accidents, not a boundary, since
 whoever holds the shared token can ask the hub itself. The phones' port has neither address. A
 hub older than the codes answers `404`: `ui` then opens `#token=<token>` as before, and `--link`
 says to update the hub. Only a `404` does that. Any other failure to get a code ends the command
