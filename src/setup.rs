@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::fleet_config::{
-    coordinator_config, coordinator_model, coordinator_rules, registered, repos_of,
+    MuxKind, coordinator_config, coordinator_model, coordinator_rules, registered, repos_of,
 };
 use crate::program::start::Coordinator;
 use crate::program::{Offer, PROGRAMS, Program};
@@ -38,6 +38,86 @@ pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// A program the fleet needs that this machine lacks, or a `gh` that cannot do its work: its
+/// name, and the line a person reads (what is wrong and what fixes it).
+pub type Missing = (&'static str, String);
+
+/// How long `gh auth status`, which asks GitHub, may take.
+const GH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What `init` and `doctor` report as missing: `git`, `gh` and its sign-in, the multiplexer of
+/// `mux` and `lsof` (#1882). It only reads: nothing is installed or signed in. `mux` is `None`
+/// when `fleet.toml` names none that can be read.
+pub fn missing(path: &std::ffi::OsStr, mux: Option<MuxKind>) -> Vec<Missing> {
+    let (gh, lsof) = (crate::gh::bin(), crate::scan::lsof_path());
+    missing_within(path, mux, &gh, lsof, GH_LIMIT)
+}
+
+/// `gh` and `lsof` are names looked for on `path`, or absolute paths taken as they are.
+fn missing_within(
+    path: &std::ffi::OsStr,
+    mux: Option<MuxKind>,
+    gh: &str,
+    lsof: &str,
+    limit: std::time::Duration,
+) -> Vec<Missing> {
+    let mut out = Vec::new();
+    let mut say = |program, line: String| out.push((program, line));
+    let absent = |program: &str, page: &str| format!("`{program}` is not installed: {page}");
+    if on(path, "git").is_none() {
+        say("git", absent("git", "https://git-scm.com/downloads"));
+    }
+    match on(path, gh) {
+        None => say("gh", absent("gh", "https://cli.github.com")),
+        Some(gh) => {
+            if let Some(line) = gh_sign_in(&gh, limit) {
+                say("gh", line);
+            }
+        }
+    }
+    let mux = match mux {
+        Some(MuxKind::Herdr) => Some(("herdr", "https://herdr.dev")),
+        Some(MuxKind::Tmux) => Some(("tmux", "https://github.com/tmux/tmux/wiki/Installing")),
+        Some(MuxKind::Orca) => Some((crate::mux::ORCA_BIN, "https://orca.dev")),
+        // A server it is told the address of: no program here.
+        Some(MuxKind::T3Code) | None => None,
+    };
+    if let Some((program, page)) = mux
+        && on(path, program).is_none()
+    {
+        say(program, absent(program, page));
+    }
+    if on(path, lsof).is_none() {
+        say("lsof", absent("lsof", "https://github.com/lsof-org/lsof"));
+    }
+    out
+}
+
+/// What to say of `gh`'s sign-in; `None` when it is signed in. `gh auth status` fails alike for a
+/// refused token and for no network, so "not signed in" is said only on proof: no account at
+/// all, or GitHub's own refusal. Nothing `gh` printed is repeated: it names accounts.
+fn gh_sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
+    let mut c = std::process::Command::new(gh);
+    c.args(["auth", "status"]);
+    let unchecked = "could not check that `gh` is signed in: run `gh auth status`";
+    let Ok(out) = crate::kill::limited_sync(c, limit) else {
+        return Some(unchecked.into());
+    };
+    if out.status.success() {
+        return None;
+    }
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    // Another account that works leaves open which of them `gh` uses.
+    let refused = said.contains("not logged into any")
+        || (said.contains("Bad credentials") && !said.contains("Logged in to"));
+    Some(if refused {
+        "`gh` is not signed in: run `gh auth login`".into()
+    } else {
+        unchecked.into()
     })
 }
 
@@ -863,6 +943,70 @@ pub fn skills_report(found: &[(&'static str, PathBuf, &'static str)]) -> String 
 mod tests {
     use super::*;
     use crate::fleet_config::*;
+
+    /// A `PATH` of stand-ins for everything `missing` looks for, and the lines it then says.
+    fn lines_with(gh: &str, without: &str, mux: MuxKind, limit_ms: u64) -> Vec<String> {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["git", "gh", "herdr", "tmux", crate::mux::ORCA_BIN, "lsof"] {
+            if name != without {
+                let body = if name == "gh" { gh } else { "exit 0" };
+                crate::write_script(&d.path().join(name), &format!("#!/bin/sh\n{body}\n"));
+            }
+        }
+        let limit = std::time::Duration::from_millis(limit_ms);
+        missing_within(d.path().as_os_str(), Some(mux), "gh", "lsof", limit)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    #[test]
+    fn nothing_is_missing_when_every_program_is_there_and_gh_is_signed_in() {
+        for mux in [
+            MuxKind::Herdr,
+            MuxKind::Tmux,
+            MuxKind::Orca,
+            MuxKind::T3Code,
+        ] {
+            assert_eq!(lines_with("exit 0", "", mux, 20_000), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn each_absent_program_is_one_line_with_its_page() {
+        for (absent, mux) in [
+            ("git", MuxKind::Herdr),
+            ("gh", MuxKind::Herdr),
+            ("herdr", MuxKind::Herdr),
+            ("tmux", MuxKind::Tmux),
+            (crate::mux::ORCA_BIN, MuxKind::Orca),
+            ("lsof", MuxKind::Herdr),
+        ] {
+            let got = lines_with("exit 0", absent, mux, 20_000);
+            assert_eq!(got.len(), 1, "{absent}: {got:?}");
+            let start = format!("`{absent}` is not installed: https://");
+            assert!(got[0].starts_with(&start), "{got:?}");
+        }
+        // Only the multiplexer the machine names is looked for.
+        assert!(lines_with("exit 0", "tmux", MuxKind::Herdr, 20_000).is_empty());
+    }
+
+    #[test]
+    fn gh_is_not_signed_in_only_on_proof_and_its_output_is_not_repeated() {
+        let out = ["`gh` is not signed in: run `gh auth login`"];
+        let unchecked = ["could not check that `gh` is signed in: run `gh auth status`"];
+        let says = |gh: &str| lines_with(gh, "", MuxKind::Herdr, 20_000);
+        let none = "echo 'You are not logged into any GitHub hosts.' >&2; exit 1";
+        assert_eq!(says(none), out);
+        let refused = "echo 'account someone: 401 Bad credentials'; exit 1";
+        assert_eq!(says(refused), out);
+        let offline = "echo 'account someone: token is invalid: connection refused'; exit 1";
+        assert_eq!(says(offline), unchecked);
+        let second = "echo 'Logged in to h account a'; echo 'Bad credentials'; exit 1";
+        assert_eq!(says(second), unchecked);
+        let hangs = lines_with("sleep 600", "", MuxKind::Herdr, 200);
+        assert_eq!(hangs, unchecked);
+    }
 
     #[test]
     fn mux_is_herdr_unless_the_machine_file_says_orca_or_tmux() {
