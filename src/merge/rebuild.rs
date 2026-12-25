@@ -481,6 +481,23 @@ esac
         }
     }
 
+    /// #1989: a script that stops on a missing tool says why: its line reaches whoever merges,
+    /// and the PR stays as it was.
+    #[tokio::test]
+    async fn the_line_a_stopped_build_prints_is_shown_and_nothing_is_pushed() {
+        let build = "echo 'rebuild.sh needs Bun 1.2.3, found none' >&2; exit 1";
+        let (f, co, x) = conflicting(build, THEIRS);
+        let (r, said) = merge(&f, &x, &x).await;
+        assert!(r.is_err());
+        assert!(
+            said.iter()
+                .any(|l| l.contains("rebuild.sh needs Bun 1.2.3, found none")),
+            "{said:?}"
+        );
+        assert_eq!(feat(&co), x);
+        assert!(!f.calls().contains("pr merge"));
+    }
+
     #[tokio::test]
     async fn a_branch_that_moves_during_the_build_is_not_pushed_over() {
         // The build rewinds the branch: a plain push alone would fast-forward it back.

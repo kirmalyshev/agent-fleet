@@ -707,7 +707,7 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
     assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
 }
 
-/// The install script with an `npx` that runs `body`, where `$n` is the try. Returns the exit
+/// The install script with a `bun` that runs `body`, where `$n` is the try. Returns the exit
 /// code and the number of tries.
 #[cfg(target_os = "linux")]
 fn browser_install(body: &str) -> (i32, String) {
@@ -719,7 +719,7 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
     let dir =
         std::env::temp_dir().join(format!("pw-install-{}-{}", std::process::id(), body.len()));
     std::fs::create_dir_all(&dir).unwrap();
-    let npx = format!(
+    let bun = format!(
         "#!/bin/sh\necho x >>'{0}/tries'\nn=$(wc -l <'{0}/tries')\n{body}\n",
         dir.display()
     );
@@ -729,9 +729,9 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
             "-c",
             "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
             "sh",
-            &npx,
+            &bun,
         ])
-        .arg(dir.join("npx"))
+        .arg(dir.join("bun"))
         .status()
         .unwrap();
     assert!(written.success());
@@ -759,9 +759,9 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     );
     assert_eq!(browser_install("[ $n = 2 ] || exit 1"), (0, "2".into()));
     assert_eq!(browser_install("exit 7"), (1, "2".into()));
-    let chromium = r#"[ "$*" = "playwright install --only-shell chromium" ]"#;
+    let chromium = r#"[ "$*" = "run --bun playwright install --only-shell chromium" ]"#;
     assert_eq!(browser_install(chromium), (0, "1".into()));
-    let webkit = r#"[ "$*" = "playwright install --with-deps webkit" ]"#;
+    let webkit = r#"[ "$*" = "run --bun playwright install --with-deps webkit" ]"#;
     let args = ["--with-deps", "webkit"];
     assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
     // #1859: `apt-get` runs as root, out of the try's reach, and holds a lock the next try needs.
@@ -839,4 +839,102 @@ fn superseded_rust_caches_are_deleted_and_main_never_waits_or_fails_for_it() {
     assert!(ran("return 1").contains("::warning::"), "no list");
     let refused = format!("case \"$*\" in *DELETE*) return 1;; *) printf '%s\\n' '{list}';; esac");
     assert_eq!(ran(&refused).matches("::warning::").count(), 2);
+}
+
+/// #1989: one pinned Bun, in `web/package.json`; every job that installs Bun reads it there.
+#[test]
+fn every_job_takes_buns_version_from_the_web_package() {
+    assert!(include_str!("../web/package.json").contains("\"packageManager\": \"bun@"));
+    // `bunx` would fetch a tool that is not installed, unpinned, and run it where a build should
+    // fail.
+    assert!(!include_str!("../web/package.json").contains("bunx"));
+    for text in [
+        workflow(),
+        include_str!("../.github/workflows/desktop.yml").into(),
+    ] {
+        let steps = text.matches("uses: oven-sh/setup-bun@").count();
+        assert!(steps > 0);
+        assert_eq!(
+            text.matches("bun-version-file: web/package.json\n").count(),
+            steps
+        );
+        assert!(!text.contains("bun-version:"));
+    }
+}
+
+/// #1989: the built files are built by the pinned Bun only; a machine with another, or with
+/// none, is told in one line what to install. `--list` needs no Bun.
+#[cfg(unix)]
+#[test]
+fn the_rebuild_script_builds_with_the_pinned_bun_only() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join(".agent-fleet/rebuild.sh");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("web")).unwrap();
+    std::fs::write(
+        dir.path().join("web/package.json"),
+        "{\n  \"packageManager\": \"bun@1.2.3\"\n}\n",
+    )
+    .unwrap();
+    // Only what the script runs, so that the machine's own Bun is not found.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let sed = ["/usr/bin/sed", "/bin/sed"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sed");
+    std::os::unix::fs::symlink(sed, bin.join("sed")).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("/bin/sh")
+            .arg(&script)
+            .args(args)
+            .env("PATH", &bin)
+            .env("HOME", dir.path())
+            .env_remove("BUN_INSTALL")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let installed = dir.path().join(".bun/bin");
+    std::fs::create_dir_all(&installed).unwrap();
+    let line = |found: &str, there: &str| {
+        format!(
+            "rebuild.sh needs Bun 1.2.3, found {found} on PATH and {there} in {}; install it: \
+             curl -fsSL https://bun.sh/install | bash -s bun-v1.2.3\n",
+            installed.display()
+        )
+    };
+    assert_eq!(run(&["--list"]), (true, String::new()));
+    assert_eq!(run(&[]), (false, line("none", "none")));
+    // A stand-in that passes only when a `bun` the build calls by name is itself.
+    // A child writes it: a descriptor held here would be shared by another test's fork.
+    let fake = |at: &Path, version: &str| {
+        let body = format!(
+            "#!/bin/sh\ncase $1 in --version) echo {version} ;; \
+             install) [ \"$(command -v bun)\" -ef \"$0\" ] ;; esac\n"
+        );
+        let wrote = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(at.join("bun"))
+            .status()
+            .unwrap();
+        assert!(wrote.success());
+    };
+    fake(&bin, "1.0.0");
+    assert_eq!(run(&[]), (false, line("1.0.0", "none")));
+    fake(&installed, "1.1.0");
+    assert_eq!(run(&[]), (false, line("1.0.0", "1.1.0")));
+    // The pinned one is taken wherever it is, before another on the PATH.
+    fake(&installed, "1.2.3");
+    assert_eq!(run(&[]), (true, String::new()));
+    std::fs::remove_file(bin.join("bun")).unwrap();
+    assert_eq!(run(&[]), (true, String::new()));
+    fake(&bin, "1.2.3");
+    fake(&installed, "1.0.0");
+    assert_eq!(run(&[]), (true, String::new()));
 }

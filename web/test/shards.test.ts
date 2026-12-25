@@ -19,7 +19,7 @@ test("WebKit's job runs its own file, and again the ones Safari must do too", ()
 test('the workflow runs every shard', () => {
   const workflow = readFileSync(new URL('../../.github/workflows/rust.yml', import.meta.url), 'utf8');
   assert.match(workflow, /shard: \[1, 2, 3\]\n/);
-  assert.match(workflow, /npm run test:shard -- \$\{\{ matrix\.shard \}\}\n/);
-  assert.match(workflow, /npm run test:shard -- hub\n/);
-  assert.match(workflow, /npm run test:shard -- webkit\n/);
+  assert.match(workflow, /bun run test:shard -- \$\{\{ matrix\.shard \}\}\n/);
+  assert.match(workflow, /bun run test:shard -- hub\n/);
+  assert.match(workflow, /bun run test:shard -- webkit\n/);
 });
