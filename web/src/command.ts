@@ -36,6 +36,9 @@ function isClosed(command: string) {
   return !quote;
 }
 
+/** Whether a line of a fence is a command by itself: none that goes on, opens a loop or a heredoc. */
+const isWholeLine = (line: string) => isProgram(line.split(/\s/)[0]) && isClosed(line) && !/(\\|\||&&)$|<</.test(line);
+
 /** Told to run it, not only at the start of a line. */
 const TOLD = /(:|\b(?:run|runs|paste|type|execute)|выполните)\s+$/i;
 
@@ -179,28 +182,39 @@ export function formatted(text: string, isKept = false): {words: string; command
     parts.push({words: out.slice(from).join('\n'), commands});
     from = out.length;
   };
-  let isFenced = false;
+  // The lines of the fence that is open, without a `$ ` and its machine.
+  let fence: {line: string; command: Command}[] | null = null;
   // The line before forbade what it introduced.
   let isBanned = false;
+  // Blocks of their own only when every line is a command by itself; else code, and no Copy.
+  const closeFence = () => {
+    const isComment = (line: string) => line.startsWith('#');
+    const isOffered = !isBanned && fence!.every(l => isComment(l.line) || isWholeLine(l.command.command));
+    for (const {line, command} of fence!) {
+      if (isComment(line)) out.push(line);
+      else if (isOffered) under([command]);
+      else out.push(line.includes('`') ? line : `\`${line}\``);
+    }
+    fence = null;
+    isBanned = false;
+  };
   for (const line of text.split('\n')) {
     const trimmed = line.replace(/[ \r]+$/, '');
     if (/^\s*```/.test(trimmed)) {
-      isFenced = !isFenced;
-      if (!isFenced) isBanned = false;
+      if (fence) closeFence();
+      else fence = [];
       continue;
     }
     // The line `agent-fleet ask --run` writes, `$ <machine>: <command>` (`src/state/asks.rs`), or one by hand.
     const marked = /^\$ (?:([^\s]+): )?(.*)$/s.exec(trimmed);
     const own = marked?.[2].replace(/^ +/, '');
+    if (fence) {
+      if (trimmed) fence.push({line: trimmed.trim(), command: {machine: marked?.[1], command: own || trimmed.trim()}});
+      continue;
+    }
     if (own) {
       marks.push({machine: marked![1], command: own});
       if (isKept) out.push(`\`${own}\``);
-      continue;
-    }
-    if (isFenced) {
-      if (!trimmed) continue;
-      if (isBanned) out.push(`\`${trimmed.trim()}\``);
-      else under([{command: trimmed.trim()}]);
       continue;
     }
     let words = '';
@@ -224,6 +238,7 @@ export function formatted(text: string, isKept = false): {words: string; command
     if (commands.length) under(commands);
     if (trimmed) isBanned = /:\s*$/.test(trimmed) && isForbidding(trimmed);
   }
+  if (fence) closeFence();
   under(marks);
   if (out.length === 0) out.push('');
   return {words: out.join('\n'), commands: found, parts};

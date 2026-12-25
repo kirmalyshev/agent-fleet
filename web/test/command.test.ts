@@ -14,7 +14,7 @@ test('a command that is certain is copied whole, and what introduced it stays (#
     ['On the server: `herdr --session shop`', 'On the server:', ['herdr --session shop']],
     ["Please run 'claude mcp remove -s user notes' yourself", "Please run '`claude mcp remove -s user notes`' yourself", ['claude mcp remove -s user notes']],
     ['Then run `npm test --silent` and tell me', 'Then run `npm test --silent` and tell me', ['npm test --silent']],
-    ['Paste:\n```\nmake seed\n\ndocker compose up -d\n```\nThen reload.', 'Paste:\nThen reload.', ['make seed', 'docker compose up -d']],
+    ['Paste:\n```\nnpm run seed\n\ndocker compose up -d\n```\nThen reload.', 'Paste:\nThen reload.', ['npm run seed', 'docker compose up -d']],
   ] as const) {
     const got = formatted(text);
     assert.deepEqual([got.words, got.commands.map(c => c.command)], [words, commands], text);
@@ -99,4 +99,20 @@ test('each command stands under the line that introduced it (#1992)', () => {
     ['On the laptop:', ['./dev up --all']],
     ['It asks once.', ['ls']],
   ]);
+});
+
+test('a fence is blocks only when each line is a whole command (#1992)', () => {
+  for (const lines of [
+    ['docker run -d \\', '  --name shop \\', '  shop:latest'],
+    ["python3 - <<'EOF'", 'print(1)', 'EOF'],
+    ['cat <<EOF > notes', 'rm -rf /srv/shop', 'EOF'],
+    ['for f in *.log; do', '  rm $f', 'done'],
+    ['git log |', 'grep shop'],
+  ]) {
+    const got = formatted(['Paste:', '```', ...lines, '```'].join('\n'));
+    assert.deepEqual(got.commands, [], lines[0]);
+    for (const line of lines) assert.ok(got.words.includes(`\`${line.trim()}\``), got.words);
+  }
+  const got = formatted('```\n# stop it first\n$ docker compose down\ngit pull --ff-only\n```');
+  assert.deepEqual([got.words, got.commands.map(c => c.command)], ['# stop it first', ['docker compose down', 'git pull --ff-only']]);
 });
