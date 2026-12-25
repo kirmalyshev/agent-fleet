@@ -144,6 +144,9 @@ mod tests {
     /// A child that another thread forks shares the open file until it execs, and with it the
     /// lock; a second handle on that file stands for the child, so no timing is involved. The
     /// spool's replay lock is such a lock: a flush after one that ended must find it free.
+    /// A loop of flushes beside a thread that starts programs no longer meets it (#1563): the
+    /// spool's `sync_data` gives the child time to exec first. That hides the fault, it does not
+    /// remove it, so [`Held`] still unlocks.
     #[test]
     fn a_dropped_lock_is_free_though_a_forked_child_still_has_the_file() {
         let dir = tempfile::tempdir().unwrap();
