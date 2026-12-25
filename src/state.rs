@@ -1,7 +1,7 @@
 //! `state = fold(events)`. Pure: no I/O, no clock.
 
 pub(crate) use crate::agent_id::agent_host;
-use crate::idle_state::{Episode, RingEvent};
+use crate::idle_state::{Episode, RingEvent, WakeEvent};
 use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -119,6 +119,9 @@ pub struct State {
     /// The tasks the last `root-idle` card was raised for (#1779).
     #[serde(default)]
     pub carded_for: BTreeSet<String>,
+    /// Whether the coordinator answered its last such `WAKE` (#1852).
+    #[serde(default, skip_serializing_if = "crate::idle_state::Wake::is_quiet")]
+    pub coordinator_wake: crate::idle_state::Wake,
     /// Agents' tells of the last `broadcast::LOOP_WINDOW`, for the same-text loop guard.
     #[serde(default)]
     pub recent_tells: Vec<RecentTell>,
@@ -1478,6 +1481,7 @@ impl State {
     /// Drops what `agent`'s life that just ended left behind: what it was asked, told and
     /// seen doing. Its tasks, PRs and spawn record are the id's, and stay.
     fn end_life(&mut self, agent: &str) {
+        self.wake_move(WakeEvent::Turn { agent });
         self.waiting.remove(agent);
         self.idle.remove(agent);
         self.reports.remove(agent);
@@ -1500,9 +1504,15 @@ impl State {
         }
     }
 
+    fn wake_move(&mut self, e: WakeEvent) {
+        if let Some(next) = self.coordinator_wake.next(e) {
+            self.coordinator_wake = next;
+        }
+    }
+
     /// A host's `IDLE`/`HELD`/`UNMANAGED`. Refused for an agent that is not up, and an idle
     /// ring also for one that works or has worked since the host decided (`re`: the stretch).
-    fn host_ring(&mut self, d: &MsgSent, re: Option<&str>, ts: DateTime<Utc>) {
+    fn host_ring(&mut self, d: &MsgSent, id: &str, re: Option<&str>, ts: DateTime<Utc>) {
         let Some(a) = self.agents.get(&d.reference) else {
             return;
         };
@@ -1518,7 +1528,11 @@ impl State {
             _ => Some(RingEvent::HostIdle { at: ts }),
         };
         if d.kind == "WAKE" && d.text.starts_with(IDLE_WITH) {
-            self.woken_for = self.coordinator_work_ids();
+            self.woken_for = self.coordinator_work_ids(ts);
+            self.wake_move(WakeEvent::Sent {
+                agent: &d.reference,
+                id,
+            });
         }
         let lead = self
             .roles
@@ -1594,6 +1608,7 @@ impl State {
         }
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
+            self.wake_move(WakeEvent::Turn { agent });
             self.episode_move(agent, EpisodeInput::Working);
             let cur_session = self.agents.get(agent).map(|a| a.session.clone());
             self.never_started_move(
@@ -1690,7 +1705,7 @@ impl State {
             e.body,
             Body::Known(Known::BlockerRaised(_) | Known::AskRaised(_) | Known::DepAdded(_))
         ) {
-            self.forget_held();
+            self.forget_held(e.ts);
         }
     }
 
@@ -1881,6 +1896,7 @@ impl State {
                 if d.state == AgentState::Working {
                     self.episode_move(&d.agent, EpisodeInput::Working);
                     clear_asks(&mut self.waiting, &mut self.idle, &d.agent);
+                    self.wake_move(WakeEvent::Turn { agent: &d.agent });
                 }
                 if let Some(life) = self.agents.get(&d.agent).map(|a| a.life.clone()) {
                     for r in self.retires.values_mut() {
@@ -2459,7 +2475,7 @@ impl State {
                     ActorKind::Host
                         if ["IDLE", "HELD", "UNMANAGED", "WAKE"].contains(&d.kind.as_str()) =>
                     {
-                        self.host_ring(d, e.re.as_deref(), ts);
+                        self.host_ring(d, &e.id, e.re.as_deref(), ts);
                     }
                     ActorKind::Host
                         if [
@@ -2605,8 +2621,20 @@ impl State {
                     if from_host {
                         self.answer_taken(re, ts);
                         if d.attempts != Some(0) {
+                            // A `WAKE` to the coordinator may arrive in its digest.
+                            let working = d.observed == AgentState::Working;
+                            self.wake_move(WakeEvent::Delivered {
+                                id: re,
+                                at: ts,
+                                working,
+                            });
                             self.stall_delivered(re, &d.to, ts);
                             for batched in self.batched(re) {
+                                self.wake_move(WakeEvent::Delivered {
+                                    id: &batched,
+                                    at: ts,
+                                    working,
+                                });
                                 self.stall_delivered(&batched, &d.to, ts);
                             }
                         }

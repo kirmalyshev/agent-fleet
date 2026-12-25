@@ -1798,13 +1798,18 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
   while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
   `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
-  `quota:<program>`, and `root-idle`: the root coordinator not working while there is a task it
-  can act on and no owner of one is working, #212, the one stall nobody above it can ring). What it
+  `quota:<program>`, and `root-idle`: the root coordinator took no turn on a delivered `WAKE` while
+  there is still a task it can act on, #212, the one stall nobody above it can ring). What it
   can act on (#1779), for this card and for the `WAKE` it gets: every open task but one with an
   open question to a person by it or the owner; one of a domain lead that is up, or of an agent
-  under one; one whose owner declared `wait`; and one with an open blocker or an unfinished dep.
-  Both name only those, and neither speaks again unless one of them was not in the set it last
-  named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. A task that a blocker, a question, a dependency or a
+  under one; one whose owner declared `wait`; one with an open blocker or an unfinished dep; and
+  one that has had no owner for under 2 minutes (#1852: a lead creates a task and gives it away
+  seconds later). The `WAKE` lists the ids by kind, no owner, owner gone, and owned, with the
+  commands that settle the first two. `State.coordinator_wake` is `quiet` -> `sent` (the `WAKE` is
+  queued) -> `shown` (delivered, no turn seen); a turn, a delivery that found it `working`, or the
+  end of its life makes it `quiet`. Only `shown` raises the card.
+  Both name only those tasks, and neither speaks again unless one of them was not in the set it
+  last named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. A task that a blocker, a question, a dependency or a
   wait took off the list is forgotten, so it is news once that ends. Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
   agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
@@ -2238,6 +2243,19 @@ machine's `[coordinator] model` when set. Oh My Pi receives the full text as one
 first message as a positional argument, with no Claude settings; `--pane` is refused for it.
 `coordinator rotate` requires the up role holder's reported kind to be `claude`: it never
 replaces a different program with Claude.
+
+`[coordinator] cwd` in the machine's fleet.toml (#1828), absolute, is the folder both
+`coordinator` with a program and `coordinator rotate` start the session in; absent, it starts where
+the shell stands. With `--pane` and in a rotation `cd` is typed into the pane's shell, and the start
+waits until the OS says the shell stands there. A folder that is missing, no folder or untrusted by
+claude, and a pane whose shell cannot be read, are refused, a rotation before its `/exit`. A `cd`
+that fails after `/exit` starts the replacement where the shell stands, adds that to its prompt and
+sends one `BLOCKED` tell (`coordinator-rotate`) to the coordinator. A root coordinator whose first
+folder contains worktrees of its host and lies in none has no assigned worktree.
+
+Rollout of the machine fleet.toml key `cwd` (#1828): `CoordinatorConfig` refuses unknown keys, so a
+binary from before refuses a fleet.toml that sets it, `[repos]` included. Set it only once every
+`agent-fleet` on the machine (CLI, hub, host) knows it, and remove it before a rollback.
 
 Rollout of the machine fleet.toml keys `[coordinator] mcp`, `connectors` and `rules` (#1162):
 `CoordinatorConfig` refuses unknown keys, so a host rolled back to a binary without them fails to

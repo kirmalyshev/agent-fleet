@@ -313,10 +313,10 @@ pub fn due(
         // woken itself with a turn naming them, once per idle stretch (the ring memory).
         if lead.is_none() && level == Some(Level::RootCoordinator) {
             // Only the tasks it can act on now (#1779), and only with one it was not woken for.
-            let open = s.coordinator_work();
+            let open = s.coordinator_work(now);
             if idle >= stale
                 && !open.is_empty()
-                && !s.coordinator_work_ids().is_subset(&s.woken_for)
+                && !s.coordinator_work_ids(now).is_subset(&s.woken_for)
                 && s.idle.get(id).is_none_or(|e| e.ring().at().is_none())
             {
                 out.push((
@@ -324,13 +324,7 @@ pub fn due(
                     Act::Ring {
                         to: id.clone(),
                         kind: "WAKE",
-                        // The text is typed into the pane as one line.
-                        text: format!(
-                            "{}{} open task(s): {}",
-                            crate::state::IDLE_WITH,
-                            open.len(),
-                            crate::state::named_tasks(&open)
-                        ),
+                        text: s.idle_wake(&open),
                     },
                 ));
             }
@@ -2938,12 +2932,15 @@ mod tests {
         let Act::Ring { text, .. } = &got[0].1 else {
             panic!("{got:?}")
         };
-        assert_eq!(text, "idle with 6 open task(s): t; n0; n1 and 3 more");
+        assert_eq!(
+            text,
+            "idle with 6 open task(s): yours or your agents': task:p/t, task:p/n0, task:p/n1 and 3 more"
+        );
         rung(&mut s, root, t0() + Duration::minutes(30));
         assert!(wake(&s, 90).is_empty(), "once per idle stretch");
         // A new stretch says nothing for the same tasks or fewer; a new one does (#1779).
         s.idle.clear();
-        s.woken_for = s.coordinator_work_ids();
+        s.woken_for = s.coordinator_work_ids(t0());
         assert!(wake(&s, 90).is_empty(), "the same set");
         let gone = s.tasks.remove("task:p/n0").unwrap();
         assert!(wake(&s, 90).is_empty(), "a smaller set is no news");

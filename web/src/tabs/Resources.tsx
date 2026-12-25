@@ -41,7 +41,7 @@ export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
   ];
   const rules: Column<(typeof limits)[number]>[] = [
     {key: 'rule', header: 'Rule', width: 160, cell: l => <Words>{l.key}</Words>},
-    {key: 'max', header: 'At most', width: 80, end: true, cell: l => <Plain>{l.max}</Plain>},
+    {key: 'max', header: 'At most', width: 80, phoneWidth: 90, end: true, cell: l => <Plain>{l.max}</Plain>},
     {key: 'of', header: 'Of', width: 200, cell: l => <Words>{l.resources.join(' / ')}</Words>},
     {key: 'until', header: 'Until', width: 90, end: true, cell: l => (l.until && Date.parse(l.until) < Date.now() ? <Dim>expired</Dim> : <Plain>{clock(l.until)}</Plain>)},
     {key: 'findings', header: 'Findings', width: 120, cell: l => flags(l.key)},
