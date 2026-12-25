@@ -640,8 +640,9 @@ pub struct HeavyConfig {
     /// machine that wants jobs to overlap names a positive ceiling.
     #[serde(default = "default_heavy_load_per_core")]
     pub max_load_per_core: f64,
-    /// Patterns of command lines a repository counts as heavy (#2037). Read, not acted on yet:
-    /// a binary from before this key refuses the whole file.
+    /// Commands a repository counts as heavy, which `hook bash` refuses outside the queue
+    /// (`kill::queue` holds the pattern syntax; read by `repo_heavy_commands`). A binary from
+    /// before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
 }
@@ -678,6 +679,27 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
             })
         })
         .transpose()
+}
+
+/// `[heavy] commands` of the repository `cwd` is in: the nearest `.agent-fleet/fleet.toml` at or
+/// above it. Only that key is read, so a file this binary would refuse for another one still
+/// names its commands; none when there is no file or the key cannot be read.
+pub fn repo_heavy_commands(cwd: &Path) -> Vec<String> {
+    #[derive(Default, Deserialize)]
+    struct Heavy {
+        #[serde(default)]
+        commands: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        heavy: Heavy,
+    }
+    cwd.ancestors()
+        .find_map(|d| std::fs::read_to_string(d.join(".agent-fleet/fleet.toml")).ok())
+        .and_then(|src| toml::from_str::<File>(&src).ok())
+        .map(|f| f.heavy.commands)
+        .unwrap_or_default()
 }
 
 /// The `[repos]` of the fleet.toml text `src`.
