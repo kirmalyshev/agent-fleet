@@ -118,6 +118,32 @@ await step('01-board-loads', async () => {
 });
 // Control: the same taps into an ordinary text box of the board, not a terminal. What is lost
 // here is lost by the emulator or the driver, not by the terminal.
+// Control: the hub's typing with no page and no keyboard, one character a message, straight to
+// the hub. What is lost here is the hub's or tmux's.
+await step('01a-control-hub-alone', async () => {
+  const origin = 'http://127.0.0.1:17710';
+  const token = readFileSync(`${work}/token`, 'utf8').trim();
+  const socket = new WebSocket(`ws://127.0.0.1:17710/board/pane?agent=${encodeURIComponent(`agent:${host}/demo/coordinator`)}`, {
+    protocols: ['agent-fleet.pane', `token.${Buffer.from(token).toString('hex')}`],
+    headers: {Origin: origin},
+  });
+  await new Promise((open, failed) => {
+    socket.onopen = open;
+    socket.onerror = () => failed(new Error('no socket to the hub'));
+  });
+  await sleep(1000);
+  const from = typed().length;
+  const want = 'git status\r'.repeat(20);
+  for (const text of want) {
+    socket.send(JSON.stringify({type: 'text', text}));
+    await sleep(150);
+  }
+  try {
+    return await got(from, want);
+  } finally {
+    socket.close();
+  }
+});
 await step('01b-control-text-box', async () => {
   await tap(isIos ? '//XCUIElementTypeTextView' : '//android.widget.EditText');
   await driver.$(keyboardRoot).waitForExist({timeout: 15000, timeoutMsg: 'the keyboard did not open'});
@@ -206,24 +232,23 @@ await step('06e-a-long-line', async () => {
   await keys(line);
   return got(from, line);
 });
-// In the no-suggestions mode Gboard shows no globe key: its languages are behind a long press on Space.
-async function otherLanguage(name) {
+// In the no-suggestions mode Gboard shows no globe key: a swipe along Space changes language.
+async function otherLanguage() {
   if (isIos) return press('next');
   const space = await driver.$(`${keyboardRoot}//*[@content-desc="Space" or @content-desc="Пробел"]`);
-  await driver.execute('mobile: longClickGesture', {elementId: space.elementId, duration: 1000});
+  await driver.execute('mobile: swipeGesture', {elementId: space.elementId, direction: 'left', percent: 0.9, speed: 1500});
   await sleep(1500);
-  await shot('07-languages');
-  await tap(containing(name));
+  await shot('07-after-swipe');
 }
 await step('07-cyrillic', async () => {
-  await otherLanguage('Русский');
+  await otherLanguage();
   await sleep(1000);
   const from = typed().length;
   try {
     await keys('привет мир\r');
     return await got(from, 'привет мир\r');
   } finally {
-    await otherLanguage('English').catch(() => {});
+    await otherLanguage().catch(() => {});
     await sleep(1000);
   }
 });
