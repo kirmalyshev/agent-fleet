@@ -285,6 +285,7 @@ impl State {
             Known::MsgDelivered(m) => swap(&mut m.to),
             Known::DepAdded(d) | Known::DepRemoved(d) => swap(&mut d.on),
             Known::AgentCleared(d) => swap(&mut d.agent),
+            Known::GoalGiven(d) => swap(&mut d.lead),
             Known::Handoff(h) => swap(&mut h.to),
             Known::ReviewerNamed(d) => swap(&mut d.reviewer),
             Known::TaskAssigned(a) => swap(&mut a.agent),
@@ -776,6 +777,7 @@ impl State {
             // names the old id as its lead, move with it (#268).
             Known::AgentRenamed(d) => {
                 if let Some(from) = d.from.as_deref().filter(|f| *f != d.agent) {
+                    self.goals_hear(Heard::Renamed { from, to: &d.agent });
                     // The newer of the two roles wins.
                     if let Some(r) = self.roles.remove(from)
                         && self.roles.get(&d.agent).is_none_or(|n| n.since <= r.since)

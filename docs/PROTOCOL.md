@@ -176,6 +176,24 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | job | `job.started` | kind (e.g. `gate`), target, pid, started, output — a host detached long work from itself (#1412); its event id names the job, kept in `State.jobs` as `running` (over 64 the oldest finished one goes; a running one is never dropped). Read by every reader; no host writes it yet | re? = the request it serves | host |
 | | `job.ended` | code? — the job's process ended with `code` (`ended`), or is gone and left none (`lost`, never run again on its own). Folds only from the actor that started the job; the first end is final, so a late end of an older attempt changes nothing | re = the `job.started` | host |
 | | `pr.state` | repo, pr, state (`open`, `draft`, `merged`, `closed`), head?, checks? (`pending`, `pass`, `fail`), review? (GitHub's review decision), mergeable?, ci? — what the PR looked like when the writer read it (#456). `ci` (#2012: `{secs, jobs}`, how long `head`'s checks took once all are green, from the first check's start to the end of the last required one, and each job's run; no writer sets it yet) goes into `State.ci[<repo>]`, one entry per head, whatever becomes of the observation. There the median of the last 10 heads at least half as long again, and 30 s more, than that of the 100 before them (at least 30) is slow: the baseline stands, no slow head enters it, it ends under 1.2 times of it, and after 2 days the history starts anew. `doctor` says it as `slow-ci`. The fold keeps the newest observation per `<repo>#<pr>` in `State.pr_states` and refuses an older one and a move the phase table (`PrPhase::may_become`) lacks: open and draft move freely, closed may reopen, merged is terminal; a merged or closed PR's is pruned 24 h later, an open or draft one 30 days after its last observation (the tick writes only a change, so a live PR is observed anew; one of a disconnected repository or whose lookup keeps failing ends). The coordinator tick (`coordinator tick`, as its host) writes one per watched open PR (`[watch_prs]`) whose observation differs from the folded one (a mergeability GitHub is still computing keeps the last value at the same head), and for a PR the fold holds open that left the open list, the `merged` or `closed` one `gh pr view` reports. It writes them after its TICK, and none on `--dry-run` or when the hub is unreachable (the replica lacks the host's spool, so each tick would spool the same ones again). Its wake stays on the red/unowned PR entries (#803). A `merged` or `closed` observation also ends the PR's lifecycle (#1215), as `merge.done` does; a `closed` one older than the attempt's READY, verdict or merge request does not. After a close a READY written later opens the reopened PR's new attempt, and the close is not a merge: it silences no `MERGED` and proves no tree. The tick needs a scheduler, so every host also asks `gh pr view` every ten minutes about the open lifecycles of its connected repositories, and writes the `merged` or `closed` it finds. `agent-fleet tell` refuses a READY whose number `gh pr view` says is no pull request (an issue), so it opens no lifecycle; the host writes `closed` for such a number that already holds one | | agent, host |
+| goals | `goal.created` | goal (`goal:<slug>` of a-z, 0-9 and `-`), project, text, known? (how we will know it), proposed? (written for work already open; only the coordinator) — `text` and `known` are at most 500 characters each (`MAX_GOAL_WORDS`). Its words are version 1. By the person, the coordinator or a lead. A second one with the same `goal` changes nothing: a name is used once in the fleet ([Goals](#goals)) | re = the Start new text it came from | agent, human |
+|  | `goal.changed` | goal, on (the version it stands on), text?, known?, again?, why? — a new version. A missing `text` or `known` stays, an empty `known` takes it away, an empty `text` is refused; the same words make no version; 500 characters each. With `again`, the older version it takes again, the hub copies that version's words into `text` and `known` (empty when it had none). The fold takes the words as they stand in the event; that they are those of that version is the hub's to check |  | agent, human |
+|  | `goal.change_proposed` | the fields of `goal.changed`, why required — a change of the person's words that the goal's lead or the coordinator asks for, while the goal is Open; a goal has at most one |  | agent |
+|  | `goal.change_accepted` | goal — the person takes the change: its words are the next version | re = the proposal | human |
+|  | `goal.change_refused` | goal, words? — the person keeps the words, or the proposal's writer takes it back | re = the proposal | agent, human |
+|  | `goal.accepted` | goal, version — the person makes a lead's words, or a proposed goal, theirs |  | human |
+|  | `goal.given` | goal, lead — who answers for it; by the coordinator or the person |  | agent, human |
+|  | `goal.confirmed` | goal, version — the goal's lead works to it |  | agent |
+|  | `goal.moved` | goal, project |  | agent, human |
+|  | `goal.said` | goal, text (at most 300 characters) — the lead's own sentences on where it stands |  | agent |
+|  | `goal.wait_added` | goal, what, on (`operator`, or a name in words), pr? (`owner/repo#n`), since? — something the goal waits for with no agent on it; its event id names the wait |  | agent, human |
+|  | `goal.wait_ended` | (no fields) — the wait is over; the hub writes it for a merged or closed PR | re = the `goal.wait_added` | agent, human, hub |
+|  | `goal.close_proposed` | goal, version, reached[], left? — the goal's lead, once it has confirmed that version |  | agent |
+|  | `goal.returned` | goal, words? — "not yet", by the person or the proposal's writer | re = the `goal.close_proposed` | agent, human |
+|  | `goal.closed` | goal, outcome (`reached` `dropped`), why? | re? = the `goal.close_proposed` | agent, human |
+|  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
+|  | `task.goal` | goal? — the task hangs on that goal, or with none on no goal. By the task's owner, the agent that made it, a lead above either, the coordinator or the person | task | agent, human |
+|  | `task.looked` | goal, version, outcome (`kept` `changed` `dropped`) — what the goal's lead says of the task after a change to the words; `dropped` takes it off the goal and cancels nothing | task | agent |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -453,6 +471,56 @@ still out when that report was read, so a reset no report saw starts a new outag
 agy checkpoints its own context, so there is no context-full footer to
 read, and `agy` is a native binary, so `ps` shows `agy`.
 
+## Goals
+
+A goal is what should be true in the end, and one lead answers for it (#2130). Nothing writes
+these events yet: the hub and every host read them first. A hub refuses to start on a log with an
+event it cannot read, so once one is written the hub cannot go back past this version.
+
+The fold refuses what the tables do not list, not only the hub: an event carries the version or
+the proposal it stands on, so a late or repeated one changes nothing in any copy of the log. "The
+person" is the actor `human:board`, "the coordinator" the root role, "a lead" a domain or
+implementation lead.
+
+`State.goals` holds each goal by its `goal:<slug>`: project, the current version of its words
+(older ones are in the log), its phase, who answers, the change that waits, what the lead said,
+open waits, and when it was made and last moved. An ended goal keeps only what the list and a
+reopening need. A task's `goal` is what `task.goal` and `task.looked` left on it, and
+`created_by` who wrote its `task.created`.
+
+The phase. A new version keeps a goal `proposed` or `open`, and puts a `closing` one back to
+`open`, as does another lead: the proposal was about other words, or the new lead has not said it.
+
+| From | Event | Who | To |
+|---|---|---|---|
+| none | `goal.created` (`proposed`) | the coordinator | proposed |
+| none | `goal.created` | the person, the coordinator, a lead | open |
+| proposed | `goal.accepted` | the person | open |
+| proposed | `goal.closed` `dropped` | the person, the coordinator | dropped |
+| open | `goal.close_proposed` of the current version, no change waiting | the lead that confirmed it | closing |
+| closing | `goal.closed` naming this proposal | the person | reached or dropped |
+| closing | `goal.returned` naming this proposal | the person, its writer | open |
+| open, closing | `goal.closed` naming none | the person | reached or dropped |
+| reached, dropped | `goal.reopened` naming that close | the person | open |
+
+Who answers: nobody, unconfirmed, or confirmed at a version. `goal.given` to another leaves it
+unconfirmed (a lead that writes its own goal is confirmed at 1), `goal.confirmed` with the current
+version confirms it, and a new life of the lead's agent, or a successor that takes its name,
+unconfirms it. A host restart, a `/clear` and `agent-fleet rename` keep it; after any other
+`agent.renamed` the `agent.up` under the new name is a new life. The goal's end leaves nobody.
+
+A change asked for waits until `goal.change_accepted` or `goal.change_refused` names it, and falls
+with a new version, another lead or the goal's end.
+
+Who may change the words: the person at once. When they are the person's (written or accepted by
+them, or from Start new: `goal.created` with `re`, which the hub checks), the goal's lead and the
+coordinator propose. When they are not, the lead changes them at once, and the coordinator asks
+the lead in a tell.
+
+A goal that ends leaves its open tasks as work with no goal; a reopening brings them back. A goal
+moves (`moved`) when a task is put under it, taken, finished or blocked, a question of its task is
+asked or answered, a PR of a worker on it opens, merges or closes, and when it is made or reopened.
+
 ## Rules the hub enforces
 
 - **Strict on write.** `POST /events` accepts only known types at `v: 1`, with no unknown fields
@@ -716,7 +784,7 @@ ULID that arrives late is still returned after the cursor, so a follower never m
 
 ## State
 
-`GET /state` returns `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
+`GET /state` returns `goals` ([Goals](#goals); absent with none), `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
 keyed by agent id, `spawns` (the request, who asked, the result and answer time, and that
 incarnation's replacement state when it is not `none`) keyed by
 `spawn.requested` id, `spawn_started` (the run and time of each started one)
