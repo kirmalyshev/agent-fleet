@@ -18,7 +18,7 @@ export type WorktreeRow = {
 export type TeamNode<T> = Team & {head: string; name: string; rows: T[]; findings: number; isFound: boolean};
 export type RepoRow = {
   teams: TeamNode<WorktreeRow>[];
-  key: string; name: string; host: string; path: string; worktrees: number; agents: number;
+  key: string; name: string; host: string; worktrees: number; agents: number;
   working: number; unsaved: number; findings: number; active: WorktreeRow[]; quiet: WorktreeRow[];
 };
 export type Tree = {repos: RepoRow[]; loose: AgentRow[]; looseTeams: TeamNode<AgentRow>[]; unowned: TaskRow[]};
@@ -99,7 +99,7 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
       const {own, teams} = byTeam(rows.filter(row => row.weight < QUIET), row => row.agents.map(a => a.id), row => row.branch, row => row.key);
       return {
         teams,
-        key, name: last(repo.repo), host: repo.host, path: repo.repo, worktrees: rows.length, agents: agents.length,
+        key, name: last(repo.repo), host: repo.host, worktrees: rows.length, agents: agents.length,
         working: agents.filter(agent => agent.state === 'working').length,
         unsaved: rows.filter(row => row.worktree.unpushed || row.worktree.dirty).length,
         findings: rows.reduce((n, row) => n + ix.findingCount(row.key), 0) + agents.reduce((n, agent) => n + ix.findingCount(agent.id), 0),

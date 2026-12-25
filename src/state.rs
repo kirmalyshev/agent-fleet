@@ -23,7 +23,7 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
-pub use given::{BOARD_TASK, GivenWork};
+pub use given::{BOARD_TASK, GivenWork, Outcome};
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;

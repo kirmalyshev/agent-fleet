@@ -17,7 +17,7 @@ import {Composer, FIELD, ROUND_SEND, SentFiles} from './Attach.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
 import type {Item} from './inbox.ts';
-import {NEW_TASK, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
+import {NEW_TASK, SETUP, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {ArrowRight} from 'lucide-react';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {agentSays, startedTree, taskSays, type Says} from './started.ts';
@@ -142,8 +142,8 @@ export function useTaskTruth(board: Board | null, askedAt: number) {
   // A repository row's presses (#1902) are tasks too: the board settles them the same way.
   useEffect(() => {
     if (!board) return;
-    const rows = Object.values(all).filter(a => a.ask.startsWith('setup:'));
-    answers.seen(rows.map(a => ({id: a.ask, answer: board.given?.sent.some(g => g.press === a.press) ? {answer: a.answer} : undefined}) as Item), askedAt);
+    const rows = Object.values(all).filter(a => a.ask.startsWith(SETUP));
+    answers.seen(rows.map(a => ({id: a.ask, answer: board.given?.repos?.some(r => r.waits === a.press || r.agent) ? {answer: a.answer} : undefined}) as Item), askedAt);
   }, [board, all, askedAt]);
   useEffect(() => {
     if (!board) return;

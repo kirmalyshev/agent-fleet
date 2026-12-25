@@ -4,6 +4,7 @@ import {ago} from '../fleet.ts';
 import {Page} from '../Page.tsx';
 import type {Disk} from '../freed.ts';
 import {PlainWords} from '../PlainWords.tsx';
+import {Repositories} from '../Repositories.tsx';
 import {hostRows, hubFacts, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
 import {DiskCard} from './DiskCard.tsx';
@@ -86,6 +87,7 @@ export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
         {/* A sentence with a command in it: a line of its own, not a narrow column's. */}
         {rows.filter(h => h.cannotStart).map(h => <Dim key={h.key}><PlainWords text={`${h.key}: ${h.cannotStart}`} /></Dim>)}
         <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
+        <Repositories given={fleet.given} filter={filter} />
         {disk && <DiskCard disk={disk} />}
       </VStack>
     </Page>

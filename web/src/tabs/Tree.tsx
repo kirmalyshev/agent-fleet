@@ -7,7 +7,6 @@ import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {webUrl} from '../inbox.ts';
 import {Name} from '../Name.tsx';
 import {opened} from '../opened.ts';
-import {SetupCleanup} from '../SetupCleanup.tsx';
 import {Page} from '../Page.tsx';
 import {treeRows, type AgentRow, type RepoRow, type TaskRow, type TeamNode, type WorktreeRow} from '../tree.ts';
 import {useGrowing} from '../useGrowing.ts';
@@ -100,19 +99,16 @@ function teamItem<T>(make: Make, under: string, team: TeamNode<T>, unsaved: numb
     items);
 }
 
-function repoItem(make: Make, repo: RepoRow, given: Fleet['given']): TreeListItemData {
+function repoItem(make: Make, repo: RepoRow): TreeListItemData {
   const id = `r:${repo.key}`;
   const quiet = `q:${repo.key}`;
   const label = (
-    <HStack gap={2} vAlign="center" wrap="wrap" width="100%">
     <Row id={id} facts={`${repo.host} · ${plural(repo.worktrees, 'worktree')} · ${plural(repo.agents, 'agent')}`}>
       <Text weight="semibold" wordBreak="break-word">{repo.name}</Text>
       {!!repo.working && <Hint color="green" label={`${repo.working} working`} />}
       {!!repo.unsaved && <Hint color="orange" label={`${repo.unsaved} unsaved`} />}
       {!!repo.findings && <Hint label={plural(repo.findings, 'finding')} />}
     </Row>
-    <SetupCleanup host={repo.host} path={repo.path} given={given} />
-    </HStack>
   );
   return make(id, true, label, () => [
     ...repo.active.map(row => worktreeItem(make, row)),
@@ -183,7 +179,7 @@ export function TreeTab({title, board, filter, onFilter}: TabProps) {
     return {id, label, isExpanded, children: children()};
   };
   const items = [
-    ...repos.map(repo => repoItem(make, repo, fleet.given)),
+    ...repos.map(repo => repoItem(make, repo)),
     ...(loose.length + looseTeams.length
       ? [make('loose', true,
           <Row id="loose" facts={`${plural(looseTeams.reduce((n, t) => n + t.rows.length, loose.length), 'agent')} · their host has not placed them yet`}>

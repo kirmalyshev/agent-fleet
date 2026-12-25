@@ -25,7 +25,7 @@ export type Board = {
   findings: Finding[];
   inbox?: Item[];
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
-  given?: {coordinator: string | null; sent: Given[]};
+  given?: {coordinator: string | null; sent: Given[]; repos?: Served[]};
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
   /** The coordinator or domain lead each other agent stands under (#1718). */
@@ -45,6 +45,9 @@ export type Given = {
   outcome?: 'unlinked' | 'working' | 'done' | 'failed' | null;
   agents?: Started[];
 };
+
+/** A repository a host serves (#1902): the agent on its scripts, else the press of the task that waits for one. */
+export type Served = {repo: string; hosts: string[]; agent: string | null; waits: string | null};
 
 /** An agent started for a task sent from the board; `state` is null for one that is not up. */
 export type Started = {id: string; by: string; host: string | null; state: string | null; tasks: {id: string; title: string; state: string}[]};
