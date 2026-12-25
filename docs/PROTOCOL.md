@@ -3910,7 +3910,8 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
 1. The base branch's `.agent-fleet/fleet.toml` (read through `gh api`, so a PR cannot change its
    own gate) gives `[merge]`: `gate`, a script path in the repository, and `host`, the fleet host
    that runs the merge; `up_to_date = true` (default false) refuses a head that does not contain
-   the base's tip, and is set only once every host runs a binary that knows it. Only GitHub's 404 means no file; then the
+   the base's tip, and is set only once every host runs a binary that knows it; `label_checks`, a
+   list of `{label, check, if_run}` (below). Only GitHub's 404 means no file; then the
    `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
    wholesale (one that only adds to the machine's file counts as none here) and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
@@ -3922,6 +3923,20 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    required CI checks still apply after it (it adds to them; a repository with none merges on the gate alone). The gate's builds
    carry line tables as their only debug info. A `target/` of its own worktrees over 20 GB (`AGENT_FLEET_GATE_TARGET_MAX_KB`) is
    removed at the start and built again (#1805).
+
+   **A label's checks** (#1563): while a PR has `label`, it merges only when the newest run of
+   `check` at the head that merges (`commits/<sha>/check-runs`; not an older head a READY was
+   carried from) concluded `success`; with
+   `if_run = true`, only when that head has a run of the check. Anything else refuses: a
+   missing, skipped or cancelled run says to add the label again, a queued or running one to wait
+   for it (adding the label again would cancel it), a failed one that it failed. A head the merge
+   rebuilt and pushed has its runs still to come, so it refuses the same way; in a batch that
+   stops the batch. Labels or runs that cannot be read refuse too. Read when the merge is admitted and again right before `gh pr merge`, so a batch
+   applies it to each PR's own head. For a label that starts a job the required checks do not
+   hold: `label_checks = [{ label = "mac", check = "build-macos" }, { label = "mac", check =
+   "bundle-macos", if_run = true }]`. Set it, like any new key, only once every machine that
+   merges runs a binary that knows it: an older one refuses the whole `[merge]`, and in a machine
+   file that is every repository's merges, so before a rollback the key comes out.
 2. `host` set and not this host: the CLI writes `merge.requested` and follows the hub for the
    `merge.result` (75 min); that host runs every step below itself, each request in its own
    task, and writes `merge.done`. A request it has not answered is run also after a restart or a sync gap (#1388); one more than 75 min old, when its asker has stopped waiting, is answered
