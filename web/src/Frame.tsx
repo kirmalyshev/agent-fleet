@@ -92,6 +92,14 @@ const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {Vi
   hosts: {View: HostsTab},
 };
 
+/** Puts an orange dot on the tab's icon, and gives back what takes it off. */
+function marked() {
+  const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')!;
+  const plain = icon.getAttribute('href')!;
+  icon.setAttribute('href', plain.replace('%3C/svg%3E', "%3Ccircle cx='12' cy='4' r='4' fill='%23ff8a00'/%3E%3C/svg%3E"));
+  return () => icon.setAttribute('href', plain);
+}
+
 /** Milliseconds since `then`, counted on every second. */
 function useSince(then: number) {
   const [now, setNow] = useState(Date.now);
@@ -160,7 +168,7 @@ function View({
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
   if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
-  if (tab === 'kanban') return <KanbanTab board={data} skew={skew} askedAt={askedAt} />;
+  if (tab === 'kanban') return <KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
   const {View: TabView} = TAB_VIEWS[tab];
   return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} />;
 }
@@ -292,9 +300,12 @@ export function Frame({
     setFolded(next);
     save(MENU, next ? 'folded' : null);
   };
+  // How many wait, in the tab's title and on its icon: seen with another tab in front.
+  const waiting = counts.inbox ?? 0;
   useEffect(() => {
-    document.title = `${label} · agent-fleet board`;
-  }, [label]);
+    document.title = `${waiting ? `(${waiting}) ` : ''}${label} · agent-fleet board`;
+  }, [label, waiting]);
+  useEffect(() => (waiting ? marked() : undefined), [waiting > 0]);
 
   return (
     <AppShell

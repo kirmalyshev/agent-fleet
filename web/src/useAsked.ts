@@ -9,13 +9,14 @@ type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; listene
 const kept = new Map<string, Kept>();
 
 /** The last answer for `path`, or null until the first one lands. */
-export function useAsked<T>(path: string, token: string, everyMs: number): T | null {
+export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true): T | null {
   const key = `${token} ${path}`;
   let entry = kept.get(key);
   if (!entry) kept.set(key, (entry = {data: null, at: 0, readAt: 0, isBusy: false, listeners: new Set()}));
   const mine = entry;
   const [, setSeen] = useState(0);
   useEffect(() => {
+    if (!isWanted) return;
     const redraw = () => setSeen(n => n + 1);
     mine.listeners.add(redraw);
     const ask = async () => {
@@ -42,7 +43,7 @@ export function useAsked<T>(path: string, token: string, everyMs: number): T | n
       mine.listeners.delete(redraw);
       clearInterval(timer);
     };
-  }, [mine, path, token, everyMs]);
+  }, [mine, path, token, everyMs, isWanted]);
   return mine.data as T | null;
 }
 

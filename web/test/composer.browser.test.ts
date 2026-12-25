@@ -26,6 +26,7 @@ async function open(page: Page, options: {composes?: boolean; isReadOnly?: boole
   const pane = {
     said: [] as Said[],
     answer: 'typed' as Answer,
+    isHistoryRefused: false,
     sockets: 0,
     send: (_: object | string) => {},
     close: () => {},
@@ -40,6 +41,7 @@ async function open(page: Page, options: {composes?: boolean; isReadOnly?: boole
       const message = JSON.parse(String(data)) as Said;
       pane.said.push(message);
       if (message.type === 'probe') return pane.send({type: 'probed', n: message.n});
+      if (message.type === 'history' && pane.isHistoryRefused) return pane.send({type: 'refused', reason: 'herdr could not read the pane'});
       if (message.type === 'history') return pane.send({type: 'history', text: (options.history ?? (() => `${HISTORY}\n${LONG}`))()});
       if (message.type === 'send' && pane.answer !== 'typed') {
         if (pane.answer !== 'silent') pane.send({type: 'refused', n: message.n, reason: pane.answer === 'blocked' ? 'the agent waits at a prompt' : 'the agent left the pane', ...(pane.answer === 'blocked' && {blocked: true})});
@@ -438,4 +440,19 @@ test1440('at a prompt with nothing written there is no message to speak of', asy
   } finally {
     panes = [seat];
   }
+});
+
+test390('a refused history read does not have the next answer taken for the wrong view', async page => {
+  const pane = await open(page, {history: () => `${HISTORY}`});
+  await page.getByText('history line 200').waitFor();
+  // The hub cannot read the pane this once.
+  pane.isHistoryRefused = true;
+  pane.send(frame('tick'));
+  await page.clock.runFor(2500);
+  await page.getByText('herdr could not read the pane').waitFor();
+  pane.isHistoryRefused = false;
+  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.clock.runFor(2500);
+  await page.keyboard.press('Alt+u');
+  await reading(page).waitFor();
 });

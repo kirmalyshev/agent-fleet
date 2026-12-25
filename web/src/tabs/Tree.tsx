@@ -10,6 +10,7 @@ import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import {treeRows, type AgentRow, type RepoRow, type TaskRow, type TeamNode, type WorktreeRow} from '../tree.ts';
 import {useGrowing} from '../useGrowing.ts';
+import {AgentState} from '../StateMark.tsx';
 import {Flags, Hint, Path, State} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -51,7 +52,7 @@ function agentItem(make: Make, under: string, agent: AgentRow): TreeListItemData
   const facts = [agent.host, `for ${ago(agent.since)}`, cpu != null ? `${cpu}% · ${mb(agent.usage?.rss_kb ?? 0)}` : ''].filter(Boolean).join(' · ');
   const label = (
     <Row id={id} facts={facts}>
-      <State state={agent.state} />
+      <AgentState state={agent.state} />
       <Name color="primary">{agent.name}</Name>
       {agent.stuck?.cause && <Hint color="orange" label={agent.stuck.cause} detail={agent.stuck.detail} />}
       <Flags flags={agent.flags} />

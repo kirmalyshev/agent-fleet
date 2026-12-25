@@ -14,13 +14,14 @@ import {folded} from './answers.ts';
 import {age, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
 import {GiveTask} from './GiveTask.tsx';
+import {OpenPane, usePanes} from './OpenPane.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
 import {setCard, useAnswers, useKept} from './inboxStore.ts';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
-import {Answered, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
+import {Answered, AskerMark, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
   useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -47,7 +48,7 @@ function Group({title, count, mark, children}: {title: string; count?: number; m
     <VStack gap={2}>
       <Heading level={5} accessibilityLevel={2} color="secondary">
         {/* The group that needs you says so in its hue as well as in its words. */}
-        <span style={mark === 'needs' ? {color: 'var(--color-text-orange)'} : undefined}>{count === undefined ? title : `${title} ${count}`}</span>
+        <span style={mark === 'asking' ? {color: 'var(--color-text-orange)'} : undefined}>{count === undefined ? title : `${title} ${count}`}</span>
       </Heading>
       <Card padding={0}>
         <List hasDividers density="spacious">
@@ -121,7 +122,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
         key={item.id}
         to={href(item.id)}
         // A gone asker's question that blocks work still needs you.
-        mark={item.gone && !item.blocks ? 'idle' : 'needs'}
+        mark={item.gone && !item.blocks ? 'down' : 'asking'}
         state={item.gone && !item.blocks ? 'the asker is gone' : 'needs you'}
         label={heading(item)}
         description={[short(item.lead?.agent ?? item.ask.by), item.blocks && 'blocks work', mine[item.id]?.phase === 'failed' && 'not sent'].filter(Boolean).join(' · ')}
@@ -129,7 +130,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
       />
     ));
   const groups: [string, Item[], Mark?][] = [
-    ['Needs you', open(now), 'needs'],
+    ['Needs you', open(now), 'asking'],
     ['Not urgent', open(later)],
     ['The agent that asked is gone', open(gone)],
   ];
@@ -195,6 +196,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
   const kept = useKept().cards[id] ?? {};
   const mine = useAnswers()[id];
   const actions = useActions(toList);
+  const pane = usePanes(token, true)(ask.by);
   useBoardTruth(board, askedAt);
   useCardGuards();
   const root = useRef<HTMLDivElement>(null);
@@ -218,7 +220,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
 
   return (
     <ManyRepos value={many}>
-      <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions)} style={{outline: 'none', ...(seen ? {position: 'fixed', insetInline: 0, top: seen.top, height: seen.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100%'})}}>
+      <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions, pane)} style={{outline: 'none', ...(seen ? {position: 'fixed', insetInline: 0, top: seen.top, height: seen.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100%'})}}>
         <Layout
           height="fill"
           header={
@@ -228,7 +230,10 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                 <StackItem size="fill" style={{minWidth: 0}}>
                   {/* Stretched, so a long name is cut inside its column and never lies over Back. */}
                   <VStack gap={0} style={{textAlign: 'center'}}>
-                    <Text weight="semibold" display="block" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
+                    <HStack gap={1} hAlign="center" vAlign="center">
+                      <AskerMark item={item} board={board} />
+                      <Text weight="semibold" display="block" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
+                    </HStack>
                     <Text type="supporting" color="secondary" hasTabularNumbers>
                       {item.blocks && !answer && (
                         <span style={{color: 'var(--color-text-orange)'}}>Blocks work · </span>
@@ -247,6 +252,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
               <VStack gap={4}>
                 {banner}
                 <Heading level={2} accessibilityLevel={1}><PlainWords text={heading} /></Heading>
+                <OpenPane to={pane} isFinger />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
                 {ask.context && <Context text={ask.context} />}
                 {shots.map(name => (

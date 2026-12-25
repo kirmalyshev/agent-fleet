@@ -1087,7 +1087,12 @@ the label, the recommended one highlighted), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
-when no lead is known it names the asker.
+when no lead is known it names the asker. A mark beside the name is that agent's state, the same
+shapes as in Panes and in the Agents and Tree tables: a spinner while it works, a question while it
+waits for a person, a check when done, a ring when idle, a triangle when stuck. Where the asker has
+a terminal in Panes, **Open pane** (Alt+O on the card in focus) goes to it; a Kanban card has the
+same link for its agent. While questions are open, the browser tab's title starts with their number
+and its icon carries a dot.
 Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
 --why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,

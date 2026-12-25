@@ -232,20 +232,23 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
     let askedAt = 0;
     let saidComposes = false;
     let turn: ReturnType<typeof setTimeout> | undefined;
-    // For each history asked and not answered, whether it was for a phone's Read.
-    let asks: boolean[] = [];
+    // A read-back was asked for and not left: without it, and out of Read, a history that comes is
+    // Read's own, on its way as it was left. Not a count of what was asked: a refusal answers none.
+    let isWanted = false;
     const ask = () => {
       turn = undefined;
       // Nobody sees it, and it is asked again on the way back.
       if (document.visibilityState === 'hidden') return;
       askedAt = Date.now();
       const {isRead} = reading.current;
-      if (socket.send({type: 'history', ...(isRead && {lines: READ_LINES})})) asks.push(isRead);
+      if (!isRead) isWanted = true;
+      socket.send({type: 'history', ...(isRead && {lines: READ_LINES})});
     };
     // A view left takes its next turn with it.
     cancel.current = () => {
       clearTimeout(turn);
       turn = undefined;
+      isWanted = false;
     };
     refresh.current = () => void (turn ??= setTimeout(ask, Math.max(0, askedAt + READ_MS - Date.now())));
     jump.current = () => {
@@ -264,7 +267,6 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
         if (next.state === 'live') return;
         isNew = true;
         if (next.state === 'connecting') saidComposes = false;
-        asks = [];
         // The hub releases a held size with its socket.
         setFitted(false);
       },
@@ -292,7 +294,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
         }
         else if (message.type === 'history') {
           // Read was left while this was on its way: it is not a read-back somebody opened.
-          if (asks.shift() && !reading.current.isRead) return;
+          if (!reading.current.isRead && !isWanted) return;
           const view = box.current!;
           // Read further up, the view stays as it is and says there is more.
           if (reading.current.isRead && view.querySelector('[data-read]') && view.scrollHeight - view.scrollTop - view.clientHeight > 8) return setNew(true);

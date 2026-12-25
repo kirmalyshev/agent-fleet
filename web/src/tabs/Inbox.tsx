@@ -35,7 +35,9 @@ import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept
 import {codeParts} from '../findings.ts';
 import {named} from '../keys.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
+import {OpenPane, usePanes} from '../OpenPane.tsx';
 import {PlainWords} from '../PlainWords.tsx';
+import {markOf, StateMark} from '../StateMark.tsx';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
@@ -227,6 +229,13 @@ export function Name({children}: {children: string}) {
   );
 }
 
+/** The state of the agent a card names, as Panes marks it. */
+export function AskerMark({item, board}: {item: Item; board: Board}) {
+  const agent = item.lead?.agent ?? item.ask.by;
+  const state = (board.state.agents[agent] as {state?: string} | undefined)?.state ?? (item.gone ? 'down' : 'unknown');
+  return <StateMark state={markOf(state)} label={state} />;
+}
+
 /** Who leads the work, how old the question is, and the work itself. */
 function Who({item, board, heading}: {item: Item; board: Board; heading: string}) {
   const {lead} = item;
@@ -246,6 +255,7 @@ function Who({item, board, heading}: {item: Item; board: Board; heading: string}
               <Text type="supporting" color="secondary">Lead</Text>
             </StackItem>
           )}
+          <AskerMark item={item} board={board} />
           <Name>{short(lead?.agent ?? item.ask.by)}</Name>
           <StackItem>
             <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{`· ${age(Date.now() - Date.parse(item.ask.since))} ago`}</Text>
@@ -484,7 +494,7 @@ export function Answered({item, mine, heading, onChange}: {item: Item; mine?: An
 }
 
 /** A card's keys: a digit chooses, Enter goes to the field, ⌘/Ctrl+Enter sends. */
-export const cardKeys = (item: Item, kept: Kept, actions: Actions) => {
+export const cardKeys = (item: Item, kept: Kept, actions: Actions, pane?: string | null) => {
   const {ask} = item;
   return (event: KeyboardEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement;
@@ -493,6 +503,13 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions) => {
       event.preventDefault();
       if (kept.note === undefined) actions.send(item);
       else actions.sendNote(item);
+      return;
+    }
+    // By the physical key: Alt types another character on a Mac.
+    if (event.code === 'KeyO' && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !target.closest('input, textarea')) {
+      if (!pane) return;
+      event.preventDefault();
+      location.hash = pane;
       return;
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing || target.closest('input, textarea')) return;
@@ -516,7 +533,7 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions) => {
   };
 };
 
-export function AskCard({item, board, token, skew, kept, mine, isMarked, actions, isPhone}: {
+export function AskCard({item, board, token, skew, kept, mine, isMarked, actions, isPhone, pane}: {
   item: Item;
   board: Board;
   token: string;
@@ -527,6 +544,8 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
   actions: Actions;
   /** Answer controls a finger can hit, as on the phone's question screen. */
   isPhone?: boolean;
+  /** Where its asker's pane is; the card inside Panes is given none. */
+  pane?: string | null;
 }) {
   const {id, ask, answer} = item;
   const task = ask.task ? (board.state.tasks[ask.task] as {url?: string | null} | undefined) : undefined;
@@ -543,7 +562,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
   const shots = board.images?.[id] ?? [];
   return (
     <ManyRepos value={many}>
-      <Card data-card={id} data-open="" tabIndex={-1} padding={5} elevation={isMarked ? 'med' : 'none'} onKeyDown={cardKeys(item, kept, actions)}>
+      <Card data-card={id} data-open="" tabIndex={-1} padding={5} elevation={isMarked ? 'med' : 'none'} onKeyDown={cardKeys(item, kept, actions, pane)}>
         <VStack gap={4}>
           <VStack gap={2}>
             <Heading level={2}>
@@ -552,6 +571,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
               </Link>
             </Heading>
             <Who item={item} board={board} heading={heading} />
+            <OpenPane to={pane ?? null} />
           </VStack>
           {late && <Text wordBreak="break-word">{late}</Text>}
           {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
@@ -721,6 +741,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   const kept = useKept();
   const mine = useAnswers();
   useAnchor();
+  const paneOf = usePanes(token, all.length > 0);
 
   useBoardTruth(board, askedAt);
 
@@ -760,7 +781,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   };
   const cards = (items: Item[]) =>
     items.map(item => (
-      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} />
+      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} pane={paneOf(item.ask.by)} />
     ));
   const section = (title: string, items: Item[]) =>
     items.length > 0 && (

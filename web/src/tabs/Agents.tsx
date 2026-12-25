@@ -5,7 +5,8 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {pixel, proportional, Table, useTableTreeData, useTableTreeState, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age} from '../board.ts';
-import {Cell, State, Tag} from '../Cells.tsx';
+import {Cell, Tag} from '../Cells.tsx';
+import {AgentState} from '../StateMark.tsx';
 import {shortId} from '../findings.ts';
 import {Page} from '../Page.tsx';
 import {agentRows, megabytes, outsideRows, type OutsideRow} from '../tables.ts';
@@ -48,7 +49,7 @@ const COLUMNS: TableColumn<Row>[] = [
     width: pixel(128),
     renderCell: a => (
       <HStack gap={1} wrap="wrap" vAlign="center">
-        <State state={a.state} />
+        <AgentState state={a.state} />
         {a.stuck && <Tag label={a.stuck.cause} detail={a.stuck.detail} color="yellow" />}
       </HStack>
     ),

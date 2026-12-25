@@ -11,6 +11,7 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {folded} from '../answers.ts';
+import {OpenPane, usePanes} from '../OpenPane.tsx';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbox.ts';
@@ -60,7 +61,7 @@ function Head({name, url, at}: {name: string; url?: string | null; at: string}) 
   );
 }
 
-function WorkCard({card, board, fleet}: {card: KCard; board: Board; fleet: Fleet}) {
+function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet: Fleet; pane: string | null}) {
   const {task, spawn} = card;
   const {head: who, member} = card.who ? named(board as never, card.who, task?.lead) : {head: null, member: undefined};
   const agent = card.who ? fleet.agents[card.who] : undefined;
@@ -100,6 +101,7 @@ function WorkCard({card, board, fleet}: {card: KCard; board: Board; fleet: Fleet
           </HStack>
         )}
         <Reason text={card.reason} />
+        <OpenPane to={pane} />
       </VStack>
     </Card>
   );
@@ -108,7 +110,7 @@ function WorkCard({card, board, fleet}: {card: KCard; board: Board; fleet: Fleet
 type Asked = {board: Board; fleet: Fleet; skew: number};
 
 /** A question opens in place. The Inbox's own rows and rules answer it; an implementer's is its lead's. */
-function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; isOpen: boolean}) {
+function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: KCard; isOpen: boolean; pane: string | null}) {
   const id = card.askId!;
   const ask = card.ask!;
   const item = board.inbox?.find(i => i.id === id);
@@ -181,6 +183,7 @@ function QuestionCard({card, board, fleet, skew, isOpen}: Asked & {card: KCard; 
             </VStack>
           )}
         </Collapsible>
+        <OpenPane to={pane} />
       </Card>
     </ManyRepos>
   );
@@ -212,7 +215,7 @@ function Group({id, label, cards, isOpenAtFirst, yours, card}: {id: string; labe
   );
 }
 
-export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; askedAt: number}) {
+export function KanbanTab({board, token, skew, askedAt}: {board: Board; token: string; skew: number; askedAt: number}) {
   useBoardTruth(board, askedAt);
   const fleet = board.state as unknown as Fleet;
   const {filter, open} = useKept();
@@ -221,15 +224,16 @@ export function KanbanTab({board, skew, askedAt}: {board: Board; skew: number; a
   const inbox = board.inbox ?? [];
   const onTheWay = new Set(inbox.filter(i => i.answer || folded(i, mine[i.id])).map(i => i.id));
   const all = useMemo(() => kanbanCards(fleet, Date.now()), [fleet]);
+  const paneOf = usePanes(token, all.length > 0);
   const cards = matching(all, fleet, filter, board.under);
   const agents = Object.values(fleet.agents);
   const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
   const openTasks = Object.values(fleet.tasks).filter(t => !TERMINAL.includes(taskState(t) ?? '')).length;
   const draw = (c: KCard) =>
     c.ask ? (
-      <QuestionCard key={c.askId} card={c} board={board} fleet={fleet} skew={skew} isOpen={open[`ask:${c.askId}`] ?? false} />
+      <QuestionCard key={c.askId} card={c} board={board} fleet={fleet} skew={skew} isOpen={open[`ask:${c.askId}`] ?? false} pane={paneOf(board.inbox?.find(i => i.id === c.askId)?.lead?.agent ?? c.ask.by)} />
     ) : (
-      <WorkCard key={c.id ?? c.agent} card={c} board={board} fleet={fleet} />
+      <WorkCard key={c.id ?? c.agent} card={c} board={board} fleet={fleet} pane={paneOf(c.agent ?? c.who ?? '')} />
     );
   const owner = column(cards, 'owner');
   const idle = column(cards, 'idle');
