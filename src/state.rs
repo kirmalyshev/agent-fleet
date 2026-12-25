@@ -31,6 +31,7 @@ pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 pub use restarts::Restart;
 
 mod asks;
+mod ci;
 mod episodes;
 mod first_steps;
 mod gates;
@@ -321,6 +322,10 @@ pub struct State {
     /// refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pr_states: BTreeMap<String, PrObserved>,
+    /// #2012: how long each repository's checks took, keyed `owner/repo`, and whether they are
+    /// slow (`ci`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ci: BTreeMap<String, ci::CiHistory>,
     /// Ids a rename replaced (`agent.renamed` rule `rename`, `task.renamed`), old id -> the id
     /// it has now (#711). The hub writes a later event that names an old id that nothing holds
     /// now under the current one, so a queued tell or a late task write still lands.
@@ -3047,6 +3052,7 @@ impl State {
             // report of an old incarnation — so the fold leaves it in the log but changes no
             // rotation state.
             Known::PrState(d) => {
+                self.ci_observed(d, ts);
                 let key = Self::verdict_key(&d.repo, d.pr);
                 // A late older observation, or a move GitHub never makes, is refused.
                 if self
