@@ -9063,6 +9063,69 @@ profile = "p"
         assert!(d.text.contains("dv is up"), "{}", d.text);
     }
 
+    /// #1830: a give-up stands in for the proof that the fleet made the tree.
+    #[tokio::test]
+    async fn a_retire_by_worktree_path_removes_a_given_up_tree() {
+        let f = fx();
+        let s = crate::state::State::default();
+        for given_up in [false, true] {
+            let done = run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+                rule: false,
+                given_up,
+                prs: &|_| vec![],
+            })
+            .await;
+            assert_eq!(done.ok, given_up, "{}", done.text);
+            assert_eq!(f.wt.exists(), !given_up, "{}", done.text);
+        }
+    }
+
+    /// #1830: before a give-up, only a pane whose idle shell nobody typed into for a day is
+    /// closed, and nothing while anything else runs in the tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_give_up_closes_only_an_untouched_idle_shells_pane() {
+        use std::os::unix::process::CommandExt;
+        let day = Duration::from_secs(24 * 3600);
+        for (idle_for, beside, closes) in [
+            (day * 2, false, true),
+            (Duration::ZERO, false, false),
+            (day * 2, true, false),
+        ] {
+            let f = fx();
+            let pty = crate::platform::pty::Pty::open();
+            // A login shell that reads the terminal; its stderr is none, so it reads no rc.
+            let shell = std::process::Command::new("bash")
+                .arg0("-bash")
+                .args(["--noprofile", "--norc"])
+                .current_dir(&f.wt)
+                .stdin(pty.side())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            pty.read_at(std::time::SystemTime::now() - idle_for);
+            let other = beside.then(|| standing_in(&f.wt));
+            let bare = Shell::new(std::sync::Mutex::new(Some(shell)));
+            let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), 1, bare.clone(), "");
+            let got = close_idle_shells(Some(&sock), f.wt()).await;
+            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p2");
+            assert_eq!((got.is_ok(), closed), (closes, closes), "{got:?}");
+            if let Some(c) = bare.lock().unwrap().take() {
+                end(c);
+            }
+            if let Some(c) = other {
+                end(c);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_retire_by_worktree_path_refuses_a_tree_the_fleet_never_made() {
         let f = fx();

@@ -993,6 +993,52 @@ mod tests {
     }
 
     #[test]
+    fn a_give_up_needs_the_record_and_a_tree_that_still_has_no_owner() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let co = root.join("co");
+        let tree = root.join("t").display().to_string();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir(&co).unwrap();
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(&["update-ref", "refs/remotes/origin/a", "HEAD"]);
+        git(&["worktree", "add", "-q", "--detach", &tree]);
+        let body = serde_json::json!({
+            "host": "h", "path": tree, "repo": co, "head": "a", "unpushed": 0, "dirty": 0,
+            "files": [], "last_commit": "2026-01-01T00:00:00Z",
+        });
+        let body = Known::WorktreeState(serde_json::from_value(body).unwrap());
+        let mut s = State::default();
+        s.apply(&event("t", 0, ActorKind::Host, body, None));
+        let may = || may_give_up(&s, "h", &root, &tree, None);
+        let why = may().unwrap_err();
+        assert!(why.contains("ownerless.json"), "{why}");
+        let mut ledger = Ledger::default();
+        ledger
+            .trees
+            .insert(tree.clone(), Stage::GivenUp { at: Utc::now() });
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        assert_eq!(may(), Ok(()));
+        let gitdir = crate::scan::worktree_gitdir(&tree).unwrap();
+        std::fs::write(gitdir.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-1").unwrap();
+        let why = may().unwrap_err();
+        assert!(why.contains("has an owner now"), "{why}");
+    }
+
+    #[test]
     fn answers_name_trees_by_their_number() {
         let l: Vec<String> = ["/w/a", "/w/b"].map(String::from).into();
         let all = |keep| vec![("/w/a".to_string(), keep), ("/w/b".to_string(), keep)];
