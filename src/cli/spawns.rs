@@ -139,11 +139,14 @@ pub(crate) async fn sample_agent(
     )
     .with_context(|| format!("write {}", brief.display()))?;
     let brief = brief.to_string_lossy().into_owned();
-    Ok(Some(sample_spawn(&repo, &name, &brief, &d.profile)?))
+    Ok(Some(sample_spawn(
+        &repo, &name, &brief, &d.profile, &d.host,
+    )?))
 }
 
 /// The `spawn` that `repo sample` runs.
-fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str) -> Result<Cmd> {
+/// `profile` and `host` are what the person agreed to: the spawn decides neither again.
+fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str, host: &str) -> Result<Cmd> {
     // `--no-queue`: a queued retry would run `repo sample` again, not the spawn.
     let args = [
         "agent-fleet",
@@ -157,6 +160,8 @@ fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str) -> Result<Cm
         brief,
         "--profile",
         profile,
+        "--host",
+        host,
         "--no-queue",
     ];
     use clap::Parser;
@@ -1095,10 +1100,11 @@ mod sample_tests {
 
     #[test]
     fn the_spawn_it_runs_parses_and_is_never_queued() {
-        let cmd = sample_spawn("o/demo", "scripts-o-demo", "/b.md", "p").unwrap();
+        let cmd = sample_spawn("o/demo", "scripts-o-demo", "/b.md", "p", "h").unwrap();
         let Cmd::Spawn {
             target,
             brief,
+            host,
             no_queue,
             ..
         } = cmd
@@ -1107,6 +1113,7 @@ mod sample_tests {
         };
         assert_eq!(target, "o/demo");
         assert_eq!(brief, Some("/b.md".into()));
+        assert_eq!(host.as_deref(), Some("h"));
         assert!(no_queue);
     }
 
