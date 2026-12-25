@@ -23,7 +23,7 @@
         const raw = location.hash.slice(1);
         const named = /(^|&)(token|tab)=/.test(raw) ? new URLSearchParams(raw).get('tab') : raw.split('/')[0];
         const tab = named || localStorage.getItem('agent-fleet-token-tab');
-        if (/^(panes|kanban|tree|agents|worktrees|tasks|resources|findings|flow|doorbells|hosts)$/.test(tab)) {
+        if (/^(goals|panes|kanban|tree|agents|worktrees|tasks|resources|findings|flow|doorbells|hosts)$/.test(tab)) {
           window.earlyLate = fetch('/board/late.js', {signal: AbortSignal.timeout(30000)});
           window.earlyLate.catch(() => {});
         }
