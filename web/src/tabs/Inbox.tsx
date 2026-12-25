@@ -25,11 +25,12 @@ import {Composer, SentFiles} from '../Attach.tsx';
 import {isUploading, plain} from '../attach.ts';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
+import {formatted} from '../command.ts';
 import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, splitCommands, takesTick, tickOf, urlsIn, webUrl, whyYou,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
@@ -149,18 +150,29 @@ function Paragraphs({of}: {of: string[][]}) {
   );
 }
 
-export function Context({text, hasKey}: {text: string; hasKey?: boolean}) {
-  const {words, commands} = splitCommands(text);
-  const facts = paragraphs(words);
+/**
+ * A card's context, each command to copy under the line that introduced it; the question's, which
+ * keeps its words, above them all.
+ */
+export function Context({text, question, hasKey}: {text?: string | null; question: string; hasKey?: boolean}) {
+  const own = formatted(text ?? '');
+  const asked = formatted(question, true).commands.filter(a => !own.commands.some(c => c.command === a.command));
+  const parts = [{words: '', commands: asked}, ...own.parts].map(part => ({facts: paragraphs(part.words), commands: part.commands})).filter(part => part.facts.length || part.commands.length);
+  if (!parts.length) return null;
+  const first = parts.find(part => part.commands.length)?.commands[0];
   return (
     <VStack gap={3}>
-      {facts.length > 0 && (
-        <VStack gap={2}>
-          <Paragraphs of={facts} />
-        </VStack>
-      )}
-      {commands.map((command, i) => (
-        <CommandBlock key={`${i} ${command.command}`} of={command} hasKey={hasKey && i === 0} />
+      {parts.map((part, p) => (
+        <Fragment key={p}>
+          {part.facts.length > 0 && (
+            <VStack gap={2}>
+              <Paragraphs of={part.facts} />
+            </VStack>
+          )}
+          {part.commands.map((command, i) => (
+            <CommandBlock key={`${i} ${command.command}`} of={command} hasKey={hasKey && command === first} />
+          ))}
+        </Fragment>
       ))}
     </VStack>
   );
@@ -168,7 +180,7 @@ export function Context({text, hasKey}: {text: string; hasKey?: boolean}) {
 
 /** A long question as text to read (#1415), with what it asks set apart. */
 export function QuestionBody({text}: {text: string}) {
-  const {body, asks} = layout(text);
+  const {body, asks} = layout(formatted(text, true).words);
   return (
     <VStack gap={3} style={{maxWidth: '70ch'}}>
       <Paragraphs of={body} />
@@ -329,7 +341,7 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
                     {said.length > 0 && <VisuallyHidden>{`, ${said.join(', ')}`}</VisuallyHidden>}
                   </>
                 }
-                description={detail ? <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{shown(detail)}</Text> : undefined}
+                description={detail ? <Text type="supporting" color="secondary" display="block" wordBreak="break-word"><PlainWords text={shown(detail)} /></Text> : undefined}
                 endContent={marks.length ? <VStack gap={1} hAlign="end" aria-hidden="true">{marks}</VStack> : undefined}
               />
             );
@@ -368,7 +380,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
     <VStack gap={2} onKeyDown={sendFromField(() => actions.sendNote(item))} data-keep-seen="">
       <VStack gap={0}>
         <Text weight="semibold">What should change?</Text>
-        <Text type="supporting" color="secondary" wordBreak="break-word">{deurl(optParts(note).label)}</Text>
+        <Text type="supporting" color="secondary" wordBreak="break-word"><PlainWords text={deurl(optParts(note).label)} /></Text>
       </VStack>
       <Composer
         field={item.id}
@@ -583,7 +595,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           {late && <Text wordBreak="break-word">{late}</Text>}
           {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
-          {ask.context && <Context text={ask.context} hasKey />}
+          <Context text={ask.context} question={ask.question} hasKey />
           {shots.length > 0 && (
             <VStack gap={3}>
               {shots.map(name => (

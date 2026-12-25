@@ -1035,6 +1035,19 @@ pub struct AgentUsage {
     /// #458: the program's own session id (claude's `session_id`) the context size is of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_session: Option<String>,
+    /// #1968: the program runs an older version than the one installed. Absent when it runs the
+    /// installed one, when that cannot be told, and from older writers; no writer sets it yet
+    /// (wire rule, step 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<Behind>,
+}
+
+/// The version an agent's program runs and the newer one installed for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Behind {
+    pub running: String,
+    pub installed: String,
 }
 
 /// An agent's declared level and the lead it reports to. Without `level` the agent's role is

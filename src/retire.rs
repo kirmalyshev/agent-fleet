@@ -8074,6 +8074,7 @@ profile = "p"
                     procs: None,
                     cwd: Some(cwd.into()),
                     ts: chrono::Utc::now(),
+                    behind: None,
                 }),
             },
         );

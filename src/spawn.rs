@@ -4108,6 +4108,7 @@ profile = "devin"
                     procs: None,
                     cwd: Some(cwd.to_string_lossy().into_owned()),
                     ts: Utc::now(),
+                    behind: None,
                 }),
             },
         );
@@ -9107,6 +9108,7 @@ profile = "devin"
             procs: None,
             cwd: Some(crate::scan::real(&wt.to_string_lossy())),
             ts: Utc::now(),
+            behind: None,
         });
         s.agents.insert("agent:h/s/other".into(), a);
         let (host, _stub) = run(dir.path(), &[]).await;
@@ -11442,6 +11444,7 @@ profile = "devin"
                     procs: None,
                     cwd: Some(co.join("wt-live").to_string_lossy().into_owned()),
                     ts: Utc::now(),
+                    behind: None,
                 }),
             },
         );

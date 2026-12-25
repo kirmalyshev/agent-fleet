@@ -67,6 +67,10 @@ pub fn program_file(_: u32) -> Option<(String, bool)> {
     None
 }
 
+pub fn program_path(_: u32) -> Option<PathBuf> {
+    None
+}
+
 pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }

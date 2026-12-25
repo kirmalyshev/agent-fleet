@@ -20,7 +20,14 @@ use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::state::State;
 
 /// The checkout this binary was built from: `cargo install --path <clone>` compiles it in place.
-pub(crate) const CLONE: &str = env!("CARGO_MANIFEST_DIR");
+/// A build from the updater's own tree (`own_tree`) names the clone in `AGENT_FLEET_CLONE`.
+pub(crate) const CLONE: &str = match option_env!("AGENT_FLEET_CLONE") {
+    Some(clone) => clone,
+    None => env!("CARGO_MANIFEST_DIR"),
+};
+/// What `CLONE` above is read with: a commit without it is not built from the updater's own tree,
+/// since that binary would take the tree, which is removed, for its clone.
+const NAMES_ITS_CLONE: &str = "option_env!(\"AGENT_FLEET_CLONE\")";
 /// Exit status after a replace: non-zero, so `Restart=on-failure` and launchd's `KeepAlive`
 /// (even with `SuccessfulExit=false`) both start the new binary.
 pub const RESTART_STATUS: i32 = 75;
@@ -369,7 +376,8 @@ async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
 /// of `src/`, root `Cargo.*`, `rust-toolchain.toml` or `build.rs` fast-forwards the clone but does not build. The old
 /// binary stays as `<exe>.prev`: to roll back, rename it over `exe` and restart.
 /// With `published_only` the clone moves, and builds, no further than the newest published
-/// commit (`newest_published`).
+/// commit (`newest_published`). A clean clone already past that commit along `origin/main` stays
+/// where it is, and the commit is built from a tree of the update's own (`own_tree`).
 #[cfg(test)]
 async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outcome> {
     update_waiting(clone, exe, running, LOCK_WAIT, false).await
@@ -396,7 +404,10 @@ async fn update_waiting(
             }
         })?;
     if branch != "main" {
-        bail!("{} is on {branch}, not main", clone.display());
+        bail!(
+            "{} is on {branch}, not main: check main out there to update",
+            clone.display()
+        );
     }
     if !git_in(
         clone,
@@ -406,7 +417,10 @@ async fn update_waiting(
     .await?
     .is_empty()
     {
-        bail!("{} has uncommitted changes", clone.display());
+        bail!(
+            "{} has uncommitted changes: commit or remove them to update",
+            clone.display()
+        );
     }
     fetch_main(clone).await?;
     let mut target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
@@ -425,15 +439,24 @@ async fn update_waiting(
         })?;
     }
     git_in(clone, &["merge", "--ff-only", &target], GIT).await?;
-    let head = git_in(clone, &["rev-parse", "HEAD"], GIT).await?;
-    // The build is of the clone's HEAD, which someone may have moved further by hand.
+    let mut head = git_in(clone, &["rev-parse", "HEAD"], GIT).await?;
+    // The build is of the clone's HEAD, which someone may have moved further, by hand.
+    let mut own = false;
     if builds && binary_change(clone, &target, &head).await {
-        bail!(
-            "{} is at {}, past {}, the newest commit with a published build",
-            clone.display(),
-            short(Some(&head)),
-            short(Some(&target))
-        );
+        // Pulled along `origin/main` and nothing else: the running commit decides (#1993). A
+        // commit of the clone's own may be a person holding this host back.
+        let pulled = running.is_some()
+            && ancestor(clone, &target, &head).await?
+            && ancestor(clone, &head, "origin/main").await?;
+        if !pulled {
+            bail!(
+                "{} is at {}, past {}, the newest commit with a published build, with commits origin/main does not have: it updates once they are off main",
+                clone.display(),
+                short(Some(&head)),
+                short(Some(&target))
+            );
+        }
+        (head, own) = (target, true);
     }
     if running == Some(head.as_str()) {
         return Ok(Outcome::Current(head));
@@ -455,26 +478,7 @@ async fn update_waiting(
     let cargo = Some(dir.join("cargo"))
         .filter(|c| c.exists())
         .unwrap_or_else(|| PathBuf::from("cargo"));
-    let mut build = tokio::process::Command::new(&cargo);
-    // In the clone: rustup picks the toolchain by the current directory, and the clone pins it.
-    build
-        .current_dir(clone)
-        .args(["install", "--locked", "--path"])
-        .arg(clone)
-        .arg("--root")
-        .arg(&root);
-    let built = limited(build, BUILD)
-        .await
-        .with_context(|| format!("run {}", cargo.display()))
-        .and_then(|out| {
-            if !out.status.success() {
-                bail!(
-                    "cargo install: {}",
-                    tail(String::from_utf8_lossy(&out.stderr).trim())
-                );
-            }
-            Ok(())
-        });
+    let built = build(&cargo, clone, &root, own.then_some(head.as_str())).await;
     let new = root.join("bin/agent-fleet");
     let built = match built {
         Ok(()) => reports(&new, &head).await,
@@ -493,6 +497,68 @@ async fn update_waiting(
     clean(&root);
     done?;
     Ok(Outcome::Replaced(head))
+}
+
+/// `cargo install` into `root`: of the clone as it stands, or, with `own`, of that commit in a
+/// tree of the update's own under `root`.
+async fn build(cargo: &Path, clone: &Path, root: &Path, own: Option<&str>) -> Result<()> {
+    let mut build = tokio::process::Command::new(cargo);
+    let src = match own {
+        Some(commit) => {
+            let src = own_tree(clone, root, commit).await?;
+            // Its own target too: two source trees in one can reuse each other's builds (#590).
+            build
+                .env("AGENT_FLEET_CLONE", clone)
+                .arg("install")
+                .arg("--target-dir")
+                .arg(root.join("target"));
+            src
+        }
+        None => {
+            build.arg("install");
+            clone.to_path_buf()
+        }
+    };
+    // In the source: rustup picks the toolchain by the current directory, and the clone pins it.
+    build
+        .current_dir(&src)
+        .args(["--locked", "--path"])
+        .arg(&src)
+        .arg("--root")
+        .arg(root);
+    let out = limited(build, BUILD)
+        .await
+        .with_context(|| format!("run {}", cargo.display()))?;
+    if !out.status.success() {
+        bail!(
+            "cargo install: {}",
+            tail(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
+    Ok(())
+}
+
+/// A checkout of `commit` in `root`, borrowing the clone's objects: the clone itself (its branch,
+/// files and list of worktrees) is left alone. It goes with `root` (`clean`, `sweep`).
+async fn own_tree(clone: &Path, root: &Path, commit: &str) -> Result<PathBuf> {
+    let reads = ["grep", "-q", "-F", NAMES_ITS_CLONE, commit, "--", "src"];
+    if git_in(clone, &reads, GIT).await.is_err() {
+        bail!(
+            "{} is past {}, which cannot be built from a tree apart: it updates once CI publishes a build at or after the clone's commit",
+            clone.display(),
+            short(Some(commit))
+        );
+    }
+    let src = root.join("src");
+    let (from, to) = (clone.to_string_lossy(), src.to_string_lossy());
+    git_in(
+        clone,
+        &["clone", "--quiet", "--shared", "--no-checkout", &from, &to],
+        GIT,
+    )
+    .await?;
+    git_in(&src, &["checkout", "--quiet", "--detach", commit], GIT).await?;
+    Ok(src)
 }
 
 /// Fails unless the build at `new` runs and its `--version` names `head`: a build of anything
@@ -1424,6 +1490,7 @@ pub async fn update_loop(host: Arc<Host>) {
     let io = HostIo(host.clone());
     let mut updates = HostUpdates::default();
     let mut timer_state = Timer::default();
+    let mut swept = tokio::time::Instant::now();
     // Apart from the loop below, which a build or a running gate keeps: the bound of a hold
     // must let the gates go all the same.
     let holds = host.clone();
@@ -1448,6 +1515,13 @@ pub async fn update_loop(host: Arc<Host>) {
         };
         tick(&io, &c, &mut updates).await;
         timer(&io, &c, &mut timer_state).await;
+        // A killed update's directory is too young to go at the start that follows it.
+        if swept.elapsed() >= CHECK_EVERY {
+            swept = tokio::time::Instant::now();
+            if let Some(dir) = exe.as_ref().ok().and_then(|e| e.parent()) {
+                sweep(dir, LEFTOVER);
+            }
+        }
         host.set_behind(timer_state.reported(Utc::now()));
     }
 }
@@ -2209,10 +2283,95 @@ chmod +x "$root/bin/agent-fleet"
         assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), built);
         let err = mac_update(&clone, &exe, &built).await.unwrap_err();
         assert!(format!("{err:#}").contains("published no build"), "{err:#}");
-        // Someone moved the clone on by hand: its head is not what was tested.
+    }
+
+    /// A fake `cargo` that notes what it was asked to build, and how.
+    fn noting() -> String {
+        format!(
+            "echo \"$AGENT_FLEET_CLONE $*\" > \"$(dirname \"$0\")/asked\"\n{}",
+            builds(r#""$(git -C "$src" rev-parse HEAD)""#)
+        )
+    }
+
+    /// Running A, published B, the clone at C past B (#1993). The commits change the binary.
+    fn pulled_past(reads_clone: bool) -> (tempfile::TempDir, PathBuf, PathBuf, [String; 3]) {
+        let (t, origin, clone, exe) = fixture_with(&noting());
+        let a = sh(&clone, &["rev-parse", "HEAD"]);
+        let source = if reads_clone {
+            include_str!("update.rs")
+        } else {
+            "fn main() {}\n"
+        };
+        commit_file(&origin, "src/update.rs", source, "b");
+        let b = publish(&origin);
+        commit_file(&origin, "src/other.rs", "\n", "c");
+        let c = sh(&origin, &["rev-parse", "HEAD"]);
         sh(&clone, &["pull", "-q", "--ff-only"]);
-        let err = mac_update(&clone, &exe, &first).await.unwrap_err();
-        assert!(format!("{err:#}").contains("past"), "{err:#}");
+        (t, clone, exe, [a, b, c])
+    }
+
+    fn work_dirs(exe: &Path) -> usize {
+        std::fs::read_dir(exe.parent().unwrap())
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(".agent-fleet-update-")
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_clone_pulled_past_the_published_build_does_not_hold_a_macos_host_back() {
+        let (_t, clone, exe, [a, b, c]) = pulled_past(true);
+        assert_eq!(
+            mac_update(&clone, &exe, &a).await.unwrap(),
+            Outcome::Replaced(b.clone())
+        );
+        assert!(std::fs::read_to_string(&exe).unwrap().contains(&b));
+        assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), c, "the clone stays");
+        assert_eq!(sh(&clone, &["symbolic-ref", "--short", "HEAD"]), "main");
+        assert_eq!(sh(&clone, &["status", "--porcelain"]), "");
+        assert_eq!(sh(&clone, &["worktree", "list"]).lines().count(), 1);
+        let asked = std::fs::read_to_string(exe.with_file_name("asked")).unwrap();
+        assert!(
+            asked.starts_with(&format!("{} install --target-dir ", clone.display())),
+            "{asked}"
+        );
+        assert_eq!(work_dirs(&exe), 0);
+    }
+
+    #[tokio::test]
+    async fn a_clone_somebody_holds_refuses_and_a_commit_that_loses_its_clone_is_not_built() {
+        let (_t, clone, exe, [a, ..]) = pulled_past(true);
+        let refused = async |why: &str| {
+            let err = mac_update(&clone, &exe, &a).await.unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{why}: {err:#}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+            assert_eq!(work_dirs(&exe), 0);
+        };
+        sh(&clone, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        std::fs::write(clone.join("src/other.rs"), "local\n").unwrap();
+        refused("uncommitted changes").await;
+        sh(&clone, &["commit", "-qam", "local"]);
+        refused("commits origin/main does not have").await;
+        sh(&clone, &["reset", "-q", "--hard", "origin/main"]);
+        sh(&clone, &["checkout", "-qb", "feature"]);
+        refused("not main").await;
+        sh(&clone, &["checkout", "-q", "--detach"]);
+        refused("not on a branch").await;
+
+        let (_t, clone, exe, [a, ..]) = pulled_past(false);
+        let err = mac_update(&clone, &exe, &a).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot be built from a tree apart"),
+            "{err:#}"
+        );
+        assert_eq!(work_dirs(&exe), 0);
+    }
+
+    #[test]
+    fn this_source_reads_the_clone_it_is_told() {
+        assert!(include_str!("update.rs").contains(NAMES_ITS_CLONE));
     }
 
     #[tokio::test]

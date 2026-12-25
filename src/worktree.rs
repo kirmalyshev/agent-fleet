@@ -1969,6 +1969,7 @@ mod tests {
                     procs: None,
                     cwd: Some(cwd.into()),
                     ts: now,
+                    behind: None,
                 }),
             },
         );
