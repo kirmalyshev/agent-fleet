@@ -62,10 +62,15 @@ impl Drop for Fleet {
 impl Fleet {
     fn start() -> Fleet {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["bin", "t", "hub"] {
+        for sub in ["bin", "sh", "t", "hub"] {
             std::fs::create_dir(dir.path().join(sub)).unwrap();
         }
-        write_script(&dir.path().join("bin/claude"), CLAUDE);
+        // A host knows an agent by its process's name. Linux takes a script's from its file, macOS
+        // from the interpreter as the `#!` line spells it (#1940), so that is named `claude` too.
+        let shell = dir.path().join("sh/claude");
+        std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
+        let script = CLAUDE.replacen("/bin/bash", &shell.to_string_lossy(), 1);
+        write_script(&dir.path().join("bin/claude"), &script);
         let socket = HubSocket::new();
         let url = format!("http://{}", socket.addr);
         let mut fleet = Fleet {
