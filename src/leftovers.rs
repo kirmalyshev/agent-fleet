@@ -1252,7 +1252,9 @@ mod tests {
     #[test]
     fn the_merge_gates_own_trees_are_not_asked_about() {
         let d = tempfile::tempdir().unwrap();
-        let repo = d.path().join("co").display().to_string();
+        // macOS's temp dir is behind a link, and `co` is not on disk to be resolved.
+        let root = d.path().canonicalize().unwrap();
+        let repo = root.join("co").display().to_string();
         let mut s = State::default();
         let trees = [
             "merge-gate.result",
@@ -1262,7 +1264,7 @@ mod tests {
             "mine",
         ];
         for (i, name) in trees.iter().enumerate() {
-            let path = d.path().join(name);
+            let path = root.join(name);
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join(".git"), "gitdir: /nonexistent").unwrap();
             let body = serde_json::json!({
@@ -1274,7 +1276,7 @@ mod tests {
         }
         let mut asked: Vec<&str> = asked_about(&s, "h")
             .iter()
-            .filter_map(|w| w.state.path.strip_prefix(d.path().to_str()?))
+            .filter_map(|w| w.state.path.strip_prefix(root.to_str()?))
             .collect();
         asked.sort_unstable();
         assert_eq!(
@@ -1292,7 +1294,7 @@ mod tests {
         }
         assert!(crate::merge::is_gate_tree(
             &repo,
-            &d.path().join("merge-gate.replay").display().to_string()
+            &root.join("merge-gate.replay").display().to_string()
         ));
     }
 
