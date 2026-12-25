@@ -370,8 +370,8 @@ export const fleetTheme = {
         "color": "var(--color-text-yellow)"
       },
       "variant:error": {
-        "backgroundColor": "var(--color-background-red)",
-        "color": "var(--color-text-red)"
+        "backgroundColor": "var(--color-error)",
+        "color": "var(--color-on-error)"
       }
     },
     "banner": {
