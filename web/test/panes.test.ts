@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {closed, fill, fontFor, heading, heard, paneUrl, pasted, protocols, shownOf, sizeFor, stateOf, typed, type Seat} from '../src/panes.ts';
+import {FIELD_MARK, closed, edited, fill, fontFor, heading, heard, paneUrl, pasted, protocols, shownOf, sizeFor, stateOf, typed, type Seat} from '../src/panes.ts';
 
 const seat = (over: Partial<Seat>): Seat => ({agent: 'agent:studio/acme/pay', role: 'domain-lead', domain: 'payments', host: 'studio', life: 'a', state: 'idle', reason: null, ...over});
 const coordinator = seat({agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null});
@@ -59,4 +59,17 @@ test('fitting asks for the size the box holds at a readable font', () => {
   const size = sizeFor({width: 358, height: 576});
   assert.deepEqual(size, {cols: 48, rows: 40});
   assert.ok(fontFor({width: 358, height: 576}, size.cols, size.rows) >= 12);
+});
+
+test("Android's field types what changed in it: what went from its end, then what came", () => {
+  const held = (text: string) => FIELD_MARK + text;
+  assert.equal(edited(held(''), held('l')), 'l');
+  assert.equal(edited(held('lss'), held('ls')), '\x7f');
+  assert.equal(edited(held('teh'), held('the')), '\x7f\x7fhe');
+  assert.equal(edited(held('a'), held('привет')), '\x7fпривет');
+  // A character of two code units is one Backspace.
+  assert.equal(edited(held('🙂'), held('')), '\x7f');
+  // In an empty field there is still the mark to take.
+  assert.equal(edited(held(''), ''), '\x7f');
+  assert.equal(edited(held(''), held('')), '');
 });

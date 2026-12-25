@@ -1,0 +1,51 @@
+// What types into a pane on an Android touch screen (#1853): an ordinary text field. Android's
+// keyboards lose characters in xterm's own hidden one.
+import type {Ref} from 'react';
+import {FIELD} from './Attach.tsx';
+import {FIELD_MARK, edited, pasted, typed, type Input} from './panes.ts';
+
+/** Forgets what the field holds, so that a later Backspace takes nothing typed some other way. */
+export const emptied = (field: HTMLInputElement) => void (field.value = field.dataset.held = FIELD_MARK);
+
+type Props = {
+  ref: Ref<HTMLInputElement>;
+  /** `false`: nothing was sent. */
+  send: (input: Input) => boolean;
+};
+
+export function PaneField({ref, send}: Props) {
+  return (
+    <input
+      ref={ref}
+      data-pane-field=""
+      aria-label="Type into the pane"
+      placeholder="Type here"
+      defaultValue={FIELD_MARK}
+      autoCapitalize="off"
+      autoCorrect="off"
+      autoComplete="off"
+      spellCheck={false}
+      enterKeyHint="send"
+      style={{...FIELD, minHeight: 44, paddingInline: 8, border: '1px solid var(--color-border)', borderRadius: 6}}
+      onInput={event => {
+        const field = event.currentTarget;
+        const held = field.dataset.held ?? FIELD_MARK;
+        const data = edited(held, field.value);
+        // Not sent: the field goes back, so that nothing seen in it is missing from the pane.
+        if (data && !send(typed(data))) return void (field.value = held);
+        if (!field.value) field.value = FIELD_MARK;
+        field.dataset.held = field.value;
+      }}
+      onKeyDown={event => {
+        if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        if (send(typed('\r'))) emptied(event.currentTarget);
+      }}
+      onPaste={event => {
+        event.preventDefault();
+        const text = event.clipboardData.getData('text/plain');
+        if (text && send(pasted(text))) emptied(event.currentTarget);
+      }}
+    />
+  );
+}
