@@ -178,7 +178,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             }
         }
         Cmd::Repo {
-            cmd: RepoCmd::Sample { print, write },
+            cmd: RepoCmd::Sample { print, write, .. },
         } => {
             use crate::repo_scripts::Script;
             if let Some(which) = print {
