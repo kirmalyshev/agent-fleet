@@ -191,8 +191,11 @@ pub(super) fn guard_program() -> Result<PathBuf> {
     } else {
         crate::cmdline::this_exe()?
     };
-    exe.canonicalize()
-        .with_context(|| format!("find the guard's program {}", exe.display()))
+    let real = exe
+        .canonicalize()
+        .with_context(|| format!("find the guard's program {}", exe.display()))?;
+    // A Homebrew install: the resolved path is gone after the next `brew upgrade`.
+    Ok(crate::cmdline::homebrew_opt(&real).unwrap_or(real))
 }
 
 fn hook_command(program: &Path) -> String {

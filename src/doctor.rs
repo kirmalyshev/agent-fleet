@@ -2436,8 +2436,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         let detail = match h.behind_since.filter(|t| now - *t >= BEHIND) {
             // It has no clone, so it is never behind and `self-update` cannot help it.
             _ if h.homebrew && differ => format!(
-                "runs {runs}; {} (installed with Homebrew: `brew upgrade agent-fleet`)",
-                others()
+                "runs {runs}; {} ({})",
+                others(),
+                crate::cmdline::HOMEBREW_UPDATE
             ),
             _ if h.homebrew => continue,
             Some(since) => format!(

@@ -18,6 +18,7 @@ mod event;
 mod files;
 mod fleet_config;
 mod flow;
+mod follow;
 mod freed;
 mod gh;
 mod git;

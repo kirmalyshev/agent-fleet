@@ -905,7 +905,7 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
     /// `true`: the host's binary was installed with Homebrew, which alone updates it (#1834).
-    /// Absent from every other host; no writer sends it yet (wire phase 1).
+    /// Absent from every other host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homebrew: Option<bool>,
 }
