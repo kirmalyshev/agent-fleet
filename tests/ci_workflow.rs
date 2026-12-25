@@ -94,6 +94,12 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             "a hung macOS {name} step is bounded instead of holding a scarce runner"
         );
     }
+    // #2003: the Mac compiles for Clippy only for a version; `clippy-mac` covers every merge.
+    assert!(
+        step(macos, "Clippy")
+            .lines()
+            .any(|line| line.trim() == "if: startsWith(github.ref, 'refs/tags/v')")
+    );
 }
 
 #[test]
