@@ -125,6 +125,8 @@ fetch_head() {
         fail "the head of #$1 is not $2 any more; retry with the new head"
 }
 stack=${AGENT_FLEET_MERGE_STACK:-}
+# This run's alone: a test that runs this script must not take it for its own.
+unset AGENT_FLEET_MERGE_STACK
 if [ -n "$stack" ]; then
     for m in $stack; do fetch_head "${m%%:*}" "${m#*:}"; done
 else

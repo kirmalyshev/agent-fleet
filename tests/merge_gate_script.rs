@@ -88,7 +88,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
         .status()
         .unwrap()
@@ -132,6 +132,7 @@ fn gate_output(
         .env("PATH", path)
         .env("AGENT_FLEET_MERGE_PR", "o/r#7")
         .env("AGENT_FLEET_MERGE_BASE", base)
+        .env_remove("AGENT_FLEET_MERGE_STACK")
         .env("FAKE_CARGO_LOG", t.join("cargo.log"))
         .envs(env.iter().copied())
         .env_remove("GIT_DIR")
@@ -393,6 +394,10 @@ fn the_gate_tests_a_stack_as_it_is_and_says_its_tree() {
         seen.contains("pr.txt") && seen.contains("other.txt"),
         "{seen}"
     );
+
+    // What the gate runs, this crate's own tests of the script included, gets no stack.
+    let inner = std::fs::read_to_string(t.path().join("cargo.log.stack")).unwrap();
+    assert!(inner.lines().all(|l| l == "unset"), "{inner}");
 
     // A head that moved since the stack was built refuses before anything is built.
     let stale = format!("7:{base} 8:{other}");
