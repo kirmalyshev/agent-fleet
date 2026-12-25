@@ -315,7 +315,8 @@ worktree is kept. It never unlocks a worktree: a lock whose pid is gone is calle
 `git worktree unlock` command. `ls` also shows each worktree's dev slot, ports and running
 services, and `clean` runs `dev down --release` for a worktree before it retires it. A worktree is
 retired as the TUI's `x` does it:
-`.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
+`.agent-fleet/hook retire <path>`, else `git worktree remove`, forced only for a tree with
+submodules that are clean and pushed. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
 
 While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
