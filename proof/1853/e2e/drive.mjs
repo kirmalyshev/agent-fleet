@@ -80,7 +80,7 @@ async function got(from, want) {
 // Keys of the on-screen keyboard. A letter is tapped wherever it is, whatever case the keyboard shows.
 const NAMED = isIos
   ? {' ': ['space', 'пробел'], '\r': ['Return', 'return', 'ввод'], '\b': ['delete', 'удалить'], next: ['Next keyboard'], symbols: ['more', 'numbers', '123'], letters: ['more', 'letters', 'ABC']}
-  : {' ': ['Space', 'Пробел'], '\r': ['Enter', 'Return', 'Done', 'Go', 'Ввод'], '\b': ['Delete', 'Удалить'], next: ['Switch to next language', 'Language switch', 'Next language'], symbols: ['Symbol keyboard'], letters: ['Letter keyboard'], '-': ['Dash']};
+  : {' ': ['Space', 'Пробел'], '\r': ['Enter', 'Return', 'Done', 'Go', 'Ввод', 'Перейти'], '\b': ['Delete', 'Удалить'], next: ['Switch to next language', 'Language switch', 'Next language'], symbols: ['Symbol keyboard'], letters: ['Letter keyboard'], '-': ['Dash']};
 const keyboardRoot = isIos ? '//XCUIElementTypeKeyboard' : '//*[contains(@package,"inputmethod")]';
 async function press(ch) {
   const names = NAMED[ch] ?? [ch, ch.toUpperCase()];
@@ -179,6 +179,8 @@ if (!isIos)
       await sleep(1000);
       await shot('02b-layout');
       await tap(containing('Done'));
+      // Gboard saves after the screen closes: stopped at once, it can lose the choice.
+      await sleep(10000);
       return 'added';
     } catch (e) {
       await shot('02b-failed');
@@ -239,7 +241,10 @@ async function otherLanguage(name) {
     await tap('//*[@content-desc="Switch input method"]');
     await sleep(2000);
     await shot(`07-picker-${name}`);
-    await tap(containing(name));
+    await tap(containing(name)).catch(async e => {
+      await driver.back();
+      throw e;
+    });
   }
   await sleep(1500);
   await shot(`07-switched-${name}`);
