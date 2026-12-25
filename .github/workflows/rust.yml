@@ -217,6 +217,11 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      timeout-minutes: 3
+      with:
+        bun-version-file: web/package.json
+    # The tests run on Node.
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:
@@ -228,16 +233,16 @@ jobs:
       continue-on-error: true
       with:
         path: web/node_modules
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/bun.lock') }}
     - name: Install the web packages
       if: steps.modules.outputs.cache-hit != 'true'
       timeout-minutes: 5
-      run: npm ci
-    # The committed page is what `web/` builds, so `cargo build` needs no Node (#1253).
+      run: bun install --frozen-lockfile
+    # The committed page is what `web/` builds, so `cargo build` needs no Bun or Node (#1253).
     - name: Build
       if: matrix.shard == 3
       timeout-minutes: 3
-      run: npm run build
+      run: bun run build
     - name: The committed page is fresh
       if: matrix.shard == 3
       timeout-minutes: 1
@@ -251,7 +256,7 @@ jobs:
       run: ../scripts/playwright-install.sh
     - name: Tests
       timeout-minutes: 5
-      run: npm run test:shard -- ${{ matrix.shard }}
+      run: bun run test:shard -- ${{ matrix.shard }}
 
   # Start new on an iPhone (#1643), in WebKit, which no other job installs. On main only: the
   # download is 23 s and the job 40 s (#1563 wants CI under a minute), and `web` does not count it.
@@ -265,6 +270,11 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      timeout-minutes: 3
+      with:
+        bun-version-file: web/package.json
+    # The tests run on Node.
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:
@@ -275,11 +285,11 @@ jobs:
       continue-on-error: true
       with:
         path: web/node_modules
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/bun.lock') }}
     - name: Install the web packages
       if: steps.modules.outputs.cache-hit != 'true'
       timeout-minutes: 5
-      run: npm ci
+      run: bun install --frozen-lockfile
     # `--with-deps`: the runner lacks libraries WebKit needs. Two bounded tries, as the other
     # browser (#1488), longer for those libraries. Not cached: an entry under the shards' key would
     # lack their browser for good.
@@ -292,7 +302,7 @@ jobs:
       timeout-minutes: 3
       env:
         AGENT_FLEET_REQUIRE_WEBKIT: "1"
-      run: npm run test:shard -- webkit
+      run: bun run test:shard -- webkit
 
   # One check for the web tests: it passes only when each part did; a skipped job would count as
   # success.
@@ -319,6 +329,11 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      timeout-minutes: 3
+      with:
+        bun-version-file: web/package.json
+    # The tests run on Node.
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:
@@ -330,7 +345,7 @@ jobs:
       continue-on-error: true
       with:
         path: web/node_modules
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/bun.lock') }}
     - uses: ./.github/actions/playwright-cache
       timeout-minutes: 3
       continue-on-error: true
@@ -346,7 +361,7 @@ jobs:
       run: |
         (
           cd web
-          if [ "$MODULES_CACHED" != true ]; then npm ci; fi
+          if [ "$MODULES_CACHED" != true ]; then bun install --frozen-lockfile; fi
           ../scripts/playwright-install.sh
         ) >"$RUNNER_TEMP/web-setup.log" 2>&1 &
         cargo build
@@ -374,7 +389,7 @@ jobs:
       working-directory: web
       run: |
         command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
-        AGENT_FLEET_BIN="$GITHUB_WORKSPACE/target/debug/agent-fleet" npm run test:shard -- hub
+        AGENT_FLEET_BIN="$GITHUB_WORKSPACE/target/debug/agent-fleet" bun run test:shard -- hub
 
   # The programs a machine can install instead of compiling (#1370): Linux here, macOS in
   # `binary-macos`. A host's own command plus

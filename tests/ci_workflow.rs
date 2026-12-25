@@ -680,7 +680,7 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
     assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
 }
 
-/// The install script with an `npx` that runs `body`, where `$n` is the try. Returns the exit
+/// The install script with a `bun` that runs `body`, where `$n` is the try. Returns the exit
 /// code and the number of tries.
 #[cfg(target_os = "linux")]
 fn browser_install(body: &str) -> (i32, String) {
@@ -692,7 +692,7 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
     let dir =
         std::env::temp_dir().join(format!("pw-install-{}-{}", std::process::id(), body.len()));
     std::fs::create_dir_all(&dir).unwrap();
-    let npx = format!(
+    let bun = format!(
         "#!/bin/sh\necho x >>'{0}/tries'\nn=$(wc -l <'{0}/tries')\n{body}\n",
         dir.display()
     );
@@ -702,9 +702,9 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
             "-c",
             "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
             "sh",
-            &npx,
+            &bun,
         ])
-        .arg(dir.join("npx"))
+        .arg(dir.join("bun"))
         .status()
         .unwrap();
     assert!(written.success());
@@ -732,9 +732,9 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     );
     assert_eq!(browser_install("[ $n = 2 ] || exit 1"), (0, "2".into()));
     assert_eq!(browser_install("exit 7"), (1, "2".into()));
-    let chromium = r#"[ "$*" = "playwright install --only-shell chromium" ]"#;
+    let chromium = r#"[ "$*" = "run --bun playwright install --only-shell chromium" ]"#;
     assert_eq!(browser_install(chromium), (0, "1".into()));
-    let webkit = r#"[ "$*" = "playwright install --with-deps webkit" ]"#;
+    let webkit = r#"[ "$*" = "run --bun playwright install --with-deps webkit" ]"#;
     let args = ["--with-deps", "webkit"];
     assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
     // #1859: `apt-get` runs as root, out of the try's reach, and holds a lock the next try needs.
@@ -812,4 +812,22 @@ fn superseded_rust_caches_are_deleted_and_main_never_waits_or_fails_for_it() {
     assert!(ran("return 1").contains("::warning::"), "no list");
     let refused = format!("case \"$*\" in *DELETE*) return 1;; *) printf '%s\\n' '{list}';; esac");
     assert_eq!(ran(&refused).matches("::warning::").count(), 2);
+}
+
+/// #1989: one pinned Bun, in `web/package.json`; every job that installs Bun reads it there.
+#[test]
+fn every_job_takes_buns_version_from_the_web_package() {
+    assert!(include_str!("../web/package.json").contains("\"packageManager\": \"bun@"));
+    for text in [
+        workflow(),
+        include_str!("../.github/workflows/desktop.yml").into(),
+    ] {
+        let steps = text.matches("uses: oven-sh/setup-bun@").count();
+        assert!(steps > 0);
+        assert_eq!(
+            text.matches("bun-version-file: web/package.json\n").count(),
+            steps
+        );
+        assert!(!text.contains("bun-version:"));
+    }
 }

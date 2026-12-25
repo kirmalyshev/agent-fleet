@@ -12,5 +12,5 @@ if [ "${1:-}" = --list ]; then
     exit 0
 fi
 cd web
-npm ci --no-audit --no-fund
-npm run build
+bun install --frozen-lockfile
+bun run build

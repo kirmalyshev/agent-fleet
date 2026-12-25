@@ -10,7 +10,7 @@
  * Orca's phone app (MIT, no code copied): neutral greys, the system font, rounder controls,
  * 44 px to tap, no coloured edge. All of it is `PHONE` below.
  *
- * `npm run build` makes fleet.css, fleet.js and their types from this file.
+ * `bun run build` makes fleet.css, fleet.js and their types from this file.
  */
 
 import {defineTheme} from '@astryxdesign/core/theme';
