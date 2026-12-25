@@ -200,49 +200,6 @@ where
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::event::{Actor, Envelope, GiveupRequested, GiveupResult};
-
-    #[tokio::test]
-    async fn a_give_up_asked_of_another_host_waits_for_its_own_answer() {
-        let mut s = crate::state::State::default();
-        let asker = Actor {
-            kind: ActorKind::Agent,
-            id: "agent:a/s/lead".into(),
-        };
-        let asked = Known::GiveupRequested(GiveupRequested {
-            host: "h".into(),
-            path: "/w/a".into(),
-        });
-        let asked = Envelope::new(asker, "p", asked).into_event();
-        let id = asked.id.clone();
-        s.apply(&asked);
-        let none = std::time::Duration::ZERO;
-        let answer = |s: crate::state::State| {
-            let id = id.clone();
-            async move {
-                let state = || std::future::ready(Ok(s.clone()));
-                wait_giveup(state, &id, none, none).await.unwrap()
-            }
-        };
-        assert_eq!(answer(s.clone()).await, None);
-        let host = Actor {
-            kind: ActorKind::Host,
-            id: "host:h".into(),
-        };
-        let result = GiveupResult {
-            ok: true,
-            text: "retired".into(),
-        };
-        let mut e = Envelope::new(host, "p", Known::GiveupResult(result.clone())).into_event();
-        e.re = Some(id.clone());
-        s.apply(&e);
-        assert_eq!(answer(s).await, Some(result));
-    }
-}
-
 pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     let Cmd::Retire {
         agent,
@@ -527,4 +484,47 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
         bail!("{why}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Actor, Envelope, GiveupRequested, GiveupResult};
+
+    #[tokio::test]
+    async fn a_give_up_asked_of_another_host_waits_for_its_own_answer() {
+        let mut s = crate::state::State::default();
+        let asker = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:a/s/lead".into(),
+        };
+        let asked = Known::GiveupRequested(GiveupRequested {
+            host: "h".into(),
+            path: "/w/a".into(),
+        });
+        let asked = Envelope::new(asker, "p", asked).into_event();
+        let id = asked.id.clone();
+        s.apply(&asked);
+        let none = std::time::Duration::ZERO;
+        let answer = |s: crate::state::State| {
+            let id = id.clone();
+            async move {
+                let state = || std::future::ready(Ok(s.clone()));
+                wait_giveup(state, &id, none, none).await.unwrap()
+            }
+        };
+        assert_eq!(answer(s.clone()).await, None);
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let result = GiveupResult {
+            ok: true,
+            text: "retired".into(),
+        };
+        let mut e = Envelope::new(host, "p", Known::GiveupResult(result.clone())).into_event();
+        e.re = Some(id.clone());
+        s.apply(&e);
+        assert_eq!(answer(s).await, Some(result));
+    }
 }
