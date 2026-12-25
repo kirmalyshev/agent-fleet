@@ -591,7 +591,8 @@ impl State {
             | AskState::Pending(Pending { ask: a, .. }) => Some(a),
             _ => None,
         };
-        let Some(ask) = open(id).filter(|a| a.by != writer) else {
+        // By who each is now: a renamed agent's own card stays its own.
+        let Some(ask) = open(id).filter(|a| self.current(&a.by) != self.current(writer)) else {
             return false;
         };
         let card = match self.asks.get(id) {

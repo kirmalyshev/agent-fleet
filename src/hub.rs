@@ -685,7 +685,7 @@ impl Hub {
             && self.state.needs_press(&e.actor.id, ask)
         {
             return Err(Reject::Forbidden(format!(
-                "{ask} waits for a press on the board: a chat answer written by another agent does not close a card that has a command to run, comes from a host, or names a rule of merge approval, deploy, money, deleting, sending outside, access or login, an unknown rule or none"
+                "{ask} {WAITS_FOR_PRESS}: a chat answer written by another agent does not close a card that has a command to run, comes from a host, or names a rule of merge approval, deploy, money, deleting, sending outside, access or login, an unknown rule or none"
             )));
         }
         // A card answered in chat: each question it passed on hears that answer (#1750).
@@ -1607,6 +1607,9 @@ async fn send_due_forever(hub: Shared) {
         tokio::time::sleep(if all { SEND_POLL } else { SEND_RETRY }).await;
     }
 }
+
+/// What the refusal of a chat answer says (#2173); `ask withdraw` adds the way on to it.
+pub(crate) const WAITS_FOR_PRESS: &str = "waits for a press on the board";
 
 /// What `Hub::hold` did. `hold` is `None` only when the answer in force already says the same.
 #[derive(Debug, PartialEq)]
@@ -6918,6 +6921,53 @@ console.log("ok");
             close(&mut h, root, &id, Some("yes")),
             Err(Reject::Forbidden(_))
         ));
+    }
+
+    /// #2173: a renamed agent's own card stays its own.
+    #[test]
+    fn a_renamed_agent_still_closes_its_own_card_with_an_answer() {
+        let (old, new) = ("agent:h/s/w1", "agent:h/s/lead2");
+        let mut h = hub();
+        let host = || event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Known::AgentUp(event::AgentUp {
+            agent: old.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: Some("p".into()),
+        });
+        h.submit(&serde_json::to_value(Envelope::new(host(), "p", up)).unwrap())
+            .unwrap();
+        let body = Known::AskRaised(
+            serde_json::from_value(serde_json::json!({ "question": "q", "rule": "money" }))
+                .unwrap(),
+        );
+        let card = Envelope::new(agent(old), "p", body).task("task:p/1");
+        let card = h.submit(&serde_json::to_value(card).unwrap()).unwrap().id;
+        let renamed = Known::AgentRenamed(event::AgentRenamed {
+            agent: new.into(),
+            pane: "p".into(),
+            from: Some(old.into()),
+            rule: "rename".into(),
+            prev: None,
+        });
+        h.state.follows_renames("h");
+        let renamed = Envelope::new(agent(old), "p", renamed);
+        h.submit(&serde_json::to_value(renamed).unwrap()).unwrap();
+        assert_eq!(h.state.current(old), new, "renamed");
+        assert!(!h.state.needs_press(new, &card));
+        assert!(!h.state.needs_press(old, &card));
+        assert!(h.state.needs_press("agent:h/s/other", &card));
+        let body = Known::AskWithdrawn(AskWithdrawn {
+            answer: Some("yes".into()),
+            reason: "r".into(),
+        });
+        let e = Envelope::new(agent(new), "p", body).re(&card);
+        h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        assert!(h.state.mail.values().all(|m| m.msg.reference != card));
     }
 
     /// An `ask.withdrawn` of `ask` written by `actor`.
