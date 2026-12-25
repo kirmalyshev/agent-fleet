@@ -155,6 +155,8 @@ const PHONE = {
     token: {'size:sm': {height: '1.25rem'}, 'size:md': {height: '1.5rem'}, 'size:lg': {height: '1.75rem'}},
     // A one-line field is a finger high too; the controls' size tokens do not reach a text area.
     'text-area-control': {base: {minHeight: '44px'}},
+    // The tick's words are a finger high to press (#1964).
+    'checkbox-label': {base: {display: 'flex', alignItems: 'center', minHeight: 'var(--size-element-md)'}},
     // The bar at the bottom: a tab's word under its icon, and no line under the chosen one.
     tab: {base: {flexDirection: 'column', justifyContent: 'center', gap: '0.125rem', height: '3.5rem', fontSize: '0.6875rem'}},
     'tab-indicator': {base: {display: 'none'}},
@@ -242,6 +244,8 @@ export const fleetTheme = defineTheme({
       base: {letterSpacing: '-0.03em'},
       'level:1': {textShadow: fringe(0.022)},
     },
+    // The one checkbox is the tick under an answer's field (#1964): it reads as an aside.
+    'checkbox-label': {base: {fontSize: 'var(--text-supporting-size)', fontWeight: 'var(--font-weight-normal)'}},
     // A long address breaks wherever it has to (Text's `wordBreak` acts only with `maxLines`).
     // A link is inline, not a flex box, so its new-tab mark follows the last character.
     link: {base: {display: 'inline', overflowWrap: 'anywhere'}},

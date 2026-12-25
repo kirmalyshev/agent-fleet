@@ -4,6 +4,7 @@
 //! of a retired agent's extra trees.
 
 use super::*;
+use crate::retire::{LATE_CREATE, ended_at};
 use crate::sweep::Keep;
 
 /// Whether `w`, canonicalized, is canonical tree `real_t` or inside it. Removing the tree removes either.
@@ -475,37 +476,6 @@ pub(super) fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<Strin
     (retired, gone, live)
 }
 
-/// When the dead `agent` ended, as far as the log tells: its down, or the last its spawn
-/// records say where that is later — an agent that never came up has no down, and the create
-/// of a lost tree on `branch` may land `LATE_CREATE` after its answer (#1390). With neither,
-/// the log has forgotten it, so it went down over `AWAY_KEPT` ago: that is the bound, never
-/// the tree's birth.
-fn ended_at(
-    state: &crate::state::State,
-    agent: &str,
-    branch: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> chrono::DateTime<chrono::Utc> {
-    let spawns = state
-        .spawns
-        .values()
-        .filter(|s| s.request.agent == agent)
-        .map(|s| {
-            let last = s
-                .answered()
-                .or_else(|| s.start().map(|x| x.at))
-                .unwrap_or(s.since);
-            match branch.is_some_and(|b| s.lost_tree(b)) {
-                true => last + LATE_CREATE,
-                false => last,
-            }
-        });
-    spawns
-        .chain(state.agents.away_since(agent))
-        .max()
-        .unwrap_or(now - crate::presence::AWAY_KEPT)
-}
-
 /// A pane `agent.list` shows no agent in — a bare restored shell — with the workspace it
 /// sits in, so a dead owner can be tied to it (#438).
 struct ShellPane {
@@ -527,9 +497,6 @@ struct DeadScan<'a> {
     procs: scan::Procs,
     prs: HashMap<String, Result<Vec<crate::worktree::Pr>, String>>,
 }
-
-/// How long after a `worktree.create` went unanswered the mux may still make its tree.
-const LATE_CREATE: chrono::Duration = chrono::Duration::minutes(10);
 
 /// How one tree is claimed for a guarded retire (`retire_dead`'s own trees, `reap_extras`'s
 /// attributed ones, #442): the agents owning it, the marker's name when there is one, how long

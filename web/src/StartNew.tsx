@@ -1,5 +1,5 @@
 // Start new (#1535): the button on every tab's title line, and the window it opens.
-import {createContext, useContext, useEffect, useState} from 'react';
+import {createContext, useContext, useEffect, useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog} from '@astryxdesign/core/Dialog';
@@ -64,13 +64,20 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
     return () => setOpener(undefined);
   }, [isPromptPage]);
   // The window does not list what was sent: it goes, and says where the task went.
+  const isSaid = useRef(true);
   const onSent = () => {
+    isSaid.current = false;
     setOpen(false);
+  };
+  // Counted from when the window has left the page, however long a slow page takes for that.
+  useEffect(() => {
+    if (isOpen || isSaid.current) return;
+    isSaid.current = true;
     const say = () => void toast({body: 'Sent to the coordinator. The Inbox follows it.'});
     // Not dropped when this goes with its tab: the task was sent all the same.
     if (isMobile) setTimeout(say, TOAST_AFTER_MS);
     else say();
-  };
+  }, [isOpen, isMobile, toast]);
   if (!isOpen) return null;
   return (
     <Dialog

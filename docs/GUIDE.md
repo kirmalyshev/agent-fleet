@@ -379,6 +379,8 @@ keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and t
 with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
+### A repository's own scripts
+
 A connected repository can hand the fleet its own scripts by their place, with no
 `fleet.toml`:
 
@@ -386,9 +388,8 @@ A connected repository can hand the fleet its own scripts by their place, with n
 |---|---|---|
 | `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
 | `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane |
-| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
-
-A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it yet.
+| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, once a day and when the disk is short |
+| `.agent-fleet/left.sh` | no `[sweep] left` is committed | in the main checkout, after the daily `clean` |
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
@@ -401,6 +402,10 @@ the agent opens a draft pull request it never merges. A second call names the ag
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
 and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+
+On the board, the Hosts tab lists the repositories the hosts serve, each with **Set up cleanup…**:
+it asks first, then sends the coordinator one task to start such an agent. The line names the agent
+while it is there, and offers again when it is gone.
 
 | Script | Without it |
 |---|---|
@@ -422,15 +427,39 @@ or a shell stands in (a login shell, or one started with no arguments). The scri
 the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
 stop the processes it started, drop its databases and containers, and remove the worktree.
 
+With no script, `retire` of a down agent also closes a shell left standing in its tree, as a herdr
+restart leaves one, on the proof the sweep asks below: a pane no agent runs in, in the tree's own
+window labelled for that agent or for the tree's directory, its shell idle, and nothing typed into
+it since the agent ended. A typing time that cannot be told keeps it.
+
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
 skipped). A committed `fleet.toml` replaces the machine's whole file for spawns there, so prefer
-the script's place. On a
-disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
+the script's place. Once a day,
+and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
+with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
+short —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
 command is one deduplicated BLOCKED tell, not retried inside the sweep.
+
+A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
+or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
+there.
+
+`left.sh`, or `[sweep] left`, only lists: one line for each thing that belongs to no existing
+worktree, as `<bytes or -> <name>`. It deletes nothing, runs under the limits of `clean`, and one
+that fails proves nothing.
+
+The daily run is a day apart for each repository; a host's first one waits between 5 and 65
+minutes, by host and repository, and none starts while an agent is being started on that host.
+It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
+(`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
+keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
+on the Inbox, "Have an agent write the cleanup" or "No"; on a yes the coordinator starts that
+agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
+it stays so, and seven good days take an open card back and let a later break be asked again.
 
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
@@ -460,6 +489,12 @@ the path, its owner uid when proven and the repo retire hook that can make it re
 "Freed" leaves out a file that a hard link outside the removed directory still holds (a package
 cache's), and the word `unshared` after a size says it was counted that way. A tree that is still
 there after its removal is named, with nothing counted for it.
+
+A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
+The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
+then that agent's lead to look inside, and lists what neither answered for on one card: keep or
+give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+`scripts/merge-gate.sh` beside a checkout are asked about by nobody.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or
@@ -1198,14 +1233,14 @@ lead when the card names one and else the asker, has a terminal in Panes, **Open
 the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
---why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
+--why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
 and a host's own escalation has none. It changes nothing in who decides what. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
-`Approve…` signs off on the exact question text, never an option. A question whose asker is down,
+A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
 most 300 characters: put the facts in `--context` and the choices in `--option`. It refuses a
@@ -1225,9 +1260,14 @@ A press on one of the three examples puts its text in the field and sends nothin
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
-Tree; with all their tasks done it says so. A day after it was read, with no work on it unfinished,
-it leaves the list. One not delivered in 10 minutes says so. With
-no coordinator up the prompt says so and keeps your text.
+Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. One with no
+work seen for it leaves a day after it was read. The × on a line clears it at once, in every
+browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
+prompt says so and keeps your text.
+
+A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
+the coordinator is up, the first agent has been started. The first open step shows the command for it.
+A step stays ticked once the log has it, and the list is gone for good when all four are.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or

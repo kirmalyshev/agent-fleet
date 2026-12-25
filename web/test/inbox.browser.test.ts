@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type BrowserContext, type Page} from 'playwright';
+import {chromium, type Browser, type BrowserContext, type Locator, type Page} from 'playwright';
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
@@ -290,14 +290,12 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       assert.equal(hub.item('first').pending?.answer, 'Monthly first — keep it as it is today');
     }));
 
-  test('line 7: no text asks to wait, and Approve asks again with the exact question', () =>
+  test('line 7: no text asks to wait, and no button signs off on the question (#1964)', () =>
     open(async (page, hub) => {
-      await card(page, 'second').getByRole('button', {name: 'Approve as written…'}).click();
-      await card(page, 'second').getByText('Approve exactly: “Delete the 2024 import files?”').waitFor();
-      assert.equal(hub.posts.length, 0);
-      await card(page, 'second').getByRole('button', {name: 'Confirm approval'}).click();
-      await card(page, 'second').getByText(/You approved/).waitFor();
-      assert.equal(hub.posts[0].approve, true);
+      assert.equal(await card(page, 'second').getByRole('button', {name: /Approv/}).count(), 0);
+      await option(page, 'second', 'Keep them').click();
+      await card(page, 'second').getByText(/You chose/).waitFor();
+      assert.equal(hub.posts[0].approve, false);
       assert.equal(await page.getByText(/wait \d|please wait|Sending in/i).count(), 0);
     }));
 
@@ -448,7 +446,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         await page.getByRole('heading', {level: 1, name: 'Inbox'}).waitFor();
         assert.equal(await page.getByRole('alert').count(), 0);
       },
-      {hash: '#inbox/third', height: 600},
+      {hash: '#inbox/third', height: 500},
     ));
 
   test("line 10: each tab's scroll comes back, on Back and on reload", () =>
@@ -615,6 +613,51 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
   }
 
   for (const width of [390, 1280]) {
+    test(`#1971: a sent task is cleared at once and stays gone, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.given(g => void g.sent.push({id: 't1', press: 'p1', text: 'Fix the cart', since: new Date().toISOString(), state: 'read', outcome: 'unlinked', agents: []}));
+          const clear = page.getByRole('button', {name: 'Clear from the list: Fix the cart'});
+          await soon(page, clear.waitFor());
+          const box = (await clear.boundingBox())!;
+          if (width < 600) assert.ok(box.height >= 44 && box.width >= 44, `a finger's button: ${box.width}x${box.height}`);
+          assert.ok(box.x + box.width <= width);
+          await clear.click();
+          await page.locator('[data-given]').waitFor({state: 'detached'});
+          await page.reload();
+          await page.locator('[data-card], a[href^="#inbox/"]').first().waitFor();
+          assert.equal(await page.locator('[data-given]').count(), 0);
+        },
+        {width},
+      ));
+
+    test(`#1971: a double click clears one task, and the keyboard keeps its place, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          const task = (n: number) => ({id: `t${n}`, press: `p${n}`, text: `Task ${n}`, since: new Date().toISOString(), state: 'read' as const, outcome: 'unlinked' as const, agents: []});
+          hub.given(g => void g.sent.push(task(1), task(2), task(3)));
+          const clear = (n: number) => page.getByRole('button', {name: `Clear from the list: Task ${n}`});
+          await soon(page, clear(3).waitFor());
+          await clear(1).dblclick();
+          await clear(1).waitFor({state: 'detached'});
+          await polled(page);
+          assert.deepEqual([await clear(2).count(), await clear(3).count()], [1, 1]);
+          // The next line's button, and with none below, the one above.
+          await settle(page);
+          hub.given(g => void g.sent.push(task(4)));
+          await soon(page, clear(4).waitFor());
+          await clear(3).focus();
+          await page.keyboard.press('Enter');
+          await clear(3).waitFor({state: 'detached'});
+          assert.ok(await clear(4).evaluate(b => b === document.activeElement), 'the next one');
+          await settle(page);
+          await page.keyboard.press('Enter');
+          await clear(4).waitFor({state: 'detached'});
+          assert.ok(await clear(2).evaluate(b => b === document.activeElement), 'the one before');
+        },
+        {width},
+      ));
+
     test(`#1535: under a sent task its agents stand as a tree, each with its machine and state, at ${width} px`, () =>
       open(
         async (page, hub) => {
@@ -735,6 +778,34 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
 suite('the tick', {concurrency: availableParallelism()}, () => {
   const TICK = 'The asker should have answered this without me';
   for (const width of [1440, 390]) {
+    test(`stands under the field, small, and its words tick it, at ${width} px (#1964)`, () =>
+      open(
+        async page => {
+          const scope = width < 600 ? page.locator('body') : card(page, 'first');
+          const field = scope.getByRole('textbox').first();
+          const tick = scope.getByRole('checkbox', {name: TICK});
+          const words = scope.getByText(TICK);
+          await words.waitFor();
+          const size = (text: Locator) => text.evaluate(e => getComputedStyle(e).fontSize);
+          assert.equal(await size(words), await size(scope.getByText(/^Why you/).first()), 'the supporting size');
+          const gap = async () => (await words.boundingBox())!.y - (await field.boundingBox())!.y - (await field.boundingBox())!.height;
+          const before = await gap();
+          assert.ok(before > 0, `under the field: ${before}`);
+          await field.fill('one\ntwo\nthree');
+          assert.ok(Math.abs((await gap()) - before) < 2, 'only moves by what the field grew');
+          const line = (await words.boundingBox())!.height;
+          if (width < 600) assert.ok(line >= 44, `a finger's line: ${line}`);
+          await words.click();
+          assert.ok(!(await tick.isChecked()));
+          // The box after a pick that needs a note has it under its field too.
+          await field.fill('');
+          await settle(page);
+          await scope.getByRole('button', {name: /Something else/}).first().click();
+          await scope.getByText('What should change?').waitFor();
+          assert.ok((await words.boundingBox())!.y > (await field.boundingBox())!.y);
+        },
+        {width, hash: width < 600 ? '#inbox/first' : ''},
+      ));
     test(`is on, goes with the answer as it stands, and a host has none, at ${width} px (#1741)`, () =>
       open(
         async (page, hub) => {

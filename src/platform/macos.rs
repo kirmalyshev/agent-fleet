@@ -98,8 +98,14 @@ pub fn cwd(pid: u32) -> Option<String> {
     lsof_cwd(pid)
 }
 
-/// When the terminal on the stdin of `pid` was last read from, which is when something was last
-/// typed into it; `None` when it has none or that cannot be told.
+/// When the terminal on the stdin of `pid` was last read from; `None` when it has none or that
+/// cannot be told.
+///
+/// The time is the start of the latest `read`, not the last input: macOS stamps it before any
+/// input arrives (xnu `devfsspec_read`, #1946). For a shell waiting at its prompt it is not
+/// before the last input, as the shell read again after it; for a program still in its first
+/// read it is. A shell that starts a read again without input looks typed into, which keeps
+/// what a caller would delete.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
     let tty = lsof_stdin(pid)?;
     if !tty.starts_with("/dev/tty") {

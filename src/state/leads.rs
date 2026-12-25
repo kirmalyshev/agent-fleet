@@ -553,6 +553,33 @@ impl State {
         Some(cwd.split('/').any(|c| c.eq_ignore_ascii_case(short)))
     }
 
+    /// An up domain lead, able to read, of the repository whose name is `repo` without its
+    /// owner: whom to ask about a checkout of it (#1830).
+    pub(crate) fn repo_lead(&self, repo: &str, now: DateTime<Utc>) -> Option<String> {
+        self.up_leads()
+            .find(|l| {
+                let works = match self.spawn_of(l) {
+                    Some(sp) => {
+                        crate::state::task_project(&sp.request.repo).eq_ignore_ascii_case(repo)
+                    }
+                    None => {
+                        let domain = self.roles.get(*l).and_then(|r| r.domain.as_deref());
+                        domain.is_some_and(|d| {
+                            crate::state::task_project(d).eq_ignore_ascii_case(repo)
+                        }) || self.leads_repo(l, repo) == Some(true)
+                    }
+                };
+                works
+                    && self
+                        .roles
+                        .get(*l)
+                        .is_some_and(|r| r.level == Level::DomainLead)
+                    && !self.stopped_on_account(l)
+                    && !crate::state::limited(self, l, now)
+            })
+            .cloned()
+    }
+
     /// Whether `agent` is a domain lead that is known to work for `repo`.
     pub(super) fn leads_domain(&self, agent: &str, repo: &str) -> bool {
         self.roles
