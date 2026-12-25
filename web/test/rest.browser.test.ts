@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
+import type {Did} from '../src/did.ts';
+import {didOfDays} from './didFixture.ts';
 import {DISK, FLOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
 import type {Page} from 'playwright';
 import {size} from '../src/freed.ts';
 
 let data = rest();
-const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': DISK})[path]);
+// `undefined`: a hub from before, with no `/did`.
+let did: Did | undefined = didOfDays();
+const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': DISK, '/did': did})[path]);
 beforeEach(() => {
   data = rest();
   asked.length = 0;
@@ -297,3 +301,65 @@ test('the filter by time goes for the whole card, is kept, and old days are pale
     Object.assign(DISK, kept);
   }
 });
+
+test('the Flow tab starts with what the fleet did, over a period that is kept', () =>
+  open('#tab=flow&token=good', {}, async tab => {
+    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
+    await tab.getByRole('heading', {name: 'PRs the fleet finished'}).waitFor();
+    await tab.getByText('app-lead', {exact: true}).waitFor();
+    await tab.getByText(/^For \d+ hours more the log does not say why\.$/).waitFor();
+    await tab.getByText('merged in all the log').waitFor();
+    await tab.getByRole('group', {name: /^PRs finished a week/}).waitFor();
+    await tab.getByRole('radio', {name: '7 days', exact: true}).click();
+    const days = tab.getByRole('group', {name: /^PRs finished a day/}).getByRole('button');
+    assert.equal(await days.count(), 7);
+    await days.last().focus();
+    await tab.keyboard.press('ArrowLeft');
+    await tab.getByRole('status').filter({hasText: 'recipes-app'}).waitFor();
+    // The card: the list under it may name an agent.
+    const card = tab.locator('div').filter({has: tab.getByRole('heading', {name: 'What the fleet did'})}).filter({hasText: "From the fleet's own log"}).filter({has: tab.locator('table')}).last();
+    assert.ok(!(await card.innerText()).includes('agent:'));
+    await tab.reload();
+    await tab.getByText('merged in the last 7 days').waitFor();
+  }));
+
+test('a hub from before: no card without `/did`, and no waiting rows without the day they count from', async () => {
+  const older = didOfDays();
+  delete older.since.waiting;
+  delete older.waits;
+  try {
+    did = older;
+    await open('#tab=flow&token=good', {}, async tab => {
+      await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
+      assert.equal(await tab.getByRole('heading', {name: 'Time lost waiting'}).count(), 0);
+    });
+    did = undefined;
+    // The page keeps no answer of a load before.
+    await open('#tab=flow&token=good', {}, async tab => {
+      // A failed `/did` holds the list back no longer.
+      await tab.getByRole('heading', {name: 'storefront-checkout-and-payments-service'}).waitFor();
+      assert.equal(await tab.getByRole('heading', {name: 'What the fleet did'}).count(), 0);
+    }, /404/);
+  } finally {
+    did = didOfDays();
+  }
+});
+
+test('the project list is not there before the card above it has its answer', () =>
+  open('#tab=flow&token=good', {}, async tab => {
+    let answer = () => {};
+    const held = new Promise<void>(done => (answer = done));
+    await tab.route('**/did', async route => {
+      await held;
+      await route.continue();
+    });
+    const listed = tab.waitForResponse(reply => reply.url().endsWith('/flow'));
+    await tab.reload();
+    await tab.getByText('Reading the log…').waitFor();
+    const project = tab.getByRole('heading', {name: 'storefront-checkout-and-payments-service'});
+    await (await listed).finished();
+    assert.equal(await project.count(), 0);
+    answer();
+    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
+    await project.waitFor();
+  }));
