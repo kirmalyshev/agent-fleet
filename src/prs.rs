@@ -1,7 +1,7 @@
 //! `dev agents` and `dev prs`: open PRs with their health (checks, mergeable), and the fleet's
 //! agents working on them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -31,6 +31,9 @@ pub struct OpenPr {
     /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or empty; only the tick asks for it.
     #[serde(rename = "reviewDecision", default)]
     pub review: String,
+    /// The branch it merges into; only the tick asks for it.
+    #[serde(rename = "baseRefName", default)]
+    pub base: String,
 }
 
 /// A check run (`status`, `conclusion`) or a commit status (`state`).
@@ -47,6 +50,10 @@ pub struct Check {
     name: Option<String>,
     #[serde(default)]
     context: Option<String>,
+    #[serde(rename = "startedAt", default)]
+    started: Option<String>,
+    #[serde(rename = "completedAt", default)]
+    completed: Option<String>,
 }
 
 impl Check {
@@ -73,6 +80,44 @@ pub fn failing(pr: &OpenPr) -> Option<(&str, &'static str)> {
         "failed"
     };
     Some((name, word))
+}
+
+/// #2012: how long `pr`'s checks took: from the first one's start to the end of the last of
+/// `required` (of all when none is), and each one's run. `None` when a required one is missing
+/// or a time is not said.
+pub fn times(pr: &OpenPr, required: &BTreeSet<String>) -> Option<crate::event::CiTimes> {
+    let at = |t: &Option<String>| {
+        let t = chrono::DateTime::parse_from_rfc3339(t.as_deref()?).ok()?;
+        // GitHub's zero time stands for "not yet".
+        (t.timestamp() > 0).then(|| t.timestamp())
+    };
+    let mut start = None;
+    let mut end = None;
+    let mut jobs = BTreeMap::new();
+    let mut missing: BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    for c in pr.checks.iter().flatten() {
+        let Some(name) = c.name.as_deref().or(c.context.as_deref()) else {
+            continue;
+        };
+        let counts = required.is_empty() || missing.remove(name) || required.contains(name);
+        if c.conclusion.as_deref() == Some("SKIPPED") {
+            continue;
+        }
+        let (from, to) = (at(&c.started), at(&c.completed));
+        if let Some(from) = from {
+            start = Some(start.map_or(from, |s: i64| s.min(from)));
+        }
+        if counts {
+            end = end.max(Some(to?));
+        }
+        if let (Some(from), Some(to)) = (from, to) {
+            jobs.insert(name.to_string(), u64::try_from(to - from).unwrap_or(0));
+        }
+    }
+    let secs = u64::try_from(end? - start?).ok()?;
+    missing
+        .is_empty()
+        .then_some(crate::event::CiTimes { secs, jobs })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
