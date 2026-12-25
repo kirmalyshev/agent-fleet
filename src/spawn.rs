@@ -356,21 +356,14 @@ async fn repo_ready(wt: &Path) -> bool {
     if !wt.join(REPO_READY).is_file() {
         return false;
     }
-    let key = format!("origin/HEAD:{REPO_READY}");
-    let checked = match crate::sweep::git(wt, &["cat-file", "-e", &key]).await {
-        Err(e) => Err(format!("not committed on origin/HEAD ({e})")),
-        Ok(_) => crate::sweep::git(wt, &["diff", "--quiet", "origin/HEAD", "--", REPO_READY])
-            .await
-            .map_err(|_| "differs from origin/HEAD".to_string()),
-    };
+    let checked = crate::git::repo_script(wt, REPO_READY);
     if let Err(why) = &checked {
         eprintln!(
-            "agent-fleet host: {} not run in {}: {why}",
-            REPO_READY,
+            "agent-fleet host: {REPO_READY} not run in {}: {why}",
             wt.display()
         );
     }
-    checked.is_ok()
+    checked == Ok(true)
 }
 
 async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
@@ -825,10 +818,15 @@ async fn run_spawn(
     // retire-by-path trust it where a record's 24 h would run out, and while the spawn is
     // still in flight the agent it names claims the tree where the record cannot yet. A
     // marker that did not write only reverts the proof to what the record alone shows.
-    if made.fresh
-        && let Some(gd) = crate::scan::worktree_gitdir(&wt)
-    {
-        let _ = std::fs::write(gd.join(crate::scan::SPAWN_MARK), &r.agent);
+    if made.fresh {
+        crate::born::record(&crate::born::Birth {
+            path: answer_wt.clone(),
+            agent: r.agent.clone(),
+            session: None,
+            task: r.issue.map(|i| format!("{}#{i}", r.repo)),
+            at: Utc::now(),
+            command: None,
+        });
     }
     // A host-made reviewer's fresh tree is light (#713): positioned at the PR's commit with a
     // detached HEAD — the reviewer only reads the diff there — and the ready hook is skipped
@@ -1320,7 +1318,7 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             crate::tmpdir::remove_logged(&d);
         }
         if let Some(wt) = &made.worktree
-            && let Err(e) = retire_in(host, &r.repo, wt, &r.agent).await
+            && let Err(e) = retire_in(host, &r.repo, wt, &r.agent, true).await
         {
             // Refused (or no script runnable): the tree may hold work, so it and its branch stay.
             host.retire_refused(&r.agent, &r.repo, r.issue, wt, &e)
@@ -1688,6 +1686,8 @@ fn adoptable(state: &State, host: &str, session: &str, run: &str) -> Vec<String>
 /// the mark of the start that began then, not of an earlier agent of the same name.
 fn marked_since(path: &str, agent: &str, since: DateTime<Utc>) -> bool {
     crate::scan::marked_agent(path).as_deref() == Some(agent)
+        // A tree the agent made itself is not its spawn's (#1830).
+        && !crate::born::by_command(path)
         && crate::scan::worktree_gitdir(path)
             .and_then(|gd| std::fs::metadata(gd.join(crate::scan::SPAWN_MARK)).ok())
             .and_then(|m| m.modified().ok())
@@ -2734,6 +2734,33 @@ async fn grok_prepare(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_tree_the_agent_made_itself_is_not_its_spawns_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now() - chrono::Duration::seconds(5);
+        for (name, command, own) in [
+            ("spawned", None, true),
+            ("extra", Some("git worktree add ../extra"), false),
+        ] {
+            let gd = tmp.path().join(format!("{name}.git"));
+            let wt = tmp.path().join(name);
+            std::fs::create_dir_all(&gd).unwrap();
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+            let path = wt.to_string_lossy().into_owned();
+            assert!(crate::born::record(&crate::born::Birth {
+                path: path.clone(),
+                agent: "agent:h/s/a".into(),
+                session: None,
+                task: None,
+                at: chrono::Utc::now(),
+                command: command.map(str::to_string),
+            }));
+            let marked = super::marked_since(&path, "agent:h/s/a", since);
+            assert_eq!(marked, own, "{name}");
+        }
+    }
+
     #[test]
     fn a_pane_without_a_shell_gets_its_identity_and_project_in_the_brief() {
         let vars = vec![
@@ -11751,7 +11778,7 @@ profile = "devin"
         // No `retire` in fleet.toml: a close leaves the tree, though `agent-fleet retire` would not.
         let kept = dir.path().join("kept");
         std::fs::create_dir(&kept).unwrap();
-        retire_in(&host, "o/r", kept.to_str().unwrap(), a)
+        retire_in(&host, "o/r", kept.to_str().unwrap(), a, false)
             .await
             .unwrap();
         assert!(kept.exists());
@@ -11762,14 +11789,40 @@ profile = "devin"
         let wt = dir.path().join("wt");
         std::fs::create_dir(&wt).unwrap();
         let wt = wt.to_str().unwrap();
-        retire_in(&host, "o/r", wt, a).await.unwrap();
+        retire_in(&host, "o/r", wt, a, false).await.unwrap();
         assert!(co.join("retired-wt").exists());
         retire_cfg(&co, "#!/bin/sh\necho dirty >&2\nexit 1\n");
-        let e = retire_in(&host, "o/r", wt, a)
+        let e = retire_in(&host, "o/r", wt, a, false)
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("dirty"), "{e}");
+    }
+    /// #1897: nobody asked for a retire, so a `retire.sh` found by its place starts none.
+    #[tokio::test]
+    async fn a_closed_pane_keeps_the_tree_of_a_repository_with_its_own_retire_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let script = co.join(crate::retire::REPO_RETIRE);
+        crate::write_script(&script, "#!/bin/sh\nrm -rf \"$1\"\n");
+        assert_eq!(
+            crate::retire::script_of(None, &co),
+            Some(crate::retire::REPO_RETIRE),
+            "a retire would find it"
+        );
+        let kept = dir.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        retire_in(&host, "o/r", kept.to_str().unwrap(), "agent:h/s/a", false)
+            .await
+            .unwrap();
+        assert!(kept.exists());
+        // A failed spawn asks the script: uncommitted here, so it refuses and the tree stays.
+        let e = retire_in(&host, "o/r", kept.to_str().unwrap(), "agent:h/s/a", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("not committed"), "{e:#}");
+        assert!(kept.exists());
     }
     #[tokio::test]
     async fn a_failed_spawn_runs_retire_on_its_new_worktree_before_removing_it() {

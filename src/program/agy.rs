@@ -89,6 +89,7 @@ pub(super) const AGY: Program = Program {
         one_shot: OneShot::Option(&["-p", "--print", "--prompt"]),
         package: None,
     },
+    sign_in: None,
 };
 
 /// Its box is a bare `>` row that stays drawn while it works, so the `esc to cancel` footer

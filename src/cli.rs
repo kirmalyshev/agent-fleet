@@ -6,6 +6,7 @@ pub(crate) mod ctx;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod merges;
+pub(crate) mod onboard;
 pub(crate) mod peek;
 pub(crate) mod phones;
 pub(crate) mod remote_board;
@@ -190,6 +191,13 @@ pub(crate) enum Cmd {
     /// program on PATH and one default rule. Never overwrites an existing file. Lists the
     /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
     Init,
+    /// Look at this machine and its fleet: each thing in one line, with a check mark or what
+    /// fixes it. Changes nothing; exits 1 while something is to fix.
+    Setup {
+        /// Only look. Required: `setup` does no step by itself yet.
+        #[arg(long, required = true)]
+        check: bool,
+    },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
     /// with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this
@@ -951,8 +959,25 @@ pub(crate) enum RepoCmd {
         repo: String,
         dir: Option<PathBuf>,
     },
-    /// The connected repositories and their checkouts.
+    /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
+    /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
+    /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
+    Check {
+        /// `owner/repo` [default: every connected one].
+        repo: Option<String>,
+    },
+    /// The starting points of those scripts, and the brief for an agent that fills them in.
+    #[command(group(clap::ArgGroup::new("what").required(true).args(["print", "write"])))]
+    Sample {
+        /// Print one.
+        #[arg(long, value_parser = ["ready", "retire", "clean", "left", "brief"])]
+        print: Option<String>,
+        /// Put the missing scripts into the checkout you stand in. Overwrites, commits and
+        /// pushes nothing.
+        #[arg(long)]
+        write: bool,
+    },
     /// Disconnect a repository; its checkout is left alone. Its open tasks end canceled —
     /// the record is out of this machine's sight — unless another live host still serves it,
     /// and only what the caller's identity may end (run as the coordinator for all of it).

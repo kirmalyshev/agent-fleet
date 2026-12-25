@@ -95,7 +95,8 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByText('Blocks work ·', {exact: false}).waitFor();
       // The recommended option first and filled, each a finger high, all on the screen.
       const options = await screen(page).getByRole('button', {name: /first|Something/}).all();
-      assert.match((await options[0].innerText()), /Yearly first · recommended/);
+      assert.match((await options[0].getAttribute('aria-label'))!, /^Yearly first, recommended/);
+      assert.equal(await options[0].locator('svg[aria-hidden="true"]').count(), 1);
       for (const o of options) {
         assert.ok((await box(o)).height >= 44);
         await onScreen(page, o);
@@ -336,6 +337,11 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await keyboard(page, KEYBOARD_UP, 60);
       await inSight(screen(page).getByRole('button', {name: 'Send', exact: true}), KEYBOARD_UP, 60);
       await inSight(button(page, 'Back'), KEYBOARD_UP, 60);
+      // The options are a scroll of the footer away (#1879).
+      for (const name of [/^Yearly first/, /^Monthly first/, /^Something else/]) {
+        await button(page, name).scrollIntoViewIfNeeded();
+        await inSight(button(page, name), KEYBOARD_UP, 60);
+      }
     }));
 
   test('a sent task with a long text keeps when it was sent on one line (#1683)', () =>

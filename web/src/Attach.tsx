@@ -1,7 +1,7 @@
 // The one part every field that writes to an agent has (#1713): ChatGPT's composer, of the UI
 // library's parts. One box with the files on top, the text, then `+` and the send button; paste,
 // and a drop anywhere on the page. The terminal, which has no text box, takes the menu and the tiles.
-import {useEffect, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject} from 'react';
+import {useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject} from 'react';
 import {ChatComposer, ChatSendButton} from '@astryxdesign/core/Chat';
 import {Card} from '@astryxdesign/core/Card';
 import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
@@ -289,6 +289,35 @@ export function PageDrop() {
   );
 }
 
+/**
+ * Whether the choices stand beside `+`: their one line fits between it and Send. Measured, as a
+ * flex row cannot put what does not fit above the box it is in.
+ */
+function useBeside(box: RefObject<HTMLElement | null>, isAsked: boolean) {
+  const [isBeside, setBeside] = useState(false);
+  useLayoutEffect(() => {
+    const [plus, send, choices] = ['[data-plus]', '[data-send]', '[data-choices]'].map(part => box.current?.parentElement?.querySelector<HTMLElement>(part));
+    if (!isAsked || !plus || !send || !choices) return void setBeside(false);
+    const look = () => {
+      let row: HTMLElement = plus;
+      while (!row.contains(send)) row = row.parentElement!;
+      // Not laid out, so there is nothing to measure.
+      if (!row.clientWidth) return;
+      const was = choices.style.cssText;
+      Object.assign(choices.style, {width: 'max-content', flexWrap: 'nowrap'});
+      const needed = choices.offsetWidth;
+      choices.style.cssText = was;
+      // The footer's own gap, and the one after `+`.
+      setBeside(needed <= row.clientWidth - plus.offsetWidth - send.offsetWidth - 16);
+    };
+    look();
+    const watch = new ResizeObserver(look);
+    for (const part of [box.current!, choices]) watch.observe(part);
+    return () => watch.disconnect();
+  }, [box, isAsked, isBeside]);
+  return isBeside;
+}
+
 type Props = Omit<ComponentProps<typeof ChatComposer>, 'onSubmit' | 'input' | 'headerActions' | 'footerActions' | 'sendButton' | 'onChange' | 'value'> & {
   /** The card whose draft and files these are. */
   field: string;
@@ -298,18 +327,31 @@ type Props = Omit<ComponentProps<typeof ChatComposer>, 'onSubmit' | 'input' | 'h
   sendLabel?: string;
   /** The send button is elsewhere: a phone's window has it on its title row, above the keyboard (#1659). */
   hasNoSend?: boolean;
+  /** A question's options: small buttons beside Send where one line holds them, else above the box. */
+  choices?: ReactNode;
+  /** The choices do not go beside Send, however short: one has a detail line. */
+  isChoicesAbove?: boolean;
+  /** The box stays in sight above a phone's keyboard (`seen.ts`). */
+  isKeptSeen?: boolean;
 };
 
-export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel = 'Send', ...rest}: Props) {
+export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel = 'Send', choices, isChoicesAbove, isKeptSeen, ...rest}: Props) {
   const {draft = '', files = []} = useKept().cards[field] ?? {};
   const box = useRef<HTMLDivElement>(null);
   const add = (some: File[]) => attachFiles(field, some);
   useDropTarget(box, add);
   useFailedFiles(files, file => detachFile(field, file.key));
   const shown = files.filter(file => file.phase !== 'failed');
-  return (
+  const isBeside = useBeside(box, !!choices && !isChoicesAbove);
+  const group = choices && (
+    <div data-choices="" style={{display: 'flex', flexWrap: 'wrap', alignItems: 'stretch', gap: 'var(--spacing-2)', minWidth: 0, ...(isBeside && {marginInlineStart: 'var(--spacing-1)'})}}>
+      {choices}
+    </div>
+  );
+  const composer = (
     <div
       ref={box}
+      data-keep-seen={isKeptSeen ? '' : undefined}
       style={{minWidth: 0, width: '100%', ...ROUND, ...QUIET_RING}}
       onPaste={event => {
         // Pasted text stays text.
@@ -336,16 +378,28 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
         }
         footerActions={
           <Ringed>
-            <PlusMenu add={add} />
+            <div data-plus="" style={{display: 'flex', flexShrink: 0}}>
+              <PlusMenu add={add} />
+            </div>
+            {isBeside && group}
           </Ringed>
         }
         // The library names its button itself; its own name is taken by the note's.
         sendButton={
           <Ringed>
-            {!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} style={ROUND_SEND} />}
+            <div data-send="" style={{display: 'flex'}}>
+              {!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} style={ROUND_SEND} />}
+            </div>
           </Ringed>
         }
       />
     </div>
+  );
+  if (!choices) return composer;
+  return (
+    <VStack gap={2} style={{minWidth: 0, width: '100%'}}>
+      {!isBeside && group}
+      {composer}
+    </VStack>
   );
 }

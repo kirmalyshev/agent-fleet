@@ -327,8 +327,9 @@ the agent; an instance that cannot be read keeps it, and is named.
 
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
-default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
-is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
+default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
+of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
+PR, or with commits nowhere else, is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
 Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
 an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
@@ -339,14 +340,16 @@ worktree is kept. It never unlocks a worktree: a lock whose pid is gone is calle
 `git worktree unlock` command. `ls` also shows each worktree's dev slot, ports and running
 services, and `clean` runs `dev down --release` for a worktree before it retires it. A worktree is
 retired as the TUI's `x` does it:
-`.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
+`.agent-fleet/hook retire <path>`, else `git worktree remove`, forced only for a tree with
+submodules that are clean and pushed. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
 
 While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
 put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
 tool. The fleet touches only a lock with that reason. Its own removals (retire, the sweeps,
 `clean`) lift it once their proofs pass; on a tree the fleet did not make, or one gone from disk,
-the scan lifts it once the agent is proven gone. When the tree of an up agent vanishes anyway
+the scan lifts it once the agent is proven gone. A tree the agent added with its own command is
+not locked: the agent removes it itself. When the tree of an up agent vanishes anyway
 (`rm -rf`), its lead is told at once.
 
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
@@ -370,9 +373,47 @@ keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and t
 with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
-A connected repository can also hand the host its own cleanup: `[sweep] clean = ["./dev",
-"clean", "--yes"]` in the `.agent-fleet/fleet.toml` committed on its default branch (never the
-machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is skipped). On a
+A connected repository can hand the fleet its own scripts by their place, with no
+`fleet.toml`:
+
+| File | Used when | Runs |
+|---|---|---|
+| `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
+| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane |
+| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
+
+A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it yet.
+
+`agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
+usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
+`agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
+samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
+and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+
+| Script | Without it |
+|---|---|
+| `ready.sh` | a new worktree gets nothing prepared (dependencies, env files) |
+| `retire.sh` | only the folder goes; databases, containers and ports stay |
+| `clean.sh` | the repository's own leftovers are never cleaned |
+| `left.sh` | the fleet cannot say what stayed behind |
+
+Only the executable copy committed on the default branch (`origin/HEAD`), unmodified and inside
+the checkout, runs, read from the main checkout: keep it on its default branch. A `retire.sh`
+that does not qualify, or cannot start, refuses the retire: a retire never removes the tree
+without it. The scripts get the host process's `PATH`.
+
+Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
+decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
+work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
+found by its place it also refuses a locked worktree and commits on no branch. The script has to
+see to the rest itself: stop the processes it started, drop its databases and containers, and
+remove the worktree.
+
+`clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
+`.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
+(never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
+skipped). A committed `fleet.toml` replaces the machine's whole file for spawns there, so prefer
+the script's place. On a
 disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
@@ -381,7 +422,8 @@ command is one deduplicated BLOCKED tell, not retried inside the sweep.
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
 long and not come back, with no commit on no remote — or its tip the head of a merged or
-closed PR — and nothing rooted in it but the idle shell of a pane no agent runs in. A tree a
+closed PR, or behind a merged one of its branch — and nothing rooted in it but the idle shell of a
+pane no agent runs in. A tree a
 spawn's unanswered `worktree.create` left behind counts as that agent's for a day.
 The pane is closed, uncommitted changes are stashed as a patch under the data dir
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
@@ -424,7 +466,12 @@ roots; each reports the count and bytes freed.
 The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
 the total, the days and the averages in a terminal.
 
-<img width="600" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March, a square for every 5 GB, a split by repository with recipes-app the largest at 160.7 GB, a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+Both count only what was measured exactly. A record from before files held by a hard link
+elsewhere were left out counts those files too, so less was really freed than it says: such
+records are in no total, split, day or average, and one line names their sum, "and up to … before
+…, counted with shared files".
+
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March and up to 37.5 GB before 2 March counted with shared files, a split by repository with recipes-app the largest at 160.7 GB beside a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
 
 The card splits the same total three ways:
 
@@ -434,9 +481,8 @@ The card splits the same total three ways:
   worktrees".
 - **Machine:** the host that cleared it.
 
-Past seven names, the smallest are one row, "Other". A square stands for 5 GB, more when the total
-needs over 400 squares. The columns are UTC days, the last 60 of them. Pointing at, focusing or
-tapping a square, a row or a day shows its details.
+Past seven names, the smallest are one row, "Other". The columns are UTC days, the last 60 of
+them. Pointing at, focusing or tapping a row or a day shows its details.
 
 A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
 notice of one disk sweep on one machine. "Per cleanup" is the total by their number; "per day" is
@@ -1122,8 +1168,10 @@ same `--instance` and `TMUX_TMPDIR`.
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question
 (a long one under its task's title, with its lists on their own lines and the closing question set
 apart), its
-context with its links, the options (each its own button, `label — detail` with the detail under
-the label, the recommended one highlighted), and any pictures the asker attached
+context with its links, the options (each its own small button with its number, `label — detail`
+with the detail under the label, the recommended one with a star and the word; the buttons stand between `+`
+and Send when they fit on that one line, else above the field, wrapping, each as wide as its text,
+and always above when one has a detail), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
@@ -1172,8 +1220,9 @@ greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
-at the card's address `#inbox/<id>`, with one large button per option at the bottom, the
-recommended one first, and a field for a note or your own answer. After an answer the list says
+at the card's address `#inbox/<id>`, with a field for a note or your own answer at the bottom and
+one button per option, the recommended one first, filled and starred: beside Send when one line holds them,
+else above the field. After an answer the list says
 what you chose, with Undo. The list has no filter.
 
 ## Configuration
@@ -1676,6 +1725,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
+| `setup` | Look at this machine and its fleet: each thing in one line, with a check mark or what fixes it. Changes nothing; exits 1 while something is to fix |
 | `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |

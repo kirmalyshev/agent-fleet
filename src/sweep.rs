@@ -54,8 +54,9 @@ const TOLD_TTL: Duration = Duration::from_secs(24 * 3600);
 pub type Prober =
     for<'a> fn(&'a Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + 'a>>;
 
-/// Whether `sha` is the head of a merged or closed PR of the repository checked out at the
-/// given tree: GitHub keeps that commit whatever became of its branch. `Err` when it could not
+/// Whether GitHub keeps `sha` under a PR of the repository checked out at the given tree,
+/// whatever became of its branch: it is the head of a merged or closed PR, or every commit up to
+/// it is in a merged PR of the tree's branch (`worktree::in_merged_pr`). `Err` when it could not
 /// be asked. A plain `fn`, like `Prober`, so a test answers without `gh`.
 pub type PrHead = for<'a> fn(
     &'a Path,
@@ -997,7 +998,8 @@ async fn submodules_pushed_blocking(tree: &Path) -> Option<bool> {
 const GH_LIMIT: Duration = Duration::from_secs(20);
 
 /// `PrHead` asked of GitHub (`AGENT_FLEET_GH` names `gh`): `gh api
-/// repos/<slug>/commits/<sha>/pulls` lists the PRs whose head is that commit.
+/// repos/<slug>/commits/<sha>/pulls` lists the PRs whose head is that commit, and when none is,
+/// `gh pr list --head` the merged PRs of the tree's branch.
 pub fn real_pr_head<'a>(
     tree: &'a Path,
     sha: &'a str,
@@ -1006,8 +1008,8 @@ pub fn real_pr_head<'a>(
     Box::pin(async move { pr_head_with(&gh, tree, sha).await })
 }
 
-/// `real_pr_head` with the `gh` to run. Only a closed PR whose head is `sha` is proof; no
-/// GitHub slug, a `gh` that fails, hangs past `GH_LIMIT` or prints no count is `Err`.
+/// `real_pr_head` with the `gh` to run. No GitHub slug, a `gh` that fails, hangs past
+/// `GH_LIMIT` or prints no answer, and a PR head that cannot be fetched are `Err`.
 async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> {
     let slug = crate::fleet_config::slug_of(tree).ok_or("no GitHub slug")?;
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
@@ -1025,11 +1027,25 @@ async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> 
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
     }
-    String::from_utf8_lossy(&out.stdout)
+    let count = String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<u32>()
-        .map(|n| n > 0)
-        .map_err(|_| "gh: no count".into())
+        .map_err(|_| "gh: no count")?;
+    if count > 0 {
+        return Ok(true);
+    }
+    let (gh, tree, sha) = (gh.to_string(), tree.to_path_buf(), sha.to_string());
+    tokio::task::spawn_blocking(move || {
+        let branch = crate::retire::branch_of(&tree);
+        if branch.is_empty() {
+            return Ok(false);
+        }
+        let prs = crate::worktree::merged_prs_of(&gh, &slug, &branch, GH_LIMIT)
+            .map_err(|e| format!("gh: {e:#}"))?;
+        crate::worktree::in_merged_pr(&tree, &branch, &sha, &prs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Whether the linked worktree's HEAD is detached: no branch is checked out there.
@@ -2230,6 +2246,9 @@ const CLEAN_TAIL: usize = 200;
 
 const CLEAN_TOUCHED: &str = "skipped: modified/untracked";
 
+/// A repository's own cleanup script, run when no `[sweep] clean` is committed (#1897).
+pub(crate) const REPO_CLEAN_SH: &str = ".agent-fleet/clean.sh";
+
 /// The `clean` argv committed on `dir`'s default branch (`origin/HEAD`) — never the working
 /// tree's, which an agent edits (#430). No committed file or no argv is `None`. `Err` is a
 /// reported skip: argv[0] must be a path inside the checkout, and both it and
@@ -2248,14 +2267,28 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
     }
     let skipped = |why: String| Keep::problem(format!("skipped: {why}"));
     let key = "origin/HEAD:.agent-fleet/fleet.toml";
-    if git(dir, &["cat-file", "-e", key]).await.is_err() {
-        return Ok(None);
+    let mut argv = Vec::new();
+    if git(dir, &["cat-file", "-e", key]).await.is_ok() {
+        let src = git(dir, &["show", key]).await.map_err(skipped)?;
+        let f: Fleet = toml::from_str(&src).map_err(|e| skipped(format!("{key}: {e}")))?;
+        argv = f.sweep.clean;
     }
-    let src = git(dir, &["show", key]).await.map_err(skipped)?;
-    let f: Fleet = toml::from_str(&src).map_err(|e| skipped(format!("{key}: {e}")))?;
-    let argv = f.sweep.clean;
     let Some(prog) = argv.first() else {
-        return Ok(None);
+        // By its place, with no fleet.toml: the same proof, and nothing to skip aloud when
+        // none is committed.
+        let own = git(
+            dir,
+            &["cat-file", "-e", &format!("origin/HEAD:{REPO_CLEAN_SH}")],
+        )
+        .await;
+        if own.is_err() {
+            return Ok(None);
+        }
+        return match crate::git::repo_script(dir, REPO_CLEAN_SH) {
+            Ok(true) => Ok(Some(vec![REPO_CLEAN_SH.to_string()])),
+            Ok(false) => Ok(None),
+            Err(why) => Err(skipped(why).stable(CLEAN_TOUCHED)),
+        };
     };
     let prog_path = Path::new(prog);
     let root = std::fs::canonicalize(dir).map_err(|e| skipped(format!("checkout: {e}")))?;
@@ -2521,7 +2554,8 @@ pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u
 
 /// Whether a dead tree's commits outlive its removal (#438): `ahead` counts HEAD commits on
 /// no remote ref — none, or HEAD is the tip of one of `prs` merged or closed for `branch`.
-/// An open PR, a detached HEAD, or a PR head the tree has moved past is no proof.
+/// An open PR, a detached HEAD, or a PR head the tree has moved past is no proof. A HEAD behind
+/// a merged PR's head is `Dead::in_pr`'s.
 pub fn commits_safe(
     branch: Option<&str>,
     tip: &str,
@@ -2551,6 +2585,8 @@ pub struct Dead<'a> {
     pub prs: &'a [crate::worktree::Pr],
     /// HEAD commits on no remote ref.
     pub ahead: u64,
+    /// `worktree::in_merged_pr` found them all in a merged PR of `branch`.
+    pub in_pr: bool,
     /// The pids `open_in` proved inside.
     pub holders: &'a [u32],
     /// Shell pids of panes no agent runs in.
@@ -2603,7 +2639,7 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
             _ => Keep::quiet(Phrase::UpOrUnproven.text()),
         });
     }
-    if !commits_safe(d.branch, d.tip, d.prs, d.ahead) {
+    if !d.in_pr && !commits_safe(d.branch, d.tip, d.prs, d.ahead) {
         return Err(Keep::work(if d.branch.is_none() {
             format!(
                 "{} commit{} {}",
@@ -4743,7 +4779,12 @@ mod tests {
             Ok(true)
         );
         assert_eq!(
-            pr_head_with(&gh("zero", "echo 0"), &tree, sha).await,
+            pr_head_with(
+                &gh("zero", "[ $1 = api ] && echo 0 || echo '[]'"),
+                &tree,
+                sha
+            )
+            .await,
             Ok(false)
         );
         let fail = gh("fail", "echo 1; echo no auth >&2; exit 1");
@@ -4762,6 +4803,94 @@ mod tests {
         assert_eq!(
             pr_head_with(&gh("one2", "echo 1"), &bare, sha).await,
             Err("no GitHub slug".into())
+        );
+    }
+
+    /// A tree on `feat` whose tip is pushed, then a commit added on GitHub's side on top of it
+    /// (`head`, kept under `refs/pull/7/head` alone) and the branch deleted: (tree, tip, head).
+    fn merged_behind(root: &Path) -> (PathBuf, String, String) {
+        let (origin, co, web) = (root.join("origin"), root.join("co"), root.join("web"));
+        let rev = |d: &Path| crate::worktree::git(d, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::create_dir_all(&origin).unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        let url = origin.to_str().unwrap();
+        sh(root, &["clone", "-q", url, "co"]);
+        sh(&co, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&co, &["push", "-q", "origin", "HEAD:main"]);
+        let tree = root.join("tree");
+        let t = tree.to_str().unwrap();
+        sh(&co, &["worktree", "add", "-q", "-b", "feat", t]);
+        sh(&tree, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        sh(&tree, &["push", "-q", "origin", "feat"]);
+        sh(root, &["clone", "-q", "-b", "feat", url, "web"]);
+        sh(&web, &["commit", "-q", "--allow-empty", "-m", "Merge main"]);
+        sh(&web, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        sh(&co, &["push", "-q", "origin", ":feat"]);
+        (tree, rev(&co.join("../tree")), rev(&web))
+    }
+
+    fn merged_pr(number: u64, branch: &str, state: &str, tip: &str) -> crate::worktree::Pr {
+        crate::worktree::Pr {
+            branch: branch.into(),
+            state: state.into(),
+            tip: tip.into(),
+            number,
+        }
+    }
+
+    /// #1896: a tip behind the head of a merged PR of its branch is in that PR; nothing else is.
+    #[test]
+    fn a_tip_behind_a_merged_prs_head_is_in_it() {
+        use crate::worktree::in_merged_pr;
+        let root = tmp("behind");
+        let (tree, tip, head) = merged_behind(&root);
+        let has = |sha: &str| {
+            crate::worktree::git(&tree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some()
+        };
+        let ask = |branch: &str, tip: &str, pr: crate::worktree::Pr| {
+            in_merged_pr(&tree, branch, tip, &[pr])
+        };
+        assert!(!has(&head), "the head has to be fetched");
+        let unread = ask("feat", &tip, merged_pr(8, "feat", "MERGED", &head));
+        assert_eq!(unread, Err("PR #8's head could not be fetched".into()));
+        // Another branch's PR that holds the tip, and a closed one, prove nothing: not asked.
+        let other = ask("feat", &tip, merged_pr(7, "other", "MERGED", &head));
+        assert_eq!(other, Ok(false));
+        let closed = ask("feat", &tip, merged_pr(7, "feat", "CLOSED", &head));
+        assert_eq!(closed, Ok(false));
+        assert!(!has(&head));
+        let merged = || merged_pr(7, "feat", "MERGED", &head);
+        assert_eq!(ask("feat", &tip, merged()), Ok(true));
+        assert_eq!(ask("feat", &head, merged()), Ok(true));
+        sh(&tree, &["commit", "-q", "--allow-empty", "-m", "beside"]);
+        let beside = crate::worktree::git(&tree, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(ask("feat", &beside, merged()), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_tree_behind_its_merged_prs_head_is_no_unpushed_work() {
+        let root = tmp("behind-gh");
+        let (tree, tip, head) = merged_behind(&root);
+        // The slug is read from a GitHub URL, which no test fetches from: the head comes first.
+        // `a_tip_behind_a_merged_prs_head_is_in_it` covers the fetch.
+        sh(&tree, &["fetch", "-q", "origin", "refs/pull/7/head"]);
+        let url = "https://github.com/o/r";
+        sh(&tree, &["remote", "set-url", "origin", url]);
+        let gh = root.join("gh");
+        let prs = format!(
+            r#"[{{"headRefName":"feat","state":"MERGED","headRefOid":"{head}","number":7}}]"#
+        );
+        crate::write_script(
+            &gh,
+            &format!("#!/bin/sh\n[ $1 = api ] && echo 0 || echo '{prs}'\n"),
+        );
+        let gh = gh.to_str().unwrap();
+        assert_eq!(pr_head_with(gh, &tree, &tip).await, Ok(true));
+        sh(&tree, &["switch", "-q", "--detach"]);
+        assert_eq!(
+            pr_head_with(gh, &tree, &tip).await,
+            Ok(false),
+            "no branch, no PR of it"
         );
     }
 
@@ -5669,6 +5798,30 @@ mod tests {
         repo
     }
 
+    /// #1897: `clean.sh` is found by its place, and `[sweep] clean` wins over it.
+    #[tokio::test]
+    async fn a_repos_clean_script_is_found_by_its_place() {
+        let root = tmp("t1897clean");
+        let repo = repo_with_clean(&root);
+        let script = repo.join(REPO_CLEAN_SH);
+        crate::write_script(&script, "#!/bin/sh\n");
+        let commit = || {
+            sh(&repo, &["add", "-A"]);
+            sh(&repo, &["commit", "-q", "-m", "x"]);
+            sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        };
+        commit();
+        let argv = repo_clean(&repo).await.unwrap().unwrap();
+        assert_eq!(argv, ["./clean.sh", "x"], "the key wins");
+        std::fs::remove_file(repo.join(".agent-fleet/fleet.toml")).unwrap();
+        commit();
+        let argv = repo_clean(&repo).await.unwrap().unwrap();
+        assert_eq!(argv, [REPO_CLEAN_SH]);
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        let e = repo_clean(&repo).await.unwrap_err();
+        assert!(e.contains("differs from origin/HEAD"), "{e}");
+    }
+
     #[tokio::test]
     async fn a_repos_clean_is_committed_and_an_uncommitted_edit_is_never_run() {
         let root = tmp("t430toml");
@@ -6013,6 +6166,7 @@ mod tests {
                     tip: "t1",
                     prs: &[],
                     ahead: 0,
+                    in_pr: false,
                     holders: &[],
                     shell_panes: &panes,
                     unseen: 0,
@@ -6084,6 +6238,7 @@ mod tests {
                     tip,
                     prs,
                     ahead,
+                    in_pr: false,
                     holders,
                     shell_panes: &panes,
                     unseen,
@@ -6588,6 +6743,7 @@ mod tests {
             tip: "t1",
             prs: &[],
             ahead,
+            in_pr: false,
             holders: &[],
             shell_panes: &none,
             unseen: 0,

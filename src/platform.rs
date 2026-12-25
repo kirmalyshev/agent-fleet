@@ -151,6 +151,10 @@ pub(crate) use os::program_files;
 /// in never counts: a leftover reparented into the host's own service must stay provable.
 pub(crate) use os::services;
 
+/// The service files a person may have written for the hub or the host (`role`), as the guide
+/// has them, and the command that starts the one of each. `config` is `$XDG_CONFIG_HOME`.
+pub(crate) use os::service_files;
+
 pub(crate) use os::memory;
 
 /// Every mount point on this machine but `/`, from the table the kernel keeps, without asking a

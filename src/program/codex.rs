@@ -59,6 +59,7 @@ pub(super) const CODEX: Program = Program {
         one_shot: OneShot::Word("exec"),
         package: Some("@openai/codex"),
     },
+    sign_in: None,
 };
 
 pub(super) const LINES: Lines = Lines {

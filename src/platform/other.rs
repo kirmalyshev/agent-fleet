@@ -65,6 +65,10 @@ pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub fn service_files(_: &Path, _: Option<PathBuf>, _: &str) -> Vec<(PathBuf, String)> {
+    Vec::new()
+}
+
 pub fn services(_: &[u32]) -> Services {
     HashMap::new()
 }

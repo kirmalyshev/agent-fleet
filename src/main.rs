@@ -2,6 +2,7 @@ mod adopt;
 mod agent_id;
 mod asklog;
 mod bench;
+mod born;
 mod brief;
 mod broadcast;
 mod cache;
@@ -55,6 +56,7 @@ mod recommend;
 mod red_main;
 mod rejects;
 mod replay;
+mod repo_scripts;
 mod restart;
 mod retire;
 mod retire_state;
@@ -291,6 +293,10 @@ async fn main() -> Result<()> {
             HookCmd::Unread { .. } => {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                if let Some(paths) = &paths {
+                    let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+                    born::hook(paths, hub, token, &host_name(&cli), &input).await;
+                }
                 if let Some(paths) = &paths
                     && let Some(out) = signal::unread_hook(
                         paths,
@@ -313,6 +319,10 @@ async fn main() -> Result<()> {
             HookCmd::Mail { .. } => {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                if let Some(paths) = &paths {
+                    let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+                    born::hook(paths, hub, token, &host_name(&cli), &input).await;
+                }
                 if let Some(paths) = &paths
                     && let Some(out) = host::mail_hook(paths, |k| std::env::var(k).ok()).await
                 {
@@ -331,7 +341,7 @@ async fn main() -> Result<()> {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
-        cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
+        cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. } | RepoCmd::Sample { .. },
     } = &cli.cmd
     {
         return machine_config(&cli).await;
@@ -355,6 +365,11 @@ async fn main() -> Result<()> {
         let on = fleets.iter().position(|c| c.cli.instance == cli.instance);
         return tui::run(&fleets, on.unwrap_or(0)).await;
     }
+    // Before the context: `--check` only looks, and makes no data dir.
+    if let Cmd::Setup { .. } = cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        return cli::onboard::check(&Ctx { cli, paths }).await;
+    }
     let ctx = Ctx {
         paths: Paths::from_env(&cli.instance)?,
         cli,
@@ -363,9 +378,10 @@ async fn main() -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {
-            cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
+            cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. } | RepoCmd::Sample { .. },
         } => unreachable!(),
         Cmd::Repo {
             cmd: RepoCmd::Rm { .. },

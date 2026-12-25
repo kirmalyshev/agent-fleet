@@ -192,11 +192,11 @@ test('the card gives the total, the split by repository, kind and machine, and t
     await tab.getByRole('radio', {name: 'Machine'}).click();
     await tab.getByRole('button', {name: /^mini/}).waitFor();
     await tab.getByRole('group', {name: /^Freed a day/}).waitFor();
-    await tab.getByText('per cleanup', {exact: true}).waitFor();
+    await tab.getByText(`${size(DISK.per_cleanup)} per cleanup`).waitFor();
     await tab.getByRole('table', {name: 'Disk space cleared by day (UTC)'}).waitFor();
   }));
 
-test('a row, a square and a day show their details on hover, and dim the other groups', () =>
+test('a row and a day show their details on hover, and dim the other groups', () =>
   open('#tab=hosts&token=good', {}, async tab => {
     const tip = tab.getByRole('status').filter({hasText: 'Cleanups'});
     const payments = tab.getByRole('button', {name: /^payments/});
@@ -204,7 +204,7 @@ test('a row, a square and a day show their details on hover, and dim the other g
     await tip.filter({hasText: 'Best day'}).waitFor();
     assert.equal(await tab.getByRole('button', {name: /^storefront/}).evaluate(n => n.style.opacity), '0.22');
     assert.equal(await payments.evaluate(n => n.style.opacity), '1');
-    await tab.locator('[data-square="docs-site"]').first().hover();
+    await tab.getByRole('button', {name: /^docs-site/}).hover();
     await tip.filter({hasText: 'docs-site'}).waitFor();
     await tab.getByRole('group', {name: /^Freed a day/}).getByRole('button').first().hover();
     await tip.filter({hasText: '9.0 GB'}).waitFor();
