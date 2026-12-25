@@ -94,6 +94,12 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             "a hung macOS {name} step is bounded instead of holding a scarce runner"
         );
     }
+    // #2003: the Mac compiles for Clippy only for a version; `clippy-mac` covers every merge.
+    assert!(
+        step(macos, "Clippy")
+            .lines()
+            .any(|line| line.trim() == "if: startsWith(github.ref, 'refs/tags/v')")
+    );
 }
 
 #[test]
@@ -150,9 +156,14 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         "without it the jobs take the repository's default rights"
     );
     let release = job(&text, "release");
+    let prune = job(&text, "prune-caches");
+    assert!(prune.contains("    permissions:\n      actions: write\n    steps:\n"));
     assert_eq!(
         text.matches(": write").count(),
-        publish.matches(": write").count() + release.matches(": write").count(),
+        [publish, release, prune]
+            .map(|j| j.matches(": write").count())
+            .iter()
+            .sum::<usize>(),
         "another job may write"
     );
     let code = |job: &str| -> String {
@@ -180,7 +191,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         assert!(binaries[1].contains(line), "{line}");
     }
     for own in ["checkout", "cargo ", "rustup"] {
-        for writer in [publish, release] {
+        for writer in [publish, release, prune] {
             assert!(
                 !code(writer).contains(own),
                 "a job that can write must run no code of the crate: {own}"
@@ -366,7 +377,7 @@ fn only_a_push_to_main_saves_the_rust_cache() {
     let main = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
     let other = "github.event_name != 'push' || github.ref != 'refs/heads/main'";
     let all: Vec<&str> = action.split("\n  - ").skip(1).collect();
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 5);
     // The toolchain downloads beside the restore, and is waited for even when that failed.
     assert!(
         all[0].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
@@ -374,10 +385,10 @@ fn only_a_push_to_main_saves_the_rust_cache() {
         all[0]
     );
     assert!(
-        all[3].starts_with("if: always()\n")
-            && all[3].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        all[4].starts_with("if: always()\n")
+            && all[4].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
         "{}",
-        all[3]
+        all[4]
     );
     let steps = &all[1..3];
     for (step, (condition, uses)) in steps.iter().zip([
@@ -393,6 +404,55 @@ fn only_a_push_to_main_saves_the_rust_cache() {
         );
     }
     assert!(!workflow().contains("Swatinem"));
+    // Main never restores over another Cargo.*: all of it would be saved beside what is built
+    // anew. A pull request saves nothing, so it may.
+    let fallbacks = |step: &str| {
+        let (_, keys) = step.split_once("restore-keys: |\n").expect("restore-keys");
+        keys.lines()
+            .take_while(|l| l.starts_with("        rust2-"))
+            .map(|l| l.contains("hashFiles('Cargo.toml', 'Cargo.lock')"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fallbacks(steps[0]), [true]);
+    assert_eq!(fallbacks(steps[1]), [true, false]);
+}
+
+/// #1563: a cache that grew past its limit says so, and main drops it so as not to save it again.
+#[test]
+fn a_rust_cache_over_its_limit_is_named_and_main_does_not_save_it_again() {
+    let action = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
+    )
+    .unwrap();
+    let step = action.split("\n  - ").nth(4).unwrap();
+    assert!(step.contains("LIMIT_MB: \""), "{step}");
+    let (_, run) = step.split_once("run: |\n").expect("run");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("      "))
+        .map(|l| format!("{}\n", l.trim_start()))
+        .collect();
+    let restored = |limit: &str, main: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("target/built"), vec![1u8; 3 << 20]).unwrap();
+        let out = Command::new("bash")
+            .args(["-eo", "pipefail", "-c", &script])
+            .current_dir(dir.path())
+            .env("LIMIT_MB", limit)
+            .env("MAIN", main)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        (
+            said.contains("::warning "),
+            dir.path().join("target").exists(),
+        )
+    };
+    assert_eq!(restored("100", "true"), (false, true));
+    assert_eq!(restored("1", "true"), (true, false));
+    assert_eq!(restored("1", "false"), (true, true), "a PR saves nothing");
 }
 
 /// #1563: `web` is a sum as `build` is, of the shards and the job that tests against the hub.
@@ -701,4 +761,55 @@ fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
         text.matches("secrets.HOMEBREW_TAP_DEPLOY_KEY }}").count(),
         1
     );
+}
+
+/// #1563: only the newest 2 Rust caches of each job stay, so that the 10 GB do not fill and drop
+/// the Mac's. Deleting never fails main, and nothing waits for it.
+#[test]
+fn superseded_rust_caches_are_deleted_and_main_never_waits_or_fails_for_it() {
+    let text = workflow();
+    let prune = job(&text, "prune-caches");
+    assert!(prune.contains("    continue-on-error: true\n"));
+    assert!(prune.contains("github.ref == 'refs/heads/main'"));
+    assert!(!prune.contains("uses:"), "it runs nothing but its own step");
+    for name in ["publish", "release", "web"] {
+        assert!(!job(&text, name).contains("prune"), "{name} waits for it");
+    }
+    let (_, run) = prune.split_once("      run: |\n").expect("run");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.starts_with("        "))
+        .map(|l| format!("{}\n", &l[8..]))
+        .collect();
+    let ran = |gh: &str| {
+        let out = Command::new("bash")
+            .args([
+                "-eo",
+                "pipefail",
+                "-c",
+                &format!("gh() {{ {gh}\n}}\n{script}"),
+            ])
+            .env("GITHUB_REPOSITORY", "o/r")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Newest first: of the old prefix and the new, of two jobs whose names begin alike.
+    let list = "1 rust2-clippy-Linux-X64-a1-b2-c3\n\
+                2 rust2-clippy-mac-Linux-X64-a1-b2-c3\n\
+                3 rust2-clippy-Linux-X64-a1-b2-c4\n\
+                4 rust-clippy-Linux-X64-a1-b2-c5\n\
+                5 node-modules-Linux-X64-a1\n\
+                6 node-modules-Linux-X64-a2\n\
+                7 node-modules-Linux-X64-a3\n\
+                8 rust2-clippy-mac-Linux-X64-a1-b9-c4\n\
+                9 rust-clippy-mac-Linux-X64-a1-b2-c5";
+    let gh = format!(
+        "case \"$*\" in *DELETE*) echo \"gone ${{4##*/}}\";; *) printf '%s\\n' '{list}';; esac"
+    );
+    assert_eq!(ran(&gh), "gone 4\ngone 9\n");
+    assert!(ran("return 1").contains("::warning::"), "no list");
+    let refused = format!("case \"$*\" in *DELETE*) return 1;; *) printf '%s\\n' '{list}';; esac");
+    assert_eq!(ran(&refused).matches("::warning::").count(), 2);
 }

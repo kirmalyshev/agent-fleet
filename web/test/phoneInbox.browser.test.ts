@@ -2,13 +2,14 @@
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type Locator, type Page} from 'playwright';
+import {type Browser, type Locator, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
 import {LEAD, arrived, fakeHub} from './fakeHub.ts';
+import {engine, isWebKit} from './engine.ts';
 
 let browser: Browser;
 before(async () => {
-  browser = await chromium.launch();
+  browser = await engine.launch();
 });
 after(() => browser.close());
 
@@ -26,7 +27,11 @@ async function open(run: (page: Page, hub: Hub) => Promise<void>, {hash = '#inbo
   const hub = await fakeHub(holdMs, FLEET);
   const context = await browser.newContext({viewport: {width: 390, height}, hasTouch: true, isMobile: true});
   const problems: string[] = [];
-  context.on('weberror', error => problems.push(error.error().message));
+  context.on('weberror', error => {
+    // How WebKit reports a request that a reload cut off.
+    if (isWebKit && /due to access control checks\.$/.test(error.error().message)) return;
+    problems.push(error.error().message);
+  });
   context.on('console', said => {
     if (/Content Security Policy/.test(said.text())) problems.push(said.text());
   });

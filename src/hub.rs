@@ -974,7 +974,8 @@ impl Hub {
                     let press = mail.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF));
                     (!is_dead && !has_ended && !was_started).then(|| press.unwrap_or(id))
                 });
-                json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits })
+                let has = (self.state.hosts.values()).any(|h| h.with_cleanup.contains(repo));
+                json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits, "has": has })
             })
             .collect()
     }
@@ -5863,6 +5864,7 @@ console.log("ok");
         h.state.hosts.insert(
             "h".into(),
             crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
                 agents: 1,
@@ -7570,6 +7572,7 @@ console.log("ok");
         let t0 = chrono::Utc::now();
         let row = |h: &Hub| h.given(chrono::Utc::now())["repos"][0].clone();
         assert_eq!(row(&h)["hosts"], json!(["h"]));
+        assert_eq!(row(&h)["has"], false);
         assert_eq!(
             (&row(&h)["agent"], &row(&h)["waits"]),
             (&Value::Null, &Value::Null)
@@ -7594,6 +7597,24 @@ console.log("ok");
         presence(&mut h, &worker, Some(AgentState::Working));
         assert_eq!(row(&h)["agent"], json!(worker));
         assert_eq!(row(&h)["waits"], Value::Null);
+
+        // A host that looked says so; a later report that did not look keeps the answer.
+        for (found, has) in [
+            (Some(vec!["o/shop"]), true),
+            (None, true),
+            (Some(vec![]), false),
+        ] {
+            let report = serde_json::from_value(json!({ "host": "h", "disk_free": 1,
+                "disk_total": 1, "agents": 1, "repos": ["o/shop"], "with_cleanup": found }))
+            .unwrap();
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let report = Envelope::new(actor, "p", Known::HostHealth(report));
+            h.submit(&serde_json::to_value(report).unwrap()).unwrap();
+            assert_eq!(row(&h)["has"], has, "{found:?}");
+        }
 
         presence(&mut h, &worker, None);
         let gone = chrono::Utc::now() + chrono::Duration::hours(1);

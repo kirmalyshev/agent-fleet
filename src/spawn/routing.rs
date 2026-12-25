@@ -771,6 +771,7 @@ profile = "devin"
     #[test]
     fn machine_pressure_refuses_or_reroutes_a_spawn_host() {
         let host = |load5, cores, disk_free| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free,
             disk_total: 100_000_000_000,
             agents: 0,

@@ -1,6 +1,7 @@
 mod adopt;
 mod agent_id;
 mod asklog;
+mod batch;
 mod behind;
 mod bench;
 mod born;

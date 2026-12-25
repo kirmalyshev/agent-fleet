@@ -467,6 +467,7 @@ mod tests {
             scanned_at: None,
             heavy_running: None,
             homebrew: None,
+            with_cleanup: None,
             programs: None,
         }))
     }

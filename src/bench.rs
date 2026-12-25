@@ -39,6 +39,7 @@ fn health(n: usize) -> Envelope<Known> {
             scanned_at: None,
             heavy_running: None,
             homebrew: None,
+            with_cleanup: None,
             programs: None,
         })),
     )
