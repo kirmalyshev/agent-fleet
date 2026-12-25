@@ -535,10 +535,11 @@ fn publish_step(ours: &str, main: &str, create: i32) -> (i32, String) {
 }
 
 #[test]
-fn publish_skips_a_commit_its_token_may_not_tag_and_fails_on_any_other_refusal() {
+fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() {
     assert_eq!(publish_step("a", "a", 0), (0, "create\n".into()));
-    // main has other workflow files: nothing is asked of GitHub.
-    assert_eq!(publish_step("a", "b", 0), (0, String::new()));
+    // main has other workflow files: GitHub may still take the commit, and may refuse it.
+    assert_eq!(publish_step("a", "b", 0), (0, "create\n".into()));
+    assert_eq!(publish_step("a", "b", 1), (0, "create\n".into()));
     // Refused though the files match: a real failure.
     assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
 }

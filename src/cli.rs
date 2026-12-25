@@ -596,7 +596,8 @@ pub(crate) enum Cmd {
         /// With --worktree: carry out a give-up of a tree with no owner, on the host's record
         /// that you were asked about it, that you are the root coordinator, or that the operator
         /// gave it up. It must be clean and pushed. An idle shell's pane in it is closed; an idle
-        /// shell outside every pane is left running.
+        /// shell outside every pane is left running. Who runs it is the agent of this pane: --as
+        /// is not read, so over ssh only what the operator gave up goes.
         #[arg(long, requires = "worktree", conflicts_with = "decide")]
         give_up: bool,
         /// What to do with real uncommitted changes: delete, keep, or stash.
