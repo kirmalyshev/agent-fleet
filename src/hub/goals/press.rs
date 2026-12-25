@@ -2,6 +2,9 @@
 //! fold's to say: a press folds its events on a copy of the state first, and writes them only if
 //! each changes its goal. So no rule of `state/goals.rs` is written a second time here.
 //!
+//! The goal's lead hears each press in the same transaction, the coordinator where no lead can.
+//! That tell's `ref` names the press, so a retry after a restart is known.
+//!
 //! "Not a goal" on a proposed goal is held in memory for as long as an answer is, with an Undo.
 //! A restart in that time drops the press, and the goal is still proposed.
 
@@ -16,12 +19,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::{
-    HOLD, Hub, Reject, Scope, Shared, board_operator, board_reject, check_press, checked,
-    operator_only,
+    HOLD, Hub, PRESS_REF, Reject, Scope, Shared, board_operator, board_reject, check_press,
+    checked, operator_only,
 };
 use crate::event::{
     Envelope, GoalAccepted, GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed,
-    GoalOutcome, GoalReturned, Known,
+    GoalOutcome, GoalReturned, Known, MsgSent,
 };
 use crate::state::{Goal, GoalPhase};
 
@@ -142,6 +145,21 @@ fn stale(g: &Goal) -> Refused {
     }
 }
 
+/// `what`, with the person's own words where they gave some.
+fn with(what: &str, words: Option<&str>) -> String {
+    match words.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) => format!("{what}: {w}"),
+        None => what.into(),
+    }
+}
+
+fn closed(outcome: GoalOutcome) -> &'static str {
+    match outcome {
+        GoalOutcome::Reached => "closed it as reached",
+        GoalOutcome::Dropped => "dropped it",
+    }
+}
+
 /// An event of the person about a goal of `project`; `re` is the proposal it answers.
 fn event(project: &str, now: DateTime<Utc>, body: Known, re: Option<&str>) -> Envelope<Known> {
     let mut e = Envelope::new(board_operator(), project, body);
@@ -171,7 +189,18 @@ impl Hub {
             answer["now"] = json!(now);
             return Ok(answer);
         }
-        let answer = self.press_once(&p, now)?;
+        let answer = match self.press_once(&p, now) {
+            Ok(answer) => answer,
+            // Refused, but written before a restart: its tell is in the log. The log is only
+            // searched then, so a press that is taken pays nothing for it.
+            Err(refused) => {
+                let reference = format!("{PRESS_REF}{}", p.press);
+                return match self.store.mentions(&reference) {
+                    Ok(true) => Ok(json!({ "now": now, "duplicate": true })),
+                    _ => Err(refused),
+                };
+            }
+        };
         let taken = &mut self.goal_presses.taken;
         taken.push_back((p.press, answer.clone()));
         if taken.len() > PRESSES_KEPT {
@@ -183,14 +212,20 @@ impl Hub {
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         let goal = p.action.goal();
         if let Action::TakeBack { held, .. } = &p.action {
-            let holds = self.goal_presses.held.get(goal);
-            if holds.is_none_or(|h| h.held != *held) {
-                return Err(conflict(
-                    "there is nothing to take back: it was written already",
-                ));
+            match self.goal_presses.held.get(goal) {
+                Some(h) if h.held == *held => {
+                    self.goal_presses.held.remove(goal);
+                    self.holds_changed();
+                }
+                // Taken back already, or lost with a restart: nothing will be written.
+                None if (self.state.goals.get(goal))
+                    .is_some_and(|g| *g.phase() == GoalPhase::Proposed) => {}
+                _ => {
+                    return Err(conflict(
+                        "there is nothing to take back: it was written already",
+                    ));
+                }
             }
-            self.goal_presses.held.remove(goal);
-            self.holds_changed();
             return Ok(json!({ "now": now }));
         }
         if self.goal_presses.held.contains_key(goal) {
@@ -204,14 +239,18 @@ impl Hub {
         let (project, version) = (g.project.clone(), g.words.version);
         let at = |body, re| event(&project, now, body, re);
         let id = goal.to_string();
-        let (events, no) = match &p.action {
+        let (events, said, no) = match &p.action {
             Action::Accept { version: on, .. } => {
                 if *on != version {
                     return Err(stale(g));
                 }
                 let d = GoalAccepted { goal: id, version };
                 let events = vec![at(Known::GoalAccepted(d), None)];
-                (events, "there is nothing of this goal to accept")
+                (
+                    events,
+                    "accepted it".into(),
+                    "there is nothing of this goal to accept",
+                )
             }
             Action::Reword {
                 on,
@@ -244,12 +283,28 @@ impl Hub {
                     let d = GoalAccepted { goal: id, version };
                     events.push(at(Known::GoalAccepted(d), None));
                 }
-                (events, "these words cannot be changed so")
+                let mut said = Vec::new();
+                if !same {
+                    said.push(format!("changed its words to: {text}"));
+                    match known.as_deref().map(str::trim) {
+                        Some("") => said.push("took away how we will know it".into()),
+                        Some(k) if k != current => said.push(format!("how we will know it: {k}")),
+                        _ => {}
+                    }
+                }
+                if *accept {
+                    said.push("accepted it".into());
+                }
+                (events, said.join("; "), "these words cannot be changed so")
             }
             Action::ChangeYes { proposal, .. } => {
                 let d = GoalChangeAccepted { goal: id };
                 let events = vec![at(Known::GoalChangeAccepted(d), Some(proposal))];
-                (events, "that change no longer waits")
+                (
+                    events,
+                    "accepted the change".into(),
+                    "that change no longer waits",
+                )
             }
             Action::ChangeNo {
                 proposal, words, ..
@@ -259,7 +314,8 @@ impl Hub {
                     words: words.clone(),
                 };
                 let events = vec![at(Known::GoalChangeRefused(d), Some(proposal))];
-                (events, "that change no longer waits")
+                let said = with("kept the words and refused the change", words.as_deref());
+                (events, said, "that change no longer waits")
             }
             Action::NotYet {
                 proposal, words, ..
@@ -269,7 +325,8 @@ impl Hub {
                     words: Some(words.clone()),
                 };
                 let events = vec![at(Known::GoalReturned(d), Some(proposal))];
-                (events, "the goal no longer asks to be closed")
+                let said = with("it is not reached yet", Some(words));
+                (events, said, "the goal no longer asks to be closed")
             }
             Action::Close {
                 outcome,
@@ -290,12 +347,21 @@ impl Hub {
                     }
                     return Ok(self.hold_close(goal, &p.press, version, now));
                 }
-                (events, "the goal cannot be closed so")
+                (
+                    events,
+                    closed(*outcome).into(),
+                    "the goal cannot be closed so",
+                )
             }
             Action::TakeBack { .. } => unreachable!("answered above"),
         };
-        self.write_goal(goal, events, no)?;
-        Ok(json!({ "now": now }))
+        let (tell, coordinator) = self.goal_tell(goal, &p.press, &said, now)?;
+        self.write_goal(goal, events, tell, no)?;
+        let mut answer = json!({ "now": now });
+        if coordinator {
+            answer["said"] = json!("coordinator");
+        }
+        Ok(answer)
     }
 
     /// Writes `events` if the fold takes every one of them, all or none; else `no`.
@@ -303,9 +369,10 @@ impl Hub {
         &mut self,
         goal: &str,
         events: Vec<Envelope<Known>>,
+        tell: Envelope<Known>,
         no: &str,
     ) -> Result<(), Refused> {
-        let events = events
+        let mut events = events
             .into_iter()
             .map(checked)
             .collect::<Result<Vec<_>, _>>()?;
@@ -320,8 +387,40 @@ impl Hub {
         if events.is_empty() {
             return Err(conflict(no));
         }
+        // Only now: with nothing to write, no tell goes alone.
+        events.push(checked(tell)?);
         self.append_all(events)?;
         Ok(())
+    }
+
+    /// The tell of a press, and whether it goes to the coordinator: the goal's lead, or who
+    /// proposed it, unless that one is gone or there is none.
+    fn goal_tell(
+        &self,
+        goal: &str,
+        press: &str,
+        said: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Envelope<Known>, bool), Refused> {
+        let Some(g) = self.state.goals.get(goal) else {
+            return Err(Reject::BadRequest(format!("no goal {goal}")).into());
+        };
+        let who = if *g.phase() == GoalPhase::Proposed {
+            Some(g.words.by.as_str()).filter(|by| by.starts_with("agent:"))
+        } else {
+            g.answers().lead()
+        };
+        let who = who.filter(|a| self.state.agent_gone(a, now).is_none());
+        let coordinator = who.is_none() || self.state.coordinator() == who;
+        let body = Known::MsgSent(MsgSent {
+            to: who.unwrap_or(crate::event::COORDINATOR).into(),
+            kind: "FYI".into(),
+            reference: format!("{PRESS_REF}{press}"),
+            text: format!("the operator, on {goal} \"{}\": {said}", g.words.text),
+            closes: Vec::new(),
+            group: None,
+        });
+        Ok((event(&g.project, now, body, None), coordinator))
     }
 
     fn hold_close(&mut self, goal: &str, press: &str, version: u32, now: DateTime<Utc>) -> Value {
@@ -363,7 +462,10 @@ impl Hub {
                     why: None,
                 };
                 let e = event(&project, now, Known::GoalClosed(d), None);
-                if let Err(e) = self.write_goal(&goal, vec![e], "not taken") {
+                let written = self
+                    .goal_tell(&goal, &held.press, "\"Not a goal\": dropped it", now)
+                    .and_then(|(tell, _)| self.write_goal(&goal, vec![e], tell, "not taken"));
+                if let Err(e) = written {
                     eprintln!(
                         "agent-fleet hub: \"Not a goal\" of {goal} (press {}) was not written: {:?}",
                         held.press, e.why

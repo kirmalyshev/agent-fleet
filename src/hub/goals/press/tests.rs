@@ -2,6 +2,7 @@ use chrono::Duration;
 
 use super::*;
 use crate::event::{GoalChangeProposed, GoalCloseProposed, GoalConfirmed, GoalCreated, GoalGiven};
+use crate::hub::PRESS_REF;
 use crate::hub::goals::board;
 use crate::hub::goals::tests::{LEAD, Log, ROOT};
 use crate::store::Store;
@@ -41,16 +42,16 @@ fn the_person_says(h: &mut Hub, body: Known) {
 
 /// Only the root coordinator proposes one.
 fn proposed_goal(h: &mut Hub) {
-    says(h, ROOT, proposed());
+    says(h, ROOT, created(true));
 }
 
-fn proposed() -> Known {
+fn created(proposed: bool) -> Known {
     Known::GoalCreated(GoalCreated {
         goal: "goal:a".into(),
         project: "project:p".into(),
         text: "A".into(),
         known: None,
-        proposed: true,
+        proposed,
     })
 }
 
@@ -205,4 +206,97 @@ fn a_change_and_a_request_to_close_are_answered() {
         !matches!(phase, GoalPhase::Proposed | GoalPhase::Open),
         "{phase:?}"
     );
+}
+
+/// What was told of goals: (to, text).
+fn told(h: &Hub) -> Vec<(String, String)> {
+    (h.state.mail.values())
+        .filter(|m| m.msg.reference.starts_with(PRESS_REF))
+        .map(|m| (m.msg.to.clone(), m.msg.text.clone()))
+        .collect()
+}
+
+#[test]
+fn the_lead_hears_a_press_and_the_coordinator_where_there_is_none() {
+    let mut h = hub();
+    lead_says(&mut h, created(false));
+    let reword = json!({"do": "reword", "goal": "goal:a", "on": 1, "text": "B"});
+    let answer = press(&mut h, "p1", now(), reword).unwrap();
+    assert!(answer.get("said").is_none());
+    let text = "the operator, on goal:a \"A\": changed its words to: B";
+    assert_eq!(told(&h), [(LEAD.to_string(), text.to_string())]);
+    // Down for hours: the coordinator hears it, and the page is told so.
+    let down = crate::event::AgentDown {
+        agent: LEAD.into(),
+        reason: None,
+        session: None,
+    };
+    says(&mut h, "host:h", Known::AgentDown(down));
+    let close = json!({"do": "close", "goal": "goal:a", "outcome": "reached"});
+    let answer = press(&mut h, "p2", now() + Duration::days(30), close).unwrap();
+    assert_eq!(answer["said"], "coordinator");
+    assert!(told(&h).iter().any(|(to, _)| to == "coordinator"));
+}
+
+#[test]
+fn a_dropped_proposal_goes_to_who_proposed_it() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    press(&mut h, "p1", now(), not_a_goal()).unwrap();
+    assert!(told(&h).is_empty());
+    h.close_held_goals(now() + HOLD);
+    assert_eq!(told(&h)[0].0, ROOT);
+}
+
+#[test]
+fn a_press_written_before_a_restart_is_a_duplicate_after_it() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    press(&mut h, "p1", now(), accept(1)).unwrap();
+    h.goal_presses = Presses::default();
+    assert_eq!(
+        press(&mut h, "p1", now(), accept(1)).unwrap()["duplicate"],
+        true
+    );
+    why(press(&mut h, "p2", now(), accept(1)));
+    assert_eq!(told(&h).len(), 1);
+}
+
+#[test]
+fn a_reword_can_empty_known_or_accept_unchanged_words() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let reword = |on: u32, known: &str| json!({"do": "reword", "goal": "goal:a", "on": on, "text": "A", "known": known});
+    press(&mut h, "p1", now(), reword(1, "seen")).unwrap();
+    press(&mut h, "p2", now(), reword(2, "")).unwrap();
+    assert_eq!(h.state.goals["goal:a"].words.known, None);
+    let mut same = reword(3, "");
+    same["accept"] = json!(true);
+    press(&mut h, "p3", now(), same).unwrap();
+    let g = &h.state.goals["goal:a"];
+    assert_eq!((g.words.version, g.phase()), (3, &GoalPhase::Open));
+}
+
+#[test]
+fn refused_presses_write_nothing() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let long = json!({"do": "reword", "goal": "goal:a", "on": 1, "text": "x".repeat(501)});
+    let refused = press(&mut h, "p1", now(), long).unwrap_err();
+    assert!(
+        matches!(refused.why, Reject::BadRequest(_)),
+        "{:?}",
+        refused.why
+    );
+    let held = press(&mut h, "p2", now(), not_a_goal()).unwrap();
+    let back = json!({"do": "take-back", "goal": "goal:a", "held": held["held"]});
+    press(&mut h, "p3", now(), back.clone()).unwrap();
+    // A second board takes the same back: nothing will be written, which is what it wants.
+    press(&mut h, "p4", now(), back).unwrap();
+    assert!(told(&h).is_empty());
+    let close = json!({"do": "close", "goal": "goal:a", "outcome": "dropped"});
+    press(&mut h, "p5", now(), close.clone()).unwrap();
+    why(press(&mut h, "p6", now(), close));
+    why(press(&mut h, "p7", now(), accept(1)));
+    assert_eq!(told(&h).len(), 1);
 }
