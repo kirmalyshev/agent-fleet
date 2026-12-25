@@ -221,11 +221,6 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
-    - uses: actions/setup-node@v4
-      timeout-minutes: 5
-      with:
-        node-version: 22
     # The installed packages as they are, for one lock file: restored, there is nothing to install.
     - id: modules
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -274,11 +269,6 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
-    - uses: actions/setup-node@v4
-      timeout-minutes: 5
-      with:
-        node-version: 22
     - id: modules
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       timeout-minutes: 3
@@ -333,11 +323,6 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
-    - uses: actions/setup-node@v4
-      timeout-minutes: 5
-      with:
-        node-version: 22
     # The installed packages as they are, for one lock file: restored, there is nothing to install.
     - id: modules
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
