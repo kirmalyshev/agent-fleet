@@ -4,8 +4,6 @@ import {useEffect, useRef} from 'react';
 import type {CSSProperties} from 'react';
 
 export const PANEL: CSSProperties = {
-  borderRadius: 12,
-  border: '1px solid var(--color-border)',
   background: 'var(--color-background-popover)',
   boxShadow: '0 24px 64px -16px var(--color-shadow), 0 8px 24px -12px var(--color-shadow)',
   overflow: 'hidden',
