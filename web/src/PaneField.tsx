@@ -29,7 +29,7 @@ export function PaneField({ref, send}: Props) {
       autoComplete="off"
       spellCheck={false}
       enterKeyHint="send"
-      style={{...FIELD, minHeight: 44, paddingInline: 8, border: '1px solid var(--color-border)', borderRadius: 6}}
+      style={{...FIELD, minHeight: 44, paddingInline: 8, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-element)'}}
       onFocus={event => void (event.currentTarget.value ||= FIELD_MARK)}
       onBlur={event => {
         if (event.currentTarget.value === FIELD_MARK) event.currentTarget.value = '';

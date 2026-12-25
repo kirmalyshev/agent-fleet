@@ -173,6 +173,43 @@ fn named_in(
     Ok(())
 }
 
+/// The scratchpads the session running as process `pid` records (#2033): its
+/// `sessions/<pid>.json` under one of `configs` names it, and its transcript records each
+/// `scratchpadDirectory`. Empty when any of that cannot be read: nothing is proven.
+pub fn scratchpads_of(configs: &[PathBuf], pid: u32) -> Vec<PathBuf> {
+    const KEY: &str = "\"scratchpadDirectory\":\"";
+    let mut out = std::collections::BTreeSet::new();
+    for config in configs {
+        let session = std::fs::read(config.join(format!("sessions/{pid}.json")));
+        let Some(sid) = session
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| Some(v.get("sessionId")?.as_str()?.to_string()))
+        else {
+            continue;
+        };
+        let Ok(projects) = std::fs::read_dir(config.join("projects")) else {
+            continue;
+        };
+        for project in projects.flatten() {
+            let Ok(file) = std::fs::File::open(project.path().join(format!("{sid}.jsonl"))) else {
+                continue;
+            };
+            let mut lines = std::io::BufReader::new(file);
+            let mut line = Vec::new();
+            // A line at a time: a transcript can be hundreds of MB (#2030).
+            while std::io::BufRead::read_until(&mut lines, b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                for rest in text.split(KEY).skip(1) {
+                    out.extend(rest.split('"').next().map(PathBuf::from));
+                }
+                line.clear();
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// The encodings a directory entry named `name` could have produced: the per-char one claude
 /// documents, and for a non-ASCII name also the per-UTF-8-byte one — an accented byte-pair
 /// gives `--`, so both spellings must be tried before a decoding is called absent.
@@ -244,7 +281,7 @@ pub fn before_remove(f: impl Fn(&Path) + Send + Sync + 'static) {
 /// The folder `dir` — an exact `<root>/<enc>` — removed, returning the bytes it held; `None`
 /// when it is absent or a path the name encodes still exists (a main checkout, a dash-named
 /// sibling, a live agent's tree).
-pub fn remove_dead(dir: &Path) -> Option<u64> {
+pub fn remove_dead(dir: &Path) -> Option<crate::tmpdir::Sizes> {
     let name = dir.file_name()?.to_string_lossy().into_owned();
     if !dir.is_dir() || exists(&name) {
         return None;
@@ -252,8 +289,9 @@ pub fn remove_dead(dir: &Path) -> Option<u64> {
     if let Some(f) = BEFORE_REMOVE.get() {
         f(dir);
     }
-    let bytes = crate::tmpdir::sizes(dir).freed;
-    std::fs::remove_dir_all(dir).ok().map(|_| bytes)
+    let sizes = crate::tmpdir::sizes(dir);
+    // lint-allow(proof): the same removal under the same proof as before; only its answer changed.
+    std::fs::remove_dir_all(dir).ok().map(|_| sizes)
 }
 
 /// The leftovers a retire of `wt` takes under `[retire] transcripts = "delete"`: the exact
@@ -418,6 +456,8 @@ pub fn project_dirs_here<'a>(
 pub struct Swept {
     pub count: usize,
     pub bytes: u64,
+    /// Of `bytes`, what `Sizes::measured` vouches for.
+    pub measured: u64,
 }
 
 /// The leftover pass of the disk sweep: each `dirs` entry is a claude `projects` dir to scan.
@@ -459,7 +499,8 @@ pub fn sweep(
             }
             if let Some(b) = remove_dead(&path) {
                 out.count += 1;
-                out.bytes += b;
+                out.bytes += b.disk;
+                out.measured += b.measured();
             }
         }
     }
@@ -469,6 +510,29 @@ pub fn sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2033: a session's scratchpads are read from its own record, and no other's.
+    #[test]
+    fn a_sessions_scratchpads_are_those_its_transcript_records() {
+        let d = tempfile::tempdir().unwrap();
+        let c = d.path();
+        std::fs::create_dir_all(c.join("sessions")).unwrap();
+        std::fs::create_dir_all(c.join("projects/p")).unwrap();
+        std::fs::write(c.join("sessions/7.json"), r#"{"pid":7,"sessionId":"a"}"#).unwrap();
+        let record = r#"{"scratchpadDirectory":"/t/a/scratchpad"}"#;
+        let quoted = r#"{"out":"{\"scratchpadDirectory\":\"/t/b/scratchpad\"}"}"#;
+        std::fs::write(
+            c.join("projects/p/a.jsonl"),
+            format!("{record}\n{quoted}\n"),
+        )
+        .unwrap();
+        let configs = [c.to_path_buf()];
+        assert_eq!(
+            scratchpads_of(&configs, 7),
+            [PathBuf::from("/t/a/scratchpad")]
+        );
+        assert!(scratchpads_of(&configs, 8).is_empty(), "no such session");
+    }
 
     #[test]
     fn the_scratch_root_can_be_moved() {
@@ -617,13 +681,21 @@ profile = "sonnet"
         std::fs::create_dir_all(&folder).unwrap();
         for live in ["a_b", "a b"] {
             std::fs::create_dir_all(root.join(live)).unwrap();
-            assert_eq!(remove_dead(&folder), None, "{live} lives: kept");
+            assert_eq!(
+                remove_dead(&folder).map(|s| s.freed),
+                None,
+                "{live} lives: kept"
+            );
             std::fs::remove_dir_all(root.join(live)).unwrap();
         }
         std::fs::create_dir_all(root.join("a/b")).unwrap();
-        assert_eq!(remove_dead(&folder), None);
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), None);
         std::fs::remove_dir_all(root.join("a")).unwrap();
-        assert_eq!(remove_dead(&folder), Some(0), "every decoding gone");
+        assert_eq!(
+            remove_dead(&folder).map(|s| s.freed),
+            Some(0),
+            "every decoding gone"
+        );
     }
 
     #[test]
@@ -638,18 +710,18 @@ profile = "sonnet"
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("session.jsonl"), "x".repeat(100)).unwrap();
         // While the worktree itself lives, its transcripts stay.
-        assert_eq!(remove_dead(&folder), None);
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), None);
         assert!(folder.is_dir());
         // A dash-named sibling the same name encodes keeps it too.
         std::fs::remove_dir_all(&wt).unwrap();
         std::fs::create_dir_all(root.join("a-b")).unwrap();
-        assert_eq!(remove_dead(&folder), None);
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), None);
         std::fs::remove_dir_all(root.join("a-b")).unwrap();
         // Now every decoding is gone: the folder goes and its bytes are reported.
-        assert_eq!(remove_dead(&folder), Some(100));
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), Some(100));
         assert!(!folder.exists());
         // Absent is a no-op.
-        assert_eq!(remove_dead(&folder), None);
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), None);
     }
 
     #[test]
@@ -666,7 +738,7 @@ profile = "sonnet"
         let shared = projects.join(enc(&root.join("a-b")));
         std::fs::create_dir_all(&gone).unwrap();
         std::fs::create_dir_all(&shared).unwrap();
-        assert_eq!(remove_dead(&gone), Some(0));
+        assert_eq!(remove_dead(&gone).map(|s| s.freed), Some(0));
         assert!(shared.is_dir());
     }
 
@@ -700,13 +772,9 @@ profile = "sonnet"
             std::slice::from_ref(&fleet_root),
             &std::collections::HashSet::new(),
         );
-        assert_eq!(
-            got,
-            Swept {
-                count: 2,
-                bytes: 30
-            }
-        );
+        // Two folders, counted in the disk blocks they held.
+        assert_eq!(got.count, 2);
+        assert!(got.bytes >= 30 && got.measured <= got.bytes, "{got:?}");
         assert!(!projects.join(enc(&fleet_root.join("dead-a"))).exists());
         assert!(!projects.join(enc(&fleet_root.join("dead/b"))).exists());
         assert!(projects.join(enc(&fleet_root.join("live"))).is_dir());
@@ -725,15 +793,17 @@ profile = "sonnet"
         // prefix: only a `-` boundary decodes a path under the root.
         let inside = projects.join(enc(&fleet_root.join("dead")));
         let outside = projects.join(enc(&root.join("scratchx/dead")));
+        // With a file in each: an empty folder holds no bytes on APFS.
         for f in [&inside, &outside] {
             std::fs::create_dir_all(f).unwrap();
+            std::fs::write(f.join("t.jsonl"), "x").unwrap();
         }
         let got = sweep(
             std::slice::from_ref(&projects),
             std::slice::from_ref(&fleet_root),
             &std::collections::HashSet::new(),
         );
-        assert_eq!(got, Swept { count: 1, bytes: 0 });
+        assert_eq!((got.count, got.bytes > 0), (1, true));
         assert!(!inside.exists());
         assert!(outside.is_dir(), "outside the root's dash boundary: kept");
     }

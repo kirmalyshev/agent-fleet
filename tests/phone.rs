@@ -407,6 +407,8 @@ fn a_phone_pairs_reads_the_board_types_into_a_pane_and_is_removed() {
         found.expect(&link).to_string()
     };
     assert_eq!(part("a="), phones, "{link}");
+    // No `[phones] name`: the host's.
+    assert_eq!(part("name="), "h", "{link}");
     let (hub_key, code) = (unhex(&part("k=")), unhex(&part("c=")));
     let key = Builder::new(PATTERN.parse().unwrap())
         .generate_keypair()

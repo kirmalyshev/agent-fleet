@@ -2276,3 +2276,40 @@ fn pair_prints_no_code_without_a_persons_terminal() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("in a terminal of your own"), "{said}");
 }
+
+/// `merge --batch` takes the checkout a host serves by `--repo`, and without one refuses before
+/// it looks at any PR, in a dry run too.
+#[test]
+fn a_batch_finds_a_checkout_known_only_by_the_hosts_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let dry = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args([
+                "--as",
+                "agent:h/s/a",
+                "merge",
+                "--batch",
+                "o/r",
+                "--dry-run",
+            ])
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", &data)
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
+            .env_remove("AGENT_FLEET_TOKEN_FILE")
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "there is no hub: {out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let refused = "not in a checkout of o/r, and o/r is not connected";
+    let err = dry();
+    assert!(err.contains(refused), "{err}");
+    let served = format!("{{\"o/r\":\"{}\"}}", home.path().display());
+    std::fs::write(data.join("served-repos.json"), served).unwrap();
+    let err = dry();
+    assert!(!err.contains(refused), "{err}");
+}
