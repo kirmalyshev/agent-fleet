@@ -13,15 +13,19 @@ if [ "${1:-}" = --list ]; then
     exit 0
 fi
 cd web
-# Where Bun's installer puts it: a host service that merges has a PATH without it. After the
-# PATH's own, so that a Bun found there wins.
-PATH="$PATH:${BUN_INSTALL:-$HOME/.bun}/bin"
-# Another Bun may print another page, so only the pinned one builds (#1989).
+# Another Bun may print another page, so only the pinned one builds (#1989): the PATH's own, else
+# the one where Bun's installer puts it, which a host service that merges has not on its PATH. Its
+# directory goes in front, for the `bun` the build's own scripts call.
 want=$(sed -n 's/.*"packageManager": "bun@\([^"]*\)".*/\1/p' package.json)
 have=$(bun --version 2>/dev/null) || have=
 if [ "$have" != "$want" ]; then
-    echo "rebuild.sh needs Bun $want, found ${have:-none}; install it: curl -fsSL https://bun.sh/install | bash -s bun-v$want" >&2
-    exit 1
+    dir=${BUN_INSTALL:-$HOME/.bun}/bin
+    installed=$("$dir/bun" --version 2>/dev/null) || installed=
+    if [ "$installed" != "$want" ]; then
+        echo "rebuild.sh needs Bun $want, found ${have:-none} on PATH and ${installed:-none} in $dir; install it: curl -fsSL https://bun.sh/install | bash -s bun-v$want" >&2
+        exit 1
+    fi
+    PATH="$dir:$PATH"
 fi
 bun install --frozen-lockfile
 bun run build

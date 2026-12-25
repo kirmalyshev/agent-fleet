@@ -865,17 +865,24 @@ fn the_rebuild_script_builds_with_the_pinned_bun_only() {
             .unwrap();
         (out.status.success(), String::from_utf8(out.stderr).unwrap())
     };
-    let line = |found: &str| {
+    let installed = dir.path().join(".bun/bin");
+    std::fs::create_dir_all(&installed).unwrap();
+    let line = |found: &str, there: &str| {
         format!(
-            "rebuild.sh needs Bun 1.2.3, found {found}; install it: \
-             curl -fsSL https://bun.sh/install | bash -s bun-v1.2.3\n"
+            "rebuild.sh needs Bun 1.2.3, found {found} on PATH and {there} in {}; install it: \
+             curl -fsSL https://bun.sh/install | bash -s bun-v1.2.3\n",
+            installed.display()
         )
     };
     assert_eq!(run(&["--list"]), (true, String::new()));
-    assert_eq!(run(&[]), (false, line("none")));
+    assert_eq!(run(&[]), (false, line("none", "none")));
+    // A stand-in that passes only when a `bun` the build calls by name is itself.
     // A child writes it: a descriptor held here would be shared by another test's fork.
-    let fake = |version: &str| {
-        let body = format!("#!/bin/sh\n[ \"$1\" != --version ] || echo {version}\n");
+    let fake = |at: &Path, version: &str| {
+        let body = format!(
+            "#!/bin/sh\ncase $1 in --version) echo {version} ;; \
+             install) [ \"$(command -v bun)\" -ef \"$0\" ] ;; esac\n"
+        );
         let wrote = Command::new("sh")
             .args([
                 "-c",
@@ -883,18 +890,21 @@ fn the_rebuild_script_builds_with_the_pinned_bun_only() {
                 "sh",
                 &body,
             ])
-            .arg(bin.join("bun"))
+            .arg(at.join("bun"))
             .status()
             .unwrap();
         assert!(wrote.success());
     };
-    fake("1.0.0");
-    assert_eq!(run(&[]), (false, line("1.0.0")));
-    fake("1.2.3");
+    fake(&bin, "1.0.0");
+    assert_eq!(run(&[]), (false, line("1.0.0", "none")));
+    fake(&installed, "1.1.0");
+    assert_eq!(run(&[]), (false, line("1.0.0", "1.1.0")));
+    // The pinned one is taken wherever it is, before another on the PATH.
+    fake(&installed, "1.2.3");
     assert_eq!(run(&[]), (true, String::new()));
-    // A host service's PATH does not hold the place Bun's installer uses.
-    let installed = dir.path().join(".bun/bin");
-    std::fs::create_dir_all(&installed).unwrap();
-    std::fs::rename(bin.join("bun"), installed.join("bun")).unwrap();
+    std::fs::remove_file(bin.join("bun")).unwrap();
+    assert_eq!(run(&[]), (true, String::new()));
+    fake(&bin, "1.2.3");
+    fake(&installed, "1.0.0");
     assert_eq!(run(&[]), (true, String::new()));
 }
