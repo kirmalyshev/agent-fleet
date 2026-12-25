@@ -151,11 +151,31 @@ fn answered_path(output: &str) -> Option<String> {
         })
 }
 
+/// `resolve`, unless what the word names is not in the text: a variable or `$(…)`, or a
+/// relative path from a directory nobody knows.
+fn readable(path: &str, dir: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let rest = path.strip_prefix("$HOME/").unwrap_or(path);
+    if rest.contains(['$', '`']) {
+        return None;
+    }
+    let fixed = path.starts_with('/')
+        || (home.is_some() && (path.starts_with("~/") || path.starts_with("$HOME/")));
+    match dir {
+        Some(dir) => Some(resolve(path, dir, home)),
+        None => fixed.then(|| resolve(path, Path::new("/"), home)),
+    }
+}
+
 /// The paths `command` asked for a worktree at, run from `cwd`: what each
 /// `git [-C dir] worktree add` was given, and what `herdr worktree create` was given or
-/// answered.
-fn asked_paths(command: &str, output: &str, cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut at = cwd.to_path_buf();
+/// answered. `None` for one the text does not tell.
+fn asked_paths(
+    command: &str,
+    output: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Vec<Option<PathBuf>> {
+    let mut at = Some(cwd.to_path_buf());
     let mut out = Vec::new();
     for words in commands(command) {
         let program = words
@@ -167,11 +187,10 @@ fn asked_paths(command: &str, output: &str, cwd: &Path, home: Option<&Path>) -> 
         let args = &words[program + 1..];
         match words[program].rsplit('/').next() {
             Some("cd") => {
-                if let Some(to) = args.first().map(|d| resolve(d, &at, home))
-                    && to.is_dir()
-                {
-                    at = to;
-                }
+                at = args
+                    .first()
+                    .and_then(|d| readable(d, at.as_deref(), home))
+                    .filter(|to| to.is_dir());
             }
             Some("git") => {
                 let mut dir = at.clone();
@@ -181,16 +200,15 @@ fn asked_paths(command: &str, output: &str, cwd: &Path, home: Option<&Path>) -> 
                     if first == "-C"
                         && let Some(to) = args.get(1)
                     {
-                        dir = resolve(to, &dir, home);
+                        dir = readable(to, dir.as_deref(), home);
                     }
                     args = args.get(takes..).unwrap_or_default();
                 }
                 if let [worktree, add, rest @ ..] = args
                     && worktree == "worktree"
                     && add == "add"
-                    && let Some(path) = added_path(rest)
                 {
-                    out.push(resolve(path, &dir, home));
+                    out.push(added_path(rest).and_then(|p| readable(p, dir.as_deref(), home)));
                 }
             }
             _ => {
@@ -201,9 +219,8 @@ fn asked_paths(command: &str, output: &str, cwd: &Path, home: Option<&Path>) -> 
                     .windows(2)
                     .find(|p| p[0] == "--path")
                     .map(|p| p[1].clone());
-                if let Some(path) = given.or_else(|| answered_path(output)) {
-                    out.push(resolve(&path, &at, home));
-                }
+                let path = given.or_else(|| answered_path(output));
+                out.push(path.and_then(|p| readable(&p, at.as_deref(), home)));
             }
         }
     }
@@ -225,7 +242,10 @@ fn made_by(input: &Value, home: Option<&Path>, now: SystemTime) -> Vec<String> {
         None => response.as_str().unwrap_or_default().to_string(),
     };
     let mut out = Vec::new();
-    for path in asked_paths(command, &output, Path::new(cwd), home) {
+    for path in asked_paths(command, &output, Path::new(cwd), home)
+        .into_iter()
+        .flatten()
+    {
         let path = crate::scan::real(&path.to_string_lossy());
         let fresh = crate::sweep::made_at(&path)
             .and_then(|made| now.duration_since(made).ok())
@@ -290,8 +310,8 @@ fn makes_a_tree(line: &str) -> bool {
 }
 
 /// The shell command of a Claude Code `transcript` that made the tree at `tree`, born at
-/// `made`: one that adds or creates a worktree, run just before — and either naming this path
-/// or run within `UNNAMED` of the birth.
+/// `made`: one that adds or creates a worktree, run just before — and either naming this path,
+/// or naming one the text does not tell and run within `UNNAMED` of the birth.
 fn proof(transcript: &str, tree: &str, made: SystemTime, home: Option<&Path>) -> Option<String> {
     let made = DateTime::<Utc>::from(made);
     // The tree's time is coarser than the transcript's clock.
@@ -308,9 +328,16 @@ fn proof(transcript: &str, tree: &str, made: SystemTime, home: Option<&Path>) ->
             if c["type"] != "tool_use" || !makes_a_tree(command) {
                 return None;
             }
-            let named = asked_paths(command, "", cwd, home)
+            let asked = asked_paths(command, "", cwd, home);
+            let named = asked
                 .iter()
+                .flatten()
                 .any(|p| crate::scan::real(&p.to_string_lossy()) == tree);
+            // Every path read and none this tree: the command made another one.
+            let unread = asked.is_empty() || asked.iter().any(Option::is_none);
+            if !named && !unread {
+                return None;
+            }
             let limit = if named { FRESH } else { UNNAMED };
             (after <= limit + Duration::from_secs(5)).then(|| command.to_string())
         })
@@ -559,6 +586,9 @@ mod tests {
         assert!(holds(unread, 2), "born as it ran");
         assert!(holds("herdr worktree create --branch b", 2));
         assert!(!holds(unread, 300), "another tree's time");
+        assert!(!holds("git worktree add ../trees/other", 2), "another tree");
+        assert!(!holds("git -C . worktree add ../trees/other -b x", 2));
+        assert!(holds("cd \"$D\" && git worktree add rel", 2), "from where?");
         assert!(!holds(named, -60), "the tree was there before the command");
         assert!(!holds("git worktree list", 2), "makes nothing");
         assert!(!holds("echo worktree add", 2), "no program that makes one");
