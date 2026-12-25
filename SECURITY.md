@@ -80,8 +80,8 @@ own, never a token; `agent-fleet devices remove` ends its connections and refuse
 **After a phone was in other hands, removing it is not enough.** Whoever held it could type into
 your agents' panes on the hub's machine, and so could have read every token there (the shared one,
 and all the scoped ones in `hub-tokens`), paired a phone of their own, copied or changed the
-phones' files, or left something running. Replace all of it, in the order [the guide](docs/GUIDE.md#a-phone)
-gives, and look at what ran.
+phones' files, or left something running on any machine with a host. Stop the hub, then stop what
+was left running, and only then replace all of it, as [the guide](docs/GUIDE.md#a-phone) says.
 
 **Opening the board.** `agent-fleet ui` hands the signed-in address, token included, to `$BROWSER`
 (or the system's opener) on its command line, so on a server shared with other users the address is
