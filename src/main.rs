@@ -2,6 +2,7 @@ mod adopt;
 mod agent_id;
 mod asklog;
 mod bench;
+mod born;
 mod brief;
 mod broadcast;
 mod cache;
@@ -291,6 +292,10 @@ async fn main() -> Result<()> {
             HookCmd::Unread { .. } => {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                if let Some(paths) = &paths {
+                    let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+                    born::hook(paths, hub, token, &host_name(&cli), &input).await;
+                }
                 if let Some(paths) = &paths
                     && let Some(out) = signal::unread_hook(
                         paths,
@@ -313,6 +318,10 @@ async fn main() -> Result<()> {
             HookCmd::Mail { .. } => {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                if let Some(paths) = &paths {
+                    let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+                    born::hook(paths, hub, token, &host_name(&cli), &input).await;
+                }
                 if let Some(paths) = &paths
                     && let Some(out) = host::mail_hook(paths, |k| std::env::var(k).ok()).await
                 {

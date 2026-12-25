@@ -825,10 +825,15 @@ async fn run_spawn(
     // retire-by-path trust it where a record's 24 h would run out, and while the spawn is
     // still in flight the agent it names claims the tree where the record cannot yet. A
     // marker that did not write only reverts the proof to what the record alone shows.
-    if made.fresh
-        && let Some(gd) = crate::scan::worktree_gitdir(&wt)
-    {
-        let _ = std::fs::write(gd.join(crate::scan::SPAWN_MARK), &r.agent);
+    if made.fresh {
+        crate::born::record(&crate::born::Birth {
+            path: answer_wt.clone(),
+            agent: r.agent.clone(),
+            session: None,
+            task: r.issue.map(|i| format!("{}#{i}", r.repo)),
+            at: Utc::now(),
+            command: None,
+        });
     }
     // A host-made reviewer's fresh tree is light (#713): positioned at the PR's commit with a
     // detached HEAD — the reviewer only reads the diff there — and the ready hook is skipped
@@ -1688,6 +1693,8 @@ fn adoptable(state: &State, host: &str, session: &str, run: &str) -> Vec<String>
 /// the mark of the start that began then, not of an earlier agent of the same name.
 fn marked_since(path: &str, agent: &str, since: DateTime<Utc>) -> bool {
     crate::scan::marked_agent(path).as_deref() == Some(agent)
+        // A tree the agent made itself is not its spawn's (#1830).
+        && !crate::born::by_command(path)
         && crate::scan::worktree_gitdir(path)
             .and_then(|gd| std::fs::metadata(gd.join(crate::scan::SPAWN_MARK)).ok())
             .and_then(|m| m.modified().ok())
