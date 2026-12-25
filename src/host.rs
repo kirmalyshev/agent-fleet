@@ -28,6 +28,7 @@ use crate::scan;
 use crate::state::State;
 use crate::store::{Standing, Store, UnknownCursor};
 
+mod behind_restart;
 mod delivery;
 mod disk;
 mod failures;
@@ -620,6 +621,10 @@ fn locked_trees(
         .filter_map(|(agent, t)| Some((agent, scan::real(&t?))));
     assigned.chain(named).collect()
 }
+
+/// How often the connected repositories are looked at for cleanup scripts (#1902): a merge is on
+/// the board within this.
+const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
@@ -1222,6 +1227,10 @@ impl Host {
         // One breakdown at a time; a panicked task is collected as the job's `Err` and the
         // job goes `Idle` — never a flag stuck running (the bug the `Job` replaced).
         let mut dust: Job<()> = Job::default();
+        // What `repo_scripts` last found; none until the first look ends.
+        let cleanup = Arc::new(Mutex::new(None::<Vec<String>>));
+        let failed = Arc::new(Mutex::new(crate::repo_scripts::FailedFetches::new()));
+        let mut look: Job<()> = Job::default();
         let mut listed: Option<Listed> = None;
         let mut files_pruned: Option<Instant> = None;
         loop {
@@ -1263,6 +1272,28 @@ impl Host {
                     *sizes.lock().unwrap() = known;
                     if !entries.is_empty() {
                         *cache.lock().unwrap() = Some((Utc::now(), entries));
+                    }
+                });
+            }
+            if let Some(Err(e)) = look.take_finished().await {
+                eprintln!("agent-fleet host: cleanup scripts task: {e}");
+            }
+            if !look.running() && look.last().is_none_or(|t| t.elapsed() >= CLEANUP_EVERY) {
+                // Off the loop: it fetches.
+                let (found, failed, host) = (cleanup.clone(), failed.clone(), self.clone());
+                look.start(async move {
+                    let looked = tokio::task::spawn_blocking(move || {
+                        let checkouts = host.cfg.checkouts_now().ok()?;
+                        let now = std::time::Instant::now();
+                        let mut failed = failed.lock().unwrap();
+                        Some(crate::repo_scripts::with_cleanup(
+                            &checkouts,
+                            &mut failed,
+                            now,
+                        ))
+                    });
+                    if let Ok(Some(repos)) = looked.await {
+                        *found.lock().unwrap() = Some(repos);
                     }
                 });
             }
@@ -1323,7 +1354,7 @@ impl Host {
                     .as_deref()
                     .and_then(crate::heavy::running_count),
                 homebrew: crate::cmdline::homebrew().map(|_| true),
-                with_cleanup: None,
+                with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: Some(programs()),
             })));
             let accepted = matches!(
@@ -1488,6 +1519,7 @@ impl Host {
         let (repos, agent_pids, tops, listed) = self
             .scan_agents(&list, &panes, &procs, &before, gap, prev)
             .await;
+        self.restart_dry(&procs).await;
         // Hogs are judged by ownership, never command names: every descendant of a herdr pane
         // shell is an agent's work; a merge/build gate is the tree of the lock holder. An
         // `agent-fleet` process itself holds the merge gate lock, so its tree is owned too.
@@ -1724,6 +1756,11 @@ impl Host {
         }
         let mut agent_pids: HashSet<u32> = HashSet::new();
         let mut sampled = HashSet::new();
+        // #1968: which of this host's agents run an older program than the one installed.
+        let looked = self.view().map_or_else(
+            |_| BTreeMap::new(),
+            |v| crate::behind::look(&v.state, &self.cfg.host, procs),
+        );
         // Each agent's process cwds' git toplevels, for the extra-tree attribution (#424).
         let mut tops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for a in list["agents"].as_array().into_iter().flatten() {
@@ -1760,6 +1797,7 @@ impl Host {
                 continue;
             }
             let agent = local.agent.clone();
+            let behind = looked.get(&agent).cloned().flatten();
             // #458: the context size goes on the wire, so every machine and the hub see it.
             let context = crate::rotate::fresh_context(&self.cfg.data_dir, &agent, Utc::now());
             let (context_tokens, context_session) = match context {
@@ -1795,7 +1833,7 @@ impl Host {
                         session: Some(local.session.clone()),
                         context_tokens,
                         context_session,
-                        behind: None,
+                        behind,
                     })))
                     .await;
                 }
@@ -1822,7 +1860,7 @@ impl Host {
                 session: Some(local.session.clone()),
                 context_tokens,
                 context_session,
-                behind: None,
+                behind,
             })))
             .await;
         }
@@ -4865,6 +4903,73 @@ pub(crate) mod tests {
             })
             .expect("a usage sample");
         assert_eq!(usage.session.as_deref(), Some(session.as_str()));
+    }
+
+    /// #1968: the sample says what the pane's program is behind.
+    #[tokio::test]
+    async fn a_usage_sample_says_what_the_panes_program_is_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let env = [
+            ("HERDR_SESSION", "s"),
+            ("HERDR_PANE_ID", "w:1"),
+            ("PATH", bin.as_str()),
+        ];
+        let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), u64::from(program.0.id()));
+        host.scan_once(
+            &mut HashMap::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Sweeps::load(dir.path()),
+            &mut Default::default(),
+        )
+        .await
+        .unwrap();
+        let behind = host.view().unwrap().state.agents["agent:h/s/a"]
+            .usage
+            .as_ref()
+            .and_then(|u| u.behind.clone());
+        let want = crate::event::Behind {
+            running: "1.0.0".into(),
+            installed: "2.0.0".into(),
+        };
+        assert_eq!(behind, Some(want));
+    }
+
+    /// #1968: an agent behind gets a line that says why it is not restarted; nothing is asked.
+    #[tokio::test]
+    async fn a_scan_says_why_an_agent_behind_is_not_restarted() {
+        let root = tempfile::tempdir().unwrap();
+        let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let env = [
+            ("HERDR_SESSION", "s"),
+            ("HERDR_PANE_ID", "w:1"),
+            ("PATH", bin.as_str()),
+        ];
+        let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let mut procs = scan::Procs::default();
+        let p = crate::platform::Proc {
+            ppid: 1,
+            ..Default::default()
+        };
+        procs.0.insert(program.0.id(), p);
+        host.restart_dry(&procs).await;
+        let lines = crate::update_restart::read(dir.path());
+        assert_eq!(
+            lines["agent:h/s/a"],
+            "no restart: the installed version is under 4 h old"
+        );
+        assert!(host.view().unwrap().state.restarts.is_empty());
     }
 
     /// #801: a scan that every repository answered leaves its start time for `host.health`.

@@ -874,6 +874,48 @@ pub async fn scratchpad_findings(
     out
 }
 
+/// How long `doctor` runs before it skips the checks that walk disks and ask other programs.
+pub const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `doctor`'s time budget, and what it left out. A check that has started is not cut short.
+pub struct Budget {
+    until: std::time::Instant,
+    skipped: Vec<&'static str>,
+}
+
+impl Budget {
+    pub fn new(limit: std::time::Duration) -> Self {
+        Self {
+            until: std::time::Instant::now() + limit,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Whether there is time for `check`; when not, it is named in `finding`.
+    pub fn allows(&mut self, check: &'static str) -> bool {
+        let left = std::time::Instant::now() < self.until;
+        if !left {
+            self.skipped.push(check);
+        }
+        left
+    }
+
+    /// `skipped`: what was not looked at, so a short list never reads as a clean one.
+    pub fn finding(&self) -> Option<Finding> {
+        (!self.skipped.is_empty()).then(|| {
+            finding(
+                "skipped",
+                "doctor",
+                format!(
+                    "out of time, not checked: {}; run `agent-fleet doctor` again when the \
+                     machine is less busy",
+                    self.skipped.join(", ")
+                ),
+            )
+        })
+    }
+}
+
 /// `fleet-toml`: a connected checkout whose `.agent-fleet/fleet.toml` has no local edit but
 /// differs from the default branch's (`origin/HEAD`, as of the last fetch): the host reads the
 /// working tree, so the change on the default branch does nothing until the checkout is pulled (#258).
@@ -7100,5 +7142,21 @@ profile = "devin"
         assert!(grok_findings(None).is_empty());
         let got = here(Some("grok 3.0.1 (abc)"));
         assert!(got[0].detail.contains("3.0.1"), "{got:?}");
+    }
+
+    #[test]
+    fn a_spent_budget_names_every_check_it_skipped() {
+        let mut time = Budget::new(std::time::Duration::from_secs(3600));
+        assert!(time.allows("temp folders"));
+        assert!(time.finding().is_none());
+        let mut spent = Budget::new(std::time::Duration::ZERO);
+        assert!(!spent.allows("temp folders"));
+        assert!(!spent.allows("scratchpads"));
+        let said = spent.finding().unwrap();
+        assert!(
+            said.detail.contains("temp folders, scratchpads"),
+            "{}",
+            said.detail
+        );
     }
 }

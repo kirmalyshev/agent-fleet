@@ -39,12 +39,6 @@ test('a host stands out for a late report, load over 2 per core, and under 5 GB 
   assert.deepEqual(hostRows(rest(), null, 'mini').map(h => h.key), ['mini']);
 });
 
-test('a host lists its programs, the source beside one not built in', () => {
-  const [studio, mini] = hostRows(rest(), null, '');
-  assert.equal(studio.programs, 'claude · omp (shipped)');
-  assert.equal(mini.programs, '');
-});
-
 test('only a failure not ended well since is wrong now, and it says what to do', () => {
   const at = '2026-01-01T00:00:00Z';
   const last = {...STATS.log!.hosts!.studio.last!, recent: [

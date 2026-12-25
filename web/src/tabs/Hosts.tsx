@@ -27,20 +27,8 @@ const Largest = ({all}: {all: string}) => (
   </Tooltip>
 );
 
-/** How many agent programs the host knows; which, and from where, in its Tooltip. */
-const Programs = ({all}: {all: string}) => (
-  <Tooltip content={all}>
-    <Dim>{`${all.split(' · ').length} programs`}</Dim>
-  </Tooltip>
-);
-
 const COLUMNS: Column<Row>[] = [
-  {key: 'host', header: 'Host', width: 110, phoneWidth: 105, cell: h => (
-    <VStack gap={0.5} hAlign="start">
-      <Words>{h.key}</Words>
-      {h.programs && <Programs all={h.programs} />}
-    </VStack>
-  )},
+  {key: 'host', header: 'Host', width: 110, phoneWidth: 105, cell: h => <Words>{h.key}</Words>},
   // Five columns do not fit a phone: what the tab is for stands in one, beside the name.
   {key: 'health', header: 'Load, disk, report', width: 240, isPhoneOnly: true, isFirstOnPhone: true, cell: h => (
     <VStack gap={0.5} hAlign="start">

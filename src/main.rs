@@ -100,6 +100,7 @@ mod treelock;
 mod tui;
 mod ui;
 mod update;
+mod update_restart;
 mod version;
 mod wakes;
 mod watch;
@@ -1065,6 +1066,7 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Doctor { json, apply } => {
+            let mut time = doctor::Budget::new(doctor::BUDGET);
             // Asked before the hub: it says what this machine lacks with no hub up (#1882).
             let path = std::env::var_os("PATH").unwrap_or_default();
             let mux = match crate::fleet_config::machine_dir(&ctx.cli.instance) {
@@ -1096,6 +1098,7 @@ async fn main() -> Result<()> {
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
             f.extend(doctor::behind_findings(&state, &looked));
+            update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
@@ -1135,36 +1138,43 @@ async fn main() -> Result<()> {
                 program::local(),
                 program::refused(),
             ));
-            if let Some(base) = tmpdir::base() {
+            if let Some(base) = tmpdir::base()
+                && time.allows("temp dirs")
+            {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
-            let temp_min = crate::fleet_config::machine_dir(&ctx.cli.instance)
-                .and_then(|d| crate::fleet_config::temp_min_bytes(&d).ok())
-                .unwrap_or(tempscan::TEMP_MIN);
-            f.extend(doctor::temp_findings(
-                &state,
-                &ctx.host_name(),
-                temp_min,
-                &scan::Procs::read(),
-            ));
-            let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
-            let checkouts = machine
-                .as_deref()
-                .map(crate::fleet_config::registered)
-                .transpose()
-                .map(|c| c.into_iter().flat_map(|c| c.into_values()).collect())
-                .map_err(|e| format!("connected repos: {e:#}"));
-            f.extend(
-                doctor::scratchpad_findings(
-                    &transcripts::scratch_root(),
-                    doctor::SCRATCHPAD_MIN,
-                    sweep::real_probe,
-                    transcripts::config_dirs_here(checkouts, machine.as_deref()),
-                )
-                .await,
-            );
+            if time.allows("temp folders") {
+                let temp_min = crate::fleet_config::machine_dir(&ctx.cli.instance)
+                    .and_then(|d| crate::fleet_config::temp_min_bytes(&d).ok())
+                    .unwrap_or(tempscan::TEMP_MIN);
+                f.extend(doctor::temp_findings(
+                    &state,
+                    &ctx.host_name(),
+                    temp_min,
+                    &scan::Procs::read(),
+                ));
+            }
+            if time.allows("scratchpads") {
+                let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+                let checkouts = machine
+                    .as_deref()
+                    .map(crate::fleet_config::registered)
+                    .transpose()
+                    .map(|c| c.into_iter().flat_map(|c| c.into_values()).collect())
+                    .map_err(|e| format!("connected repos: {e:#}"));
+                f.extend(
+                    doctor::scratchpad_findings(
+                        &transcripts::scratch_root(),
+                        doctor::SCRATCHPAD_MIN,
+                        sweep::real_probe,
+                        transcripts::config_dirs_here(checkouts, machine.as_deref()),
+                    )
+                    .await,
+                );
+            }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 && let Ok(c) = crate::fleet_config::registered(&d)
+                && time.allows("connected repos")
             {
                 f.extend(doctor::unknown_kind_findings(
                     &ctx.host_name(),
@@ -1179,12 +1189,16 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            f.extend(doctor::target_findings(
-                &state,
-                &ctx.host_name(),
-                doctor::TARGET_MAX,
-            ));
-            if let Some(tabs) = doctor::browser_tabs(doctor::BROWSER_PORT) {
+            if time.allows("build folders") {
+                f.extend(doctor::target_findings(
+                    &state,
+                    &ctx.host_name(),
+                    doctor::TARGET_MAX,
+                ));
+            }
+            if time.allows("browser tabs")
+                && let Some(tabs) = doctor::browser_tabs(doctor::BROWSER_PORT)
+            {
                 let procs = scan::Procs::read();
                 f.extend(doctor::browser_findings(
                     &tabs,
@@ -1200,7 +1214,10 @@ async fn main() -> Result<()> {
                     Utc::now(),
                 ));
             }
-            if let Some(root) = cache::root() {
+            // `--apply` asks for the cleanup itself, so no budget skips it.
+            if let Some(root) = cache::root()
+                && (*apply || time.allows("caches"))
+            {
                 if *apply {
                     f.extend(doctor::cache_apply(&state, &ctx.host_name(), &root).await);
                 } else {
@@ -1219,6 +1236,7 @@ async fn main() -> Result<()> {
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
             f.extend(doctor::ownerless_findings(&state, &ctx.host_name()));
+            f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).
             doctor::self_check(&state, &ctx.host_name(), &mut f);

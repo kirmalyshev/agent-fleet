@@ -88,8 +88,8 @@ impl Runs {
 }
 
 /// What one restart resumes.
-struct Plan {
-    kind: String,
+pub(super) struct Plan {
+    pub(super) kind: String,
     session: String,
     /// herdr itself named the session, so it will name it again.
     herdr: bool,
@@ -102,7 +102,7 @@ struct Plan {
 }
 
 /// Why a restart stopped short.
-enum Stop {
+pub(super) enum Stop {
     Refuse(String),
     Fail(String),
     /// The host is draining for a new binary; nothing was typed, so the next one takes it.
@@ -374,7 +374,12 @@ impl Host {
         Ok(procs)
     }
 
-    async fn restart_plan(&self, agent: &str, pane: &str, mcp: &[String]) -> Result<Plan, Stop> {
+    pub(super) async fn restart_plan(
+        &self,
+        agent: &str,
+        pane: &str,
+        mcp: &[String],
+    ) -> Result<Plan, Stop> {
         if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
             return refuse("only herdr says how a program was started");
         }
@@ -436,7 +441,7 @@ impl Host {
     }
 
     /// Why the prompt line or the screen forbids `/exit` now.
-    async fn restart_screen(&self, pane: &str, kind: &str) -> Result<(), Stop> {
+    pub(super) async fn restart_screen(&self, pane: &str, kind: &str) -> Result<(), Stop> {
         let params = json!({ "target": pane, "source": "visible", "format": "ansi",
             "strip_ansi": false });
         let got = herdr_call(&self.cfg.mux, "agent.read", params).await;

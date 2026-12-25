@@ -4,16 +4,17 @@
 //! to the root coordinator.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration as Wait, Instant, SystemTime};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{AskRaised, AskWithdrawn, Known, MsgSent};
+use crate::event::{ActorKind, AskRaised, AskWithdrawn, GiveupResult, Known, MsgSent};
 use crate::host::Host;
-use crate::state::{AskState, State, Worktree};
+use crate::mux::Mux;
+use crate::state::{AskState, Giveup, State, Worktree};
 
 /// How long the one asked has before the next is.
 const ANSWER_IN: Duration = Duration::minutes(30);
@@ -125,6 +126,32 @@ pub enum Step {
     Withdraw(String),
 }
 
+/// Puts the answer of `card` on its trees, once. True when the answer named one.
+fn apply_answer(ledger: &mut Ledger, card: Option<&Card>, now: DateTime<Utc>) -> bool {
+    let Some(c) = card else { return false };
+    let Some(answer) = &c.answer else {
+        return false;
+    };
+    if ledger.applied.as_ref() == Some(&c.id) {
+        return false;
+    }
+    let said = verdicts(answer, &listed(&c.question));
+    // One that names no tree: the card comes back, not at once.
+    if said.is_empty() {
+        ledger.raised = Some(now);
+    }
+    let named = !said.is_empty();
+    for (path, keep) in said {
+        let to = match keep {
+            true => Stage::Kept,
+            false => Stage::GivenUp { at: now },
+        };
+        ledger.put(&path, to);
+    }
+    ledger.applied = Some(c.id.clone());
+    named
+}
+
 /// What a pass does, and the ledger after it.
 pub fn plan(
     trees: &[Tree],
@@ -137,26 +164,7 @@ pub fn plan(
     ledger
         .trees
         .retain(|p, s| *s == Stage::Kept || trees.iter().any(|t| t.path == *p));
-    let mut answered = false;
-    if let Some(c) = card
-        && let Some(answer) = &c.answer
-        && ledger.applied.as_ref() != Some(&c.id)
-    {
-        let said = verdicts(answer, &listed(&c.question));
-        // One that names no tree: the card comes back, not at once.
-        answered = !said.is_empty();
-        if !answered {
-            ledger.raised = Some(now);
-        }
-        for (path, keep) in said {
-            let to = match keep {
-                true => Stage::Kept,
-                false => Stage::GivenUp { at: now },
-            };
-            ledger.put(&path, to);
-        }
-        ledger.applied = Some(c.id.clone());
-    }
+    let answered = apply_answer(&mut ledger, card, now);
     for t in trees {
         let due = |at: &DateTime<Utc>| now - *at >= ANSWER_IN;
         let lead = || {
@@ -252,6 +260,10 @@ fn gives_up(
             Ok(())
         }
         Some(Stage::Card { .. }) if is_root => Ok(()),
+        Some(Stage::Card { .. }) => Err(
+            "it is on the operator's card with no answer: until then only the root coordinator \
+             gives it up",
+        ),
         Some(_) => Err("only the one asked about it, or the root coordinator, gives it up"),
         None => Err("the host asked nobody about it"),
     }
@@ -269,13 +281,18 @@ pub fn may_give_up(
 ) -> Result<(), String> {
     let tree = crate::scan::real(path);
     let file = data_dir.join("ownerless.json");
-    let ledger: Ledger = std::fs::read_to_string(&file)
+    let mut ledger: Ledger = std::fs::read_to_string(&file)
         .map_err(|e| e.to_string())
         .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
         .map_err(|e| format!("{}: {e}", file.display()))?;
     let known = |p: &String| crate::scan::real(p) == tree;
+    // An answer on the card counts from the moment it is given, not from the next pass.
+    apply_answer(&mut ledger, card_of(s, host).as_ref(), Utc::now());
     let stage = ledger.trees.iter().find(|(p, _)| known(p)).map(|(_, s)| s);
-    gives_up(stage, caller, s.coordinator()).map_err(|why| format!("{tree}: {why}"))?;
+    gives_up(stage, caller, s.coordinator()).map_err(|why| {
+        let who = caller.unwrap_or("no agent's pane, and --as is not read");
+        format!("{tree}: {why} (run from: {who})")
+    })?;
     if !crate::doctor::ownerless(s, host)
         .iter()
         .any(|(_, w)| known(&w.state.path))
@@ -283,6 +300,162 @@ pub fn may_give_up(
         return Err(format!("{tree} has an owner now, or is not in the scan"));
     }
     clean_and_pushed(Path::new(&tree))
+}
+
+/// How old a `giveup.requested` may be and still be carried out: one that waited for its host
+/// longer is asked again by whoever still means it.
+const GIVEUP_WAIT: Duration = Duration::minutes(10);
+
+/// `retire --worktree <path> --give-up` on this host: `may_give_up`, the idle shells' panes, then
+/// the retire. Whether the tree went, and what to print.
+pub async fn give_up(
+    s: &State,
+    host: &str,
+    data_dir: &Path,
+    machine: Option<PathBuf>,
+    mux: Option<&Mux>,
+    path: &str,
+    caller: Option<&str>,
+) -> (bool, String) {
+    let tree = crate::scan::real(path);
+    let cleared = match may_give_up(s, host, data_dir, &tree, caller) {
+        Ok(()) => crate::retire::close_idle_shells(mux, &tree).await,
+        Err(why) => Err(why),
+    };
+    let left = match cleared {
+        Ok(left) => left,
+        Err(why) => return (false, format!("{why}; nothing removed")),
+    };
+    let done = crate::retire::run_path(&crate::retire::PathArgs {
+        state: s,
+        wt: &tree,
+        host,
+        decide: None,
+        machine,
+        data_dir,
+        rule: false,
+        given_up: Some(&left),
+        prs: &crate::retire::gh_prs,
+    })
+    .await;
+    let mut text = done.text;
+    for pid in left.iter().filter(|_| done.ok) {
+        text += &format!("\nleft running: an idle shell outside every herdr pane (pid {pid})");
+    }
+    (done.ok, text)
+}
+
+/// The answer to one `giveup.requested` of this host.
+async fn answer_giveup(
+    s: &State,
+    g: &Giveup,
+    data_dir: &Path,
+    machine: Option<PathBuf>,
+    mux: Option<&Mux>,
+    now: DateTime<Utc>,
+) -> (bool, String) {
+    let path = g.request.path.as_str();
+    if now - g.since > GIVEUP_WAIT {
+        return (
+            false,
+            format!("{path}: asked too long ago; nothing removed"),
+        );
+    }
+    // A host that restarted between the removal and its answer.
+    if !Path::new(path).exists() {
+        return (true, format!("{path} is gone"));
+    }
+    // A person at a shell writes as their host: only the operator's give up lets them.
+    let caller = (g.by_kind == ActorKind::Agent).then_some(g.by.as_str());
+    give_up(s, &g.request.host, data_dir, machine, mux, path, caller).await
+}
+
+/// How long a refusal is held back before it is answered. A machine runs one host agent per
+/// herdr session, all under one host name, and only the one that lists the pane of a tree's
+/// shell can close it: the others refuse, and theirs must not be the answer.
+const HOLD_REFUSAL: Duration = Duration::minutes(3);
+
+/// What this host agent took up: the refusal it is holding back, or `None` once it answered.
+pub type Taken = BTreeMap<String, Option<(DateTime<Utc>, String)>>;
+
+/// The `giveup.requested` this host agent has something to do for: naming its host, unanswered,
+/// and either new to it or with a refusal it held long enough. Forgets the answered ones.
+fn due_giveups(
+    s: &State,
+    host: &str,
+    taken: &mut Taken,
+    now: DateTime<Utc>,
+) -> Vec<(String, Giveup, Option<String>)> {
+    taken.retain(|id, _| s.giveups.get(id).is_some_and(|g| g.result.is_none()));
+    s.giveups
+        .iter()
+        .filter(|(_, g)| g.request.host == host && g.result.is_none())
+        .filter_map(|(id, g)| {
+            let held = match taken.get(id) {
+                None => None,
+                Some(Some((at, why))) if now - *at >= HOLD_REFUSAL => Some(why.clone()),
+                Some(_) => return None,
+            };
+            Some((id.clone(), g.clone(), held))
+        })
+        .collect()
+}
+
+/// A held refusal, once due: another host agent may have removed the tree meanwhile.
+fn after_hold(path: &str, why: String) -> (bool, String) {
+    if Path::new(path).exists() {
+        (false, why)
+    } else {
+        (true, format!("{path} is gone"))
+    }
+}
+
+/// The host's side of `giveup.requested`. One host agent of the machine works at a time.
+pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
+    let Ok(view) = host.view() else { return };
+    for (id, g, held) in due_giveups(&view.state, &host.cfg.host, taken, Utc::now()) {
+        let lock = std::env::temp_dir().join("agent-fleet-giveup.lock");
+        let Ok(_one) =
+            crate::lock::lock_file(&lock, Wait::ZERO, "another host agent's give-up").await
+        else {
+            return;
+        };
+        let Some(_busy) = host.busy_guard(format!("give-up of {}", g.request.path)) else {
+            return;
+        };
+        // Read again under the lock: the one before this may have answered it.
+        let Ok(view) = host.view() else { return };
+        if view
+            .state
+            .giveups
+            .get(&id)
+            .is_none_or(|g| g.result.is_some())
+        {
+            continue;
+        }
+        let (ok, text) = match held {
+            Some(why) => after_hold(&g.request.path, why),
+            None => {
+                let got = answer_giveup(
+                    &view.state,
+                    &g,
+                    &host.cfg.data_dir,
+                    host.cfg.config_dir.clone(),
+                    Some(&host.cfg.mux),
+                    Utc::now(),
+                )
+                .await;
+                if !got.0 {
+                    taken.insert(id, Some((Utc::now(), got.1)));
+                    continue;
+                }
+                got
+            }
+        };
+        taken.insert(id.clone(), None);
+        let result = Known::GiveupResult(GiveupResult { ok, text });
+        host.publish(host.presence(result).re(&id)).await;
+    }
 }
 
 /// Nothing is lost with the tree: no change and no commit that no remote has.
@@ -992,8 +1165,8 @@ mod tests {
         assert!(clean_and_pushed(&tree).is_err(), "an untracked file");
     }
 
-    #[test]
-    fn a_give_up_needs_the_record_and_a_tree_that_still_has_no_owner() {
+    /// A clean, pushed, detached tree nobody owns, and the state host `h` scanned it into.
+    fn nobodys_tree() -> (tempfile::TempDir, PathBuf, String, State) {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let co = root.join("co");
@@ -1022,6 +1195,12 @@ mod tests {
         let body = Known::WorktreeState(serde_json::from_value(body).unwrap());
         let mut s = State::default();
         s.apply(&event("t", 0, ActorKind::Host, body, None));
+        (d, root, tree, s)
+    }
+
+    #[test]
+    fn a_give_up_needs_the_record_and_a_tree_that_still_has_no_owner() {
+        let (_d, root, tree, s) = nobodys_tree();
         let may = || may_give_up(&s, "h", &root, &tree, None);
         let why = may().unwrap_err();
         assert!(why.contains("ownerless.json"), "{why}");
@@ -1036,6 +1215,134 @@ mod tests {
         std::fs::write(gitdir.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-1").unwrap();
         let why = may().unwrap_err();
         assert!(why.contains("has an owner now"), "{why}");
+    }
+
+    /// #1830: a request from another host is carried out on the same record, for the asker the
+    /// event names, and not once it is old.
+    #[tokio::test]
+    async fn a_give_up_asked_through_the_hub_is_checked_against_the_asker() {
+        let (_d, root, tree, s) = nobodys_tree();
+        let mut ledger = Ledger::default();
+        let asked = Stage::Lead {
+            to: "agent:other/s/lead".into(),
+            at: Utc::now(),
+        };
+        ledger.trees.insert(tree.clone(), asked);
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        let now = Utc::now();
+        let ask = |by: &str, since| Giveup {
+            request: crate::event::GiveupRequested {
+                host: "h".into(),
+                path: tree.clone(),
+            },
+            by: by.into(),
+            by_kind: ActorKind::Agent,
+            since,
+            result: None,
+        };
+        for (g, why) in [
+            (ask("agent:other/s/dv-1", now), "only the one asked"),
+            (
+                ask("agent:other/s/lead", now - GIVEUP_WAIT * 2),
+                "too long ago",
+            ),
+        ] {
+            let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+            assert!(!ok && text.contains(why), "{text}");
+            assert!(Path::new(&tree).exists());
+        }
+        let g = ask("agent:other/s/lead", now);
+        let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+        assert!(ok, "{text}");
+        assert!(!Path::new(&tree).exists(), "{text}");
+        let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+        assert!(ok && text.ends_with("is gone"), "{text}");
+    }
+
+    /// Two herdr sessions of one machine are two host agents under one host name: both take a
+    /// request up, the one that refuses holds its answer back, and drops it once the other's is
+    /// in. A request of another host is taken by neither.
+    #[test]
+    fn a_give_up_is_taken_up_once_by_each_host_agent_of_its_host_until_answered() {
+        let now = Utc::now();
+        let mut s = State::default();
+        for (id, host) in [("here", "h"), ("there", "other")] {
+            let request = crate::event::GiveupRequested {
+                host: host.into(),
+                path: "/w/a".into(),
+            };
+            let g = Giveup {
+                request,
+                by: "agent:x/s/lead".into(),
+                by_kind: ActorKind::Agent,
+                since: now,
+                result: None,
+            };
+            s.giveups.insert(id.into(), g);
+        }
+        let due = |s: &State, taken: &mut Taken, at| -> Vec<(String, Option<String>)> {
+            let all = due_giveups(s, "h", taken, at);
+            all.into_iter().map(|(id, _, held)| (id, held)).collect()
+        };
+        let (mut a, mut b) = (Taken::new(), Taken::new());
+        for taken in [&mut a, &mut b] {
+            assert_eq!(due(&s, taken, now), [("here".to_string(), None)]);
+        }
+        b.insert("here".into(), Some((now, "not my pane".into())));
+        assert_eq!(due(&s, &mut b, now), []);
+        let later = now + HOLD_REFUSAL;
+        let held = Some("not my pane".to_string());
+        assert_eq!(due(&s, &mut b, later), [("here".to_string(), held)]);
+        s.giveups.get_mut("here").unwrap().result = Some(GiveupResult {
+            ok: true,
+            text: "retired".into(),
+        });
+        assert_eq!(due(&s, &mut b, later), []);
+        assert!(b.is_empty(), "an answered request is forgotten");
+
+        // A held refusal of a tree that is gone by then says so.
+        assert_eq!(after_hold("/", "why".into()), (false, "why".into()));
+        assert!(after_hold("/no/such/tree", "why".into()).0);
+    }
+
+    /// #1830: the operator's answer on the card lets the tree go before the host's pass has
+    /// written it down; a `keep` holds it.
+    #[test]
+    fn a_give_up_counts_a_card_answer_the_pass_has_not_applied() {
+        let (_d, root, tree, mut s) = nobodys_tree();
+        let mut ledger = Ledger::default();
+        ledger
+            .trees
+            .insert(tree.clone(), Stage::Card { asked: true });
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        let question = format!("Keep or give up:\n1. {tree} | 1 MB");
+        let answered = |s: &mut State, at: i64, answer: &str| {
+            let raised = Known::AskRaised(
+                serde_json::from_value(serde_json::json!({
+                    "question": question, "cause": cause("h"),
+                }))
+                .unwrap(),
+            );
+            let mut ask = event("card", at, ActorKind::Host, raised, None);
+            ask.id = format!("card-{at}");
+            s.apply(&ask);
+            let body = serde_json::json!({ "answer": answer, "msg": "m" });
+            let body = Known::AskAnswered(serde_json::from_value(body).unwrap());
+            let re = format!("card-{at}");
+            s.apply(&event("said", at + 1, ActorKind::Human, body, Some(&re)));
+        };
+        let may = |s: &State| may_give_up(s, "h", &root, &tree, None);
+        let why = may(&s).unwrap_err();
+        assert!(
+            why.contains("card with no answer") && why.contains("--as is not read"),
+            "{why}"
+        );
+        answered(&mut s, 1, "give up all");
+        assert_eq!(may(&s), Ok(()));
+        answered(&mut s, 10, "keep 1");
+        assert!(may(&s).unwrap_err().contains("kept it"));
     }
 
     #[test]

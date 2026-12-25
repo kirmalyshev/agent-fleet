@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::event::Behind;
 use crate::program::{self, Program};
@@ -15,11 +16,7 @@ use crate::state::State;
 /// be versions of one installation, the installed one the higher.
 fn behind(program: &Program, running: &Path, path: &str) -> Option<Behind> {
     let version_of = program.version_of?;
-    let installed = std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program.process))
-        .find(|file| runnable(file))?;
-    let installed = std::fs::canonicalize(installed).ok()?;
+    let installed = std::fs::canonicalize(installed_link(program, path)?).ok()?;
     if installed.parent() != running.parent() {
         return None;
     }
@@ -47,11 +44,32 @@ fn versioned(pid: u32) -> Option<(&'static Program, PathBuf)> {
     Some((program::all().iter().copied().find(tells)?, running))
 }
 
+/// The program a shell with `path` would start.
+fn installed_link(program: &Program, path: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program.process))
+        .find(|file| runnable(file))
+}
+
 /// Looks at the processes of this machine: for each agent of `host` whose program's process it
 /// finds, what that is behind, `None` when nothing. An agent it cannot find is left out. The
 /// process is the one that carries the agent's herdr pane and has no other such process above
 /// it: a `claude -p` the agent started is below. With two of them side by side it says nothing.
 pub(crate) fn look(state: &State, host: &str, procs: &Procs) -> BTreeMap<String, Option<Behind>> {
+    let seen = look_full(state, host, procs).into_iter();
+    seen.map(|(id, l)| (id, l.behind)).collect()
+}
+
+/// What `look_full` saw of one agent's program.
+pub(crate) struct Looked {
+    pub(crate) behind: Option<Behind>,
+    /// When the version installed for it came: its link on the agent's `PATH` last changed.
+    pub(crate) installed_at: Option<SystemTime>,
+}
+
+/// As `look`, with when the installed version came.
+pub(crate) fn look_full(state: &State, host: &str, procs: &Procs) -> BTreeMap<String, Looked> {
     let mut found: BTreeMap<(String, String, String), Vec<(u32, Versioned)>> = BTreeMap::new();
     for &pid in procs.0.keys() {
         let Some((program, running)) = versioned(pid) else {
@@ -106,7 +124,12 @@ pub(crate) fn look(state: &State, host: &str, procs: &Procs) -> BTreeMap<String,
         let (Some((_, top)), None) = (tops.next(), tops.next()) else {
             continue;
         };
-        out.insert(id.clone(), behind(top.program, &top.running, &top.path));
+        let looked = Looked {
+            behind: behind(top.program, &top.running, &top.path),
+            installed_at: installed_link(top.program, &top.path)
+                .and_then(|link| std::fs::symlink_metadata(link).ok()?.modified().ok()),
+        };
+        out.insert(id.clone(), looked);
     }
     out
 }
@@ -128,7 +151,7 @@ fn below(procs: &Procs, pid: u32, pids: &HashSet<u32>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
@@ -136,7 +159,7 @@ mod tests {
     use crate::platform::running::Running;
 
     /// A native install: `versions/<v>` for each of `versions`, and `bin/claude` linking to `now`.
-    fn install(root: &Path, versions: &[&str], now: &str) -> (PathBuf, String) {
+    pub(crate) fn install(root: &Path, versions: &[&str], now: &str) -> (PathBuf, String) {
         let dir = root.join("claude/versions");
         let bin = root.join("bin");
         std::fs::create_dir_all(&dir).unwrap();
