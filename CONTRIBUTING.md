@@ -344,7 +344,10 @@ clippy and tests on the Intel macOS runner image, without debug info, with the w
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
 beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
-which also downloads the pinned toolchain meanwhile); a pull request restores it. The macOS check comes after the merge: a push to `main` always runs `build-macos`, and a macOS
+which also downloads the pinned toolchain meanwhile); a pull request restores it. `main` restores
+only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
+ones; a `target/` restored over its limit (unpacked bytes) is named in a warning, and `main` then
+builds clean. After each push `prune-caches` leaves the newest 2 Rust caches of each job. The macOS check comes after the merge: a push to `main` always runs `build-macos`, and a macOS
 host takes only a commit that it passed on. A PR that wants it before the merge (code only macOS
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check.

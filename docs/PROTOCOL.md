@@ -1519,7 +1519,7 @@ how many worktrees may hold any of a set of resources at once.
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 2 hours, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 75 min after it was asked (the wait for another update's lock, 35 min, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
-| `build` | each host that sent `host.health` in the last 10 min whose `behind_since` is 15 min old or more (it left a commit binary-affecting `origin/main` commits have passed; its self-update did not take), with how long, and the other hosts' commits when they differ. A host that reports no commit is one too when the others report one. That hosts differ is no finding by itself: a macOS host follows only published commits, and reports `behind_since` only once there is a newer published one to take, or after 2 hours with none. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
+| `build` | each host that sent `host.health` in the last 10 min whose `behind_since` is 15 min old or more (it left a commit binary-affecting `origin/main` commits have passed; its self-update did not take), with how long, the other hosts' commits when they differ, and why its newest answered update failed, when it did. A host that reports no commit is one too when the others report one. That hosts differ is no finding by itself: a macOS host follows only published commits, and reports `behind_since` only once there is a newer published one to take, or after 2 hours with none. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
 
 **Worktrees nobody owns** (#1830). Once a minute the host takes its `ownerless` trees at least
 15 minutes old, but not the two warm trees of `scripts/merge-gate.sh` beside a checkout
@@ -3899,8 +3899,17 @@ or with uncommitted changes to tracked files, fetches `origin/main` and merges i
 the commits after its own change what the binary is built from, it merges and builds the newest
 first-parent commit of `origin/main` that has a `build-<commit>` tag on the remote, the tag of the
 release CI publishes once every check is green, the macOS one too. With no such commit after its
-own it answers `failed` and says so, and it refuses a clone already moved past that commit. Linux
-hosts take the head of `origin/main`. When the pulled head is the commit it already runs — or the request's
+own it answers `failed` and says so. Linux hosts take the head of `origin/main`.
+
+The running commit decides, not the clone's (#1993). A clone on `main`, clean, already pulled
+past a macOS host's published commit along `origin/main` stays where it is: the host clones it
+(`git clone --shared`, so its branch, files and worktrees are untouched) into the update's
+`.agent-fleet-update-<pid>` directory beside the binary, checks that commit out there and builds it
+with its own `--target-dir` in the same directory, a cold build. The directory goes after the
+build; one a killed update left goes once it is 45 min old. The build is told the clone in
+`AGENT_FLEET_CLONE`, so the new binary keeps updating from it; a commit that does not read that
+variable is not built this way. A clone that is dirty, off `main` or holds commits `origin/main`
+does not have refuses as above: a person may be holding the host back. When the pulled head is the commit it already runs — or the request's
 `target` is — it answers `current` with that commit and does nothing else. Otherwise it compares the
 commit its binary reports with that head. When every changed path is outside `src/`, is not a
 root `Cargo.*` file and is not `rust-toolchain.toml` or `build.rs`, the update ends there: the clone has fast-forwarded, but the
