@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>agent-fleet</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 15px/1.5 system-ui, sans-serif; margin: 0; min-height: 100vh; display: grid; place-items: center; }
+      form { width: min(26rem, calc(100vw - 3rem)); display: grid; gap: 1rem; }
+      h1 { font-size: 1.4rem; margin: 0; }
+      label { display: grid; gap: 0.25rem; font-weight: 600; }
+      small { font-weight: 400; opacity: 0.7; }
+      input, button { font: inherit; padding: 0.5rem 0.75rem; }
+      #error { color: #d0345c; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    </style>
+  </head>
+  <body>
+    <form>
+      <h1>Connect to my fleet</h1>
+      <label>
+        Address
+        <input id="address" autofocus spellcheck="false" autocapitalize="off" placeholder="127.0.0.1:7710" />
+        <small>Paste the address <code>agent-fleet ui</code> prints.</small>
+      </label>
+      <label>
+        Through ssh
+        <input id="ssh" spellcheck="false" autocapitalize="off" placeholder="you@server" />
+        <small>Only for a hub on another machine. Signing in must need no password prompt (a key or an agent).</small>
+      </label>
+      <button>Connect</button>
+      <p id="error" role="alert"></p>
+    </form>
+    <script>
+      const {invoke} = window.__TAURI__.core;
+      const [form, address, ssh, error] = ['form', '#address', '#ssh', '#error'].map(s => document.querySelector(s));
+      const button = form.querySelector('button');
+      async function connect() {
+        button.disabled = true;
+        button.textContent = 'Connecting…';
+        error.textContent = '';
+        try {
+          await invoke('connect', {address: address.value, ssh: ssh.value});
+        } catch (why) {
+          error.textContent = why;
+        }
+        button.disabled = false;
+        button.textContent = 'Connect';
+      }
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        connect();
+      });
+      invoke('screen').then(screen => {
+        address.value = screen.address;
+        ssh.value = screen.ssh;
+        error.textContent = screen.error ?? '';
+        if (screen.auto) connect();
+      });
+    </script>
+  </body>
+</html>
