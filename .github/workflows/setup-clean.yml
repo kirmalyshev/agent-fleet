@@ -1,7 +1,7 @@
 # A new person's way on a clean machine (#1899): `brew install` of the formula made from this
 # commit, then `agent-fleet setup`, until every First step of the board is ticked
-# (scripts/setup-brew.sh). Its own workflow, so that no publish waits for Homebrew or for an
-# Apple Silicon runner.
+# (scripts/setup-brew.sh). Its own workflow, so that no publish waits for Homebrew, and no
+# push to main runs it.
 name: setup on a clean machine
 
 on:
@@ -45,7 +45,10 @@ jobs:
           sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq python3 >/dev/null
           brew update -q >/dev/null && /src/scripts/setup-brew.sh /src/target/debug/agent-fleet'
 
+  # By hand only: GitHub often has no Apple Silicon runner to give (twice in a row for #1953),
+  # and a check that waits for one fails with no step run.
   apple-silicon:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-26
     timeout-minutes: 40
     steps:
