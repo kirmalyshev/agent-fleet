@@ -256,7 +256,9 @@ mod terminal_tests {
     fn a_terminals_input_time_moves_when_something_is_typed_into_it() {
         let mut pty = super::pty::Pty::open();
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "read line; exec sleep 60"])
+            // It reads again after the input, as a shell does at its next prompt: on macOS
+            // that second read is what moves the time (`macos::terminal_input`).
+            .args(["-c", "read line; read more; exec sleep 60"])
             .stdin(pty.side())
             .spawn()
             .unwrap();
