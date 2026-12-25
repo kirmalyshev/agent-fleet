@@ -47,6 +47,9 @@ jobs:
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
+    - name: TEMPORARY size probe
+      timeout-minutes: 2
+      run: du -sk target
 
   # What a Mac compiles, checked without one (#1751). Not required; a red one stops the merge queue.
   # On main too, only so that its cache is saved there: without one the job is the slowest (95 s
@@ -63,10 +66,6 @@ jobs:
     - name: Clippy for the Mac target
       timeout-minutes: 7
       run: scripts/clippy-mac.sh
-    - name: TEMPORARY size probe
-      timeout-minutes: 2
-      run: du -sk target
-
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -90,9 +89,6 @@ jobs:
         # `tests/two_hosts.rs` starts six real agents and takes 34 s: on main only (#1643).
         AGENT_FLEET_SKIP_TWO_HOSTS: ${{ github.event_name == 'pull_request' && '1' || '' }}
       run: scripts/ci-test.sh
-    - name: TEMPORARY size probe
-      timeout-minutes: 2
-      run: du -sk target
     # The same live tests on a newer tmux than the distribution's: from 3.7 it changes what a
     # paste brings, and 3.8a refuses keys past a read-only client (#1867). Built once, then
     # cached: about 10 s to build, plus the headers.
@@ -124,10 +120,6 @@ jobs:
       if: github.event_name == 'push'
       timeout-minutes: 1
       run: find target/debug -type f -executable -size +50M -delete
-
-    - name: TEMPORARY size probe
-      timeout-minutes: 2
-      run: du -sk target
 
   build-macos:
     # Every push to main, and a PR only when it asks with the label `mac` (#1751): a Mac host
@@ -209,10 +201,6 @@ jobs:
         brew install local/fleet/agent-fleet
         brew test local/fleet/agent-fleet
         brew uninstall agent-fleet
-
-    - name: TEMPORARY size probe
-      timeout-minutes: 2
-      run: du -sk target
 
   # The web tests on three machines (#1563). `web/test/shards.ts` says which files each takes. They
   # need no Rust: they run the committed page. The one that needs the hub is in `host-install`.
@@ -366,6 +354,9 @@ jobs:
     - name: Install and launch the host as root
       timeout-minutes: 5
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
+    - name: TEMPORARY size probe
+      timeout-minutes: 2
+      run: du -sk target
     # One command from a clean HOME to a fleet (#1899): a real herdr, pinned, and stand-ins for the
     # agent program and `gh`.
     - name: "`agent-fleet setup` on a clean machine"

@@ -44,10 +44,11 @@ runs:
         rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
         rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
   # What was restored is what the last run of main saved, so growth shows here. On main it is
-  # dropped: this run builds clean and saves that. The limit is of target/ unpacked.
+  # dropped: this run builds clean and saves that. The limit is of target/ unpacked: 1.5 times
+  # the largest clean one, that of `test` (3084 MB, 25 Dec 2026).
   - shell: bash
     env:
-      LIMIT_MB: "12000"
+      LIMIT_MB: "4600"
       MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     run: |
       kb=$(du -sk target 2>/dev/null | cut -f1) || true
