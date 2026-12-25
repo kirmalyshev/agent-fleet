@@ -203,7 +203,9 @@ agent-fleet setup --repo OWNER/NAME --checkout <checkout of OWNER/NAME> --progra
 ```
 
 Does the person want a second fleet beside another one, or has theirs a name? Then add
-`--instance <name>` here and to every `agent-fleet` command below.
+`--instance <name> --session <name>` here (and `--port`, if 7710 is taken), and `--instance <name>`
+to every `agent-fleet` command below. Without a herdr session of its own the second fleet gets no
+coordinator.
 
 No checkout yet: `gh repo clone OWNER/NAME`, in a folder the person agrees to.
 
@@ -212,8 +214,9 @@ watches this machine's agents) in herdr panes, connects the repository and start
 **coordinator**. It proves each step before the next, installs nothing and signs in nowhere. With
 no terminal of the person's own it asks nothing.
 
-- Each line must have a `✓`. A `✗` says what fixes it: do that, and run the command again. What
-  is done stays.
+- Each line must have a `✓`. A `!` is a note: read it, it may name the reason for a `✗` below it.
+  A `✗` says what fixes it: do that, and run the command again. The same `✗` a second time: stop
+  and show the person the error. What is done stays.
 - The coordinator has not taken its role: ask the person to run `herdr`, open the workspace
   `coordinator` and answer what it asks. Do not answer it yourself. Then run `setup` again.
 - Port 7710 is taken by another program: add `--port 7711`.
