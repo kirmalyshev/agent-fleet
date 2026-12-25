@@ -180,7 +180,7 @@ pub(crate) mod pty {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::PathBuf;
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     pub(crate) struct Pty {
         /// What is written here is typed into the terminal.
@@ -217,10 +217,25 @@ pub(crate) mod pty {
                 .unwrap()
         }
 
-        /// Sets when the terminal was last read from.
+        /// Sets when the terminal was last read from, once no program is about to move it:
+        /// macOS stamps it when a `read` starts, before anything is typed (#1946), so a
+        /// program the test just started could put it back to now. Set again until it has
+        /// stayed for half a second.
         pub(crate) fn read_at(&self, at: SystemTime) {
-            let times = FileTimes::new().set_accessed(at);
-            self.side().set_times(times).unwrap();
+            let accessed = || std::fs::metadata(&self.path).unwrap().accessed().unwrap();
+            let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let stays = || {
+                (0..50).all(|_| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    secs(accessed()) == secs(at)
+                })
+            };
+            let set = (0..20).any(|_| {
+                let times = FileTimes::new().set_accessed(at);
+                self.side().set_times(times).unwrap();
+                stays()
+            });
+            assert!(set, "something keeps reading the test's terminal");
         }
 
         pub(crate) fn type_in(&mut self, text: &str) {

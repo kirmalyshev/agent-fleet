@@ -100,6 +100,10 @@ pub fn cwd(pid: u32) -> Option<String> {
 
 /// When the terminal on the stdin of `pid` was last read from, which is when something was last
 /// typed into it; `None` when it has none or that cannot be told.
+///
+/// Here it can also be later than that: macOS stamps the time when a `read` starts, before any
+/// input (xnu `devfsspec_read`), so a program that starts to read again counts. Callers take a
+/// late time as "somebody typed", which keeps what they would delete (#1946).
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
     let tty = lsof_stdin(pid)?;
     if !tty.starts_with("/dev/tty") {
