@@ -127,6 +127,8 @@ one `coordinator`, and `setup` stops before it starts anything in another fleet'
 the machine: it starts what is down. `--check` only looks. `--remove` closes the panes `setup` made,
 each only while the process it started is proven to be in it (pid and start time), and the
 coordinator only after a yes typed in a terminal; the settings, log, token and worktrees stay.
+`--guide` prints the steps for an agent that does this for a person, as the installed version does
+it: [SETUP-GUIDE.md](SETUP-GUIDE.md).
 
 Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
 `coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
@@ -913,7 +915,8 @@ show each tell twice.
 - `hook signal` reports rate limits, permission prompts, questions and turn ends as
   `agent.signal`, so `ps` and `doctor` can say why an agent is stuck. On `Stop` it also keeps a
   coordinator's or a lead's turn going, once, when its last message asks a question and the turn
-  raised or named no open ask of its own (see `docs/PROTOCOL.md`).
+  raised or named no open ask of its own (see `docs/PROTOCOL.md`). And on `Stop` it marks read
+  the tell that started a Claude Code turn, so one answered in words is not rung again.
 - Devin CLI's compactions are counted only when they complete: add
   `"PostCompaction": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ]`
   to the `hooks` of `~/.config/devin/config.json`. Without it a Devin agent is never handed off
@@ -1522,6 +1525,11 @@ instance), and its fleet identity is in its brief. One project is one repository
 another repository is refused by T3 Code. The token's access is `approval-required`, so an agent
 asks before it acts. `pane.read` is the transcript, and there is no pid, key or screen.
 
+A run can fail with T3 Code running well, for one when the provider is signed out. A spawn whose
+first run fails ends with exit code 1 and T3 Code's reason. An agent whose run fails later shows as
+`idle` with `error` under STUCK; the reason is in `agent-fleet tui` on that agent and in the tell
+its lead gets. Sign the provider in, then send the agent a message to start a new run.
+
 `npm install` puts `t3` in the npm prefix's `bin` directory (`npm config get prefix`, then `bin/`),
 which a user prefix does not put on `PATH`: run it by that path or add the directory to `PATH`.
 
@@ -1851,7 +1859,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
-| `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--check` only looks; `--remove` takes away what it started |
+| `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--guide` prints the steps for the agent that does this for a person; `--check` only looks; `--remove` takes away what it started |
 | `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |

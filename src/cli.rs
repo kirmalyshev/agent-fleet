@@ -197,6 +197,10 @@ pub(crate) enum Cmd {
     /// Does only what is not done yet, so run it again after a restart. Never installs or signs
     /// in. Without a terminal it asks nothing.
     Setup {
+        /// Only print the steps for the agent that sets the fleet up for a person, as this
+        /// version does it. Looks at nothing and changes nothing.
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port"])]
+        guide: bool,
         /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
         #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
         check: bool,
@@ -1418,13 +1422,10 @@ mod tests {
         found
     }
 
-    #[test]
-    fn each_command_on_the_start_and_use_pages_exists() {
+    /// Fails on a command that this command line does not accept.
+    fn accepted(commands: Vec<Vec<String>>) {
         use clap::error::ErrorKind;
-        let (start, used) = (commands_on(START), commands_on(USE));
-        assert!(start.len() > 15, "{start:?}");
-        assert!(used.len() > 12, "{used:?}");
-        for words in start.into_iter().chain(used) {
+        for words in commands {
             let Err(e) = <Cli as CommandFactory>::command().try_get_matches_from(&words) else {
                 continue;
             };
@@ -1437,6 +1438,43 @@ mod tests {
                     | ErrorKind::DisplayVersion
             );
             assert!(named_only, "{words:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn each_command_on_the_start_and_use_pages_exists() {
+        let (start, used) = (commands_on(START), commands_on(USE));
+        assert!(start.len() > 15, "{start:?}");
+        assert!(used.len() > 12, "{used:?}");
+        accepted(start.into_iter().chain(used).collect());
+    }
+
+    #[test]
+    fn each_command_and_flag_of_the_setup_guide_exists() {
+        let guide = cli::onboard::GUIDE;
+        let commands = commands_on(guide);
+        // A command written where `commands_on` does not look would go unchecked.
+        let written = guide.matches("agent-fleet ").count();
+        assert_eq!(commands.len(), written, "{commands:?}");
+        accepted(commands);
+        let cli = <Cli as CommandFactory>::command();
+        let setup = cli.find_subcommand("setup").expect("setup");
+        let flags: Vec<String> = setup
+            .get_arguments()
+            .filter_map(|a| Some(format!("--{}", a.get_long()?)))
+            .collect();
+        // The guide names a flag on its own too: each is one of setup's or of every command, and
+        // none of setup's is left out.
+        for span in guide.split('`').filter(|s| s.starts_with("--")) {
+            let flag = span.split(' ').next().unwrap_or(span);
+            let global = cli.get_arguments().any(|a| {
+                a.is_global_set() && a.get_long().is_some_and(|l| flag == format!("--{l}"))
+            });
+            let known = global || flags.iter().any(|f| f == flag);
+            assert!(known, "{flag} is no flag of setup");
+        }
+        for flag in &flags {
+            assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
         }
     }
 

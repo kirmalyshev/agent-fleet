@@ -22,6 +22,7 @@ pub(super) const AGY: Program = Program {
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: Some(StuckCause::Quota),
+    turn_prompt: None,
     screen: ProgramScreen {
         blocking: None,
         state: StateReader::Plain(agy_screen),

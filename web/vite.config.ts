@@ -1,6 +1,7 @@
 import react from '@vitejs/plugin-react';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {transform} from 'lightningcss';
 import {build, defineConfig, type Plugin, type UserConfig} from 'vite';
 
 const LICENSES = 'board-next.licenses.md';
@@ -26,6 +27,16 @@ async function terminal() {
   return {mark, text: `${mark}\n${code.code.trimEnd()}\n`, licenses: text.slice(text.indexOf('\n## '))};
 }
 
+/**
+ * Astryx ships the styles of every component in one sheet. A generated (StyleX) class that the
+ * script never names can be on no element, so its rules go (#2090).
+ */
+function used(css: string, script: string) {
+  const named = new Set(script.match(/[\w-]+/g));
+  const unused = [...new Set(Array.from(css.matchAll(/\.(x[0-9a-z]{4,})(?![\w-])/g), ([, name]) => name))].filter(name => !named.has(name));
+  return transform({filename: 'page.css', code: Buffer.from(css), minify: true, unusedSymbols: unused}).code.toString();
+}
+
 /** The page is one file the binary embeds, so its script and styles go into the HTML itself. */
 function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>): Plugin {
   return {
@@ -42,6 +53,7 @@ function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>): Plug
           if (!tag.test(html)) throw new Error(`the page has no ${tag}`);
           html = html.replace(tag, () => text);
         };
+        const script = Object.values(bundle).map(out => (out.type === 'chunk' ? out.code : '')).join('\n');
         for (const [file, out] of Object.entries(bundle)) {
           if (out === page) continue;
           if (file === LICENSES) {
@@ -54,7 +66,7 @@ function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>): Plug
             const code = out.code.replaceAll('</script', '<\\/script').replaceAll('<!--', '\\x3C!--');
             inline(/<script type="module"[^>]*src="[^"]*"[^>]*><\/script>/, `<script type="module">${code}</script>`);
           } else if (file.endsWith('.css')) {
-            inline(/<link rel="stylesheet"[^>]*>/, `<style>${out.source}</style>`);
+            inline(/<link rel="stylesheet"[^>]*>/, `<style>${used(String(out.source), script)}</style>`);
           } else {
             throw new Error(`${file} would be a second file`);
           }

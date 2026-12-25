@@ -196,7 +196,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message asks a question with no card is refused the end of the turn, once (#1538). `fixtures/` holds the turns its tests read. |
 | `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
-| `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). |
+| `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). Also which tell, if any, is the prompt of the turn that just ended (#2160). |
 | `src/quota.rs` | The files a program's usage quota is read from, claude's accounts, and `hook statusline`. |
 | `src/platform.rs` | What the fleet asks the operating system: the process table, a process's start, argv, folder, environment and program, the service manager's units, memory, mounts, the data folder, and what is so on the platform (`FACTS`). One file per platform in `src/platform/`, one of them compiled in, all with the same functions; `other.rs` is the one to copy. `platform/procfs.rs` and `platform/tools.rs` read what `/proc` and the BSD tools say, tested everywhere. |
 | `src/provider.rs` | The model providers whose keys the fleet can ask about: `PROVIDERS`, which one a profile is pointed at, one read of a key's balance. `src/provider/<name>.rs`: one provider each. |
@@ -298,6 +298,10 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
   serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
   components and theme tokens, no CSS of our own; `bun run --bun astryx component <Name>` prints a
   component's props.
+- **WebKit on a Linux machine without its libraries** runs in Playwright's own image, whose tag is
+  the `playwright` version of `web/package.json`. After `bun install` in `web/`, from the checkout:
+  `docker run --rm --init --ipc=host --network none -u $(id -u):$(id -g) -e HOME=/tmp -e AGENT_FLEET_REQUIRE_WEBKIT=1 -v "$PWD":/work -w /work/web mcr.microsoft.com/playwright:v1.64.1-noble node test/shards.ts webkit`.
+  Without `AGENT_FLEET_REQUIRE_WEBKIT` a WebKit that cannot start is skipped, which looks green.
 - **This repo is public.** No hostnames, user names, home paths, tokens, or private project names
   in code, docs, tests, commit messages or PR text. Use `owner/repo`, `/path/to/checkout`,
   `laptop`, `/Users/you`.

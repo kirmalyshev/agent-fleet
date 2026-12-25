@@ -25,6 +25,15 @@ mod steps;
 
 pub(crate) use steps::Answers;
 
+/// What `setup --guide` prints: built in, so it is as old as the program that prints it.
+pub(crate) const GUIDE: &str = include_str!("../../docs/SETUP-GUIDE.md");
+
+/// `agent-fleet setup --guide`.
+pub(crate) fn guide() {
+    // A reader that stops early, such as `head`, is no error.
+    let _ = std::io::Write::write_all(&mut std::io::stdout().lock(), GUIDE.as_bytes());
+}
+
 /// How long a program may take to say whether it is signed in, and a hub to answer.
 const ASK_LIMIT: Duration = Duration::from_secs(10);
 /// How many of the health check's findings are listed here.
