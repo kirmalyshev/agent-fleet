@@ -52,7 +52,7 @@ class AgentFleet < Formula
 
   def caveats
     <<~EOS
-      Next: run `agent-fleet init`, then follow the start page:
+      Next: run `agent-fleet setup` in your repository's checkout. The start page:
         #{homepage}/blob/main/docs/START.md
       It updates only with `brew upgrade agent-fleet`. Run one release on every machine.
     EOS

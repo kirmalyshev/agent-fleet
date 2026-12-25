@@ -55,6 +55,7 @@ The reference example is not product code. These are:
 | A standing lead (#1265) | `LeadPhase` in `src/state/leads.rs`: `Missing`, `Starting`, `Up`, `HandingOver`, `Retiring`, `Stopped` | `LeadPhase::next`, called by `LeadSlot::step` | `the_lead_table_lists_every_legal_move_and_no_other` |
 | Who goes first on a host, a due update or a new merge gate (#1468) | `MergeOrder` in `src/run_mode.rs`: `Open`, `UpdateNext`, `GaveUp` | `MergeOrder::next`, called by `Run::order` | `every_order_event_pair_is_the_written_table` |
 | A detached job (#1412) | `JobPhase` in `src/state/jobs.rs`: `Running`, `Ended`, `Lost` | `JobPhase::next`, called by `State::fold_jobs` | `the_job_table_lists_every_legal_move_and_no_other` |
+| A batch merge (#2006) | `BatchPhase` in `src/batch.rs`: `Open`, `Checking`, `Red`, `Done`, `Stopped`, each with its own data | `Batch::apply`, called by `State::fold_batches` | `the_batch_table_lists_every_legal_move_and_no_other` |
 
 The attempt is the sha. A READY at a new sha starts the next attempt from any state (`Due`), and
 `OpenPr.rounds` counts them. A late event of an older attempt does not move the state: a spawn,

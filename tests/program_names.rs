@@ -11,9 +11,9 @@ use std::path::Path;
 use source::{products, sources};
 
 /// The files of `src/program/` that are no one program's.
-const SHARED: [&str; 4] = ["account", "screen", "start", "template"];
+const SHARED: [&str; 5] = ["account", "file", "screen", "start", "template"];
 
-/// The names of the programs: the files of `src/program/`, and Cursor's executable. They are listed
+/// The names of the programs: the files of `src/program/` and `programs/`, and Cursor's executable. They are listed
 /// and not looked up one by one, since a Mac finds `account.rs` under `ACCOUNT.rs` too.
 fn programs() -> BTreeSet<String> {
     let mut files = BTreeMap::new();
@@ -21,6 +21,11 @@ fn programs() -> BTreeSet<String> {
     sources(&dir, "", &mut files);
     let mut names: BTreeSet<String> = files.into_keys().collect();
     names.retain(|n| !SHARED.contains(&n.as_str()));
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs");
+    for entry in std::fs::read_dir(shipped).unwrap() {
+        let path = entry.unwrap().path();
+        names.insert(path.file_stem().unwrap().to_string_lossy().into_owned());
+    }
     names.insert("cursor-agent".into());
     names
 }

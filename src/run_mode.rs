@@ -68,6 +68,9 @@ impl Mode {
     }
 }
 
+/// The longest a doorbell takes: its waits for `working` and for its program's `prompt`.
+const RING_TAKES: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// How long a due update goes before new merges on this host, and how long merges then run
 /// freely before it may go first again. One running gate (7 to 11 min) and a build fit in it;
 /// with the gate it delayed, it stays under `merge::WAIT`.
@@ -141,10 +144,27 @@ impl Run {
         if !matches!(self.mode, Mode::Serving { .. }) {
             return None;
         }
+        Some(self.register(what))
+    }
+
+    /// `guard` for a doorbell, which a drain that still waits for other work, with `RING_TAKES`
+    /// left, lets through: held back, every tell waits out the whole drain (#1930).
+    pub(crate) fn guard_ring(&mut self, what: String, now: tokio::time::Instant) -> Option<u64> {
+        match self.mode {
+            Mode::Draining { deadline, .. }
+                if !self.busy.is_empty() && now + RING_TAKES < deadline =>
+            {
+                Some(self.register(what))
+            }
+            _ => self.guard(what),
+        }
+    }
+
+    fn register(&mut self, what: String) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.busy.insert(id, what);
-        Some(id)
+        id
     }
 
     /// Apply an order event through the table. A refused move changes nothing.
@@ -253,6 +273,30 @@ mod tests {
             deadline: tokio::time::Instant::now(),
             for_commit: "abc".into(),
         }
+    }
+
+    /// #1930: a drain that waits for other work lets a doorbell through, until too little of
+    /// it is left.
+    #[test]
+    fn a_doorbell_passes_a_drain_that_waits_for_other_work() {
+        let now = tokio::time::Instant::now();
+        let drain = |run: &mut Run| {
+            run.apply(ModeEvent::Replaced {
+                at: Utc::now(),
+                deadline: now + Duration::from_secs(600),
+                for_commit: "abc".into(),
+            })
+        };
+        let mut idle = Run::default();
+        assert!(drain(&mut idle));
+        assert_eq!(idle.guard_ring("doorbell".into(), now), None);
+        let mut run = Run::default();
+        assert!(run.guard("spawn".into()).is_some());
+        assert!(drain(&mut run));
+        assert_eq!(run.guard("spawn".into()), None);
+        assert!(run.guard_ring("doorbell".into(), now).is_some());
+        let late = now + Duration::from_secs(600) - RING_TAKES;
+        assert_eq!(run.guard_ring("doorbell".into(), late), None);
     }
 
     #[test]

@@ -80,6 +80,8 @@ pub struct Hub {
     /// The freed-space tally and the log position it has read to (#1715): each `/disk` answer
     /// adds only what the log got since.
     freed: Arc<tokio::sync::Mutex<(crate::freed::Tally, i64)>>,
+    /// The same for what the fleet did (#2008), which `GET /did` answers from.
+    did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -355,6 +357,7 @@ impl Hub {
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
             freed: Default::default(),
+            did: Default::default(),
             stats_folds: 0,
             local: panes::Local::default(),
             instance: None,
@@ -887,8 +890,16 @@ impl Hub {
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
+        // Of every task: one cleared from the list still counts as asked.
+        let repos = self.cleanup_repos(&ids, now);
+        let dismissed = self.dismissed();
+        let is_over = |id: &String| {
+            let finished = self.state.given_work.get(id).and_then(|w| w.finished_at);
+            finished.is_some_and(|at| now - at >= DONE_SHOWN)
+        };
         let sent: Vec<Value> = ids
             .into_iter()
+            .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
             .take(GIVEN_SHOWN)
             .map(|(since, id)| {
                 let m = mail.get(id);
@@ -916,7 +927,93 @@ impl Hub {
                 })
             })
             .collect();
-        json!({ "coordinator": self.state.coordinator(), "sent": sent })
+        json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos })
+    }
+
+    /// Each repository a host serves, for the board's offer to have its cleanup scripts written
+    /// (#1902): the agent on them, else the press of the board's task that still waits for one.
+    /// `ids` is every board task, newest first: the one asked for is found however many came
+    /// after it.
+    fn cleanup_repos(
+        &self,
+        ids: &[(chrono::DateTime<chrono::Utc>, &String)],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<Value> {
+        let mut repos: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+        for (host, h) in &self.state.hosts {
+            for repo in &h.repos {
+                repos.entry(repo).or_default().push(host);
+            }
+        }
+        repos
+            .into_iter()
+            .map(|(repo, hosts)| {
+                let agent = crate::repo_scripts::sample_open(&self.state, repo, now);
+                let waits = ids.iter().find_map(|&(since, id)| {
+                    let mail = self.state.mail.get(id);
+                    let work = self.state.given_work.get(id);
+                    let text = mail
+                        .map(|m| m.msg.text.as_str())
+                        .or_else(|| work.map(|w| w.text.as_str()))?;
+                    if !crate::repo_scripts::asks_for_scripts(text, repo) {
+                        return None;
+                    }
+                    let is_dead = mail.is_some_and(|m| {
+                        matches!(m.state(), crate::tell::MailState::DeadLettered { .. })
+                    });
+                    let has_ended = work.is_some_and(|w| {
+                        use crate::state::Outcome;
+                        matches!(self.state.outcome_of(w), Outcome::Done | Outcome::Failed)
+                    });
+                    // An agent started for the repository since: the task has been acted on,
+                    // and what became of it is that agent's to say.
+                    let was_started = self.state.spawns.values().any(|s| {
+                        s.since >= since
+                            && s.request.repo == *repo
+                            && s.request
+                                .agent
+                                .ends_with(&format!("/{}", crate::repo_scripts::sample_name(repo)))
+                    });
+                    let press = mail.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF));
+                    (!is_dead && !has_ended && !was_started).then(|| press.unwrap_or(id))
+                });
+                let has = (self.state.hosts.values()).any(|h| h.with_cleanup.contains(repo));
+                json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits, "has": has })
+            })
+            .collect()
+    }
+
+    fn dismissed(&self) -> BTreeSet<String> {
+        let kept = self.store.meta(DISMISSED).ok().flatten();
+        kept.and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// Clears the sent task `id` from the board's list. Only a listed one is taken; one cleared
+    /// already is fine. The note keeps no id the fleet has forgotten, which bounds it.
+    fn dismiss(&mut self, id: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(), Reject> {
+        let mut dismissed = self.dismissed();
+        if dismissed.contains(id) {
+            return Ok(());
+        }
+        let listed = self.given(now);
+        let is_listed = listed["sent"]
+            .as_array()
+            .is_some_and(|sent| sent.iter().any(|g| g["id"] == id));
+        if !is_listed {
+            return Err(Reject::BadRequest(format!("no sent task {id}")));
+        }
+        dismissed
+            .retain(|d| self.state.mail.contains_key(d) || self.state.given_work.contains_key(d));
+        dismissed.insert(id.to_string());
+        let note =
+            serde_json::to_string(&dismissed).map_err(|e| Reject::Internal(e.to_string()))?;
+        self.store
+            .set_meta(DISMISSED, &note)
+            .map_err(|e| Reject::Internal(e.to_string()))?;
+        // No event says so: the board is built anew.
+        self.board_cache = [None, None];
+        Ok(())
     }
 
     /// The agents of one board task's work, each under the one that linked it.
@@ -1081,6 +1178,13 @@ impl Hub {
                     "{text} [the operator's answer to the escalation of host {host}; see to it. Question: \"{}\"]",
                     open.question
                 );
+                if let Some(order) = open
+                    .cause
+                    .as_deref()
+                    .and_then(|c| crate::cleanup_watch::order(c, answer))
+                {
+                    text = format!("{text} {order}");
+                }
                 event::COORDINATOR
             }
             None => open.by.as_str(),
@@ -1402,6 +1506,11 @@ fn check_press(press: &str) -> Result<(), Reject> {
 const PRESS_REF: &str = "press:";
 /// How many sent tasks the board lists.
 const GIVEN_SHOWN: usize = 3;
+/// How long a finished one stays listed (#1971).
+const DONE_SHOWN: chrono::Duration = chrono::Duration::minutes(10);
+/// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
+/// The hub's own, not an event: it changes nothing about the work.
+const DISMISSED: &str = "board.dismissed";
 
 /// How often the hub looks for held answers whose time is up, and how soon it tries again after
 /// one could not be written. Polled by the wall clock: a sleep to the deadline would stand still
@@ -2050,11 +2159,13 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
         .route("/disk", get(get_disk))
+        .route("/did", get(get_did))
         .route("/kept", get(get_kept))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
+        .route("/board/dismiss", post(post_dismiss))
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
@@ -2139,7 +2250,12 @@ impl Page {
     }
 }
 
-static PAGE: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD));
+/// Which page this binary serves (#1963): the built page's own hash, so an update that leaves
+/// the page as it is names the same one. It is written into the page and sent with `/board`.
+static PAGE_NAME: LazyLock<String> =
+    LazyLock::new(|| format!("{:016x}", fnv1a(FNV_START, BOARD.as_bytes())));
+static PAGE: LazyLock<Page> =
+    LazyLock::new(|| Page::new(BOARD.replacen("__BOARD_PAGE__", &PAGE_NAME, 1).leak()));
 static TERM: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD_TERM));
 
 /// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
@@ -2323,6 +2439,7 @@ async fn get_board(
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    name_page(h);
     h.insert(
         header::ETAG,
         HeaderValue::from_str(&etag).expect("the hub builds ASCII etags"),
@@ -2338,6 +2455,13 @@ async fn get_board(
 
 /// On a `/board` answer: the seconds this hub keeps a `wait`.
 const BOARD_WAIT: header::HeaderName = header::HeaderName::from_static("board-wait");
+const BOARD_PAGE: header::HeaderName = header::HeaderName::from_static("board-page");
+
+/// Tells an open board which page the hub serves now (`PAGE_NAME`).
+fn name_page(h: &mut HeaderMap) {
+    let name = HeaderValue::from_str(&PAGE_NAME).expect("a hex name");
+    h.insert(BOARD_PAGE, name);
+}
 
 fn content_etag(body: &[u8]) -> String {
     format!("W/\"{:016x}\"", fnv1a(FNV_START, body))
@@ -2409,6 +2533,7 @@ fn not_modified(etag: &str, holds: bool) -> Response {
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    name_page(h);
     if holds {
         h.insert(BOARD_WAIT, HeaderValue::from(wait::HOLD.as_secs()));
     }
@@ -2584,6 +2709,11 @@ struct UndoBody {
 }
 
 #[derive(Deserialize)]
+struct DismissBody {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct TaskBody {
     text: String,
     /// The page's id of this press.
@@ -2686,6 +2816,19 @@ async fn post_task(
     let now = chrono::Utc::now();
     match operator_only(&scope).and_then(|()| hub.give(&b.text, &b.press, now)) {
         Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
+        Err(r) => board_reject(r, now, json!({})),
+    }
+}
+
+async fn post_dismiss(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Json(b): Json<DismissBody>,
+) -> Response {
+    let mut hub = hub.lock().unwrap();
+    let now = chrono::Utc::now();
+    match operator_only(&scope).and_then(|()| hub.dismiss(&b.id, now)) {
+        Ok(()) => Json(json!({ "now": now })).into_response(),
         Err(r) => board_reject(r, now, json!({})),
     }
 }
@@ -2956,6 +3099,45 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
         for (seq, e) in new {
             tally.add(&e);
             *read = seq;
+        }
+        Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// How many events `/did` decodes before it folds them and reads on: every tell of the log is
+/// among them.
+const DID_PAGE: usize = 20_000;
+
+/// What the fleet did (#2008). Like `/disk`: the first answer reads the event types it counts,
+/// by the type index and off the runtime, each later one only what was appended since.
+async fn get_did(AxState(hub): AxState<Shared>) -> Response {
+    let kept = hub.lock().unwrap().did.clone();
+    let mut kept = kept.lock_owned().await;
+    let r = tokio::task::spawn_blocking(move || {
+        let (tally, read) = &mut *kept;
+        let db = hub.lock().unwrap().db.clone();
+        let own = db.as_deref().map(Store::open_readonly).transpose()?;
+        loop {
+            let types = crate::did::TYPES;
+            let page = |s: &Store| s.of_types(&types, *read, "", DID_PAGE);
+            let new = match &own {
+                Some(s) => page(s)?,
+                None => page(&hub.lock().unwrap().store)?,
+            };
+            let last = new.len() < DID_PAGE;
+            for (seq, e) in new {
+                tally.add(&e);
+                *read = seq;
+            }
+            if last {
+                break;
+            }
         }
         Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
     })
@@ -4700,10 +4882,10 @@ mod tests {
                     &mut plain,
                 )
                 .unwrap();
-                assert_eq!(plain, super::BOARD);
+                assert_eq!(plain, super::PAGE.plain);
             } else {
                 assert!(!headers.contains_key(header::CONTENT_ENCODING));
-                assert_eq!(body, super::BOARD.as_bytes());
+                assert_eq!(body, super::PAGE.plain.as_bytes());
             }
             let again = get()
                 .header(header::IF_NONE_MATCH, &etag)
@@ -4765,6 +4947,35 @@ mod tests {
         assert_eq!(again.status(), 304);
     }
 
+    /// #1963: the page says which it is, and every `/board` answer which the hub serves.
+    #[tokio::test]
+    async fn the_page_carries_the_name_the_board_answers_with() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let page = http.get(format!("{base}/")).send().await.unwrap();
+        let page = page.text().await.unwrap();
+        let get = || http.get(format!("{base}/board")).bearer_auth("tok");
+        let board = get().send().await.unwrap();
+        let name = board.headers()["board-page"].to_str().unwrap().to_string();
+        assert_eq!(name.len(), 16);
+        let meta = format!("<meta name=\"board-page\" content=\"{name}\"");
+        assert!(page.contains(&meta), "the page names itself");
+        assert!(!page.contains("__BOARD_PAGE__"));
+        // The built file holds the place for it, once.
+        assert_eq!(super::BOARD.matches("__BOARD_PAGE__").count(), 1);
+        let tag = board.headers()[header::ETAG].clone();
+        let same = get()
+            .header(header::IF_NONE_MATCH, tag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same.status(), 304);
+        assert_eq!(same.headers()["board-page"], name.as_str());
+    }
+
     #[tokio::test]
     async fn the_board_page_is_open_and_its_data_is_not() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4774,17 +4985,17 @@ mod tests {
         let http = reqwest::Client::new();
         let page = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(page.status(), 200);
-        assert_eq!(page.text().await.unwrap(), super::BOARD);
+        assert_eq!(page.text().await.unwrap(), super::PAGE.plain);
         for before in ["/?old", "/?new"] {
             let old = http.get(format!("{base}{before}")).send().await.unwrap();
-            assert_eq!(old.text().await.unwrap(), super::BOARD, "{before}");
+            assert_eq!(old.text().await.unwrap(), super::PAGE.plain, "{before}");
         }
         let next = http.get(format!("{base}/?next")).send().await.unwrap();
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap();
         assert!(csp.contains("font-src data:"), "{csp}");
-        assert_eq!(next.text().await.unwrap(), super::BOARD);
+        assert_eq!(next.text().await.unwrap(), super::PAGE.plain);
         let anon = http.get(format!("{base}/board")).send().await.unwrap();
         assert_eq!(anon.status(), 401);
         let board: Value = http
@@ -5006,6 +5217,46 @@ mod tests {
         let got = disk().await;
         assert_eq!((got.total, got.cleanups), (4_000_000_000, 2));
         assert_eq!(disk().await.total, 4_000_000_000);
+    }
+
+    /// #2008: `/did` keeps its tally too: a merge appended after an answer is in the next one.
+    #[tokio::test]
+    async fn did_adds_what_the_log_got_since_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let merged = |n: u32| {
+            let e = serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+                "type": "pr.state", "data": {"repo": "o/r", "pr": n, "state": "merged"}
+            }))
+            .unwrap();
+            shared.lock().unwrap().store.append(&e).unwrap();
+        };
+        let did = async || {
+            http.get(format!("{base}/did"))
+                .bearer_auth("tok")
+                .send()
+                .await
+                .unwrap()
+                .json::<crate::did::Report>()
+                .await
+                .unwrap()
+                .prs
+                .len()
+        };
+        assert_eq!(did().await, 0);
+        merged(1);
+        assert_eq!(did().await, 1);
+        merged(2);
+        assert_eq!(did().await, 2);
     }
 
     /// #1716: `/kept` answers what the state holds of sweeps' kept items.
@@ -5696,6 +5947,7 @@ console.log("ok");
         h.state.hosts.insert(
             "h".into(),
             crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
                 agents: 1,
@@ -7340,12 +7592,119 @@ console.log("ok");
             "listed while its work is unfinished"
         );
 
+        // #1971: done, it leaves after a while; the operator clears a line at once.
+        let listed = |h: &Hub, after| {
+            h.given(chrono::Utc::now() + after)["sent"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        {
+            let mut h = shared.lock().unwrap();
+            let now = chrono::Utc::now();
+            h.state.given_work.get_mut(id).unwrap().finished_at = Some(now);
+            assert_eq!(listed(&h, chrono::Duration::minutes(9)), 1);
+            assert_eq!(listed(&h, DONE_SHOWN), 0);
+            assert!(h.dismiss("nothing", now).is_err(), "only a listed one");
+        }
+        let dismiss = async |token: &str, id: &str| {
+            let r = http
+                .post(format!("{base}/board/dismiss"))
+                .bearer_auth(token)
+                .json(&json!({ "id": id }))
+                .send();
+            r.await.unwrap().status().as_u16()
+        };
+        assert_eq!(dismiss("hosttok", id).await, 403);
+        assert_eq!(given().await["sent"].as_array().unwrap().len(), 1);
+        let before = events();
+        // The board that was just read is cached: the next read shows it gone all the same.
+        assert_eq!(dismiss("tok", id).await, 200);
+        assert_eq!(given().await["sent"], json!([]));
+        assert_eq!(dismiss("tok", id).await, 200, "again is fine");
+        assert_eq!(events(), before, "nothing about the work changes");
+        assert!(shared.lock().unwrap().state.given_work.contains_key(id));
+
         // The fold drops an ended tell after a day: the log still refuses a second one.
         shared.lock().unwrap().state.mail.clear();
         let before = events();
         let (status, late) = post("tok", "fix the login", "p1").await;
         assert_eq!((status, &late["duplicate"]), (200, &json!(true)));
         assert_eq!(events(), before);
+    }
+
+    /// #1902: the board's offer for a repository follows the press, then the agent `repo sample`
+    /// would find, however many tasks came after, and comes back when that agent is gone.
+    #[test]
+    fn a_repository_on_the_board_names_its_scripts_agent() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let health = serde_json::from_value(json!({
+            "host": "h", "disk_free": 1, "disk_total": 1, "agents": 1, "repos": ["o/shop"] }))
+        .unwrap();
+        let health = Envelope::new(host, "p", Known::HostHealth(health));
+        h.submit(&serde_json::to_value(health).unwrap()).unwrap();
+        let t0 = chrono::Utc::now();
+        let row = |h: &Hub| h.given(chrono::Utc::now())["repos"][0].clone();
+        assert_eq!(row(&h)["hosts"], json!(["h"]));
+        assert_eq!(row(&h)["has"], false);
+        assert_eq!(
+            (&row(&h)["agent"], &row(&h)["waits"]),
+            (&Value::Null, &Value::Null)
+        );
+        let text = "Set up cleanup for o/shop on h: start one agent";
+        h.give(text, "p1", t0).unwrap();
+        for n in 2..6 {
+            h.give("other work", &format!("p{n}"), t0 + secs(n))
+                .unwrap();
+        }
+        assert_eq!(row(&h)["waits"], "p1");
+
+        let name = crate::repo_scripts::sample_name("o/shop");
+        let worker = format!("agent:h/s/{name}");
+        let request = serde_json::from_value(json!({
+            "host": "h", "repo": "o/shop", "issue": null, "agent": worker, "name": name,
+            "session": "s", "branch": name, "profile": "p", "brief": "b", "why": "",
+        }))
+        .unwrap();
+        let spawn = Envelope::new(agent(root), "p", Known::SpawnRequested(Box::new(request)));
+        h.submit(&serde_json::to_value(spawn).unwrap()).unwrap();
+        presence(&mut h, &worker, Some(AgentState::Working));
+        assert_eq!(row(&h)["agent"], json!(worker));
+        assert_eq!(row(&h)["waits"], Value::Null);
+
+        // A host that looked says so; a later report that did not look keeps the answer.
+        for (found, has) in [
+            (Some(vec!["o/shop"]), true),
+            (None, true),
+            (Some(vec![]), false),
+        ] {
+            let report = serde_json::from_value(json!({ "host": "h", "disk_free": 1,
+                "disk_total": 1, "agents": 1, "repos": ["o/shop"], "with_cleanup": found }))
+            .unwrap();
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let report = Envelope::new(actor, "p", Known::HostHealth(report));
+            h.submit(&serde_json::to_value(report).unwrap()).unwrap();
+            assert_eq!(row(&h)["has"], has, "{found:?}");
+        }
+
+        presence(&mut h, &worker, None);
+        let gone = chrono::Utc::now() + chrono::Duration::hours(1);
+        let after = h.given(gone)["repos"][0].clone();
+        assert_eq!(
+            (&after["agent"], &after["waits"]),
+            (&Value::Null, &Value::Null)
+        );
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.

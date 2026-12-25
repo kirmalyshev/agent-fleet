@@ -61,6 +61,7 @@ import type {TabProps} from './tabs/tab.ts';
 import {tabAddress} from './taskView.ts';
 import {Tasks} from './tabs/Tasks.tsx';
 import {useBoard, type Live} from './useBoard.ts';
+import {VersionInMenu, VersionLine, VersionSaid, useNewVersion, useOnceCalm, type NewVersion} from './newVersion.tsx';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
@@ -189,6 +190,7 @@ function Body({
   alerts,
   onAppearance,
   startNew,
+  version,
   children,
 }: {
   tab: Tab;
@@ -202,6 +204,8 @@ function Body({
   onAppearance: (mode: 'light' | 'dark') => void;
   /** For the phone's corner; a computer has it on the tab's title line. */
   startNew: ReactNode;
+  /** For a phone, which has no side menu; `null` while a field has the focus. */
+  version: NewVersion | null;
   children: ReactNode;
 }) {
   const {isMobile} = useAppShellMobile();
@@ -209,6 +213,8 @@ function Body({
   // Not while a question is up: the tab's place is kept for the way back.
   const scroller = useTabScroll(tab, isReady && !isAlone, card !== null);
   if (isAlone) return question;
+  // At the foot, above the bar where there is one.
+  const line = isMobile && version && <VersionLine version={version} isTouch />;
   // Centred on the title's line, over the corner no title reaches.
   const corner = isMobile && (
     <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
@@ -235,7 +241,14 @@ function Body({
             </div>
           </LayoutContent>
         }
-        footer={isMobile && card === null ? <TabBar tab={tab} waiting={waiting} /> : undefined}
+        footer={
+          isMobile ? (
+            <>
+              {line}
+              {card === null && <TabBar tab={tab} waiting={waiting} />}
+            </>
+          ) : undefined
+        }
       />
     );
   }
@@ -255,7 +268,14 @@ function Body({
           </VStack>
         </LayoutContent>
       }
-      footer={isMobile ? <TabBar tab={tab} waiting={waiting} /> : undefined}
+      footer={
+        isMobile ? (
+          <>
+            {line}
+            <TabBar tab={tab} waiting={waiting} />
+          </>
+        ) : undefined
+      }
     />
   );
 }
@@ -282,6 +302,8 @@ export function Frame({
   const [isAllAsked, setAllAsked] = useState(false);
   const path = isAllAsked ? '/board?all=1' : '/board';
   const live = useBoard(token, path, onRefused);
+  const version = useNewVersion(live.page);
+  const calm = useOnceCalm(version.state !== null) ? version : null;
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
   const mine = useAnswers();
   useTaskTruth(live.data, live.askedAt);
@@ -323,7 +345,12 @@ export function Frame({
               <AppearanceToggle onChoose={onAppearance} />
             </>
           }
-          footer={<LiveStatus live={live} isDotOnly={isFolded} />}>
+          footer={
+            <>
+              <VersionInMenu version={version} isFolded={isFolded} />
+              <LiveStatus live={live} isDotOnly={isFolded} />
+            </>
+          }>
           <SideNavSection title="Views" isHeaderHidden>
             {TABS.filter(id => id !== 'more').map(id => {
               const count = counts[id];
@@ -342,6 +369,7 @@ export function Frame({
           </SideNavSection>
         </SideNav>
       }>
+      <VersionSaid version={version} />
       <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
       {/* Keyed, so a change of tab closes its window. */}
       {live.data?.given && <StartNew key={tab} given={live.data.given} skew={live.skew} isPromptPage={isPromptPage} />}
@@ -361,12 +389,15 @@ export function Frame({
                 token={token}
                 skew={live.skew}
                 askedAt={live.askedAt}
+                // No version line here: it would push the question down under its reader. It
+                // stands on the list they go back to.
                 banner={live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
               />
           )
         }
         waiting={counts.inbox ?? 0}
         onAppearance={onAppearance}
+        version={calm}
         startNew={live.data?.given && !isPromptPage && <StartButton />}
         alerts={
           live.data && (

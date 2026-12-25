@@ -116,8 +116,14 @@ is not a working default, and whether Orca detects it is untested. Cursor's CLI,
 `cursor-agent`, gets a `cursor` profile in the same way ([Cursor agents](#cursor-agents)). It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
-into each other's panes. Edit the two files, then start the hub and the host
-([step 3](START.md#step-3-start-the-hub-and-the-host)).
+into each other's panes. Edit the two files if you want other rules.
+
+`agent-fleet setup` does `init` and the rest
+([step 3](START.md#step-3-set-the-fleet-up)): the hub and the host in panes of a `fleet hub` and a
+`fleet host` workspace, the repository, the coordinator, the board. Run it again after a restart of
+the machine: it starts what is down. `--check` only looks. `--remove` closes the panes `setup` made,
+each only while the process it started is proven to be in it (pid and start time), and the
+coordinator only after a yes typed in a terminal; the settings, log, token and worktrees stay.
 
 Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
 `coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
@@ -396,6 +402,8 @@ keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and t
 with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
+### A repository's own scripts
+
 A connected repository can hand the fleet its own scripts by their place, with no
 `fleet.toml`:
 
@@ -403,9 +411,8 @@ A connected repository can hand the fleet its own scripts by their place, with n
 |---|---|---|
 | `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
 | `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane |
-| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
-
-A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it yet.
+| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, once a day and when the disk is short |
+| `.agent-fleet/left.sh` | no `[sweep] left` is committed | in the main checkout, after the daily `clean` |
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
@@ -418,6 +425,10 @@ the agent opens a draft pull request it never merges. A second call names the ag
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
 and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+
+On the board, the Hosts tab lists the repositories the hosts serve, each with **Set up cleanup…**:
+it asks first, then sends the coordinator one task to start such an agent. The line names the agent
+while it is there, and offers again when it is gone.
 
 | Script | Without it |
 |---|---|
@@ -434,19 +445,44 @@ without it. The scripts get the host process's `PATH`.
 Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
 decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
 work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
-found by its place it also refuses a locked worktree and commits on no branch. The script has to
-see to the rest itself: stop the processes it started, drop its databases and containers, and
-remove the worktree.
+found by its place it also refuses a locked worktree, commits on no branch, and a tree an agent
+or a shell stands in (a login shell, or one started with no arguments). The script has to see to
+the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
+stop the processes it started, drop its databases and containers, and remove the worktree.
+
+With no script, `retire` of a down agent also closes a shell left standing in its tree, as a herdr
+restart leaves one, on the proof the sweep asks below: a pane no agent runs in, in the tree's own
+window labelled for that agent or for the tree's directory, its shell idle, and nothing typed into
+it since the agent ended. A typing time that cannot be told keeps it.
 
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
 skipped). A committed `fleet.toml` replaces the machine's whole file for spawns there, so prefer
-the script's place. On a
-disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
+the script's place. Once a day,
+and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
+with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
+short —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
 command is one deduplicated BLOCKED tell, not retried inside the sweep.
+
+A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
+or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
+there.
+
+`left.sh`, or `[sweep] left`, only lists: one line for each thing that belongs to no existing
+worktree, as `<bytes or -> <name>`. It deletes nothing, runs under the limits of `clean`, and one
+that fails proves nothing.
+
+The daily run is a day apart for each repository; a host's first one waits between 5 and 65
+minutes, by host and repository, and none starts while an agent is being started on that host.
+It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
+(`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
+keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
+on the Inbox, "Have an agent write the cleanup" or "No"; on a yes the coordinator starts that
+agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
+it stays so, and seven good days take an open card back and let a later break be asked again.
 
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
@@ -477,6 +513,12 @@ the path, its owner uid when proven and the repo retire hook that can make it re
 cache's), and the word `unshared` after a size says it was counted that way. A tree that is still
 there after its removal is named, with nothing counted for it.
 
+A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
+The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
+then that agent's lead to look inside, and lists what neither answered for on one card: keep or
+give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+`scripts/merge-gate.sh` beside a checkout are asked about by nobody.
+
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or
 branch names exactly that one agent. The fleet marker is written only when the tree provably
@@ -493,19 +535,29 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### What the fleet did
+
+`agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
+reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
+the questions to you and to each lead. It counts only what the log records and says from which day.
+A question told to a lead has no id of its own, so the number says where it went, not who answered.
+
 ### What the cleanups freed
 
 The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
 the total, the days and the averages in a terminal.
 
-Both count only what was measured exactly. A record from before files held by a hard link
-elsewhere were left out counts those files too, so less was really freed than it says: such
-records are in no total, split, day or average, and one line names their sum, "and up to … before
-…, counted with shared files".
+Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
+picked in the browser; the command prints the three side by side.
 
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March and up to 37.5 GB before 2 March counted with shared files, a split by repository with recipes-app the largest at 160.7 GB beside a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+A record from before files held by a hard link elsewhere were left out counts those files too, so
+less was really freed than it says. Such space is never added to the measured one without saying
+so: a period that has any reads "up to …, … of it exact", the card draws it pale, and every
+average is of the exact part only.
 
-The card splits the same total three ways:
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: for all time, up to 357.3 GB cleared on 2 machines since 1 March, 319.8 GB of it exact, a split by repository with recipes-app the largest at up to 177.1 GB beside a column a day with the part counted with shared files pale, and an exact part of 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+
+The card splits the period three ways:
 
 - **Repository:** whose data it was.
 - **Kind of data:** worktree files, build output, packages, caches, temporary folders or
@@ -513,12 +565,13 @@ The card splits the same total three ways:
   worktrees".
 - **Machine:** the host that cleared it.
 
-Past seven names, the smallest are one row, "Other". The columns are UTC days, the last 60 of
-them. Pointing at, focusing or tapping a row or a day shows its details.
+Past seven names, the smallest are one row, "Other". The columns are UTC days, and past 60 days
+weeks from Monday. Pointing at, focusing or tapping a row or a day shows its details.
 
 A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
-notice of one disk sweep on one machine. "Per cleanup" is the total by their number; "per day" is
-the total by the days from the first cleanup to today, empty days too. A file that a hard link
+notice of one disk sweep on one machine. "Per cleanup" is the exact space by its cleanups; "per day" is
+the exact space by the days from the first exact cleanup, or the period's start, to today, empty
+days too. A file that a hard link
 outside the removed directory still holds is not counted. A sweep that freed under 0.1 GB and had
 nothing to tell sends no notice, so it is not counted either.
 
@@ -569,8 +622,19 @@ supervisor starts the new binary.
 A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
 has tested: it follows a merge later than a Linux host (CI publishes about one build in five
 merges on a busy day, typically more than an hour after the merge, so wait for that too between the
-two steps of a wire change), and `doctor` names it after 2 hours with no
+two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
+`doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
+A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
+
+```toml
+[update]
+follow = "releases"   # default: "main"
+```
+
+It then takes the newest release after the commit it runs, a merge alone changes nothing on it, and
+it never goes back to an older one ([details](PROTOCOL.md#self-update)). Remove the table before
+rolling the machine back to a binary from before this setting: that one refuses the file.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
@@ -1200,10 +1264,8 @@ same `--instance` and `TMUX_TMPDIR`.
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question
 (a long one under its task's title, with its lists on their own lines and the closing question set
 apart), its
-context with its links, the options (each its own small button with its number, `label — detail`
-with the detail under the label, the recommended one with a star and the word; the buttons stand between `+`
-and Send when they fit on that one line, else above the field, wrapping, each as wide as its text,
-and always above when one has a detail), and any pictures the asker attached
+context with its links, the options (a list above the field, one row each with its number, `label — detail`
+with the detail under the label, the recommended one marked at the row's end), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
@@ -1214,14 +1276,18 @@ lead when the card names one and else the asker, has a terminal in Panes, **Open
 the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
---why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
+--why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
 and a host's own escalation has none. It changes nothing in who decides what. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
-`Approve…` signs off on the exact question text, never an option. A question whose asker is down,
+A command written into the question or the context by other means is found by rules and set as
+code; it gets the same block where its end is certain: in backticks or quotes after "run" or a
+colon, or running to the end of its line with no other words. The block stands under the line
+that introduced it. A command that line forbids ("do not run") is never offered.
+A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
 most 300 characters: put the facts in `--context` and the choices in `--option`. It refuses a
@@ -1241,9 +1307,14 @@ A press on one of the three examples puts its text in the field and sends nothin
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
-Tree; with all their tasks done it says so. A day after it was read, with no work on it unfinished,
-it leaves the list. One not delivered in 10 minutes says so. With
-no coordinator up the prompt says so and keeps your text.
+Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. One with no
+work seen for it leaves a day after it was read. The × on a line clears it at once, in every
+browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
+prompt says so and keeps your text.
+
+A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
+the coordinator is up, the first agent has been started. The first open step shows the command for it.
+A step stays ticked once the log has it, and the list is gone for good when all four are.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
@@ -1252,9 +1323,8 @@ greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
-at the card's address `#inbox/<id>`, with a field for a note or your own answer at the bottom and
-one button per option, the recommended one first, filled and starred: beside Send when one line holds them,
-else above the field. After an answer the list says
+at the card's address `#inbox/<id>`, with the same list of options at the bottom, each row a finger high,
+and under it a field for a note or your own answer. After an answer the list says
 what you chose, with Undo. The list has no filter.
 
 ## Configuration
@@ -1757,7 +1827,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
-| `setup` | Look at this machine and its fleet: each thing in one line, with a check mark or what fixes it. Changes nothing; exits 1 while something is to fix |
+| `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--check` only looks; `--remove` takes away what it started |
 | `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
@@ -1779,6 +1849,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it) |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
+| `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |
 | `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused. A name only earlier sessions of the same job left is taken over with its records. So is one only this same session's own tells name, from a time its herdr pane alone was called so |

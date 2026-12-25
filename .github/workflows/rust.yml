@@ -63,7 +63,6 @@ jobs:
     - name: Clippy for the Mac target
       timeout-minutes: 7
       run: scripts/clippy-mac.sh
-
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -161,7 +160,10 @@ jobs:
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
+    # For a version tag only (#2003): it was 4 to 9 of the job's minutes on main, and
+    # `clippy-mac` lints the same target on Linux, on every PR and every merge.
     - name: Clippy
+      if: startsWith(github.ref, 'refs/tags/v')
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
     - name: Run tests
@@ -352,6 +354,19 @@ jobs:
     - name: Install and launch the host as root
       timeout-minutes: 5
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
+    # One command from a clean HOME to a fleet (#1899): a real herdr, pinned, and stand-ins for the
+    # agent program and `gh`.
+    - name: "`agent-fleet setup` on a clean machine"
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 8
+      run: |
+        mkdir -p "$RUNNER_TEMP/herdr"
+        curl -fsSL -o "$RUNNER_TEMP/herdr/herdr" \
+          https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-linux-x86_64
+        echo "14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d  $RUNNER_TEMP/herdr/herdr" |
+          sha256sum -c -
+        chmod +x "$RUNNER_TEMP/herdr/herdr"
+        PATH="$RUNNER_TEMP/herdr:$PATH" scripts/setup-e2e.sh target/debug/agent-fleet
     # Whatever became of the step above, so that each failure is named.
     - name: "Web test: the Panes tab on tmux, against this hub"
       if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -668,6 +683,32 @@ jobs:
         brew install kirmalyshev/tap/agent-fleet
         brew test kirmalyshev/tap/agent-fleet
         agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet ${GITHUB_REF_NAME#v} "
+
+  # Each push to main saves a full set of Rust caches, so a few merges fill the 10 GB and the one
+  # read least, the Mac's, is dropped (#1563). Only the newest 2 of each job stay. It may delete,
+  # so it checks out nothing and runs no code of the crate; nothing waits for it, and it does not
+  # fail main. The Mac's cache of this run may still be in the making: the next run counts it.
+  prune-caches:
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [clippy, clippy-mac, test, host-install]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+    - name: Delete the superseded Rust caches
+      timeout-minutes: 3
+      env:
+        GH_TOKEN: ${{ github.token }}
+      # Listed newest first. A job is the key without its `rust-` or `rust2-` and its three hashes.
+      run: |
+        caches="repos/$GITHUB_REPOSITORY/actions/caches"
+        gh api --paginate "$caches?per_page=100&sort=created_at&direction=desc" --jq '.actions_caches[] | "\(.id) \(.key)"' |
+          awk '$2 ~ /^rust2?-/ { job = $2; sub(/^rust2?-/, "", job); sub(/-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*$/, "", job); if (++seen[job] > 2) print $1 }' |
+          while read -r id; do
+            gh api -X DELETE "$caches/$id" || echo "::warning::cache $id was not deleted"
+          done || echo "::warning::the superseded caches were not listed"
 
   # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
   lint-agents:

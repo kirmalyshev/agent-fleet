@@ -146,6 +146,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         replace_lead,
         pane_only,
         result,
+        give_up,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -155,6 +156,27 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     }
     if let Some(wt) = worktree {
         let state = ctx.state().await?;
+        if *give_up {
+            let host = ctx.host_name();
+            let caller = crate::signal::who(&host).await.map(|(agent, _)| agent);
+            let tree = crate::scan::real(wt);
+            let sock = std::env::var_os("HERDR_SOCKET_PATH").map(crate::mux::Mux::herdr);
+            let checked = crate::leftovers::may_give_up(
+                &state,
+                &host,
+                &ctx.paths.dir,
+                &tree,
+                caller.as_deref(),
+            );
+            let cleared = match checked {
+                Ok(()) => retire::close_idle_shells(sock.as_ref(), &tree).await,
+                refused => refused,
+            };
+            if let Err(why) = cleared {
+                eprintln!("{why}; nothing removed");
+                std::process::exit(1);
+            }
+        }
         let done = retire::run_path(&retire::PathArgs {
             state: &state,
             wt,
@@ -163,6 +185,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             machine: crate::fleet_config::machine_dir(&ctx.cli.instance),
             data_dir: &ctx.paths.dir,
             rule: false,
+            given_up: *give_up,
             prs: &crate::retire::gh_prs,
         })
         .await;

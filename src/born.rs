@@ -151,11 +151,31 @@ fn answered_path(output: &str) -> Option<String> {
         })
 }
 
+/// `resolve`, unless what the word names is not in the text: a variable or `$(…)`, or a
+/// relative path from a directory nobody knows.
+fn readable(path: &str, dir: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let rest = path.strip_prefix("$HOME/").unwrap_or(path);
+    if rest.contains(['$', '`']) {
+        return None;
+    }
+    let fixed = path.starts_with('/')
+        || (home.is_some() && (path.starts_with("~/") || path.starts_with("$HOME/")));
+    match dir {
+        Some(dir) => Some(resolve(path, dir, home)),
+        None => fixed.then(|| resolve(path, Path::new("/"), home)),
+    }
+}
+
 /// The paths `command` asked for a worktree at, run from `cwd`: what each
 /// `git [-C dir] worktree add` was given, and what `herdr worktree create` was given or
-/// answered.
-fn asked_paths(command: &str, output: &str, cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut at = cwd.to_path_buf();
+/// answered. `None` for one the text does not tell.
+fn asked_paths(
+    command: &str,
+    output: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Vec<Option<PathBuf>> {
+    let mut at = Some(cwd.to_path_buf());
     let mut out = Vec::new();
     for words in commands(command) {
         let program = words
@@ -167,11 +187,10 @@ fn asked_paths(command: &str, output: &str, cwd: &Path, home: Option<&Path>) -> 
         let args = &words[program + 1..];
         match words[program].rsplit('/').next() {
             Some("cd") => {
-                if let Some(to) = args.first().map(|d| resolve(d, &at, home))
-                    && to.is_dir()
-                {
-                    at = to;
-                }
+                at = args
+                    .first()
+                    .and_then(|d| readable(d, at.as_deref(), home))
+                    .filter(|to| to.is_dir());
             }
             Some("git") => {
                 let mut dir = at.clone();
@@ -181,16 +200,15 @@ fn asked_paths(command: &str, output: &str, cwd: &Path, home: Option<&Path>) -> 
                     if first == "-C"
                         && let Some(to) = args.get(1)
                     {
-                        dir = resolve(to, &dir, home);
+                        dir = readable(to, dir.as_deref(), home);
                     }
                     args = args.get(takes..).unwrap_or_default();
                 }
                 if let [worktree, add, rest @ ..] = args
                     && worktree == "worktree"
                     && add == "add"
-                    && let Some(path) = added_path(rest)
                 {
-                    out.push(resolve(path, &dir, home));
+                    out.push(added_path(rest).and_then(|p| readable(p, dir.as_deref(), home)));
                 }
             }
             _ => {
@@ -201,9 +219,8 @@ fn asked_paths(command: &str, output: &str, cwd: &Path, home: Option<&Path>) -> 
                     .windows(2)
                     .find(|p| p[0] == "--path")
                     .map(|p| p[1].clone());
-                if let Some(path) = given.or_else(|| answered_path(output)) {
-                    out.push(resolve(&path, &at, home));
-                }
+                let path = given.or_else(|| answered_path(output));
+                out.push(path.and_then(|p| readable(&p, at.as_deref(), home)));
             }
         }
     }
@@ -225,7 +242,10 @@ fn made_by(input: &Value, home: Option<&Path>, now: SystemTime) -> Vec<String> {
         None => response.as_str().unwrap_or_default().to_string(),
     };
     let mut out = Vec::new();
-    for path in asked_paths(command, &output, Path::new(cwd), home) {
+    for path in asked_paths(command, &output, Path::new(cwd), home)
+        .into_iter()
+        .flatten()
+    {
         let path = crate::scan::real(&path.to_string_lossy());
         let fresh = crate::sweep::made_at(&path)
             .and_then(|made| now.duration_since(made).ok())
@@ -271,6 +291,117 @@ pub async fn hook(
     for path in trees {
         record(&birth_of(&input, path, &agent, task.as_deref()));
     }
+}
+
+/// How long after a command began its tree may appear, when the command does not name it in
+/// words this can read (a path in a variable, herdr choosing it).
+const UNNAMED: Duration = Duration::from_secs(60);
+
+/// Whether a simple command of `line` adds or creates a worktree.
+fn makes_a_tree(line: &str) -> bool {
+    commands(line).iter().any(|words| {
+        words
+            .iter()
+            .any(|w| matches!(w.rsplit('/').next(), Some("git" | "herdr")))
+            && words
+                .windows(2)
+                .any(|p| p[0] == "worktree" && matches!(p[1].as_str(), "add" | "create"))
+    })
+}
+
+/// The shell command of a Claude Code `transcript` that made the tree at `tree`, born at
+/// `made`: one that adds or creates a worktree, run just before — and either naming this path,
+/// or naming one the text does not tell and run within `UNNAMED` of the birth.
+fn proof(transcript: &str, tree: &str, made: SystemTime, home: Option<&Path>) -> Option<String> {
+    let made = DateTime::<Utc>::from(made);
+    // The tree's time is coarser than the transcript's clock.
+    let early = chrono::Duration::seconds(5);
+    transcript.lines().find_map(|line| {
+        let line: Value = serde_json::from_str(line).ok()?;
+        let at = DateTime::parse_from_rfc3339(line["timestamp"].as_str()?)
+            .ok()?
+            .with_timezone(&Utc);
+        let after = (made - at + early).to_std().ok()?;
+        let cwd = Path::new(line["cwd"].as_str()?);
+        line["message"]["content"].as_array()?.iter().find_map(|c| {
+            let command = c["input"]["command"].as_str()?;
+            if c["type"] != "tool_use" || !makes_a_tree(command) {
+                return None;
+            }
+            let asked = asked_paths(command, "", cwd, home);
+            let named = asked
+                .iter()
+                .flatten()
+                .any(|p| crate::scan::real(&p.to_string_lossy()) == tree);
+            // Every path read and none this tree: the command made another one.
+            let unread = asked.is_empty() || asked.iter().any(Option::is_none);
+            if !named && !unread {
+                return None;
+            }
+            let limit = if named { FRESH } else { UNNAMED };
+            (after <= limit + Duration::from_secs(5)).then(|| command.to_string())
+        })
+    })
+}
+
+/// The transcript of the Claude session `session` under the config dir `config`.
+fn transcript_of(config: &Path, session: &str) -> Option<String> {
+    std::fs::read_dir(config.join("projects"))
+        .ok()?
+        .flatten()
+        .find_map(|dir| std::fs::read_to_string(dir.path().join(format!("{session}.jsonl"))).ok())
+}
+
+/// `worktree claim <path>`: marks a tree with no owner for the agent that asks, once its own
+/// transcript shows the command that made it. The answer is checked, never taken on trust.
+pub async fn claim(
+    paths: &Paths,
+    hub: Option<&str>,
+    token_file: Option<&Path>,
+    host: &str,
+    path: &str,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, bail};
+    let tree = crate::scan::real(path);
+    if crate::scan::worktree_gitdir(&tree).is_none() {
+        bail!("{tree} is no linked worktree");
+    }
+    if let Some(owner) = crate::scan::marked_agent(&tree) {
+        bail!("{tree} already has an owner: {owner}");
+    }
+    let (agent, _) = crate::signal::who(host)
+        .await
+        .context("run this in your agent's herdr pane")?;
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID")
+        .context("only a Claude Code session can be checked: CLAUDE_CODE_SESSION_ID is not set")?;
+    let home = crate::tmpdir::home();
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".claude")))
+        .context("no Claude config dir")?;
+    let transcript = transcript_of(&config, &session)
+        .with_context(|| format!("no transcript of session {session}"))?;
+    let made = crate::sweep::made_at(&tree).context("when the tree was made cannot be read")?;
+    let Some(command) = proof(&transcript, &tree, made, home.as_deref()) else {
+        bail!(
+            "your session's transcript has no `git worktree add` or `herdr worktree create` \
+             that made {tree}; nothing recorded"
+        );
+    };
+    let task = task_of(paths, hub, token_file, &agent).await;
+    let birth = Birth {
+        path: tree.clone(),
+        agent: agent.clone(),
+        session: Some(session),
+        task,
+        at: DateTime::<Utc>::from(made),
+        command: Some(command),
+    };
+    if !record(&birth) {
+        bail!("{tree} could not be marked");
+    }
+    Ok(format!("{tree} is recorded as made by {agent}"))
 }
 
 async fn task_of(
@@ -425,6 +556,43 @@ mod tests {
         assert_eq!(birth.session.as_deref(), Some("sid"));
         assert_eq!(birth.command.as_deref(), Some("git worktree add ../x"));
         assert_eq!(birth.task.as_deref(), Some("o/r#7"));
+    }
+
+    #[test]
+    fn a_claim_holds_only_for_the_command_that_made_the_tree() {
+        let (tmp, repo, tree) = fixture();
+        let made = crate::sweep::made_at(&tree).unwrap();
+        let line = |command: &str, before: i64| {
+            let at = DateTime::<Utc>::from(made) - chrono::Duration::seconds(before);
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": at.to_rfc3339(),
+                "cwd": repo,
+                "message": { "content": [
+                    { "type": "tool_use", "name": "Bash", "input": { "command": command } },
+                ] },
+            })
+            .to_string()
+        };
+        let holds = |command: &str, before: i64| {
+            proof(&line(command, before), &tree, made, Some(tmp.path())).is_some()
+        };
+        let named = "git worktree add ../trees/extra";
+        assert!(
+            holds(named, 300),
+            "it names the tree, then built for a while"
+        );
+        let unread = "git worktree add \"$DIR/x\"";
+        assert!(holds(unread, 2), "born as it ran");
+        assert!(holds("herdr worktree create --branch b", 2));
+        assert!(!holds(unread, 300), "another tree's time");
+        assert!(!holds("git worktree add ../trees/other", 2), "another tree");
+        assert!(!holds("git -C . worktree add ../trees/other -b x", 2));
+        assert!(holds("cd \"$D\" && git worktree add rel", 2), "from where?");
+        assert!(!holds(named, -60), "the tree was there before the command");
+        assert!(!holds("git worktree list", 2), "makes nothing");
+        assert!(!holds("echo worktree add", 2), "no program that makes one");
+        assert!(proof("not json\n", &tree, made, None).is_none());
     }
 
     #[test]

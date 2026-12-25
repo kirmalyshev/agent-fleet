@@ -604,6 +604,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             machine: host.cfg.config_dir.clone(),
                             data_dir: &host.cfg.data_dir,
                             rule: req.request.rule.is_some(),
+                            given_up: false,
                             prs: &crate::retire::gh_prs,
                         };
                         (
@@ -1891,6 +1892,7 @@ mod tests {
                 cpu_pct: None,
                 procs: None,
                 cwd: Some(f.wt().into()),
+                behind: None,
             }),
         )
         .into_event();
@@ -2099,6 +2101,7 @@ mod tests {
             s.hosts.insert(
                 h.into(),
                 crate::state::Host {
+                    with_cleanup: Vec::new(),
                     disk_free: 0,
                     disk_total: 0,
                     agents: 0,
