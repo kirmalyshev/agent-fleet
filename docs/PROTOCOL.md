@@ -2252,6 +2252,12 @@ also drops the session's live context size (the last request's input,
 `cache_read_input_tokens`; `used_percentage` is not a share of `context_window_size`, and
 `total_input_tokens` is the session's cumulative input, so neither is read, #458) into `claude-context/<agent>.json` in the instance's data
 dir, keyed by the pane's agent id so a rotation under the same name replaces its own snapshot.
+The snapshot keeps `used_percentage` too, when the program says it.
+
+At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
+no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it
+stands, then go on (#1883). It reads the snapshot of the session whose transcript the hook names,
+if written in the last 10 min.
 
 `agent-fleet coordinator` prints the machine's coordinator prompt with its connected repositories
 and the paths of their project rules. With `claude` or `omp` it starts that program in the current
