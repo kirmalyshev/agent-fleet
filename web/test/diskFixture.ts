@@ -49,7 +49,7 @@ const CLEANUPS: Cleanup[] = [
   [22, 'server', SERVER, 0, 74, 23, 32, 10, 0],
 ];
 
-/** Before the first of them: counted with shared files, so in the card's one older line only. */
+/** Before the first of them: counted with shared files, so drawn pale and said apart. */
 const OLDER: Cleanup[] = [
   [1, 'server', SERVER, 8, 139, 61, 0, 0, 3],
   [1, 'laptop', APP, 9, 98, 42, 11, 0, 4],

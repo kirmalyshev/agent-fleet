@@ -388,99 +388,141 @@ pub struct Report {
     pub cuts: Vec<Cut>,
 }
 
-/// `r` as measured exactly (#1895): without what was counted with shared files, and the day
-/// after the last such record. None where nothing is to be left out, and for a hub from before,
-/// whose cuts do not say which they are.
-fn exact(r: &Report) -> Option<(Report, NaiveDate)> {
-    let before = r
-        .cuts
-        .iter()
-        .filter(|c| c.high)
-        .map(|c| c.day)
-        .max()?
-        .succ_opt()?;
-    let mut by_day: BTreeMap<NaiveDate, Day> = BTreeMap::new();
-    for c in r.cuts.iter().filter(|c| !c.high) {
-        let day = by_day.entry(c.day).or_default();
-        *(if c.swept {
-            &mut day.swept
-        } else {
-            &mut day.retired
+/// One period of a report, the two ways of counting apart (#1995), as the board's card has it.
+#[derive(Debug, Default)]
+struct Span {
+    /// Measured exactly, of retires and of sweeps.
+    retired: u64,
+    swept: u64,
+    /// Counted with files a package cache shares too: less was really freed.
+    shared: u64,
+    /// Of the exact part only, as the averages are.
+    cleanups: u64,
+    days: u64,
+}
+
+/// The last `last` UTC days of `r` with today, or all of them. Needs the cuts and `since`.
+fn span(r: &Report, since: NaiveDate, last: Option<u64>) -> Span {
+    let today = since + chrono::Days::new(r.days.saturating_sub(1));
+    let start = last.map_or(since, |n| since.max(today - chrono::Days::new(n - 1)));
+    let mut out = Span::default();
+    for c in r.cuts.iter().filter(|c| c.day >= start) {
+        *(match (c.high, c.swept) {
+            (true, _) => &mut out.shared,
+            (false, true) => &mut out.swept,
+            (false, false) => &mut out.retired,
         }) += c.sum.bytes;
     }
-    let first = by_day.keys().next().copied();
-    let cleanups = r.cleanups - r.by_day.values().map(|d| d.high_cleanups).sum::<u64>();
-    let retired: u64 = by_day.values().map(|d| d.retired).sum();
-    let swept: u64 = by_day.values().map(|d| d.swept).sum();
-    let total = retired + swept;
-    let days = first.zip(r.since).map_or(0, |(first, since)| {
-        r.days
-            .saturating_sub((first - since.date_naive()).num_days().max(0) as u64)
+    // A cleanup of two repositories is in two cuts; the count of a day has it once.
+    out.cleanups = r
+        .by_day
+        .range(start..)
+        .map(|(_, d)| d.cleanups.saturating_sub(d.high_cleanups))
+        .sum();
+    let first = r.cuts.iter().filter(|c| !c.high).map(|c| c.day).min();
+    out.days = first.map_or(0, |first| {
+        (today - first.max(start))
+            .num_days()
+            .max(-1)
+            .saturating_add(1) as u64
     });
-    let exact = Report {
-        since: first.map(|d| d.and_time(Default::default()).and_utc()),
-        total,
-        retired,
-        swept,
-        high: r.high,
-        cleanups,
-        per_cleanup: total.checked_div(cleanups).unwrap_or(0),
-        days,
-        per_day: total.checked_div(days).unwrap_or(0),
-        by_day,
-        cuts: Vec::new(),
+    out
+}
+
+/// The three periods side by side; a sum of both ways of counting says it is one.
+fn periods(r: &Report, since: NaiveDate) -> String {
+    let size = crate::scan::bytes;
+    let spans = [
+        ("7 days", Some(7)),
+        ("30 days", Some(30)),
+        ("all time", None),
+    ]
+    .map(|(name, last)| (name, span(r, since, last)));
+    let mut out = format!("freed, by UTC days, since {since}\n");
+    for (name, s) in &spans {
+        let exact = s.retired + s.swept;
+        out.push_str(&match s.shared {
+            0 => format!("  {name:<8}  {}\n", size(exact)),
+            shared => format!(
+                "  {name:<8}  up to {}, {} of it exact\n",
+                size(exact + shared),
+                size(exact)
+            ),
+        });
+    }
+    if spans[2].1.shared > 0 {
+        out.push_str(
+            "\"up to\" counts files shared with a package cache too, so the real number is lower\n",
+        );
+    }
+    out.push_str("\nthe exact part        7 days   30 days  all time\n");
+    let mut row = |name: &str, of: &dyn Fn(&Span) -> String| {
+        out.push_str(&format!("{name:<19}"));
+        for (_, s) in &spans {
+            out.push_str(&format!("{:>10}", of(s)));
+        }
+        out.push('\n');
     };
-    Some((exact, before))
+    row("removed worktrees", &|s| size(s.retired));
+    row("disk sweeps", &|s| size(s.swept));
+    row("cleanups", &|s| s.cleanups.to_string());
+    row("per cleanup", &|s| {
+        size((s.retired + s.swept).checked_div(s.cleanups).unwrap_or(0))
+    });
+    row("days", &|s| s.days.to_string());
+    row("per day", &|s| {
+        size((s.retired + s.swept).checked_div(s.days).unwrap_or(0))
+    });
+    out
 }
 
 pub fn render(r: &Report) -> String {
     let size = crate::scan::bytes;
-    if r.since.is_none() {
+    let Some(since) = r.since.map(|s| s.date_naive()) else {
         return "nothing on record: no retire or disk sweep has freed space yet\n".into();
-    }
-    let left_out = exact(r);
-    let (r, before) = match &left_out {
-        Some((r, before)) => (r, Some(*before)),
-        None => (r, None),
     };
-    let older = before.map(|day| {
+    // A hub from before gives no cuts: its totals are all there is.
+    let mut out = if r.cuts.is_empty() {
         format!(
-            "and up to {} before {day}, counted with shared files\n",
-            size(r.high)
+            "freed {} since {since}\n  removed worktrees {}\n  disk sweeps {}\n{} cleanups, {} each; {} days, {} a day\n",
+            size(r.total),
+            size(r.retired),
+            size(r.swept),
+            r.cleanups,
+            size(r.per_cleanup),
+            r.days,
+            size(r.per_day),
         )
-    });
-    let Some(since) = r.since else {
-        return format!(
-            "nothing measured exactly yet\n{}",
-            older.unwrap_or_default()
-        );
+    } else {
+        periods(r, since)
     };
-    let mut out = format!(
-        "freed {} since {}\n  removed worktrees {}\n  disk sweeps {}\n{} cleanups, {} each; {} days, {} a day\n",
-        size(r.total),
-        since.format("%Y-%m-%d"),
-        size(r.retired),
-        size(r.swept),
-        r.cleanups,
-        size(r.per_cleanup),
-        r.days,
-        size(r.per_day),
-    );
-    if let Some(older) = older {
-        out.push_str(&older);
-    } else if r.high > 0 {
+    // Nor which of its cuts were counted with shared files.
+    if r.high > 0 && !r.cuts.iter().any(|c| c.high) {
         out.push_str(&format!(
             "{} of it was counted before files shared with a package cache were left out: it counts shared files too, so the real number is lower\n",
             size(r.high)
         ));
     }
-    out.push_str("\nday         worktrees  sweeps\n");
+    let mut shared: BTreeMap<NaiveDate, u64> = BTreeMap::new();
+    for c in r.cuts.iter().filter(|c| c.high) {
+        *shared.entry(c.day).or_default() += c.sum.bytes;
+    }
+    out.push_str("\nday         worktrees     sweeps");
+    out.push_str(if shared.is_empty() {
+        "\n"
+    } else {
+        "  of them shared\n"
+    });
     for (day, d) in &r.by_day {
         out.push_str(&format!(
-            "{day}  {:>9}  {}\n",
+            "{day}  {:>9}  {:>9}",
             size(d.retired),
             size(d.swept)
         ));
+        if let Some(n) = shared.get(day) {
+            out.push_str(&format!("  {:>14}", size(*n)));
+        }
+        out.push('\n');
     }
     out
 }
@@ -723,20 +765,40 @@ mod tests {
         );
         assert_eq!(
             render(&r),
-            "freed 1.0 GB since 2026-03-04\n  removed worktrees 0 B\n  disk sweeps 1.0 GB\n\
-             1 cleanups, 1.0 GB each; 2 days, 500.0 MB a day\n\
-             and up to 2.0 GB before 2026-03-03, counted with shared files\n\
-             \nday         worktrees  sweeps\n2026-03-04        0 B  1.0 GB\n"
+            "freed, by UTC days, since 2026-03-02\n\
+             \x20 7 days    up to 3.0 GB, 1.0 GB of it exact\n\
+             \x20 30 days   up to 3.0 GB, 1.0 GB of it exact\n\
+             \x20 all time  up to 3.0 GB, 1.0 GB of it exact\n\
+             \"up to\" counts files shared with a package cache too, so the real number is lower\n\
+             \nthe exact part        7 days   30 days  all time\n\
+             removed worktrees         0 B       0 B       0 B\n\
+             disk sweeps            1.0 GB    1.0 GB    1.0 GB\n\
+             cleanups                    1         1         1\n\
+             per cleanup            1.0 GB    1.0 GB    1.0 GB\n\
+             days                        2         2         2\n\
+             per day              500.0 MB  500.0 MB  500.0 MB\n\
+             \nday         worktrees     sweeps  of them shared\n\
+             2026-03-02     2.0 GB        0 B          2.0 GB\n\
+             2026-03-04        0 B     1.0 GB\n"
+        );
+        // Ten days on, the last 7 hold nothing, and 30 all of it.
+        let later = render(&t.report("2026-03-14T12:00:00Z".parse().unwrap()));
+        assert!(
+            later.contains("\n  7 days    0 B\n  30 days   up to 3.0 GB"),
+            "{later}"
         );
         // A hub from before does not say which cuts are which: its total, and the warning.
         let mut old = r.clone();
         old.cuts.iter_mut().for_each(|c| c.high = false);
         let text = render(&old);
+        assert!(text.contains("  all time  3.0 GB\n"), "{text}");
+        assert!(text.contains("2.0 GB of it was counted"), "{text}");
+        old.cuts.clear();
+        let text = render(&old);
         assert!(
             text.starts_with("freed 3.0 GB since 2026-03-02\n"),
             "{text}"
         );
-        assert!(text.contains("2.0 GB of it was counted"), "{text}");
         assert_eq!(
             render(&Tally::default().report(Utc::now())),
             "nothing on record: no retire or disk sweep has freed space yet\n"
@@ -788,10 +850,10 @@ mod tests {
         assert_eq!(of(false, false) + of(false, true), r.total - r.high);
         let day = r.by_day.values().next().unwrap();
         assert_eq!((day.cleanups, day.high_cleanups), (4, 2));
-        let (exact, before) = exact(&r).unwrap();
+        let s = span(&r, "2026-03-02".parse().unwrap(), None);
         assert_eq!(
-            (exact.total, exact.cleanups, exact.days, before.to_string()),
-            (3_000_000_000, 2, 1, "2026-03-03".to_string())
+            (s.retired + s.swept, s.shared, s.cleanups, s.days),
+            (3_000_000_000, 11_000_000_000, 2, 1)
         );
     }
 

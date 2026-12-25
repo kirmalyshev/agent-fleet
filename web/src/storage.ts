@@ -7,6 +7,9 @@ export const MENU = 'agent-fleet-menu';
 /** The leads whose teams a person opened (#1718). */
 export const TEAMS = 'agent-fleet-teams';
 
+/** The disk card's filter by time (#1995). */
+export const DISK_PERIOD = 'agent-fleet-disk-period';
+
 /** localStorage, or nothing where the browser refuses it: a choice then lasts until a reload. */
 export function load(key: string): string | null {
   try {
