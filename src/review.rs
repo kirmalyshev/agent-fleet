@@ -4161,6 +4161,11 @@ mod tests {
         let (_d, tree, sha) = git_tree();
         let t = tree.to_string_lossy().into_owned();
         let (s, r) = running_review(&t, &sha, RELEASE_TOML);
+        // #902: an idle that only a file's words told releases no pane.
+        assert!(
+            release::due(&s, "h", "s", &r, &|_| true).is_empty(),
+            "unproven"
+        );
         let got = release::due(&s, "h", "s", &r, &|_| false);
         let [d] = got.as_slice() else {
             panic!("{got:?}")
