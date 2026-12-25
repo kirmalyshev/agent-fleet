@@ -1,5 +1,5 @@
 //! The pairing link `agent-fleet pair` prints and its QR code holds:
-//! `agentfleet://pair?v=1&a=<host:port>&k=<64 hex>&c=<32 hex>`.
+//! `agentfleet://pair?v=1&a=<host:port>&k=<64 hex>&c=<32 hex>`, and `&name=` if the hub has one.
 //!
 //! A link comes from a camera or a clipboard, so anything else in it is refused.
 
@@ -17,6 +17,7 @@ pub struct PairLink {
     pub(crate) address: String,
     pub(crate) hub_key: [u8; 32],
     pub(crate) code: Zeroizing<[u8; 16]>,
+    pub(crate) name: Option<String>,
 }
 
 impl PairLink {
@@ -24,6 +25,19 @@ impl PairLink {
     pub fn address(&self) -> &str {
         &self.address
     }
+
+    /// What the hub calls itself. Its word, not proof of anything: show the address beside it.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+/// A hub's name: 1 to 32 of letters, digits, `.`, `_` and `-`.
+fn is_name(text: &str) -> bool {
+    (1..=32).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// Without the code.
@@ -65,7 +79,7 @@ impl FromStr for PairLink {
             return Err(LinkError::NotALink);
         }
         let query = text.strip_prefix(PREFIX).ok_or(LinkError::NotALink)?;
-        let [mut v, mut a, mut k, mut c] = [None; 4];
+        let [mut v, mut a, mut k, mut c, mut name] = [None; 5];
         for part in query.split('&') {
             let (name, value) = part.split_once('=').ok_or(LinkError::Malformed)?;
             let slot = match name {
@@ -73,6 +87,7 @@ impl FromStr for PairLink {
                 "a" => &mut a,
                 "k" => &mut k,
                 "c" => &mut c,
+                "name" => &mut name,
                 _ => return Err(LinkError::Malformed),
             };
             if slot.replace(value).is_some() {
@@ -85,7 +100,11 @@ impl FromStr for PairLink {
         let address = a.filter(|a| is_address(a)).ok_or(LinkError::Malformed)?;
         let hub_key = k.and_then(unhex::<32>).ok_or(LinkError::Malformed)?;
         let code = c.and_then(unhex::<16>).ok_or(LinkError::Malformed)?;
+        if name.is_some_and(|n| !is_name(n)) {
+            return Err(LinkError::Malformed);
+        }
         Ok(PairLink {
+            name: name.map(str::to_owned),
             address: address.to_owned(),
             hub_key,
             code: Zeroizing::new(code),
@@ -180,6 +199,31 @@ mod tests {
             assert_eq!(got, why, "{text}");
             assert!(!format!("{got} {got:?}").contains("cdcd"));
         }
+    }
+
+    #[test]
+    fn a_name_is_read_when_it_is_of_its_shape() {
+        let good = link("h:1");
+        assert_eq!(good.parse::<PairLink>().unwrap().name(), None);
+        for name in ["a", "Demo-hub_2.local", &"n".repeat(32)] {
+            let read: PairLink = format!("{good}&name={name}").parse().unwrap();
+            assert_eq!(read.name(), Some(name));
+        }
+        for name in [
+            "",
+            &"n".repeat(33),
+            "a b",
+            "a%20b",
+            "a+b",
+            "hub/1",
+            "é",
+            "<b>",
+        ] {
+            let got = format!("{good}&name={name}").parse::<PairLink>();
+            assert_eq!(got.unwrap_err(), LinkError::Malformed, "{name:?}");
+        }
+        let twice = format!("{good}&name=a&name=b").parse::<PairLink>();
+        assert_eq!(twice.unwrap_err(), LinkError::Malformed);
     }
 
     #[test]

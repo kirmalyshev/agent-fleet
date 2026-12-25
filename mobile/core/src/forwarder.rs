@@ -5,14 +5,14 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use zeroize::Zeroizing;
 
@@ -32,6 +32,8 @@ pub struct Forwarder {
     port: u16,
     secret: Arc<Zeroizing<String>>,
     task: JoinHandle<()>,
+    /// Who the listener accepted, for [`Forwarder::alive`].
+    accepted: broadcast::Sender<SocketAddr>,
 }
 
 impl Drop for Forwarder {
@@ -59,8 +61,36 @@ impl Forwarder {
             secret: secret.clone(),
             hub,
         });
-        let task = tokio::spawn(accept(listener, door));
-        Ok(Self { port, secret, task })
+        let (accepted, _) = broadcast::channel(64);
+        let task = tokio::spawn(accept(listener, door, accepted.clone()));
+        Ok(Self {
+            port,
+            secret,
+            task,
+            accepted,
+        })
+    }
+
+    /// Whether this forwarder still holds its port: the system can take a suspended app's socket
+    /// away, and another app can then listen there. A connection is made and awaited at our own
+    /// listener; nothing is sent over it.
+    pub async fn alive(&self) -> bool {
+        let mut accepted = self.accepted.subscribe();
+        let ours = async {
+            let probe = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
+                .await
+                .ok()?;
+            let from = probe.local_addr().ok()?;
+            loop {
+                match accepted.recv().await {
+                    Ok(peer) if peer == from => return Some(()),
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        };
+        let found = tokio::time::timeout(Duration::from_secs(1), ours).await;
+        matches!(found, Ok(Some(())))
     }
 
     /// The origin the web view stays on: navigation anywhere else is not the app's page.
@@ -75,7 +105,7 @@ impl Forwarder {
     }
 }
 
-async fn accept(listener: TcpListener, door: Arc<Door>) {
+async fn accept(listener: TcpListener, door: Arc<Door>, accepted: broadcast::Sender<SocketAddr>) {
     // Oldest first; dropping one's end ends its wait for the head.
     let mut unproven = VecDeque::<oneshot::Sender<()>>::new();
     // Dropped with this task, and every connection with it.
@@ -83,7 +113,10 @@ async fn accept(listener: TcpListener, door: Arc<Door>) {
     loop {
         while connections.try_join_next().is_some() {}
         let client = match listener.accept().await {
-            Ok((client, _)) => client,
+            Ok((client, peer)) => {
+                let _ = accepted.send(peer);
+                client
+            }
             Err(_) => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;

@@ -1,0 +1,139 @@
+// Drives the app on a simulator or emulator through Appium, in its web view. Invented hubs.
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {mkdirSync, writeFileSync} from 'node:fs';
+import {remote} from 'webdriverio';
+
+const [system, app, work] = process.argv.slice(2);
+const isIos = system === 'ios';
+const appId = 'io.github.kirmalyshev.agentfleet.phone';
+const out = `${work}/out`;
+mkdirSync(out, {recursive: true});
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const hubs = (...args) => execFileSync(`${import.meta.dirname}/hubs.sh`, [args[0], args[1], work, ...args.slice(2)], {encoding: 'utf8'}).trim();
+
+const driver = await remote({
+  hostname: '127.0.0.1',
+  port: 4723,
+  logLevel: 'warn',
+  connectionRetryTimeout: 900000,
+  capabilities: isIos
+    ? {platformName: 'iOS', 'appium:automationName': 'XCUITest', 'appium:udid': process.env.UDID, 'appium:app': app, 'appium:wdaLaunchTimeout': 600000, 'appium:newCommandTimeout': 600, 'appium:webviewConnectTimeout': 30000}
+    : {platformName: 'Android', 'appium:automationName': 'UiAutomator2', 'appium:app': app, 'appium:newCommandTimeout': 600},
+});
+
+async function inWeb() {
+  await driver.waitUntil(async () => (await driver.getContexts()).some(c => String(c.id ?? c).startsWith('WEBVIEW')), {timeout: 60000, timeoutMsg: 'no web view'});
+  const found = (await driver.getContexts()).map(c => String(c.id ?? c)).find(c => c.startsWith('WEBVIEW'));
+  await driver.switchContext(found);
+}
+const page = script => driver.execute(script);
+const until = (script, what, timeout = 60000) => driver.waitUntil(() => page(script).catch(() => false), {timeout, interval: 500, timeoutMsg: what});
+const onScreen = id => until(`return location.hostname !== '127.0.0.1' && document.getElementById('${id}')?.hidden === false`, `never on #${id}`);
+const onBoard = (what = 'the board never came', timeout) => until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
+const said = text => until(`return document.getElementById('said')?.textContent.includes(${JSON.stringify(text)})`, `never said: ${text}`);
+const click = selector => page(`document.querySelector(${JSON.stringify(selector)}).click()`);
+const toHubs = async () => {
+  await click('button[aria-label="Hubs"]');
+  await onScreen('home');
+};
+const listed = () => page(`return [...document.querySelectorAll('#list li button:first-child')].map(b => b.textContent)`);
+const openHub = name => page(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith(${JSON.stringify(name)})).click()`);
+/** What `script` resolves to in the page. */
+const awaited = script => driver.executeAsync(`const done = arguments[arguments.length - 1]; (async () => { ${script} })().then(done, e => done('threw: ' + e));`);
+
+async function pair(which) {
+  const link = `${hubs('link', which)}&name=demo-${which}`;
+  await (await driver.$('#link')).setValue(link);
+  await click('#read');
+  await onScreen('confirm');
+  const who = await page(`return document.getElementById('who').textContent`);
+  assert.match(who, new RegExp(`^demo-${which} \\(.+:\\d+\\)$`), 'the name and the address are shown first');
+  await (await driver.$('#device')).setValue('e2e');
+  await click('#pair');
+  await onBoard();
+}
+
+const results = [];
+async function step(name, run) {
+  try {
+    results.push({name, ok: true, note: await run()});
+  } catch (e) {
+    results.push({name, ok: false, note: String(e.message).slice(0, 800)});
+  }
+  console.log(JSON.stringify(results.at(-1)));
+  writeFileSync(`${out}/results.json`, JSON.stringify(results, null, 2));
+  await driver.saveScreenshot(`${out}/${name}.png`).catch(() => {});
+}
+
+await inWeb();
+if (!isIos)
+  await step('00-keyboard-is-told-no-suggestions', async () => {
+    await onScreen('home');
+    await (await driver.$('#link')).click();
+    await sleep(3000);
+    const types = execFileSync('adb', ['shell', 'dumpsys', 'input_method'], {encoding: 'utf8'}).match(/inputType=0x[0-9a-f]+/g) ?? [];
+    // TEXT, VARIATION_VISIBLE_PASSWORD, FLAG_NO_SUGGESTIONS.
+    assert.ok(types.includes('inputType=0x80091'), `the keyboard was told ${types.join(' ')}`);
+  });
+await step('01-pairs-and-shows-the-board', async () => {
+  await onScreen('home');
+  await pair('a');
+});
+await step('02-the-hubs-page-may-call-nothing', async () => {
+  for (const command of ['hubs', 'open', 'forget', 'start_over', 'plugin:barcode-scanner|scan', 'plugin:event|listen']) {
+    const got = await awaited(`return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, {id: 'x'}).then(() => 'allowed', e => 'refused: ' + e);`);
+    assert.match(String(got), /^refused/, `${command}: ${got}`);
+  }
+});
+await step('03-the-hubs-page-goes-nowhere-else', async () => {
+  const origin = await page('return location.origin');
+  for (const to of ['https://example.com/', 'http://127.0.0.1:1/', isIos ? 'tauri://localhost/' : 'http://tauri.localhost/']) {
+    await page(`location.assign(${JSON.stringify(to)})`);
+    await sleep(3000);
+    assert.equal(await page('return location.origin'), origin, `went to ${to}`);
+  }
+});
+await step('04-a-second-hub-is-a-second-write-to-the-key-store', async () => {
+  await toHubs();
+  await pair('b');
+  await toHubs();
+  assert.equal((await listed()).length, 2);
+});
+await step('05-both-are-there-after-a-restart', async () => {
+  await driver.switchContext('NATIVE_APP');
+  const id = isIos ? {bundleId: appId} : {appId};
+  await driver.execute('mobile: terminateApp', id);
+  await driver.execute('mobile: activateApp', id);
+  await sleep(5000);
+  await inWeb();
+  await onScreen('home');
+  const names = await listed();
+  assert.deepEqual(names.map(n => n.split(' ')[0]), ['demo-a', 'demo-b']);
+});
+await step('06-a-hub-that-is-away-comes-back-by-itself', async () => {
+  hubs('stop', 'a');
+  await openHub('demo-a');
+  await said('hub not reachable');
+  hubs('start', 'a');
+  await onBoard('it did not come back', 90000);
+});
+await step('07-after-the-background', async () => {
+  await driver.switchContext('NATIVE_APP');
+  await driver.execute('mobile: backgroundApp', {seconds: 30});
+  await sleep(3000);
+  await inWeb();
+  await onBoard('no board after the background');
+  const status = await awaited(`return (await fetch('/board')).status;`);
+  assert.equal(status, 200);
+});
+await step('08-a-removed-phone-is-told', async () => {
+  hubs('remove', 'a', 'e2e');
+  await toHubs();
+  await openHub('demo-a');
+  await said('does not let this phone in');
+});
+
+await driver.deleteSession();
+console.log(JSON.stringify(results, null, 2));
+process.exitCode = results.every(r => r.ok) ? 0 : 1;

@@ -196,7 +196,9 @@ fn through(forwarder: &Forwarder, path: &str) -> String {
 async fn a_phone_pairs_with_two_hubs_and_reads_their_boards() {
     let (one, two) = (scratch(), scratch());
     let phone = phone();
-    let first = phone.pair(&read_link(&one.link()), "pocket").await.unwrap();
+    let named = format!("{}&name=demo-hub", one.link());
+    let first = phone.pair(&read_link(&named), "pocket").await.unwrap();
+    assert_eq!(first.name.as_deref(), Some("demo-hub"));
     let second = phone.pair(&read_link(&two.link()), "pocket").await.unwrap();
     assert_eq!(first.address, one.phones);
     assert_eq!(phone.list().unwrap(), [first.clone(), second.clone()]);
