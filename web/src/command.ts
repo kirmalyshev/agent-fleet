@@ -6,7 +6,7 @@
 const PROGRAMS: Record<string, string> = {
   'agent-fleet': 'ask attach doctor host hub init kill repo restart retire setup share spawn ui update',
   apt: 'install remove update upgrade', brew: 'install services tap uninstall update upgrade',
-  bun: 'add install run test x', cargo: 'build clippy fmt install run test', cd: '', chmod: '', chown: '', claude: 'mcp', codex: 'mcp', curl: '',
+  bun: 'add install run test x', cargo: 'build clippy fmt install run test', cd: '', chmod: '', chown: '', claude: 'mcp', codex: 'mcp', curl: '', echo: '',
   docker: 'build compose down exec logs ps pull restart rm run stop up', gh: 'api auth issue pr release repo run workflow',
   git: 'add branch checkout clone commit diff fetch log merge pull push rebase remote reset revert stash status switch tag worktree',
   herdr: 'session', journalctl: '', kill: '', kubectl: 'apply delete describe get logs rollout', npm: 'ci install run test', npx: '', pip: 'install',
@@ -18,6 +18,23 @@ const PROGRAMS: Record<string, string> = {
 const PROSE = /^(a|an|and|are|be|can|for|from|i|if|in|is|it|me|my|no|not|of|on|or|please|so|that|the|then|this|to|was|we|will|with|yes|you|your|yourself)$/i;
 /** What says that a command follows: nothing before it, a colon, or being told to run it. */
 const INTRODUCED = /(^\s*(?:[-•]\s+|\d+[.)]\s+)?|:\s*|\b(?:run|runs|paste|type|execute)\s+|выполните\s+)$/i;
+
+/** What forbids: a command after it is shown, never offered. */
+const FORBIDDEN = /(?<!\p{L})(not|never|avoid|dont|cannot|forbidden|не|нельзя|никогда)(?!\p{L})|n['’]t(?!\p{L})/iu;
+/** Whether the sentence `text` ends in forbids what follows. */
+const isForbidding = (text: string) => FORBIDDEN.test(text.split(/[.!?]\s+/).at(-1)!);
+
+/** Whether every quote of a command is closed, as a shell reads them. */
+function isClosed(command: string) {
+  let quote = '';
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === '\\' && quote !== "'") i++;
+    else if (quote) quote = c === quote ? '' : quote;
+    else if (c === '"' || c === "'") quote = c;
+  }
+  return !quote;
+}
 
 /** Told to run it, not only at the start of a line. */
 const TOLD = /(:|\b(?:run|runs|paste|type|execute)|выполните)\s+$/i;
@@ -35,7 +52,6 @@ const isSign = (program: string, word: string, at: number) =>
 function words(text: string, from: number) {
   const found: {word: string; from: number; to: number}[] = [];
   let isOpen = false;
-  let isMarked = false;
   const next = /\s*((?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'`]|(?<=[^\s=])')+|["'`])/y;
   next.lastIndex = from;
   for (let match = next.exec(text); match; match = next.exec(text)) {
@@ -48,19 +64,15 @@ function words(text: string, from: number) {
     const isAside = closed >= 0 && !word.slice(0, closed).includes('(') && !/["']/.test(word);
     if (isAside) word = word.slice(0, closed);
     const bare = word.replace(/"[^"]*"|'[^']*'/g, '');
-    if (/^[,;—–]$/.test(word)) {
-      isMarked = true;
-      break;
-    }
+    if (/^[,—–]$/.test(word)) break;
     if (PROSE.test(word) || /[^\x00-\x7f]/.test(bare)) break;
     // A sentence's mark ends the word, and the command with it.
-    const ends = /(?<=[\w"'/)~])[.,;:?!]+$/.exec(word);
+    const ends = /(?<=[\w"')~])[.,:?!]+$/.exec(word);
     if (ends) word = word.slice(0, ends.index);
     found.push({word, from: start, to: start + word.length});
-    isMarked = !!ends;
     if (ends || isAside) break;
   }
-  return {found, isOpen, isMarked};
+  return {found, isOpen};
 }
 
 /** The bare commands of a stretch of a line that holds no backtick. */
@@ -75,34 +87,52 @@ function bare(line: string, from: number, to: number): Found[] {
     const quote = line[at - 1] === '"' || line[at - 1] === "'" ? line[at - 1] : null;
     const closes = quote ? line.indexOf(quote, at) : -1;
     const stretch = line.slice(0, closes < 0 ? to : closes);
-    const {found, isOpen, isMarked} = words(stretch, at + name.length);
+    const {found, isOpen} = words(stretch, at + name.length);
     // Nothing inside an open quote is a command of its own.
     if (isOpen) program.lastIndex = to;
-    // `compose down`: a subcommand after subcommands is one too.
-    let opening = 0;
-    while (opening < found.length && isSubcommand(name, found[opening].word)) opening++;
-    const signs = found.flatMap((w, i) => (i < opening || isSign(name, w.word, i) || /^(&&|\|\|?)$/.test(found[i - 1]?.word ?? '') ? [i] : []));
+    // After `&&`, `|`, `;` or `sudo` a program of its own speaks, its subcommands with it.
+    let current = name;
+    let since = 0;
+    const signs = found.flatMap(({word}, i) => {
+      const before = i ? found[i - 1].word : name;
+      const isNext = /^(&&|\|\|?)$|;$/.test(before) || before === 'sudo';
+      if (isNext && isProgram(word)) {
+        current = word;
+        since = i + 1;
+        return [i];
+      }
+      // `compose down`: a subcommand after subcommands is one too.
+      const isChained = found.slice(since, i + 1).every(w => isSubcommand(current, w.word));
+      return /^(&&|\|\|?)$/.test(before) || isChained || isSign(current, word, i - since) ? [i] : [];
+    });
     if (!signs.length) continue;
     const last = signs.at(-1)!;
     const reached = found.at(-1)!.to;
     // A subcommand alone names a command; anything more is one to type.
     const isTyped = signs.some(i => !isSubcommand(name, found[i].word));
-    // What is left of the line, but for its closing mark.
-    const isWhole = !isOpen && /^[.?!;:]?\s*$/.test(stretch.slice(reached));
-    const tail = found.slice(last + 1).map(w => w.word).filter(w => !isSubcommand(name, w));
+    const rest = stretch.slice(reached);
+    const tail = found.slice(last + 1).map(w => w.word).filter(w => !isSubcommand(current, w));
     const reads = tail.length > 2 || tail.some(w => /^[a-z]+(s|ed|ing)$/.test(w));
-    // A quoted command ends at its quote. A bare one is certain when introduced, and either its
-    // line runs out with no prose or a mark sets the closing words apart.
+    // After a `;` stands another command, or the sentence goes on.
+    const isSplit = found.some((w, i) => /;$/.test(w.word) && !isProgram(found[i + 1]?.word ?? ''));
     const before = line.slice(0, quote ? at - 1 : at);
+    // Copy gives the whole or nothing. A quoted command ends at its quote, with no shell text
+    // after it; a bare one is the rest of its line, but for a sentence's dot after a plain word.
+    const isWhole = quote
+      ? closes >= 0 && !rest.trim() && !/^\s*([;&|<>])/.test(line.slice(closes + 1))
+      : /^\s*$/.test(rest) || (rest.trim() === '.' && (/["']$/.test(found.at(-1)!.word) || !/[/=*]/.test(found.at(-1)!.word)));
     const isCertain =
       !isOpen &&
-      !/<[\w-]+>|[\\|&]$/.test(line.slice(at, reached)) &&
-      (quote
-        ? closes >= 0 && isWhole && (isTyped || TOLD.test(before))
-        : INTRODUCED.test(before) && ((isWhole && !reads) || (isMarked && isTyped && /:\s*$/.test(before))));
+      isWhole &&
+      !isSplit &&
+      !isForbidding(before) &&
+      isClosed(line.slice(at, reached)) &&
+      !/<[\w-]+>|[\\|&;]$/.test(line.slice(at, reached)) &&
+      (quote ? isTyped || TOLD.test(before) : INTRODUCED.test(before) && !reads);
     // A flag that closes the sentence's part takes its value with it.
-    const hasValue = isFlag(found[last].word) && last === found.length - 2;
-    const end = isCertain ? reached : found[hasValue ? last + 1 : last].to;
+    const hasValue = isFlag(found[last].word) && !found[last].word.endsWith(';') && last === found.length - 2;
+    const upTo = found[hasValue ? last + 1 : last];
+    const end = isCertain ? reached : upTo.to - (upTo.word.endsWith(';') ? 1 : 0);
     commands.push({from: at, to: end, command: line.slice(at, end), isCertain});
     // Nothing inside an open quote is a command of its own.
     program.lastIndex = isOpen ? to : end;
@@ -120,7 +150,7 @@ export function commandsIn(line: string): Found[] {
     const [name, ...rest] = span[1].trim().split(/\s+/);
     const isAlone = /^\s*[.?!]?\s*$/.test(line.slice(last));
     const before = line.slice(0, span.index);
-    if (isProgram(name) && rest.length && !/<[\w-]+>/.test(span[1]) && INTRODUCED.test(before) && (isAlone || /\b(run|paste|type|execute)\s+$|выполните\s+$/i.test(before))) {
+    if (isProgram(name) && rest.length && !/<[\w-]+>/.test(span[1]) && isClosed(span[1]) && !isForbidding(before) && INTRODUCED.test(before) && (isAlone || /\b(run|paste|type|execute)\s+$|выполните\s+$/i.test(before))) {
       commands.push({from: span.index, to: last, command: span[1].trim(), isCertain: true});
     }
   }
@@ -128,45 +158,73 @@ export function commandsIn(line: string): Found[] {
   return commands;
 }
 
+export type Command = {machine?: string; command: string};
+/** Words, and the commands to copy that stand right under their last line. */
+export type Part = {words: string; commands: Command[]};
+
 /**
  * A text's words and, apart from them, the commands to copy. A command that ends its line leaves
  * the words, which keep what introduced it; one in the middle of a sentence stays there as code.
- * `isKept`: every word stays, as a question's do.
+ * `parts` keeps the order of the text; the `$ ` lines close it. `isKept`: every word stays, as a
+ * question's do.
  */
-export function formatted(text: string, isKept = false): {words: string; commands: {machine?: string; command: string}[]} {
+export function formatted(text: string, isKept = false): {words: string; commands: Command[]; parts: Part[]} {
   const out: string[] = [];
-  const commands: {machine?: string; command: string}[] = [];
+  const parts: Part[] = [];
+  const marks: Command[] = [];
+  const found: Command[] = [];
+  let from = 0;
+  const under = (commands: Command[]) => {
+    found.push(...commands);
+    parts.push({words: out.slice(from).join('\n'), commands});
+    from = out.length;
+  };
   let isFenced = false;
+  // The line before forbade what it introduced.
+  let isBanned = false;
   for (const line of text.split('\n')) {
     const trimmed = line.replace(/[ \r]+$/, '');
     if (/^\s*```/.test(trimmed)) {
       isFenced = !isFenced;
+      if (!isFenced) isBanned = false;
       continue;
     }
     // The line `agent-fleet ask --run` writes, `$ <machine>: <command>` (`src/state/asks.rs`), or one by hand.
     const marked = /^\$ (?:([^\s]+): )?(.*)$/s.exec(trimmed);
-    const own = marked?.[2].replace(/^ +/, '') || (isFenced ? trimmed.trim() : '');
+    const own = marked?.[2].replace(/^ +/, '');
     if (own) {
-      commands.push({machine: marked?.[1], command: own});
+      marks.push({machine: marked![1], command: own});
       if (isKept) out.push(`\`${own}\``);
+      continue;
+    }
+    if (isFenced) {
+      if (!trimmed) continue;
+      if (isBanned) out.push(`\`${trimmed.trim()}\``);
+      else under([{command: trimmed.trim()}]);
       continue;
     }
     let words = '';
     let done = 0;
-    for (const {from, to, command, isCertain} of commandsIn(line)) {
+    const commands: Command[] = [];
+    for (const {from: at, to, command, isCertain: isSure} of commandsIn(line)) {
+      const isCertain = isSure && !isBanned;
       const isLast = /^[.?!]?\s*$/.test(line.slice(to));
       if (isCertain) commands.push({command});
-      words += line.slice(done, from);
+      words += line.slice(done, at);
       if (isCertain && isLast && !isKept) {
         words = words.replace(/^\s*(?:[-•]\s*|\d+[.)]\s*)$/, '').trimEnd();
         done = line.length;
         break;
       }
-      words += line[from] === '`' ? line.slice(from, to) : `\`${command}\``;
+      words += line[at] === '`' ? line.slice(at, to) : `\`${command}\``;
       done = to;
     }
     words += line.slice(done);
-    if (words || (!line && !isFenced)) out.push(words);
+    if (words || !line) out.push(words);
+    if (commands.length) under(commands);
+    if (trimmed) isBanned = /:\s*$/.test(trimmed) && isForbidding(trimmed);
   }
-  return {words: out.join('\n'), commands};
+  under(marks);
+  if (out.length === 0) out.push('');
+  return {words: out.join('\n'), commands: found, parts};
 }

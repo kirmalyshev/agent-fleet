@@ -27,7 +27,7 @@ import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask} from '../GiveTask.tsx';
 import {
-  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, splitCommands, takesTick, tickOf, urlsIn, webUrl, whyYou,
+  currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
 import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
@@ -147,22 +147,29 @@ function Paragraphs({of}: {of: string[][]}) {
   );
 }
 
-/** A card's context, and under it the commands to copy: the question's too, which keeps its words. */
+/**
+ * A card's context, each command to copy under the line that introduced it; the question's, which
+ * keeps its words, above them all.
+ */
 export function Context({text, question, hasKey}: {text?: string | null; question: string; hasKey?: boolean}) {
-  const {words, commands: own} = splitCommands(text ?? '');
-  const facts = paragraphs(words);
-  const asked = splitCommands(question).commands.filter(a => !own.some(c => c.command === a.command));
-  const commands = [...asked, ...own];
-  if (!facts.length && !commands.length) return null;
+  const own = formatted(text ?? '');
+  const asked = formatted(question, true).commands.filter(a => !own.commands.some(c => c.command === a.command));
+  const parts = [{words: '', commands: asked}, ...own.parts].map(part => ({facts: paragraphs(part.words), commands: part.commands})).filter(part => part.facts.length || part.commands.length);
+  if (!parts.length) return null;
+  const first = parts.find(part => part.commands.length)?.commands[0];
   return (
     <VStack gap={3}>
-      {facts.length > 0 && (
-        <VStack gap={2}>
-          <Paragraphs of={facts} />
-        </VStack>
-      )}
-      {commands.map((command, i) => (
-        <CommandBlock key={`${i} ${command.command}`} of={command} hasKey={hasKey && i === 0} />
+      {parts.map((part, p) => (
+        <Fragment key={p}>
+          {part.facts.length > 0 && (
+            <VStack gap={2}>
+              <Paragraphs of={part.facts} />
+            </VStack>
+          )}
+          {part.commands.map((command, i) => (
+            <CommandBlock key={`${i} ${command.command}`} of={command} hasKey={hasKey && command === first} />
+          ))}
+        </Fragment>
       ))}
     </VStack>
   );

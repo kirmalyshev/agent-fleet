@@ -1,4 +1,5 @@
-import {formatted} from './command.ts';
+import {formatted, type Command} from './command.ts';
+export type {Command};
 // The Inbox's logic. No DOM here.
 
 export type Ask = {
@@ -375,10 +376,11 @@ export function layout(question: string): {body: string[][]; asks: string | null
   return {body: paragraphs(rest).flatMap(spaced), asks};
 }
 
-/** A command the operator is to run (#1641), and the machine it is for when the line names one. */
-export type Command = {machine?: string; command: string};
 /** The asker's context as its words and, apart from them, the commands to copy (#1641, #1992). */
-export const splitCommands = (text: string): {words: string; commands: Command[]} => formatted(text);
+export function splitCommands(text: string): {words: string; commands: Command[]} {
+  const {words, commands} = formatted(text);
+  return {words, commands};
+}
 
 // What a reader does not see, or what reorders the text: every control, format and
 // default-ignorable character, and every space but the plain one.

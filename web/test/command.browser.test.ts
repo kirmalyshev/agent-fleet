@@ -133,6 +133,18 @@ suite('a command on a card', () => {
     );
   });
 
+  test('two commands each stand under the line that introduced them (#1992)', () =>
+    open(
+      async page => {
+        const tops = [];
+        for (const at of [card(page).getByText('On the server:'), block(page, 0), card(page).getByText('On the laptop:'), block(page, 1), card(page).getByText('Both ask once.')]) {
+          tops.push((await at.boundingBox())!.y);
+        }
+        assert.deepEqual(tops, tops.toSorted((x, y) => x - y), tops.join());
+      },
+      {context: 'On the server: git -C /srv/shop pull --ff-only\nOn the laptop: ./dev up --all\nBoth ask once.'},
+    ));
+
   for (const width of [1440, 390]) {
     test(`a long command is whole and inside its block at ${width} px`, () =>
       open(

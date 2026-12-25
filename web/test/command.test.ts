@@ -9,7 +9,6 @@ test('a command that is certain is copied whole, and what introduced it stays (#
     [`Open the Terminal on the Mac and paste: ${SSH}`, 'Open the Terminal on the Mac and paste:', [SSH]],
     [`${SSH}.`, '', [SSH]],
     ['git -C /srv/shop push origin main', '', ['git -C /srv/shop push origin main']],
-    ['In a terminal: cd ~/shop && claude , choose Yes', 'In a terminal: `cd ~/shop && claude` , choose Yes', ['cd ~/shop && claude']],
     ["May you run 'kill 101 102'?", "May you run '`kill 101 102`'?", ['kill 101 102']],
     ['- cd ~/shop && ./dev up', '', ['cd ~/shop && ./dev up']],
     ['On the server: `herdr --session shop`', 'On the server:', ['herdr --session shop']],
@@ -34,7 +33,8 @@ test('what only looks like a command is code, and no Copy gives it (#1992)', () 
     ['agent-fleet kill refuses fleet daemons', '`agent-fleet kill` refuses fleet daemons'],
     ['Затем: docker compose down на сервере', 'Затем: `docker compose down` на сервере'],
   ]) {
-    assert.deepEqual(formatted(text), {words, commands: []}, text);
+    const got = formatted(text);
+    assert.deepEqual([got.words, got.commands], [words, []], text);
   }
 });
 
@@ -52,4 +52,51 @@ test('a name in a sentence, a file, a URL or an option is no command (#1992)', (
     assert.deepEqual(got.commands, [], text);
     if (!text.startsWith('See')) assert.equal(got.words, text);
   }
+});
+
+const copied = (text: string) => formatted(text).commands.map(c => c.command);
+
+test('Copy gives the whole command or nothing (#1992)', () => {
+  for (const command of ['rsync -a site/. deploy@example.invalid:/srv/', 'cd /srv/shop; ./bin/migrate --apply', 'psql -c "select 1" ; echo ok', 'npm run build && npm test', 'sudo systemctl restart shop']) {
+    assert.deepEqual(copied(`Paste: ${command}`), [command], command);
+  }
+  for (const text of [
+    'Paste: curl -s https://example.invalid/list?',
+    "Paste: ssh host 'echo it's done'",
+    'Paste: cd /srv/shop; then tell me',
+    'Paste: git push origin main; report back',
+    'Paste: FOO=1 ./dev up --all',
+    "run 'cd /srv/shop' && ./bin/migrate",
+    'In a terminal: cd ~/shop && claude , choose Yes',
+    'Paste: cd /srv/shop.',
+  ]) {
+    assert.deepEqual(copied(text), [], text);
+  }
+  assert.equal(formatted('Run: npm run build && npm test, then say').words, 'Run: `npm run build && npm test`, then say');
+  assert.equal(formatted('Then sudo systemctl restart shop, please').words, 'Then `sudo systemctl restart` shop, please');
+});
+
+test('a forbidden command is never offered (#1992)', () => {
+  for (const text of [
+    'Do not run: rm -rf /srv/shop',
+    'Never run git push --force origin main',
+    "Don't run `git push --force`",
+    "Please don't paste: 'rm -rf /srv/shop'",
+    'Не выполните `rm -rf /srv/shop`',
+    'Нельзя запускать: git push --force origin main',
+    'Never run this:\ngit push --force origin main',
+    'Never run this:\n```\nrm -rf /srv/shop\n```',
+  ]) {
+    assert.deepEqual(copied(text), [], text);
+  }
+  assert.deepEqual(copied('It did not start. Run: ./dev up --all'), ['./dev up --all']);
+});
+
+test('each command stands under the line that introduced it (#1992)', () => {
+  const {parts} = formatted('On the server: git -C /srv/shop pull --ff-only\nOn the laptop: ./dev up --all\nIt asks once.\n$ laptop: ls');
+  assert.deepEqual(parts.map(p => [p.words, p.commands.map(c => c.command)]), [
+    ['On the server:', ['git -C /srv/shop pull --ff-only']],
+    ['On the laptop:', ['./dev up --all']],
+    ['It asks once.', ['ls']],
+  ]);
 });
