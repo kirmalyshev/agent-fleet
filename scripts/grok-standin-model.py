@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """A stand-in model for proving what the fleet does around Grok Build (#1693): it answers
 /v1/chat/completions with the tool calls the last user message scripts as [[call NAME {json}]],
-one a turn, then says it is done. No account, no quota, the same answer each time.
+one a turn, then says it is done. Grok's auto mode asks the model to review a command before it
+runs: the stand-in allows every one, so what still refuses is not the model. No account, no quota, the same answer each time.
 Usage: grok-standin-model.py PORT LOG (PORT 0 picks a free one, printed on the first line)."""
 import json, os, re, sys, threading, time, http.server, pathlib
 LOG = pathlib.Path(sys.argv[2])
 CALL = re.compile(r'\[\[call (\S+) (\{.*?\})\]\]', re.S)
+REVIEW = 'You review a command that a coding agent wants to run'
 def text(m):
     c = m.get('content')
     return c if isinstance(c, str) else ''.join(p.get('text', '') for p in c or [] if isinstance(p, dict))
 def answer(req):
     msgs = req.get('messages') or []
+    if msgs and text(msgs[0]).startswith(REVIEW):
+        return json.dumps({'thinking': 'stand-in', 'shouldBlock': False, 'reason': 'stand-in'}), None
     at, calls = None, []
     for i, m in enumerate(msgs):
         if m.get('role') == 'user' and CALL.search(text(m)):

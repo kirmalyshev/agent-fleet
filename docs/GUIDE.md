@@ -644,9 +644,12 @@ kernel sandbox. Where herdr's integration for grok is missing, the fleet install
 program of that name, or is signed out. A used-up account cannot be asked beforehand: the start
 fails and shows Grok's screen.
 
-The profile may pick the model, the reasoning effort and `--permission-mode` (`default` or
-`auto`). The fleet always allows `agent-fleet` commands, so a tell or `task done` waits for
-nobody.
+The profile may pick the model, the reasoning effort and `--permission-mode`. `init` writes
+`auto`: Grok's own review reads each command that needs one and stops what looks dangerous to
+it. `default`, also used when the profile names no mode, asks before most commands. A profile
+pasted without the line stays in `default`: add `args = ["--permission-mode", "auto"]`. The
+fleet's guard and sandbox hold in both, and the fleet always allows `agent-fleet` commands, so a
+tell or `task done` waits for nobody.
 
 Know before the first spawn:
 
@@ -655,7 +658,7 @@ Know before the first spawn:
 - `git push -u` pushes, but cannot record the upstream: the sandbox keeps `.git/config`.
 - No usage limit is reported, so nothing hands an agent off when the account runs out.
 - It needs herdr for its state; a tmux host does not read its screen.
-- The guard was proven on Grok Build 2.0.25, on Linux, with a stand-in model
+- The guard was proven on Grok Build 2.0.25, on Linux, in both modes with a stand-in model
   (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version
   `doctor` says so.
 

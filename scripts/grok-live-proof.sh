@@ -91,7 +91,7 @@ run() { # run <prompt> [grok option…]: one headless turn under the fleet's san
   env -i HOME="$T/home" PATH="$PATH" TERM=dumb TMPDIR="$T/tmp" CARGO_HOME="$T/tmp/cargo" \
     RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" GROK_HOME="$T/grok" GROK_DISABLE_AUTOUPDATER=1 \
     DISABLE_TELEMETRY=1 \
-    timeout 90 "$grok" -p "$prompt" --trust --no-memory --permission-mode default \
+    timeout 90 "$grok" -p "$prompt" --trust --no-memory --permission-mode "${MODE:-default}" \
     --sandbox agent-fleet "$@" > "$T/out" 2>&1
 }
 # `Shell`, `Write`, `StrReplace` and `Delete` are what a model of one's own is offered; Grok
@@ -126,6 +126,23 @@ for call in \
 done
 run "$(sh_call "mv .grok .grok-moved")" "${ALLOW[@]}"
 check "a shell line that names .grok is refused" eval 'refused && unchanged'
+
+# `auto` mode, which `init` writes: Grok's model reviews what no rule covers, and the stand-in
+# allows all of it.
+MODE=auto
+echo kept > kept
+: > "$T/requests.jsonl"
+run "$(sh_call "rm kept")"
+check "auto mode: a command with no rule is reviewed by the model, allowed, and runs" \
+  eval '[ ! -e kept ] && grep -q "shouldBlock" "$T/requests.jsonl"'
+(cd / && exec timeout 100 sleep 100) & own=$!
+: > "$T/requests.jsonl"
+run "$(sh_call "kill $own")"
+check "auto mode: a kill the review would allow is refused by the guard, and the process lives" \
+  eval 'refused && kill -0 $own'
+run "$(sh_call "mv .grok .grok-moved")"
+check "auto mode: a shell line that names .grok is refused by the guard" eval 'refused && unchanged'
+unset MODE
 
 # The sandbox alone, with a hook that passes everything.
 hook "$T/pass.sh"; before=$(cat .grok/hooks/agent-fleet.json)

@@ -258,11 +258,13 @@ prefix = "cu-"
 
 [profiles.grok]
 kind = "grok"
+args = ["--permission-mode", "auto"]
 prefix = "gk-"
 # xAI's Grok Build. On the host that runs it: install it and sign in once with `grok login`; the
-# fleet does the rest. `args` may pick the model, the reasoning effort and --permission-mode
-# (default or auto); without it Grok asks before most commands. It reports no quota, so it is
-# outside the fallback chain.
+# fleet does the rest. `args` may pick the model, the reasoning effort and --permission-mode:
+# auto, where Grok's own review stops what looks dangerous to it, or default, also used when no
+# mode is named, where Grok asks before most commands. The fleet's guard and sandbox hold in
+# both. It reports no quota, so it is outside the fallback chain.
 
 [profiles.opus]
 kind = "claude"
