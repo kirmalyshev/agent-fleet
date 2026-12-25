@@ -146,7 +146,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
             <VStack gap={3} paddingBlockStart={3}>
               {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
               {asker && <Small>{`Asked by ${asker}`}</Small>}
-              {ask.context && <Context text={ask.context} />}
+              <Context text={ask.context} question={ask.question} />
               {pictures > 0 && (
                 <Text display="block">
                   {plural(pictures, 'picture')}
