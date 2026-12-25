@@ -1,7 +1,5 @@
 // One pane as a terminal: xterm.js over the hub's WebSocket (#1397).
-import '@xterm/xterm/css/xterm.css';
-import {Unicode11Addon} from '@xterm/addon-unicode11';
-import {Terminal} from '@xterm/xterm';
+import type {Terminal} from '@xterm/xterm';
 import {useEffect, useRef, useState, type ReactNode} from 'react';
 import {ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, History as HistoryIcon, Scaling} from 'lucide-react';
 import {Button} from '@astryxdesign/core/Button';
@@ -12,6 +10,7 @@ import {useTheme} from '@astryxdesign/core/theme';
 import {PlusMenu, Tiles, useDropTarget, useFailedFiles} from './Attach.tsx';
 import {moved, type Attached, type Move} from './attach.ts';
 import {keyFor, spoken} from './keys.ts';
+import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
 import {PHONE_KEYS, closed, fontFor, heard, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
 import {attached, forgetFile, upload} from './upload.ts';
@@ -26,8 +25,34 @@ const BOTH = {fontFamily: FONT, allowProposedApi: true};
 const LOOKS = {dark: {...BOTH, theme: {background: '#16161a'}}, light: {...BOTH, theme: LIGHT_THEME}};
 type Mode = keyof typeof LOOKS;
 
+/** The terminal's code, asked for when the first pane is shown, and again until it arrives. */
+function useTermCode() {
+  const [code, setCode] = useState<TermCode | null>(loaded);
+  const [hasFailed, setFailed] = useState(false);
+  useEffect(() => {
+    if (code) return;
+    let isOver = false;
+    let retry: ReturnType<typeof setTimeout>;
+    const ask = () =>
+      loadTerm().then(
+        got => !isOver && setCode(got),
+        () => {
+          if (isOver) return;
+          setFailed(true);
+          retry = setTimeout(ask, RETRY_MS);
+        },
+      );
+    ask();
+    return () => {
+      isOver = true;
+      clearTimeout(retry);
+    };
+  }, [code]);
+  return {code, hasFailed};
+}
+
 /** What the live screen and History share. */
-function prepare(term: Terminal) {
+function prepare(term: Terminal, {Unicode11Addon}: TermCode) {
   // Emoji as wide as tmux and the programs count them: xterm's own table is Unicode 6.
   term.loadAddon(new Unicode11Addon());
   term.unicode.activeVersion = '11';
@@ -53,11 +78,11 @@ function answerNothing({parser}: Terminal) {
 }
 
 /** The recent output, read once and scrolled here; the live screen has no scrollback of its own. */
-function History({text, cols, rows, fontSize, mode}: {text: string; cols: number; rows: number; fontSize: number; mode: Mode}) {
+function History({code, text, cols, rows, fontSize, mode}: {code: TermCode; text: string; cols: number; rows: number; fontSize: number; mode: Mode}) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const term = new Terminal({...LOOKS[mode], cols, rows, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
-    prepare(term);
+    const term = new code.Terminal({...LOOKS[mode], cols, rows, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
+    prepare(term, code);
     term.open(host.current!);
     term.write(mode === 'light' ? new LightColours().write(text) : text, () => {
       // As tall as what it holds, so the box around it scrolls it: xterm 6 does not scroll by finger.
@@ -66,7 +91,7 @@ function History({text, cols, rows, fontSize, mode}: {text: string; cols: number
       box.scrollTop = box.scrollHeight;
     });
     return () => term.dispose();
-  }, [text, cols, rows, fontSize, mode]);
+  }, [code, text, cols, rows, fontSize, mode]);
   return <div ref={host} />;
 }
 
@@ -99,6 +124,7 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const isTouch = useMediaQuery('(any-pointer: coarse)');
   const mode: Mode = useTheme().mode === 'light' ? 'light' : 'dark';
+  const {code, hasFailed} = useTermCode();
 
   const show = (next: Attached[]) => {
     waiting.current = next;
@@ -138,9 +164,10 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
   }, []);
 
   useEffect(() => {
-    const term = new Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
+    if (!code) return;
+    const term = new code.Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
     const colours = mode === 'light' ? new LightColours() : null;
-    prepare(term);
+    prepare(term, code);
     term.open(host.current!);
     answerNothing(term);
     let socket: WebSocket;
@@ -238,9 +265,9 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
       socket.close();
       term.dispose();
     };
-  }, [agent, token, mode]);
+  }, [code, agent, token, mode]);
 
-  const note = said(link);
+  const note = !code && hasFailed ? 'The terminal did not load. Trying again; reload the page if this stays.' : said(link);
   const fit = () => {
     const {clientWidth: width, clientHeight: height} = box.current!;
     // Less the box's padding, on both sides.
@@ -294,7 +321,7 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
         onBlur={() => setFocused(false)}
         style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused && !split ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
         <div ref={host} data-pane={agent} style={{display: history === null ? 'block' : 'none'}} />
-        {history !== null && <History text={history} {...size} mode={mode} />}
+        {code && history !== null && <History code={code} text={history} {...size} mode={mode} />}
       </div>
       {below}
       {isTouch && history === null && (

@@ -107,6 +107,75 @@ impl Episode {
 /// Suffix of the `idle_rung` key of an `UNMANAGED` ring.
 const UNMANAGED_KEY: &str = "#unmanaged";
 
+/// Whether the coordinator answered the last `WAKE` that named its tasks (#1852): `Quiet ->
+/// Sent -> Shown`, back to `Quiet` when it takes a turn or its life ends. `Shown` with no turn
+/// after it is the one stall that reaches the operator.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "wake", rename_all = "snake_case")]
+pub enum Wake {
+    #[default]
+    Quiet,
+    /// The `WAKE` `id` is queued for `agent`.
+    Sent { agent: String, id: String },
+    /// It reached `agent`, and no turn of it was seen.
+    Shown { agent: String, at: DateTime<Utc> },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum WakeEvent<'a> {
+    Sent {
+        agent: &'a str,
+        id: &'a str,
+    },
+    /// `msg.delivered` of the tell `id`; `working`: the agent turned working on it.
+    Delivered {
+        id: &'a str,
+        at: DateTime<Utc>,
+        working: bool,
+    },
+    /// `agent` works, or its life ended.
+    Turn {
+        agent: &'a str,
+    },
+}
+
+impl Wake {
+    /// The transition table; `None`: not a legal move, nothing changes. A delivery of an older
+    /// `WAKE`, or a later ring of one already shown, is none.
+    pub fn next(&self, e: WakeEvent) -> Option<Wake> {
+        match (self, e) {
+            (_, WakeEvent::Sent { agent, id }) => Some(Wake::Sent {
+                agent: agent.into(),
+                id: id.into(),
+            }),
+            (
+                Wake::Sent { agent, id },
+                WakeEvent::Delivered {
+                    id: of,
+                    at,
+                    working,
+                },
+            ) if id == of => Some(if working {
+                Wake::Quiet
+            } else {
+                Wake::Shown {
+                    agent: agent.clone(),
+                    at,
+                }
+            }),
+            (
+                Wake::Sent { agent, .. } | Wake::Shown { agent, .. },
+                WakeEvent::Turn { agent: of },
+            ) if agent == of => Some(Wake::Quiet),
+            _ => None,
+        }
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        *self == Wake::Quiet
+    }
+}
+
 // `State.idle` on the wire, phase one of two (#642): the old three fields are written, so an
 // older peer and a rollback read them; `idle` is read and not written yet. `//`, not `///`:
 // flattened, a doc comment here would describe the whole `/state`.
@@ -242,6 +311,51 @@ mod tests {
                     quiet.clone()
                 ],
                 [idle, Some(held("x", 3)), Some(held("y", 1)), quiet],
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wake_table() {
+        let at: DateTime<Utc> = "2026-11-22T10:00:00Z".parse().unwrap();
+        let sent = Wake::Sent {
+            agent: "a".into(),
+            id: "1".into(),
+        };
+        let shown = Wake::Shown {
+            agent: "a".into(),
+            at,
+        };
+        let delivered = |id, working| WakeEvent::Delivered { id, at, working };
+        let events = [
+            WakeEvent::Sent {
+                agent: "a",
+                id: "1",
+            },
+            delivered("1", false),
+            delivered("1", true),
+            delivered("0", false),
+            WakeEvent::Turn { agent: "a" },
+            WakeEvent::Turn { agent: "b" },
+        ];
+        let got: Vec<Vec<Option<Wake>>> = [Wake::Quiet, sent.clone(), shown.clone()]
+            .iter()
+            .map(|s| events.iter().map(|e| s.next(*e)).collect())
+            .collect();
+        let (s, quiet) = (Some(sent), Some(Wake::Quiet));
+        assert_eq!(
+            got,
+            [
+                [s.clone(), None, None, None, None, None],
+                [
+                    s.clone(),
+                    Some(shown),
+                    quiet.clone(),
+                    None,
+                    quiet.clone(),
+                    None
+                ],
+                [s, None, None, None, quiet, None],
             ]
         );
     }

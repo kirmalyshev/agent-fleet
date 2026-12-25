@@ -2,6 +2,8 @@
 
 - One crate, one binary. `src/` holds the code, `docs/PROTOCOL.md` the spec, `schema/` the
   generated JSON Schema.
+  The desktop app is the exception: `desktop/`, a workspace of its own with its own checks
+  ([desktop/README.md](desktop/README.md)).
 - Who owns which rule, and words with several meanings: [docs/CONTEXTS.md](docs/CONTEXTS.md).
   A rule of a context lives in one place there; the others ask it.
 - Two modules of `src/` do not use each other both ways: what both need goes below both.

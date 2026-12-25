@@ -258,7 +258,9 @@ it also opens the board on that tab in the machine's browser (`$BROWSER`, else `
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
 local user: the browser has it from `agent-fleet ui`, or the page asks for it. The board page is
 served with a Content-Security-Policy that allows only its own inline script and fonts and refuses framing
-(`frame-ancestors 'none'`); a picture is served with `default-src 'none'; sandbox`.
+(`frame-ancestors 'none'`). The terminal code is a second file, `/board/term.js`, open like the page:
+the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
+the build, and a page of another build loads again. A picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
 superseded the gate, the human answered in chat — without deciding anything, so it is not
@@ -1798,13 +1800,18 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
   while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
   `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
-  `quota:<program>`, and `root-idle`: the root coordinator not working while there is a task it
-  can act on and no owner of one is working, #212, the one stall nobody above it can ring). What it
+  `quota:<program>`, and `root-idle`: the root coordinator took no turn on a delivered `WAKE` while
+  there is still a task it can act on, #212, the one stall nobody above it can ring). What it
   can act on (#1779), for this card and for the `WAKE` it gets: every open task but one with an
   open question to a person by it or the owner; one of a domain lead that is up, or of an agent
-  under one; one whose owner declared `wait`; and one with an open blocker or an unfinished dep.
-  Both name only those, and neither speaks again unless one of them was not in the set it last
-  named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. A task that a blocker, a question, a dependency or a
+  under one; one whose owner declared `wait`; one with an open blocker or an unfinished dep; and
+  one that has had no owner for under 2 minutes (#1852: a lead creates a task and gives it away
+  seconds later). The `WAKE` lists the ids by kind, no owner, owner gone, and owned, with the
+  commands that settle the first two. `State.coordinator_wake` is `quiet` -> `sent` (the `WAKE` is
+  queued) -> `shown` (delivered, no turn seen); a turn, a delivery that found it `working`, or the
+  end of its life makes it `quiet`. Only `shown` raises the card.
+  Both name only those tasks, and neither speaks again unless one of them was not in the set it
+  last named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. A task that a blocker, a question, a dependency or a
   wait took off the list is forgotten, so it is news once that ends. Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
   agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
