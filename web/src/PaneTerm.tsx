@@ -1,5 +1,6 @@
 // One pane as a terminal: xterm.js over the hub's WebSocket (#1397).
 import '@xterm/xterm/css/xterm.css';
+import {Unicode11Addon} from '@xterm/addon-unicode11';
 import {Terminal} from '@xterm/xterm';
 import {useEffect, useRef, useState, type ReactNode} from 'react';
 import {ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, History as HistoryIcon, Scaling} from 'lucide-react';
@@ -20,8 +21,20 @@ const FITS = 'Fitting also changes the pane’s size on the machine.';
 const HELD = 'The pane has this size on the machine too, until you release it.';
 const FONT = "'JetBrains Mono Variable', monospace";
 /** The terminal follows the board's theme: the light one has its own colours, the dark one shows them as sent. */
-const LOOKS = {dark: {fontFamily: FONT, theme: {background: '#16161a'}}, light: {fontFamily: FONT, theme: LIGHT_THEME}};
+// `allowProposedApi`: xterm's width tables are behind it.
+const BOTH = {fontFamily: FONT, allowProposedApi: true};
+const LOOKS = {dark: {...BOTH, theme: {background: '#16161a'}}, light: {...BOTH, theme: LIGHT_THEME}};
 type Mode = keyof typeof LOOKS;
+
+/** What the live screen and History share. */
+function prepare(term: Terminal) {
+  // Emoji as wide as tmux and the programs count them: xterm's own table is Unicode 6.
+  term.loadAddon(new Unicode11Addon());
+  term.unicode.activeVersion = '11';
+  // The default colours and the palette are the theme's. Set by a program (#1850: it printed the
+  // answer to its own query), one would change under the other and the text would not read.
+  for (const code of [4, 10, 11, 12]) term.parser.registerOscHandler(code, () => true);
+}
 
 const ARROW_ICONS: Record<string, typeof ArrowUp> = {Up: ArrowUp, Down: ArrowDown, Left: ArrowLeft, Right: ArrowRight};
 
@@ -36,7 +49,6 @@ function answerNothing({parser}: Terminal) {
   const swallow = () => true;
   for (const id of [{final: 'c'}, {prefix: '>', final: 'c'}, {prefix: '=', final: 'c'}, {final: 'n'}, {prefix: '?', final: 'n'}, {intermediates: '$', final: 'p'}, {prefix: '?', intermediates: '$', final: 'p'}, {prefix: '>', final: 'q'}]) parser.registerCsiHandler(id, swallow);
   for (const id of [{intermediates: '$', final: 'q'}, {intermediates: '+', final: 'q'}]) parser.registerDcsHandler(id, swallow);
-  for (const code of [4, 10, 11, 12]) parser.registerOscHandler(code, data => data.includes('?'));
   parser.registerCsiHandler({prefix: '?', final: 'h'}, onlyReports);
 }
 
@@ -45,6 +57,7 @@ function History({text, cols, rows, fontSize, mode}: {text: string; cols: number
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const term = new Terminal({...LOOKS[mode], cols, rows, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
+    prepare(term);
     term.open(host.current!);
     term.write(mode === 'light' ? new LightColours().write(text) : text, () => {
       // As tall as what it holds, so the box around it scrolls it: xterm 6 does not scroll by finger.
@@ -127,6 +140,7 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
   useEffect(() => {
     const term = new Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
     const colours = mode === 'light' ? new LightColours() : null;
+    prepare(term);
     term.open(host.current!);
     answerNothing(term);
     let socket: WebSocket;
