@@ -5965,6 +5965,7 @@ console.log("ok");
                 homebrew: false,
                 ts: now,
                 started: Some(now),
+                programs: None,
             },
         );
         let role = |level| crate::state::Role {

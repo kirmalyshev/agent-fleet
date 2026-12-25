@@ -40,6 +40,7 @@ fn health(n: usize) -> Envelope<Known> {
             heavy_running: None,
             homebrew: None,
             with_cleanup: None,
+            programs: None,
         })),
     )
 }

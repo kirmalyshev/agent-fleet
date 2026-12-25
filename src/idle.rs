@@ -153,6 +153,7 @@ pub fn due(
     host: &str,
     now: DateTime<Utc>,
     cfg: &dyn Fn(&str) -> Config,
+    unproven: &dyn Fn(Option<&str>) -> bool,
 ) -> Vec<(String, Act)> {
     let mut out = Vec::new();
     for (id, a) in &s.agents {
@@ -175,7 +176,10 @@ pub fn due(
         }
         // A pane with a prompt waiting (Blocked) or a screen the host could not read
         // (Unknown) is not the idle pane a retire rule may close (#903).
-        let pane_idle = matches!(a.state, AgentState::Idle | AgentState::Done);
+        // Where the words of a file say that it is idle, that rings it and closes nothing
+        // (#902): its lead retires it.
+        let pane_idle =
+            matches!(a.state, AgentState::Idle | AgentState::Done) && !unproven(a.kind.as_deref());
         let idle = now - a.since;
         // ponytail: 0 would ring every tick; 1 min is the floor.
         let stale = Duration::minutes(c.stale_min.clamp(1, 1_000_000) as i64);
@@ -636,7 +640,8 @@ pub(crate) async fn idle(host: &Host, state: &State) {
     let mut coming = Vec::new();
     // Task-ended agents whose panes sat quiet: one is looked up for open PRs below.
     let mut ripe = Vec::new();
-    for (agent, act) in crate::idle::due(state, &host.cfg.host, Utc::now(), &cfg) {
+    let unproven = |kind: Option<&str>| host.cfg.mux.state_from_a_file(kind);
+    for (agent, act) in crate::idle::due(state, &host.cfg.host, Utc::now(), &cfg, &unproven) {
         if !agent.starts_with(&prefix) {
             continue;
         }
@@ -1026,7 +1031,7 @@ mod tests {
     fn an_adopted_reviewer_whose_review_is_recorded_is_not_retired() {
         let (mut s, reviewer) = reviewed_reviewer();
         let retires = |s: &State| {
-            due(s, "h", Utc::now(), &|_| Config::default())
+            due(s, "h", Utc::now(), &|_| Config::default(), &|_| false)
                 .into_iter()
                 .any(|(id, act)| id == reviewer && act == Act::RetireReviewed)
         };
@@ -1098,7 +1103,7 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             crate::pr_lifecycle::ReviewState::Due { .. }
         ));
-        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
             .into_iter()
             .filter(|(id, _)| *id == reviewer)
             .collect();
@@ -1178,7 +1183,7 @@ mod tests {
             s.prs["o/r#7"],
             crate::pr_lifecycle::PrLifecycle::Ended(_)
         ));
-        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
             .into_iter()
             .filter(|(id, _)| *id == reviewer)
             .collect();
@@ -1201,7 +1206,7 @@ mod tests {
             ),
             "the newer READY moved the review lifecycle on"
         );
-        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
             .into_iter()
             .filter(|(id, _)| *id == reviewer)
             .collect();
@@ -1238,7 +1243,7 @@ mod tests {
             s.prs["o/r#7"],
             crate::pr_lifecycle::PrLifecycle::Open(_)
         ));
-        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
             .into_iter()
             .filter(|(id, _)| *id == reviewer)
             .collect();
@@ -1265,7 +1270,7 @@ mod tests {
             "the post is still pending on the spawn result"
         );
         let acts = |s: &State, id: &str| {
-            due(s, "h", Utc::now(), &|_| Config::default())
+            due(s, "h", Utc::now(), &|_| Config::default(), &|_| false)
                 .into_iter()
                 .filter(|(got, _)| got == id)
                 .collect::<Vec<_>>()
@@ -1309,7 +1314,7 @@ mod tests {
         };
         s.retires.insert("r1".into(), ask(recorded));
         let acts = |s: &State, id: &str| {
-            due(s, "h", Utc::now(), &|_| Config::default())
+            due(s, "h", Utc::now(), &|_| Config::default(), &|_| false)
                 .into_iter()
                 .filter(|(got, _)| got == id)
                 .collect::<Vec<_>>()
@@ -1334,7 +1339,7 @@ mod tests {
         let stretch = s.agents[&reviewer].stretch();
         s.told
             .insert(reviewer.clone(), stretch + Duration::seconds(1));
-        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
             .into_iter()
             .filter(|(id, _)| *id == reviewer)
             .collect();
@@ -1360,7 +1365,7 @@ mod tests {
                 stretch + Duration::seconds(1),
             ),
         );
-        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
             .into_iter()
             .filter(|(id, _)| *id == reviewer)
             .collect();
@@ -1379,7 +1384,7 @@ mod tests {
             exempt: vec![name.clone()],
             ..Config::default()
         };
-        let got: Vec<_> = due(&s, "h", Utc::now(), &cfg)
+        let got: Vec<_> = due(&s, "h", Utc::now(), &cfg, &|_| false)
             .into_iter()
             .filter(|(id, _)| *id == reviewer)
             .collect();
@@ -1415,6 +1420,37 @@ mod tests {
             retire_acts(acts(&s, 20, opted_in())),
             [("agent:h/s/a".into(), Act::RetireEnded)]
         );
+    }
+
+    /// #902: a file's pattern that says "idle" of a working agent closes nothing. The agent's
+    /// task ended and it reads idle, as for one that is retired; only its kind and the mux differ.
+    #[test]
+    fn an_idle_that_a_file_read_retires_nobody() {
+        let tmux = crate::mux::Mux::tmux_for_test();
+        let herdr = crate::mux::Mux::herdr("/nowhere");
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let of_kind = |s: &mut State, kind: &str| {
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some(kind.into());
+        };
+        let asked = |s: &State, mux: &crate::mux::Mux| {
+            let unproven = |kind: Option<&str>| mux.state_from_a_file(kind);
+            due(
+                s,
+                "h",
+                t0() + Duration::minutes(20),
+                &|_| opted_in(),
+                &unproven,
+            )
+            .into_iter()
+            .any(|(_, act)| act == Act::RetireEnded)
+        };
+        of_kind(&mut s, "opencode");
+        assert!(!asked(&s, &tmux), "its idle is a file's word");
+        assert!(asked(&s, &herdr), "herdr reads the state itself");
+        of_kind(&mut s, "claude");
+        assert!(asked(&s, &tmux), "a program in code is read as before");
     }
 
     /// #903: one ask per idle stretch — an open one rings nobody, an answered one is not
@@ -1936,7 +1972,7 @@ mod tests {
             s.open_pr("o/r", 7).unwrap().review,
             crate::pr_lifecycle::ReviewState::Reviewed { .. }
         ));
-        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default())
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
             .into_iter()
             .filter(|(id, _)| *id == old)
             .collect();
@@ -1952,10 +1988,16 @@ mod tests {
     }
 
     fn acts(s: &State, mins: i64, c: Config) -> Vec<(String, Act)> {
-        due(s, "h", t0() + Duration::minutes(mins), &|_| c.clone())
-            .into_iter()
-            .filter(|(id, _)| id == "agent:h/s/a")
-            .collect()
+        due(
+            s,
+            "h",
+            t0() + Duration::minutes(mins),
+            &|_| c.clone(),
+            &|_| false,
+        )
+        .into_iter()
+        .filter(|(id, _)| id == "agent:h/s/a")
+        .collect()
     }
 
     #[test]
@@ -2980,10 +3022,16 @@ mod tests {
             },
         );
         let wake = |s: &State, m| {
-            due(s, "h", t0() + Duration::minutes(m), &|_| Config::default())
-                .into_iter()
-                .filter(|(id, _)| id == root)
-                .collect::<Vec<_>>()
+            due(
+                s,
+                "h",
+                t0() + Duration::minutes(m),
+                &|_| Config::default(),
+                &|_| false,
+            )
+            .into_iter()
+            .filter(|(id, _)| id == root)
+            .collect::<Vec<_>>()
         };
         assert!(wake(&s, 30).is_empty(), "no open task, no wake");
         s.tasks.insert(
@@ -3239,9 +3287,13 @@ mod tests {
         let mut s = s;
         s.agents.get_mut(A).unwrap().since = ended - Duration::hours(1);
         let rings = |mins| {
-            due(&s, "h", ended + Duration::minutes(mins), &|_: &str| {
-                Config::default()
-            })
+            due(
+                &s,
+                "h",
+                ended + Duration::minutes(mins),
+                &|_: &str| Config::default(),
+                &|_| false,
+            )
             .into_iter()
             .filter(|(id, act)| id == A && matches!(act, Act::Ring { kind: "IDLE", .. }))
             .count()

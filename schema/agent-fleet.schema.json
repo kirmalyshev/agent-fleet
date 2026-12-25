@@ -1535,6 +1535,16 @@
               ],
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
+            "programs": {
+              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host; no writer sends it yet (wire phase 1).",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "The host follows `agent-fleet rename` (#711): it renames the herdr pane and its own\nrecord of it. Absent from an older host, whose agents the hub does not rename.",
               "type": [
@@ -1590,6 +1600,23 @@
             "disk_free",
             "disk_total",
             "agents"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -7496,6 +7523,16 @@
                 "null"
               ]
             },
+            "programs": {
+              "description": "The agent programs it knows, as its last `host.health` said; absent from a host that does\nnot say.",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
               "type": "boolean"
@@ -7544,6 +7581,23 @@
             "disk_total",
             "agents",
             "ts"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -8008,6 +8062,36 @@
               "type": "string"
             }
           ]
+        },
+        "LeadLoad": {
+          "properties": {
+            "active": {
+              "additionalProperties": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "default": {},
+              "description": "By lead id: when a report of its last did anything.",
+              "type": "object"
+            },
+            "trees": {
+              "additionalProperties": {
+                "$ref": "#/$defs/TreeAreas"
+              },
+              "default": {},
+              "description": "By worktree key.",
+              "type": "object"
+            },
+            "waits": {
+              "default": [],
+              "description": "Open ones, and those that ended within `ANSWERS_KEPT`.",
+              "items": {
+                "$ref": "#/$defs/Wait"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
         },
         "LeadPhase": {
           "description": "What a declared lead is now. Data of one phase lives on that phase.",
@@ -12363,6 +12447,36 @@
           },
           "type": "object"
         },
+        "TreeAreas": {
+          "description": "What one report's tree changes.",
+          "properties": {
+            "areas": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "lead": {
+              "type": "string"
+            },
+            "repo": {
+              "description": "`owner/name`, as its spawn named it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "lead",
+            "repo",
+            "areas",
+            "at"
+          ],
+          "type": "object"
+        },
         "TreeClaimed": {
           "description": "A `tree.claim` fold: the agent that said a tree is its own.",
           "properties": {
@@ -12714,6 +12828,73 @@
               "type": "object"
             }
           ]
+        },
+        "Wait": {
+          "description": "One report waiting on its lead.",
+          "properties": {
+            "busy": {
+              "default": [],
+              "description": "The stretches in which the waiter worked: it was not held up then. The last one is open\nwhile it works.",
+              "items": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "card": {
+              "description": "The `ask.raised` of a card.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ended": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "lead": {
+              "type": "string"
+            },
+            "ref": {
+              "default": "",
+              "description": "The tell's `ref`, or the card's.",
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "who": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "lead",
+            "who",
+            "kind",
+            "since"
+          ],
+          "type": "object"
         },
         "Waiting": {
           "description": "An agent's last `BLOCKED` or `QUESTION`, open until the lead tells it anything or it works.",
@@ -13382,6 +13563,15 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "lead_load": {
+          "$ref": "#/$defs/LeadLoad",
+          "default": {
+            "active": {},
+            "trees": {},
+            "waits": []
+          },
+          "description": "What waits on each lead, and where its reports' trees change files (#2009)."
         },
         "left_pane": {
           "additionalProperties": {

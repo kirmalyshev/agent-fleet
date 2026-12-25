@@ -468,6 +468,7 @@ mod tests {
             heavy_running: None,
             homebrew: None,
             with_cleanup: None,
+            programs: None,
         }))
     }
 

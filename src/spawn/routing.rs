@@ -806,6 +806,7 @@ profile = "devin"
             homebrew: false,
             ts: Utc::now(),
             started: None,
+            programs: None,
         };
         let c = cfg(CFG).unwrap();
         let mut s = State::default();

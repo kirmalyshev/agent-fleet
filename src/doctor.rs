@@ -1,6 +1,6 @@
 //! `agent-fleet doctor`: what needs a human look, read off the state. Pure, like the reducer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -141,8 +141,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -188,6 +188,35 @@ pub fn program_findings(
         finding("program-refused", file.display().to_string(), detail)
     });
     local.chain(refused).collect()
+}
+
+/// The profiles of the connected repositories whose kind this machine does not know, so that
+/// its host refuses to spawn them.
+pub fn unknown_kind_findings(
+    host: &str,
+    checkouts: &BTreeMap<String, std::path::PathBuf>,
+    machine: Option<&std::path::Path>,
+) -> Vec<Finding> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (repo, checkout) in checkouts {
+        // A fleet.toml that does not load is another finding's to tell.
+        let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, machine) else {
+            continue;
+        };
+        for (name, profile) in &cfg.profiles {
+            if let Some(why) = crate::program::unknown(&profile.kind)
+                && seen.insert((name.clone(), profile.kind.clone()))
+            {
+                out.push(finding(
+                    "program-unknown",
+                    format!("profile {name}"),
+                    format!("{repo}: a spawn of it on host {host} is refused: {why}"),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// This machine's Grok Build is of another major version than the fleet's guard was proven on.
@@ -3742,6 +3771,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             },
         );
         s.updates.insert(
@@ -3800,6 +3830,7 @@ mod tests {
             homebrew: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
+            programs: None,
         };
         let up = |mins: i64, results: Vec<(String, HostUpdate)>| crate::state::Update {
             by: "host:ops".into(),
@@ -3878,6 +3909,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: None,
+            programs: None,
         };
         let failed = HostUpdate::Failed {
             commit: Some("aaa".into()),
@@ -3941,6 +3973,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
+                programs: None,
             },
         );
         let result = |ok: bool, commit: &str| {
@@ -4021,6 +4054,7 @@ mod tests {
             homebrew: false,
             ts: now - reported_ago,
             started: None,
+            programs: None,
         };
         s.updates.insert(
             "a".into(),
@@ -4082,6 +4116,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
+            programs: None,
         };
         s.updates.insert(
             "r".into(),
@@ -4698,6 +4733,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             };
             s.hosts.insert(name.into(), h);
         };
@@ -4776,6 +4812,7 @@ mod tests {
                 homebrew: false,
                 ts: now - Duration::minutes(age),
                 started: None,
+                programs: None,
             };
             s.hosts.insert(name.into(), h);
         };
@@ -4860,6 +4897,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             };
             s.hosts.insert(name.into(), h);
         };
@@ -6475,6 +6513,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             },
         );
         let f = findings(&s, now);
@@ -6976,6 +7015,27 @@ profile = "devin"
         std::fs::create_dir(&path).unwrap();
         let bad = find(&s, "h").unwrap();
         assert!(bad.starts_with("unknown whether"), "{bad}");
+    }
+
+    #[test]
+    fn a_profile_of_an_unknown_kind_is_listed_once() {
+        let d = tempfile::tempdir().unwrap();
+        let fleet = d.path().join(".agent-fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        std::fs::write(
+            fleet.join("fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.ok]\nkind = \"claude\"\n\
+             [profiles.odd]\nkind = \"no-such-program\"\n[[rules]]\nprofile = \"ok\"\n",
+        )
+        .unwrap();
+        let checkouts = ["o/a", "o/b"]
+            .map(|r| (r.to_string(), d.path().to_path_buf()))
+            .into();
+        let got = unknown_kind_findings("h", &checkouts, None);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].subject, "profile odd");
+        assert!(got[0].detail.contains("on host h is refused"), "{got:?}");
+        assert!(got[0].detail.contains("no-such-program.toml"), "{got:?}");
     }
 
     #[test]
