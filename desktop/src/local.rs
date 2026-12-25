@@ -200,6 +200,59 @@ pub fn words(plan: &Plan) -> Vec<String> {
     out
 }
 
+/// The version in what `agent-fleet --version` prints.
+fn version(printed: &str) -> Option<[u64; 3]> {
+    let number = printed.split_whitespace().nth(1)?;
+    let mut parts = number.split(['.', '-', '+']).map(|p| p.parse().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+/// What the app does about the agent-fleet its services run, when the app starts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Follow {
+    Leave,
+    /// The package replaced its own binary: the services still run the old one.
+    Restart,
+    /// The app's copy is older than what the app carries now.
+    Replace,
+}
+
+/// `package`: the services run the binary that came with the app, where the package put it.
+/// Else it is the copy the app made, replaced only while unchanged since (`noted` is what it
+/// printed then), and only by a higher version.
+pub fn follow(package: bool, noted: &str, installed: &str, carried: &str) -> Follow {
+    if package {
+        return if noted == installed {
+            Follow::Leave
+        } else {
+            Follow::Restart
+        };
+    }
+    match (version(installed), version(carried)) {
+        (Some(i), Some(c)) if noted == installed && c > i => Follow::Replace,
+        _ => Follow::Leave,
+    }
+}
+
+/// An AppImage starts the app with its own folders in `PATH`, `LD_LIBRARY_PATH`, `PYTHONHOME`
+/// and more. What the app starts must not see them: a system program would load the wrong
+/// libraries, and the carried agent-fleet would pass for an installed one, at a path that is
+/// gone once the app closes. `None`: the variable is left as it is. `Some(None)`: nothing of it
+/// remains.
+pub fn outside(appdir: &str, value: &str) -> Option<Option<String>> {
+    let inside = |p: &str| {
+        p.strip_prefix(appdir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    value.split(':').any(inside).then(|| {
+        let rest: Vec<&str> = value
+            .split(':')
+            .filter(|p| !p.is_empty() && !inside(p))
+            .collect();
+        (!rest.is_empty()).then(|| rest.join(":"))
+    })
+}
+
 /// One word of a systemd command line or assignment.
 fn quoted(word: &str) -> String {
     let word = word
@@ -395,6 +448,56 @@ mod tests {
         // The host starts the tmux server: under systemd's default it would end with the unit.
         assert!(s.host.text.contains("\nKillMode=process\n"));
         assert!(!s.hub.text.contains("KillMode"));
+    }
+
+    #[test]
+    fn only_the_apps_own_unchanged_copy_is_replaced_and_only_by_a_newer_one() {
+        let old = "agent-fleet 0.1.0 aaaa\n";
+        for carried in ["agent-fleet 0.2.0 bbbb", "agent-fleet 0.1.10"] {
+            assert_eq!(follow(false, old, old, carried), Follow::Replace);
+        }
+        for carried in ["agent-fleet 0.1.0 bbbb", "agent-fleet 0.0.9", "something"] {
+            assert_eq!(follow(false, old, old, carried), Follow::Leave, "{carried}");
+        }
+        // Someone else put another one there since.
+        let theirs = "agent-fleet 0.1.0 cccc\n";
+        assert_eq!(
+            follow(false, old, theirs, "agent-fleet 0.2.0"),
+            Follow::Leave
+        );
+    }
+
+    #[test]
+    fn a_package_upgrade_restarts_the_services_that_run_its_binary() {
+        let (old, new) = ("agent-fleet 0.1.0 aaaa", "agent-fleet 0.2.0 bbbb");
+        assert_eq!(follow(true, old, new, new), Follow::Restart);
+        assert_eq!(follow(true, old, old, old), Follow::Leave);
+    }
+
+    #[test]
+    fn what_the_app_starts_does_not_see_the_appimage() {
+        let clean = |v| outside("/tmp/a", v);
+        assert_eq!(
+            clean("/tmp/a/usr/bin/:/usr/bin:/bin"),
+            Some(Some("/usr/bin:/bin".into()))
+        );
+        for only_its_own in ["/tmp/a", "/tmp/a/usr/", "/tmp/a/usr/lib/gstreamer:"] {
+            assert_eq!(clean(only_its_own), Some(None), "{only_its_own}");
+        }
+        for theirs in ["/usr/bin:/bin", "/tmp/ab/bin", ""] {
+            assert_eq!(clean(theirs), None, "{theirs}");
+        }
+    }
+
+    #[test]
+    fn the_app_has_the_fleets_version() {
+        // One release carries both, under one tag.
+        let fleet = include_str!("../../Cargo.toml");
+        let line = format!("\nversion = \"{}\"\n", env!("CARGO_PKG_VERSION"));
+        assert!(
+            fleet.contains(&line),
+            "set desktop/Cargo.toml to the fleet's version"
+        );
     }
 
     #[test]

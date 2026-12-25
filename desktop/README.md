@@ -1,7 +1,8 @@
 # The desktop app
 
 The board in a window of its own, on macOS, Linux and Windows (Tauri 2, #1845). Nothing is
-released yet: build it here.
+released yet: build it here, or take the unsigned installers a `Desktop app` run of CI keeps for
+7 days (`.deb` and AppImage, `.dmg` for Apple silicon, a Windows setup).
 
 ```sh
 cd desktop
@@ -37,8 +38,11 @@ The agents go on: stopping the host leaves its tmux server and what runs in it. 
 On macOS, for `hub` and `host` each: `launchctl bootout gui/$(id -u)/agent-fleet.hub`, then delete
 `~/Library/LaunchAgents/agent-fleet.hub.plist`.
 
-No build carries an `agent-fleet` yet: in a checkout, `cargo build` at the root puts one beside
-the app.
+The Linux and macOS installers carry an `agent-fleet`; a build in a checkout gets one with
+`cargo build` at the root. The `.deb` puts it in `/usr/bin`, where it is the installed one. After an
+update of the app, its next start gives hub and host the new one and restarts them: a package's
+binary as the package left it, the app's own copy only if nobody changed it since and the version
+is higher. Stop the services before removing the `.deb`.
 
 ## Connect to my fleet
 

@@ -1,6 +1,7 @@
 //! Reads this computer's facts and carries out a `local::Start`. A failed start takes back
 //! what it wrote: only files this run created, the services it started with them.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
@@ -9,16 +10,44 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::local::{self, Facts, Os, Service, Start};
+use serde::{Deserialize, Serialize};
+
+use crate::local::{self, Facts, Follow, Os, Service, Start};
 
 /// How long a new hub may take to answer.
 const HUB_WITHIN: Duration = Duration::from_secs(30);
 /// How long a login shell may take to say its `PATH`.
 const SHELL_WITHIN: Duration = Duration::from_secs(10);
 
+/// The folder of the AppImage this app runs from.
+fn appimage() -> Option<String> {
+    let dir = std::env::var("APPDIR").ok()?;
+    let exe = std::env::current_exe().ok()?;
+    // Only when the app is inside it: a person's own `APPDIR` is none of this.
+    (dir.len() > 1 && exe.starts_with(&dir)).then_some(dir)
+}
+
+/// Every program the app starts is made here: it runs as if the person had started it.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    if let Some(appdir) = appimage() {
+        for (name, value) in std::env::vars_os() {
+            match value.to_str().and_then(|v| local::outside(&appdir, v)) {
+                Some(Some(rest)) => drop(command.env(name, rest)),
+                Some(None) => drop(command.env_remove(name)),
+                None => {}
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            command.current_dir(home);
+        }
+    }
+    command
+}
+
 /// Runs a command, giving what it wrote to stderr when it fails.
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
+    let out = command(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -36,7 +65,7 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
 /// What the person's login shell has in its environment. A start file that waits for input, or
 /// leaves a job holding the pipe, costs ten seconds and not the app.
 fn shell_env(shell: &str) -> Option<String> {
-    let mut child = Command::new(shell)
+    let mut child = command(shell)
         // `env`, not `$PATH`: every shell writes it the same way.
         .args(["-ilc", "/usr/bin/env"])
         .stdin(Stdio::null())
@@ -67,7 +96,15 @@ fn login_path() -> String {
                 .filter_map(|l| l.strip_prefix("PATH="))
                 .next_back()
         })
-        .map_or_else(|| std::env::var("PATH").unwrap_or_default(), str::to_string)
+        .map_or_else(own_path, str::to_string)
+}
+
+fn own_path() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    match appimage().and_then(|dir| local::outside(&dir, &path)) {
+        Some(rest) => rest.unwrap_or_default(),
+        None => path,
+    }
 }
 
 fn on_path(path: &str, name: &str) -> Option<PathBuf> {
@@ -123,10 +160,7 @@ pub fn facts(hub_answers: bool) -> Result<Facts, String> {
             .into_iter()
             .find(|p| p.is_file())
     });
-    let carried = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("agent-fleet")))
-        .filter(|p| p.is_file());
+    let carried = carried();
     // `host-install` writes a system unit for the host.
     let system = PathBuf::from("/etc/systemd/system").join(local::names(Os::Linux)[1]);
     Ok(Facts {
@@ -160,6 +194,98 @@ fn text(file: &Path) -> Result<Option<String>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", file.display())),
     }
+}
+
+/// The agent-fleet the app carries stands beside the app.
+fn carried() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("agent-fleet")))
+        .filter(|p| p.is_file())
+}
+
+fn version_of(binary: &Path) -> Result<String, String> {
+    run(&binary.display().to_string(), &["--version"])
+}
+
+/// The same file, through any links (`/bin` is one to `/usr/bin` on most systems).
+pub fn same(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The agent-fleet the app's services run, when it came with the app, and what it printed.
+#[derive(Serialize, Deserialize)]
+struct Installed {
+    binary: PathBuf,
+    version: String,
+}
+
+pub fn remember(record: &Path, binary: &Path) -> Result<(), String> {
+    let say = |e: std::io::Error| format!("{}: {e}", record.display());
+    let noted = Installed {
+        binary: binary.to_path_buf(),
+        version: version_of(binary)?,
+    };
+    let json = serde_json::to_vec_pretty(&noted).map_err(|e| e.to_string())?;
+    if let Some(dir) = record.parent() {
+        fs::create_dir_all(dir).map_err(say)?;
+    }
+    fs::write(record, json).map_err(say)
+}
+
+/// After an update of the app: the services get the agent-fleet it carries now. Neither follows
+/// by itself (a packaged build has no clone to judge a new binary with), so both are restarted,
+/// which leaves the agents.
+pub fn upgrade(record: &Path) -> Result<(), String> {
+    let (Some(noted), Some(from)) = (text(record)?, carried()) else {
+        return Ok(());
+    };
+    let noted: Installed =
+        serde_json::from_str(&noted).map_err(|e| format!("{}: {e}", record.display()))?;
+    if !noted.binary.is_file() {
+        return Ok(());
+    }
+    let package = same(&noted.binary, &from);
+    match local::follow(
+        package,
+        &noted.version,
+        &version_of(&noted.binary)?,
+        &version_of(&from)?,
+    ) {
+        Follow::Leave => return Ok(()),
+        Follow::Restart => {}
+        Follow::Replace => {
+            replace(&from, &noted.binary)?;
+            remember(record, &noted.binary)?;
+        }
+    }
+    let os = if cfg!(target_os = "macos") {
+        Os::Mac
+    } else {
+        Os::Linux
+    };
+    let manager = Manager::new(os)?;
+    for name in local::names(os) {
+        manager.restart(name)?;
+    }
+    // Noted last, so that a restart that failed is tried at the next start.
+    remember(record, &noted.binary)
+}
+
+/// Written beside it and renamed over: a half-written program is never at the path.
+fn replace(from: &Path, to: &Path) -> Result<(), String> {
+    let new = to.with_extension("app-update");
+    let say = |e: std::io::Error| format!("{}: {e}", new.display());
+    // Left by a run that was cut off: the name is the app's.
+    if let Err(e) = fs::remove_file(&new)
+        && e.kind() != ErrorKind::NotFound
+    {
+        return Err(say(e));
+    }
+    let mut source = File::open(from).map_err(say)?;
+    let mut made = Vec::new();
+    std::io::copy(&mut source, &mut create(&new, 0o755, &mut made)?).map_err(say)?;
+    fs::rename(&new, to).map_err(say)
 }
 
 /// The hub's token, to open its board signed in.
@@ -228,6 +354,21 @@ impl Manager {
             }
         }
         Ok(())
+    }
+
+    /// Starts a running service again; a stopped one stays stopped.
+    fn restart(&self, name: &str) -> Result<(), String> {
+        if !self.running(name) {
+            return Ok(());
+        }
+        match self.os {
+            Os::Linux => run("systemctl", &["--user", "try-restart", name]),
+            Os::Mac => run(
+                "launchctl",
+                &["kickstart", "-k", &format!("{}/{name}", self.domain)],
+            ),
+        }
+        .map(drop)
     }
 
     /// Stops what `start` may have started. Best effort: the failure to report is the start's.
@@ -325,7 +466,7 @@ fn write_and_start(
     }
     // Writes the commented templates, and never over a file. It names the agent programs it
     // finds, so it gets the login shell's `PATH`.
-    let init = Command::new(&plan.binary)
+    let init = command(&plan.binary)
         .arg("init")
         .env("PATH", &facts.path)
         .stdin(Stdio::null())
