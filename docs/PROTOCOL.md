@@ -1520,7 +1520,10 @@ root coordinator, which carries out a give up; the host removes nothing. A kept 
 asked about again while it is on disk, a given up one still standing a day later is listed again, and after an answer
 the rest are carded at once. A tree that joins replaces the open card with one listing both, at
 most once an hour. The host remembers where each tree stands in `ownerless.json` in its data
-directory.
+directory. The likely maker is the agent whose own name the directory has, else the one
+whose name claims it, under its name now. The lead asked is the maker's own, else an up domain
+lead of the repository, else whoever the maker's tells escalate to. A tree carded because nobody
+was there to ask is asked about once somebody is.
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
