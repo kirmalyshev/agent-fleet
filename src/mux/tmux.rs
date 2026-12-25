@@ -1751,7 +1751,11 @@ mod tests {
                 "i",
             ],
         );
-        let root = d.path().join("trees");
+        // The root is behind a link, as a person's may be and as every temp folder of a Mac is
+        // (`/var`): the tree is answered by its real path, the one `git worktree list` says.
+        std::fs::create_dir(d.path().join("there")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("there"), d.path().join("linked")).unwrap();
+        let root = d.path().join("linked").join("trees");
         let made = t
             .worktree_create_in(
                 &root,
@@ -1760,7 +1764,9 @@ mod tests {
             .await
             .unwrap();
         let tree = made["worktree"]["path"].as_str().unwrap().to_string();
-        assert_eq!(tree, root.join("repo").join("w-1").to_string_lossy());
+        let named = root.join("repo").join("w-1");
+        assert_eq!(tree, crate::scan::real(&named.to_string_lossy()));
+        assert_ne!(tree, named.to_string_lossy());
         assert_eq!(
             made["workspace"]["worktree"]["checkout_path"],
             tree.as_str()
