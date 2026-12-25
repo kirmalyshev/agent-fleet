@@ -112,6 +112,29 @@ await step('02-live-update', async () => {
   ask('blue', 'Ship the blue button?');
   await see('Ship the blue button?');
 });
+// Gboard keeps its own list of languages; the Russian layout is added as a person would.
+if (!isIos)
+  await step('02b-add-russian-keyboard', async () => {
+    try {
+      execFileSync('adb', ['shell', 'am', 'start', '-n', 'com.google.android.inputmethod.latin/com.google.android.apps.inputmethod.latin.preference.SettingsActivity']);
+      await sleep(3000);
+      await shot('02b-settings');
+      await tap(containing('Languages'));
+      await tap(containing('Add keyboard'));
+      await tap(containing('Search language'));
+      execFileSync('adb', ['shell', 'input', 'text', 'Russian']);
+      await sleep(2000);
+      await shot('02b-search');
+      await tap(containing('Русский'));
+      await sleep(1000);
+      await shot('02b-layout');
+      await tap(containing('Done'));
+      return 'added';
+    } finally {
+      execFileSync('adb', ['shell', 'am', 'force-stop', 'com.google.android.inputmethod.latin']);
+      await onApp('activateApp');
+    }
+  });
 await step('03-pane-opens-with-keyboard', openPane);
 await step('04-latin-and-enter', async () => {
   const from = typed().length;
@@ -148,34 +171,6 @@ await step('06c-enter-after-a-pause', async () => {
   await press('\r');
   return got(from, 'ab\r');
 });
-// Gboard keeps its own list of languages; the Russian layout is added as a person would.
-if (!isIos)
-  await step('06d-add-russian-keyboard', async () => {
-    try {
-    await tap(`${keyboardRoot}//*[@content-desc="Settings"]`);
-    await tap(containing('Languages'));
-    await tap(containing('Add keyboard'));
-    await tap(containing('Search language'));
-    execFileSync('adb', ['shell', 'input', 'text', 'Russian']);
-    await sleep(2000);
-    await shot('06d-search');
-    await tap(containing('Русский'));
-    await sleep(1000);
-    await shot('06d-layout');
-    await tap(containing('Done'));
-    await onApp('activateApp');
-    await sleep(2000);
-    await openPane();
-    return 'added';
-    } catch (e) {
-      // Out of the settings, so the next steps have the app.
-      await onApp('terminateApp').catch(() => {});
-      await onApp('activateApp');
-      await see('Inbox', 30000).catch(() => {});
-      await openPane().catch(() => {});
-      throw e;
-    }
-  });
 await step('06e-a-long-line', async () => {
   const line = 'the quick brown fox jumps over the lazy dog\r';
   const from = typed().length;
@@ -192,6 +187,17 @@ await step('07-cyrillic', async () => {
   } finally {
     await press('next').catch(() => {});
   }
+});
+// The same line ten times: how often a character is lost.
+await step('07b-ten-lines', async () => {
+  const wrong = [];
+  for (let i = 0; i < 10; i++) {
+    const from = typed().length;
+    await keys('git status\r');
+    await got(from, 'git status\r').catch(() => wrong.push(typed().slice(from)));
+  }
+  if (wrong.length) throw new Error(`${wrong.length} of 10 lines differ: ${JSON.stringify(wrong)}`);
+  return '10 of 10 exact';
 });
 await step('08-key-row', async () => {
   const from = typed().length;
