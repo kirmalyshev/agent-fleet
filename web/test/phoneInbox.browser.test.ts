@@ -336,6 +336,11 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await keyboard(page, KEYBOARD_UP, 60);
       await inSight(screen(page).getByRole('button', {name: 'Send', exact: true}), KEYBOARD_UP, 60);
       await inSight(button(page, 'Back'), KEYBOARD_UP, 60);
+      // The options are a scroll of the footer away (#1879).
+      for (const name of [/^Yearly first/, /^Monthly first/, /^Something else/]) {
+        await button(page, name).scrollIntoViewIfNeeded();
+        await inSight(button(page, name), KEYBOARD_UP, 60);
+      }
     }));
 
   test('a sent task with a long text keeps when it was sent on one line (#1683)', () =>

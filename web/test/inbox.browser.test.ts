@@ -430,7 +430,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       const link = first.locator('a[href="https://example.com/a"]');
       assert.equal(await link.getAttribute('target'), '_blank');
       assert.match((await link.getAttribute('rel'))!, /noopener/);
-      assert.equal(await first.getByText('Recommended', {exact: true}).count(), 1);
+      assert.equal(await first.getByRole('button', {name: /recommended/}).count(), 1);
       await first.getByText('the saving is shown next to the price').waitFor();
     }));
 
