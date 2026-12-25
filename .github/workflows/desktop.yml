@@ -93,12 +93,14 @@ jobs:
         if-no-files-found: error
         retention-days: 7
 
-  # As rust.yml's Mac jobs: on main, and on a PR only with the label `mac`. Built for Apple
-  # silicon on an Intel runner (#1433).
+  # On a version tag, and on a PR with the label `mac`. Not on every push to main: the Macs are
+  # few, and nothing takes an unsigned .dmg from main.
   bundle-macos:
-    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')
+    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.pull_request.labels.*.name, 'mac')
     runs-on: macos-26-intel
-    timeout-minutes: 45
+    # Built cold, on Intel (Dec 2026, four runs): the carried agent-fleet 9 to 20 min, the bundle
+    # 4 to 7. The limits are about 1.4x the slowest. No cache: main builds none to read.
+    timeout-minutes: 50
     env:
       TARGET: aarch64-apple-darwin
     defaults:
@@ -108,7 +110,7 @@ jobs:
     - uses: actions/checkout@v4
       timeout-minutes: 3
     - name: Build the agent-fleet it carries
-      timeout-minutes: 20
+      timeout-minutes: 30
       working-directory: .
       run: |
         rustup target add "$TARGET"
@@ -157,7 +159,7 @@ jobs:
   # What the signing kit checks before it takes an installer (scripts/sign/fetch.sh): their
   # SHA-256 and the build attestation. It may sign statements and runs no code of the repository.
   attest:
-    if: github.event_name == 'push'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [bundle-linux, bundle-macos, bundle-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -176,7 +178,8 @@ jobs:
       timeout-minutes: 3
       run: |
         mkdir installers
-        find found -type f -exec mv {} installers/ \;
+        # Not an earlier attempt's sums: a rerun downloads `desktop-checksums` too.
+        find found -type f ! -name SHA256SUMS -exec mv {} installers/ \;
         (cd installers && sha256sum -- * > ../SHA256SUMS)
     - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
       timeout-minutes: 3

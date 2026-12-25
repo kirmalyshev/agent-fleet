@@ -1,5 +1,5 @@
 #!/bin/bash
-# Takes the unsigned installers CI built of one commit of main, and proves them: the checksums
+# Takes the unsigned installers CI built of one tagged commit of main, and proves them: the checksums
 # CI wrote, and its attestation of each file. Writes <folder>/unsigned and <folder>/commit.
 # usage: fetch.sh <40-hex commit> <new folder>
 set -euo pipefail
@@ -17,8 +17,9 @@ case $status in
   *) die "$commit is not a commit of main ($status)." ;;
 esac
 run=$(gh run list --repo "$repo" --workflow desktop.yml --commit "$commit" --event push \
-  --status success --json databaseId --jq '.[0].databaseId // empty')
-[ -n "$run" ] || die "No successful \"Desktop app\" run of a push for $commit. It runs on a version tag, and on main when the app changed."
+  --status success --json databaseId,headBranch \
+  --jq '[.[] | select(.headBranch | startswith("v"))][0].databaseId // empty')
+[ -n "$run" ] || die "No successful \"Desktop app\" run of a version tag for $commit: push the tag v<version>, or wait for its run."
 
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT

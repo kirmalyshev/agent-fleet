@@ -1,13 +1,13 @@
 # Signing and releasing the desktop app
 
-CI builds the installers unsigned and attests them. One person with a Mac signs the `.dmg`, has
-Apple notarize it, and adds all installers to the GitHub release of the version tag. The
-certificate, the passwords and the Apple account stay in that Mac's keychain: never in the
-repository, CI, an issue, a log or a message.
+For a version tag CI builds the installers unsigned and attests them. One person with a Mac
+signs the `.dmg`, has Apple notarize it, and adds all installers to the GitHub release of the
+tag. The certificate, the passwords and the Apple account stay in that Mac's keychain: never in
+the repository, CI, an issue, a log or a message.
 
 | Script | Does |
 |---|---|
-| `fetch.sh <commit> <folder>` | takes CI's installers of a commit of `main`; checks their checksums and attestation |
+| `fetch.sh <commit> <folder>` | takes CI's installers of a tagged commit of `main`; checks their checksums and attestation |
 | `macos.sh <folder>` | signs, notarizes, staples, checks as Gatekeeper does, writes the checksum |
 | `publish.sh <folder> <tag>` | adds the installers and `SHA256SUMS-desktop` to the tag's release |
 | `dry-run.sh <dmg>` | CI's proof of `macos.sh` with a certificate made on the spot |

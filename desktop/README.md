@@ -2,7 +2,8 @@
 
 The board in a window of its own, on macOS, Linux and Windows (Tauri 2, #1845). Nothing is
 released yet: build it here, or take the unsigned installers a `Desktop app` run of CI keeps for
-7 days (`.deb` and AppImage, `.dmg` for Apple silicon, a Windows setup).
+7 days (`.deb` and AppImage, a Windows setup; the `.dmg` for Apple silicon only on a version tag
+and on a PR with the label `mac`).
 
 ```sh
 cd desktop
