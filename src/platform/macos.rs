@@ -153,6 +153,12 @@ pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub fn service_files(home: &Path, _config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
+    let file = home.join(format!("Library/LaunchAgents/agent-fleet.{role}.plist"));
+    let start = format!("launchctl load '{}'", file.display());
+    vec![(file, start)]
+}
+
 pub fn services(pids: &[u32]) -> Services {
     let mut units = units();
     units.retain(|pid, _| pids.contains(pid));

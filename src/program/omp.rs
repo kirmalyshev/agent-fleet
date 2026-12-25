@@ -45,6 +45,7 @@ pub(super) const OMP: Program = Program {
         one_shot: OneShot::No,
         package: None,
     },
+    sign_in: None,
 };
 
 fn coordinator(prompt: String, opening: &str) -> Vec<String> {

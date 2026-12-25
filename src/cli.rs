@@ -6,6 +6,7 @@ pub(crate) mod ctx;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod merges;
+pub(crate) mod onboard;
 pub(crate) mod peek;
 pub(crate) mod remote_board;
 pub(crate) mod spawns;
@@ -189,6 +190,13 @@ pub(crate) enum Cmd {
     /// program on PATH and one default rule. Never overwrites an existing file. Lists the
     /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
     Init,
+    /// Look at this machine and its fleet: each thing in one line, with a check mark or what
+    /// fixes it. Changes nothing; exits 1 while something is to fix.
+    Setup {
+        /// Only look. Required: `setup` does no step by itself yet.
+        #[arg(long, required = true)]
+        check: bool,
+    },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
     /// with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this

@@ -5,7 +5,7 @@ use super::screen::{
     Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open, draft,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, SignIn};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -50,7 +50,20 @@ pub(super) const CLAUDE: Program = Program {
         one_shot: OneShot::Option(&["-p", "--print"]),
         package: Some("@anthropic-ai/claude-code"),
     },
+    sign_in: Some(SignIn {
+        status: &["auth", "status"],
+        says: signed_in,
+        login: "claude auth login",
+    }),
 };
+
+/// `loggedIn` of its JSON answer. The rest names the account and is never repeated.
+fn signed_in(said: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(said)
+        .ok()?
+        .get("loggedIn")?
+        .as_bool()
+}
 
 pub(super) const LINES: Lines = Lines {
     context_full: |l| claude_context_pct(l).is_some_and(|p| p <= 10.0),

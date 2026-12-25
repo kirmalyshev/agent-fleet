@@ -52,6 +52,7 @@ pub(super) const PROGRAM: Program = Program {
         one_shot: OneShot::Option(&["-p", "--single", "--prompt-file", "--prompt-json"]),
         package: None,
     },
+    sign_in: None,
 };
 
 fn blocking(lines: &[String]) -> Option<&'static str> {

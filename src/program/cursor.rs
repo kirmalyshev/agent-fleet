@@ -51,6 +51,7 @@ pub(super) const PROGRAM: Program = Program {
         one_shot: OneShot::Option(&["-p", "--print"]),
         package: None,
     },
+    sign_in: None,
 };
 
 fn blocking(lines: &[String]) -> Option<&'static str> {
