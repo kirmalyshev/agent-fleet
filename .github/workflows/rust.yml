@@ -166,10 +166,7 @@ jobs:
       run: cargo clippy --all-targets -- -D warnings
     - name: Run tests
       timeout-minutes: 22
-      run: |
-        for i in $(seq 10); do
-          cargo test --bin agent-fleet -- a_terminals_input_time_moves the_sweep_removes_the_tree_a_failed_spawn_left
-        done
+      run: cargo test --verbose
     # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
     # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
     - name: Host install refuses off Linux
