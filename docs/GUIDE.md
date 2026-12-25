@@ -1260,9 +1260,10 @@ A press on one of the three examples puts its text in the field and sends nothin
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
-Tree; with all their tasks done it says so. A day after it was read, with no work on it unfinished,
-it leaves the list. One not delivered in 10 minutes says so. With
-no coordinator up the prompt says so and keeps your text.
+Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. One with no
+work seen for it leaves a day after it was read. The × on a line clears it at once, in every
+browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
+prompt says so and keeps your text.
 
 A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
 the coordinator is up, the first agent has been started. The first open step shows the command for it.

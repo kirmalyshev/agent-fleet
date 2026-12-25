@@ -53,6 +53,12 @@ async function give({press, answer}: Press): Promise<Reply> {
   return {kind: 'sent'};
 }
 
+/** Clears a sent task from the list (#1971): the work goes on. */
+export async function dismissTask(id: string) {
+  const {status, said} = await call('/board/dismiss', {id});
+  if (status !== 200) throw refusal(status, said);
+}
+
 async function post(press: Press): Promise<Reply> {
   if (press.ask === NEW_TASK || press.ask.startsWith(SETUP)) return give(press);
   // The hub holds it for Undo; one that does not (a rollback past #1276) sends it at once.

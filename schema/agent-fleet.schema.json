@@ -6580,6 +6580,14 @@
               "default": {},
               "type": "object"
             },
+            "finished_at": {
+              "description": "Since when the work reads `Done` (#1971); none again once it goes on.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "since": {
               "format": "date-time",
               "type": "string"
