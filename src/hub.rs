@@ -5218,6 +5218,46 @@ mod tests {
         assert_eq!(disk().await.total, 4_000_000_000);
     }
 
+    /// #2008: `/did` keeps its tally too: a merge appended after an answer is in the next one.
+    #[tokio::test]
+    async fn did_adds_what_the_log_got_since_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let merged = |n: u32| {
+            let e = serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+                "type": "pr.state", "data": {"repo": "o/r", "pr": n, "state": "merged"}
+            }))
+            .unwrap();
+            shared.lock().unwrap().store.append(&e).unwrap();
+        };
+        let did = async || {
+            http.get(format!("{base}/did"))
+                .bearer_auth("tok")
+                .send()
+                .await
+                .unwrap()
+                .json::<crate::did::Report>()
+                .await
+                .unwrap()
+                .prs
+                .len()
+        };
+        assert_eq!(did().await, 0);
+        merged(1);
+        assert_eq!(did().await, 1);
+        merged(2);
+        assert_eq!(did().await, 2);
+    }
+
     /// #1716: `/kept` answers what the state holds of sweeps' kept items.
     #[tokio::test]
     async fn kept_is_what_the_state_holds() {
