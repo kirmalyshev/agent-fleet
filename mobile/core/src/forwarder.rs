@@ -90,7 +90,7 @@ async fn accept(listener: TcpListener, door: Arc<Door>) {
             }
         };
         unproven.retain(|u| !u.is_closed());
-        if unproven.len() >= MAX_UNPROVEN * 100 {
+        if unproven.len() >= MAX_UNPROVEN {
             unproven.pop_front();
         }
         let (held, evicted) = oneshot::channel();
