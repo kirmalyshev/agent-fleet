@@ -1,5 +1,5 @@
-//! Per-project flow (#568): how long a READY PR takes to merge, which PRs wait for a review
-//! now, and how long agents held a seat while idle today. Pure, like the reducer: the log and a
+//! Per-project flow (#568): how long a READY PR takes to merge, which PRs wait for a review or
+//! for their merge now, and how long agents held a seat while idle today. Pure, like the reducer: the log and a
 //! folded state in, numbers out. A project is the PR's `owner/repo`, or the repo an agent was
 //! spawned for.
 
@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{ActorKind, AgentState, Body, Event, Known};
-use crate::pr_lifecycle::{PrLifecycle, ReviewState};
+use crate::event::{ActorKind, AgentState, Body, Event, Known, PrPhase};
+use crate::pr_lifecycle::{OpenPr, PrLifecycle, Ready, ReviewState, VerdictState, same_sha};
 use crate::state::State;
 use crate::stats::Dist;
 
@@ -34,16 +34,26 @@ pub fn window_start_id(now: DateTime<Utc>) -> String {
     ulid::Ulid::from_parts(from.timestamp_millis().max(0) as u64, 0).to_string()
 }
 
-/// A READY PR with no review posted yet.
+/// A READY PR that waits: for its review, or approved for its merge (#2126).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Waiting {
     pub pr: u64,
-    /// `Ready` (no reviewer yet) or `InReview`.
+    /// `Ready` (no reviewer yet), `InReview` or `Approved`.
     pub state: String,
+    /// Since its newest READY, or for `Approved` since the approval.
     pub age_s: i64,
     /// Why no reviewer could be had, when the lifecycle says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The title of the task the PR belongs to; the log has no title of the PR itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The agent that told READY, or the one that took the work over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Who reviews it, or who approved it: an agent, or `GitHub` for a review only there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,38 +70,151 @@ pub struct ProjectFlow {
     pub lead_released_min: Dist,
     #[serde(default)]
     pub lead_kept_min: Dist,
-    /// Oldest first.
+    /// The PRs waiting for a review, oldest first.
     pub waiting: Vec<Waiting>,
+    /// The PRs approved and not merged, oldest first.
+    #[serde(default)]
+    pub to_merge: Vec<Waiting>,
     /// Seconds agents of the project spent `done` or `idle` since UTC midnight.
     pub idle_seat_s: i64,
 }
 
 /// The PRs waiting for a review in `state`, per project, oldest first.
 pub fn waiting(state: &State, now: DateTime<Utc>) -> BTreeMap<String, Vec<Waiting>> {
-    let mut out: BTreeMap<String, Vec<Waiting>> = BTreeMap::new();
+    let mut out = queues(state, now);
+    out.retain(|_, q| !q.review.is_empty());
+    out.into_iter().map(|(repo, q)| (repo, q.review)).collect()
+}
+
+#[derive(Default)]
+struct Queues {
+    review: Vec<Waiting>,
+    merge: Vec<Waiting>,
+}
+
+/// Where an open READY PR stands. `None`: in neither list.
+enum Stands<'a> {
+    Review,
+    /// Approved since `at`, by `by`.
+    Merge {
+        at: DateTime<Utc>,
+        by: &'a str,
+    },
+}
+
+/// The rule of both lists (#2126), at the newest READY sha. A verdict counts as approval when it
+/// is the one `merge` reads: a kept `VerdictState::Ready`. GitHub's draft mark and review
+/// decision count only when its `pr.state` is of that sha: an older one is about other code.
+fn stands<'a>(state: &'a State, key: &str, o: &'a OpenPr, ready: &Ready) -> Option<Stands<'a>> {
+    let github = state
+        .pr_states
+        .get(key)
+        .filter(|g| (g.state.head.as_deref()).is_some_and(|h| same_sha(h, &ready.sha)));
+    if github.is_some_and(|g| g.state.state == PrPhase::Draft) || o.changes_stand() {
+        return None;
+    }
+    let decision = github.and_then(|g| g.state.review.as_deref());
+    // A CHANGES of the log that a new READY answered outweighs GitHub, which keeps its
+    // `changes_requested` until the reviewer looks again.
+    let answered = matches!(o.verdict, VerdictState::Changes { .. });
+    if decision == Some("changes_requested") && !answered {
+        return None;
+    }
+    if let VerdictState::Ready {
+        sha,
+        by,
+        at,
+        at_head,
+    } = &o.verdict
+        && (same_sha(sha, &ready.sha) || (*at > ready.at && *at_head == Some(true)))
+    {
+        return Some(Stands::Merge { at: *at, by });
+    }
+    if let Some(g) = github
+        && decision == Some("approved")
+    {
+        return Some(Stands::Merge {
+            at: g.at,
+            by: "GitHub",
+        });
+    }
+    match &o.review {
+        ReviewState::Reviewed { sha, .. } if same_sha(sha, &ready.sha) => None,
+        _ => Some(Stands::Review),
+    }
+}
+
+/// The title of the task `agent` was spawned for, else of the one task it holds or finished.
+fn title(state: &State, agent: &str) -> Option<String> {
+    let spawned = (state.spawns.values())
+        .filter(|s| s.request.agent == agent)
+        .max_by_key(|s| s.since)
+        .and_then(|s| {
+            let r = &s.request;
+            let id = match r.issue {
+                Some(n) => crate::state::task_id(&r.repo, n),
+                None => crate::state::task_of(s),
+            };
+            state.tasks.get(&id)
+        });
+    let only = || {
+        let mut held = (state.tasks.values()).filter(|t| t.owner_or_finisher() == Some(agent));
+        held.next().filter(|_| held.next().is_none())
+    };
+    (spawned.or_else(only))
+        .map(|t| t.title.clone())
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// Both lists, per project, each oldest first.
+fn queues(state: &State, now: DateTime<Utc>) -> BTreeMap<String, Queues> {
+    let mut out: BTreeMap<String, Queues> = BTreeMap::new();
     for (key, life) in &state.prs {
         let PrLifecycle::Open(o) = life else { continue };
         let (Some(r), Some((repo, pr))) = (&o.ready, key.rsplit_once('#')) else {
             continue;
         };
         let Ok(pr) = pr.parse() else { continue };
-        let (st, why) = match &o.review {
-            ReviewState::Reviewed { .. } | ReviewState::NotRequired => continue,
-            ReviewState::Requested { .. } | ReviewState::Running { .. } => ("InReview", None),
-            ReviewState::Gone { why, .. } => ("Ready", Some(why.clone())),
-            ReviewState::Due { .. } => ("Ready", None),
+        let Some(at_which) = stands(state, key, o, r) else {
+            continue;
         };
-        out.entry(repo.to_ascii_lowercase())
-            .or_default()
-            .push(Waiting {
-                pr,
-                state: st.into(),
-                age_s: (now - r.at).num_seconds().max(0),
-                why,
-            });
+        let row = |word: &str, since: DateTime<Utc>| Waiting {
+            pr,
+            state: word.into(),
+            age_s: (now - since).num_seconds().max(0),
+            why: None,
+            title: title(state, &r.worker),
+            author: Some(r.worker.clone()),
+            reviewer: None,
+        };
+        let q = out.entry(repo.to_ascii_lowercase()).or_default();
+        match at_which {
+            Stands::Merge { at, by } => q.merge.push(Waiting {
+                reviewer: Some(by.into()),
+                ..row("Approved", at)
+            }),
+            Stands::Review => {
+                let named = || o.named_reviewer.as_ref().map(|n| n.reviewer.clone());
+                let (word, why, reviewer) = match &o.review {
+                    ReviewState::Requested { reviewer, .. }
+                    | ReviewState::Running { reviewer, .. } => {
+                        ("InReview", None, Some(reviewer.clone()))
+                    }
+                    ReviewState::Gone { why, .. } => ("Ready", Some(why.clone()), named()),
+                    _ => ("Ready", None, named()),
+                };
+                q.review.push(Waiting {
+                    why,
+                    reviewer,
+                    ..row(word, r.at)
+                });
+            }
+        }
     }
-    for v in out.values_mut() {
-        v.sort_by_key(|w| std::cmp::Reverse(w.age_s));
+    for q in out.values_mut() {
+        for v in [&mut q.review, &mut q.merge] {
+            v.sort_by_key(|w| std::cmp::Reverse(w.age_s));
+        }
     }
     out
 }
@@ -215,8 +338,10 @@ pub fn compute(
         f.lead_released_min = Dist::of(rel);
         f.lead_kept_min = Dist::of(kept);
     }
-    for (repo, w) in waiting(state, now) {
-        out.entry(repo).or_default().waiting = w;
+    for (repo, q) in queues(state, now) {
+        let f = out.entry(repo).or_default();
+        f.waiting = q.review;
+        f.to_merge = q.merge;
     }
     out
 }
@@ -296,6 +421,9 @@ pub fn render(flow: &BTreeMap<String, ProjectFlow>) -> String {
                     .map(|y| format!("  ({y})"))
                     .unwrap_or_default()
             );
+        }
+        for w in &f.to_merge {
+            let _ = writeln!(o, "to merge #{}  {}", w.pr, age(w.age_s));
         }
         o.push('\n');
     }
@@ -557,6 +685,154 @@ mod tests {
             flow(done(Some("m")))
                 .get("o/r")
                 .is_some_and(|f| f.lead_min.n == 1)
+        );
+    }
+
+    const LEAD: &str = "agent:h/s/l";
+    const WORKER: &str = "agent:h/s/w";
+
+    /// A domain lead, then `more`, folded.
+    fn folded(more: Vec<Event>) -> State {
+        let role = ev(
+            "role",
+            -10,
+            "human:x",
+            "agent.role",
+            json!({"agent": LEAD, "level": "domain-lead"}),
+        );
+        State::fold([role].iter().chain(&more))
+    }
+
+    fn verdict(mins: i64, word: &str, sha: &str) -> Event {
+        ev(
+            &format!("v{mins}"),
+            mins,
+            LEAD,
+            "review.verdict",
+            json!({"repo": "o/r", "pr": 5, "sha": sha, "verdict": word, "at_head": true}),
+        )
+    }
+
+    fn github(mins: i64, st: &str, head: &str, review: Option<&str>) -> Event {
+        let mut data = json!({"repo": "o/r", "pr": 5, "state": st, "head": head});
+        if let Some(r) = review {
+            data["review"] = json!(r);
+        }
+        ev(&format!("g{mins}"), mins, "host:h", "pr.state", data)
+    }
+
+    /// The numbers of the PRs waiting for a review, and for their merge, at minute 60.
+    fn lists(events: Vec<Event>) -> (Vec<u64>, Vec<u64>) {
+        let f = compute(&[], &folded(events), at(60));
+        let n = |v: &[Waiting]| v.iter().map(|w| w.pr).collect();
+        f.get("o/r")
+            .map_or_default(|f| (n(&f.waiting), n(&f.to_merge)))
+    }
+
+    const REVIEW: (&[u64], &[u64]) = (&[5], &[]);
+    const MERGE: (&[u64], &[u64]) = (&[], &[5]);
+    const NEITHER: (&[u64], &[u64]) = (&[], &[]);
+
+    #[track_caller]
+    fn is(events: Vec<Event>, (review, merge): (&[u64], &[u64])) {
+        assert_eq!(lists(events), (review.to_vec(), merge.to_vec()));
+    }
+
+    #[test]
+    fn a_ready_alone_waits_for_a_review() {
+        is(vec![ready("1", 0, 5, SHA1)], REVIEW);
+    }
+
+    /// The cause of #2126: a verdict with no `review.posted` leaves the review `Due`.
+    #[test]
+    fn a_ready_verdict_at_the_head_waits_for_the_merge() {
+        let events = vec![ready("1", 0, 5, SHA1), verdict(10, "ready", SHA1)];
+        is(events.clone(), MERGE);
+        let f = compute(&[], &folded(events), at(60));
+        let w = &f["o/r"].to_merge[0];
+        assert_eq!((w.age_s, w.reviewer.as_deref()), (3000, Some(LEAD)));
+        assert!(render(&f).contains("to merge #5  50m"));
+    }
+
+    #[test]
+    fn changes_are_in_neither_list_until_a_new_ready() {
+        let mut events = vec![ready("1", 0, 5, SHA1), verdict(10, "changes", SHA1)];
+        is(events.clone(), NEITHER);
+        events.push(ready("2", 20, 5, SHA2));
+        is(events.clone(), REVIEW);
+        // GitHub still says `changes_requested` at the new head: the new READY answered.
+        events.push(github(21, "open", SHA2, Some("changes_requested")));
+        is(events, REVIEW);
+    }
+
+    #[test]
+    fn a_draft_is_in_neither_list() {
+        is(
+            vec![ready("1", 0, 5, SHA1), github(1, "draft", SHA1, None)],
+            NEITHER,
+        );
+    }
+
+    #[test]
+    fn a_closed_or_merged_pr_is_in_neither_list() {
+        for st in ["closed", "merged"] {
+            is(
+                vec![ready("1", 0, 5, SHA1), github(1, st, SHA1, None)],
+                NEITHER,
+            );
+        }
+        is(
+            vec![ready("1", 0, 5, SHA1), merged("2", 1, 5, SHA1)],
+            NEITHER,
+        );
+    }
+
+    #[test]
+    fn a_review_on_github_alone_counts_at_its_head() {
+        let at_head = |review| {
+            vec![
+                ready("1", 0, 5, SHA1),
+                github(1, "open", SHA1, Some(review)),
+            ]
+        };
+        is(at_head("approved"), MERGE);
+        is(at_head("changes_requested"), NEITHER);
+        is(at_head("review_required"), REVIEW);
+    }
+
+    /// A `pr.state` of an older head says nothing about the newest READY.
+    #[test]
+    fn github_of_another_head_is_not_read() {
+        for (st, review) in [("draft", None), ("open", Some("approved"))] {
+            is(
+                vec![github(1, st, SHA1, review), ready("1", 2, 5, SHA2)],
+                REVIEW,
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_has_the_tasks_title_and_else_the_author() {
+        let row = |more: Vec<Event>| {
+            let mut events = vec![ready("1", 0, 5, SHA1)];
+            events.extend(more);
+            let w = waiting(&folded(events), at(60))["o/r"][0].clone();
+            (w.title, w.author)
+        };
+        assert_eq!(row(vec![]), (None, Some(WORKER.into())));
+        let mut add = ev(
+            "t",
+            1,
+            WORKER,
+            "task.created",
+            json!({"title": "Keep the basket"}),
+        );
+        add.task = Some("task:r/9".into());
+        let mut mine = ev("a", 2, WORKER, "task.assigned", json!({"agent": WORKER}));
+        mine.task = Some("task:r/9".into());
+        assert_eq!(
+            row(vec![add, mine]),
+            (Some("Keep the basket".into()), Some(WORKER.into()))
         );
     }
 }

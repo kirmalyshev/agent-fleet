@@ -34,9 +34,13 @@ export type Stats = {
   hub?: {uptime_s: number; max_rss_kb: number; events: number; followers: number; post_us: {p50: number}};
 };
 type Lead = {n: number; p50?: number | null; p90?: number | null};
+/** A PR that waits, as `src/flow.rs` sends it. A hub from before sends no title, author or reviewer. */
+export type Waiting = {pr: number; state: string; age_s: number; why?: string | null; title?: string | null; author?: string | null; reviewer?: string | null};
 export type Flow = Record<string, {
   lead_min: Lead; lead_released_min?: Lead; lead_kept_min?: Lead; fix_rounds: number; idle_seat_s: number;
-  waiting: {pr: number; state: string; age_s: number; why?: string | null}[];
+  waiting: Waiting[];
+  /** Missing from a hub from before. */
+  to_merge?: Waiting[];
 }>;
 
 export type Rest = Fleet & {
@@ -81,7 +85,7 @@ export function lostRows(stats: Stats | null, filter: string) {
   return (stats?.log?.doorbells?.lost_tells ?? []).map(t => ({key: t.id, ...t})).filter(t => matches(filter, t.from, t.to, t.kind, t.text, t.why));
 }
 
-export type Fact = {label: string; value: string; standsOut?: 'red' | 'orange'};
+export type Fact = {label: string; value: string; standsOut?: 'red' | 'orange'; href?: string};
 
 export function doorbellFacts(stats: Stats | null): Fact[] {
   const d = stats?.log?.doorbells;
@@ -112,7 +116,14 @@ export function hubFacts(stats: Stats | null): Fact[] {
   ];
 }
 
-export function flowFacts(f: Flow[string]): Fact[] {
+/** The two numbers that open a list of their PRs, by the word their address has. */
+export const LISTS = {
+  review: {field: 'waiting', label: 'PRs waiting for review', summary: 'Open, not a draft, and no verdict or review at the newest READY.', none: 'No PR waits for a review.', who: 'reviewer'},
+  merge: {field: 'to_merge', label: 'PRs waiting for merge', summary: 'Approved at the newest READY and not merged.', none: 'No PR waits for its merge.', who: 'approved by'},
+} as const;
+export type ListKind = keyof typeof LISTS;
+
+export function flowFacts(name: string, f: Flow[string]): Fact[] {
   const minutes = (n: number, value?: number | null) => (n ? `${value} min` : '–');
   return [
     {label: 'READY → merged, median, 7 d', value: minutes(f.lead_min.n, f.lead_min.p50)},
@@ -121,7 +132,11 @@ export function flowFacts(f: Flow[string]): Fact[] {
       const d = f[`lead_${k}_min`];
       return d?.n ? [{label: `median, author ${k} (${plural(d.n, 'merge')})`, value: `${d.p50} min`}] : [];
     }),
-    {label: 'PRs waiting for review', value: `${f.waiting.length}`, standsOut: f.waiting.length ? 'orange' : undefined},
+    ...(Object.keys(LISTS) as ListKind[]).flatMap(kind => {
+      const rows = f[LISTS[kind].field];
+      const standsOut = kind === 'review' && rows?.length ? ('orange' as const) : undefined;
+      return rows ? [{label: LISTS[kind].label, value: `${rows.length}`, standsOut, href: `#flow/${kind}/${name}`}] : [];
+    }),
     {label: 'idle seat-hours today', value: `${(f.idle_seat_s / 3600).toFixed(1)} h`},
   ];
 }
