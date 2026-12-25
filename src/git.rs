@@ -142,6 +142,99 @@ pub(crate) fn repo_script(root: &Path, rel: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// What `catch_up` did with a checkout.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CaughtUp {
+    /// Not behind, or nothing to say: no script of the repository waits on it.
+    Not,
+    Moved {
+        from: String,
+        to: String,
+    },
+    /// Behind `head`, and left there for `why`.
+    Held {
+        head: String,
+        why: String,
+    },
+}
+
+/// Fast-forwards the checkout `dir` to `origin/HEAD` when it is only behind it (#2011), so that
+/// the repository's scripts run from the files they were merged with: on the default branch,
+/// nothing uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect
+/// stopped, and no process in it (`busy` says why not). Only for a repository with a `.agent-fleet` on
+/// `origin/HEAD`. One that fails a condition is left as it is.
+pub(crate) async fn catch_up(dir: &Path, busy: impl Fn() -> Option<String>) -> CaughtUp {
+    // No hook or monitor of the checkout runs: the config is not the fleet's.
+    let ask = |args: &'static [&'static str]| async move {
+        let off = [
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ];
+        answer(dir, &[&off[..], args].concat()).await
+    };
+    let Ok(branch) = ask(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).await else {
+        return CaughtUp::Not;
+    };
+    let _ = ask(&["fetch", "--quiet", "origin"]).await;
+    let count = |r: Result<String, String>| r.ok().and_then(|n| n.parse::<u64>().ok());
+    if count(ask(&["rev-list", "--count", "HEAD..origin/HEAD"]).await).unwrap_or(0) == 0
+        || ask(&["cat-file", "-e", "origin/HEAD:.agent-fleet"])
+            .await
+            .is_err()
+    {
+        return CaughtUp::Not;
+    }
+    let (Ok(from), Ok(head)) = (
+        ask(&["rev-parse", "HEAD"]).await,
+        ask(&["rev-parse", "origin/HEAD"]).await,
+    ) else {
+        return CaughtUp::Not;
+    };
+    let held = |why: String| CaughtUp::Held {
+        head: head.clone(),
+        why,
+    };
+    let on = ask(&["symbolic-ref", "--short", "HEAD"]).await.ok();
+    if on.as_deref() != branch.strip_prefix("origin/") {
+        return held("it is not on the default branch".into());
+    }
+    if count(ask(&["rev-list", "--count", "origin/HEAD..HEAD"]).await) != Some(0) {
+        return held("it has commits of its own".into());
+    }
+    if ask(&["status", "--porcelain"]).await != Ok(String::new()) {
+        return held("it has uncommitted or untracked changes".into());
+    }
+    if ask(&["stash", "list"]).await != Ok(String::new()) {
+        return held("it has a stash".into());
+    }
+    let Ok(git_dir) = ask(&["rev-parse", "--absolute-git-dir"]).await else {
+        return held("its git directory cannot be read".into());
+    };
+    const STOPPED: [&str; 6] = [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "BISECT_LOG",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ];
+    if let Some(f) = STOPPED
+        .iter()
+        .find(|f| Path::new(&git_dir).join(f).exists())
+    {
+        return held(format!("a git operation is stopped in it ({f})"));
+    }
+    if let Some(why) = busy() {
+        return held(why);
+    }
+    match ask(&["merge", "--quiet", "--ff-only", "origin/HEAD"]).await {
+        Ok(_) => CaughtUp::Moved { from, to: head },
+        Err(why) => held(format!("git merge --ff-only refused: {why}")),
+    }
+}
+
 /// `git -C dir args`' stdout as it is; Err names the command and carries its stderr.
 pub(crate) async fn text(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     let out = command_async(dir, args)
@@ -298,6 +391,96 @@ mod tests {
         set(&mut plain);
         let said = String::from_utf8(plain.output().unwrap().stdout).unwrap();
         assert_eq!(Path::new(said.trim()), other.join(".git"));
+    }
+}
+
+#[cfg(test)]
+mod catch_up_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let all = [&["-c", "user.name=t", "-c", "user.email=t@t"][..], args].concat();
+        let out = command(dir, &all).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(dir: &Path, file: &str) -> String {
+        std::fs::create_dir_all(dir.join(".agent-fleet")).unwrap();
+        std::fs::write(dir.join(file), file).unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", file]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// An origin one commit ahead of its clone.
+    fn behind() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let d = tempfile::tempdir().unwrap();
+        let (origin, co) = (d.path().join("origin"), d.path().join("co"));
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        let old = commit(&origin, ".agent-fleet/a");
+        git(d.path(), &["clone", "-q", "origin", "co"]);
+        let new = commit(&origin, ".agent-fleet/b");
+        (d, co, old, new)
+    }
+
+    #[tokio::test]
+    async fn a_clean_checkout_that_is_only_behind_is_fast_forwarded() {
+        let (_d, co, old, new) = behind();
+        let got = catch_up(&co, || None).await;
+        assert_eq!(
+            got,
+            CaughtUp::Moved {
+                from: old,
+                to: new.clone()
+            }
+        );
+        assert_eq!(git(&co, &["rev-parse", "HEAD"]), new);
+        assert_eq!(catch_up(&co, || None).await, CaughtUp::Not);
+    }
+
+    /// Each condition alone holds the pull, and says itself.
+    #[tokio::test]
+    async fn anything_local_or_running_holds_the_checkout_where_it_is() {
+        type Spoil = fn(&Path);
+        let cases: [(Spoil, &str); 6] = [
+            (
+                |co| drop(git(co, &["switch", "-qc", "side"])),
+                "default branch",
+            ),
+            (|co| drop(commit(co, "mine")), "commits of its own"),
+            (
+                |co| std::fs::write(co.join("new"), "x").unwrap(),
+                "untracked",
+            ),
+            (
+                |co| {
+                    std::fs::write(co.join(".agent-fleet/a"), "x").unwrap();
+                    git(co, &["stash", "-q"]);
+                },
+                "a stash",
+            ),
+            (
+                |co| std::fs::write(co.join(".git/BISECT_LOG"), "").unwrap(),
+                "stopped",
+            ),
+            (|_| {}, "process 7"),
+        ];
+        for (spoil, said) in cases {
+            let (_d, co, _old, new) = behind();
+            spoil(&co);
+            let before = git(&co, &["rev-parse", "HEAD"]);
+            let busy = (said == "process 7").then(|| "process 7 works in it".to_string());
+            match catch_up(&co, || busy.clone()).await {
+                CaughtUp::Held { head, why } => {
+                    assert_eq!(head, new);
+                    assert!(why.contains(said), "{said}: {why}");
+                }
+                other => panic!("{said}: {other:?}"),
+            }
+            assert_eq!(git(&co, &["rev-parse", "HEAD"]), before, "{said}");
+        }
     }
 }
 

@@ -1504,6 +1504,58 @@ impl Host {
         ))
     }
 
+    /// `git::catch_up` for one connected checkout (#2011). A pull is logged; a checkout held
+    /// behind is told to the repository's lead once a head.
+    async fn catch_up(&self, repo: &str, dir: &Path) {
+        let root = scan::real(&dir.to_string_lossy());
+        // Unread cwds prove nothing runs there, so they hold it too.
+        let procs = scan::table_wait().await;
+        let busy = || {
+            let Some(procs) = &procs else {
+                return Some("what runs in it cannot be read".to_string());
+            };
+            procs.0.iter().find_map(|(&pid, p)| {
+                let cwd = scan::real(p.cwd.as_deref()?);
+                (pid != std::process::id() && scan::inside(&cwd, &root))
+                    .then(|| format!("process {pid} ({}) works in it", p.name))
+            })
+        };
+        let (head, why) = match crate::git::catch_up(dir, busy).await {
+            crate::git::CaughtUp::Not => return,
+            crate::git::CaughtUp::Moved { from, to } => {
+                eprintln!("agent-fleet host: {repo}: fast-forwarded {root} from {from} to {to}");
+                return;
+            }
+            crate::git::CaughtUp::Held { head, why } => (head, why),
+        };
+        let file = self.cfg.data_dir.join("checkouts-held.json");
+        let mut told: std::collections::BTreeMap<String, String> = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if told.get(&root) == Some(&head) {
+            return;
+        }
+        let lead = self.view().ok().and_then(|v| {
+            v.state
+                .repo_lead(crate::state::task_project(repo), Utc::now())
+        });
+        let text = format!(
+            "{repo}: the checkout {root} on host {} is behind its default branch and was not \
+             pulled: {why}. Until it is, scripts merged since run nowhere there.",
+            self.cfg.host
+        );
+        let to = lead.unwrap_or_else(|| crate::event::COORDINATOR.into());
+        if self.tell(to, "INFO", text).await {
+            told.insert(root, head);
+            if let Ok(json) = serde_json::to_vec(&told)
+                && let Err(e) = std::fs::write(&file, json)
+            {
+                eprintln!("agent-fleet host: {}: {e}", file.display());
+            }
+        }
+    }
+
     /// The connected repos' own `[sweep] clean` commands (#430), on their own task so a long
     /// one never holds the sweep job. Returns the full report for `sweep-last.json` and the
     /// failure keys whose tells went out; empty when nothing ran.
@@ -1525,6 +1577,8 @@ impl Host {
             if !seen.insert(scan::real(&dir.to_string_lossy())) {
                 continue;
             }
+            // Before its scripts: a checkout not pulled since one was merged runs none.
+            self.catch_up(repo, dir).await;
             let clean = match crate::sweep::repo_clean(dir).await {
                 Ok(Some(argv)) => {
                     crate::sweep::run_repo_clean(repo, dir, &argv, pass, &mut rep).await
