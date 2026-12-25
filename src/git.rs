@@ -273,10 +273,10 @@ pub(crate) async fn catch_up(dir: &Path, busy: impl Fn() -> Option<String>) -> C
             return held(format!("the pull would remove the submodule {path}"));
         }
         let commit = format!("{sha}^{{commit}}");
-        let has = || answer(&at, &["cat-file", "-e", &commit]);
-        if has().await.is_err() {
+        let has = ["cat-file", "-e", commit.as_str()];
+        if answer(&at, &has).await.is_err() {
             fetch_bounded(&at).await;
-            if has().await.is_err() {
+            if answer(&at, &has).await.is_err() {
                 return held(format!(
                     "the submodule {path} has no commit {sha} to move to"
                 ));
