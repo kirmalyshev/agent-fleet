@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{AskRaised, AskWithdrawn, Known, MsgSent};
 use crate::host::Host;
-use crate::state::{AskState, State};
+use crate::state::{AskState, State, Worktree};
 
 /// How long the one asked has before the next is.
 const ANSWER_IN: Duration = Duration::minutes(30);
@@ -384,6 +384,16 @@ fn settled(path: &str, known: bool, now: SystemTime) -> bool {
             .is_some_and(|age| age >= SETTLE)
 }
 
+/// The ownerless trees of `host` somebody may be asked about: not the merge gate's own, which
+/// only the fleet uses and the gate makes again (#1970). This narrows the question only.
+fn asked_about<'a>(s: &'a State, host: &str) -> Vec<&'a Worktree> {
+    crate::doctor::ownerless(s, host)
+        .into_iter()
+        .map(|(_, w)| w)
+        .filter(|w| !crate::merge::is_gate_tree(&w.state.repo, &w.state.path))
+        .collect()
+}
+
 /// Only the disk says a kept tree is gone for good.
 fn forget_gone(ledger: &mut Ledger) {
     ledger
@@ -450,13 +460,13 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     };
     let mut ledger = before.clone();
     forget_gone(&mut ledger);
-    let trees: Vec<Tree> = crate::doctor::ownerless(s, name)
+    let trees: Vec<Tree> = asked_about(s, name)
         .into_iter()
-        .filter(|(_, w)| {
+        .filter(|w| {
             let known = before.trees.contains_key(&w.state.path);
             settled(&w.state.path, known, SystemTime::now())
         })
-        .map(|(_, w)| {
+        .map(|w| {
             let (maker, lead) = who(s, &w.state.path);
             Tree {
                 path: w.state.path.clone(),
@@ -823,6 +833,55 @@ mod tests {
         assert!(!settled(tree, false, made + SETTLE - Wait::from_secs(1)));
         assert!(settled(tree, false, made + SETTLE));
         assert!(settled(tree, true, made));
+    }
+
+    /// #1970: of a checkout's ownerless trees, the gate's own two are asked about by nobody. A
+    /// tree that only has such a name, or that begins with one, is asked about as any other.
+    #[test]
+    fn the_merge_gates_own_trees_are_not_asked_about() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("co").display().to_string();
+        let mut s = State::default();
+        let trees = [
+            "merge-gate.result",
+            "merge-gate.replay",
+            "merge-gate.result-mine",
+            "else/merge-gate.result",
+            "mine",
+        ];
+        for (i, name) in trees.iter().enumerate() {
+            let path = d.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(".git"), "gitdir: /nonexistent").unwrap();
+            let body = serde_json::json!({
+                "host": "h", "path": path, "repo": repo, "head": "a", "unpushed": 0, "dirty": 0,
+                "files": [], "last_commit": "2026-01-01T00:00:00Z",
+            });
+            let body = Known::WorktreeState(serde_json::from_value(body).unwrap());
+            s.apply(&event(&format!("t{i}"), 0, ActorKind::Host, body, None));
+        }
+        let mut asked: Vec<&str> = asked_about(&s, "h")
+            .iter()
+            .filter_map(|w| w.state.path.strip_prefix(d.path().to_str()?))
+            .collect();
+        asked.sort_unstable();
+        assert_eq!(
+            asked,
+            [
+                "/else/merge-gate.result",
+                "/merge-gate.result-mine",
+                "/mine"
+            ]
+        );
+        // The script makes the trees the pass leaves alone.
+        let script = include_str!("../scripts/merge-gate.sh");
+        for path in ["/merge-gate.result\"", "/merge-gate.replay\""] {
+            assert!(script.contains(path), "{path}");
+        }
+        assert!(crate::merge::is_gate_tree(
+            &repo,
+            &d.path().join("merge-gate.replay").display().to_string()
+        ));
     }
 
     #[test]

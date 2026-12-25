@@ -312,6 +312,9 @@ pub(crate) mod stage {
             there || std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
             "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
         );
+        if !there {
+            eprintln!("tmux unavailable: skipped");
+        }
         there
     }
 
