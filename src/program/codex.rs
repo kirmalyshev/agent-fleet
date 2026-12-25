@@ -54,6 +54,7 @@ pub(super) const CODEX: Program = Program {
         endpoint: Some(endpoint),
         sessions: Sessions::Unknown,
     },
+    version_of: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::Word("exec"),

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
+use crate::event::Behind;
 use crate::event::{AgentState, Level};
 use crate::state::{Agent, Hold, State, Worktree};
 use crate::state::{workers, worktree_of};
@@ -99,6 +100,16 @@ pub const BEHIND: Duration = Duration::minutes(15);
 /// merged change from being rolled out (#1468).
 const HELD_BY_MERGE: Duration = Duration::minutes(10);
 
+/// Why the newest update `host` answered failed: it says what clears it.
+fn last_failure<'s>(s: &'s State, host: &str) -> Option<&'s str> {
+    let newest = s
+        .updates
+        .values()
+        .filter_map(|u| Some((u.since, u.results.get(host)?)))
+        .max_by_key(|(since, _)| *since)?;
+    newest.1.error()
+}
+
 /// `update waits for a merge since …`, in place of `name`'s other `build` line, once it has been
 /// behind for `HELD_BY_MERGE`. The caller saw a merge on it.
 pub fn waits_for_merge(out: &mut Vec<Finding>, s: &State, name: &str, now: DateTime<Utc>) {
@@ -130,7 +141,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -913,6 +924,29 @@ pub fn idle_findings(dir: &std::path::Path) -> Option<Finding> {
         dir.join("fleet.toml").display().to_string(),
         format!("{e:#}; no agent is retired for an ended task until this is fixed"),
     ))
+}
+
+/// #1968: the agents whose program runs an older version than the one installed. `looked` is
+/// what this machine shows now (`behind::look`); an agent not in it is as its host sampled it.
+pub fn behind_findings(s: &State, looked: &BTreeMap<String, Option<Behind>>) -> Vec<Finding> {
+    s.agents
+        .iter()
+        .filter_map(|(id, a)| {
+            let b = match looked.get(id) {
+                Some(b) => b.as_ref(),
+                None => a.usage.as_ref()?.behind.as_ref(),
+            }?;
+            let kind = a.kind.as_deref().unwrap_or("its program");
+            Some(finding(
+                "behind",
+                id.clone(),
+                format!(
+                    "runs {kind} {}, {} is installed: `agent-fleet restart {id}`",
+                    b.running, b.installed
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
@@ -2528,13 +2562,16 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ),
             _ if h.homebrew => continue,
             Some(since) => format!(
-                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build)",
+                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build){}",
                 ago(now, since),
                 if differ {
                     format!("; {}", others())
                 } else {
                     String::new()
-                }
+                },
+                last_failure(s, name)
+                    .map(|why| format!("; its last update failed: {why}"))
+                    .unwrap_or_default()
             ),
             // No commit: nothing tells what it runs, so nothing would ever call it behind.
             None if differ && h.commit.is_none() => {
@@ -3034,6 +3071,7 @@ mod tests {
                 procs: Some(3),
                 cwd: Some(cwd.into()),
                 ts: since,
+                behind: None,
             }),
         }
     }
@@ -3314,6 +3352,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             })
         };
         // First seen elsewhere: the tree is not its home.
@@ -3329,6 +3368,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             }),
         ));
         assert_eq!(
@@ -3348,6 +3388,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             }),
         ));
         assert_eq!(
@@ -4622,6 +4663,37 @@ mod tests {
             f[0].detail,
             "runs 1111111, behind origin/main for 2h00m; linux 2222222 (agent-fleet self-update; a macOS host takes only a published build)"
         );
+        // Why it did not take the last one; an answer since then that is no failure ends that.
+        let answered = |s: &mut State, id: &str, ago: i64, result| {
+            let u = crate::state::Update {
+                by: "host:mac".into(),
+                since: now - Duration::minutes(ago),
+                host: Some("mac".into()),
+                target: None,
+                results: [("mac".to_string(), result)].into(),
+            };
+            s.updates.insert(id.into(), u);
+        };
+        let failed = crate::state::HostUpdate::Failed {
+            commit: Some("1111111aaaa".into()),
+            error: Some("the clone is on a branch: check main out".into()),
+        };
+        answered(&mut s, "old", 30, failed);
+        let behind = |s: &State| {
+            let f = findings(s, now);
+            let build = f.into_iter().find(|f| f.kind == "build").unwrap();
+            build.detail
+        };
+        assert!(
+            behind(&s)
+                .ends_with("; its last update failed: the clone is on a branch: check main out"),
+            "{}",
+            behind(&s)
+        );
+        let current = crate::state::HostUpdate::Current { commit: None };
+        answered(&mut s, "new", 1, current);
+        assert!(!behind(&s).contains("failed"), "{}", behind(&s));
+        s.updates.clear();
         // A host that does not say what it runs can never be called behind.
         host(&mut s, "mac", None, None);
         let f = findings(&s, now);
@@ -6511,6 +6583,7 @@ mod tests {
                     procs: None,
                     cwd: Some(cwd),
                     ts: Utc::now(),
+                    behind: None,
                 }),
                 session: String::new(),
                 life: String::new(),

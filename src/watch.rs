@@ -5292,6 +5292,7 @@ mod tests {
                     procs: None,
                     cwd: Some("/repo".into()),
                     ts: at(-1),
+                    behind: None,
                 }),
             },
         );
@@ -5830,6 +5831,7 @@ esac
                         session: None,
                         context_tokens: None,
                         context_session: None,
+                        behind: None,
                     }),
                 ),
                 Envelope::new(

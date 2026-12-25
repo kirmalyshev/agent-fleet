@@ -1892,6 +1892,7 @@ mod tests {
                 cpu_pct: None,
                 procs: None,
                 cwd: Some(f.wt().into()),
+                behind: None,
             }),
         )
         .into_event();

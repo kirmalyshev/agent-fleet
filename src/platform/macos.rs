@@ -165,6 +165,15 @@ pub fn program_file(_: u32) -> Option<(String, bool)> {
     None
 }
 
+pub fn program_path(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the call writes at most `buf.len()` bytes into `buf`.
+    let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    buf.truncate(usize::try_from(n).ok().filter(|n| *n > 0)?);
+    Some(std::ffi::OsString::from_vec(buf).into())
+}
+
 pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }

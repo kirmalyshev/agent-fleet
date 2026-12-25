@@ -592,7 +592,8 @@ supervisor starts the new binary.
 A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
 has tested: it follows a merge later than a Linux host (CI publishes about one build in five
 merges on a busy day, typically more than an hour after the merge, so wait for that too between the
-two steps of a wire change), and `doctor` names it after 2 hours with no
+two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
+`doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
@@ -1242,6 +1243,10 @@ in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>`
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
+A command written into the question or the context by other means is found by rules and set as
+code; it gets the same block where its end is certain: in backticks or quotes after "run" or a
+colon, or running to the end of its line with no other words. The block stands under the line
+that introduced it. A command that line forbids ("do not run") is never offered.
 A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
