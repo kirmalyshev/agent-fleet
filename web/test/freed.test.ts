@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {dayColumns, exactOf, groupFacts, groupsOf, share, size, type Cut, type Disk, unrecorded} from '../src/freed.ts';
+import {columnsOf, groupFacts, groupsOf, periodOf, share, size, type Cut, type Disk, unrecorded, upTo} from '../src/freed.ts';
 import {diskOf, TODAY} from './diskFixture.ts';
 
 const cut = (day: string, repo: string | null, bytes: number, swept = false): Cut =>
@@ -29,38 +29,51 @@ test('by kind, what a record of the kinds names, and the rest as before', () => 
 });
 
 // One day with a cut of each kind: exact and counted with shared files, a retire and a sweep.
-test('what was counted with shared files is left out of the total, the split and the days alike', () => {
-  const day = '2026-01-03';
-  const mixed: Disk = {
-    since: '2026-01-01T23:00:00Z', total: 40e9, high: 35e9, cleanups: 5, per_cleanup: 8e9, days: 4, per_day: 10e9,
-    by_day: {'2026-01-01': {cleanups: 1, high_cleanups: 1}, [day]: {cleanups: 4, high_cleanups: 2}},
-    cuts: [
-      {...cut('2026-01-01', 'old', 20e9), high: true},
-      {...cut(day, 'shop', 10e9), high: true}, {...cut(day, null, 5e9, true), high: true},
-      cut(day, 'shop', 3e9), cut(day, null, 2e9, true),
-    ],
-  };
-  const exact = exactOf(mixed);
-  assert.deepEqual([exact.since, exact.total, exact.cleanups, exact.per_cleanup, exact.days, exact.per_day],
-    [day, 5e9, 2, 2.5e9, 2, 2.5e9]);
-  assert.deepEqual(exact.older, {bytes: 35e9, before: '2026-01-04'});
-  assert.equal(exact.total, mixed.total - mixed.high);
+const day = '2026-01-03';
+const mixed: Disk = {
+  since: '2026-01-01T23:00:00Z', total: 40e9, high: 35e9, cleanups: 5, per_cleanup: 8e9, days: 4, per_day: 10e9,
+  by_day: {'2026-01-01': {cleanups: 1, high_cleanups: 1}, [day]: {cleanups: 4, high_cleanups: 2}},
+  cuts: [
+    {...cut('2026-01-01', 'old', 20e9), high: true},
+    {...cut(day, 'shop', 10e9), high: true}, {...cut(day, null, 5e9, true), high: true},
+    cut(day, 'shop', 3e9), cut(day, null, 2e9, true),
+  ],
+};
+const NOW = Date.parse('2026-01-04T12:00:00Z');
+
+test('a period keeps the two ways of counting apart, and averages the exact one only', () => {
+  const all = periodOf(mixed, 'all', NOW);
+  assert.deepEqual([all.exact, all.shared, all.total, all.cleanups, all.per_cleanup, all.days, all.per_day],
+    [5e9, 35e9, 40e9, 2, 2.5e9, 2, 2.5e9]);
   for (const by of ['repo', 'kind', 'host'] as const) {
-    const groups = groupsOf(exact.cuts!, by);
-    const columns = dayColumns(exact, groups, Date.parse('2026-01-04T12:00:00Z'));
-    assert.equal(groups.reduce((n, g) => n + g.bytes, 0), exact.total, by);
-    assert.deepEqual(columns.map(d => [d.day, d.bytes / 1e9, d.cleanups]), [[day, 5, 2], ['2026-01-04', 0, 0]], by);
+    const groups = groupsOf(all.cuts, by);
+    assert.equal(groups.reduce((n, g) => n + g.bytes, 0), all.total, by);
+    assert.equal(groups.reduce((n, g) => n + g.shared, 0), all.shared, by);
+    assert.deepEqual(columnsOf(all, groups, mixed.by_day).map(d => [d.day, d.bytes / 1e9, d.shared / 1e9, d.cleanups]),
+      [['2026-01-01', 20, 20, 1], ['2026-01-02', 0, 0, 0], [day, 20, 15, 4], ['2026-01-04', 0, 0, 0]], by);
   }
-  // Nothing to leave out: the hub's answer as it is.
-  assert.equal(exactOf(disk), disk);
+  const shop = groupsOf(all.cuts, 'repo').find(g => g.name === 'shop')!;
+  assert.deepEqual(groupFacts(shop, all.total).map(f => f[1]), ['up to 13.0 GB', '3.0 GB', '33%', '1', '3.0 GB', '3.0 GB', '3 Jan, up to 13.0 GB']);
+  assert.equal(upTo(1e9, 0), '1.0 GB');
 });
 
-test('a column for every day up to today, the empty ones too', () => {
+test('the last days of a period, with today', () => {
+  const week = periodOf(mixed, '7', Date.parse('2026-01-09T01:00:00Z'));
+  assert.deepEqual([week.total / 1e9, week.exact / 1e9, week.cleanups, week.days], [20, 5, 2, 7]);
+  assert.deepEqual(columnsOf(week, groupsOf(week.cuts, 'repo')).map(d => d.day), [day, '2026-01-04', '2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08', '2026-01-09']);
+  // Nothing in it.
+  const later = periodOf(mixed, '7', Date.parse('2026-03-01T00:00:00Z'));
+  assert.deepEqual([later.total, later.cleanups, later.per_cleanup, later.days, later.per_day], [0, 0, 0, 7, 0]);
+});
+
+test('a column for every day up to today, the empty ones too, and weeks past sixty days', () => {
   const groups = groupsOf(cuts, 'repo');
-  assert.deepEqual(dayColumns(disk, groups, Date.parse('2026-01-04T00:30:00Z')).map(d => [d.day, d.bytes / 1e9, d.cleanups]),
+  assert.deepEqual(columnsOf(periodOf(disk, 'all', Date.parse('2026-01-04T00:30:00Z')), groups).map(d => [d.day, d.bytes / 1e9, d.cleanups]),
     [['2026-01-01', 20, 1], ['2026-01-02', 0, 0], ['2026-01-03', 35, 2], ['2026-01-04', 0, 0]]);
-  const late = dayColumns(disk, groups, Date.parse('2026-05-01T00:00:00Z'));
-  assert.deepEqual([late.length, late.at(-1)!.day], [60, '2026-05-01']);
+  const late = columnsOf(periodOf(disk, 'all', Date.parse('2026-05-01T00:00:00Z')), groups);
+  // 1 January 2026 is a Thursday: its week is named by the first day the log has.
+  assert.deepEqual(late.slice(0, 2).map(d => [d.weekly, d.day, d.bytes / 1e9, d.cleanups]), [[true, '2026-01-01', 55, 3], [true, '2026-01-05', 0, 0]]);
+  assert.deepEqual([late.length, late.at(-1)!.day], [18, '2026-04-27']);
 });
 
 test('sizes and facts as the board writes them', () => {
@@ -76,20 +89,18 @@ test('the note counts only what no record of kinds accounts for', () => {
 });
 
 test("the README picture's data agrees with itself and records every repository and kind", () => {
-  // What the card shows of it: the older, shared-counted part is left out.
-  const picture = exactOf(diskOf());
-  assert.equal(picture.total, diskOf().total - diskOf().high);
-  assert.equal(picture.older!.before, '2026-03-02');
+  const all = periodOf(diskOf(), 'all', Date.parse(`${TODAY}T18:00:00Z`));
+  assert.deepEqual([all.total, all.shared], [diskOf().total, diskOf().high]);
   const sum = (ns: number[]) => ns.reduce((n, m) => n + m, 0);
   for (const by of ['repo', 'kind', 'host'] as const) {
-    const groups = groupsOf(picture.cuts!, by);
-    assert.equal(sum(groups.map(g => g.bytes)), picture.total);
+    const groups = groupsOf(all.cuts, by);
+    assert.equal(sum(groups.map(g => g.bytes)), all.total);
     assert.ok(!groups.some(g => g.name === 'Not recorded' || g.name === 'Removed worktrees'), by);
-    const columns = dayColumns(picture, groups, Date.parse(`${TODAY}T18:00:00Z`));
-    assert.deepEqual([columns.length, sum(columns.map(d => d.bytes)), sum(columns.map(d => d.cleanups))], [picture.days, picture.total, picture.cleanups]);
+    const columns = columnsOf(all, groups, diskOf().by_day);
+    assert.deepEqual([columns.length, sum(columns.map(d => d.bytes))], [diskOf().days, all.total]);
   }
   // So the card's note says nothing is without a record.
-  assert.deepEqual(unrecorded(picture.cuts!), {retired: 0, swept: 0});
+  assert.deepEqual(unrecorded(all.cuts), {retired: 0, swept: 0});
   // As the pictured rows read them: the rounded shares are 100 too.
-  assert.equal(sum(groupsOf(picture.cuts!, 'repo').map(g => Number.parseInt(share(g.bytes, picture.total)))), 100);
+  assert.equal(sum(groupsOf(all.cuts, 'repo').map(g => Number.parseInt(share(g.bytes, all.total)))), 100);
 });

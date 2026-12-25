@@ -260,3 +260,40 @@ test('on a phone the switch has its short names, whole in a wider font too', () 
     await tab.evaluate(() => { for (const n of document.querySelectorAll<HTMLElement>('[role=radio]')) n.style.letterSpacing = '0.12em'; });
     assert.deepEqual(await tab.evaluate(shortened), []);
   }));
+
+test('the filter by time goes for the whole card, is kept, and old days are pale and said apart', async () => {
+  const kept = {since: DISK.since, cuts: DISK.cuts};
+  const day = new Date(Date.now() - 99 * 86_400_000).toISOString().slice(0, 10);
+  DISK.since = `${day}T09:00:00Z`;
+  DISK.cuts = [...DISK.cuts!, {day, host: 'studio', repo: 'storefront', swept: false, high: true, bytes: 500e9, cleanups: 1, largest: 500e9}];
+  const exact = kept.cuts!.reduce((n, c) => n + c.bytes, 0);
+  try {
+    await open('#tab=hosts&token=good', {}, async tab => {
+      const radio = (name: string) => tab.getByRole('radio', {name, exact: true});
+      const shared = tab.locator('[data-shared]');
+      // All time first: 100 days, so weeks.
+      await tab.getByText(`up to ${size(exact + 500e9)}`, {exact: true}).waitFor();
+      await tab.getByText(`${size(exact)} of it exact`, {exact: true}).waitFor();
+      await tab.getByText('Pale, and ≤: counted with shared files, so the real number is lower').waitFor();
+      await tab.getByText(/^Exact part only: /).waitFor();
+      assert.equal(await radio('All time').getAttribute('aria-checked'), 'true');
+      await tab.getByRole('group', {name: /^Freed a week/}).waitFor();
+      assert.equal(await shared.count(), 1);
+      await radio('30 days').click();
+      const days = tab.getByRole('group', {name: /^Freed a day/}).getByRole('button');
+      await tab.getByText(size(exact), {exact: true}).waitFor();
+      // Nothing before the log began, and nothing old in the last 30 days.
+      assert.equal(await days.count(), 30);
+      assert.equal(await shared.count(), 0);
+      assert.equal(await tab.getByText('counted with shared files').count(), 0);
+      await radio('7 days').click();
+      assert.equal(await days.count(), 7);
+      await tab.getByText('in the last 7 days', {exact: false}).waitFor();
+      await tab.reload();
+      await tab.getByText('in the last 7 days', {exact: false}).waitFor();
+      assert.equal(await radio('7 days').getAttribute('aria-checked'), 'true');
+    });
+  } finally {
+    Object.assign(DISK, kept);
+  }
+});
