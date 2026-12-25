@@ -93,7 +93,9 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/cli/tells.rs` | `tell`, `broadcast`, `read` and `sent`: who a tell may go to (`tell_to`), the text of a report-kind tell and its refusal while you have unread tells (`report_text`), and the `msg.read` acks of `read` (`read_acks`, also used by `coordinator rotate` and `hook unread`). |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
+| `src/batch.rs` | A batch merge (#2006): its phases, its PRs' states and the one table that moves them, pure. |
 | `src/agent_id.rs` | Agent ids, `agent:<host>/<session>/<name>`: `short` (the part after the last `/`, or the whole id when it has none), `agent_host` (the part between `agent:` and the first `/`; `None` without the `agent:` prefix) and `agent_prefix` (`agent:<host>/<session>/`, the prefix of one session's ids); `session_here`, the herdr session the environment puts us in. A leaf: pure fns that use no crate module. |
+| `src/state/batches.rs` | The reducer's batch merges: opens one, gives each later step to `batch.rs`, and keeps each repository's last 10 ended ones. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table (a held answer and its Undo too), its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
