@@ -276,12 +276,16 @@ mod tests {
             made_by(command, output, cwd, Some(tmp.path()), now)
         };
         let add = "git worktree add --detach ../trees/extra";
-        assert_eq!(found(add, "", &repo), [tree.clone()]);
+        assert_eq!(found(add, "", &repo), std::slice::from_ref(&tree));
         for command in [
             "cd ~/repo && git worktree add ../trees/extra",
             "git -C repo worktree add \"$DIR/extra\"",
         ] {
-            assert_eq!(found(command, "", tmp.path()), [tree.clone()], "{command}");
+            assert_eq!(
+                found(command, "", tmp.path()),
+                std::slice::from_ref(&tree),
+                "{command}"
+            );
         }
         // herdr names the path only in its answer.
         let answer = format!("{{\"worktree\":{{\"path\":\"{tree}\"}}}}");
