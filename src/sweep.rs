@@ -2541,15 +2541,19 @@ pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u
     let Some(p) = procs.0.get(&pid) else {
         return false;
     };
+    bare_shell(p) && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
+}
+
+/// A shell somebody sits in: a login one, or one with no argument at all. A script's shell
+/// (`bash x.sh`, `sh -c …`) is not.
+pub(crate) fn bare_shell(p: &crate::platform::Proc) -> bool {
     let mut words = p.args.as_deref().unwrap_or_default().split_whitespace();
     let Some(a0) = words.next() else {
         return false;
     };
     let login = a0.starts_with('-');
     let name = a0.trim_start_matches('-').rsplit('/').next();
-    name.is_some_and(|n| SHELLS.contains(&n))
-        && (login || words.next().is_none())
-        && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
+    name.is_some_and(|n| SHELLS.contains(&n)) && (login || words.next().is_none())
 }
 
 /// What a shell may read from its terminal by itself, as it draws its prompt.
