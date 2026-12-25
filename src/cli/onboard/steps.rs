@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::made::{Made, MadePane, Proven, Role, Stands, close, read, reusable, stands};
-use super::{ASK_LIMIT, Found, Line, fix, good, local, note, service};
-use crate::cli::ctx::Ctx;
+use super::{ASK_LIMIT, Found, Line, board, fix, good, local, named, note, service};
+use crate::cli::ctx::{Ctx, open_board, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
@@ -55,7 +55,10 @@ fn colour() -> bool {
 /// A step that cannot go on: the line says what fixes it.
 fn stop(text: impl Into<String>) -> ! {
     say(fix(text));
-    println!("\nStopped here. Fix that and run `agent-fleet setup` again: what is done stays.");
+    println!(
+        "{}",
+        named("\nStopped here. Fix that and run `agent-fleet setup` again: what is done stays.")
+    );
     std::process::exit(1);
 }
 
@@ -715,13 +718,22 @@ async fn coordinator(
     Ok(())
 }
 
-fn board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
+/// The end of a good run: the board opens signed in. For a person at the terminal it is `ui`;
+/// for an agent it opens once, and the token stays out of its output.
+fn show_board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
     println!();
     if person {
-        return remote_board::show(ctx, url);
+        remote_board::show(ctx, url)?;
+        if remote_board::screen_here() {
+            board::remember(&ctx.paths.dir);
+        }
+        return Ok(());
     }
-    // The token stays out of an agent's output: the address alone.
-    println!("The board: {url}/ (`agent-fleet ui` in your own terminal opens it signed in)");
+    let said = board::open_once(&ctx.paths.dir, remote_board::screen_here(), || {
+        // As `ui` opens it: its error names the token file, so it is not passed on.
+        read_token(ctx).is_ok_and(|t| open_board(url, &t).is_ok())
+    });
+    println!("{}", named(said));
     Ok(())
 }
 
@@ -760,7 +772,10 @@ pub(crate) async fn run(
         )));
     }
     if !needed.is_empty() || agents.is_empty() {
-        println!("\nNothing was changed. Install these and run `agent-fleet setup` again.");
+        println!(
+            "{}",
+            named("\nNothing was changed. Install these and run `agent-fleet setup` again.")
+        );
         std::process::exit(1);
     }
     let choice = choose(dir, &answers, &agents, person)?;
@@ -792,7 +807,7 @@ pub(crate) async fn run(
     let started = host(&ctx, &mut panes, &home).await?;
     served(&ctx, &slug).await;
     coordinator(&ctx, dir, &mut panes, choice.program, person, started).await?;
-    board(&ctx, &url, person)?;
+    show_board(&ctx, &url, person)?;
     println!();
     let signed_out: Vec<&str> = agents
         .iter()
@@ -810,10 +825,15 @@ pub(crate) async fn run(
         println!();
     }
     println!(
-        "Workers run without asking: read {}/fleet.toml.\nAfter a restart of this machine, run \
-         `agent-fleet setup` again: it brings the fleet back.\n`agent-fleet setup --remove` takes \
-         away what setup started.",
+        "Workers run without asking: read {}/fleet.toml.",
         dir.display()
+    );
+    println!(
+        "{}",
+        named(
+            "After a restart of this machine, run `agent-fleet setup` again: it brings the fleet \
+             back.\n`agent-fleet setup --remove` takes away what setup started."
+        )
     );
     Ok(())
 }
@@ -883,7 +903,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             for id in others {
                 println!("  {id}");
             }
-            println!("Retire them (`agent-fleet retire <name>`) and run this again.");
+            println!(
+                "{}",
+                named("Retire them (`agent-fleet retire <name>`) and run this again.")
+            );
             std::process::exit(1);
         }
     }
@@ -920,12 +943,13 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                         if !format!("{e:#}").contains("confirmation_required") {
                             return Err(e);
                         }
-                        println!(
+                        let text = format!(
                             "herdr would close agents' worktree workspaces with the {name}'s pane, \
                              so it stays. Retire those agents (`agent-fleet retire <name>`) or \
                              close their workspaces in herdr (`{}`), and run this again.",
                             herdr_command(&session)
                         );
+                        println!("{}", named(&text));
                         std::process::exit(1);
                     }
                     say(good(format!("closed the {name}'s pane")));
@@ -968,6 +992,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         made.server = None;
     }
     made.save(&ctx.paths.dir)?;
+    board::forget(&ctx.paths.dir);
     stays();
     Ok(())
 }

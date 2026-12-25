@@ -286,8 +286,8 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
           }
           footer={
             <LayoutFooter hasDivider padding={3}>
-              {/* Many or long options scroll here; the question stays on the screen. */}
-              <div style={{maxHeight: seen ? seen.height * 0.55 : '55dvh', overflowY: 'auto'}}>
+              {/* Many or long options scroll here; the question stays on the screen. The 4 px each way is room for a field's focus ring, which the scroll box would clip. */}
+              <div style={{maxHeight: seen ? seen.height * 0.55 : '55dvh', overflowY: 'auto', margin: -4, padding: 4}}>
                 <VStack gap={2}>
                   {late && <Text wordBreak="break-word">{late}</Text>}
                   {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
