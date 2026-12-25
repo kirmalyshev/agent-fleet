@@ -125,12 +125,21 @@ pub fn word(found: &[(Script, Found)]) -> &'static str {
 }
 
 pub async fn check_all(checkout: &Path, machine: Option<&Path>) -> Vec<(Script, Found)> {
-    let cfg = crate::fleet_config::load_in(checkout, machine)
-        .ok()
-        .map(|(c, _)| c);
+    // No fleet.toml anywhere is one thing; one that is there and cannot be read is another, and
+    // the host refuses where its keys would say what runs.
+    let there = checkout.join(".agent-fleet/fleet.toml").exists()
+        || machine.is_some_and(|m| m.join("fleet.toml").exists());
+    let cfg = there.then(|| crate::fleet_config::load_in(checkout, machine));
     let mut found = Vec::new();
     for s in Script::ALL {
-        found.push((s, check(checkout, cfg.as_ref(), s).await));
+        let f = match &cfg {
+            Some(Err(why)) if matches!(s, Script::Ready | Script::Retire) => {
+                Found::Unusable(format!("fleet.toml cannot be read: {why:#}"))
+            }
+            Some(Ok((c, _))) => check(checkout, Some(c), s).await,
+            _ => check(checkout, None, s).await,
+        };
+        found.push((s, f));
     }
     found
 }
@@ -231,11 +240,21 @@ mod tests {
             panic!("a missing program is not usable")
         };
         assert!(why.contains("agent-fleet-no-such"), "{why}");
-        let toml = "retire = \"x.sh\"\n[profiles.p]\nharness = \"claude\"\n";
-        if let Ok(cfg) = FleetConfig::parse(toml) {
-            let got = check(d.path(), Some(&cfg), Script::Retire).await;
-            assert_eq!(got, Found::Replaced("retire"));
-        }
+        let toml = "brief = \"b.md\"\nretire = \"x.sh\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n";
+        let cfg = FleetConfig::parse(toml).unwrap();
+        let got = check(d.path(), Some(&cfg), Script::Retire).await;
+        assert_eq!(got, Found::Replaced("retire"));
+    }
+
+    #[tokio::test]
+    async fn a_fleet_toml_that_cannot_be_read_is_said() {
+        let d = repo();
+        let machine = tempfile::tempdir().unwrap();
+        std::fs::write(machine.path().join("fleet.toml"), "no toml [").unwrap();
+        let found = check_all(d.path(), Some(machine.path())).await;
+        let said = report(&found);
+        assert!(said.contains("fleet.toml cannot be read"), "{said}");
+        assert_eq!(word(&found), "scripts: broken");
     }
 
     #[test]

@@ -56,6 +56,27 @@ pub fn missing(path: &std::ffi::OsStr, mux: Option<MuxKind>) -> Vec<Missing> {
     missing_within(path, mux, &gh, lsof, GH_LIMIT)
 }
 
+/// The multiplexer's program and where to get it.
+fn mux_program(mux: MuxKind) -> Option<(&'static str, &'static str)> {
+    match mux {
+        MuxKind::Herdr => Some(("herdr", "https://herdr.dev")),
+        MuxKind::Tmux => Some(("tmux", "https://github.com/tmux/tmux/wiki/Installing")),
+        MuxKind::Orca => Some((crate::mux::ORCA_BIN, "https://orca.dev")),
+        // A server it is told the address of: no program here.
+        MuxKind::T3Code => None,
+    }
+}
+
+/// The programs [`missing`] looks for, by the names it reports them under.
+pub fn needed(mux: Option<MuxKind>) -> Vec<&'static str> {
+    let mux = mux.and_then(mux_program).map(|(program, _)| program);
+    ["git", "gh"]
+        .into_iter()
+        .chain(mux)
+        .chain(["lsof"])
+        .collect()
+}
+
 /// `gh` and `lsof` are names looked for on `path`, or absolute paths taken as they are.
 fn missing_within(
     path: &std::ffi::OsStr,
@@ -78,14 +99,7 @@ fn missing_within(
             }
         }
     }
-    let mux = match mux {
-        Some(MuxKind::Herdr) => Some(("herdr", "https://herdr.dev")),
-        Some(MuxKind::Tmux) => Some(("tmux", "https://github.com/tmux/tmux/wiki/Installing")),
-        Some(MuxKind::Orca) => Some((crate::mux::ORCA_BIN, "https://orca.dev")),
-        // A server it is told the address of: no program here.
-        Some(MuxKind::T3Code) | None => None,
-    };
-    if let Some((program, page)) = mux
+    if let Some((program, page)) = mux.and_then(mux_program)
         && on(path, program).is_none()
     {
         say(program, absent(program, page));
