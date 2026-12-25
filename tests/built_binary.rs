@@ -267,6 +267,24 @@ fn init_brings_the_person_to_the_web_board() {
     assert!(!data.exists(), "init made a data dir");
 }
 
+/// A hub that answers every request with `status` and `body`.
+fn hub_answering(status: &'static str, body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
 /// #1692: over ssh `ui` runs `$BROWSER` (an editor's helper), and without one, or when it fails,
 /// prints the tunnel. A pipe never gets the token.
 #[test]
@@ -281,13 +299,15 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
     );
     let token = dir.join("token");
     std::fs::write(&token, "s3cret\n").unwrap();
-    let ui = |browser: Option<&std::path::Path>| {
+    let code = hub_answering("200 OK", r#"{"code":"0123456789abcdef"}"#);
+    let older = hub_answering("404 Not Found", "");
+    let command = |hub: &str, browser: Option<&std::path::Path>, instance: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         cmd.arg("ui")
             .env("HOME", dir)
             .env("AGENT_FLEET_HOME", dir.join("data"))
             .env("AGENT_FLEET_TOKEN_FILE", &token)
-            .env("AGENT_FLEET_HUB", "http://127.0.0.1:7799")
+            .env("AGENT_FLEET_HUB", hub)
             .env("SSH_CONNECTION", "198.51.100.4 5000 203.0.113.7 2222")
             .env("USER", "me")
             .env_remove("AGENT_FLEET_INSTANCE")
@@ -296,23 +316,58 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
         if let Some(b) = browser {
             cmd.env("BROWSER", b);
         }
-        let out = cmd.output().unwrap();
+        if let Some(name) = instance {
+            cmd.args(["--instance", name]);
+        }
+        cmd
+    };
+    let ui = |hub: &str, browser: Option<&std::path::Path>| {
+        let out = command(hub, browser, None).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
 
-    let text = ui(Some(&opener));
-    assert_eq!(
-        std::fs::read_to_string(&opened).unwrap(),
-        "http://127.0.0.1:7799/#token=s3cret"
-    );
-    assert!(
-        !text.contains("s3cret") && !text.contains("ssh -N"),
-        "{text}"
-    );
+    // The opener's arguments, which every local user can read, hold a one-time code (#2170).
+    // A hub older than the codes gets the token there, as before.
+    for (hub, fragment) in [(&code, "code=0123456789abcdef"), (&older, "token=s3cret")] {
+        let text = ui(hub, Some(&opener));
+        assert_eq!(
+            std::fs::read_to_string(&opened).unwrap(),
+            format!("{hub}/#{fragment}")
+        );
+        assert!(
+            !text.contains("s3cret") && !text.contains("ssh -N"),
+            "{text}"
+        );
+    }
+
+    // Any other failure to get a code ends `ui`: what is wrong, the next step, and no token.
+    let refused = hub_answering("401 Unauthorized", r#"{"error":"no"}"#);
+    let scoped = hub_answering("403 Forbidden", r#"{"error":"no"}"#);
+    // Bound and dropped: nothing listens there.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = format!("http://{}", gone.local_addr().unwrap());
+    for (hub, instance, want) in [
+        (&gone, None, "does not answer: run `agent-fleet setup`"),
+        (
+            &gone,
+            Some("work"),
+            "run `agent-fleet --instance work setup`",
+        ),
+        (&refused, None, "this token file is not this hub's"),
+        (&scoped, None, "only the operator's token"),
+    ] {
+        std::fs::remove_file(&opened).ok();
+        let out = command(hub, Some(&opener), instance).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let said = String::from_utf8_lossy(&out.stderr) + String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(want), "{want}: {said}");
+        assert!(!said.contains("s3cret"), "{said}");
+        assert!(!opened.exists(), "{want}: the browser was run");
+    }
 
     for browser in [None, Some(std::path::Path::new("false"))] {
-        let text = ui(browser);
+        let text = ui(&code, browser);
         assert!(text.contains("-p 2222 me@203.0.113.7"), "{text}");
         assert!(!text.contains("s3cret"), "{text}");
     }

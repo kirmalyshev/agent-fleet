@@ -23,7 +23,8 @@ mod store;
 use super::{Scope, Shared};
 use crate::fleet_config::{MAX_HUB_NAME, PhonesConfig, in_hub_name};
 pub(super) use routes::{Door, operator_routes};
-use store::{Moment, Phones, PublicKey};
+pub(super) use store::{CODE_LIFE, CodeHash, Moment, hash, hex, new_code};
+use store::{Phones, PublicKey};
 
 const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 /// Mixed into the handshake: a phone of another version of this protocol does not get past the

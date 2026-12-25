@@ -36,6 +36,7 @@ use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
 mod files;
+mod link;
 mod panes;
 mod phones;
 mod wait;
@@ -1766,6 +1767,11 @@ impl Tokens {
         Ok(t)
     }
 
+    /// The token a browser signs in with.
+    fn shared(&self) -> &str {
+        &self.shared
+    }
+
     /// Compares against every token, so timing does not tell which one matched.
     fn scope_of(&self, presented: &str) -> Option<Scope> {
         let p = presented.as_bytes();
@@ -2220,6 +2226,7 @@ pub fn scoped_router(hub: Hub, tokens: Tokens) -> Router {
 
 fn router_shared(hub: Shared, tokens: Tokens) -> Router {
     let tokens = Arc::new(tokens);
+    let links = Arc::new(link::Links::default());
     let api = Router::new()
         .route("/events", post(post_event).get(get_events))
         .route("/events/stream", get(stream))
@@ -2249,6 +2256,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
         .merge(phones::operator_routes())
+        .route("/ui/code", post(link::make).layer(Extension(links.clone())))
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
@@ -2257,7 +2265,11 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/term.js", get(board_term))
         .route(
             "/board/pane",
-            get(panes::open_pane).layer(Extension(tokens)),
+            get(panes::open_pane).layer(Extension(tokens.clone())),
+        )
+        .route(
+            "/ui/sign-in",
+            post(link::sign_in).layer(Extension((links, tokens))),
         )
         .merge(api)
         .with_state(hub)
