@@ -341,7 +341,7 @@ fn who(s: &State, path: &str, repo: &str, now: DateTime<Utc>) -> (Option<String>
     let own = maker
         .as_deref()
         .and_then(|m| s.roles.get(m)?.lead.as_deref())
-        .filter(|l| s.agents.contains_key(*l) && root != Some(l))
+        .filter(|l| s.agents.contains_key(l) && root != Some(*l))
         .map(str::to_string);
     let lead = own
         .or_else(|| {
