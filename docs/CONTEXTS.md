@@ -13,6 +13,7 @@ the others ask it and do not write it again. The file list is the
 | Spawns and handoffs | a request and its one answer, the trees it names; a profile held back because its agents never start | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next`; `State::profile_held`, `stall::next_breaker` |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
 | Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` in the fold, `tokens.rs` on the host |
+| Phones | who may connect as a phone: the hub's key, the paired devices, the open code | `Phones::admit`, `is_paired` (`hub/phones/store.rs`) |
 | Platform | how one operating system answers; not every question stands there yet (`tests/platform_names.txt` counts the rest) | the functions of `platform.rs`, `FACTS` |
 | Agent programs | what is true of one program; not every answer stands there yet (`tests/program_names.txt` counts the rest) | `Program::of`, `Program::of_process`; a key's provider: `provider::of` |
 | Processes | what may be stopped | `proof.rs` |

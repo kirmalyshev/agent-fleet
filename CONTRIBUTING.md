@@ -119,6 +119,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
+| `src/hub/phones.rs` | The phones' port (#1853): its own listener, the Noise XK handshake, the carried stream and its limits (docs/PROTOCOL.md, Phones). `src/hub/phones/store.rs`: the hub's key, the paired devices and the pairing code with its transition table. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
 | `src/host_loops.rs` | What `agent-fleet host` runs: the host's own loops, and beside them those built on the host: `watch`, `update`, `tick`, and `requests_loop`, which every 5 s lets each context serve what was asked of this host. |
@@ -179,6 +180,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
 | `src/devin.rs` | Devin's leftovers: the sessions a retire deletes and the old installed versions the sweep removes. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
+| `src/born.rs` | The record a worktree gets at birth: the spawn mark and how the tree came to be, written by spawn and by the PostToolUse hook for a tree an agent made itself. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message asks a question with no card is refused the end of the turn, once (#1538). `fixtures/` holds the turns its tests read. |
 | `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
@@ -221,6 +223,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/doctor.rs` | Findings read off the state. |
+| `src/repo_scripts.rs` | The scripts a repository hands the fleet by their place (#1902): `repo check`'s states, the word in `repo ls`, the samples in `src/samples/` and the brief for an agent that fills them in. Runs none of them. |
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
@@ -304,8 +307,12 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    `Cargo.toml` or is not on `main`.
 4. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
-5. When the release is out, fill the formula from its sums and push it to the tap
-   (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`):
+5. CI then fills the Homebrew formula from the sums, pushes it to the tap
+   (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and installs it by its full name on
+   Linux and Apple Silicon (jobs `homebrew` and `homebrew-proof`). It needs a deploy key with
+   write access to the tap, the secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment
+   `homebrew-tap`, which admits only `v*` tags. Without the key, or when the job fails, do it by
+   hand:
 
    ```sh
    gh release download v<version> -p SHA256SUMS

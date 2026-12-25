@@ -1090,7 +1090,7 @@ fn script_refuses(checkout: &Path, script: Option<&str>) -> Option<String> {
     }
     match crate::git::repo_script(checkout, REPO_RETIRE) {
         Ok(true) => None,
-        Ok(false) => Some(format!("{REPO_RETIRE} is gone")),
+        Ok(false) => Some(format!("{REPO_RETIRE} is gone or still the sample")),
         Err(why) => Some(why),
     }
 }

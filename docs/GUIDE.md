@@ -321,14 +321,16 @@ worktree is kept. It never unlocks a worktree: a lock whose pid is gone is calle
 `git worktree unlock` command. `ls` also shows each worktree's dev slot, ports and running
 services, and `clean` runs `dev down --release` for a worktree before it retires it. A worktree is
 retired as the TUI's `x` does it:
-`.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
+`.agent-fleet/hook retire <path>`, else `git worktree remove`, forced only for a tree with
+submodules that are clean and pushed. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
 
 While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
 put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
 tool. The fleet touches only a lock with that reason. Its own removals (retire, the sweeps,
 `clean`) lift it once their proofs pass; on a tree the fleet did not make, or one gone from disk,
-the scan lifts it once the agent is proven gone. When the tree of an up agent vanishes anyway
+the scan lifts it once the agent is proven gone. A tree the agent added with its own command is
+not locked: the agent removes it itself. When the tree of an up agent vanishes anyway
 (`rm -rf`), its lead is told at once.
 
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
@@ -358,8 +360,23 @@ A connected repository can hand the fleet its own scripts by their place, with n
 | File | Used when | Runs |
 |---|---|---|
 | `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
-| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane or a failed spawn |
+| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane |
 | `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
+
+A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it yet.
+
+`agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
+usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
+`agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
+samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
+and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+
+| Script | Without it |
+|---|---|
+| `ready.sh` | a new worktree gets nothing prepared (dependencies, env files) |
+| `retire.sh` | only the folder goes; databases, containers and ports stay |
+| `clean.sh` | the repository's own leftovers are never cleaned |
+| `left.sh` | the fleet cannot say what stayed behind |
 
 Only the executable copy committed on the default branch (`origin/HEAD`), unmodified and inside
 the checkout, runs, read from the main checkout: keep it on its default branch. A `retire.sh`

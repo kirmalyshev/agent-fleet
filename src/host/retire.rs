@@ -684,7 +684,7 @@ impl Host {
                     return;
                 }
             };
-            let done = match crate::retire::retire_in(&host, &repo, &wt, &agent).await {
+            let done = match crate::retire::retire_in(&host, &repo, &wt, &agent, false).await {
                 Ok(()) => !Path::new(&wt).exists(),
                 Err(e) => {
                     host.retire_refused(&agent, &repo, issue, &wt, &e).await;

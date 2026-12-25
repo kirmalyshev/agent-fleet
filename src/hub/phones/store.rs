@@ -1,0 +1,571 @@
+//! Who may connect as a phone (#1853): the hub's key, the paired devices and the one pairing
+//! that may be open. Only the hub process writes these files; both are mode 0600. The pairing
+//! code is held in memory alone, as a hash: a restart drops it.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use blake2::{Blake2s256, Digest};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::sync::watch;
+
+use super::PATTERN;
+
+const KEY_FILE: &str = "phone-key";
+const DEVICES_FILE: &str = "phones.json";
+
+/// A pairing code: 128 random bits.
+pub const CODE_LEN: usize = 16;
+/// How long a code is good for.
+const CODE_LIFE: Duration = Duration::from_secs(10 * 60);
+/// Wrong codes before pairing pauses, and for how long.
+const MAX_WRONG: u8 = 5;
+const PAUSE: Duration = Duration::from_secs(10 * 60);
+/// A device's name, in characters.
+const MAX_NAME: usize = 64;
+/// `last_seen` is written to disk at most this often.
+const SEEN_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
+pub type PublicKey = [u8; 32];
+type CodeHash = [u8; 32];
+
+/// A moment on both clocks. A deadline has passed when either says so: the monotonic one stands
+/// still while the machine sleeps, the wall one can be set back.
+#[derive(Clone, Copy)]
+pub struct Moment {
+    mono: Instant,
+    wall: SystemTime,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        Self {
+            mono: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    pub fn after(self, d: Duration) -> Self {
+        Self {
+            mono: self.mono + d,
+            wall: self.wall + d,
+        }
+    }
+
+    fn reached(self, deadline: Moment) -> bool {
+        self.mono >= deadline.mono || self.wall >= deadline.wall
+    }
+}
+
+/// The pairing that may be open. `wrong` counts the codes refused since the last success or
+/// pause.
+#[derive(Clone, Copy)]
+enum Pairing {
+    Closed {
+        wrong: u8,
+    },
+    Open {
+        wrong: u8,
+        hash: CodeHash,
+        until: Moment,
+    },
+    Paused {
+        until: Moment,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    /// The operator made a code.
+    Offer(CodeHash),
+    /// A phone showed one.
+    Present(CodeHash),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Move {
+    Offered,
+    Paired,
+    Refused,
+}
+
+impl Pairing {
+    /// The transition table.
+    fn next(self, input: Input, now: Moment) -> (Pairing, Move) {
+        // A pause that is over, and a code past its time, are no longer there.
+        let (at, wrong) = match self {
+            Pairing::Paused { until } if !now.reached(until) => return (self, Move::Refused),
+            Pairing::Paused { .. } => (Pairing::Closed { wrong: 0 }, 0),
+            Pairing::Open { wrong, until, .. } if now.reached(until) => {
+                (Pairing::Closed { wrong }, wrong)
+            }
+            Pairing::Open { wrong, .. } | Pairing::Closed { wrong } => (self, wrong),
+        };
+        match input {
+            Input::Offer(hash) => {
+                let until = now.after(CODE_LIFE);
+                (Pairing::Open { wrong, hash, until }, Move::Offered)
+            }
+            Input::Present(shown) => {
+                if let Pairing::Open { hash, .. } = at
+                    && bool::from(hash.ct_eq(&shown))
+                {
+                    return (Pairing::Closed { wrong: 0 }, Move::Paired);
+                }
+                let wrong = wrong + 1;
+                let next = match at {
+                    _ if wrong >= MAX_WRONG => Pairing::Paused {
+                        until: now.after(PAUSE),
+                    },
+                    Pairing::Open { hash, until, .. } => Pairing::Open { wrong, hash, until },
+                    _ => Pairing::Closed { wrong },
+                };
+                (next, Move::Refused)
+            }
+        }
+    }
+}
+
+/// One paired phone, as the file holds it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Device {
+    pub name: String,
+    /// The phone's public key, in hex.
+    key: String,
+    pub paired_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_seen: Option<DateTime<Utc>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Devices {
+    #[serde(default)]
+    devices: Vec<Device>,
+}
+
+struct Inner {
+    devices: Vec<Device>,
+    pairing: Pairing,
+}
+
+pub struct Phones {
+    dir: PathBuf,
+    private: [u8; 32],
+    public: PublicKey,
+    inner: Mutex<Inner>,
+    /// Bumped when a device is removed: its open connections look again.
+    removed: watch::Sender<u64>,
+}
+
+impl Phones {
+    /// The keys and devices kept in `dir`, the key made on first use. A file that does not read
+    /// is an error and is left as it is: nothing is trusted and nothing is overwritten.
+    pub fn open(dir: &Path) -> Result<Arc<Self>> {
+        let (private, public) = keys(&dir.join(KEY_FILE))?;
+        let path = dir.join(DEVICES_FILE);
+        let devices = match read_private(&path)? {
+            Some(text) => {
+                serde_json::from_str::<Devices>(&text)
+                    .with_context(|| format!("parse {}", path.display()))?
+                    .devices
+            }
+            None => Vec::new(),
+        };
+        Ok(Arc::new(Self {
+            dir: dir.to_path_buf(),
+            private,
+            public,
+            inner: Mutex::new(Inner {
+                devices,
+                pairing: Pairing::Closed { wrong: 0 },
+            }),
+            removed: watch::Sender::new(0),
+        }))
+    }
+
+    pub(super) fn private_key(&self) -> &[u8; 32] {
+        &self.private
+    }
+
+    /// What a phone must know before it can say anything to this hub.
+    #[allow(dead_code)] // `agent-fleet pair` (#1853, the next PR).
+    pub fn public_key(&self) -> PublicKey {
+        self.public
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A new code, which replaces any earlier one; `None` while pairing is paused. The caller
+    /// shows it once: only its hash stays.
+    #[allow(dead_code)] // `agent-fleet pair` (#1853, the next PR).
+    pub fn offer(&self, now: Moment) -> Result<Option<[u8; CODE_LEN]>> {
+        let mut code = [0; CODE_LEN];
+        getrandom::fill(&mut code).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+        let mut inner = self.inner();
+        let (next, moved) = inner.pairing.next(Input::Offer(hash(&code)), now);
+        inner.pairing = next;
+        Ok((moved == Move::Offered).then_some(code))
+    }
+
+    /// Whether the phone that proved it holds `key` may stay. `payload` is what it sent with its
+    /// key: nothing, or a code and the name to pair under. A paired key needs no code and uses
+    /// none up. The code is taken and the device stored under one lock: one code, one device.
+    pub(super) fn admit(&self, key: PublicKey, payload: &[u8], now: Moment) -> bool {
+        let hex = hex(&key);
+        let at = Utc::now();
+        let mut inner = self.inner();
+        if let Some(i) = inner.devices.iter().position(|d| d.key == hex) {
+            let stale = inner.devices[i]
+                .last_seen
+                .is_none_or(|seen| at - seen >= SEEN_EVERY);
+            if stale {
+                inner.devices[i].last_seen = Some(at);
+                // Only `last_seen` is at stake: a disk that refuses does not lock a phone out.
+                let _ = self.save(&inner.devices);
+            }
+            return true;
+        }
+        let Some((code, name)) = payload.split_at_checked(CODE_LEN) else {
+            return false;
+        };
+        let (next, moved) = inner.pairing.next(Input::Present(hash(code)), now);
+        inner.pairing = next;
+        if moved != Move::Paired {
+            return false;
+        }
+        let device = Device {
+            name: free_name(&String::from_utf8_lossy(name), &inner.devices),
+            key: hex,
+            paired_at: at,
+            last_seen: Some(at),
+        };
+        inner.devices.push(device);
+        let stored = self.save(&inner.devices);
+        if let Err(e) = &stored {
+            inner.devices.pop();
+            eprintln!("agent-fleet hub: phones: cannot store the device: {e:#}");
+        }
+        stored.is_ok()
+    }
+
+    pub(super) fn is_paired(&self, key: &PublicKey) -> bool {
+        let hex = hex(key);
+        self.inner().devices.iter().any(|d| d.key == hex)
+    }
+
+    #[allow(dead_code)] // `agent-fleet devices` (#1853, the next PR).
+    pub fn devices(&self) -> Vec<Device> {
+        self.inner().devices.clone()
+    }
+
+    /// Forgets the device called `name` and ends its connections; `false` when there is none.
+    /// An error means the file still names it, and nothing changed.
+    #[allow(dead_code)] // `agent-fleet devices remove` (#1853, the next PR).
+    pub fn remove(&self, name: &str) -> Result<bool> {
+        let mut inner = self.inner();
+        let kept: Vec<Device> = inner
+            .devices
+            .iter()
+            .filter(|d| d.name != name)
+            .cloned()
+            .collect();
+        if kept.len() == inner.devices.len() {
+            return Ok(false);
+        }
+        self.save(&kept)?;
+        inner.devices = kept;
+        drop(inner);
+        self.removed.send_modify(|n| *n += 1);
+        Ok(true)
+    }
+
+    pub(super) fn removals(&self) -> watch::Receiver<u64> {
+        self.removed.subscribe()
+    }
+
+    fn save(&self, devices: &[Device]) -> Result<()> {
+        let all = Devices {
+            devices: devices.to_vec(),
+        };
+        let path = self.dir.join(DEVICES_FILE);
+        let tmp = staged(&self.dir, &serde_json::to_vec_pretty(&all)?)?;
+        tmp.persist(&path)
+            .with_context(|| format!("write {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// `bytes` in a new file of mode 0600 beside where it will stand, on disk.
+fn staged(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("write in {}", dir.display()))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+/// A file of secrets, `None` when there is none; one others can read is closed first.
+fn read_private(path: &Path) -> Result<Option<String>> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    if meta.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 600 {}", path.display()))?;
+    }
+    fs::read_to_string(path)
+        .map(Some)
+        .with_context(|| format!("read {}", path.display()))
+}
+
+/// The hub's static keys: the private one and the public one, a line of hex each.
+fn keys(path: &Path) -> Result<([u8; 32], PublicKey)> {
+    if let Some(text) = read_private(path)? {
+        let mut lines = text.lines().map(unhex);
+        let (Some(Some(private)), Some(Some(public))) = (lines.next(), lines.next()) else {
+            // Nothing of the file goes into the message: it is the key.
+            bail!("{} is not a key file", path.display());
+        };
+        return Ok((private, public));
+    }
+    let pair = snow::Builder::new(PATTERN.parse()?).generate_keypair()?;
+    let private: [u8; 32] = pair.private.as_slice().try_into()?;
+    let public: PublicKey = pair.public.as_slice().try_into()?;
+    let dir = path.parent().context("a key file has a directory")?;
+    let text = format!("{}\n{}\n", hex(&private), hex(&public));
+    staged(dir, text.as_bytes())?
+        .persist_noclobber(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok((private, public))
+}
+
+fn hash(code: &[u8]) -> CodeHash {
+    Blake2s256::digest(code).into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The phone's own name for itself, fit for a terminal and unlike any other device's.
+fn free_name(given: &str, devices: &[Device]) -> String {
+    let clean = match given.trim() {
+        "" => "phone".to_owned(),
+        given => crate::files::clean_name(given),
+    };
+    let clean: String = clean.chars().take(MAX_NAME).collect();
+    let mut name = clean.clone();
+    let mut n = 1;
+    while devices.iter().any(|d| d.name == name) {
+        n += 1;
+        name = format!("{clean} {n}");
+    }
+    name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: PublicKey = [7; 32];
+
+    fn payload(code: &[u8], name: &str) -> Vec<u8> {
+        [code, name.as_bytes()].concat()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_code_pairs_one_device_and_no_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let code = phones.offer(now).unwrap().unwrap();
+        assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
+        assert!(!phones.admit([8; 32], &payload(&code, "thief"), now));
+        // The paired one needs no code.
+        assert!(phones.admit(KEY, &[], now));
+        assert_eq!(phones.devices().len(), 1);
+    }
+
+    #[test]
+    fn a_code_is_refused_from_its_tenth_minute_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let made = Moment::now();
+        let code = phones.offer(made).unwrap().unwrap();
+        let late = made.after(CODE_LIFE);
+        assert!(!phones.admit(KEY, &payload(&code, "pocket"), late));
+        // And it does not come back.
+        assert!(!phones.admit(KEY, &payload(&code, "pocket"), made));
+    }
+
+    #[test]
+    fn a_new_code_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let old = phones.offer(now).unwrap().unwrap();
+        let new = phones.offer(now).unwrap().unwrap();
+        assert!(!phones.admit(KEY, &payload(&old, "pocket"), now));
+        assert!(phones.admit(KEY, &payload(&new, "pocket"), now));
+    }
+
+    #[test]
+    fn wrong_codes_pause_pairing_and_leave_paired_phones_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let first = phones.offer(now).unwrap().unwrap();
+        assert!(phones.admit(KEY, &payload(&first, "pocket"), now));
+        let code = phones.offer(now).unwrap().unwrap();
+        for _ in 0..MAX_WRONG {
+            assert!(!phones.admit([8; 32], &payload(&[0; CODE_LEN], "x"), now));
+        }
+        // The right code is refused too, and no new one is made.
+        assert!(!phones.admit([8; 32], &payload(&code, "x"), now));
+        assert!(phones.offer(now).unwrap().is_none());
+        assert!(phones.admit(KEY, &[], now));
+        // After the pause a new code works; the old one is gone.
+        let later = now.after(PAUSE);
+        assert!(!phones.admit([8; 32], &payload(&code, "x"), later));
+        let next = phones.offer(later).unwrap().unwrap();
+        assert!(phones.admit([8; 32], &payload(&next, "x"), later));
+    }
+
+    #[test]
+    fn a_new_code_does_not_reset_the_count_of_wrong_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        for _ in 0..MAX_WRONG {
+            phones.offer(now).unwrap().unwrap();
+            assert!(!phones.admit(KEY, &payload(&[0; CODE_LEN], "x"), now));
+        }
+        assert!(phones.offer(now).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_payload_shorter_than_a_code_pairs_nothing_and_counts_no_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let code = phones.offer(now).unwrap().unwrap();
+        for _ in 0..=MAX_WRONG {
+            assert!(!phones.admit(KEY, &code[..CODE_LEN - 1], now));
+            assert!(!phones.admit(KEY, &[], now));
+        }
+        assert!(phones.admit(KEY, &payload(&code, ""), now));
+        assert_eq!(phones.devices()[0].name, "phone");
+    }
+
+    #[test]
+    fn devices_outlive_a_restart_and_the_code_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Moment::now();
+        let phones = Phones::open(dir.path()).unwrap();
+        let code = phones.offer(now).unwrap().unwrap();
+        assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
+        let unused = phones.offer(now).unwrap().unwrap();
+        let again = Phones::open(dir.path()).unwrap();
+        assert_eq!(again.public_key(), phones.public_key());
+        assert!(again.admit(KEY, &[], now));
+        assert!(!again.admit([8; 32], &payload(&unused, "x"), now));
+    }
+
+    #[test]
+    fn a_removed_device_is_refused_also_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Moment::now();
+        let phones = Phones::open(dir.path()).unwrap();
+        let code = phones.offer(now).unwrap().unwrap();
+        assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
+        assert!(!phones.remove("other").unwrap());
+        assert!(phones.remove("pocket").unwrap());
+        assert!(!phones.admit(KEY, &[], now));
+        assert!(!Phones::open(dir.path()).unwrap().admit(KEY, &[], now));
+    }
+
+    #[test]
+    fn names_are_fit_for_a_terminal_and_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let long = "n".repeat(500);
+        let given = ["a\u{1b}[2J\n\u{202e}b", "same", "same", long.as_str()];
+        for (i, name) in given.into_iter().enumerate() {
+            let code = phones.offer(now).unwrap().unwrap();
+            assert!(phones.admit([i as u8; 32], &payload(&code, name), now));
+        }
+        let names: Vec<String> = phones.devices().into_iter().map(|d| d.name).collect();
+        assert_eq!(names[..3], ["a_2Jb", "same", "same 2"]);
+        assert!(names[3].len() <= MAX_NAME);
+    }
+
+    #[test]
+    fn the_files_are_the_owners_alone_and_hold_no_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let phones = Phones::open(dir.path()).unwrap();
+        let now = Moment::now();
+        let code = phones.offer(now).unwrap().unwrap();
+        assert!(phones.admit(KEY, &payload(&code, "pocket"), now));
+        for file in [KEY_FILE, DEVICES_FILE] {
+            assert_eq!(mode(&dir.path().join(file)), 0o600, "{file}");
+        }
+        let kept = fs::read_to_string(dir.path().join(DEVICES_FILE)).unwrap();
+        assert!(!kept.contains(&hex(&code)) && !kept.contains(&hex(&hash(&code))));
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn a_key_file_others_can_read_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEY_FILE);
+        Phones::open(dir.path()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        Phones::open(dir.path()).unwrap();
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn a_broken_file_is_an_error_that_says_nothing_of_it_and_stays() {
+        for file in [KEY_FILE, DEVICES_FILE] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(file), "hunter2").unwrap();
+            let e = Phones::open(dir.path()).err().unwrap();
+            assert!(!format!("{e:#}").contains("hunter2"), "{e:#}");
+            assert_eq!(
+                fs::read_to_string(dir.path().join(file)).unwrap(),
+                "hunter2"
+            );
+        }
+    }
+}

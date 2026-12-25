@@ -1,6 +1,6 @@
 [package]
 name = "agent-fleet"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Run several AI coding agents at once: start them on GitHub issues, see what each one does, give each task one owner, message them, and find stuck or forgotten work."
@@ -31,6 +31,10 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "0.9"
 tempfile = "3"
 ulid = "1"
+snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+getrandom = "0.4"
+subtle = "2"
+blake2 = "0.11"
 
 [dev-dependencies]
 # The pane view's WebSocket client (#1397): the one axum's `ws` already builds.

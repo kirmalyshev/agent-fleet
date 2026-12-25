@@ -440,6 +440,18 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
         ("Settings", settings(&dir)),
         ("Fleet", fleet(&looked)),
     ]);
+    // A missing script is a fact and nothing to fix (#1902).
+    let mut scripts = Vec::new();
+    for (slug, co) in looked.repos.iter().filter(|(_, co)| co.is_dir()) {
+        let found = crate::repo_scripts::check_all(co, Some(&dir)).await;
+        let word = crate::repo_scripts::word(&found);
+        scripts.push(note(format!(
+            "{slug}: {word} (`agent-fleet repo check {slug}`)"
+        )));
+    }
+    if !scripts.is_empty() {
+        report.0.push(("Repositories", scripts));
+    }
     if looked.hub == Hub::Up {
         report.0.push(("Health", health(&looked.findings)));
     }

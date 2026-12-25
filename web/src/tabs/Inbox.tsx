@@ -1,4 +1,4 @@
-import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -279,6 +279,14 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
   );
 }
 
+/**
+ * A label's box from its capitals' middle outwards, so that the button centres what is seen: some
+ * fonts put their letters high in the line. The trimmed box and its padding are as high as the lines
+ * were, and the padding holds what goes below the baseline, which the button would cut off. A
+ * browser that cannot trim keeps the plain lines.
+ */
+const CAPS_MIDDLE = CSS.supports('text-box', 'trim-both cap alphabetic') ? ({textBox: 'trim-both cap alphabetic', paddingBlock: 'calc((1lh - 1cap) / 2)'} as CSSProperties) : undefined;
+
 type Choice = {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean; isFinger?: boolean};
 
 /**
@@ -314,14 +322,15 @@ function OptionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) 
         aria-keyshortcuts={isFinger || i > 8 ? undefined : String(i + 1)}
         style={{height: 'auto', minHeight: 'var(--size-element-sm)', minWidth: 'var(--size-element-sm)', maxWidth: '100%', paddingBlock: detail ? 'var(--spacing-2)' : 'var(--spacing-1)', borderRadius: 16, whiteSpace: 'normal', textAlign: 'start'}}
         onClick={() => onChoose(option)}>
-        <HStack gap={1.5} vAlign="start">
+        {/* By the baseline: the number stands on the first line of a long label. */}
+        <HStack gap={1.5} style={{alignItems: 'baseline'}}>
           {!isFinger && (
             <span aria-hidden="true" style={{display: 'inline-flex', flexShrink: 0}}>
               <Caps keys={String(i + 1)} />
             </span>
           )}
           <VStack gap={0} style={{minWidth: 0}}>
-            <Text display="block" color="inherit" wordBreak="break-word">
+            <Text display="block" color="inherit" wordBreak="break-word" style={detail ? undefined : CAPS_MIDDLE}>
               <Text color="inherit" weight="semibold">{shown(label)}</Text>
               {/* A star, which costs a finger's row less than the word; the button's name says it. */}
               {isRecommended && (

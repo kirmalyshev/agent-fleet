@@ -3040,7 +3040,7 @@ it), an optional `retire` script (same path rules; the
 scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: the repository's own `.agent-fleet/retire.sh`,
 #1897, only as committed on `origin/HEAD`, unmodified, executable and inside the checkout; one
-that does not qualify or cannot start refuses the retire. A closed pane and a failed spawn run the key only. A repository inside the tree or a
+that does not qualify or cannot start refuses the retire. A closed pane runs the key only. A repository inside the tree or a
 submodule with unpushed work refuses before any script; a script found by its place also gets
 no locked tree and no commit on no branch. With no script at all, `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
@@ -4147,6 +4147,66 @@ reference stays, so a tell that quotes it, from any agent, is swapped again for 
   start and hourly, the regular files in `files/` and `received/` named `<ulid>.<ext>` (or a
   `.<pid>.<n>.part` of one), and nothing else.
 
+## Phones
+
+A paired phone is as good as a shell on the hub's machine (#1853). The hub opens a port for
+phones only when the machine's `fleet.toml` says so; without the section it opens none.
+
+```toml
+[phones]
+listen = "192.168.1.20:7443"   # one address of this machine, never 0.0.0.0 or ::
+# address = "hub.example:7443" # what a pairing code names instead; no reader yet
+```
+
+This is a port of its own, beside the board's. The hub reads the section when it starts, and only
+the hub of the instance's own database listens. A section it cannot use, or a key or device file
+it cannot read, leaves the port closed and the hub up; an address that will not bind is tried
+again every 5 s. An `agent-fleet` from before this section refuses a whole `fleet.toml` that has
+it (and the machine's file is also the fleet config of a checkout with none), so take the section
+out before going back to such a build.
+
+No command pairs a phone yet, so every connection is refused. Nothing here is in the event log,
+and there is no new event.
+
+**Wire.** `Noise_XK_25519_ChaChaPoly_BLAKE2s` (the `snow` crate), one session for one TCP
+connection, with the prologue `agent-fleet-phone/1`. Each Noise message follows its length in two
+bytes, big-endian. The phone is the initiator and knows the hub's public key beforehand.
+
+1. Phone to hub: `e, es`, no payload.
+2. Hub to phone: `e, ee`, no payload.
+3. Phone to hub: `s, se`. The payload is empty from a paired phone. To pair, it is the 16 bytes of
+   the code and then the name the phone gives itself, in UTF-8.
+4. Hub to phone: one transport message with an empty payload: the phone is admitted.
+
+A handshake message is at most 512 bytes. After message 4 each direction carries a byte stream in
+transport messages, counted from 0 (the hub's 0 is message 4). The stream is HTTP/1.1, WebSockets
+included. Its router is not the hub's: it has no route to events, state or anything about
+pairing. It has no route at all yet, so every request answers `404`.
+
+**Refusals** are a closed connection, with no reason sent and nothing logged. The hub writes not
+one byte to a peer whose first message does not verify: without its public key, or with another
+prologue. A replayed first message of a real phone is answered with message 2 and can go no
+further. It closes after message 3, or later, when:
+
+- the key is not paired and the payload holds no code that is open: none was made, it was used,
+  or it is 10 minutes old;
+- pairing is paused: 5 wrong codes, counted until one succeeds, pause it for 10 minutes and end
+  the open code. Paired phones go on;
+- the device is removed: its open connections end at once, and it is unknown from then on;
+- a frame does not decrypt (altered, replayed or out of order);
+- the handshake takes over 10 s, 32 others are unfinished, or 256 connections are open;
+- nothing moved on the connection for 10 minutes.
+
+**Pairing.** A code is 128 random bits, good for 10 minutes and one use; a new one replaces the
+last. The hub keeps only its BLAKE2s hash, in memory, so a restart ends it. It is compared in
+constant time and taken under the same lock that stores the device. The name is cut to 64
+characters, without control or direction characters, and numbered when another device has it.
+
+**Files**, mode 0600 in the hub's data directory: `phone-key` (the hub's private and public key,
+made on first use) and `phones.json` (each device's name, public key, `paired_at` and
+`last_seen`, the latter written at most once a minute). Removing `phone-key` unpairs every phone,
+for each one knows the hub by it.
+
 ## Instances
 
 One machine can run several fleets, one per project or product. `--instance <name>` (or
@@ -4180,7 +4240,7 @@ hub, with nothing set in their environment.
 Everything of an instance lives in one data directory: `AGENT_FLEET_HOME`, or the platform data
 directory (`directories` crate) for the default instance and `instances/<name>` under it for
 the others: `hub.db`, `hub.state.json` (the hub's saved state), `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
-`files/` (the hub's attached files) and `received/` (a host's copies), `hub-tokens` (the hub's scoped tokens), `hub` (the
+`files/` (the hub's attached files), `phone-key` and `phones.json` (see Phones) and `received/` (a host's copies), `hub-tokens` (the hub's scoped tokens), `hub` (the
 hub's URL, written by `agent-fleet hub` unless `--db` names another db), and the lock files `spool.lock` and `spool.flush`. `AGENT_FLEET_TOKEN_FILE` and `agent-fleet hub --db` move
 the token and the hub database elsewhere.
 
