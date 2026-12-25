@@ -209,8 +209,9 @@ watches this machine's agents) in herdr panes, connects the repository and start
 **coordinator**. It proves each step before the next, installs nothing and signs in nowhere. With
 no terminal of the person's own it asks nothing.
 
-- Each line must have a `✓`. A `✗` says what fixes it: do that, and run the command again. What
-  is done stays.
+- Each line must have a `✓`. A run that stops says what failed or what needs the person, what
+  is on the computer now, and what to do next: tell the person, do that, and run the command
+  again. What is done stays.
 - The coordinator has not taken its role: ask the person to run `herdr`, open the workspace
   `coordinator` and answer what it asks. Do not answer it yourself. Then run `setup` again.
 - Port 7710 is taken by another program: add `--port 7711`.

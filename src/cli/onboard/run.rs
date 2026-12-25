@@ -1,0 +1,529 @@
+//! `setup`'s record of its run, of the person's yes and of the settings files it wrote, in
+//! `setup-record.json` of the data dir (#2165). A file of its own: an older binary that saves
+//! `setup.json` drops what it does not know. The run is a state machine
+//! (docs/STATE-MACHINES.md) that says only how far this run came: each run looks again.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use blake2::{Blake2s256, Digest};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::lock;
+
+/// What a person can say yes to (`setup --agreed`). The program knows it only from whoever passes
+/// the flag: it cannot prove that a person said it.
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub(crate) enum Agreed {
+    /// The fleet's agents work without a question before each step.
+    WorkWithoutAsking,
+}
+
+impl Agreed {
+    fn word(self) -> &'static str {
+        match self {
+            Agreed::WorkWithoutAsking => "work-without-asking",
+        }
+    }
+}
+
+/// How far a run has come.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Step {
+    #[default]
+    Looking,
+    Agreed,
+    HubUp,
+    HostUp,
+    Connected,
+    CoordinatorUp,
+    /// The test task of #2151 1c writes this and the next.
+    Testing,
+    Proven,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum State {
+    At {
+        step: Step,
+    },
+    /// Stopped on the way to `step` at something only a person can do.
+    NeedsPerson {
+        step: Step,
+        reason: String,
+    },
+    Failed {
+        step: Step,
+        reason: String,
+    },
+}
+
+/// One run. A new one is a new attempt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Run {
+    pub attempt: u32,
+    #[serde(flatten)]
+    pub state: State,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Run {
+            attempt: 0,
+            state: State::At {
+                step: Step::Looking,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Event {
+    Start {
+        attempt: u32,
+    },
+    Reached {
+        attempt: u32,
+        step: Step,
+    },
+    NeedsPerson {
+        attempt: u32,
+        step: Step,
+        reason: String,
+    },
+    Failed {
+        attempt: u32,
+        step: Step,
+        reason: String,
+    },
+}
+
+/// The transition table: a pair it does not list is refused. No I/O, no clock.
+fn next(run: &Run, event: &Event) -> Option<Run> {
+    use Step as S;
+    let moved = |state| {
+        Some(Run {
+            attempt: run.attempt,
+            state,
+        })
+    };
+    let attempt = match event {
+        // A new attempt may start from any state, a run that was cut off included.
+        Event::Start { attempt } => {
+            return (*attempt > run.attempt).then_some(Run {
+                attempt: *attempt,
+                ..Run::default()
+            });
+        }
+        Event::Reached { attempt, .. }
+        | Event::NeedsPerson { attempt, .. }
+        | Event::Failed { attempt, .. } => *attempt,
+    };
+    if attempt != run.attempt {
+        return None;
+    }
+    let State::At { step: at } = run.state else {
+        return None;
+    };
+    match (at, event) {
+        // A finished run does not fail afterwards: a later fault is the next attempt's.
+        (S::Proven, _) => None,
+        (_, Event::NeedsPerson { step, reason, .. }) => moved(State::NeedsPerson {
+            step: *step,
+            reason: reason.clone(),
+        }),
+        (_, Event::Failed { step, reason, .. }) => moved(State::Failed {
+            step: *step,
+            reason: reason.clone(),
+        }),
+        (_, Event::Reached { step, .. }) => matches!(
+            (at, *step),
+            (S::Looking, S::Agreed)
+                | (S::Agreed, S::HubUp)
+                | (S::HubUp, S::HostUp)
+                | (S::HostUp, S::Connected)
+                | (S::Connected, S::CoordinatorUp)
+                | (S::CoordinatorUp, S::Testing)
+                | (S::Testing, S::Proven)
+        )
+        .then_some(Run {
+            attempt,
+            state: State::At { step: *step },
+        }),
+        (_, Event::Start { .. }) => None,
+    }
+}
+
+/// A yes, as it was first given.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Yes {
+    /// An [`Agreed`] word; a later binary's word is kept as it is.
+    pub what: String,
+    pub at: DateTime<Utc>,
+    pub version: String,
+}
+
+/// A settings file `setup` wrote, and its checksum as it left it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Wrote {
+    pub file: PathBuf,
+    pub blake2s: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Record {
+    #[serde(default)]
+    pub run: Run,
+    #[serde(default)]
+    pub yes: Vec<Yes>,
+    #[serde(default)]
+    pub settings: Vec<Wrote>,
+    /// What a later binary added: kept through a save.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
+}
+
+fn file(data_dir: &Path) -> PathBuf {
+    data_dir.join("setup-record.json")
+}
+
+impl Record {
+    /// A file that cannot be read is an error: never taken as empty.
+    pub(crate) fn load(data_dir: &Path) -> Result<Self> {
+        let p = file(data_dir);
+        let unread = || {
+            format!(
+                "setup's record {} cannot be read; it was left as it is",
+                p.display()
+            )
+        };
+        match std::fs::read(&p) {
+            Ok(b) => serde_json::from_slice(&b).with_context(unread),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(unread),
+        }
+    }
+
+    /// Reads the record again under its lock, changes it and writes it, so that of two runs at
+    /// once neither writes over what the other wrote.
+    fn change<T>(data_dir: &Path, with: impl FnOnce(&mut Self) -> T) -> Result<T> {
+        let _held = lock::lock_blocking_read_only_too(&data_dir.join("setup-record.lock"))?;
+        let mut record = Self::load(data_dir)?;
+        let out = with(&mut record);
+        let p = file(data_dir);
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&record)?)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &p).with_context(|| format!("replace {}", p.display()))?;
+        Ok(out)
+    }
+
+    /// Asks the table; a refused move changes nothing.
+    fn apply(&mut self, event: &Event) -> bool {
+        let Some(run) = next(&self.run, event) else {
+            return false;
+        };
+        self.run = run;
+        true
+    }
+}
+
+fn sum(file: &Path) -> Option<String> {
+    let bytes = std::fs::read(file).ok()?;
+    let sum = Blake2s256::digest(bytes);
+    Some(sum.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// This process's run, as it writes it down.
+pub(crate) struct Journal {
+    data_dir: PathBuf,
+    /// `None` until the data dir is there: none is made before `setup` changes something.
+    attempt: Option<u32>,
+    /// The step being worked on: what a stop names.
+    pub doing: Step,
+}
+
+impl Journal {
+    /// Reads the record before anything is changed, and starts the attempt where the data dir is.
+    pub(crate) fn open(data_dir: &Path) -> Result<Self> {
+        Record::load(data_dir)?;
+        let mut journal = Journal {
+            data_dir: data_dir.to_path_buf(),
+            attempt: None,
+            doing: Step::Looking,
+        };
+        journal.begin()?;
+        Ok(journal)
+    }
+
+    pub(crate) fn begin(&mut self) -> Result<()> {
+        if self.attempt.is_some() || !self.data_dir.is_dir() {
+            return Ok(());
+        }
+        self.attempt = Some(Record::change(&self.data_dir, |r| {
+            let attempt = r.run.attempt.saturating_add(1);
+            r.apply(&Event::Start { attempt });
+            attempt
+        })?);
+        Ok(())
+    }
+
+    /// Sends the event `make` builds for this attempt. The table refuses it once a newer run has
+    /// started: that one is then the record's.
+    fn send(&self, make: impl FnOnce(u32) -> Event) -> Result<()> {
+        let Some(attempt) = self.attempt else {
+            return Ok(());
+        };
+        Record::change(&self.data_dir, |r| {
+            r.apply(&make(attempt));
+        })
+    }
+
+    pub(crate) fn reached(&self, step: Step) -> Result<()> {
+        self.send(|attempt| Event::Reached { attempt, step })
+    }
+
+    pub(crate) fn stopped(&self, person: bool, reason: &str) -> Result<()> {
+        let (step, reason) = (self.doing, reason.to_string());
+        self.send(|attempt| match person {
+            true => Event::NeedsPerson {
+                attempt,
+                step,
+                reason,
+            },
+            false => Event::Failed {
+                attempt,
+                step,
+                reason,
+            },
+        })
+    }
+
+    /// Writes down each yes that is not there yet, with when and which version.
+    pub(crate) fn agreed(&self, yes: &[Agreed]) -> Result<()> {
+        if yes.is_empty() {
+            return Ok(());
+        }
+        Record::change(&self.data_dir, |r| {
+            for what in yes.iter().map(|y| y.word()) {
+                if !r.yes.iter().any(|y| y.what == what) {
+                    r.yes.push(Yes {
+                        what: what.into(),
+                        at: Utc::now(),
+                        version: env!("AGENT_FLEET_VERSION").into(),
+                    });
+                }
+            }
+        })
+    }
+
+    /// The listed settings files that are still as `setup` left them.
+    pub(crate) fn unchanged(&self) -> Result<Vec<PathBuf>> {
+        let record = Record::load(&self.data_dir)?;
+        let same = |w: &Wrote| sum(&w.file).is_some_and(|s| s == w.blake2s);
+        Ok(record
+            .settings
+            .into_iter()
+            .filter(same)
+            .map(|w| w.file)
+            .collect())
+    }
+
+    /// Lists each of `files`, as it is now, as written by `setup`.
+    pub(crate) fn wrote(&self, files: &[PathBuf]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        Record::change(&self.data_dir, |r| {
+            for file in files {
+                let Some(blake2s) = sum(file) else { continue };
+                r.settings.retain(|w| w.file != *file);
+                r.settings.push(Wrote {
+                    file: file.clone(),
+                    blake2s,
+                });
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEPS: [Step; 8] = [
+        Step::Looking,
+        Step::Agreed,
+        Step::HubUp,
+        Step::HostUp,
+        Step::Connected,
+        Step::CoordinatorUp,
+        Step::Testing,
+        Step::Proven,
+    ];
+
+    fn at(attempt: u32, step: Step) -> Run {
+        Run {
+            attempt,
+            state: State::At { step },
+        }
+    }
+
+    fn states() -> Vec<State> {
+        let mut all: Vec<State> = STEPS.iter().map(|&step| State::At { step }).collect();
+        let (step, reason) = (Step::HubUp, String::from("why"));
+        all.push(State::NeedsPerson {
+            step,
+            reason: reason.clone(),
+        });
+        all.push(State::Failed { step, reason });
+        all
+    }
+
+    fn events(attempt: u32) -> Vec<Event> {
+        let mut all: Vec<Event> = STEPS
+            .iter()
+            .map(|&step| Event::Reached { attempt, step })
+            .collect();
+        let (step, reason) = (Step::HubUp, String::from("why"));
+        all.push(Event::NeedsPerson {
+            attempt,
+            step,
+            reason: reason.clone(),
+        });
+        all.push(Event::Failed {
+            attempt,
+            step,
+            reason,
+        });
+        all.push(Event::Start {
+            attempt: attempt + 1,
+        });
+        all
+    }
+
+    #[test]
+    fn the_setup_table_lists_every_legal_move_and_no_other() {
+        // The written list: the next step, a stop of a run that is not finished, a new attempt.
+        let forward = [
+            (Step::Looking, Step::Agreed),
+            (Step::Agreed, Step::HubUp),
+            (Step::HubUp, Step::HostUp),
+            (Step::HostUp, Step::Connected),
+            (Step::Connected, Step::CoordinatorUp),
+            (Step::CoordinatorUp, Step::Testing),
+            (Step::Testing, Step::Proven),
+        ];
+        let stops_from = &STEPS[..7];
+        for state in states() {
+            let run = Run {
+                attempt: 3,
+                state: state.clone(),
+            };
+            for event in events(3) {
+                let legal = match (&state, &event) {
+                    (_, Event::Start { .. }) => true,
+                    (State::At { step: from }, Event::Reached { step, .. }) => {
+                        forward.contains(&(*from, *step))
+                    }
+                    (State::At { step }, _) => stops_from.contains(step),
+                    _ => false,
+                };
+                let got = next(&run, &event);
+                assert_eq!(got.is_some(), legal, "{state:?} {event:?} {got:?}");
+                let want = match event {
+                    _ if !legal => continue,
+                    Event::Start { attempt } => at(attempt, Step::Looking),
+                    Event::Reached { step, .. } => at(3, step),
+                    Event::NeedsPerson { step, reason, .. } => Run {
+                        attempt: 3,
+                        state: State::NeedsPerson { step, reason },
+                    },
+                    Event::Failed { step, reason, .. } => Run {
+                        attempt: 3,
+                        state: State::Failed { step, reason },
+                    },
+                };
+                assert_eq!(got, Some(want));
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_result_of_an_older_attempt_is_refused() {
+        for state in states() {
+            let run = Run { attempt: 3, state };
+            for event in events(2) {
+                assert_eq!(next(&run, &event), None, "{run:?} {event:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn of_two_setups_at_once_the_older_does_not_write_over_the_newer() {
+        let d = tempfile::tempdir().unwrap();
+        let older = Journal::open(d.path()).unwrap();
+        let newer = Journal::open(d.path()).unwrap();
+        newer.reached(Step::Agreed).unwrap();
+        newer.reached(Step::HubUp).unwrap();
+        older.reached(Step::Agreed).unwrap();
+        older.stopped(false, "late").unwrap();
+        assert_eq!(Record::load(d.path()).unwrap().run, at(2, Step::HubUp));
+    }
+
+    #[test]
+    fn a_yes_is_kept_as_first_given_and_so_is_what_a_later_binary_added() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            file(d.path()),
+            r#"{"later":1,"yes":[{"what":"a-later-word","at":"2026-01-01T00:00:00Z","version":"9"}]}"#,
+        )
+        .unwrap();
+        let j = Journal::open(d.path()).unwrap();
+        j.agreed(&[Agreed::WorkWithoutAsking]).unwrap();
+        let first = Record::load(d.path()).unwrap().yes;
+        j.agreed(&[Agreed::WorkWithoutAsking]).unwrap();
+        let r = Record::load(d.path()).unwrap();
+        assert_eq!(r.yes, first);
+        let words: Vec<&str> = r.yes.iter().map(|y| y.what.as_str()).collect();
+        assert_eq!(words, ["a-later-word", "work-without-asking"]);
+        assert_eq!(r.rest["later"], 1);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_never_written_over() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(file(d.path()), "not json").unwrap();
+        let err = Journal::open(d.path())
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap();
+        assert!(err.contains("cannot be read"), "{err}");
+        assert_eq!(std::fs::read(file(d.path())).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn a_settings_file_changed_since_is_not_listed_as_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let settings = d.path().join("fleet.toml");
+        std::fs::write(&settings, "a").unwrap();
+        let j = Journal::open(d.path()).unwrap();
+        j.wrote(std::slice::from_ref(&settings)).unwrap();
+        assert_eq!(j.unchanged().unwrap(), std::slice::from_ref(&settings));
+        std::fs::write(&settings, "b").unwrap();
+        assert!(j.unchanged().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_written_while_there_is_no_data_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        let j = Journal::open(&data).unwrap();
+        j.reached(Step::Agreed).unwrap();
+        j.stopped(true, "why").unwrap();
+        assert!(!data.exists());
+    }
+}

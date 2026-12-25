@@ -17,8 +17,11 @@ use crate::program::Program;
 use crate::{doctor, fleet_config, kill, platform, setup, ui};
 
 mod made;
+mod run;
 mod steps;
+mod stop;
 
+pub(crate) use run::Agreed;
 pub(crate) use steps::Answers;
 
 /// How long a program may take to say whether it is signed in, and a hub to answer.

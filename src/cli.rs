@@ -220,6 +220,10 @@ pub(crate) enum Cmd {
         /// The hub's port on this machine, when the usual one (7710) is taken.
         #[arg(long)]
         port: Option<u16>,
+        /// What the person said yes to; repeatable. Recorded with the time and version. setup
+        /// knows it only from whoever passes this: it cannot prove that a person said it.
+        #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
+        agreed: Vec<onboard::Agreed>,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
