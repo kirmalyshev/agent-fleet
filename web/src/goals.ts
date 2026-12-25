@@ -1,0 +1,214 @@
+// Goals (#2130): what the hub sends the page, and what the page sends back. No DOM here.
+// The hub counts and decides: states of tasks, waits, "does not move", "gone", order, who may
+// change the words, which decision holds. The page draws it and works none of it out again.
+// Times are RFC 3339 on the hub's clock.
+
+// ---- With the board: `board.goals`. A hub that sends none has no Goals tab. ----
+
+export type GoalsBoard = {
+  /** Open, proposed and closing goals, in the order of "By project". */
+  rows: GoalRow[];
+  /** In the order of the page's sections. */
+  projects: GoalProject[];
+  /** "By lead", in order: goals with nobody (no `lead`, or a gone one), then the leads. */
+  byLead: {lead?: Lead; goals: string[]; noGoalSince?: string}[];
+  /** Who a goal can be given to: the leads that are up, as agent ids. */
+  leads: string[];
+  /** The line under the title. */
+  counts: {goals: number; waits: number; still: number; nobody: number};
+  /** The Inbox's red number: every question, and what else waits for the person on goals. */
+  inbox: number;
+  /** "Goals that wait for you". Questions are not here: they are the Inbox's cards. */
+  waiting: InboxWait[];
+  /** "New goals, written by a lead". */
+  fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string}[];
+  /** "Written down as said by you", until cleared or struck out. */
+  noted: {id: string; words: string; project: string; goal?: GoalName; by: string; said: 'chat' | 'start'; at: string}[];
+};
+
+export type GoalName = {id: string; text: string};
+export type Lead = {agent: string; goneSince?: string};
+/** The state mark beside a goal. */
+export type GoalMark = 'asking' | 'working' | 'stuck' | 'idle' | 'none';
+
+export type GoalRow = {
+  /** `goal:<slug>` */
+  id: string;
+  project: string;
+  text: string;
+  mark: GoalMark;
+  /** Absent: nobody yet. */
+  lead?: Lead;
+  /** "works to version 2, version 3 is current": the confirmed and the current. */
+  behind?: {works: number; current: number};
+  /** "4 tasks not looked at since version 2". Sent only where `behind` is not. */
+  notLooked?: {tasks: number; since: number};
+  /** `ask`: the cell says "Close it?" or "Change it?" in place of the number. */
+  waits?: {n: number; ask?: 'close' | 'change'};
+  tasks: {done: number; all: number; blocked: number};
+  moved: string;
+  /** Days without a move, only for a goal that does not move. */
+  stillDays?: number;
+};
+
+export type GoalProject = {
+  name: string;
+  decisions: {open: number; made: number};
+  noGoal: {open: number; working: number};
+  reached: number;
+};
+
+export type InboxWait = {goal: GoalName} & (
+  | {kind: 'close' | 'change'; by: string}
+  | {kind: 'pull'; pr: Pull; what: string; since: string}
+);
+
+export type Pull = {number: number; url: string; /** "checks pass, ready to merge once you choose" */ says?: string};
+
+// ---- Asked when a page is opened, and again when a new board arrives while it is shown. ----
+
+/** GET. Every `id` and `project` goes as a query value. */
+export const GOAL_PATHS = {
+  goal: (id: string) => `/board/goals/goal?id=${encodeURIComponent(id)}`,
+  history: (id: string) => `/board/goals/history?id=${encodeURIComponent(id)}`,
+  decisions: (project: string) => `/board/goals/decisions?project=${encodeURIComponent(project)}`,
+  /** "23 more questions were answered by leads": asked only on "Show them". */
+  byLeads: (project: string) => `/board/goals/decisions?project=${encodeURIComponent(project)}&who=leads`,
+  noGoal: (project: string) => `/board/goals/none?project=${encodeURIComponent(project)}`,
+  reached: (project: string) => `/board/goals/reached?project=${encodeURIComponent(project)}`,
+} as const;
+
+/** A run of words; `gone` is crossed out, `new` is bold and underlined. */
+export type Run = {text: string; mark?: 'gone' | 'new'};
+/** A field before and after; absent where it says "not changed". */
+export type Compare = {text?: {was: Run[]; now: Run[]}; known?: {was: Run[]; now: Run[]}};
+export type Words = {version: number; text: string; known?: string};
+
+export type GoalPage = {
+  id: string;
+  project: string;
+  phase: 'proposed' | 'open' | 'closing' | 'reached' | 'dropped';
+  words: Words & {by: string; at: string; /** "you said yes" */ accepted?: boolean; /** "not accepted by you yet", with Accept. */ canAccept?: boolean};
+  /** Whether "History" shows. */
+  versions: number;
+  waits: number;
+  /** Open questions, by the id of their Inbox card, and what each holds up. */
+  asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull}}[];
+  closing?: {proposal: string; by: string; version: number; at: string; reached: string[]; left: {title: string; url?: string; ref?: string}[]; why?: string};
+  change?: {proposal: string; by: string; at: string; why: string; on: number; diff: Compare};
+  /** "Look at PR #221". */
+  pulls: {pr: Pull; what: string; since: string; agentGone: boolean}[];
+  lead?: Lead;
+  /** The yellow lines of the lead's card; absent when there is nothing to say. */
+  behind?: {works?: number; newIn?: {was: string; now: string}[]; toldAt?: string; notLooked: number};
+  said?: {text: string; at: string};
+  counts: {done: number; all: number; working: number; blocked: number; todo: number; moved: string; stillDays?: number};
+  others: {id: string; what: string; on: string; since: string; followed: boolean}[];
+  /** Grouped and ordered by the hub. */
+  tasks: GoalTask[];
+  /** The newest three, and how many there are. */
+  decisions: Decision[];
+  decisionsAll: number;
+};
+
+export type GoalTask = {
+  id: string;
+  kind: 'blocked' | 'working' | 'todo' | 'done';
+  title: string;
+  since: string;
+  url?: string;
+  ref?: string;
+  pr?: Pull;
+  why?: string;
+  notLooked?: boolean;
+  /** `does`: "writes the code". The mark and time are the agent's, from the board. */
+  agents?: {agent: string; does: string}[];
+};
+
+export type History = {
+  text: string;
+  /** Newest first; the first is current. */
+  versions: (Words & {
+    how: 'written' | 'changed';
+    by: string;
+    at: string;
+    /** "you said yes" */
+    accepted?: boolean;
+    why?: string;
+    done: number;
+    /** Against the version before; absent for the first. */
+    diff?: Compare;
+    /** "Take this one again": current to this one. Absent on the current and where the words are the same. */
+    again?: Compare;
+  })[];
+};
+
+export type Decision = {
+  id: string;
+  /** Absent: "No question was asked". */
+  question?: string;
+  words: string;
+  /** Written down by an agent; absent: the person's press on a card. */
+  noted?: {by: string; said: 'chat' | 'start'};
+  at: string;
+  /** Only when it is not the goal's current version. */
+  version?: number;
+  changes?: {at: string; question?: string; words: string};
+  /** The words this note corrected, one press away. */
+  was?: string;
+  struck?: {id: string; at: string};
+  canStrike?: boolean;
+  canUndo?: boolean;
+};
+
+export type Decisions = {
+  project: string;
+  /** "written down from 24 Dec 2026"; absent: no chat decision yet. */
+  chatSince?: string;
+  counts: {open: number; made: number; struck: number};
+  /** Inbox cards, and goals that ask to be closed or changed. */
+  open: ({ask: string} | {goal: GoalName; kind: 'close' | 'change'})[];
+  /** By goal; no `goal`: for the whole project. */
+  groups: {goal?: GoalName & {reached?: boolean}; decisions: Decision[]}[];
+  comments: (Decision & {markedBy: string})[];
+  byLeads: number;
+};
+
+export type NoGoal = {
+  tasks: GoalTask[];
+  /** The goals a task can be put under, by project. */
+  goals: (GoalName & {project: string})[];
+};
+
+/** GET `reached`: the rows that fold under "2 goals reached". */
+export type Reached = {goals: (GoalName & {outcome: 'reached' | 'dropped'; at: string; lead?: string})[]};
+
+/** What became of a text sent with Start new: one more field of `board.given.sent`. */
+export type GivenGoal = GoalName & {project: string; isNew: boolean; version: number; known?: string};
+
+// ---- A press: POST /board/goals, one body, taken once by its `press`. ----
+
+export type GoalPress = {press: string} & (
+  | {do: 'accept'; goal: string; version: number}
+  | {do: 'reword'; goal: string; on: number; text: string; known?: string; why?: string}
+  | {do: 'again'; goal: string; on: number; version: number}
+  | {do: 'change-yes'; goal: string; proposal: string}
+  | {do: 'change-no'; goal: string; proposal: string; words?: string}
+  /** No `lead`: the coordinator chooses. */
+  | {do: 'give'; goal: string; lead?: string}
+  | {do: 'move'; goal: string; project: string}
+  | {do: 'close'; goal: string; outcome: 'reached' | 'dropped'; proposal?: string}
+  | {do: 'not-yet'; goal: string; proposal: string; words: string}
+  | {do: 'reopen'; goal: string}
+  | {do: 'strike'; note: string}
+  | {do: 'undo'; strike: string}
+  | {do: 'clear'; note: string}
+  | {do: 'is-decision'; answer: string}
+  /** "Put under a goal"; no `goal`: take it off. */
+  | {do: 'task'; task: string; goal?: string}
+  /** "Move" under a sent text. */
+  | {do: 'given'; given: string; to: {goal: string} | {new: string} | 'none'}
+);
+
+/** 409: `error` says why; `newest` are the words as they are now, where the press stood on older ones. */
+export type GoalRefusal = {error: string; now: string; newest?: Words};
