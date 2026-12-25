@@ -1,4 +1,4 @@
-// The Talk tab's logic (#1465): the rows of its list, what is unread, and its chords. No DOM here.
+// The Panes tab's logic (#1465): the rows of its list, what is unread, and its chords. No DOM here.
 import type {Item} from './inbox.ts';
 import {heading, stateOf, type Slot} from './panes.ts';
 
@@ -22,13 +22,13 @@ const signature = (slot: Slot, ask: Item | null) => `${slot.seat.life} ${stateOf
  * What was seen, brought up to now. An agent met for the first time counts as looked at, with no
  * time: this browser did not see it change. One that changed is unread unless it is shown.
  */
-export function note(before: Record<string, Seen>, slots: Slot[], open: Item[], shown: string | null, now: number): Record<string, Seen> {
+export function note(before: Record<string, Seen>, slots: Slot[], open: Item[], shown: string[], now: number): Record<string, Seen> {
   return Object.fromEntries(
     slots.map(slot => {
       const sig = signature(slot, askOf(slot, open));
       const was = before[slot.key];
       const is: Seen = !was ? {sig, at: null, isSeen: true} : was.sig === sig ? was : {sig, at: now, isSeen: false};
-      return [slot.key, slot.key === shown && !is.isSeen ? {...is, isSeen: true} : is];
+      return [slot.key, shown.includes(slot.key) && !is.isSeen ? {...is, isSeen: true} : is];
     }),
   );
 }
@@ -67,25 +67,31 @@ export function nextWaiting(rows: Row[], from: string | null): string | null {
   return round.find(row => row.state === 'asking' && row.key !== from)?.key ?? null;
 }
 
-export type TalkKey = {do: 'row'; n: number} | {do: 'next'} | {do: 'back'} | {do: 'menu'} | {do: 'terminal'} | {do: 'help'};
+export type TalkKey = {do: 'row'; n: number} | {do: 'next'} | {do: 'back'} | {do: 'menu'} | {do: 'terminal'} | {do: 'compose'} | {do: 'read'} | {do: 'help'} | {do: 'split'; isStacked: boolean} | {do: 'beside'; step: 1 | -1} | {do: 'close'};
 
 type Press = {code: string; altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean};
 
 /**
- * The chords Talk takes, listed in `keys.ts`; every other one reaches the pane. Read by the physical
+ * The chords Panes takes, listed in `keys.ts`; every other one reaches the pane. Read by the physical
  * key: Alt types another character on a Mac.
  */
 export function talkKey(press: Press, isMac: boolean): TalkKey | null {
   const {code, altKey, ctrlKey, metaKey, shiftKey} = press;
-  if (shiftKey) return null;
-  if (code === 'KeyK' && !altKey && (isMac ? metaKey && !ctrlKey : ctrlKey && !metaKey)) return {do: 'menu'};
+  if (code === 'KeyK' && !shiftKey && !altKey && (isMac ? metaKey && !ctrlKey : ctrlKey && !metaKey)) return {do: 'menu'};
   // AltGr is Ctrl+Alt on Windows: it types characters.
   if (!altKey || ctrlKey || metaKey) return null;
+  if (code === 'KeyD') return {do: 'split', isStacked: shiftKey};
+  if (shiftKey) return null;
   const digit = /^Digit([1-9])$/.exec(code);
   if (digit) return {do: 'row', n: Number(digit[1])};
   if (code === 'KeyJ') return {do: 'next'};
   if (code === 'Backquote') return {do: 'back'};
   if (code === 'KeyT') return {do: 'terminal'};
+  if (code === 'KeyI') return {do: 'compose'};
+  if (code === 'KeyU') return {do: 'read'};
   if (code === 'Slash') return {do: 'help'};
+  if (code === 'BracketLeft') return {do: 'beside', step: -1};
+  if (code === 'BracketRight') return {do: 'beside', step: 1};
+  if (code === 'KeyW') return {do: 'close'};
   return null;
 }

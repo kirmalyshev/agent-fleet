@@ -78,10 +78,10 @@ pub fn state_of(store: &Store) -> Result<State> {
 /// The content of this binary's file, hashed, and its commit. The commit is compiled in, so a
 /// file replaced under a running process never passes for the build that runs.
 fn this_build() -> Result<String> {
-    let exe = std::fs::read(crate::update::this_exe()?)?;
+    let exe = std::fs::read(crate::cmdline::running_exe()?)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&exe, &mut h);
-    let commit = crate::update::COMMIT.unwrap_or("unknown");
+    let commit = crate::cmdline::COMMIT.unwrap_or("unknown");
     Ok(format!("{commit} {:016x}", std::hash::Hasher::finish(&h)))
 }
 

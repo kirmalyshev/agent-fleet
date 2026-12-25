@@ -8,6 +8,9 @@
 //! - `NeverStarted`: `Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or terminal
 //!   `Started` once the agent reaches `Working`. `next_never_started` is the only transition
 //!   table.
+//! - `Breaker`, one per `host:profile`: `Closed -> Open -> Probing`, and back to `Closed` when
+//!   an agent of that profile there starts work (#1881). `next_breaker` is the only transition
+//!   table.
 
 use std::collections::BTreeSet;
 
@@ -443,6 +446,119 @@ pub fn next_ladder(from: &Ladder, input: &LadderInput) -> Option<Ladder> {
     }
 }
 
+// ---------- the breaker of a profile whose agents never start ----------
+
+/// The words of a never-start notice that no quota or credit explains; only such a notice
+/// counts against a profile.
+pub const NEVER_WORKED: &str = "never reached working";
+/// Never-starts in a row that open the breaker.
+pub const BREAKER_TRIPS: u8 = 3;
+/// How long an open breaker, or a probe with no verdict, holds spawns back.
+pub const BREAKER_WAIT: chrono::Duration = chrono::Duration::minutes(30);
+
+/// Whether the profile's agents on one host start work, keyed `host:profile` in `State`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum Breaker {
+    /// Spawns pass. `since` is the last start of work; an agent asked for before it no longer
+    /// counts.
+    Closed { fails: u8, since: DateTime<Utc> },
+    /// No spawn until `since` + `BREAKER_WAIT`. `opened` names this outage.
+    Open {
+        opened: DateTime<Utc>,
+        since: DateTime<Utc>,
+    },
+    /// One spawn went through to try the profile; the rest wait as for `Open`.
+    Probing {
+        opened: DateTime<Utc>,
+        since: DateTime<Utc>,
+        agent: String,
+    },
+}
+
+impl Breaker {
+    /// When the outage it stands in began.
+    pub fn opened(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Closed { .. } => None,
+            Self::Open { opened, .. } | Self::Probing { opened, .. } => Some(*opened),
+        }
+    }
+
+    /// Until when no further spawn passes, if the breaker holds any back.
+    pub fn held_until(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Closed { .. } => None,
+            Self::Open { since, .. } | Self::Probing { since, .. } => Some(*since + BREAKER_WAIT),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BreakerInput<'a> {
+    /// The first notice that `agent`, asked for at `asked`, never reached work.
+    NeverStarted {
+        agent: &'a str,
+        asked: DateTime<Utc>,
+        at: DateTime<Utc>,
+    },
+    /// An agent of the profile reached `working` for the first time.
+    Worked { at: DateTime<Utc> },
+    /// A spawn of the profile was asked for.
+    Spawned { agent: &'a str, at: DateTime<Utc> },
+}
+
+/// The new state, or `None` for a move the table does not list.
+pub fn next_breaker(from: Option<&Breaker>, input: &BreakerInput) -> Option<Breaker> {
+    use Breaker as B;
+    use BreakerInput as I;
+    match (from, input) {
+        (_, I::Worked { at }) => Some(B::Closed {
+            fails: 0,
+            since: *at,
+        }),
+        (None, I::NeverStarted { .. }) => Some(B::Closed {
+            fails: 1,
+            since: DateTime::<Utc>::MIN_UTC,
+        }),
+        (Some(B::Closed { fails, since }), I::NeverStarted { asked, at, .. }) => {
+            if asked < since {
+                None
+            } else if fails + 1 < BREAKER_TRIPS {
+                Some(B::Closed {
+                    fails: fails + 1,
+                    since: *since,
+                })
+            } else {
+                Some(B::Open {
+                    opened: *at,
+                    since: *at,
+                })
+            }
+        }
+        (
+            Some(B::Probing {
+                opened,
+                agent: probe,
+                ..
+            }),
+            I::NeverStarted { agent, at, .. },
+        ) if probe == agent => Some(B::Open {
+            opened: *opened,
+            since: *at,
+        }),
+        (
+            Some(B::Open { opened, since } | B::Probing { opened, since, .. }),
+            I::Spawned { agent, at },
+        ) if *at >= *since + BREAKER_WAIT => Some(B::Probing {
+            opened: *opened,
+            since: *at,
+            agent: agent.to_string(),
+        }),
+        _ => None,
+    }
+}
+
 // ---------- never-started lifecycle ----------
 
 /// One notice sent for a never-started agent.
@@ -678,6 +794,80 @@ pub fn next_never_started(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_move_of_the_breaker() {
+        use Breaker as B;
+        use BreakerInput as I;
+        let t = |min: i64| {
+            "2026-11-22T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
+                + chrono::Duration::minutes(min)
+        };
+        let never = |agent, asked, at| I::NeverStarted {
+            agent,
+            asked: t(asked),
+            at: t(at),
+        };
+        let spawned = |at| I::Spawned {
+            agent: "probe",
+            at: t(at),
+        };
+        let worked = I::Worked { at: t(100) };
+        let closed = |fails, since| B::Closed { fails, since };
+        let open = B::Open {
+            opened: t(0),
+            since: t(0),
+        };
+        let probing = |since| B::Probing {
+            opened: t(0),
+            since: t(since),
+            agent: "probe".into(),
+        };
+        let first = DateTime::<Utc>::MIN_UTC;
+
+        assert_eq!(
+            next_breaker(None, &never("a", 0, 5)),
+            Some(closed(1, first))
+        );
+        let one = closed(1, first);
+        assert_eq!(
+            next_breaker(Some(&one), &never("b", 1, 6)),
+            Some(closed(2, first))
+        );
+        let two = closed(2, t(0));
+        assert_eq!(
+            next_breaker(Some(&two), &never("c", -10, 0)),
+            None,
+            "an agent asked for before the last start of work"
+        );
+        assert_eq!(
+            next_breaker(Some(&two), &never("c", 1, 0)),
+            Some(open.clone())
+        );
+        assert_eq!(next_breaker(Some(&two), &spawned(50)), None);
+
+        assert_eq!(next_breaker(Some(&open), &spawned(29)), None);
+        assert_eq!(next_breaker(Some(&open), &spawned(30)), Some(probing(30)));
+        assert_eq!(next_breaker(Some(&open), &never("a", 0, 40)), None);
+        let held = probing(30);
+        assert_eq!(next_breaker(Some(&held), &spawned(59)), None);
+        assert_eq!(next_breaker(Some(&held), &spawned(60)), Some(probing(60)));
+        assert_eq!(next_breaker(Some(&held), &never("old", 0, 40)), None);
+        assert_eq!(
+            next_breaker(Some(&held), &never("probe", 30, 40)),
+            Some(B::Open {
+                opened: t(0),
+                since: t(40)
+            })
+        );
+
+        for from in [None, Some(one), Some(two), Some(open), Some(held)] {
+            assert_eq!(
+                next_breaker(from.as_ref(), &worked),
+                Some(closed(0, t(100)))
+            );
+        }
+    }
     use chrono::Duration;
 
     fn t(mins: i64) -> DateTime<Utc> {

@@ -7,49 +7,11 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
-use serde::Deserialize;
 
 use crate::event::{Event, Known, MsgSent};
+use crate::fleet_config::{SlowConfig, load_in};
 use crate::host::Host;
-use crate::spawn::{load_in, task_project};
-use crate::state::State;
-
-/// `[slow]` in fleet.toml.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields, default)]
-pub struct Config {
-    /// Multipliers of the expected duration at which the owner, its lead and the root are rung.
-    pub k: [f64; 3],
-    /// Minutes a task is expected to take when neither a flag nor the profile's history says.
-    pub default_expect: u64,
-    /// Minutes a blocker may hold a task that others wait behind before the root hears.
-    pub chain_min: u64,
-    /// Minutes an ask may stay open before the root hears.
-    pub ask_min: u64,
-    /// Minutes a stall only a person can clear may hold before the root's host asks (#567).
-    pub escalate_min: u64,
-    /// Local time (`HH:MM`) of the root's daily digest.
-    pub digest_at: String,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            k: [1.0, 1.5, 2.0],
-            default_expect: 60,
-            chain_min: 60,
-            ask_min: 120,
-            escalate_min: 15,
-            digest_at: "08:00".into(),
-        }
-    }
-}
-
-impl Config {
-    pub fn digest_time(&self) -> Option<NaiveTime> {
-        NaiveTime::parse_from_str(&self.digest_at, "%H:%M").ok()
-    }
-}
+use crate::state::{State, task_project};
 
 /// A tell due now: `SLOW` (ref: the task), `CHAIN` (the blocker), `DECISION` (the ask) or
 /// `DIGEST` (`digest:<date>`).
@@ -68,7 +30,7 @@ pub fn resolve(
     now: DateTime<Utc>,
     profile: &str,
     flag: Option<u64>,
-    cfg: &Config,
+    cfg: &SlowConfig,
 ) -> crate::event::Expect {
     use crate::event::{Expect, ExpectSource};
     if let Some(seconds) = flag {
@@ -134,7 +96,7 @@ fn text(
         crate::ui::ago(now, assigned_at),
         expected,
         source(expect.source),
-        crate::spawn::short(owner),
+        crate::agent_id::short(owner),
     )
 }
 
@@ -186,7 +148,7 @@ pub fn due(
     events: &[crate::event::Event],
     host: &str,
     now: DateTime<Utc>,
-    cfg: &dyn Fn(&str) -> Config,
+    cfg: &dyn Fn(&str) -> SlowConfig,
 ) -> Vec<Notice> {
     let mut out = Vec::new();
     for (task_id, t) in &s.tasks {
@@ -303,7 +265,7 @@ fn waiting(s: &State, owner: &str, id: &str, t: &crate::state::Task) -> Option<(
     if let Some(b) = s
         .blockers
         .values()
-        .find(|b| b.by == owner && this(&b.task) && !crate::doctor::answered(s, owner, b))
+        .find(|b| b.by == owner && this(&b.task) && !s.blocker_answered(owner, b))
     {
         // An unowned blocker with a pid or an `unblocks_when` lifts itself — the host resolves
         // it once the process exits or the condition holds — so only one with neither waits on
@@ -437,7 +399,7 @@ pub fn chains(
     events: &[crate::event::Event],
     host: &str,
     now: DateTime<Utc>,
-    cfg: &Config,
+    cfg: &SlowConfig,
 ) -> Vec<Notice> {
     let Some(root) = root_here(s, host) else {
         return Vec::new();
@@ -503,7 +465,7 @@ fn ask_line(s: &State, id: &str, a: &crate::state::Ask, now: DateTime<Utc>) -> S
         "open {}: {} (asked by {}){holds}{action}",
         crate::ui::ago(now, a.since),
         a.question,
-        crate::spawn::short(&a.by)
+        crate::agent_id::short(&a.by)
     )
 }
 
@@ -519,7 +481,7 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
         return Some(format!("{} is {state}", task_name(id)));
     }
     let context = a.context.as_deref().unwrap_or_default();
-    if let Some((slug, n)) = crate::review::pr_of(&a.question, context)
+    if let Some((slug, n)) = crate::state::pr_of(&a.question, context)
         && s.pr_ended(&State::verdict_key(&slug, n))
     {
         return Some(format!("{slug}#{n} is merged or closed"));
@@ -529,7 +491,7 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
 
 /// A host's escalation (#567): rung at once, not after `ask_min`.
 fn escalation(a: &crate::state::Ask) -> bool {
-    a.by.starts_with("host:") && a.cause.is_some()
+    a.by.starts_with("host:") && a.cause.is_some() && !a.cleanup_offer()
 }
 
 /// Who an ask the Inbox does not hold goes to at once: the asker's lead when it is up, else
@@ -554,7 +516,7 @@ pub fn asks(
     events: &[crate::event::Event],
     host: &str,
     now: DateTime<Utc>,
-    cfg: &Config,
+    cfg: &SlowConfig,
 ) -> Vec<Notice> {
     let Some(root) = root_here(s, host) else {
         return Vec::new();
@@ -563,7 +525,7 @@ pub fn asks(
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
     {
         if !live_ask(s, a) {
             continue;
@@ -600,7 +562,7 @@ pub fn asks(
 
 /// The slow-work digest: per lead, the five open tasks furthest past their expected time;
 /// then the blocked chains and the open asks, oldest first.
-pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> String {
+pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> SlowConfig) -> String {
     use std::fmt::Write;
     let mut per: std::collections::BTreeMap<String, Vec<(f64, String)>> = Default::default();
     let mut waits: Vec<String> = Vec::new();
@@ -626,7 +588,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
                 waits.push(format!(
                     "{} ({}): {} — {reason}",
                     task_name(id),
-                    crate::spawn::short(owner),
+                    crate::agent_id::short(owner),
                     t.title
                 ));
             }
@@ -648,7 +610,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
             continue;
         }
         let lead = lead_of(s, owner, t).map_or("(no lead)".to_string(), |l| {
-            crate::spawn::short(l).to_string()
+            crate::agent_id::short(l).to_string()
         });
         per.entry(lead).or_default().push((
             ratio,
@@ -657,7 +619,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
                 task_name(id),
                 crate::ui::ago(now, at),
                 crate::ui::ago(now, now - Duration::seconds(expect as i64)),
-                crate::spawn::short(owner),
+                crate::agent_id::short(owner),
                 t.title
             ),
         ));
@@ -694,7 +656,7 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
         .filter(|(_, a)| live_ask(s, a))
     {
         match moot(s, a) {
@@ -732,8 +694,8 @@ pub fn digest_due(
     now: DateTime<Utc>,
     today: NaiveDate,
     local: NaiveTime,
-    cfg: &Config,
-    project: &dyn Fn(&str) -> Config,
+    cfg: &SlowConfig,
+    project: &dyn Fn(&str) -> SlowConfig,
 ) -> Option<Notice> {
     let root = root_here(s, host)?;
     if local < cfg.digest_time()? {
@@ -802,7 +764,7 @@ struct Card<'a> {
 
 /// The dialogs the fleet never answers, by the cause text the spawn or stuck check gives them.
 fn dialog(text: &str) -> Option<&'static str> {
-    use crate::spawn::{CLAUDE_TRUST_CAUSE, HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
+    use crate::program::screen::{CLAUDE_TRUST_CAUSE, HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
     [
         (CLAUDE_TRUST_CAUSE, "claude-trust"),
         (HOOK_REVIEW_CAUSE, "codex-hooks"),
@@ -822,7 +784,7 @@ fn prs_of(s: &State, agent: &str, why: Option<&str>) -> Vec<String> {
     ]
     .into_iter()
     .flatten()
-    .filter_map(|(a, b)| crate::review::pr_of(a, b))
+    .filter_map(|(a, b)| crate::state::pr_of(a, b))
     .map(|(slug, n)| format!("{slug}#{n}"))
     .collect()
 }
@@ -929,55 +891,21 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             prs: prs_of(s, id, sp.map(|sp| sp.request.why.as_str())),
         });
     }
-    // #454: a PR on its 4th review round or later is too wide for the loop: a person decides
-    // whether to split it or respawn its implementer. One card per PR; it clears with the PR.
-    for (pr, life) in &s.prs {
-        let crate::pr_lifecycle::PrLifecycle::Open(o) = life else {
-            continue;
-        };
-        let (Some(ready), Some(who)) = (&o.ready, &o.implementer) else {
-            continue;
-        };
-        let Some(a) = s.agents.get(who) else { continue };
-        if o.rounds > REVIEW_ROUNDS {
-            out.entry(format!("review-rounds:{pr}@{}", a.host))
-                .or_default()
-                .held
-                .push(Held {
-                    agent: who,
-                    since: ready.at,
-                    repo: ready.repo.as_deref(),
-                    prs: vec![pr.clone()],
-                });
-        }
-    }
-    // #212: the root idle with work open has nobody above it but the principal. Its `since` is
-    // when it stopped working, so `escalate_min` counts the idle stretch; it clears on work.
-    if let Some(root) = s.coordinator()
-        && let Some(a) = s.agents.get(root)
+    // The root has nobody above it to ring (#212). The card is for a root that does not react:
+    // a `WAKE` reached it and no turn followed (#1852). What the tasks lack is the root's to
+    // settle, so they alone raise nothing.
+    if let crate::idle_state::Wake::Shown { agent, at } = &s.coordinator_wake
+        && s.coordinator() == Some(agent.as_str())
+        && let Some(a) = s.agents.get(agent)
         && a.state != crate::event::AgentState::Working
-        && s.tasks.values().any(|t| !t.state().is_terminal())
-        // A root that delegated waits by design: hold only when no open task is moving.
-        && s.tasks.values().filter(|t| !t.state().is_terminal()).all(|t| {
-            t.owner_or_finisher()
-                .and_then(|o| s.agents.get(o))
-                .is_none_or(|o| o.state != crate::event::AgentState::Working)
-        })
+        && !s.coordinator_work(now).is_empty()
     {
         out.entry(format!("root-idle@{}", a.host))
             .or_default()
             .held
             .push(Held {
-                agent: root,
-                // The stall began when the last of them stopped, so a long-idle root does not
-                // ask the moment an owner stops.
-                since: s
-                    .tasks
-                    .values()
-                    .filter(|t| !t.state().is_terminal())
-                    .filter_map(|t| s.agents.get(t.owner_or_finisher()?))
-                    .map(|o| o.since)
-                    .fold(a.since, |m, x| m.max(x)),
+                agent,
+                since: *at,
                 repo: None,
                 prs: Vec::new(),
             });
@@ -995,7 +923,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
         let agents: Vec<&str> = card
             .held
             .iter()
-            .map(|h| crate::spawn::short(h.agent))
+            .map(|h| crate::agent_id::short(h.agent))
             .collect();
         let agents = agents.join(", ");
         let program = kind.split_once(':').map_or("", |(_, p)| p);
@@ -1018,19 +946,11 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                     "on {host}, answer the picker in the pane of {agents}, or give its profile an on_quota fallback"
                 ),
             ),
-            "review-rounds" => (
-                format!(
-                    "{program} is in review round {}: too wide to converge",
-                    rounds(s, program)
-                ),
-                format!(
-                    "split {program} or respawn its implementer; answer here, the host raises another ask on the next round"
-                ),
-            ),
             "root-idle" => (
                 "the coordinator is idle with tasks open".to_string(),
                 format!(
-                    "on {host}, tell the coordinator to continue, or close the tasks that are done"
+                    "on {host}, the coordinator took no turn on its WAKE: look at its pane and tell it to continue: {}",
+                    crate::state::named_tasks(&s.coordinator_work(now))
                 ),
             ),
             "login" => (
@@ -1050,14 +970,79 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
     out
 }
 
-/// Review rounds after which a PR raises an ask: round 3 means the PR is too wide (#454).
+/// Review rounds after which a PR is too wide (#454).
 const REVIEW_ROUNDS: u32 = 3;
 
-fn rounds(s: &State, pr: &str) -> u32 {
-    match s.prs.get(pr) {
-        Some(crate::pr_lifecycle::PrLifecycle::Open(o)) => o.rounds,
-        _ => 0,
+/// A PR past `REVIEW_ROUNDS` whose CHANGES nobody fixed for `escalate_min` (#454): its lead splits
+/// it or respawns its implementer. That is no question for a person, so it is a tell to
+/// `State::review_lead`, once per CHANGES, from the implementer's host (#1326). A PR that waits
+/// for nobody's fix, by a READY verdict, a newer READY or GitHub's approval, is not told (#1448).
+pub fn wide_reviews(
+    s: &State,
+    events: &[Event],
+    host: &str,
+    now: DateTime<Utc>,
+    cfg: &SlowConfig,
+) -> Vec<Notice> {
+    const ABOUT: &str = "too wide to converge";
+    let mut out = Vec::new();
+    for (pr, life) in &s.prs {
+        let crate::pr_lifecycle::PrLifecycle::Open(o) = life else {
+            continue;
+        };
+        let Some(who) = o.implementer.as_deref() else {
+            continue;
+        };
+        if o.rounds <= REVIEW_ROUNDS
+            || !o.changes_stand()
+            || approved(s, pr, o)
+            || s.agents.get(who).is_none_or(|a| a.host != host)
+        {
+            continue;
+        }
+        let Some(since) = o.open_changes().into_iter().map(|(_, at)| at).min() else {
+            continue;
+        };
+        if now - since < Duration::minutes(cfg.escalate_min as i64) {
+            continue;
+        }
+        // Whoever was told: a lead that is away for a while does not bring it to the root too.
+        let told = events.iter().any(|e| {
+            e.ts >= since
+                && matches!(&e.body, crate::event::Body::Known(Known::MsgSent(m))
+                    if m.kind == "NOTE" && m.reference == *pr && m.text.contains(ABOUT))
+        });
+        let repo = pr.rsplit_once('#').map_or(pr.as_str(), |(repo, _)| repo);
+        let Some(to) = s.review_lead(who, repo, now).filter(|_| !told) else {
+            continue;
+        };
+        out.push(Notice {
+            to,
+            kind: "NOTE",
+            reference: pr.clone(),
+            text: format!(
+                "{pr} is in review round {}, {ABOUT}: its CHANGES has stood for {}. Split the PR or respawn its implementer {}, or let it go on; nobody else is asked",
+                o.rounds,
+                crate::ui::ago(now, since),
+                crate::agent_id::short(who),
+            ),
+        });
     }
+    out
+}
+
+/// Whether GitHub was last seen to call the PR approved at the head its READY names.
+fn approved(s: &State, pr: &str, o: &crate::pr_lifecycle::OpenPr) -> bool {
+    let Some(seen) = s.pr_states.get(pr).map(|p| &p.state) else {
+        return false;
+    };
+    seen.review
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("approved"))
+        && match (&seen.head, &o.ready) {
+            (Some(head), Some(ready)) => crate::pr_lifecycle::same_sha(head, &ready.sha),
+            _ => false,
+        }
 }
 
 /// What the escalation of `card` asks: the cause, then its cost now.
@@ -1082,7 +1067,7 @@ fn question(key: &str, card: &Card, now: DateTime<Utc>) -> String {
     let agents: Vec<&str> = card
         .held
         .iter()
-        .map(|h| crate::spawn::short(h.agent))
+        .map(|h| crate::agent_id::short(h.agent))
         .collect();
     format!(
         "{} on {host}: {n} agent{} blocked ({}), {hours:.1} h in all; PRs waiting: {}",
@@ -1100,7 +1085,7 @@ fn question(key: &str, card: &Card, now: DateTime<Utc>) -> String {
 /// The escalation steps due now, on the root's host only. A cause held for `escalate_min` raises
 /// one ask, unless one with that cause is open, or was answered or withdrawn since the cause
 /// began: a second PR it blocks adds nothing. An escalation whose cause cleared is withdrawn.
-pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> Vec<Step> {
+pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) -> Vec<Step> {
     let Some(root) = root_here(s, host) else {
         return Vec::new();
     };
@@ -1116,12 +1101,16 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
         };
         let settled = s.asks.values().any(|x| match x {
             crate::state::AskState::Open(a) => mine(a),
+            crate::state::AskState::Passed(p) => mine(&p.ask),
             crate::state::AskState::Pending(p) => mine(&p.ask),
             crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
             crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
         });
+        // Tasks already put before the operator, or fewer of them, are no news (#1779).
+        let carded =
+            key.starts_with("root-idle@") && s.coordinator_work_ids(now).is_subset(&s.carded_for);
         let resets_soon = key.starts_with("quota:") && card.until.is_some_and(|u| u - now <= min);
-        if now - since < min || settled || resets_soon {
+        if now - since < min || settled || carded || resets_soon {
             continue;
         }
         out.push(Step::Raise {
@@ -1138,6 +1127,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
     {
         if let Some(key) = a.cause.as_deref()
             && a.by.starts_with("host:")
+            && !a.cleanup_offer()
             && !cards.contains_key(key)
         {
             out.push(Step::Withdraw {
@@ -1155,7 +1145,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &Config) -> V
 /// up the escalation chain. The pure decision is `slow::due`; the log's `msg.sent` events are
 /// its once-per-recipient memory.
 pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
-    let cfgs: BTreeMap<String, crate::slow::Config> = host
+    let cfgs: BTreeMap<String, SlowConfig> = host
         .cfg
         .checkouts_now()
         .unwrap_or_default()
@@ -1182,6 +1172,13 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
     let local = chrono::Local::now();
     let mut due = crate::slow::due(state, events, &host.cfg.host, now, &cfg);
     due.extend(crate::slow::chains(
+        state,
+        events,
+        &host.cfg.host,
+        now,
+        &fleet,
+    ));
+    due.extend(crate::slow::wide_reviews(
         state,
         events,
         &host.cfg.host,
@@ -1226,8 +1223,12 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 ..
             } => {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
+                    rule: Some("only a person can clear it".into()),
+                    why: Some("The host sees work held up that no agent can free.".into()),
                     lead: None,
                     reference: None,
                     question,
@@ -1240,8 +1241,11 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
             }
             crate::slow::Step::Withdraw { ask, reason } => {
                 host.publish(
-                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn { reason }))
-                        .re(ask),
+                    host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn {
+                        answer: None,
+                        reason,
+                    }))
+                    .re(ask),
                 )
                 .await;
             }
@@ -1353,7 +1357,7 @@ mod tests {
     }
 
     fn due_at(s: &State, events: &[Event], mins: i64) -> Vec<Notice> {
-        due(s, events, "h", at(mins), &|_| Config::default())
+        due(s, events, "h", at(mins), &|_| SlowConfig::default())
     }
 
     fn slow_msg(id: &str, mins: i64, to: &str) -> Event {
@@ -1790,10 +1794,10 @@ mod tests {
     fn the_project_config_sets_the_default_expect_and_the_rungs() {
         let events = fixture();
         let s = fold(&events);
-        let cfg = |_: &str| Config {
+        let cfg = |_: &str| SlowConfig {
             k: [1.0, 2.0, 3.0],
             default_expect: 30,
-            ..Config::default()
+            ..SlowConfig::default()
         };
         let due_at = |mins| due(&s, &events, "h", at(mins), &cfg);
         assert_eq!(due_at(31)[0].to, WORKER);
@@ -1837,7 +1841,7 @@ mod tests {
     fn another_host_does_not_ring_the_task() {
         let events = fixture();
         let s = fold(&events);
-        let got = due(&s, &events, "other", at(121), &|_| Config::default());
+        let got = due(&s, &events, "other", at(121), &|_| SlowConfig::default());
         assert!(got.is_empty());
     }
 
@@ -1976,14 +1980,14 @@ mod tests {
     fn a_subminute_profile_p90_rounds_up_to_one_minute() {
         let mut events = finished_profile_run();
         events[3].ts = at(0);
-        let got = resolve(&events, at(100), "fast", None, &Config::default());
+        let got = resolve(&events, at(100), "fast", None, &SlowConfig::default());
         assert_eq!(got.source, ExpectSource::ProfileP90);
         assert_eq!(got.seconds, 60, "zero would switch the notice off");
     }
 
     #[test]
     fn expect_resolution_prefers_the_flag_then_profile_p90_then_the_default() {
-        let cfg = Config::default();
+        let cfg = SlowConfig::default();
         let events = finished_profile_run();
         let got = resolve(&events, at(100), "fast", Some(600), &cfg);
         assert_eq!(
@@ -2067,17 +2071,17 @@ mod tests {
         log.push(blocker(10));
         let s = fold(&log);
         assert!(
-            chains(&s, &log, "h", at(200), &Config::default()).is_empty(),
+            chains(&s, &log, "h", at(200), &SlowConfig::default()).is_empty(),
             "a blocker nobody waits behind is not a chain"
         );
         log.extend(queued_behind("b", "task:r/2", TASK));
         log.extend(queued_behind("c", "task:r/3", "task:r/2"));
         let s = fold(&log);
         assert!(
-            chains(&s, &log, "h", at(69), &Config::default()).is_empty(),
+            chains(&s, &log, "h", at(69), &SlowConfig::default()).is_empty(),
             "under chain_min"
         );
-        let got = chains(&s, &log, "h", at(70), &Config::default());
+        let got = chains(&s, &log, "h", at(70), &SlowConfig::default());
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(
             (got[0].to.as_str(), got[0].kind, got[0].reference.as_str()),
@@ -2093,7 +2097,7 @@ mod tests {
             "the whole chain: {t}"
         );
         assert!(
-            chains(&s, &log, "other", at(70), &Config::default()).is_empty(),
+            chains(&s, &log, "other", at(70), &SlowConfig::default()).is_empty(),
             "only the root's host"
         );
         log.push(event(
@@ -2110,7 +2114,7 @@ mod tests {
             }),
         ));
         assert!(
-            chains(&s, &log, "h", at(300), &Config::default()).is_empty(),
+            chains(&s, &log, "h", at(300), &SlowConfig::default()).is_empty(),
             "once"
         );
     }
@@ -2121,8 +2125,12 @@ mod tests {
             mins,
             "r",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "ship it?".into(),
@@ -2144,7 +2152,7 @@ mod tests {
     fn an_implementers_ask_rings_its_lead_at_once_and_only_once() {
         let mut log = fixture();
         log.push(ask(WORKER, 5, Some(TASK)));
-        let got = asks(&fold(&log), &log, "h", at(6), &Config::default());
+        let got = asks(&fold(&log), &log, "h", at(6), &SlowConfig::default());
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!((got[0].to.as_str(), got[0].kind), (LEAD, "DECISION"));
         log.push(event(
@@ -2160,7 +2168,7 @@ mod tests {
                 group: None,
             }),
         ));
-        assert!(asks(&fold(&log), &log, "h", at(7), &Config::default()).is_empty());
+        assert!(asks(&fold(&log), &log, "h", at(7), &SlowConfig::default()).is_empty());
     }
 
     #[test]
@@ -2175,7 +2183,7 @@ mod tests {
             Some(LEAD),
         ));
         log.push(ask(WORKER, 5, Some(TASK)));
-        let got = asks(&fold(&log), &log, "h", at(6), &Config::default());
+        let got = asks(&fold(&log), &log, "h", at(6), &SlowConfig::default());
         assert_eq!(
             got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
             [ROOT]
@@ -2183,7 +2191,7 @@ mod tests {
         let mut log = fixture();
         log.retain(|e| e.id != "role-worker");
         log.push(ask(WORKER, 5, Some(TASK)));
-        let got = asks(&fold(&log), &log, "h", at(6), &Config::default());
+        let got = asks(&fold(&log), &log, "h", at(6), &SlowConfig::default());
         assert_eq!(
             got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
             [ROOT]
@@ -2203,7 +2211,7 @@ mod tests {
     fn a_lead_level_ask_is_not_rung_early() {
         let mut log = fixture();
         log.push(ask(LEAD, 5, Some(TASK)));
-        assert!(asks(&fold(&log), &log, "h", at(6), &Config::default()).is_empty());
+        assert!(asks(&fold(&log), &log, "h", at(6), &SlowConfig::default()).is_empty());
     }
 
     #[test]
@@ -2211,12 +2219,12 @@ mod tests {
         let mut log = fixture();
         log.push(ask(WORKER, 5, Some(TASK)));
         let s = fold(&log);
-        let early = asks(&s, &log, "h", at(124), &Config::default());
+        let early = asks(&s, &log, "h", at(124), &SlowConfig::default());
         assert_eq!(
             early.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
             [LEAD]
         );
-        let got: Vec<_> = asks(&s, &log, "h", at(125), &Config::default())
+        let got: Vec<_> = asks(&s, &log, "h", at(125), &SlowConfig::default())
             .into_iter()
             .filter(|n| n.to == ROOT)
             .collect();
@@ -2234,7 +2242,7 @@ mod tests {
         gone.push(ask("agent:h/s/gone", 5, None));
         let s = fold(&gone);
         assert!(
-            asks(&s, &gone, "h", at(500), &Config::default()).is_empty(),
+            asks(&s, &gone, "h", at(500), &SlowConfig::default()).is_empty(),
             "a gone asker about nothing open"
         );
     }
@@ -2245,15 +2253,15 @@ mod tests {
         let s = fold(&log);
         let day: NaiveDate = "2026-12-03".parse().unwrap();
         let t = |hm: &str| NaiveTime::parse_from_str(hm, "%H:%M").unwrap();
-        let c = Config::default();
+        let c = SlowConfig::default();
         assert!(
             digest_due(&s, &log, "h", at(90), day, t("07:59"), &c, &|_| {
-                Config::default()
+                SlowConfig::default()
             })
             .is_none()
         );
         let n = digest_due(&s, &log, "h", at(130), day, t("08:00"), &c, &|_| {
-            Config::default()
+            SlowConfig::default()
         })
         .unwrap();
         assert_eq!(
@@ -2286,7 +2294,7 @@ mod tests {
         ));
         assert!(
             digest_due(&s, &sent, "h", at(600), day, t("18:00"), &c, &|_| {
-                Config::default()
+                SlowConfig::default()
             })
             .is_none(),
             "once a day"
@@ -2300,7 +2308,7 @@ mod tests {
                 day.succ_opt().unwrap(),
                 t("08:00"),
                 &c,
-                &|_| Config::default()
+                &|_| SlowConfig::default()
             )
             .is_some()
         );
@@ -2315,7 +2323,7 @@ mod tests {
         // The fixture task at 1.5x but waiting on its owner's open ask: not listed.
         log.push(ask(WORKER, 5, Some(TASK)));
         let s = fold(&log);
-        let d = digest(&s, at(90), &|_| Config::default());
+        let d = digest(&s, at(90), &|_| SlowConfig::default());
         assert!(
             !d.contains("expected (worker)"),
             "a task waiting on its ask is not slow work: {d}"
@@ -2324,13 +2332,13 @@ mod tests {
         // Not waiting, but only 1.02x over: not worth the coordinator's ring.
         let log2 = fixture();
         let s2 = fold(&log2);
-        let d2 = digest(&s2, at(61), &|_| Config::default());
+        let d2 = digest(&s2, at(61), &|_| SlowConfig::default());
         assert!(
             !d2.contains("r/1"),
             "1.02x is not slow work worth a ring: {d2}"
         );
         // Past the root's rung of the ladder it is.
-        let d3 = digest(&s2, at(125), &|_| Config::default());
+        let d3 = digest(&s2, at(125), &|_| SlowConfig::default());
         assert!(d3.contains("r/1"), "past the root rung it is listed: {d3}");
     }
 
@@ -2367,7 +2375,7 @@ mod tests {
         input.re = Some("assign".into());
         log.push(input.clone());
         let s = fold(&log);
-        let d = digest(&s, at(90), &|_| Config::default());
+        let d = digest(&s, at(90), &|_| SlowConfig::default());
         assert!(d.contains("Waits on you:"), "{d}");
         assert!(d.contains("input from its lead"), "{d}");
 
@@ -2375,7 +2383,7 @@ mod tests {
         let mut log2 = fixture();
         log2.push(input);
         let s2 = fold(&log2);
-        let d2 = digest(&s2, at(90), &|_| Config::default());
+        let d2 = digest(&s2, at(90), &|_| SlowConfig::default());
         assert!(!d2.contains("Waits on you:"), "{d2}");
         assert!(!d2.contains("input from its lead"), "{d2}");
     }
@@ -2413,7 +2421,7 @@ mod tests {
         };
         log.push(blocker);
         let s = fold(&log);
-        let d = digest(&s, at(90), &|_| Config::default());
+        let d = digest(&s, at(90), &|_| SlowConfig::default());
         assert!(
             d.contains("Waits on you:") && d.contains("the disk nobody owns"),
             "an unowned blocker waits on the root: {d}"
@@ -2449,7 +2457,7 @@ mod tests {
         };
         pidlog.push(pidblock);
         let s2 = fold(&pidlog);
-        let d2 = digest(&s2, at(90), &|_| Config::default());
+        let d2 = digest(&s2, at(90), &|_| SlowConfig::default());
         assert!(
             !d2.contains("the build finishing"),
             "a pid blocker lifts itself, the digest drops it: {d2}"
@@ -2488,7 +2496,7 @@ mod tests {
         };
         log.push(blocker);
         let s = fold(&log);
-        let d = digest(&s, at(90), &|_| Config::default());
+        let d = digest(&s, at(90), &|_| SlowConfig::default());
         assert!(
             d.contains("Waits on you:") && d.contains("the product decision"),
             "a blocker the root owns: {d}"
@@ -2511,7 +2519,7 @@ mod tests {
         }
         log3.push(ready);
         let s3 = fold(&log3);
-        let d3 = digest(&s3, at(90), &|_| Config::default());
+        let d3 = digest(&s3, at(90), &|_| SlowConfig::default());
         assert!(
             d3.contains("the review and merge of o/r#7"),
             "an unreviewed READY on a root-led line: {d3}"
@@ -2536,7 +2544,7 @@ mod tests {
         };
         log3.push(approved);
         let s4 = fold(&log3);
-        let d4 = digest(&s4, at(90), &|_| Config::default());
+        let d4 = digest(&s4, at(90), &|_| SlowConfig::default());
         assert!(
             d4.contains("the review and merge of o/r#7"),
             "approved-not-merged is still the root's: {d4}"
@@ -2550,16 +2558,16 @@ mod tests {
         let log = fixture();
         let s = fold(&log);
         // Default ladder 1.0/1.5/2.0: at 1.8x the lead has heard but the digest stays quiet.
-        let d = digest(&s, at(108), &|_| Config::default());
+        let d = digest(&s, at(108), &|_| SlowConfig::default());
         assert!(!d.contains("r/1"), "1.8x is under the root rung: {d}");
-        let d = digest(&s, at(121), &|_| Config::default());
+        let d = digest(&s, at(121), &|_| SlowConfig::default());
         assert!(d.contains("r/1"), "past 2x it is listed: {d}");
         // Whatever the expect, a day-old task is listed.
         let mut long = fixture();
         long.retain(|e| e.id != "assign");
         long.push(assigned_with_expect(0, Some(7 * 24 * 3600)));
         let s2 = fold(&long);
-        let d2 = digest(&s2, at(24 * 60 + 30), &|_| Config::default());
+        let d2 = digest(&s2, at(24 * 60 + 30), &|_| SlowConfig::default());
         assert!(
             d2.contains("r/1"),
             "a day old is always listed, expect or not: {d2}"
@@ -2572,7 +2580,7 @@ mod tests {
     fn the_digest_omits_empty_sections_and_an_empty_digest_is_never_sent() {
         let log = fixture();
         let s = fold(&log);
-        let d = digest(&s, at(130), &|_| Config::default());
+        let d = digest(&s, at(130), &|_| SlowConfig::default());
         assert!(!d.contains("none"), "no 'none' filler lines: {d}");
         assert!(
             !d.contains("Blocked chains") && !d.contains("Open asks") && !d.contains("Likely moot"),
@@ -2586,10 +2594,10 @@ mod tests {
         // Nothing slow, nothing blocked, no asks: digest_due finds nothing to send.
         let day: NaiveDate = "2026-12-03".parse().unwrap();
         let t = |hm: &str| NaiveTime::parse_from_str(hm, "%H:%M").unwrap();
-        let c = Config::default();
+        let c = SlowConfig::default();
         assert!(
             digest_due(&s, &log, "h", at(30), day, t("08:00"), &c, &|_| {
-                Config::default()
+                SlowConfig::default()
             })
             .is_none(),
             "a digest with nothing to act on is not sent"
@@ -2640,7 +2648,7 @@ mod tests {
         }
         log.push(live);
         let s = fold(&log);
-        let d = digest(&s, at(120), &|_| Config::default());
+        let d = digest(&s, at(120), &|_| SlowConfig::default());
         assert!(d.contains("still needs a human"), "{d}");
         let moot = d.split("Likely moot asks:").nth(1).unwrap_or("");
         assert!(
@@ -2696,7 +2704,7 @@ mod tests {
     fn trust_error() -> String {
         format!(
             "{}; the screen:\nAccessing workspace:",
-            crate::spawn::CLAUDE_TRUST_CAUSE
+            crate::program::screen::CLAUDE_TRUST_CAUSE
         )
     }
 
@@ -2716,8 +2724,12 @@ mod tests {
             mins,
             "s",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: question.clone(),
@@ -2738,69 +2750,193 @@ mod tests {
         event(id, mins, "s", Known::HostHealth(Box::new(d)))
     }
 
-    /// #454: the 4th review round of a PR raises one ask on the root's host; the 3rd does not;
-    /// the ask goes when the PR ends.
-    #[test]
-    fn a_fourth_review_round_raises_one_ask_and_the_ask_goes_with_the_pr() {
+    /// `s` with `o/r#7` in `rounds`, its READY at 0 and a `verdict` on it.
+    fn in_round(mut s: State, rounds: u32, verdict: crate::pr_lifecycle::VerdictState) -> State {
         use crate::pr_lifecycle::{OpenPr, PrLifecycle, Ready};
-        let mut s = fold(&fixture());
-        let open = |rounds| {
-            PrLifecycle::Open(Box::new(OpenPr {
-                implementer: Some(WORKER.into()),
-                ready: Some(Ready {
-                    sha: "a".repeat(40),
-                    worker: WORKER.into(),
-                    profile: None,
-                    repo: Some("o/r".into()),
-                    lead: None,
-                    at: at(0),
-                }),
-                rounds,
-                ..OpenPr::default()
+        let open = OpenPr {
+            implementer: Some(WORKER.into()),
+            ready: Some(Ready {
+                sha: "a".repeat(40),
+                worker: WORKER.into(),
+                profile: None,
+                repo: Some("o/r".into()),
+                lead: None,
+                at: at(0),
+            }),
+            rounds,
+            verdict,
+            ..OpenPr::default()
+        };
+        s.prs
+            .insert("o/r#7".into(), PrLifecycle::Open(Box::new(open)));
+        s
+    }
+
+    fn changes(sha: char, mins: i64) -> crate::pr_lifecycle::VerdictState {
+        crate::pr_lifecycle::VerdictState::Changes {
+            sha: sha.to_string().repeat(40),
+            by: "agent:h/s/rv".into(),
+            at: at(mins),
+            at_head: None,
+        }
+    }
+
+    fn wide(s: &State, events: &[Event], mins: i64) -> Vec<Notice> {
+        wide_reviews(s, events, "h", at(mins), &SlowConfig::default())
+    }
+
+    /// #454, #1326, #1448: a PR past its 3rd round whose CHANGES stands is told to its lead,
+    /// once per CHANGES, and is no question for a person.
+    #[test]
+    fn a_wide_review_is_told_to_the_lead_once_and_raises_no_ask() {
+        let log = fixture();
+        let s = in_round(fold(&log), 4, changes('a', 5));
+        assert!(wide(&s, &log, 19).is_empty(), "held under escalate_min");
+        assert!(
+            wide_reviews(&s, &log, "elsewhere", at(60), &SlowConfig::default()).is_empty(),
+            "the implementer's host only"
+        );
+        let got = wide(&s, &log, 60);
+        let [n] = &got[..] else { panic!("{got:?}") };
+        assert_eq!(
+            (n.to.as_str(), n.kind, n.reference.as_str()),
+            (LEAD, "NOTE", "o/r#7")
+        );
+        assert!(n.text.contains("review round 4"), "{}", n.text);
+        assert!(escalations(&s, "h", at(60), &SlowConfig::default()).is_empty());
+        let mut told = log.clone();
+        told.push(event(
+            "told",
+            60,
+            "r",
+            Known::MsgSent(MsgSent {
+                to: n.to.clone(),
+                kind: n.kind.into(),
+                reference: n.reference.clone(),
+                text: n.text.clone(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(wide(&s, &told, 90).is_empty(), "once per CHANGES");
+        let mut away = s.clone();
+        away.apply(&down("lead-down", 70, LEAD));
+        assert!(wide(&away, &told, 90).is_empty(), "nor to the root then");
+        let next = in_round(s, 5, changes('a', 70));
+        assert_eq!(wide(&next, &told, 90).len(), 1, "the next CHANGES is told");
+    }
+
+    /// #1448: a PR that waits for nobody's fix is not called too wide, whatever its round.
+    #[test]
+    fn a_wide_review_that_waits_for_no_fix_is_not_told() {
+        use crate::pr_lifecycle::VerdictState;
+        let log = fixture();
+        let ready = VerdictState::Ready {
+            sha: "a".repeat(40),
+            by: LEAD.into(),
+            at: at(5),
+            at_head: None,
+        };
+        for (what, rounds, verdict) in [
+            ("round 3", 3, changes('a', 5)),
+            ("a READY verdict", 5, ready),
+            ("no verdict yet", 5, VerdictState::None),
+            ("a CHANGES the newer READY answers", 5, changes('b', -5)),
+        ] {
+            let s = in_round(fold(&log), rounds, verdict);
+            assert!(wide(&s, &log, 60).is_empty(), "{what}");
+        }
+        let seen = |head: char, review: &str| {
+            let state = serde_json::from_value(serde_json::json!({
+                "repo": "o/r", "pr": 7, "state": "open",
+                "head": head.to_string().repeat(40), "review": review,
             }))
+            .unwrap();
+            let mut s = fold(&log);
+            s.apply(&event("seen", 6, "r", Known::PrState(state)));
+            wide(&in_round(s, 5, changes('a', 5)), &log, 60).len()
         };
-        let cfg = Config::default();
-        s.prs.insert("o/r#7".into(), open(3));
-        assert!(
-            escalations(&s, "h", at(60), &cfg).is_empty(),
-            "round 3 only"
-        );
-        s.prs.insert("o/r#7".into(), open(4));
-        assert!(
-            escalations(&s, "h", at(10), &cfg).is_empty(),
-            "held under escalate_min"
-        );
-        assert!(
-            escalations(&s, "elsewhere", at(60), &cfg).is_empty(),
-            "root's host only"
-        );
-        let got = escalations(&s, "h", at(60), &cfg);
-        let [
-            Step::Raise {
-                cause, question, ..
-            },
-        ] = &got[..]
-        else {
-            panic!("{got:?}")
+        assert_eq!(seen('a', "approved"), 0, "GitHub's approval at the head");
+        assert_eq!(seen('b', "approved"), 1, "an approval of another head");
+        assert_eq!(seen('a', "changes_requested"), 1);
+    }
+
+    fn down(id: &str, mins: i64, agent: &str) -> Event {
+        event(
+            id,
+            mins,
+            "p",
+            Known::AgentDown(AgentDown {
+                agent: agent.into(),
+                reason: None,
+                session: None,
+            }),
+        )
+    }
+
+    /// #1326: the worker's lead, else a domain lead of the repository, else the root.
+    #[test]
+    fn a_wide_review_goes_to_the_next_lead_up_and_then_to_the_root() {
+        const SECOND: &str = "agent:h/s/second";
+        let to = |log: &[Event]| {
+            let s = in_round(fold(log), 4, changes('a', 5));
+            wide(&s, log, 60)
+                .into_iter()
+                .map(|n| n.to)
+                .collect::<Vec<_>>()
         };
-        assert_eq!(cause, "review-rounds:o/r#7@h");
-        assert!(
-            question.contains("round 4") && question.contains("o/r#7"),
-            "{question}"
-        );
         let mut log = fixture();
-        log.push(raised("esc", 60, &got[0]));
-        let mut s2 = fold(&log);
-        s2.prs.insert("o/r#7".into(), open(4));
+        assert_eq!(to(&log), [LEAD]);
+        log.push(down("lead-down", 1, LEAD));
+        assert_eq!(to(&log), [ROOT]);
+        let mut second = role("role-second", 1, SECOND, Level::DomainLead, Some(ROOT));
+        if let Body::Known(Known::AgentRole(r)) = &mut second.body {
+            r.domain = Some("o/other".into());
+        }
+        log.extend([up("up-second", 1, SECOND), second.clone()]);
+        assert_eq!(to(&log), [ROOT], "it leads another repository");
+        second.id = "role-second-2".into();
+        if let Body::Known(Known::AgentRole(r)) = &mut second.body {
+            r.domain = Some("o/r".into());
+        }
+        log.push(second);
+        assert_eq!(to(&log), [SECOND]);
+    }
+
+    /// The ask an older host raised for a wide review: the new one withdraws it, and so may the
+    /// lead of that work, but no lead of another.
+    #[test]
+    fn an_older_hosts_wide_review_ask_is_withdrawn_and_its_lead_may_too() {
+        const OTHER: &str = "agent:h/s/other-lead";
+        let step = |cause: &str| Step::Raise {
+            to: ROOT.into(),
+            cause: cause.into(),
+            question: "o/r#7 is in review round 4".into(),
+            action: "split it".into(),
+        };
+        let mut log = fixture();
+        log.extend([
+            role("role-other", 0, OTHER, Level::DomainLead, Some(ROOT)),
+            raised("wide", 6, &step("review-rounds:o/r#7@h")),
+            raised("login", 6, &step("login:claude@h")),
+        ]);
+        let s = in_round(fold(&log), 4, changes('a', 5));
+        let got = escalations(&s, "h", at(60), &SlowConfig::default());
         assert!(
-            escalations(&s2, "h", at(90), &cfg).is_empty(),
-            "one open ask per PR"
+            got.iter()
+                .any(|x| matches!(x, Step::Withdraw { ask, .. } if ask == "wide")),
+            "{got:?}"
         );
-        s2.prs.remove("o/r#7");
-        assert!(
-            matches!(&escalations(&s2, "h", at(90), &cfg)[..], [Step::Withdraw { ask, .. }] if ask == "esc"),
-            "the ask goes with the PR"
-        );
+        let (wide, login) = (s.asks["wide"].ask(), s.asks["login"].ask());
+        for (who, ask, may) in [
+            (LEAD, wide, true),
+            (ROOT, wide, true),
+            (OTHER, wide, false),
+            (WORKER, wide, false),
+            (LEAD, login, false),
+        ] {
+            assert_eq!(s.may_withdraw(who, ask), may, "{who}: {:?}", ask.cause);
+        }
     }
 
     /// The fixture with the root idle since 0 and its one open task's owner as `owner` says.
@@ -2823,6 +2959,8 @@ mod tests {
             )
         };
         let mut log = fixture();
+        // With the domain lead up, the worker's task would be the lead's to answer for (#1779).
+        log.push(gone_down("lead-down", LEAD));
         log.push(state("root-idle", ROOT, AgentState::Idle));
         match owner {
             Some(st) => log.push(state("owner", WORKER, st)),
@@ -2837,12 +2975,56 @@ mod tests {
                 }),
             )),
         }
+        log.extend(woke("wake", 0, AgentState::Idle));
         log
+    }
+
+    /// The host's `WAKE` to the idle coordinator, and its delivery, after which it was seen
+    /// `observed`.
+    fn woke(id: &str, mins: i64, observed: AgentState) -> [Event; 2] {
+        let sent = MsgSent {
+            to: ROOT.into(),
+            kind: "WAKE".into(),
+            reference: ROOT.into(),
+            text: format!("{}1 open task(s)", crate::state::IDLE_WITH),
+            closes: Vec::new(),
+            group: None,
+        };
+        let body = serde_json::json!({ "to": ROOT, "observed": observed, "ack": true });
+        let mut shown = event(
+            &format!("{id}-shown"),
+            mins,
+            "s",
+            Known::MsgDelivered(serde_json::from_value(body).unwrap()),
+        );
+        shown.re = Some(id.into());
+        [event(id, mins, "s", Known::MsgSent(sent)), shown]
+    }
+
+    /// A host's `WAKE` to the coordinator is relayed in its digest.
+    #[test]
+    fn a_wake_delivered_in_a_digest_is_delivered() {
+        let cfg = SlowConfig::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let shown = log.pop().unwrap();
+        let digest = MsgSent {
+            to: ROOT.into(),
+            kind: crate::state::TELL_DIGEST.into(),
+            reference: "digest".into(),
+            text: "1 relayed tell".into(),
+            closes: vec!["wake".into()],
+            group: None,
+        };
+        log.push(event("digest", 0, "s", Known::MsgSent(digest)));
+        let mut of_digest = shown;
+        of_digest.re = Some("digest".into());
+        log.push(of_digest);
+        assert_eq!(escalations(&fold(&log), "h", at(16), &cfg).len(), 1);
     }
 
     #[test]
     fn a_root_idle_with_no_open_task_moving_raises_one_ask_after_escalate_min() {
-        let cfg = Config::default();
+        let cfg = SlowConfig::default();
         for owner in [Some(AgentState::Idle), None] {
             let s = fold(&root_idle_log(owner));
             assert!(escalations(&s, "h", at(10), &cfg).is_empty(), "idle 10 min");
@@ -2860,21 +3042,232 @@ mod tests {
         }
     }
 
+    /// #1852: the card is for a coordinator that took no turn on a delivered `WAKE`.
     #[test]
-    fn the_root_idle_stall_counts_from_the_last_owner_to_stop() {
-        let s = fold(&root_idle_log_at(Some(AgentState::Idle), 10));
-        let cfg = Config::default();
-        assert!(
-            escalations(&s, "h", at(16), &cfg).is_empty(),
-            "owner idle 6 min"
-        );
-        assert_eq!(escalations(&s, "h", at(26), &cfg).len(), 1);
+    fn only_an_unanswered_wake_raises_the_coordinators_card() {
+        let cfg = SlowConfig::default();
+        let own = root_idle_log(Some(AgentState::Working));
+        assert_eq!(escalations(&fold(&own), "h", at(16), &cfg).len(), 1);
+        let turn = |id: &str, state| {
+            let body = AgentStateChanged {
+                agent: ROOT.into(),
+                state,
+                session: None,
+                bg_job: None,
+            };
+            event(id, 1, "s", Known::AgentState(body))
+        };
+        let mut reacted = own.clone();
+        reacted.extend([
+            turn("t1", AgentState::Working),
+            turn("t2", AgentState::Idle),
+        ]);
+        let mut unsent = own.clone();
+        unsent.retain(|e| e.id != "wake-shown");
+        let mut at_once = unsent.clone();
+        at_once.push(woke("wake", 0, AgentState::Working)[1].clone());
+        for (why, log) in [
+            ("a turn followed", reacted),
+            ("not delivered", unsent),
+            ("delivered into a turn", at_once),
+        ] {
+            let s = fold(&log);
+            assert!(!s.coordinator_work(at(60)).is_empty(), "{why}");
+            assert!(escalations(&s, "h", at(60), &cfg).is_empty(), "{why}");
+        }
     }
 
+    /// #1852: a task a lead creates and gives away seconds later is no news in between.
     #[test]
-    fn a_root_waiting_on_a_working_owner_raises_nothing() {
-        let s = fold(&root_idle_log(Some(AgentState::Working)));
-        assert!(escalations(&s, "h", at(60), &Config::default()).is_empty());
+    fn a_task_with_no_owner_yet_is_not_the_coordinators_for_a_moment() {
+        let cfg = SlowConfig::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
+        log.push(raised("card", 30, &step));
+        let body = serde_json::json!({ "title": "next" });
+        let body = Known::TaskCreated(serde_json::from_value(body).unwrap());
+        let mut new = event("new", 40, "r", body);
+        new.task = Some("task:r/2".into());
+        log.push(new);
+        let s = fold(&log);
+        assert!(s.coordinator_work_ids(at(41)).is_subset(&s.carded_for));
+        assert!(!s.coordinator_work_ids(at(42)).is_subset(&s.carded_for));
+    }
+
+    /// #1852: the `WAKE` says what is wrong with each kind and what settles it.
+    #[test]
+    fn the_wake_names_each_kind_and_the_commands() {
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let body = serde_json::json!({ "title": "next" });
+        let body = Known::TaskCreated(serde_json::from_value(body).unwrap());
+        let mut new = event("new", 1, "r", body);
+        new.task = Some("task:r/2".into());
+        log.push(new);
+        let s = fold(&log);
+        let text = s.idle_wake(&s.coordinator_work(at(10)));
+        assert!(
+            text.starts_with("idle with 2 open task(s): no owner: task:r/2; yours"),
+            "{text}"
+        );
+        assert!(
+            text.contains("agent-fleet task add <task> --to <agent>"),
+            "{text}"
+        );
+        let gone = fold(&[log, vec![gone_down("gone", WORKER)]].concat());
+        let text = gone.idle_wake(&gone.coordinator_work(at(10)));
+        assert!(text.contains("its owner is gone: task:r/1"), "{text}");
+    }
+
+    fn gone_down(id: &str, agent: &str) -> Event {
+        let body = AgentDown {
+            agent: agent.into(),
+            reason: None,
+            session: None,
+        };
+        event(id, 0, "p", Known::AgentDown(body))
+    }
+
+    /// An event `who` wrote about `task`.
+    fn by(id: &str, who: &str, task: Option<&str>, body: Known) -> Event {
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: who.into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        (e.id, e.ts) = (id.into(), at(1));
+        e.task = task.map(str::to_string);
+        e.into_event()
+    }
+
+    fn asked(id: &str, who: &str) -> Event {
+        let body = serde_json::json!({ "question": "which?", "options": [] });
+        let body = Known::AskRaised(serde_json::from_value(body).unwrap());
+        by(id, who, Some(TASK), body)
+    }
+
+    fn blocks(id: &str, who: &str, task: Option<&str>) -> Event {
+        let body = serde_json::json!({ "what": "a release" });
+        let body = Known::BlockerRaised(serde_json::from_value(body).unwrap());
+        by(id, who, task, body)
+    }
+
+    /// #1779: a task the coordinator cannot act on now raises no card; one it can does.
+    #[test]
+    fn only_the_tasks_the_coordinator_can_act_on_raise_its_card() {
+        let cfg = SlowConfig::default();
+        let own = root_idle_log(Some(AgentState::Idle));
+        assert_eq!(fold(&own).coordinator_work(at(30)).len(), 1);
+        assert_eq!(escalations(&fold(&own), "h", at(30), &cfg).len(), 1);
+        let mut led = own.clone();
+        led.retain(|e| e.id != "lead-down");
+        let with = |more: Event| [own.clone(), vec![more]].concat();
+        for (why, log) in [
+            ("under a domain lead that is up", led),
+            ("the coordinator asked a person", with(asked("q1", ROOT))),
+            ("its owner asked a person", with(asked("q2", WORKER))),
+            ("an open blocker", with(blocks("b1", WORKER, Some(TASK)))),
+            ("its owner waits", with(blocks("b2", WORKER, None))),
+        ] {
+            let s = fold(&log);
+            assert!(s.coordinator_work(at(30)).is_empty(), "{why}");
+            assert!(escalations(&s, "h", at(30), &cfg).is_empty(), "{why}");
+        }
+    }
+
+    /// A question to an agent is not one a person holds (#1750): the coordinator can act.
+    #[test]
+    fn a_question_to_an_agent_leaves_the_task_the_coordinators() {
+        let body = serde_json::json!({
+            "question": "which?", "options": [], "addressee": "coordinator",
+        });
+        let body = Known::AskRaised(serde_json::from_value(body).unwrap());
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        log.push(by("q", WORKER, Some(TASK), body));
+        assert_eq!(fold(&log).coordinator_work(at(30)).len(), 1);
+    }
+
+    /// #1779: the card of one set of tasks is raised once; another set raises it again.
+    #[test]
+    fn the_same_set_of_tasks_is_not_carded_twice() {
+        let cfg = SlowConfig::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
+        let Step::Raise { action, .. } = &step else {
+            panic!("{step:?}")
+        };
+        assert!(
+            action.ends_with(": task:r/1"),
+            "it names the task: {action}"
+        );
+        log.push(raised("card", 30, &step));
+        let gone = serde_json::json!({ "reason": "cleared" });
+        let gone = Known::AskWithdrawn(serde_json::from_value(gone).unwrap());
+        let mut e = event("gone", 31, "p", gone);
+        e.re = Some("card".into());
+        log.push(e);
+        // Past the stall the withdraw answered for: it was woken again since, and did nothing.
+        log.extend(woke("wake2", 40, AgentState::Idle));
+        let mut s = fold(&log);
+        assert!(escalations(&s, "h", at(90), &cfg).is_empty(), "same set");
+        s.carded_for.insert("task:r/done".into());
+        assert!(
+            escalations(&s, "h", at(90), &cfg).is_empty(),
+            "a smaller set"
+        );
+        s.carded_for.clear();
+        assert_eq!(escalations(&s, "h", at(90), &cfg).len(), 1);
+    }
+
+    /// #1779: a task that was held and is free again is news, however it was held.
+    #[test]
+    fn a_task_freed_again_is_carded_again() {
+        let cfg = SlowConfig::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
+        log.push(raised("card", 30, &step));
+        let end = |id: &str, re: &str, body: Known| {
+            let mut e = by(id, WORKER, Some(TASK), body);
+            e.re = Some(re.into());
+            e
+        };
+        let lifted = serde_json::from_value(serde_json::json!({})).unwrap();
+        let gone = serde_json::from_value(serde_json::json!({ "reason": "told" })).unwrap();
+        let dep = |id: &str, kind: fn(Dep) -> Known| {
+            by(
+                id,
+                ROOT,
+                Some(TASK),
+                kind(Dep {
+                    on: "task:r/2".into(),
+                }),
+            )
+        };
+        for (why, held, freed) in [
+            (
+                "a blocker",
+                blocks("b", WORKER, Some(TASK)),
+                end("b-end", "b", Known::BlockerResolved(lifted)),
+            ),
+            (
+                "a question",
+                asked("q", WORKER),
+                end("q-end", "q", Known::AskWithdrawn(gone)),
+            ),
+            (
+                "a dependency",
+                dep("d", Known::DepAdded),
+                dep("d-end", Known::DepRemoved),
+            ),
+        ] {
+            let mut log = log.clone();
+            log.push(held);
+            assert!(fold(&log).carded_for.is_empty(), "{why}");
+            log.push(freed);
+            let s = fold(&log);
+            assert!(!s.coordinator_work(at(30)).is_empty(), "{why}");
+            assert!(s.carded_for.is_empty(), "{why}: news again");
+        }
+        assert!(!fold(&log).carded_for.is_empty(), "nothing held it");
     }
 
     #[test]
@@ -2882,7 +3275,7 @@ mod tests {
         let mut log = fixture();
         log.push(reviewer_spawn("sp7", 0, RV, 7));
         log.push(spawn_failed("sp7", 2, RV, &trust_error()));
-        let cfg = Config::default();
+        let cfg = SlowConfig::default();
         assert_eq!(cfg.escalate_min, 15);
         let s = fold(&log);
         assert!(escalations(&s, "h", at(16), &cfg).is_empty(), "held 14 min");
@@ -2943,7 +3336,7 @@ mod tests {
                 group: None,
             }),
         ));
-        let cfg = Config::default();
+        let cfg = SlowConfig::default();
         let s = fold(&log);
         assert!(escalations(&s, "h", at(15), &cfg).is_empty(), "held 14 min");
         let got = escalations(&s, "h", at(17), &cfg);
@@ -3042,7 +3435,7 @@ mod tests {
                 }),
             )
         };
-        let cfg = Config::default();
+        let cfg = SlowConfig::default();
         let mut log = fixture();
         log.push(quota("q", WORKER, 300));
         let s = fold(&log);
@@ -3075,8 +3468,12 @@ mod tests {
             actor(),
             "s",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),
@@ -3134,7 +3531,7 @@ mod tests {
     }
 
     fn causes(log: &[Event], mins: i64) -> Vec<String> {
-        escalations(&fold(log), "h", at(mins), &Config::default())
+        escalations(&fold(log), "h", at(mins), &SlowConfig::default())
             .into_iter()
             .filter_map(|s| match s {
                 Step::Raise { cause, .. } => Some(cause),
@@ -3145,7 +3542,7 @@ mod tests {
 
     #[test]
     fn an_agent_stopped_at_a_dialog_or_logged_out_raises_its_cause_and_a_plain_prompt_does_not() {
-        use crate::spawn::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
+        use crate::program::screen::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
         let with = |e: Event| {
             let mut log = fixture();
             log.push(codex_up());
@@ -3179,13 +3576,14 @@ mod tests {
         let mut log = fixture();
         log.push(reviewer_spawn("sp7", 0, RV, 7));
         log.push(spawn_failed("sp7", 0, RV, &trust_error()));
-        let got = escalations(&fold(&log), "h", at(15), &Config::default());
+        let got = escalations(&fold(&log), "h", at(15), &SlowConfig::default());
         log.push(raised("esc1", 15, &got[0]));
         let mut answer = event(
             "ans1",
             20,
             "s",
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "on it".into(),
                 approve: false,
                 approves: None,
@@ -3202,6 +3600,7 @@ mod tests {
             71,
             "s",
             Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
                 reason: "cleared".into(),
             }),
         );
@@ -3218,10 +3617,10 @@ mod tests {
         let mut log = fixture();
         log.push(reviewer_spawn("sp7", 0, RV, 7));
         log.push(spawn_failed("sp7", 0, RV, &trust_error()));
-        let got = escalations(&fold(&log), "h", at(15), &Config::default());
+        let got = escalations(&fold(&log), "h", at(15), &SlowConfig::default());
         log.push(raised("esc1", 15, &got[0]));
         let s = fold(&log);
-        let rung = asks(&s, &log, "h", at(15), &Config::default());
+        let rung = asks(&s, &log, "h", at(15), &SlowConfig::default());
         assert_eq!(rung.len(), 1, "not after ask_min: {rung:?}");
         assert_eq!(
             (rung[0].kind, rung[0].reference.as_str()),
@@ -3247,17 +3646,39 @@ mod tests {
         );
         sent.re = None;
         log.push(sent);
-        assert!(asks(&fold(&log), &log, "h", at(16), &Config::default()).is_empty());
+        assert!(asks(&fold(&log), &log, "h", at(16), &SlowConfig::default()).is_empty());
+    }
+
+    /// #1891: a host's offer to write a cleanup is no stall: the root's host leaves it open,
+    /// nobody is rung at once, and it blocks no work.
+    #[test]
+    fn a_cleanup_offer_is_neither_withdrawn_nor_rung_as_an_escalation() {
+        let mut log = fixture();
+        log.push(raised(
+            "c1",
+            0,
+            &Step::Raise {
+                to: ROOT.into(),
+                cause: "cleanup:fails:o/r@h".into(),
+                question: "o/r: its cleanup fails".into(),
+                action: "have an agent write it".into(),
+            },
+        ));
+        let s = fold(&log);
+        let cfg = SlowConfig::default();
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty());
+        assert!(asks(&s, &log, "h", at(1), &cfg).is_empty());
+        assert!(!s.ask_blocks(s.asks["c1"].ask()));
     }
 
     #[test]
     fn a_later_spawn_that_starts_in_the_same_repository_clears_a_dialog_failure() {
-        let hooks = format!("{}; the screen:", crate::spawn::HOOK_REVIEW_CAUSE);
+        let hooks = format!("{}; the screen:", crate::program::screen::HOOK_REVIEW_CAUSE);
         let mut log = fixture();
         log.push(reviewer_spawn("sp7", 0, RV, 7));
         log.push(spawn_failed("sp7", 0, RV, &hooks));
         assert_eq!(causes(&log, 15), ["codex-hooks@h"]);
-        let got = escalations(&fold(&log), "h", at(15), &Config::default());
+        let got = escalations(&fold(&log), "h", at(15), &SlowConfig::default());
         log.push(raised("esc1", 15, &got[0]));
         log.push(reviewer_spawn("sp8", 30, "agent:h/s/rv8", 8));
         let mut ok = spawn_failed("sp8", 31, "agent:h/s/rv8", "");
@@ -3265,7 +3686,7 @@ mod tests {
             (r.ok, r.error) = (true, None);
         }
         log.push(ok);
-        let got = escalations(&fold(&log), "h", at(32), &Config::default());
+        let got = escalations(&fold(&log), "h", at(32), &SlowConfig::default());
         assert!(
             matches!(&got[..], [Step::Withdraw { ask, .. }] if ask == "esc1"),
             "{got:?}"

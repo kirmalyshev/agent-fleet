@@ -14,9 +14,8 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 
 /// The resource name the queue reports as, on disk and on the wire.
 pub const HEAVY: &str = "heavy";
@@ -29,36 +28,6 @@ const POLL: std::time::Duration = std::time::Duration::from_secs(5);
 const ADMIT_EVERY_S: i64 = 60;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
-
-/// `[heavy]` in the machine's fleet.toml (`setup::heavy_config`): the admission ceiling. The
-/// section itself is the switch — absent, `run --heavy` runs at once and nothing queues.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// Admit a job beyond the first only while the 1-minute load per online core stays under
-    /// this. Default 0.0: no load is under it, so a bare `[heavy]` runs one job at a time; a
-    /// machine that wants jobs to overlap names a positive ceiling.
-    #[serde(default = "default_max_load_per_core")]
-    pub max_load_per_core: f64,
-}
-
-/// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host
-/// one `cargo test` read 0.69/core 60 s in and fell to ~0.4/core between its phases, so a
-/// ceiling of 1.0 admitted two more jobs a minute apart and the load peaked at 16.9 (#847).
-pub const DEFAULT_MAX_LOAD_PER_CORE: f64 = 0.0;
-
-fn default_max_load_per_core() -> f64 {
-    DEFAULT_MAX_LOAD_PER_CORE
-}
-
-impl Config {
-    pub fn check(&self) -> Result<()> {
-        if !self.max_load_per_core.is_finite() || self.max_load_per_core < 0.0 {
-            bail!("heavy.max_load_per_core must be 0 or more");
-        }
-        Ok(())
-    }
-}
 
 /// The rule `admit` runs: the `[heavy]` ceiling plus the memory floor — the same floor the
 /// machine report's `Limits::default` measures a host by.
@@ -182,7 +151,7 @@ pub(crate) fn take(
     register: &mut dyn FnMut() -> Result<u32>,
     clock: &dyn Fn() -> DateTime<Utc>,
 ) -> Result<Option<u32>> {
-    let _lock = lock(&flock_path(root))?;
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
     // The clock is read under the lock, not before it: a pass that queued on the flock must
     // not have its wait counted into the spacing check and the ticket it writes.
     let now = clock();
@@ -261,7 +230,7 @@ pub fn inside(root: &Path, token: &str) -> Result<bool> {
     if token.is_empty() {
         return Ok(false);
     }
-    let _lock = lock(&flock_path(root))?;
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
     prune(root);
     Ok(entries(&dir(root).join("running"))
         .iter()
@@ -271,7 +240,7 @@ pub fn inside(root: &Path, token: &str) -> Result<bool> {
 /// Drop a running mark early — a `--detach` job that could not be recorded is stopped, and
 /// its seat goes with it.
 pub fn release(root: &Path, pid: u32) -> Result<()> {
-    let _lock = lock(&flock_path(root))?;
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
     prune(root);
     let _ = std::fs::remove_file(dir(root).join("running").join(pid.to_string()));
     reseat(root)
@@ -327,10 +296,8 @@ fn seat(p: &Path) -> Option<(u32, Option<i64>, Option<String>)> {
 /// `pid`'s start as `<boot id> <ticks since boot>`, which a stepped clock leaves alone; `None`
 /// off Linux.
 fn boot_identity(pid: u32) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, _, _, ticks, _, _) = crate::scan::parse_stat(&stat)?;
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    Some(format!("{} {ticks}", boot_id.trim()))
+    let start = crate::platform::boot_start(pid)?;
+    Some(format!("{} {}", start.boot_id, start.ticks))
 }
 
 /// A pid that is gone, or whose process start moved on (a reused pid), is a dead mark. The
@@ -397,6 +364,32 @@ fn running(root: &Path) -> Vec<Running> {
             })
         })
         .collect()
+}
+
+/// How many jobs run now, for the host's report (#1646): the marks whose process is alive with
+/// the recorded start, the proof `prune` goes by. It only reads. `None` when the marks cannot be
+/// read, which is not the same as none running.
+pub fn running_count(root: &Path) -> Option<u32> {
+    // The dir goes with its last job, so a missing one is no job.
+    let marks = match std::fs::read_dir(dir(root).join("running")) {
+        Ok(marks) => marks,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let mut n = 0;
+    for mark in marks {
+        let path = mark.ok()?.path();
+        match std::fs::read(&path) {
+            Ok(_) => {}
+            // Its job ended between the listing and here.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+        if seat(&path).is_some_and(|(pid, started, id)| !gone(pid, started, id.as_deref())) {
+            n += 1;
+        }
+    }
+    Some(n)
 }
 
 /// `me`'s ticket in the standard waiter format: pid, scope, cwd on the first three lines —
@@ -501,20 +494,6 @@ fn put(p: &Path, v: Option<&str>) -> Result<()> {
     }
 }
 
-/// The queue's mutex: one flock every waiter takes before it reads or writes the directory.
-fn lock(path: &Path) -> Result<crate::client::Held> {
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive)
-        .with_context(|| format!("flock {}", path.display()))?;
-    Ok(crate::client::Held(f))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +526,40 @@ mod tests {
         DateTime::from_timestamp(s, 0).unwrap()
     }
 
+    #[test]
+    fn running_count_counts_live_marks_only_and_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(running_count(root), Some(0), "no queue dir: no job");
+        let marks = dir(root).join("running");
+        std::fs::create_dir_all(&marks).unwrap();
+        let me = std::process::id();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        let live = mark(me, "s", "c", Utc::now(), "t");
+        // The same live pid, recorded with another process's start.
+        let reused = format!("{me}\ns\nc\n1\n1\nt\nanother-boot 1\n");
+        let dead = mark(exited.id(), "s", "c", Utc::now(), "t");
+        for (name, text) in [("live", live), ("reused", reused), ("dead", dead)] {
+            std::fs::write(marks.join(name), text).unwrap();
+        }
+        assert_eq!(running_count(root), Some(1));
+        assert_eq!(
+            std::fs::read_dir(&marks).unwrap().count(),
+            3,
+            "nothing pruned"
+        );
+    }
+
+    #[test]
+    fn running_count_says_nothing_for_marks_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir(tmp.path())).unwrap();
+        // Not a directory: listing it fails, and not with "not found".
+        std::fs::write(dir(tmp.path()).join("running"), "x").unwrap();
+        assert_eq!(running_count(tmp.path()), None);
+    }
+
     fn rule() -> Rule {
         Rule {
             max_load_per_core: 2.0,
@@ -569,7 +582,7 @@ mod tests {
     }
 
     fn not_now() -> impl FnMut() -> Result<u32> {
-        || bail!("no admission expected")
+        || anyhow::bail!("no admission expected")
     }
 
     fn waiter(pid: u32, scope: &'static str, cwd: &'static str) -> Waiter<'static> {

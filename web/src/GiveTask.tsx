@@ -1,11 +1,11 @@
 // The prompt for a new task (#1496), in Start new's dialog and in an empty Inbox (#1535), and the
 // tasks sent from it. A press is one of the Inbox's presses (`answers.ts`): its id, the retry and
 // the kept text are theirs.
-import {useEffect, useRef, useState, type CSSProperties, type FocusEvent} from 'react';
+import {useEffect, useRef, useState, type CSSProperties, type FocusEvent, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {ChatComposer} from '@astryxdesign/core/Chat';
+import {ChatSendButton} from '@astryxdesign/core/Chat';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
@@ -13,55 +13,27 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
+import {Composer, FIELD, ROUND_SEND, SentFiles} from './Attach.tsx';
+import {composed, isUploading, plain} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
 import type {Item} from './inbox.ts';
 import {NEW_TASK, answers, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {ArrowRight} from 'lucide-react';
-import {useSendKey} from './SendKey.tsx';
+import {useKeptInSight, useSeen} from './seen.ts';
 import {agentSays, startedTree, taskSays, type Says} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
 
 const ASKS = 'What should the fleet do?';
 const EXAMPLES = ['Build an iOS app for my recipes', 'Fix the failing tests in my-repo', 'Review the open pull requests'];
 
-/** A bare field: the composer's box around it is what is seen. It grows with the text. */
-const FIELD: CSSProperties & {fieldSizing: 'content'} = {
-  fieldSizing: 'content',
-  width: '100%',
-  minHeight: '3lh',
-  maxHeight: '12lh',
-  padding: 0,
-  border: 0,
-  outline: 'none',
-  resize: 'none',
-  background: 'transparent',
-  color: 'var(--color-text-primary)',
-  font: 'inherit',
-  // Larger than the lines around it, and 16 px keeps a phone from zooming in.
-  fontSize: 16,
-  lineHeight: 1.5,
-};
+/** The prompt's field: room for a few lines before it grows. */
+const PROMPT_FIELD = {...FIELD, minHeight: '3lh'};
 
-/** In the window the text is larger, and the window is its frame. */
-const WINDOW_FIELD = {...FIELD, fontSize: 18};
+/** In the window the text is larger. */
+const WINDOW_FIELD = {...PROMPT_FIELD, fontSize: 18};
 
 /** The heading in the body's face, large and tight. */
 const HEADING: CSSProperties = {fontFamily: 'var(--font-family-body)', fontSize: 28, fontWeight: 600, letterSpacing: '-0.02em', lineHeight: 1.2};
-
-/**
- * One object: corners that match its buttons, a thin quiet line, soft depth (the composer's), and
- * a faint accent ring with the focus.
- */
-const box = (isFocused: boolean) =>
-  ({
-    '--radius-chat': 'var(--radius-page)',
-    '--radius-inner': '4px',
-    borderRadius: 'var(--radius-page)',
-    boxShadow: isFocused
-      ? '0 0 0 1px color-mix(in srgb, var(--color-accent) 40%, transparent), 0 0 0 4px color-mix(in srgb, var(--color-accent) 10%, transparent)'
-      : '0 0 0 1px var(--color-border)',
-    transition: 'box-shadow 150ms ease-out',
-  }) as CSSProperties;
 
 const CHIP: CSSProperties = {borderRadius: 'var(--radius-page)', borderColor: 'var(--color-border)', color: 'var(--color-text-secondary)', fontWeight: 400};
 
@@ -110,14 +82,16 @@ function AgentRow({agent, depth}: {agent: Started; depth: number}) {
 function Sent({state, says, text, said, more, agents = []}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]}) {
   return (
     <VStack gap={1} data-given={state}>
+      <SentFiles text={text} />
       <HStack gap={2} vAlign="center">
         {dot(says)}
         <StackItem size="fill" style={{minWidth: 0}}>
           <Text display="block" maxLines={1} hasTruncateTooltip={false}>
-            {text}
+            {plain(text)}
           </Text>
         </StackItem>
-        <Text type="supporting" color="secondary">
+        {/* One line: the task's text is what gives way, with its ellipsis. */}
+        <Text type="supporting" color="secondary" textWrap="nowrap">
           {said}
         </Text>
       </HStack>
@@ -182,6 +156,7 @@ export function GiveTask({
   isPrompt,
   isDialog,
   onSent,
+  titleRow,
 }: {
   given: NonNullable<Board['given']>;
   skew: number;
@@ -189,17 +164,21 @@ export function GiveTask({
   isDialog?: boolean;
   /** The hub took a press made here. */
   onSent?: () => void;
+  /** The window's title row, drawn with what belongs in it: a phone's Send. */
+  titleRow?: (send: ReactNode) => ReactNode;
 }) {
-  const draft = useKept().cards[NEW_TASK]?.draft ?? '';
+  const {draft = '', files} = useKept().cards[NEW_TASK] ?? {};
   const mine = useAnswers()[NEW_TASK];
   const {isFocused, onFocus, onBlur} = useHeldFocus();
-  const text = draft.trim();
+  const text = composed(draft, files);
   const isSending = mine?.phase === 'saving';
   const isUp = given.coordinator !== null;
-  const canSend = text !== '' && isUp && !isSending;
+  const canSend = text !== '' && isUp && !isSending && !isUploading(files);
   const {isMobile} = useAppShellMobile();
-  const sendKey = useSendKey();
   const field = useRef<HTMLTextAreaElement>(null);
+  const scrolls = useRef<HTMLDivElement>(null);
+  const seen = useSeen();
+  useKeptInSight(scrolls, isDialog && isMobile ? seen : null);
   const hasField = isPrompt || isFocused;
   const pressed = useRef<string>(undefined);
   const isTaken = (mine?.phase === 'sent' && mine.press === pressed.current) || given.sent.some(g => g.press === pressed.current);
@@ -234,18 +213,25 @@ export function GiveTask({
     });
   };
 
-  const input = (
-    <textarea
-      ref={field}
-      aria-label={ASKS}
-      placeholder="Say it in your own words. Name a repository or a machine if it matters."
-      rows={3}
-      autoFocus={isDialog}
-      data-autofocus={isDialog || undefined}
-      value={draft}
-      readOnly={isSending}
-      onChange={event => write(event.target.value)}
-      style={isDialog ? WINDOW_FIELD : FIELD}
+  const composer = (
+    <Composer
+      field={NEW_TASK}
+      onSend={send}
+      isSendOff={!canSend}
+      hasNoSend={isDialog && isMobile}
+      density="spacious"
+      text={{
+        ref: field,
+        'aria-label': ASKS,
+        placeholder: 'Say it in your own words. Name a repository or a machine if it matters.',
+        rows: 3,
+        autoFocus: isDialog,
+        'data-autofocus': isDialog || undefined,
+        readOnly: isSending,
+        onChange: event => write(event.target.value),
+        // A phone's keyboard leaves little room: the field scrolls sooner there.
+        style: isDialog ? {...WINDOW_FIELD, ...(isMobile && {maxHeight: '6lh'})} : PROMPT_FIELD,
+      }}
     />
   );
   const helper = (
@@ -253,7 +239,6 @@ export function GiveTask({
       The coordinator splits it up and starts the agents.
     </Text>
   );
-  const sendButton = <Button label="Send" variant={canSend ? 'primary' : 'secondary'} isDisabled={!canSend} endContent={sendKey} onClick={send} />;
   const examples = !draft && (
     <div ref={appear}>
       {isMobile ? (
@@ -284,18 +269,14 @@ export function GiveTask({
 
   if (isDialog) {
     return (
-      <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)}>
-        <VStack gap={3} style={{padding: '8px 20px 16px'}}>
-          {input}
+      <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)} style={isMobile ? {minHeight: 0} : undefined}>
+        {titleRow?.(isMobile ? <ChatSendButton isDisabled={!canSend} onSend={send} style={{...ROUND_SEND, minWidth: 44, minHeight: 44}} /> : null)}
+        <VStack ref={scrolls} gap={3} style={{padding: '8px 20px 16px', ...(isMobile && {minHeight: 0, overflowY: 'auto'})}}>
+          {composer}
           {examples}
           {notes}
         </VStack>
-        <HStack gap={3} hAlign="between" vAlign="center" style={{padding: '12px 12px 12px 20px', borderTop: '1px solid var(--color-border)'}}>
-          <StackItem size="fill" style={{minWidth: 0}}>
-            {helper}
-          </StackItem>
-          <div style={{flexShrink: 0}}>{sendButton}</div>
-        </HStack>
+        <div style={{padding: '12px 20px', borderTop: '1px solid var(--color-border)', flexShrink: 0}}>{helper}</div>
       </VStack>
     );
   }
@@ -306,7 +287,8 @@ export function GiveTask({
           <Heading level={2} justify="center" style={HEADING}>
             {ASKS}
           </Heading>
-          <ChatComposer onSubmit={send} density="spacious" style={box(isFocused)} input={input} footerActions={helper} sendButton={sendButton} />
+          {composer}
+          {helper}
           {examples}
         </VStack>
       )}

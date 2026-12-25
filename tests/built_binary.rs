@@ -1,5 +1,8 @@
 //! The built `agent-fleet` binary, run as the hub's follow check runs it.
 
+mod common;
+
+use common::{HubSocket, write_script};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -41,69 +44,6 @@ fn log(path: &Path, rows: &[(&str, &str, &str)]) {
         )
         .unwrap();
     }
-}
-
-/// The listening socket of a hub a test starts, bound here and handed over as a restarting hub
-/// hands its own to its successor (#789). A port chosen and released before the hub binds it can
-/// be taken meanwhile, by a test running beside this one (scripts/ci-test.sh).
-struct HubSocket {
-    addr: String,
-    socket: std::net::TcpListener,
-}
-
-impl HubSocket {
-    fn new() -> Self {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = socket.local_addr().unwrap().to_string();
-        Self { addr, socket }
-    }
-
-    /// Starts `hub` (`agent-fleet hub`, with `--listen` this address) on the socket, and lets go
-    /// of it here: a hub that dies leaves its port refusing, not queueing.
-    fn spawn(self, hub: &mut Command) -> std::process::Child {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::process::CommandExt;
-        let fd = self.socket.as_raw_fd();
-        hub.env("AGENT_FLEET_HUB_FDS", format!("{}={fd}", self.addr));
-        // SAFETY: fcntl alone between fork and exec, clearing close-on-exec in this child only.
-        unsafe {
-            hub.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = hub.spawn().unwrap();
-        drop(self.socket);
-        // Connecting succeeds before the hub is up: wait for an answer.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !answers(&self.addr) {
-            let gone = child.try_wait().unwrap();
-            assert!(
-                gone.is_none() && std::time::Instant::now() < until,
-                "the hub did not start: {gone:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        child
-    }
-}
-
-/// Whether something answers an HTTP request at `addr`.
-fn answers(addr: &str) -> bool {
-    use std::io::{Read as _, Write as _};
-    let Ok(mut c) = std::net::TcpStream::connect(addr) else {
-        return false;
-    };
-    let second = Some(std::time::Duration::from_secs(1));
-    c.set_read_timeout(second).unwrap();
-    write!(
-        c,
-        "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )
-    .is_ok()
-        && c.read(&mut [0; 1]).is_ok_and(|n| n == 1)
 }
 
 #[test]
@@ -302,7 +242,7 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
 
-/// #1419: `init` ends at the web board, and names the token file without creating a data dir.
+/// #1419: `init` ends at the web board; #1692: with how to reach one on a server.
 #[test]
 fn init_brings_the_person_to_the_web_board() {
     let home = tempfile::tempdir().unwrap();
@@ -321,12 +261,90 @@ fn init_brings_the_person_to_the_web_board() {
     for want in ["agent-fleet ui", "agent-fleet ui --url", "Inbox", "Panes"] {
         assert!(text.contains(want), "{want}: {text}");
     }
-    let token = data.join("token");
+    for want in ["The hub on your own server", "Remote SSH", "`ssh -N`"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(!data.exists(), "init made a data dir");
+}
+
+/// #1692: over ssh `ui` runs `$BROWSER` (an editor's helper), and without one, or when it fails,
+/// prints the tunnel. A pipe never gets the token.
+#[test]
+fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let opened = dir.join("opened");
+    let opener = dir.join("opener");
+    write_script(
+        &opener,
+        &format!("#!/bin/sh\nprintf %s \"$1\" > '{}'\n", opened.display()),
+    );
+    let token = dir.join("token");
+    std::fs::write(&token, "s3cret\n").unwrap();
+    let ui = |browser: Option<&std::path::Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.arg("ui")
+            .env("HOME", dir)
+            .env("AGENT_FLEET_HOME", dir.join("data"))
+            .env("AGENT_FLEET_TOKEN_FILE", &token)
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:7799")
+            .env("SSH_CONNECTION", "198.51.100.4 5000 203.0.113.7 2222")
+            .env("USER", "me")
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("TMUX")
+            .env_remove("BROWSER");
+        if let Some(b) = browser {
+            cmd.env("BROWSER", b);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let text = ui(Some(&opener));
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        "http://127.0.0.1:7799/#token=s3cret"
+    );
     assert!(
-        text.contains(&format!("\"cat '{}'\"", token.display())),
+        !text.contains("s3cret") && !text.contains("ssh -N"),
         "{text}"
     );
-    assert!(!data.exists(), "init made a data dir");
+
+    for browser in [None, Some(std::path::Path::new("false"))] {
+        let text = ui(browser);
+        assert!(text.contains("-p 2222 me@203.0.113.7"), "{text}");
+        assert!(!text.contains("s3cret"), "{text}");
+    }
+}
+
+/// #1692: a server with no screen and no `SSH_CONNECTION` (herdr run as a service).
+#[cfg(target_os = "linux")]
+#[test]
+fn ui_on_a_server_with_no_screen_prints_the_tunnel() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    cmd.arg("ui")
+        .env("HOME", home.path())
+        .env("AGENT_FLEET_HOME", home.path().join("data"))
+        .env("AGENT_FLEET_HUB", "http://127.0.0.1:7799")
+        .env("USER", "me");
+    for name in [
+        "AGENT_FLEET_INSTANCE",
+        "AGENT_FLEET_TOKEN_FILE",
+        "SSH_CONNECTION",
+        "TMUX",
+        "BROWSER",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WSL_DISTRO_NAME",
+    ] {
+        cmd.env_remove(name);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("me@<the address you ssh to>"), "{text}");
 }
 
 #[test]
@@ -1371,24 +1389,6 @@ fn a_tell_is_read_only_once_the_transcript_shows_it_whatever_command_looks() {
     }
 }
 
-/// Writes an executable script from a child process: a write descriptor held here would be
-/// inherited by a child another test thread forks, and running the script then fails with
-/// "Text file busy".
-fn write_script(path: &std::path::Path, body: &str) {
-    let ok = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"",
-            "sh",
-            body,
-        ])
-        .arg(path)
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "write {}", path.display());
-}
-
 /// #1415: `ask` refuses a long question before anything is raised, and says where the rest goes.
 #[test]
 fn ask_refuses_a_question_over_300_characters() {
@@ -1401,6 +1401,7 @@ fn ask_refuses_a_question_over_300_characters() {
         let out = cmd
             .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
             .args(["ask", "task:p/1", question, "--image", "no-such-file"])
+            .args(["--rule", "money", "--why", "It costs money."])
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path().join("data"))
             .env("XDG_CONFIG_HOME", home.path().join("config"))
@@ -1434,6 +1435,7 @@ fn ask_refuses_a_wall_of_text_in_context() {
         let out = cmd
             .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
             .args(["ask", "task:p/1", "Ship it?", "--context", context])
+            .args(["--rule", "money", "--why", "It costs money."])
             .args(["--image", "no-such-file"])
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path().join("data"))
@@ -1452,6 +1454,42 @@ fn ask_refuses_a_wall_of_text_in_context() {
     // A list passes on, to the picture that is not there.
     let err = ask("- https://example.com/1 one\n- https://example.com/2 two");
     assert!(err.contains("read no-such-file"), "{err}");
+}
+
+/// #1741: without `--rule` and `--why` nothing is raised or spooled, and the answer is the
+/// command to run again with both.
+#[test]
+fn ask_without_a_rule_or_a_reason_raises_nothing_and_says_how_to_ask_again() {
+    let home = tempfile::tempdir().unwrap();
+    for given in [
+        &[][..],
+        &["--rule", "money"],
+        &["--why", "w", "--rule", " "],
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
+            cmd.env_remove(k);
+        }
+        let out = cmd
+            .args(["--hub", "http://127.0.0.1:9", "--as", "agent:laptop/s/lead"])
+            .args(["ask", "task:p/1", "Ship it now?"])
+            .args(given)
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", home.path().join("fleet"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{given:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("nothing was raised"), "{err}");
+        assert!(err.contains("ask task:p/1 'Ship it now?'"), "{err}");
+        assert!(
+            err.contains("--why '<one sentence>'") || given.contains(&"w"),
+            "{err}"
+        );
+        assert!(err.contains("merge approval, "), "{err}");
+    }
 }
 
 /// #761: `ask --image` reads and checks every picture before it raises anything, so a wrong file
@@ -1475,6 +1513,10 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
             "ask",
             "task:p/1",
             "which one?",
+            "--rule",
+            "money",
+            "--why",
+            "It costs money.",
             "--image",
             file.to_str().unwrap(),
         ])
@@ -2071,6 +2113,93 @@ fn an_offline_dep_add_is_refused_for_a_task_neither_replica_nor_spool_has() {
     assert!(!fleet.join("spool.jsonl").exists());
 }
 
+/// #1538 through the real command: `hook signal` refuses a lead's `Stop` on a question with no
+/// card and writes no `turn_end`; the retry of that turn passes and writes it.
+#[test]
+fn hook_signal_refuses_a_leads_turn_on_a_question_with_no_card() {
+    use std::io::{BufRead, Write};
+    let fleet = ReviewHub::start(&[]);
+    let h = fleet.home.path();
+    // A herdr whose every pane holds `lead`, a claude.
+    let sock = h.join("herdr.sock");
+    let herdr = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for s in herdr.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let _ = s.write_all(
+                b"{\"id\":\"fleet\",\"result\":{\"agent\":{\"name\":\"lead\",\"agent\":\"claude\"}}}\n",
+            );
+        }
+    });
+    let text = include_str!("../src/signal/card/fixtures/missed-limit.jsonl");
+    let transcript = h.join("session.jsonl");
+    std::fs::write(&transcript, text).unwrap();
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let mut input = serde_json::json!({
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "transcript_path": &transcript,
+        "last_assistant_message": last["message"]["content"][0]["text"],
+    });
+    let stop = |input: &serde_json::Value| {
+        let mut c = fleet
+            .cli()
+            .args(["hook", "signal"])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SESSION", "s")
+            .env("HERDR_SOCKET_PATH", &sock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let turn_ends = || -> i64 {
+        rusqlite::Connection::open(h.join("hub.db"))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM events WHERE type = 'agent.signal' AND json LIKE '%turn_end%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // A check that runs out of time on a loaded machine lets the turn end: run it again.
+    let mut tries = 0;
+    loop {
+        let before = turn_ends();
+        let out = stop(&input);
+        if !out.is_empty() {
+            let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(out["decision"], "block", "{out}");
+            assert_eq!(turn_ends(), before, "a refused end is no turn_end");
+            break;
+        }
+        tries += 1;
+        assert!(tries < 10, "never refused");
+    }
+
+    input["stop_hook_active"] = true.into();
+    let before = turn_ends();
+    let mut tries = 0;
+    while turn_ends() == before {
+        assert_eq!(stop(&input), "", "once a turn");
+        tries += 1;
+        assert!(tries < 10, "no turn_end");
+    }
+}
+
 /// #1559: a host whose data dir is disposable does not take a multiplexer it was not given.
 /// Every start here is refused or ended at once, and its paths are all inside the temp dir.
 #[test]
@@ -2120,4 +2249,15 @@ fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
     let _ = child.kill();
     let _ = child.wait();
     assert!(said);
+}
+
+/// The test's own pipes are no person's terminal: no code is asked for, so none is printed.
+#[test]
+fn pair_prints_no_code_without_a_persons_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["pair"]);
+    assert!(!out.status.success());
+    assert_eq!(out.stdout, b"");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("in a terminal of your own"), "{said}");
 }

@@ -18,8 +18,12 @@ mod limited;
 
 #[cfg(target_os = "linux")]
 pub(crate) use hidden::{hides, own_hidden_host};
-pub(crate) use hook::{checkout_guard, herdr_hook, hook, pane_refusal, session_socket};
-pub(crate) use limited::{limited, limited_cap, limited_filed, limited_in_group, limited_sync};
+pub(crate) use hook::{
+    GROK_UNKNOWN_CALL, checkout_guard, from_grok, herdr_hook, hook, pane_refusal, session_socket,
+};
+pub(crate) use limited::{
+    TimedOut, limited, limited_cap, limited_filed, limited_in_group, limited_sync,
+};
 
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -154,15 +158,7 @@ fn data_dir_of(env: &dyn Fn(&str) -> Option<String>, instance: &str) -> Option<(
         let home = PathBuf::from(home);
         return home.is_absolute().then_some((home.clone(), home));
     }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(x) = env("XDG_DATA_HOME").filter(|x| Path::new(x).is_absolute()) {
-        return both(Path::new(&x).join("agent-fleet"));
-    }
-    let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
-    #[cfg(target_os = "macos")]
-    return both(Path::new(&home).join("Library/Application Support/agent-fleet"));
-    #[cfg(not(target_os = "macos"))]
-    both(Path::new(&home).join(".local/share/agent-fleet"))
+    both(crate::platform::data_dir(env)?)
 }
 
 /// Whether an `agent-fleet` process proves a test daemon — a `hub` or `host` nobody could
@@ -249,14 +245,16 @@ pub fn test_daemon(
 /// Every process on this machine: pid → parent and name.
 pub type Table = HashMap<u32, Proc>;
 
-/// Programs that are agents wherever they run.
-/// The agent programs: anything running one of these outside a herdr pane is unmanaged.
-pub(crate) const AGENTS: &[&str] = &["claude", "devin", "codex", "agy", "omp"];
+/// The agent programs, wherever they run: anything running one of these outside a herdr pane is
+/// unmanaged.
+pub(crate) use crate::program::{CURSOR, GROK, PROCESSES as AGENTS};
 /// Terminal multiplexers whose panes hold agents.
 const MUX: &[&str] = &["herdr"];
 
-/// `ps -A -o pid= -o ppid= -o comm=`, on Linux and macOS alike.
-pub fn table() -> Result<Table> {
+/// `ps -A -o pid= -o ppid= -o comm=`, on Linux and macOS alike: who runs under whom, by
+/// name. Two processes at most, so a key typed into a pane can wait for it (#1748); `table`
+/// also asks for each process's service and the fleet's own argv.
+pub fn names() -> Result<Table> {
     let out = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
         .output()
@@ -265,33 +263,26 @@ pub fn table() -> Result<Table> {
         bail!("ps failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let mut t = parse_ps(&String::from_utf8_lossy(&out.stdout));
-    #[cfg(target_os = "linux")]
-    {
-        // The unit this command itself runs in never exempts a pid from refusal's
-        // mirror image: the host's own service must not shield a leftover.
-        let own = std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|s| crate::scan::service_unit(&s));
-        for (&pid, p) in t.iter_mut() {
-            p.service = crate::scan::unless_own(
-                std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-                    .ok()
-                    .and_then(|s| crate::scan::service_unit(&s)),
-                own.as_deref(),
-            );
+    let candidates: Vec<u32> = t
+        .iter()
+        .filter(|(_, p)| may_be_renamed(&p.name))
+        .map(|(&pid, _)| pid)
+        .collect();
+    for (pid, argv) in crate::scan::argvs_of(&candidates) {
+        if let Some(p) = t.get_mut(&pid) {
+            name_program(pid, &mut p.name, || argv);
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let units = std::process::Command::new("launchctl")
-            .arg("list")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| crate::scan::launchd_units(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-        for (&pid, p) in t.iter_mut() {
-            p.service = units.get(&pid).cloned();
+    Ok(t)
+}
+
+/// `names`, with what a refusal to kill reads besides.
+pub fn table() -> Result<Table> {
+    let mut t = names()?;
+    let pids: Vec<u32> = t.keys().copied().collect();
+    for (pid, unit) in crate::platform::services(&pids) {
+        if let Some(p) = t.get_mut(&pid) {
+            p.service = Some(unit);
         }
     }
     for (&pid, p) in t.iter_mut() {
@@ -300,6 +291,69 @@ pub fn table() -> Result<Table> {
         }
     }
     Ok(t)
+}
+
+/// The names that do not say which program runs: only such a process has its argv read.
+fn may_be_renamed(name: &str) -> bool {
+    matches!(name, "MainThread" | "node" | "agent") || name.starts_with(GROK_BINARY)
+}
+
+/// What Grok Build's file is called, whatever link started it (`agent-host-<version>-<os>`).
+/// `comm` cuts it to 15 characters on Linux.
+const GROK_BINARY: &str = "agent-host";
+
+/// Names a process by the agent program it runs, where its own name does not.
+pub(crate) fn name_program<S: AsRef<str>>(
+    pid: u32,
+    name: &mut String,
+    argv: impl FnOnce() -> Vec<S>,
+) {
+    if !may_be_renamed(name) {
+        return;
+    }
+    if name.starts_with(GROK_BINARY) {
+        *name = GROK.to_string();
+        return;
+    }
+    let argv = argv();
+    // `agent` is Cursor's and Grok's alike: the file behind it tells them apart.
+    if name == "agent" {
+        let file = crate::scan::exe_of(pid)
+            .map(|(exe, _)| std::path::PathBuf::from(exe))
+            .or_else(|| {
+                let argv0 = std::path::Path::new(argv.first()?.as_ref());
+                argv0.is_absolute().then(|| argv0.canonicalize().ok())?
+            });
+        if file.is_some_and(|f| {
+            f.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(GROK_BINARY))
+        }) {
+            *name = GROK.to_string();
+            return;
+        }
+    }
+    name_cursor(name, || argv);
+}
+
+/// Names a process `cursor-agent` when it is Cursor's CLI. Its launcher is a shell script that
+/// `exec -a`s the bundled node on `<install>/index.js`, so the process is called `MainThread`
+/// on Linux (`node` on an older node), and `agent` on macOS when started by that other name.
+/// The proof is the script node runs, never the process name: a plain node or the Cursor
+/// desktop app stays what it was. Its `worker-server` child is not the agent: it may outlive
+/// one, so it must stay a process the fleet can stop.
+fn name_cursor<S: AsRef<str>>(name: &mut String, argv: impl FnOnce() -> Vec<S>) {
+    let argv = argv();
+    let mut words = argv.iter().map(AsRef::as_ref);
+    let Some(argv0) = words.next() else { return };
+    let Some(script) = words.find(|w| !w.starts_with('-')) else {
+        return;
+    };
+    if script.ends_with("/index.js")
+        && (script.contains("/cursor-agent/versions/") || argv0.rsplit('/').next() == Some(CURSOR))
+        && words.next() != Some("worker-server")
+    {
+        *name = CURSOR.to_string();
+    }
 }
 
 pub fn parse_ps(s: &str) -> Table {
@@ -353,6 +407,11 @@ fn is_mux(t: &Table, pid: u32) -> bool {
 /// A shell a multiplexer opened for a pane.
 fn is_pane(t: &Table, pid: u32) -> bool {
     parent(t, pid).is_some_and(|p| is_mux(t, p))
+}
+
+/// Whether `pid` goes by an agent program's name.
+pub fn is_agent_program(t: &Table, pid: u32) -> bool {
+    AGENTS.contains(&name(t, pid))
 }
 
 /// An agent: a known agent program, or whatever a pane's shell runs.
@@ -427,12 +486,25 @@ pub fn hidden_hint(t: &Table, pid: u32) -> Option<&'static str> {
     if p.name == "agent-fleet" {
         return (p.args.as_deref().and_then(fleet_subcommand) == Some("host")).then_some(
             "it hides its environment, and no database in your worktree or fleet scratch folder \
-             proves it your scratch host: run one with its AGENT_FLEET_HOME there",
+             (its AGENT_FLEET_HOME) proves it your scratch host",
         );
     }
     (agent_of(t, pid).is_none() && never_killable(t, pid).is_none()).then_some(
         "it hides its environment, so nothing proves it yours: start such a program with \
          `agent-fleet run --detach`, which records it",
+    )
+}
+
+/// What a refusal of a hub or host adds: who stops one, and how to start the next (#1440).
+pub fn daemon_hint(t: &Table, pid: u32) -> Option<&'static str> {
+    let p = t.get(&pid).filter(|p| p.name == "agent-fleet")?;
+    matches!(
+        p.args.as_deref().and_then(fleet_subcommand),
+        Some("hub" | "host")
+    )
+    .then_some(
+        "if it is a test one from `./dev up`, run `./dev down --release` in the checkout that \
+         started it; start the next one with `./dev up hub host`, never by hand",
     )
 }
 
@@ -2145,6 +2217,15 @@ mod tests {
         t.insert(703, fleet);
         assert_eq!(hidden_hint(&t, 703), None, "an unknown command");
         assert_eq!(hidden_hint(&t, 999), None, "gone");
+        // #1440: the refusal of a hub or host names the way out, and only theirs.
+        assert!(
+            daemon_hint(&t, 702)
+                .unwrap()
+                .contains("./dev down --release")
+        );
+        for other in [700, 703, 999] {
+            assert_eq!(daemon_hint(&t, other), None, "{other}");
+        }
     }
 
     fn proc_named(ppid: u32, name: &str) -> Proc {
@@ -2596,6 +2677,108 @@ mod tests {
                 .unwrap_err()
                 .contains("your own ancestor")
         );
+    }
+
+    /// `/proc/<pid>/cmdline` of a signed-out `cursor-agent` 2026.10.01 on Linux, whose `comm`
+    /// was `MainThread`; the home is made up.
+    #[test]
+    fn cursors_node_is_named_cursor_agent_by_the_script_it_runs() {
+        let bin = "/h/.local/bin/cursor-agent";
+        let dir = "/h/.local/share/cursor-agent/versions/2026.10.01-e373342";
+        let js = format!("{dir}/index.js");
+        let node = format!("{dir}/node");
+        let named = |comm: &str, argv: &[&str]| {
+            let mut name = comm.to_string();
+            name_program(u32::MAX, &mut name, || argv.to_vec());
+            name
+        };
+        for (comm, argv) in [
+            ("MainThread", vec![bin, &js]),
+            ("MainThread", vec![bin, "--use-system-ca", &js, "--resume"]),
+            ("node", vec![bin, &js]),
+            // Its other name, `agent`, and an install whose folders are named otherwise.
+            ("MainThread", vec!["/h/.local/bin/agent", &js]),
+            ("agent", vec!["agent", &js]),
+            ("MainThread", vec![bin, "/opt/x/dist-package/index.js"]),
+        ] {
+            assert_eq!(named(comm, &argv), CURSOR, "{comm} {argv:?}");
+        }
+        for (comm, argv) in [
+            ("MainThread", vec!["node", "server.js"]),
+            ("MainThread", vec!["/usr/bin/node", "/h/app/dist/index.js"]),
+            ("MainThread", vec!["node", "x.js", &js]),
+            ("node", vec![&node, &js, "worker-server"]),
+            ("cursor", vec!["/usr/share/cursor/cursor", &js]),
+            ("vim", vec!["vim", &js]),
+            ("MainThread", vec![]),
+        ] {
+            assert_eq!(named(comm, &argv), comm, "{argv:?}");
+        }
+    }
+
+    /// Grok Build 2.0.25's `comm` is the link it was started by; its `agent` link and its file
+    /// started by path are renamed here.
+    #[test]
+    fn groks_processes_are_named_grok_whatever_link_started_them() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("agent-host-2.0.25-linux-x86_64");
+        std::fs::write(&file, "").unwrap();
+        let link = t.path().join("agent");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        // No such process, so only the argv can tell.
+        let pid = u32::MAX;
+        let named = |comm: &str, argv0: &str| {
+            let mut name = comm.to_string();
+            name_program(pid, &mut name, || vec![argv0]);
+            name
+        };
+        assert_eq!(named("agent", link.to_str().unwrap()), GROK);
+        assert_eq!(named("agent-host", "agent-host"), GROK);
+        assert_eq!(named("agent-host-2.0.", file.to_str().unwrap()), GROK);
+        assert_eq!(named("agent", "agent"), "agent");
+        assert_eq!(named("agent", "/usr/bin/ssh-agent"), "agent");
+        assert!(AGENTS.contains(&GROK));
+        assert!(agent_start("grok 'fix it'", true).is_some());
+        for admin in [
+            "grok --version",
+            "grok whoami",
+            "grok usage --json",
+            "grok inspect",
+        ] {
+            assert_eq!(agent_start(admin, false), None, "{admin}");
+        }
+        assert_eq!(agent_start("grok -p audit", true), None);
+        assert!(agent_start("grok --single audit", false).is_some());
+    }
+
+    #[test]
+    fn a_cursor_agent_is_never_killable_and_the_hook_knows_it() {
+        let mut t = fleet();
+        t.insert(
+            600,
+            Proc {
+                ppid: 1,
+                name: CURSOR.into(),
+                args: None,
+                service: None,
+            },
+        );
+        assert!(never_killable(&t, 600).is_some());
+        assert!(agent_start("cursor-agent", true).is_some());
+        assert!(agent_start("cursor-agent 'fix it'", false).is_some());
+        for admin in [
+            "cursor-agent --version",
+            "cursor-agent status",
+            "cursor-agent whoami",
+            "cursor-agent about",
+            "cursor-agent --list-models",
+        ] {
+            assert_eq!(agent_start(admin, false), None, "{admin}");
+        }
+        assert_eq!(agent_start("cursor-agent -p audit", true), None);
+        assert!(agent_start("cursor-agent -p audit", false).is_some());
+        // Those words start a session of another program.
+        assert!(agent_start("claude status", false).is_some());
     }
 
     #[test]

@@ -8,13 +8,20 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::event::Level;
-use crate::spawn::slug_of;
+use crate::program::account::own_account;
+use crate::program::start::{browser_arg_conflict, chosen_log, claude_setup};
+
+mod machine;
+mod project;
+
+pub(crate) use machine::*;
+pub(crate) use project::*;
 
 /// `brief` is required; `session` defaults to the caller's herdr session, `base` to `origin/main`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetConfig {
-    /// The herdr session agents run in; absent, the session the CLI runs in (`HERDR_SESSION`).
+    /// The herdr session agents run in; absent, the session the CLI runs in (`with_session`).
     #[serde(default = "default_session")]
     pub session: String,
     /// The branch point for a new worktree.
@@ -67,65 +74,74 @@ pub struct FleetConfig {
     pub rules: Vec<Rule>,
     /// `[orphan_pr]`: which repos `doctor` looks at for PRs no live agent owns.
     #[serde(default)]
-    pub orphan_pr: crate::orphanpr::Config,
+    pub orphan_pr: OrphanPrConfig,
     /// `[chores]`: the host's nudges, spawn queue and sweep command for this project.
     #[serde(default)]
-    pub chores: crate::chores::Config,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub chores: ChoresConfig,
     /// `[idle]`: when the host rings a lead about an idle agent, and whether it retires a
     /// finished one.
     #[serde(default)]
-    pub idle: crate::idle::Config,
+    pub idle: IdleConfig,
     /// `[slow]`: when an open task outlives its expected duration.
     #[serde(default)]
-    pub slow: crate::slow::Config,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub slow: SlowConfig,
     /// `[tells]`: host-wide doorbell delivery. Only the machine's fleet.toml sets it.
     #[serde(default)]
-    pub tells: crate::setup::TellsConfig,
-    /// `[hub]`: the hub's own switches (`setup::hub_config`). Only the machine's fleet.toml sets
+    pub tells: TellsConfig,
+    /// `[hub]`: the hub's own switches (`fleet_config::hub_config`). Only the machine's fleet.toml sets
     /// it; accepted and ignored in a checkout's.
     #[serde(default)]
     #[allow(dead_code)]
-    pub hub: crate::setup::HubConfig,
+    pub hub: HubConfig,
+    /// `[phones]`: the port the hub opens for paired phones (`fleet_config::phones_config`).
+    /// Read only from the machine's own fleet.toml. Untyped here: a later key inside it must not
+    /// make this binary refuse the whole file.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub phones: Option<toml::Value>,
     /// `[sweep]`: stale cargo target caches under disk pressure (the machine's fleet.toml only)
     /// and `clean`, a checkout's own cleanup argv, honored only from its committed file (#430).
     #[serde(default)]
     #[allow(dead_code)]
-    pub sweep: crate::setup::SweepConfig,
+    pub sweep: SweepConfig,
     /// `[coordinator]`: the root coordinator's upkeep. Only the machine's fleet.toml sets it;
     /// a checkout's is parsed off but never read.
     #[serde(default)]
     #[allow(dead_code)]
-    pub coordinator: crate::setup::CoordinatorConfig,
+    pub coordinator: CoordinatorConfig,
     /// `[coordinator_tick]`: the machine's scheduler-run coordinator probe. Ignored in a
     /// checkout's own fleet.toml, but accepted so the machine file remains a valid fleet config.
     #[serde(default)]
     #[allow(dead_code)]
-    pub coordinator_tick: crate::setup::TickConfig,
+    pub coordinator_tick: TickConfig,
     /// `[doctor]`: the machine's `heavy` limits (`setup::heavy_limits`). Ignored in a checkout's
     /// own fleet.toml, but accepted so the machine file remains a valid fleet config.
     #[serde(default)]
     #[allow(dead_code)]
-    pub doctor: crate::setup::DoctorConfig,
-    /// `[heavy]`: the machine's heavy-job queue ceiling (`setup::heavy_config`). Read only from
+    pub doctor: DoctorConfig,
+    /// `[heavy]`: the machine's heavy-job queue ceiling (`fleet_config::heavy_config`). Read only from
     /// the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
     /// the machine file stays a valid `FleetConfig`.
     #[serde(default)]
     #[allow(dead_code)]
-    pub heavy: Option<crate::heavy::Config>,
+    // lint-allow(wire): an old key; only the path of its type changed.
+    pub heavy: Option<HeavyConfig>,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
-    /// `setup::registered`, which needs no valid rules.
+    /// `fleet_config::registered`, which needs no valid rules.
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
-    /// `[watch_prs]` (`setup::watch_prs`). Read only from the machine's own fleet.toml; accepted
+    /// `[watch_prs]` (`fleet_config::watch_prs`). Read only from the machine's own fleet.toml; accepted
     /// and ignored in a checkout's, as `repos` is.
     #[serde(default)]
     #[allow(dead_code)]
     pub watch_prs: WatchPrs,
     /// `[leads."owner/repo"]`: the repository's standing lead (#1265). Read only from the
     /// machine's own fleet.toml: by its host (`standing::serve`), which declares it to the hub and
-    /// starts it when it is missing, and by `doctor` (`setup::leads`). Ignored in a checkout's.
+    /// starts it when it is missing, and by `doctor` (`fleet_config::leads`). Ignored in a checkout's.
     #[serde(default)]
     pub leads: BTreeMap<String, LeadDecl>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
@@ -133,18 +149,18 @@ pub struct FleetConfig {
     /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
     #[serde(default)]
     #[allow(dead_code)]
-    pub merge: crate::merge::Config,
-    /// `mux`: the multiplexer this machine's host runs agents in (`setup::mux_kind`). Read only
+    pub merge: MergeConfig,
+    /// `mux`: the multiplexer this machine's host runs agents in (`fleet_config::mux_kind`). Read only
     /// from the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
     /// the machine file stays a valid `FleetConfig`.
     #[serde(default)]
     #[allow(dead_code)]
-    pub mux: crate::setup::MuxKind,
-    /// `[t3code]`: where T3 Code is, for `mux = "t3code"` (`setup::t3code_config`). Read only
+    pub mux: MuxKind,
+    /// `[t3code]`: where T3 Code is, for `mux = "t3code"` (`fleet_config::t3code_config`). Read only
     /// from the machine's own fleet.toml, as `mux` is.
     #[serde(default)]
     #[allow(dead_code)]
-    pub t3code: Option<crate::setup::T3Config>,
+    pub t3code: Option<T3Config>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
@@ -198,9 +214,112 @@ impl<'de> Deserialize<'de> for WatchPrs {
     }
 }
 
+/// fleet.toml's `[merge]`, read from the PR's base branch so a PR cannot change its own gate.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeConfig {
+    /// A script in the repository, run in this machine's checkout with the head sha as $1.
+    /// Absent: the repository's required CI checks decide.
+    #[serde(default)]
+    pub gate: Option<String>,
+    /// The fleet host that runs the merge (and so the gate). Absent: the host the CLI runs on.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Refuse a PR whose head does not contain the base's tip (#595). Set it only once every
+    /// host runs a binary that knows the key: an older one refuses the whole table.
+    #[serde(default)]
+    pub up_to_date: bool,
+    /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
+    /// in place of the machine-wide keys. A repository's file refuses it.
+    #[serde(default)]
+    pub repos: BTreeMap<String, MergeConfig>,
+}
+
+/// `[idle]` in fleet.toml.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct IdleConfig {
+    /// Minutes an agent may sit not working before its lead is rung `IDLE`/`HELD`; rung again
+    /// (`HELD` with unchanged text is never rung again, #456).
+    pub stale_min: u64,
+    /// The `task.ended` retire (#903): the fleet retires a finished agent once its pane sat
+    /// untouched `QUIET_BEFORE_RETIRE` (#1390). On by default; `false` turns it off. A repo
+    /// whose fleet.toml does not load counts as `false`.
+    pub auto_retire: bool,
+    /// Agents never rung or retired: a name, or the basename of the worktree they work in.
+    pub exempt: Vec<String>,
+    /// `[idle.repos]`: `auto_retire` per repository, over both the line above and the
+    /// repository's own fleet.toml. The host reads it from the machine's file only.
+    pub repos: IdleRepos,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            stale_min: 20,
+            auto_retire: true,
+            exempt: Vec::new(),
+            repos: Default::default(),
+        }
+    }
+}
+
+/// `[orphan_pr]` in fleet.toml.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanPrConfig {
+    /// `owner/repo` list to look at; absent = the repos connected on this machine
+    /// (`agent-fleet repo add`), filled in by `config_in`; empty = the check is off.
+    #[serde(default)]
+    pub repos: Option<Vec<String>>,
+    /// Quiet this many days before a PR is an orphan.
+    #[serde(default = "default_days")]
+    pub days: u32,
+    /// A PR touching one of these waits for a person. `dir/` is a prefix, anything else a file
+    /// name (at any depth) or exact path.
+    #[serde(default = "default_guarded")]
+    pub guarded: Vec<String>,
+    /// The host's watch loop runs the `doctor --apply` step itself (close superseded PRs, tell
+    /// the root coordinator of the rest). Off unless set.
+    #[serde(default)]
+    pub apply: bool,
+    /// The machine's `[watch_prs]`, filled in by `config_in`: no key of `[orphan_pr]`.
+    #[serde(skip)]
+    pub watch: WatchPrs,
+}
+
+fn default_days() -> u32 {
+    3
+}
+
+fn default_guarded() -> Vec<String> {
+    ["AGENTS.md", "CLAUDE.md", "README.md", "docs/", "schema/"]
+        .map(String::from)
+        .into()
+}
+
+impl OrphanPrConfig {
+    /// The repos to look at; none when unset and not yet filled in.
+    pub fn repos(&self) -> &[String] {
+        self.repos.as_deref().unwrap_or_default()
+    }
+}
+
+impl Default for OrphanPrConfig {
+    fn default() -> Self {
+        Self {
+            repos: None,
+            days: default_days(),
+            guarded: default_guarded(),
+            apply: false,
+            watch: WatchPrs::default(),
+        }
+    }
+}
+
 /// `[idle.repos]`: `owner/repo` or `owner/*` → `{ auto_retire = … }`, the machine's word on the
 /// `task.ended` retire of one repository (#1422). Read only from the machine's own fleet.toml
-/// (`setup::idle_repos`). Slugs compare without case.
+/// (`idle_repos`). Slugs compare without case.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdleRepos(BTreeMap<String, bool>);
 
@@ -363,6 +482,9 @@ pub const DEFAULT_MAX_LOAD_PER_CORE: f64 = 2.0;
 pub const DEFAULT_MIN_DISK_FREE_GB: f64 = 5.0;
 pub const DEFAULT_MIN_MEMORY_FREE_GB: f64 = 2.0;
 
+/// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
+pub const SPAWN_DISK: u64 = 5_000_000_000;
+
 fn default_max_load_per_core() -> f64 {
     DEFAULT_MAX_LOAD_PER_CORE
 }
@@ -395,6 +517,11 @@ pub struct Profile {
     /// in a value expands to the host user's home directory.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Variables whose value the pane's shell reads from a file, after `env`: variable name to an
+    /// absolute or `~/` path on the host. For a key: only the path is ever in this file or typed
+    /// (#1694). The host checks each file before it makes anything (`spawn::check_env_files`).
+    #[serde(default)]
+    pub env_file: BTreeMap<String, String>,
     /// The default agent name is prefix + issue number.
     #[serde(default)]
     pub prefix: String,
@@ -593,6 +720,113 @@ pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+/// The effective value `var` has in the pane: the profile's own `env` first, else the inherited
+/// environment unless the profile unsets it. Empty values name no directory or account override.
+pub(crate) fn profile_env_value(
+    profile_env: &BTreeMap<String, String>,
+    unset_env: &[String],
+    home: &Path,
+    var: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    if let Some(value) = profile_env.get(var) {
+        return (!value.is_empty()).then(|| expand_tilde(value, home).into());
+    }
+    env(var).filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
+}
+
+/// The profile the request names, read from the host's checkout's fleet.toml, or the machine's
+/// when it has none: the host decides `kind`, `args`, `unset_env`, `env` and `ready` itself — a request
+/// never carries them. Errors name the file that was used.
+pub(crate) fn host_profile(
+    checkout: &Path,
+    machine: Option<&Path>,
+    r: &crate::event::SpawnRequested,
+) -> Result<(FleetConfig, Profile)> {
+    let (cfg, dir) = load_in(checkout, machine)?;
+    let p = cfg
+        .profiles
+        .get(&r.profile)
+        .with_context(|| {
+            format!(
+                "profile {:?} is not in {}",
+                r.profile,
+                dir.join("fleet.toml").display()
+            )
+        })?
+        .clone();
+    Ok((cfg, p))
+}
+
+/// The value one `env_file` entry holds, under the refusals of [`check_env_files`].
+pub(crate) fn read_env_file(name: &str, path: &str, home: &Path) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let what = format!("env_file {name}: {path}");
+    let at = expand_tilde(path, home);
+    let meta = std::fs::metadata(&at).with_context(|| what.clone())?;
+    if !meta.is_file() {
+        bail!("{what} is not a file");
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        bail!("{what} is open to other users (mode {mode:o}): chmod 600 it");
+    }
+    // The error of a failed read is dropped: a decoding error can quote the bytes.
+    let Ok(text) = std::fs::read_to_string(&at) else {
+        bail!("{what} cannot be read as text");
+    };
+    let value = text.trim_end_matches('\n');
+    if value.is_empty() {
+        bail!("{what} is empty");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("{what} holds more than one line or a control character");
+    }
+    Ok(value.to_string())
+}
+
+/// `raw` as a reversible-ish quota-account label: printable path characters stay readable,
+/// everything else percent-encodes so whitespace or separators cannot corrupt views.
+fn quota_account_label(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || "._-~/".contains(c) {
+            out.push(c);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The start of the quota key of a profile that pays with its own key (`env_file`, #1694).
+pub(crate) const KEY_ACCOUNT: &str = "key@";
+
+/// The quota key a profile uses. A profile with an `env_file` pays with that key, not with its
+/// program's account: it is keyed by the files, so profiles of two programs on one key share it.
+/// Most other profiles share their program's one account; a claude
+/// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
+/// configured value, so the key needs no knowledge of the target host's home directory.
+pub(crate) fn quota_kind(profile: &Profile) -> String {
+    if !profile.env_file.is_empty() {
+        let files: BTreeSet<&String> = profile.env_file.values().collect();
+        let labels: Vec<String> = files.iter().map(|f| quota_account_label(f)).collect();
+        return format!("{KEY_ACCOUNT}{}", labels.join("+"));
+    }
+    if let Some(dir) = own_account(&profile.kind, &profile.env) {
+        return format!("{}@{}", profile.kind, quota_account_label(dir));
+    }
+    profile.kind.clone()
+}
+
+/// No checkout of `repo` on this host: how to connect one.
+pub fn no_checkout(repo: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no checkout for {repo} on this host: run `agent-fleet repo add {repo} <dir>` there"
+    )
+}
+
 /// A `ready` path is relative and made only of normal components — no `..`, no root.
 pub(crate) fn check_ready(r: &str) -> Result<()> {
     let p = Path::new(r);
@@ -750,6 +984,25 @@ impl FleetConfig {
                     );
                 }
             }
+            for (v, path) in &p.env_file {
+                let at = line_of(src, v);
+                if !is_env_name(v) {
+                    bail!("fleet.toml: profile {name:?} env_file {v:?} is not a valid name{at}");
+                }
+                if p.env.contains_key(v) || p.unset_env.iter().any(|u| u == v) {
+                    bail!(
+                        "fleet.toml: profile {name:?} names {v:?} in env_file and in env or unset_env{at}"
+                    );
+                }
+                // The pane's shell would read a relative path inside the agent's worktree.
+                if !(path.starts_with('/') || path.starts_with("~/"))
+                    || path.chars().any(char::is_control)
+                {
+                    bail!(
+                        "fleet.toml: profile {name:?} env_file {v:?} must be a path that starts with / or ~/{at}"
+                    );
+                }
+            }
             if !p.browser
                 && let Some(a) = browser_arg_conflict(&p.kind, &p.args)
             {
@@ -758,7 +1011,7 @@ impl FleetConfig {
                     line_of(src, &format!("[profiles.{name}]"))
                 );
             }
-            if !p.mcp.is_empty() && p.kind != "claude" {
+            if !p.mcp.is_empty() && !claude_setup(&p.kind) {
                 bail!(
                     "fleet.toml: profile {name:?} sets mcp, which only claude reads{}",
                     line_of(src, &format!("[profiles.{name}]"))
@@ -770,14 +1023,11 @@ impl FleetConfig {
                     line_of(src, &format!("[profiles.{name}]"))
                 );
             }
-            if p.kind == "agy"
-                && p.args
-                    .iter()
-                    .any(|a| a == "--log-file" || a.starts_with("--log-file="))
-            {
+            if let Some(flag) = chosen_log(&p.kind, &p.args) {
                 bail!(
-                    "fleet.toml: profile {name:?} may not choose agy's --log-file: the host assigns one it can watch{}",
-                    line_of(src, "--log-file")
+                    "fleet.toml: profile {name:?} may not choose {}'s {flag}: the host assigns one it can watch{}",
+                    p.kind,
+                    line_of(src, flag)
                 );
             }
             if p.host.as_deref().is_some_and(str::is_empty) {
@@ -924,18 +1174,35 @@ fn toplevel() -> Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
-fn with_session(found: (FleetConfig, PathBuf)) -> Result<(FleetConfig, PathBuf)> {
+/// `found` with a session: fleet.toml's or `HERDR_SESSION`, else, on a herdr machine, the one
+/// herdr puts us in (`agent_id::session_here`, read by `var`).
+fn with_session(
+    mut found: (FleetConfig, PathBuf),
+    machine: Option<&Path>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<(FleetConfig, PathBuf)> {
     if found.0.session.is_empty() {
-        bail!(
-            "fleet.toml names no `session` and HERDR_SESSION is not set; run inside herdr or set `session`"
-        );
+        let herdr = match machine {
+            Some(dir) => mux_kind(dir)? == MuxKind::Herdr,
+            None => true,
+        };
+        match herdr.then(|| crate::agent_id::session_here(var)).flatten() {
+            Some(session) => found.0.session = session,
+            None => bail!(
+                "fleet.toml names no `session` and HERDR_SESSION is not set; run inside herdr or set `session`"
+            ),
+        }
     }
     Ok(found)
 }
 
 /// The fleet.toml of the git checkout holding the current directory.
 pub fn find(instance: &str) -> Result<(FleetConfig, PathBuf)> {
-    with_session(load(&toplevel()?, instance)?)
+    with_session(
+        load(&toplevel()?, instance)?,
+        machine_dir(instance).as_deref(),
+        |k| std::env::var(k).ok(),
+    )
 }
 
 /// The checkout whose fleet.toml routes work on `repo`, as the host resolves it: this machine's
@@ -959,7 +1226,7 @@ pub fn checkout_for(
 pub(crate) fn config_for_repo_checkout(instance: &str, repo: &str) -> Result<Option<FleetConfig>> {
     let machine = machine_dir(instance);
     let registered = match &machine {
-        Some(m) => crate::setup::registered(m)?,
+        Some(m) => registered(m)?,
         None => BTreeMap::new(),
     };
     let checkout = match toplevel() {
@@ -977,15 +1244,21 @@ pub(crate) fn config_for_repo_checkout(instance: &str, repo: &str) -> Result<Opt
 /// profile from another repo's file (#249). With no checkout of `repo` here, the current
 /// checkout's, and a note that the host routes by its own.
 pub fn find_for(instance: &str, repo: &str) -> Result<(FleetConfig, PathBuf)> {
-    let top = toplevel()?;
+    // Outside a checkout (a coordinator in the folder above them, #1828) the registered one serves.
+    let top = toplevel();
     let machine = machine_dir(instance);
     let registered = match &machine {
-        Some(m) => crate::setup::registered(m)?,
+        Some(m) => registered(m)?,
         None => BTreeMap::new(),
     };
-    let found = match checkout_for(repo, &registered, &top, slug_of(&top).as_deref()) {
+    let checkout = match &top {
+        Ok(top) => checkout_for(repo, &registered, top, slug_of(top).as_deref()),
+        Err(_) => registered.get(repo).cloned(),
+    };
+    let found = match checkout {
         Some(c) => load_in(&c, machine.as_deref())?,
         None => {
+            let top = top?;
             let found = load_in(&top, machine.as_deref())?;
             eprintln!(
                 "agent-fleet: no checkout of {repo} on this machine: routing by {}; the host routes by its own checkout of {repo} (`agent-fleet repo add {repo} <dir>` here makes them one)",
@@ -994,7 +1267,7 @@ pub fn find_for(instance: &str, repo: &str) -> Result<(FleetConfig, PathBuf)> {
             found
         }
     };
-    with_session(found)
+    with_session(found, machine.as_deref(), |k| std::env::var(k).ok())
 }
 
 impl FleetConfig {
@@ -1026,29 +1299,68 @@ pub(crate) fn browser_on() -> bool {
     true
 }
 
-/// Profile arguments that would undo `browser_off_args`: claude's MCP and Chrome switches, a
-/// codex `-c mcp_servers.…` override.
-pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
-    let flag = |a: &str, f: &str| a == f || a.starts_with(&format!("{f}="));
-    args.iter()
-        .find(|a| match kind {
-            "claude" => [
-                "--mcp-config",
-                "--strict-mcp-config",
-                "--chrome",
-                "--no-chrome",
-            ]
-            .iter()
-            .any(|f| flag(a, f)),
-            "codex" => a.contains("mcp_servers"),
-            _ => false,
-        })
-        .map(String::as_str)
+/// `owner/repo` from a git remote URL, or `None` when it isn't a GitHub remote.
+pub(crate) fn slug_from_url(url: &str) -> Option<String> {
+    let rest = url.trim().strip_suffix(".git").unwrap_or(url.trim());
+    let rest = rest
+        .strip_prefix("git@github.com:")
+        .or_else(|| rest.strip_prefix("https://github.com/"))
+        .or_else(|| rest.strip_prefix("http://github.com/"))
+        .or_else(|| rest.strip_prefix("ssh://git@github.com/"))?;
+    let mut parts = rest.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// The `owner/repo` slug of a checkout's `origin` remote, for `--repo <dir>` without `slug=`.
+pub fn slug_of(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| slug_from_url(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_nameless_fleet_toml_takes_the_herdr_session_we_are_in() {
+        let machine = tempfile::tempdir().unwrap();
+        let found = || {
+            (toml::from_str::<FleetConfig>(
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap(), PathBuf::new())
+        };
+        let pane = |k: &str| (k == "HERDR_PANE_ID").then(|| "w:1".to_string());
+        let session = |var: &dyn Fn(&str) -> Option<String>| {
+            let mut nameless = found();
+            nameless.0.session.clear();
+            with_session(nameless, Some(machine.path()), var).map(|(f, _)| f.session)
+        };
+        assert_eq!(session(&pane).unwrap(), "default");
+        let outside = session(&|_| None).unwrap_err().to_string();
+        assert!(
+            outside.contains("run inside herdr or set `session`"),
+            "{outside}"
+        );
+        for mux in ["tmux", "orca"] {
+            std::fs::write(
+                machine.path().join("fleet.toml"),
+                format!("mux = \"{mux}\"\n"),
+            )
+            .unwrap();
+            assert!(session(&pane).is_err(), "{mux}");
+        }
+    }
 
     #[test]
     fn a_spawn_routes_by_the_target_repos_fleet_toml_not_the_callers() {
@@ -1174,7 +1486,7 @@ pub(crate) mod tests {
 
     #[test]
     fn slow_config_defaults_and_validation() {
-        assert_eq!(cfg(CFG).unwrap().slow, crate::slow::Config::default());
+        assert_eq!(cfg(CFG).unwrap().slow, SlowConfig::default());
         let ok = format!(
             "{CFG}
 [slow]
@@ -1216,10 +1528,7 @@ default_expect = 30
 
     #[test]
     fn coordinator_config_defaults_parses_and_must_be_positive() {
-        assert_eq!(
-            cfg(CFG).unwrap().coordinator,
-            crate::setup::CoordinatorConfig::default()
-        );
+        assert_eq!(cfg(CFG).unwrap().coordinator, CoordinatorConfig::default());
         let ok = format!(
             "{CFG}
 [coordinator]
@@ -1246,10 +1555,7 @@ rotate_at_tokens = 0
 
     #[test]
     fn tells_config_defaults_parses_and_must_be_positive() {
-        assert_eq!(
-            cfg(CFG).unwrap().tells,
-            crate::setup::TellsConfig::default()
-        );
+        assert_eq!(cfg(CFG).unwrap().tells, TellsConfig::default());
         let ok = format!(
             "{CFG}
 [tells]
@@ -1482,6 +1788,54 @@ digest_sec = 0
     }
 
     #[test]
+    fn an_env_file_names_an_absolute_or_home_path_for_a_variable_set_nowhere_else() {
+        let with = |lines: &str| {
+            cfg(&CFG.replacen("[profiles.devin]", &format!("[profiles.devin]\n{lines}"), 1))
+        };
+        for ok in ["~/k", "/etc/k"] {
+            with(&format!("env_file = {{ KEY = \"{ok}\" }}")).unwrap();
+        }
+        for (bad, why) in [
+            ("env_file = { \"A B\" = \"/k\" }", "valid name"),
+            ("env_file = { KEY = \"k\" }", "starts with / or ~/"),
+            ("env_file = { KEY = \"~other/k\" }", "starts with / or ~/"),
+            (
+                "env_file = { KEY = \"/k\" }\nenv = { KEY = \"v\" }",
+                "in env_file and in env",
+            ),
+            (
+                "env_file = { KEY = \"/k\" }\nunset_env = [\"KEY\"]",
+                "in env_file and in env",
+            ),
+        ] {
+            let e = format!("{:#}", with(bad).unwrap_err());
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    /// The commented API-key profiles of the example are meant to be uncommented as they are.
+    #[test]
+    fn the_examples_api_key_profiles_parse_uncommented() {
+        let example = include_str!("../docs/fleet.example.toml");
+        let (_, rest) = example.split_once("# [profiles.openrouter]\n").unwrap();
+        let (block, _) = rest.split_once("\n# The chain below").unwrap();
+        let profiles: String = block
+            .lines()
+            .map(|l| l.strip_prefix('#').unwrap_or(l).trim_start().to_string() + "\n")
+            .collect();
+        let src = example.replace(
+            "# The chain below",
+            &format!("[profiles.openrouter]\n{profiles}\n# The chain below"),
+        );
+        let c = cfg(&src).unwrap();
+        let claude = &c.profiles["openrouter"];
+        assert_eq!(claude.env["ANTHROPIC_API_KEY"], "");
+        assert!(claude.env_file.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        let codex = &c.profiles["openrouter-codex"];
+        assert!(codex.env_file.contains_key("OPENROUTER_API_KEY"));
+    }
+
+    #[test]
     fn a_profile_env_value_expands_only_a_leading_tilde() {
         assert_eq!(expand_tilde("~", Path::new("/h")), "/h");
         assert_eq!(expand_tilde("~/x y", Path::new("/h")), "/h/x y");
@@ -1597,5 +1951,66 @@ profile = "devin"
         let keep = cfg(&format!("{base}release = \"keep\"\n")).unwrap();
         assert_eq!(keep.review.release, Release::Keep);
         assert!(cfg(&format!("{base}release = \"always\"\n")).is_err());
+    }
+
+    #[test]
+    fn slug_from_remote_urls() {
+        for url in [
+            "git@github.com:acme/thing.git",
+            "https://github.com/acme/thing.git",
+            "https://github.com/acme/thing",
+            "ssh://git@github.com/acme/thing",
+        ] {
+            assert_eq!(slug_from_url(url).as_deref(), Some("acme/thing"), "{url}");
+        }
+        assert_eq!(slug_from_url("git@example.org:acme/thing"), None);
+        assert_eq!(slug_from_url("/local/path"), None);
+    }
+
+    #[test]
+    fn phones_are_off_unless_one_address_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |src: &str| {
+            std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
+            phones_config(dir.path())
+        };
+        assert_eq!(phones_config(dir.path()).unwrap(), None);
+        assert_eq!(with("mux = \"tmux\"\n").unwrap(), None);
+        let on = with("[phones]\nlisten = \"127.0.0.1:7443\"\n").unwrap();
+        assert_eq!(on.unwrap().listen.port(), 7443);
+        for bad in [
+            "0.0.0.0:7443",
+            "[::]:7443",
+            "[::ffff:0.0.0.0]:7443",
+            "224.0.0.1:7443",
+            "127.0.0.1:0",
+            "localhost:7443",
+        ] {
+            let e = with(&format!("[phones]\nlisten = \"{bad}\"\n"));
+            assert!(e.is_err(), "{bad}");
+        }
+        assert!(with("[phones]\nlisten = \"127.0.0.1:1\"\nport = 2\n").is_err());
+        let named = |a: &str| {
+            with(&format!(
+                "[phones]\nlisten = \"127.0.0.1:1\"\naddress = \"{a}\"\n"
+            ))
+        };
+        assert!(named("hub.example:7443").is_ok());
+        assert!(named("[::1]:7443").is_ok());
+        for bad in ["hub.example", "hub.example:0", "a&k=1:2", "a b:1", ""] {
+            assert!(named(bad).is_err(), "{bad}");
+        }
+        // A bad section fails its own reader, not the others of the machine file.
+        assert!(registered(dir.path()).unwrap().is_empty());
+    }
+
+    /// The machine's file is also the fleet config of a checkout with none, so `[phones]`, and
+    /// a key a later version puts in it, must not make the whole file unreadable.
+    #[test]
+    fn a_fleet_config_reads_with_a_phones_section() {
+        let src = "brief = \"b.md\"\n[profiles.a]\nkind = \"claude\"\n[[rules]]\nprofile = \"a\"\n";
+        FleetConfig::parse(src).unwrap();
+        let with = format!("{src}[phones]\nlisten = \"127.0.0.1:7443\"\nlater = true\n");
+        FleetConfig::parse(&with).unwrap();
     }
 }

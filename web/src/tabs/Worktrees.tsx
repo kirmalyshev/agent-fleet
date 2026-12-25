@@ -8,8 +8,11 @@ import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago, mb, plural, type Fleet} from '../fleet.ts';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
+import type {Kept} from '../kept.ts';
+import {useAsked} from '../useAsked.ts';
+import {KeptList} from './Kept.tsx';
 import {worktreeRows, type Group, type Row} from '../worktrees.ts';
-import {Flags, Hint, Path, TaskList} from './marks.tsx';
+import {Flags, Hint, Members, Path, TaskList} from './marks.tsx';
 import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -23,8 +26,13 @@ const COLUMNS: Column<Row>[] = [
       <TaskList tasks={row.tasks} />
     </VStack>
   )},
-  {key: 'agents', header: 'Agent', width: 130, cell: row => <Words>{row.agents.join(', ')}</Words>},
-  {key: 'unpushed', header: 'Unpushed', width: 90, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.unpushed} />},
+  {key: 'agents', header: 'Agent', width: 130, cell: row => (
+    <VStack gap={0.5}>
+      <Words>{row.agents.join(', ')}</Words>
+      <Members id={row.key} names={row.members} />
+    </VStack>
+  )},
+  {key: 'unpushed', header: 'Unpushed', width: 90, phoneWidth: 108, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.unpushed} />},
   {key: 'dirty', header: 'Dirty', width: 70, end: true, isFirstOnPhone: true, cell: row => row.worktree && <Count value={row.worktree.dirty} />},
   {key: 'runs', header: 'Runs', width: 90, end: true, cell: row => {
     if (!row.procs) return <Dim>–</Dim>;
@@ -34,7 +42,7 @@ const COLUMNS: Column<Row>[] = [
       </Tooltip>
     );
   }},
-  {key: 'commit', header: 'Last commit', width: 100, end: true, cell: row => <Plain>{ago(row.worktree?.last_commit)}</Plain>},
+  {key: 'commit', header: 'Last commit', width: 100, phoneWidth: 130, end: true, cell: row => <Plain>{ago(row.worktree?.last_commit)}</Plain>},
   {key: 'findings', header: 'Findings', width: 120, cell: row => <HStack gap={1} wrap="wrap"><Flags flags={row.flags} /></HStack>},
   {key: 'host', header: 'Host', width: 80, isWideOnly: true, cell: row => <Dim>{row.host}</Dim>},
   {key: 'path', header: 'Path', width: 240, isWideOnly: true, cell: row => <Path path={row.path} />},
@@ -81,11 +89,13 @@ function Repo({repo, shown, quiet}: Group) {
   );
 }
 
-export function WorktreesTab({title, board, filter, onFilter}: TabProps) {
+export function WorktreesTab({title, board, filter, onFilter, token}: TabProps) {
+  const kept = useAsked<Kept[]>('/kept', token, 60_000);
   const groups = worktreeRows(board as Fleet, filter);
   return (
     <Page title={title} summary="Every git worktree the hosts report: unsaved work, what runs in it, what needs a look." filter={filter} onFilter={onFilter}>
       <VStack gap={6}>
+        {kept && <KeptList kept={kept} fleet={board as Fleet} filter={filter} />}
         {groups.length ? (
           groups.map(group => <Repo key={group.repo} {...group} />)
         ) : filter.trim() ? (

@@ -18,10 +18,10 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent_id::short;
-use crate::doctor::{Finding, findings, worktree_of};
+use crate::doctor::{Finding, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::flow::ProjectFlow;
-use crate::state::{State, worktree_key};
+use crate::state::{State, worktree_key, worktree_of};
 use crate::ui::ago;
 
 /// What the screen needs from the CLI: reads with a note on where they came from, and writes.
@@ -191,7 +191,7 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
     let removed = tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path))).await;
     match removed {
         Ok(Ok(())) => {
-            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            let gh = crate::gh::bin();
             Stepped::Done(removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await)
         }
         Ok(Err(e)) => Stepped::Done(e),
@@ -899,7 +899,7 @@ fn complete(app: &mut App, buf: &mut String, instance: &str) {
     let word = buf.rsplit(' ').next().unwrap_or("").to_string();
     let mut all: Vec<String> = if buf.contains(' ') {
         let s = &app.state;
-        let profiles: Vec<String> = crate::spawn::find(instance)
+        let profiles: Vec<String> = crate::fleet_config::find(instance)
             .map(|(c, _)| c.profiles.into_keys().collect())
             .unwrap_or_default();
         (s.agents.keys().map(|a| short(a).to_string()))
@@ -1312,8 +1312,8 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
 }
 
 /// Removes the worktree at `path` of the checkout `repo`: the repo's `.agent-fleet/hook retire`,
-/// else `git worktree remove` (which refuses uncommitted or untracked files). `Err` is the line
-/// to show.
+/// else `sweep::remove_tree`, which refuses uncommitted or untracked files and takes a tree with
+/// clean, pushed submodules. `Err` is the line to show.
 pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
     // Locked, and refused over real uncommitted changes, as every other removal (#120).
     let hook = hook(repo);
@@ -1331,21 +1331,20 @@ pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let _lock = crate::treelock::lift(Path::new(path));
-    let out = match hook {
-        Some(h) => {
-            tokio::process::Command::new(h)
-                .args(["retire", path])
-                .output()
-                .await
-        }
-        None => {
-            tokio::process::Command::new("git")
-                .args(["-C", repo, "worktree", "remove", path])
-                .output()
-                .await
-        }
+    let Some(hook) = hook else {
+        let tree = Path::new(path);
+        let head = crate::sweep::git(tree, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|why| format!("refused: {why}"))?;
+        return crate::sweep::remove_tree(tree, head.trim())
+            .await
+            .map_err(|why| format!("refused: {why}"));
     };
+    let _lock = crate::treelock::lift(Path::new(path));
+    let out = tokio::process::Command::new(hook)
+        .args(["retire", path])
+        .output()
+        .await;
     match out {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
@@ -1400,8 +1399,10 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
     }
     // A pane id is herdr's per session: another session's agent is not this socket's pane.
     let session = id.strip_prefix("agent:").and_then(|r| r.split('/').nth(1));
-    if let (Some(s), Ok(here)) = (session, std::env::var("HERDR_SESSION"))
-        && s != here
+    if let (Some(s), Some(here)) = (
+        session,
+        crate::agent_id::session_here(|k| std::env::var(k).ok()),
+    ) && s != here
     {
         return format!(
             "{} runs in herdr session {s}; focus it from there",
@@ -1412,7 +1413,7 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
         return "focus works from inside the agent's herdr session".into();
     };
     let target = serde_json::json!({ "target": pane });
-    match crate::host::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
+    match crate::mux::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
         Ok(_) => format!("focused {}", short(id)),
         Err(e) => format!("focus failed: {e:#}"),
     }
@@ -1936,11 +1937,14 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             let pressure = h.pressure(&crate::state::Limits::default());
             let bad = !pressure.is_empty();
             let load_bad = h.machine.as_ref().is_some_and(|m| {
-                m.cores > 0 && m.load5 > crate::spawn::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
+                m.cores > 0
+                    && m.load5 > crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
             });
             let disk_bad = h.disk_total > 0
                 && h.disk_free
-                    < crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB);
+                    < crate::fleet_config::disk_floor_bytes(
+                        crate::fleet_config::DEFAULT_MIN_DISK_FREE_GB,
+                    );
             let (load, mem) = h.machine.as_ref().map_or_else(
                 || ("-".into(), "-".into()),
                 |m| {
@@ -2754,6 +2758,19 @@ mod tests {
         let e = retire(r, w).await.unwrap_err();
         assert!(e.starts_with("refused") && wt.exists(), "{e}");
         std::fs::remove_file(wt.join("work.txt")).unwrap();
+        // A clean, pushed submodule is no reason to keep it, though plain git wants `--force`.
+        let up = dir.path().join("up");
+        std::fs::create_dir(&up).unwrap();
+        g(&up, &["init", "-q", "-b", "main"]);
+        g(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        let allow = "protocol.file.allow=always";
+        let url = up.to_str().unwrap();
+        g(&wt, &["-c", allow, "submodule", "add", "-q", url, "s"]);
+        g(&wt, &["commit", "-q", "-m", "sub"]);
+        std::fs::write(wt.join("s/work.txt"), "x").unwrap();
+        let e = retire(r, w).await.unwrap_err();
+        assert!(e.starts_with("refused") && wt.exists(), "{e}");
+        std::fs::remove_file(wt.join("s/work.txt")).unwrap();
         retire(r, w).await.unwrap();
         assert!(!wt.exists());
     }
@@ -3133,8 +3150,12 @@ mod tests {
             ),
             ev(
                 Known::AskRaised(AskRaised {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
+                    rule: None,
+                    why: None,
                     lead: None,
                     reference: None,
                     question: "ship it?".into(),

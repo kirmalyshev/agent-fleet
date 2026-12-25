@@ -41,20 +41,6 @@ pub fn hold(now: DateTime<Utc>, h: &Hold) -> String {
     out
 }
 
-/// Each held or queued-for resource, then the capacity rules.
-/// One tell as `agent-fleet read` prints it: its original sender and time, never the reader's.
-pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
-    format!(
-        "{}  [fleet {}→{}] {} {}: {} (ack {id})",
-        m.since.format("%Y-%m-%d %H:%M:%SZ"),
-        crate::host::short(&m.from),
-        crate::host::short(&m.to),
-        m.kind,
-        m.reference,
-        m.text
-    )
-}
-
 /// `agent-fleet sent`: each of `me`'s tells, its recipient and where it is.
 pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     use crate::state::MailStatus;
@@ -78,6 +64,7 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     out
 }
 
+/// Each held or queued-for resource, then the capacity rules.
 pub fn resources(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
     for (key, r) in &s.resources {
@@ -186,7 +173,12 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
             "{name:<18} {load:>15} {mem:>15} {:>17} {:>8}  {}",
             format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total)),
             ago(now, h.ts),
-            pressure.join("; ")
+            h.mux_down
+                .iter()
+                .chain(&pressure)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
         );
     }
     out
@@ -528,17 +520,21 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
 /// The open asks, oldest first (`ask ls`): id, age, task, asker and the question's head.
 pub fn asks(s: &State, now: DateTime<Utc>) -> String {
     let mut out = format!(
-        "{:<28} {:>7}  {:<24} {:<24} QUESTION\n",
-        "ASK", "AGE", "TASK", "ASKER"
+        "{:<28} {:>7}  {:<24} {:<24} {:<24} QUESTION\n",
+        "ASK", "AGE", "TASK", "ASKER", "FOR"
     );
-    for (id, a) in s
+    for (id, state, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, x)| x.open().map(|a| (id, x, a)))
     {
+        let waits_on = match state {
+            crate::state::AskState::Passed(p) => format!("card {}", p.card),
+            _ => s.answerer(a).unwrap_or_else(|| "operator".into()),
+        };
         let _ = writeln!(
             out,
-            "{id:<28} {:>7}  {:<24} {:<24} {}",
+            "{id:<28} {:>7}  {:<24} {:<24} {waits_on:<24} {}",
             ago(now, a.since),
             a.task.as_deref().unwrap_or("-"),
             a.by,
@@ -635,7 +631,9 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
         );
     }
     let waits = crate::signal::questions(s);
-    let open = s.asks.values().filter(|a| a.open().is_some()).count();
+    let open = (s.asks.values())
+        .filter(|a| s.operators_open(a).is_some())
+        .count();
     let _ = writeln!(
         out,
         "\n== waiting for the principal ({})",
@@ -647,7 +645,7 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
     {
         let rec = a
             .recommendation
@@ -866,11 +864,7 @@ pub fn stats(v: &serde_json::Value) -> anyhow::Result<String> {
 /// set, as for any Unix tool that opens a page, else `open` on macOS and `xdg-open` elsewhere.
 /// Err: the opener that could not be run.
 pub fn open_in_browser(url: &str) -> Result<(), String> {
-    let default = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
+    let default = crate::platform::FACTS.opener;
     let browser = std::env::var("BROWSER").unwrap_or_default();
     let mut words = browser.split_whitespace();
     let opener = words.next().unwrap_or(default).to_string();
@@ -903,7 +897,7 @@ mod tests {
             since: now - chrono::Duration::hours(h),
         };
         assert_eq!(
-            mail_line("01A", &m("agent:h/s/a", 3)),
+            crate::tell::mail_line("01A", &m("agent:h/s/a", 3)),
             "2026-11-19 19:00:00Z  [fleet lead→a] ASK x#1: which? (ack 01A)"
         );
         let mut s = State::default();
@@ -1124,17 +1118,19 @@ mod tests {
                     cores: 8,
                     memory_used: 12_000_000_000,
                     memory_total: 32_000_000_000,
-                    swap_used: 0,
-                    swap_total: 0,
+                    ..Default::default()
                 }),
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
             },
@@ -1371,8 +1367,12 @@ mod tests {
         s.asks.insert(
             "ask1".into(),
             crate::state::AskState::Open(Ask {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 project: "p".into(),
@@ -1383,6 +1383,8 @@ mod tests {
                 recommendation: None,
                 context: None,
                 cause: None,
+                rung_lead: false,
+                rung_root: false,
                 since: now - chrono::Duration::minutes(2),
             }),
         );
@@ -1410,8 +1412,12 @@ mod tests {
             s.asks.insert(
                 id.into(),
                 crate::state::AskState::Open(crate::state::Ask {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
+                    rule: None,
+                    why: None,
                     lead: None,
                     reference: None,
                     project: "p".into(),
@@ -1422,6 +1428,8 @@ mod tests {
                     recommendation: None,
                     context: None,
                     cause: None,
+                    rung_lead: false,
+                    rung_root: false,
                     since: now - chrono::Duration::minutes(5),
                 }),
             );
@@ -1431,9 +1439,14 @@ mod tests {
         s.asks.insert(
             "a0".into(),
             crate::state::AskState::Withdrawn(crate::state::Withdrawn {
+                answer: None,
                 ask: crate::state::Ask {
+                    addressee: None,
+                    passes: vec![],
                     note_options: vec![],
                     not_urgent: false,
+                    rule: None,
+                    why: None,
                     lead: None,
                     reference: None,
                     project: "p".into(),
@@ -1444,6 +1457,8 @@ mod tests {
                     recommendation: None,
                     context: None,
                     cause: None,
+                    rung_lead: false,
+                    rung_root: false,
                     since: now,
                 },
                 reason: "moot".into(),

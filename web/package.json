@@ -10,7 +10,8 @@
     "dev": "vite",
     "build": "astryx theme build src/theme/fleetTheme.ts --out src/theme/fleet.css && tsc && vite build",
     "test": "node --test test/*.test.ts",
-    "test:shard": "node test/shards.ts"
+    "test:shard": "node test/shards.ts",
+    "picture:disk": "node test/diskPicture.ts"
   },
   "dependencies": {
     "@astryxdesign/core": "0.7.5",
@@ -18,6 +19,8 @@
     "@fontsource-variable/figtree": "5.3.1",
     "@fontsource-variable/jetbrains-mono": "5.3.1",
     "@stylexjs/stylex": "0.19.1",
+    "@xterm/addon-search": "0.16.0",
+    "@xterm/addon-unicode11": "0.9.0",
     "@xterm/xterm": "6.0.0",
     "lucide-react": "1.66.0",
     "react": "19.3.1",

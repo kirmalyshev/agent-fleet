@@ -152,16 +152,16 @@ impl Host {
                 .cfg
                 .config_dir
                 .as_deref()
-                .map(crate::setup::tell_digest_sec)
+                .map(crate::fleet_config::tell_digest_sec)
             {
-                None => crate::setup::DEFAULT_TELL_DIGEST_SEC,
+                None => crate::fleet_config::DEFAULT_TELL_DIGEST_SEC,
                 Some(Ok(sec)) => sec,
                 Some(Err(err)) => {
                     if !digest_cfg_warned {
                         eprintln!("agent-fleet host: [tells] digest_sec: {err:#}; using default");
                         digest_cfg_warned = true;
                     }
-                    crate::setup::DEFAULT_TELL_DIGEST_SEC
+                    crate::fleet_config::DEFAULT_TELL_DIGEST_SEC
                 }
             };
             let mut digest_plan = view.state.tell_digest(
@@ -271,6 +271,15 @@ impl Host {
                 {
                     continue;
                 }
+                // Its files are here before the text that names them is typed; while they are
+                // on their way, the other tells ring.
+                let text = match &target {
+                    Some(_) => match self.brought(&msg.text) {
+                        Some(text) => text,
+                        None => continue,
+                    },
+                    None => String::new(),
+                };
                 let key = self.key_of(to);
                 let ring = rings.entry(id.clone()).or_default();
                 // A busy agent that cannot take typed input finds its doorbell in its pane's
@@ -399,7 +408,7 @@ impl Host {
                         &msg.to,
                         &msg.kind,
                         &msg.reference,
-                        &msg.text,
+                        &text,
                         id,
                         again,
                     );
@@ -462,7 +471,10 @@ impl Host {
                 // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
                 // the screen before any ring, and never ring over one.
                 let shown = crate::stuck::screen_of(&self, &pane).await;
-                if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
+                if shown
+                    .as_deref()
+                    .is_none_or(crate::program::screen::dialog_open)
+                {
                     if ring.apply(id, Move::Block) {
                         eprintln!(
                             "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
@@ -504,6 +516,17 @@ impl Host {
                 }
                 // The screen is clear: a later dialog is held from its own start.
                 (ring.held, ring.alerted) = (None, false);
+                // Nor at a usage or rate limit: herdr's word stands until the next screen pass
+                // (#1605), which records the limit, so no alert from here.
+                if shown
+                    .as_deref()
+                    .is_some_and(|t| crate::stuck::at_limit(&view.state, to, t, now))
+                {
+                    if ring.apply(id, Move::Block) {
+                        eprintln!("agent-fleet host: {id} waits: {} is at its limit", msg.to);
+                    }
+                    continue;
+                }
                 // Already on the screen (a retry after a missed check, or a lost
                 // `msg.delivered`): acknowledge, never type it twice.
                 if queue
@@ -521,7 +544,7 @@ impl Host {
                     &msg.to,
                     &msg.kind,
                     &msg.reference,
-                    &msg.text,
+                    &text,
                     id,
                     again,
                 );
@@ -600,8 +623,10 @@ impl Host {
                     }
                     // herdr may keep a Devin pane `working` throughout (#310): its doorbell in
                     // the transcript is the delivery, never a second typing.
-                    Ok(_)
+                    Ok(answer)
                         if queue
+                            // tmux saw it on the screen itself; its poller may not have.
+                            || answer["saw_state"] == "working"
                             || self.saw_working(&pane, before).await
                             || (devin && self.queued_visible(&pane, id).await == Some(true)) =>
                     {
@@ -1172,26 +1197,6 @@ fn typed_taken(queue: bool, observed: AgentState, proven: bool) -> bool {
     !queue && observed == AgentState::Working && proven
 }
 
-/// A tell's line, as (how it opens, how its id opens): the form written before #1562, then the
-/// one written now. Text on a screen or in a session stays in the old form for days, and a host
-/// may be rolled back, so every reader takes both.
-const TELL_FORMS: [(&str, &str); 2] = [("[agent-fleet ", "(event "), ("[fleet ", "(ack ")];
-
-/// The event id in a tell's line typed as a prompt, `None` for any other prompt.
-pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
-    let line = prompt.trim_start();
-    let (_, mark) = TELL_FORMS.iter().find(|(open, _)| line.starts_with(open))?;
-    let (_, tail) = line.rsplit_once(mark)?;
-    tail.split([';', ')']).next().map(str::trim)
-}
-
-/// Whether `text` names the tell `id` as a printed tell (`ui::mail_line`) ends.
-pub(crate) fn names_tell(text: &str, id: &str) -> bool {
-    TELL_FORMS
-        .iter()
-        .any(|(_, mark)| text.contains(&format!("{mark}{id})")))
-}
-
 /// The text typed into the agent. The `[fleet …]` prefix marks it as machine-sent, never a human
 /// turn. `again`: it rang before and was not read, so it says how to acknowledge, for an agent
 /// that never saw a brief.
@@ -1216,10 +1221,11 @@ pub fn doorbell(
 mod tests {
     use super::*;
     use crate::host::tests::{
-        DIALOG, FakeHerdr, agent_info, break_writes, coordinator_role, devin_screen, fake_host,
-        host_on_fake, host_on_fake_msg, host_on_fake_prog, host_with_delivered,
+        DIALOG, FakeHerdr, agent_info, break_writes, caught_up, coordinator_role, devin_screen,
+        fake_host, host_on_fake, host_on_fake_msg, host_on_fake_prog, host_with_delivered,
         host_with_delivered_kind, observed, tell, types, until,
     };
+    use crate::tell::{doorbell_id, names_tell};
 
     #[test]
     fn doorbell_is_prefixed() {
@@ -2411,6 +2417,9 @@ mod tests {
     async fn an_idle_agent_whose_screen_cannot_be_read_is_not_rung() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        // The watcher reads an idle agent's screen too: only the ring's read counts below.
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
+        fake.reads.lock().unwrap().clear();
         *fake.unreadable.lock().unwrap() = true;
         host.replica
             .lock()
@@ -2490,6 +2499,9 @@ mod tests {
     async fn a_cleared_dialog_resets_the_held_time() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        // The watcher reads an idle agent's screen too, and under load only now: its failed read
+        // came within the same moment as the ring's, and was counted with it (#1675).
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
         *fake.unreadable.lock().unwrap() = true;
         // A readable screen then types nothing that lands, so the ring stays to be rung.
         *fake.refuse.lock().unwrap() = true;
@@ -2520,17 +2532,34 @@ mod tests {
                     |e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "STALLED"),
                 )
             };
-        let pass = async || {
-            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        // Each step waits until the loop has seen the screen as it then was: a slow answer to a
+        // fixed sleep left the readable screen unseen, and the held time rightly ran on (#1675).
+        let errors = || host.stats().herdr_errors;
+        let next_pass = async || {
+            tokio::time::sleep(RETRY_AFTER).await;
             host.wake.notify_one();
-            tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        // The first pass holds it; the screen is readable for the next one.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = errors();
+        host.wake.notify_one();
+        assert!(
+            until(|| errors() > before).await,
+            "held by the first dialog"
+        );
         *fake.unreadable.lock().unwrap() = false;
-        pass().await;
+        next_pass().await;
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "typed, so the screen was read clear"
+        );
+        let before = errors();
         *fake.unreadable.lock().unwrap() = true;
-        pass().await;
+        next_pass().await;
+        assert!(
+            until(|| errors() > before).await,
+            "held by the second dialog"
+        );
+        // The pass that counted the second hold sends its alert, if any, right after.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!alerted(), "held only since the second dialog");
     }
 
@@ -3243,5 +3272,122 @@ mod tests {
                 .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
             "no digest written"
         );
+    }
+
+    /// A stand-in claude that notes each line it is typed and works for 1 s on each turn.
+    const SHORT_TURN: &str = r#"#!/bin/bash
+box() { printf '%s\n' '────────────────────' '❯ ' '────────────────────'; }
+stty -echo; clear; box
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$(dirname "$0")/typed"
+  while IFS= read -r -t 0.2 more; do line=$more; done
+  clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
+done
+"#;
+
+    /// The test's own tmux server, gone with the test.
+    struct TmuxServer(String);
+    impl Drop for TmuxServer {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &self.0, "kill-server"])
+                .output();
+        }
+    }
+
+    /// #1760: the process table takes 3 s to read and the turn is over in 1 s. The doorbell is
+    /// typed once and counts as delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_shorter_than_a_read_of_the_process_table_is_rung_once() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            assert!(std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        crate::write_script(&claude, SHORT_TURN);
+        let run = dir.path().file_name().unwrap().to_string_lossy();
+        let tmux = Arc::new(
+            crate::mux::Tmux::new(&format!("d{}", run.trim_start_matches(".tmp")), "s").unwrap(),
+        );
+        let mux = crate::mux::Mux::Tmux(tmux.clone());
+        let _server = TmuxServer(format!("agent-fleet-d{}", run.trim_start_matches(".tmp")));
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let made = herdr_call(
+            &mux,
+            "workspace.create",
+            json!({ "cwd": cwd, "label": "a", "focus": false }),
+        )
+        .await
+        .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let start = json!({ "pane_id": pane, "kind": claude, "name": "a", "args": [],
+            "timeout_ms": 60_000 });
+        // The new window's shell takes a moment to be there.
+        let started = loop {
+            match herdr_call(&mux, "agent.start", start.clone()).await {
+                Err(e) if format!("{e:#}").contains("agent_pane_busy") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                started => break started.unwrap(),
+            }
+        };
+        let ready = json!({ "target": pane, "until": ["idle"], "timeout_ms": 60_000 });
+        herdr_call(&mux, "agent.wait", ready).await.unwrap();
+
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux,
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            heavy_root: None,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let client = Client::new(
+            "http://127.0.0.1:1",
+            "t".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        let replica = Store::open(&dir.path().join("replica.db")).unwrap();
+        let host = Arc::new(Host::new(cfg, client, replica));
+        let epoch = host.agent_up(&pane, &started["agent"]).await;
+        host.watch_pane(pane.clone(), epoch);
+        let mut sent = tell("ASK").into_event();
+        sent.ts = chrono::Utc::now();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        // From here on a full read of the pane is slower than the whole turn.
+        tmux.slow_table
+            .store(3_000, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+
+        let typed = || {
+            std::fs::read_to_string(dir.path().join("typed"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(&sent.id))
+                .count()
+        };
+        let delivered = || types(&host).iter().any(|t| t == "msg.delivered");
+        for _ in 0..600 {
+            if delivered() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(delivered(), "typed {} times", typed());
+        assert_eq!(typed(), 1);
     }
 }

@@ -5,6 +5,7 @@
 //! connected repo's own `[sweep] clean` (#430): the repo vouches for its argv, the sweep only
 //! runs it under pressure, at most once an interval, and reports what it did.
 
+use crate::cleared::Cleared;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -20,9 +21,10 @@ pub(crate) use keep::{Class, Keep};
 mod keep;
 mod scratchpad;
 mod tmp;
+pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
-pub use tmp::{in_memory, memory_full, sweep_tmp, tmp_roots};
+pub use tmp::{memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
@@ -52,8 +54,9 @@ const TOLD_TTL: Duration = Duration::from_secs(24 * 3600);
 pub type Prober =
     for<'a> fn(&'a Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + 'a>>;
 
-/// Whether `sha` is the head of a merged or closed PR of the repository checked out at the
-/// given tree: GitHub keeps that commit whatever became of its branch. `Err` when it could not
+/// Whether GitHub keeps `sha` under a PR of the repository checked out at the given tree,
+/// whatever became of its branch: it is the head of a merged or closed PR, or every commit up to
+/// it is in a merged PR of the tree's branch (`worktree::in_merged_pr`). `Err` when it could not
 /// be asked. A plain `fn`, like `Prober`, so a test answers without `gh`.
 pub type PrHead = for<'a> fn(
     &'a Path,
@@ -340,7 +343,7 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
         // down on record nothing says a pane ever held it: deletion needs that proof.
         Life::Gone { .. } => {
             s.agents.away_since(agent).is_some()
-                && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result().is_some())
+                && crate::state::find_spawn(s, agent).is_some_and(|sp| sp.result().is_some())
         }
         Life::Unknown | Life::Requested { .. } | Life::Up | Life::Retiring | Life::Down { .. } => {
             false
@@ -542,6 +545,8 @@ pub struct Report {
     pub transcripts: crate::transcripts::Swept,
     /// The fleet's filesystems under the floor, `<root>: <n> GB free` (#515); said, not news.
     pub short: Vec<String>,
+    /// `freed` by repository and kind, as far as the passes measured it.
+    pub cleared: Cleared,
 }
 
 impl Report {
@@ -567,6 +572,7 @@ impl Report {
     /// Fold another sweep part into this report, for the full record kept on disk.
     pub fn absorb(&mut self, other: Report) {
         self.freed += other.freed;
+        self.cleared.absorb(&other.cleared);
         self.removed.extend(other.removed);
         self.kept.extend(other.kept);
         self.ran.extend(other.ran);
@@ -580,8 +586,9 @@ impl Report {
     /// `sweep-last.json` and sweep answers; the notice never grows a line per item.
     pub fn notice(&self, why: &str) -> String {
         let mut t = format!(
-            "disk sweep ({why}): freed {:.1} GB",
-            self.freed as f64 / 1e9
+            "disk sweep ({why}): freed {:.1} GB {}",
+            self.freed as f64 / 1e9,
+            crate::freed::UNSHARED
         );
         if !self.kept.is_empty() {
             t.push_str("; top items: ");
@@ -599,8 +606,9 @@ impl Report {
 
     pub fn text(&self, why: &str) -> String {
         let mut t = format!(
-            "disk sweep ({why}): freed {:.1} GB",
-            self.freed as f64 / 1e9
+            "disk sweep ({why}): freed {:.1} GB {}",
+            self.freed as f64 / 1e9,
+            crate::freed::UNSHARED
         );
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
@@ -751,6 +759,7 @@ pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
             ran: rep.ran.clone(),
             transcripts: rep.transcripts.clone(),
             short: rep.short.clone(),
+            cleared: rep.cleared.clone(),
             ..Report::default()
         },
         ..Told::default()
@@ -817,27 +826,13 @@ where
 pub(crate) fn unreadable_ask(tree: &str, why: &str) -> String {
     format!(
         "{tree} cannot be swept: {why}. A retire hook in the repo's `.agent-fleet/fleet.toml` that tears down what owns it (containers and volumes), or the path's owner removing it, lets the fleet take the tree; `agent-fleet retire --worktree {}` then decides it.",
-        crate::rotate::sh_quote(tree)
+        crate::cmdline::sh_quote(tree)
     )
 }
 
-/// `git -C dir`, pinned like retire's: no fsmonitor command, no hooks, no inherited index —
-/// a checkout's config is not trusted input.
+/// `git -C dir`: a checkout's config is not trusted input.
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = tokio::process::Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
+    let out = tokio::process::Command::from(crate::git::untrusted(dir, args))
         .output()
         .await
         .map_err(|e| format!("git: {e}"))?;
@@ -1003,19 +998,20 @@ async fn submodules_pushed_blocking(tree: &Path) -> Option<bool> {
 const GH_LIMIT: Duration = Duration::from_secs(20);
 
 /// `PrHead` asked of GitHub (`AGENT_FLEET_GH` names `gh`): `gh api
-/// repos/<slug>/commits/<sha>/pulls` lists the PRs whose head is that commit.
+/// repos/<slug>/commits/<sha>/pulls` lists the PRs whose head is that commit, and when none is,
+/// `gh pr list --head` the merged PRs of the tree's branch.
 pub fn real_pr_head<'a>(
     tree: &'a Path,
     sha: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     Box::pin(async move { pr_head_with(&gh, tree, sha).await })
 }
 
-/// `real_pr_head` with the `gh` to run. Only a closed PR whose head is `sha` is proof; no
-/// GitHub slug, a `gh` that fails, hangs past `GH_LIMIT` or prints no count is `Err`.
+/// `real_pr_head` with the `gh` to run. No GitHub slug, a `gh` that fails, hangs past
+/// `GH_LIMIT` or prints no answer, and a PR head that cannot be fetched are `Err`.
 async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> {
-    let slug = crate::spawn::slug_of(tree).ok_or("no GitHub slug")?;
+    let slug = crate::fleet_config::slug_of(tree).ok_or("no GitHub slug")?;
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
     let mut c = tokio::process::Command::new(gh);
     c.args([
@@ -1031,11 +1027,25 @@ async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> 
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
     }
-    String::from_utf8_lossy(&out.stdout)
+    let count = String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<u32>()
-        .map(|n| n > 0)
-        .map_err(|_| "gh: no count".into())
+        .map_err(|_| "gh: no count")?;
+    if count > 0 {
+        return Ok(true);
+    }
+    let (gh, tree, sha) = (gh.to_string(), tree.to_path_buf(), sha.to_string());
+    tokio::task::spawn_blocking(move || {
+        let branch = crate::retire::branch_of(&tree);
+        if branch.is_empty() {
+            return Ok(false);
+        }
+        let prs = crate::worktree::merged_prs_of(&gh, &slug, &branch, GH_LIMIT)
+            .map_err(|e| format!("gh: {e:#}"))?;
+        crate::worktree::in_merged_pr(&tree, &branch, &sha, &prs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Whether the linked worktree's HEAD is detached: no branch is checked out there.
@@ -1053,7 +1063,8 @@ async fn reap_tree(
     pr_head: PrHead,
     rep: &mut Report,
 ) {
-    let bytes = measured_size(tree).await;
+    let size = measured_sizes(tree).await;
+    let repo = crate::retire::repo_name(tree);
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
         Ok(tip) => remove_tree(tree, &tip).await.map_err(Keep::remove_failed),
@@ -1061,14 +1072,16 @@ async fn reap_tree(
     };
     match verdict {
         Ok(()) => {
+            let bytes = size.freed;
             eprintln!("agent-fleet host: removed {path} ({bytes} bytes)");
             rep.freed += bytes;
+            rep.cleared.tree_freed(repo.as_deref(), &size);
             rep.removed
                 .push(format!("{path} ({:.1} GB)", bytes as f64 / 1e9));
         }
         // A tree not yet old enough is no news, and the report does not repeat it.
         Err(why) if why.reason() == TOO_NEW => {}
-        Err(why) => rep.keep(path, bytes, why),
+        Err(why) => rep.keep(path, size.held, why),
     }
 }
 
@@ -1080,8 +1093,23 @@ pub(crate) async fn measured_size(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// `measured_size` for a tree about to go: what it holds, and what removing it frees.
+pub(crate) async fn measured_sizes(dir: &Path) -> crate::tmpdir::Sizes {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::tmpdir::sizes(&dir))
+        .await
+        .unwrap_or_default()
+}
+
 /// Remove a cargo target dir when nothing is inside (and, with `idle`, it is old enough).
-async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mut Report) {
+/// `kind` says what the directory is for `disk.freed`: build output, or a scratch leftover.
+async fn reap_target(
+    dir: &Path,
+    probe: Prober,
+    idle: Option<Duration>,
+    rep: &mut Report,
+    kind: crate::cleared::Kind,
+) {
     let path = dir.display().to_string();
     if let Some(idle) = idle {
         let new = std::fs::metadata(dir)
@@ -1095,6 +1123,7 @@ async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mu
         Ok(Some(f)) => {
             eprintln!("agent-fleet host: removed {path} ({} bytes)", f.bytes);
             rep.freed += f.bytes;
+            rep.cleared.add(None, kind, f.bytes);
             rep.removed
                 .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
         }
@@ -1114,6 +1143,19 @@ fn target_of(cache: &Path, name: &str) -> PathBuf {
     cache.join(format!("{TARGET_PREFIX}{name}"))
 }
 
+/// What an agent-named cache dir is for `disk.freed`: a cargo target is build output.
+pub(crate) fn cache_kind(dir: &Path) -> crate::cleared::Kind {
+    let target = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(TARGET_PREFIX) || n.ends_with("-target"));
+    if target {
+        crate::cleared::BUILD_OUTPUT
+    } else {
+        crate::cleared::CACHES
+    }
+}
+
 /// What a retire still reaps without the attribution map: the agent's cargo target, unless a
 /// live agent of the same short name uses it. Its attributed extra trees go with it through
 /// the host's guarded retire (#442) — a far stronger claim than this file alone can prove.
@@ -1129,7 +1171,7 @@ pub async fn reap_retired(
     {
         let t = target_of(cache, name);
         if t.is_dir() {
-            reap_target(&t, probe, None, &mut rep).await;
+            reap_target(&t, probe, None, &mut rep, crate::cleared::BUILD_OUTPUT).await;
         }
     }
     rep
@@ -1216,7 +1258,14 @@ pub async fn sweep_orphans(
             if live_names.contains(name) {
                 continue;
             }
-            reap_target(&d, probe, Some(TARGET_IDLE), &mut rep).await;
+            reap_target(
+                &d,
+                probe,
+                Some(TARGET_IDLE),
+                &mut rep,
+                crate::cleared::BUILD_OUTPUT,
+            )
+            .await;
         }
     }
     uv_prune(probe, &mut rep).await;
@@ -1509,7 +1558,7 @@ fn glob_match(pat: &str, name: &str) -> bool {
 /// disk, `age` the time since anything in the cache was touched.
 fn keep_target_cache(
     free_gb: f64,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     age: Duration,
     in_use: bool,
 ) -> Option<&'static str> {
@@ -1560,7 +1609,7 @@ fn free_gb(dir: &Path) -> Result<f64, String> {
 /// newer than `target_cache_max_age`, and only when nothing has it open.
 pub async fn sweep_target_caches(
     cache: &Path,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     probe: Prober,
     rep: &mut Report,
 ) {
@@ -1569,7 +1618,7 @@ pub async fn sweep_target_caches(
 
 async fn sweep_target_caches_with(
     cache: &Path,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     probe: Prober,
     rep: &mut Report,
     free: impl Fn(&Path) -> Result<f64, String>,
@@ -1624,7 +1673,7 @@ async fn sweep_target_caches_with(
         };
         // In use is proven by the reap itself (the same probe as the orphan sweep).
         if keep_target_cache(now_free, cfg, age, false).is_none() {
-            reap_target(&d, probe, None, rep).await;
+            reap_target(&d, probe, None, rep, crate::cleared::BUILD_OUTPUT).await;
         }
     }
 }
@@ -1683,6 +1732,7 @@ pub async fn sweep_chrome_scoped(cache: &Path, probe: Prober, rep: &mut Report) 
             root.display()
         );
         rep.freed += freed;
+        rep.cleared.add(None, crate::cleared::TEMPORARY, freed);
         rep.removed.push(format!(
             "{n} {CHROME_SCOPED_PREFIX}* in {} ({:.1} GB)",
             root.display(),
@@ -1742,7 +1792,7 @@ fn cargo_targets(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
 /// a wrong guess costs a rebuild.
 pub async fn sweep_scratch_targets(
     root: &Path,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     probe: Prober,
     rep: &mut Report,
 ) {
@@ -1751,7 +1801,7 @@ pub async fn sweep_scratch_targets(
 
 async fn sweep_scratch_targets_with(
     root: &Path,
-    cfg: &crate::setup::SweepConfig,
+    cfg: &crate::fleet_config::SweepConfig,
     probe: Prober,
     rep: &mut Report,
     free: impl Fn(&Path) -> Result<f64, String>,
@@ -1800,7 +1850,9 @@ async fn sweep_scratch_targets_with(
             .ok()
             .and_then(Result::ok);
         match newest {
-            Some(n) if n <= fresh => reap_target(&t, probe, None, rep).await,
+            Some(n) if n <= fresh => {
+                reap_target(&t, probe, None, rep, crate::cleared::BUILD_OUTPUT).await
+            }
             Some(_) => {}
             None => rep.keep(
                 t.display().to_string(),
@@ -2180,7 +2232,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
             rep.keep(path, measured_size(&c).await, why);
             continue;
         }
-        reap_target(&c, probe, None, rep).await;
+        reap_target(&c, probe, None, rep, crate::cleared::TEMPORARY).await;
     }
 }
 
@@ -2193,6 +2245,9 @@ const CLEAN_OUT_CAP: u64 = 64 * 1024;
 const CLEAN_TAIL: usize = 200;
 
 const CLEAN_TOUCHED: &str = "skipped: modified/untracked";
+
+/// A repository's own cleanup script, run when no `[sweep] clean` is committed (#1897).
+pub(crate) const REPO_CLEAN_SH: &str = ".agent-fleet/clean.sh";
 
 /// The `clean` argv committed on `dir`'s default branch (`origin/HEAD`) — never the working
 /// tree's, which an agent edits (#430). No committed file or no argv is `None`. `Err` is a
@@ -2212,14 +2267,28 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
     }
     let skipped = |why: String| Keep::problem(format!("skipped: {why}"));
     let key = "origin/HEAD:.agent-fleet/fleet.toml";
-    if git(dir, &["cat-file", "-e", key]).await.is_err() {
-        return Ok(None);
+    let mut argv = Vec::new();
+    if git(dir, &["cat-file", "-e", key]).await.is_ok() {
+        let src = git(dir, &["show", key]).await.map_err(skipped)?;
+        let f: Fleet = toml::from_str(&src).map_err(|e| skipped(format!("{key}: {e}")))?;
+        argv = f.sweep.clean;
     }
-    let src = git(dir, &["show", key]).await.map_err(skipped)?;
-    let f: Fleet = toml::from_str(&src).map_err(|e| skipped(format!("{key}: {e}")))?;
-    let argv = f.sweep.clean;
     let Some(prog) = argv.first() else {
-        return Ok(None);
+        // By its place, with no fleet.toml: the same proof, and nothing to skip aloud when
+        // none is committed.
+        let own = git(
+            dir,
+            &["cat-file", "-e", &format!("origin/HEAD:{REPO_CLEAN_SH}")],
+        )
+        .await;
+        if own.is_err() {
+            return Ok(None);
+        }
+        return match crate::git::repo_script(dir, REPO_CLEAN_SH) {
+            Ok(true) => Ok(Some(vec![REPO_CLEAN_SH.to_string()])),
+            Ok(false) => Ok(None),
+            Err(why) => Err(skipped(why).stable(CLEAN_TOUCHED)),
+        };
     };
     let prog_path = Path::new(prog);
     let root = std::fs::canonicalize(dir).map_err(|e| skipped(format!("checkout: {e}")))?;
@@ -2301,11 +2370,8 @@ async fn run_repo_clean_with(
     };
     let before = free(dir).ok();
     let mut c = tokio::process::Command::new(prog);
-    c.args(args)
-        .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+    c.args(args).current_dir(dir);
+    crate::git::by_directory(c.as_std_mut());
     let (what, failed) = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
         Ok(o) if o.status.success() => ("exit 0".to_string(), None),
         Ok(o) => {
@@ -2486,9 +2552,31 @@ pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u
         && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
 }
 
+/// What a shell may read from its terminal by itself, as it draws its prompt.
+const PROMPT_SLACK: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Whether nothing was typed into a terminal after `since`; `input` is when it was last read
+/// (`platform::terminal_input`), `since` the end of the agent.
+pub fn untyped_since(
+    input: Option<std::time::SystemTime>,
+    since: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    input.is_none_or(|at| chrono::DateTime::<chrono::Utc>::from(at) <= since + PROMPT_SLACK)
+}
+
+/// Whether the window labelled `label` is the one the fleet opened on a tree at `tree`: named
+/// for one of its owners (`<name>`, `<name> #<issue>`) or for its directory, as a tree an
+/// agent added with `herdr worktree create` is. It needs no spawn record, which is pruned a day
+/// after the spawn (#1830).
+pub fn owner_window(label: &str, owners: &HashSet<&str>, tree: &Path) -> bool {
+    let name = label.split(" #").next().unwrap_or(label);
+    owners.contains(name) || tree.file_name().is_some_and(|dir| dir == name)
+}
+
 /// Whether a dead tree's commits outlive its removal (#438): `ahead` counts HEAD commits on
 /// no remote ref — none, or HEAD is the tip of one of `prs` merged or closed for `branch`.
-/// An open PR, a detached HEAD, or a PR head the tree has moved past is no proof.
+/// An open PR, a detached HEAD, or a PR head the tree has moved past is no proof. A HEAD behind
+/// a merged PR's head is `Dead::in_pr`'s.
 pub fn commits_safe(
     branch: Option<&str>,
     tip: &str,
@@ -2518,6 +2606,8 @@ pub struct Dead<'a> {
     pub prs: &'a [crate::worktree::Pr],
     /// HEAD commits on no remote ref.
     pub ahead: u64,
+    /// `worktree::in_merged_pr` found them all in a merged PR of `branch`.
+    pub in_pr: bool,
     /// The pids `open_in` proved inside.
     pub holders: &'a [u32],
     /// Shell pids of panes no agent runs in.
@@ -2570,7 +2660,7 @@ pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> R
             _ => Keep::quiet(Phrase::UpOrUnproven.text()),
         });
     }
-    if !commits_safe(d.branch, d.tip, d.prs, d.ahead) {
+    if !d.in_pr && !commits_safe(d.branch, d.tip, d.prs, d.ahead) {
         return Err(Keep::work(if d.branch.is_none() {
             format!(
                 "{} commit{} {}",
@@ -2618,7 +2708,7 @@ pub const FLOOR_DOWN: Duration = Duration::from_secs(10 * 60);
 pub fn floor_line() -> u64 {
     crate::state::Limits::default()
         .min_disk_free
-        .saturating_add(crate::spawn::SPAWN_DISK)
+        .saturating_add(crate::fleet_config::SPAWN_DISK)
 }
 
 /// The scratch dirs of `host`'s agents that are gone for good (#577), each with when its agent
@@ -2947,6 +3037,11 @@ pub async fn relieve(
                     f.bytes
                 );
                 rep.freed += f.bytes;
+                let kind = match c.class {
+                    Regen::Build => crate::cleared::BUILD_OUTPUT,
+                    Regen::Retired => crate::cleared::TEMPORARY,
+                };
+                rep.cleared.add(None, kind, f.bytes);
                 rep.removed
                     .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
             }
@@ -2992,6 +3087,32 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shell_is_untyped_until_its_terminal_is_read_after_the_agent_ended() {
+        let ended = chrono::DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let at = |secs: i64| {
+            Some(std::time::SystemTime::from(
+                ended + chrono::Duration::seconds(secs),
+            ))
+        };
+        assert!(untyped_since(at(-3600), ended));
+        assert!(untyped_since(at(5), ended), "the prompt's own query");
+        assert!(!untyped_since(at(300), ended), "a person typed");
+        assert!(untyped_since(None, ended), "no terminal to type into");
+    }
+
+    #[test]
+    fn a_window_named_for_an_owner_or_its_tree_needs_no_spawn_record() {
+        let owners = HashSet::from(["s-1"]);
+        let tree = Path::new("/trees/w-2");
+        for label in ["s-1", "s-1 #7", "w-2"] {
+            assert!(owner_window(label, &owners, tree), "{label}");
+        }
+        for label in ["ssh keys", "s-11", "repo", ""] {
+            assert!(!owner_window(label, &owners, tree), "{label}");
+        }
+    }
+
     #[test]
     fn a_kept_code_is_the_stable_reason_as_a_short_slug() {
         assert_eq!(kept_code(&Keep::in_use_by(42, "")), "in_use_by_pid");
@@ -4705,7 +4826,12 @@ mod tests {
             Ok(true)
         );
         assert_eq!(
-            pr_head_with(&gh("zero", "echo 0"), &tree, sha).await,
+            pr_head_with(
+                &gh("zero", "[ $1 = api ] && echo 0 || echo '[]'"),
+                &tree,
+                sha
+            )
+            .await,
             Ok(false)
         );
         let fail = gh("fail", "echo 1; echo no auth >&2; exit 1");
@@ -4724,6 +4850,94 @@ mod tests {
         assert_eq!(
             pr_head_with(&gh("one2", "echo 1"), &bare, sha).await,
             Err("no GitHub slug".into())
+        );
+    }
+
+    /// A tree on `feat` whose tip is pushed, then a commit added on GitHub's side on top of it
+    /// (`head`, kept under `refs/pull/7/head` alone) and the branch deleted: (tree, tip, head).
+    fn merged_behind(root: &Path) -> (PathBuf, String, String) {
+        let (origin, co, web) = (root.join("origin"), root.join("co"), root.join("web"));
+        let rev = |d: &Path| crate::worktree::git(d, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::create_dir_all(&origin).unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        let url = origin.to_str().unwrap();
+        sh(root, &["clone", "-q", url, "co"]);
+        sh(&co, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        sh(&co, &["push", "-q", "origin", "HEAD:main"]);
+        let tree = root.join("tree");
+        let t = tree.to_str().unwrap();
+        sh(&co, &["worktree", "add", "-q", "-b", "feat", t]);
+        sh(&tree, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        sh(&tree, &["push", "-q", "origin", "feat"]);
+        sh(root, &["clone", "-q", "-b", "feat", url, "web"]);
+        sh(&web, &["commit", "-q", "--allow-empty", "-m", "Merge main"]);
+        sh(&web, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        sh(&co, &["push", "-q", "origin", ":feat"]);
+        (tree, rev(&co.join("../tree")), rev(&web))
+    }
+
+    fn merged_pr(number: u64, branch: &str, state: &str, tip: &str) -> crate::worktree::Pr {
+        crate::worktree::Pr {
+            branch: branch.into(),
+            state: state.into(),
+            tip: tip.into(),
+            number,
+        }
+    }
+
+    /// #1896: a tip behind the head of a merged PR of its branch is in that PR; nothing else is.
+    #[test]
+    fn a_tip_behind_a_merged_prs_head_is_in_it() {
+        use crate::worktree::in_merged_pr;
+        let root = tmp("behind");
+        let (tree, tip, head) = merged_behind(&root);
+        let has = |sha: &str| {
+            crate::worktree::git(&tree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some()
+        };
+        let ask = |branch: &str, tip: &str, pr: crate::worktree::Pr| {
+            in_merged_pr(&tree, branch, tip, &[pr])
+        };
+        assert!(!has(&head), "the head has to be fetched");
+        let unread = ask("feat", &tip, merged_pr(8, "feat", "MERGED", &head));
+        assert_eq!(unread, Err("PR #8's head could not be fetched".into()));
+        // Another branch's PR that holds the tip, and a closed one, prove nothing: not asked.
+        let other = ask("feat", &tip, merged_pr(7, "other", "MERGED", &head));
+        assert_eq!(other, Ok(false));
+        let closed = ask("feat", &tip, merged_pr(7, "feat", "CLOSED", &head));
+        assert_eq!(closed, Ok(false));
+        assert!(!has(&head));
+        let merged = || merged_pr(7, "feat", "MERGED", &head);
+        assert_eq!(ask("feat", &tip, merged()), Ok(true));
+        assert_eq!(ask("feat", &head, merged()), Ok(true));
+        sh(&tree, &["commit", "-q", "--allow-empty", "-m", "beside"]);
+        let beside = crate::worktree::git(&tree, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(ask("feat", &beside, merged()), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_tree_behind_its_merged_prs_head_is_no_unpushed_work() {
+        let root = tmp("behind-gh");
+        let (tree, tip, head) = merged_behind(&root);
+        // The slug is read from a GitHub URL, which no test fetches from: the head comes first.
+        // `a_tip_behind_a_merged_prs_head_is_in_it` covers the fetch.
+        sh(&tree, &["fetch", "-q", "origin", "refs/pull/7/head"]);
+        let url = "https://github.com/o/r";
+        sh(&tree, &["remote", "set-url", "origin", url]);
+        let gh = root.join("gh");
+        let prs = format!(
+            r#"[{{"headRefName":"feat","state":"MERGED","headRefOid":"{head}","number":7}}]"#
+        );
+        crate::write_script(
+            &gh,
+            &format!("#!/bin/sh\n[ $1 = api ] && echo 0 || echo '{prs}'\n"),
+        );
+        let gh = gh.to_str().unwrap();
+        assert_eq!(pr_head_with(gh, &tree, &tip).await, Ok(true));
+        sh(&tree, &["switch", "-q", "--detach"]);
+        assert_eq!(
+            pr_head_with(gh, &tree, &tip).await,
+            Ok(false),
+            "no branch, no PR of it"
         );
     }
 
@@ -4958,8 +5172,8 @@ mod tests {
         std::fs::write(sub.join(".git"), "gitdir: ../repo/.git/modules/sub\n").unwrap();
         assert!(!is_linked(&sub));
     }
-    fn cfg28() -> crate::setup::SweepConfig {
-        crate::setup::SweepConfig::default()
+    fn cfg28() -> crate::fleet_config::SweepConfig {
+        crate::fleet_config::SweepConfig::default()
     }
 
     fn ancient(p: &Path) {
@@ -5631,6 +5845,30 @@ mod tests {
         repo
     }
 
+    /// #1897: `clean.sh` is found by its place, and `[sweep] clean` wins over it.
+    #[tokio::test]
+    async fn a_repos_clean_script_is_found_by_its_place() {
+        let root = tmp("t1897clean");
+        let repo = repo_with_clean(&root);
+        let script = repo.join(REPO_CLEAN_SH);
+        crate::write_script(&script, "#!/bin/sh\n");
+        let commit = || {
+            sh(&repo, &["add", "-A"]);
+            sh(&repo, &["commit", "-q", "-m", "x"]);
+            sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        };
+        commit();
+        let argv = repo_clean(&repo).await.unwrap().unwrap();
+        assert_eq!(argv, ["./clean.sh", "x"], "the key wins");
+        std::fs::remove_file(repo.join(".agent-fleet/fleet.toml")).unwrap();
+        commit();
+        let argv = repo_clean(&repo).await.unwrap().unwrap();
+        assert_eq!(argv, [REPO_CLEAN_SH]);
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        let e = repo_clean(&repo).await.unwrap_err();
+        assert!(e.contains("differs from origin/HEAD"), "{e}");
+    }
+
     #[tokio::test]
     async fn a_repos_clean_is_committed_and_an_uncommitted_edit_is_never_run() {
         let root = tmp("t430toml");
@@ -5975,6 +6213,7 @@ mod tests {
                     tip: "t1",
                     prs: &[],
                     ahead: 0,
+                    in_pr: false,
                     holders: &[],
                     shell_panes: &panes,
                     unseen: 0,
@@ -6046,6 +6285,7 @@ mod tests {
                     tip,
                     prs,
                     ahead,
+                    in_pr: false,
                     holders,
                     shell_panes: &panes,
                     unseen,
@@ -6550,6 +6790,7 @@ mod tests {
             tip: "t1",
             prs: &[],
             ahead,
+            in_pr: false,
             holders: &[],
             shell_panes: &none,
             unseen: 0,

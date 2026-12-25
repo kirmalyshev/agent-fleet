@@ -3,8 +3,13 @@ name: Rust
 on:
   push:
     branches: [ "main" ]
+    # A version tag makes a release (#1834): the same jobs build its programs, `release` puts
+    # them out.
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
+    # `labeled`: so that adding `mac` starts the run that has the macOS job.
+    types: [opened, synchronize, reopened, labeled]
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,7 +27,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Every job but `publish` only reads, whatever the repository's default is.
+# Every job but `publish` and `release` only reads, whatever the repository's default is.
 permissions:
   contents: read
 
@@ -42,6 +47,22 @@ jobs:
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
+
+  # What a Mac compiles, checked without one (#1751). Not required; a red one stops the merge queue.
+  # On main too, only so that its cache is saved there: without one the job is the slowest (95 s
+  # against 40).
+  clippy-mac:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: ./.github/actions/rust-cache
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clippy for the Mac target
+      timeout-minutes: 7
+      run: scripts/clippy-mac.sh
 
   test:
     runs-on: ubuntu-latest
@@ -63,39 +84,45 @@ jobs:
         # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
+        # `tests/two_hosts.rs` starts six real agents and takes 34 s: on main only (#1643).
+        AGENT_FLEET_SKIP_TWO_HOSTS: ${{ github.event_name == 'pull_request' && '1' || '' }}
       run: scripts/ci-test.sh
+    # The same live tests on a newer tmux than the distribution's: from 3.7 it changes what a
+    # paste brings, and 3.8a refuses keys past a read-only client (#1867). Built once, then
+    # cached: about 10 s to build, plus the headers.
+    - name: Cache the newer tmux
+      id: new-tmux
+      timeout-minutes: 3
+      continue-on-error: true
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/new-tmux
+        key: new-tmux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-new-tmux.sh') }}
+    - name: Build the newer tmux
+      if: steps.new-tmux.outputs.cache-hit != 'true'
+      timeout-minutes: 8
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libevent-dev libncurses-dev bison
+        scripts/ci-new-tmux.sh "$HOME/new-tmux"
+    - name: The live tmux tests on the newer tmux
+      timeout-minutes: 8
+      env:
+        AGENT_FLEET_REQUIRE_TMUX: "1"
+      run: |
+        export PATH="$HOME/new-tmux:$PATH"
+        tmux -V
+        cargo test --bins -- tmux
     # The next run links them anew: saved, they are only restore time (about 300 MB).
     - name: Keep the linked binaries out of the cache
       if: github.event_name == 'push'
       timeout-minutes: 1
       run: find target/debug -type f -executable -size +50M -delete
 
-  # Which PRs take the macOS build before the merge (#1433). A push to main always runs it, so
-  # this job does not.
-  changes:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      macos: ${{ steps.paths.outputs.macos }}
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        # HEAD is GitHub's merge of the PR, HEAD^1 the base: their diff is the PR's change.
-        fetch-depth: 2
-    - id: paths
-      timeout-minutes: 1
-      run: |
-        diff=$(git diff --name-only --no-renames HEAD^1 HEAD)
-        echo "macos=$(printf '%s\n' "$diff" | scripts/ci-macos-needed.sh)" >>"$GITHUB_OUTPUT"
-
   build-macos:
-
-    needs: changes
-    # Skipped, it takes no macOS place and counts as success. Only an explicit `false` skips: a
-    # `changes` job that failed, or did not run, leaves the output empty.
-    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
+    # Every push to main, and a PR only when it asks with the label `mac` (#1751): a Mac host
+    # takes only a published commit, and nothing is published unless this passed on it.
+    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')
     # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
@@ -110,8 +137,10 @@ jobs:
     # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
     # The first Intel run without debug info on a PR, with no cache (#1519), was slower: Clippy
     # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
-    # job's covers both steps and the setup.
-    timeout-minutes: 40
+    # job's covers both steps and the setup: 1.4x those 24 min. A frozen machine runs past a
+    # step's limit and only this one ends it, holding one of the few Macs until then: 15 of 381
+    # jobs did in 2 days (#1563).
+    timeout-minutes: 34
     # No incremental results: they make each cache several times larger, the 10 GB are shared,
     # and this job comes after the merge (#1525).
     env:
@@ -135,24 +164,41 @@ jobs:
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
-    # For the live tmux tests (#1528), which otherwise skip and pass. No bottle for Intel macOS:
-    # Homebrew builds it from source.
-    - name: Install tmux
-      timeout-minutes: 8
-      env:
-        HOMEBREW_NO_AUTO_UPDATE: "1"
-        HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      run: command -v tmux || brew install tmux
     - name: Run tests
       timeout-minutes: 22
-      env:
-        AGENT_FLEET_REQUIRE_TMUX: "1"
       run: cargo test --verbose
     # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
     # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
     - name: Host install refuses off Linux
       timeout-minutes: 3
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
+    # The formula on a Mac (#1834), from the binary the tests built. Only on a PR that changes it,
+    # so that Homebrew never holds up main's builds. This runner is Intel, which no release is
+    # built for, hence MAC_TARGET. Its dependencies are cut out of this copy: `brew test` wants
+    # each installed, and Intel may have no bottles. No `brew style` or `brew audit` either: on
+    # Intel, Homebrew builds their lint tools from source.
+    - name: The Homebrew formula installs
+      if: github.event_name == 'pull_request'
+      timeout-minutes: 8
+      env:
+        BASE: origin/${{ github.base_ref }}
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        MAC_TARGET: x86_64-apple-darwin
+      run: |
+        if git diff --quiet "$BASE"... -- packaging scripts/homebrew-formula.sh; then exit 0; fi
+        d="$RUNNER_TEMP/release"
+        mkdir -p "$d"
+        cp target/debug/agent-fleet "$d/agent-fleet-$MAC_TARGET"
+        cp target/debug/agent-fleet "$d/agent-fleet-x86_64-unknown-linux-gnu"
+        (cd "$d" && shasum -a 256 agent-fleet-* >SHA256SUMS)
+        version=$(target/debug/agent-fleet --version | awk '{print $2}')
+        brew tap-new --no-git local/fleet
+        scripts/homebrew-formula.sh "$version" "$d/SHA256SUMS" "file://$d" |
+          sed '/^  depends_on "/d' >"$(brew --repository local/fleet)/Formula/agent-fleet.rb"
+        brew trust --formula local/fleet/agent-fleet
+        brew install local/fleet/agent-fleet
+        brew test local/fleet/agent-fleet
+        brew uninstall agent-fleet
 
   # The web tests on three machines (#1563). `web/test/shards.ts` says which files each takes. They
   # need no Rust: they run the committed page. The one that needs the hub is in `host-install`.
@@ -187,20 +233,64 @@ jobs:
       run: npm ci
     # The committed page is what `web/` builds, so `cargo build` needs no Node (#1253).
     - name: Build
-      if: matrix.shard == 1
+      if: matrix.shard == 3
       timeout-minutes: 3
       run: npm run build
     - name: The committed page is fresh
-      if: matrix.shard == 1
+      if: matrix.shard == 3
       timeout-minutes: 1
-      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md
+      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md
+    - uses: ./.github/actions/playwright-cache
+      timeout-minutes: 3
+      continue-on-error: true
     # No `--with-deps`: the runner has the browser's libraries; it would add only fonts.
     - name: Install the test browser
       timeout-minutes: 5
-      run: npx playwright install --only-shell chromium
+      run: ../scripts/playwright-install.sh
     - name: Tests
       timeout-minutes: 5
       run: npm run test:shard -- ${{ matrix.shard }}
+
+  # Start new on an iPhone (#1643), in WebKit, which no other job installs. On main only: the
+  # download is 23 s and the job 40 s (#1563 wants CI under a minute), and `web` does not count it.
+  web-webkit:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: actions/setup-node@v4
+      timeout-minutes: 5
+      with:
+        node-version: 22
+    - id: modules
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      timeout-minutes: 3
+      continue-on-error: true
+      with:
+        path: web/node_modules
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - name: Install the web packages
+      if: steps.modules.outputs.cache-hit != 'true'
+      timeout-minutes: 5
+      run: npm ci
+    # `--with-deps`: the runner lacks libraries WebKit needs. Two bounded tries, as the other
+    # browser (#1488), longer for those libraries. Not cached: an entry under the shards' key would
+    # lack their browser for good.
+    - name: Install WebKit
+      timeout-minutes: 6
+      env:
+        PLAYWRIGHT_TRY_SECONDS: "150"
+      run: ../scripts/playwright-install.sh --with-deps webkit
+    - name: Tests
+      timeout-minutes: 3
+      env:
+        AGENT_FLEET_REQUIRE_WEBKIT: "1"
+      run: npm run test:shard -- webkit
 
   # One check for the web tests: it passes only when each part did; a skipped job would count as
   # success.
@@ -239,6 +329,9 @@ jobs:
       with:
         path: web/node_modules
         key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/package-lock.json') }}
+    - uses: ./.github/actions/playwright-cache
+      timeout-minutes: 3
+      continue-on-error: true
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
@@ -252,7 +345,7 @@ jobs:
         (
           cd web
           if [ "$MODULES_CACHED" != true ]; then npm ci; fi
-          npx playwright install --only-shell chromium
+          ../scripts/playwright-install.sh
         ) >"$RUNNER_TEMP/web-setup.log" 2>&1 &
         cargo build
         wait "$!" || { cat "$RUNNER_TEMP/web-setup.log"; exit 1; }
@@ -319,7 +412,6 @@ jobs:
   # must not reach a program the machines run. Built on Intel: an arm64 runner did not come within
   # 19 minutes (tests/ci_workflow.rs).
   binary-macos:
-    # `changes` is skipped on a push, and a skip runs down the chain without a status function.
     if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}
     needs: build-macos
     runs-on: macos-26-intel
@@ -356,7 +448,6 @@ jobs:
   # Only a commit whose checks are all green is published. The one job that may write: it runs no
   # code of the crate or its dependencies.
   publish:
-    # `changes` is skipped on a push: without a status function here, so would this be.
     if: >-
       !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       needs.clippy.result == 'success' &&
@@ -426,6 +517,183 @@ jobs:
         gh release list --limit 200 --json tagName,createdAt --jq '[.[]
           | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
         while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
+
+  # The release of a version tag (#1834): the programs the jobs above built of its commit, their
+  # SHA-256 and their attestation. Nothing deletes it: `publish` keeps the newest 20 of `build-*`
+  # only. Like `publish`, it may write and runs no code of the crate or its dependencies.
+  release:
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.clippy.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.build-macos.result == 'success' &&
+      needs.web.result == 'success' &&
+      needs.host-install.result == 'success' &&
+      needs.binary.result == 'success' &&
+      needs.binary-macos.result == 'success'
+    needs: [clippy, test, build-macos, web, host-install, binary, binary-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+    # A host follows a release by its version (src/follow.rs): a tag that says another than the
+    # programs do, or names a commit that was never merged, is not released.
+    - name: The tag is the crate's version, on main
+      timeout-minutes: 3
+      run: |
+        version=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$GITHUB_SHA" |
+          sed -n '/^\[package\]/,/^$/s/^version = "\(.*\)"$/\1/p')
+        if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          echo "::error::the tag is $GITHUB_REF_NAME and Cargo.toml says version $version"
+          exit 1
+        fi
+        # How the commit stands to main: `behind` it or `identical` is a commit of main.
+        status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+        case $status in
+          behind | identical) ;;
+          *)
+            echo "::error::$GITHUB_REF_NAME is not on main ($status)"
+            exit 1
+            ;;
+        esac
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      timeout-minutes: 3
+      with:
+        pattern: agent-fleet-*
+        merge-multiple: true
+    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      timeout-minutes: 3
+      with:
+        subject-path: agent-fleet-*
+    - name: Release
+      timeout-minutes: 5
+      run: |
+        # A run cut off during the upload leaves a draft: made anew, the tag stays.
+        draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || true)
+        if [ "$draft" = false ]; then exit 0; fi
+        if [ "$draft" = true ]; then gh release delete "$GITHUB_REF_NAME" --yes; fi
+        sha256sum agent-fleet-* > SHA256SUMS
+        gh release create "$GITHUB_REF_NAME" agent-fleet-* SHA256SUMS --verify-tag --latest \
+          --title "agent-fleet $GITHUB_REF_NAME" \
+          --notes "Check a program with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
+
+  # The release reaches Homebrew by itself (#1834). The environment admits only `v*` tags, and its
+  # deploy key, which can write to the tap and nothing else, goes to the one step that pushes.
+  # Without the key the job says so and the hand steps in CONTRIBUTING.md stand.
+  homebrew:
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.release.result == 'success'
+    needs: [release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: homebrew-tap
+    concurrency:
+      group: homebrew-tap
+    outputs:
+      current: ${{ steps.commit.outputs.current }}
+    steps:
+    - name: Whether there is a key
+      id: key
+      timeout-minutes: 1
+      env:
+        HAS_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
+      run: |
+        echo "has=$HAS_KEY" >>"$GITHUB_OUTPUT"
+        if [ "$HAS_KEY" != true ]; then
+          echo "::notice::no HOMEBREW_TAP_DEPLOY_KEY: the tap is filled by hand (CONTRIBUTING.md, Releases)"
+        fi
+    - uses: actions/checkout@v4
+      if: steps.key.outputs.has == 'true'
+      timeout-minutes: 3
+      with:
+        persist-credentials: false
+    - name: Commit the release's formula
+      id: commit
+      if: steps.key.outputs.has == 'true'
+      timeout-minutes: 3
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        version=${GITHUB_REF_NAME#v}
+        tap="$RUNNER_TEMP/tap"
+        gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -D "$RUNNER_TEMP/release"
+        git clone -q "https://github.com/$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" "$tap"
+        git -C "$tap" config user.name 'github-actions[bot]'
+        git -C "$tap" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        scripts/homebrew-tap-update.sh "$version" "$RUNNER_TEMP/release/SHA256SUMS" "$tap"
+        if grep -q "/releases/download/v$version/" "$tap/Formula/agent-fleet.rb"; then
+          echo "current=true" >>"$GITHUB_OUTPUT"
+        fi
+    - name: Push it to the tap
+      if: steps.key.outputs.has == 'true'
+      timeout-minutes: 3
+      env:
+        KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+      run: |
+        umask 077
+        trap 'rm -f "$RUNNER_TEMP/tap-key"' EXIT
+        printf '%s\n' "$KEY" >"$RUNNER_TEMP/tap-key"
+        # GitHub's published host key, so that the first connection is not trusted blindly.
+        echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$RUNNER_TEMP/tap-hosts"
+        export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/tap-hosts"
+        git -C "$RUNNER_TEMP/tap" push "git@github.com:$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" HEAD:main
+
+  # What a person would type, on a clean machine of each system Homebrew serves. No secret here.
+  homebrew-proof:
+    if: >-
+      !cancelled() && needs.homebrew.result == 'success' && needs.homebrew.outputs.current == 'true'
+    needs: [homebrew]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+    - name: brew install by the full name, then the formula's test
+      timeout-minutes: 25
+      run: |
+        # A Linux runner has Homebrew, off its PATH.
+        if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"; fi
+        brew install kirmalyshev/tap/agent-fleet
+        brew test kirmalyshev/tap/agent-fleet
+        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet ${GITHUB_REF_NAME#v} "
+
+  # The live tmux tests on a Mac (#1528): another `sh`, `ps` and tmux than Linux. A job of its own
+  # on Apple Silicon, where Homebrew has tmux ready: on Intel it builds it and what it needs from
+  # source, 40 minutes. After the merge only, and no job needs it, so a failure is reported on
+  # its own and holds no build back. No concurrency group: a replaced waiting job would end the
+  # run `cancelled`.
+  tmux-mac:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - name: Install tmux
+      timeout-minutes: 8
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: command -v tmux || brew install tmux
+    - name: The live tmux tests
+      timeout-minutes: 20
+      env:
+        AGENT_FLEET_REQUIRE_TMUX: "1"
+      run: tmux -V && cargo test --bins -- tmux
 
   # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
   lint-agents:

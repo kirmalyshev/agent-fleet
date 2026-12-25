@@ -13,37 +13,18 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use rustix::fs::{FlockOperation, flock};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent_id::agent_place;
+use crate::fleet_config::MergeConfig as Config;
+use crate::git::{answer as git, scrub_git_env};
+use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod rebuild;
 mod serve;
 
 pub(crate) use serve::serve;
-
-/// fleet.toml's `[merge]`, read from the PR's base branch so a PR cannot change its own gate.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// A script in the repository, run in this machine's checkout with the head sha as $1.
-    /// Absent: the repository's required CI checks decide.
-    #[serde(default)]
-    pub gate: Option<String>,
-    /// The fleet host that runs the merge (and so the gate). Absent: the host the CLI runs on.
-    #[serde(default)]
-    pub host: Option<String>,
-    /// Refuse a PR whose head does not contain the base's tip (#595). Set it only once every
-    /// host runs a binary that knows the key: an older one refuses the whole table.
-    #[serde(default)]
-    pub up_to_date: bool,
-    /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
-    /// in place of the machine-wide keys. A repository's file refuses it.
-    #[serde(default)]
-    pub repos: BTreeMap<String, Config>,
-}
 
 /// The profiles' review routing in fleet.toml, parsed without validating the rest of the file:
 /// a worker profile's `review`, and the reviewer profile's prefix and host pin for naming the
@@ -114,7 +95,7 @@ fn file_merge(src: &str) -> Result<Config> {
     }
     let c = toml::from_str::<File>(src)?.merge;
     if let Some(g) = &c.gate {
-        crate::spawn::check_ready(g).map_err(|e| anyhow!("[merge] gate {g:?}: {e}"))?;
+        crate::fleet_config::check_ready(g).map_err(|e| anyhow!("[merge] gate {g:?}: {e}"))?;
     }
     Ok(c)
 }
@@ -303,6 +284,15 @@ pub struct Ask<'a> {
     /// The unit of every wait (1 s; the tests use 0): `mergeable` 5 × 6, checks 27 × 20, the
     /// merge's landing 5 × 3.
     pub tick: Duration,
+    /// How long one `gh` of the merge may run (`crate::gh::LIMIT`; a test uses less). One that
+    /// gives no answer refuses the merge.
+    pub gh_limit: Duration,
+}
+
+impl Ask<'_> {
+    async fn run_gh(&self, args: &[&str], ok_codes: &[i32]) -> Result<String> {
+        gh_within(self.gh, args, ok_codes, self.gh_limit).await
+    }
 }
 
 /// A merged PR.
@@ -335,13 +325,11 @@ fn not_found(e: &anyhow::Error) -> bool {
 /// `gh args`' stdout; Err carries its stderr. `ok_codes` are exit codes that still answer
 /// (`gh pr checks` exits 8 while checks are pending).
 async fn gh(bin: &str, args: &[&str], ok_codes: &[i32]) -> Result<String> {
-    let out = tokio::process::Command::new(bin)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("run gh {}", args.join(" ")))?;
+    gh_within(bin, args, ok_codes, crate::gh::LIMIT).await
+}
+
+async fn gh_within(bin: &str, args: &[&str], ok_codes: &[i32], limit: Duration) -> Result<String> {
+    let out = crate::gh::output(bin, args, limit).await?;
     let code = out.status.code().unwrap_or(-1);
     // An allowed failure still has to answer: empty stdout is the plain failure it looks like.
     if !out.status.success() && (!ok_codes.contains(&code) || out.stdout.is_empty()) {
@@ -366,20 +354,20 @@ struct Pr {
 
 async fn pr_view(a: &Ask<'_>) -> Result<Pr> {
     let n = a.pr.to_string();
-    let out = gh(
-        a.gh,
-        &[
-            "pr",
-            "view",
-            &n,
-            "-R",
-            a.repo,
-            "--json",
-            "state,headRefOid,baseRefName,mergeable,mergeCommit",
-        ],
-        &[],
-    )
-    .await?;
+    let out = a
+        .run_gh(
+            &[
+                "pr",
+                "view",
+                &n,
+                "-R",
+                a.repo,
+                "--json",
+                "state,headRefOid,baseRefName,mergeable,mergeCommit",
+            ],
+            &[],
+        )
+        .await?;
     let v: Value = serde_json::from_str(&out).context("gh pr view: bad JSON")?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let pr = Pr {
@@ -455,7 +443,8 @@ fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
         bail!("[merge.repos.{k:?}] cannot hold [merge.repos]");
     }
     if let Some(g) = &own.gate {
-        crate::spawn::check_ready(g).map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
+        crate::fleet_config::check_ready(g)
+            .map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
     }
     Ok(own)
 }
@@ -576,7 +565,7 @@ fn silent(
     now: DateTime<Utc>,
 ) -> bool {
     let last = state.hosts.get(host).map_or(since, |h| h.ts);
-    now - last > crate::doctor::HOST_LIVE
+    !crate::doctor::host_live(last, now)
 }
 
 /// The reviewer a READY whose spawn is not folded yet will become, or why none can start. The
@@ -756,7 +745,7 @@ fn review_due(
             })
         }
         _ => {
-            let sp = crate::spawn::find_spawn(state, &ready.worker);
+            let sp = crate::state::find_spawn(state, &ready.worker);
             let profile = crate::review::worker_profile(sp, ready)?;
             let wr = worker_repo_of(state, repo, ready);
             if let Some(why) = cfg.unreadable.get(&wr) {
@@ -788,7 +777,7 @@ fn worker_repo_of(
     repo: &str,
     ready: &crate::pr_lifecycle::Ready,
 ) -> String {
-    let sp = crate::spawn::find_spawn(state, &ready.worker);
+    let sp = crate::state::find_spawn(state, &ready.worker);
     crate::review::worker_repo(sp, ready)
         .unwrap_or(repo)
         .to_string()
@@ -1007,9 +996,7 @@ fn contents_url(repo: &str, path: &str, base: &str) -> String {
 /// is an ancestor of the PR's. A pin that cannot be proved forward is refused like a rewind.
 async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let files = format!("repos/{}/pulls/{}/files", a.repo, a.pr);
-    let out = gh(
-        a.gh,
-        &[
+    let out = a.run_gh(&[
             "api",
             "--paginate",
             &files,
@@ -1032,18 +1019,18 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
         let at_base = contents_url(a.repo, &path, base);
         // A `-1 +1` patch is a pin the merge base had: one the base branch lacks (removed there,
         // or a token that cannot read it) is not provably forward, so it refuses too.
-        let main = gh(
-            a.gh,
-            &[
-                "api",
-                &at_base,
-                "--jq",
-                "[.type, .sha, (.submodule_git_url // \"\")] | @json",
-            ],
-            &[],
-        )
-        .await
-        .with_context(|| format!("#{}: {path}'s pin on {base} is unreadable", a.pr))?;
+        let main = a
+            .run_gh(
+                &[
+                    "api",
+                    &at_base,
+                    "--jq",
+                    "[.type, .sha, (.submodule_git_url // \"\")] | @json",
+                ],
+                &[],
+            )
+            .await
+            .with_context(|| format!("#{}: {path}'s pin on {base} is unreadable", a.pr))?;
         let (kind, old, url): (String, String, String) =
             serde_json::from_str(main.trim()).context("gh api contents: bad JSON")?;
         if kind != "submodule" || old == new {
@@ -1051,22 +1038,22 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
         }
         let forward = match github_slug(&url, a.repo) {
             None => Err(format!("{url} is not on GitHub")),
-            Some(sub) => gh(
-                a.gh,
-                &[
-                    "api",
-                    &format!("repos/{sub}/compare/{old}...{new}"),
-                    "--jq",
-                    ".status",
-                ],
-                &[],
-            )
-            .await
-            .map_err(|e| format!("{e:#}"))
-            .and_then(|st| match st.trim() {
-                "ahead" | "identical" => Ok(()),
-                st => Err(format!("{sub} says the PR's pin is {st} of {base}'s")),
-            }),
+            Some(sub) => a
+                .run_gh(
+                    &[
+                        "api",
+                        &format!("repos/{sub}/compare/{old}...{new}"),
+                        "--jq",
+                        ".status",
+                    ],
+                    &[],
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|st| match st.trim() {
+                    "ahead" | "identical" => Ok(()),
+                    st => Err(format!("{sub} says the PR's pin is {st} of {base}'s")),
+                }),
         };
         if let Err(why) = forward {
             let what = format!("{path} moves from {base}'s {old} to {new}, not forward ({why})");
@@ -1080,53 +1067,6 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
         }
     }
     Ok(())
-}
-
-/// Environment that would point git at another repository or inject configuration. SSH and
-/// credential helpers stay inherited; these never do.
-fn scrub_git_env(cmd: &mut tokio::process::Command) {
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
-        cmd.env_remove(key);
-    }
-    for (key, _) in std::env::vars_os() {
-        let key = key.to_string_lossy();
-        if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
-            cmd.env_remove(key.as_ref());
-        }
-    }
-}
-
-/// `git -C dir args`: Ok(stdout) on exit 0, Err(stderr) otherwise.
-async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(std::process::Stdio::null());
-    scrub_git_env(&mut cmd);
-    let out = cmd
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("run git: {e}"))?;
-    let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-    if out.status.success() {
-        Ok(said(&out.stdout))
-    } else {
-        Err(said(&out.stderr))
-    }
 }
 
 /// Where a gate runs: the connected checkout when it is itself on the base branch, else a
@@ -1452,6 +1392,63 @@ fn pipe_holders(pipes: &[Option<PathBuf>]) -> Vec<(u32, String)> {
         .collect()
 }
 
+/// How far a gate got: what holds it back, or that it has started.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GateStep {
+    Waits(crate::event::MergeWait),
+    Starts,
+}
+
+/// `GATE_LOCK`, with `on` told each second whose gate holds it while another's does. Its holder
+/// writes `<pr> <pid>` into the file and takes it out when it lets go.
+async fn gate_lock(lock: &Path, pr: u64, on: &(dyn Fn(GateStep) + Sync)) -> Result<Holding> {
+    let locked = crate::lock::lock_file(lock, GATE_MAX, "another merge gate");
+    tokio::pin!(locked);
+    let mut every = tokio::time::interval(Duration::from_secs(1));
+    let held = loop {
+        tokio::select! {
+            biased;
+            held = &mut locked => break held?,
+            _ = every.tick() => on(GateStep::Waits(holder(lock))),
+        }
+    };
+    // A note only: a lock no one can name is still a lock.
+    let _ = std::fs::write(lock, format!("{pr} {}", std::process::id()));
+    Ok(Holding {
+        lock: lock.to_path_buf(),
+        _held: held,
+    })
+}
+
+/// A held `GATE_LOCK`.
+struct Holding {
+    lock: PathBuf,
+    _held: crate::lock::Held,
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        // While still held, so it is never the next holder's note that goes.
+        let _ = std::fs::write(&self.lock, "");
+    }
+}
+
+/// Whose gate holds `lock`. A note whose writer is gone names nobody: a gate of an older binary
+/// writes none, and would otherwise be taken for the one that last did.
+fn holder(lock: &Path) -> crate::event::MergeWait {
+    let note = std::fs::read_to_string(lock).unwrap_or_default();
+    let mut words = note.split_whitespace();
+    let pr = words.next().and_then(|w| w.parse().ok());
+    let pid = words.next().and_then(|w| w.parse().ok());
+    match (pr, pid.and_then(crate::scan::started_of)) {
+        (Some(pr), Some(_)) => crate::event::MergeWait::Gate { pr },
+        _ => crate::event::MergeWait::Other {
+            text: "another merge gate runs first".into(),
+        },
+    }
+}
+
 /// The repository's gate, `<base tree>/<gate> <head>`. A checkout already on the base branch is
 /// proven and used in place; any other checkout only lends its git objects to a detached
 /// worktree of the base, so neither its branch nor its local edits can judge the PR.
@@ -1461,6 +1458,7 @@ async fn run_gate(
     base: &str,
     head: &str,
     say: &(dyn Fn(String) + Sync),
+    on: &(dyn Fn(GateStep) + Sync),
 ) -> Result<()> {
     let checkout = (a.checkout)()?;
     let checkout = checkout
@@ -1476,13 +1474,14 @@ async fn run_gate(
     .await
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
     let lock = PathBuf::from(&common).join(GATE_LOCK);
-    let _held = crate::retire::lock_file(&lock, GATE_MAX, "another merge gate").await?;
+    let _held = gate_lock(&lock, a.pr, on).await?;
     // Looked at only once `GATE_LOCK` is held: a host that takes it after this look sees this
     // gate running. Returning gives `GATE_LOCK` back.
     let update = PathBuf::from(common).join(UPDATE_LOCK);
-    if update_held(&update) {
+    if crate::lock::is_held(&update) {
         return Err(UpdateFirst(update).into());
     }
+    on(GateStep::Starts);
     let (tree, at) = gate_tree(&checkout, base, gate)
         .await
         .map_err(|e| e.context(format!("#{}: refused", a.pr)))?;
@@ -1540,7 +1539,7 @@ async fn run_gate(
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let said = crate::spawn::tail(said.trim());
+    let said = crate::cmdline::tail(said.trim());
     // The gate's own last `MERGE GATE:` line names the failing step. `said` goes to the
     // terminal only; the bail is what reaches `merge.result`, and the implementer's CHANGES (#454).
     let step = said
@@ -1559,8 +1558,8 @@ async fn run_gate(
 }
 
 /// The gate of one `agent-fleet job-run` (#1412).
-pub(crate) async fn gate_job(s: &crate::job::Spec) -> Result<()> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync)) -> Result<()> {
+    let gh = crate::gh::bin();
     let checkout = || Ok(s.checkout.clone());
     let ask = Ask {
         gh: &gh,
@@ -1575,14 +1574,18 @@ pub(crate) async fn gate_job(s: &crate::job::Spec) -> Result<()> {
         machine: &Config::default(),
         checkout: &checkout,
         tick: Duration::from_secs(1),
+        gh_limit: crate::gh::LIMIT,
     };
-    run_gate(&ask, &s.gate, &s.base, &s.head, &|l| println!("{l}")).await
+    let say = |l| println!("{l}");
+    run_gate(&ask, &s.gate, &s.base, &s.head, &say, on).await
 }
 
 /// Where the host runs a gate apart from itself: its data dir and the request it serves.
 pub(crate) struct Detach<'a> {
     pub host: &'a crate::host::Host,
     pub request: &'a str,
+    /// Told how far the gate got, again and again while it waits.
+    pub on: &'a (dyn Fn(GateStep) + Sync),
 }
 
 impl Detach<'_> {
@@ -1615,7 +1618,7 @@ impl Detach<'_> {
         let update = update_lock(&spec.checkout).await?;
         // Asked only for a new job: a running one is followed over a due update.
         let start = |dir: &Path| {
-            if update_held(&update) {
+            if crate::lock::is_held(&update) {
                 return Err(UpdateFirst(update.clone()).into());
             }
             crate::job::start(dir, survives)
@@ -1625,34 +1628,15 @@ impl Detach<'_> {
             &spec,
             &start,
             say,
+            self.on,
             Duration::from_secs(1),
         )
         .await
     }
 }
 
-/// How the busy label of a merge the host runs starts: the update knows a merge by it.
-pub(crate) const MERGE_WORK: &str = "merge of ";
-
-pub(crate) fn merge_work(repo: &str, pr: u64) -> String {
-    format!("{MERGE_WORK}{repo}#{pr}")
-}
-
 /// The lock a gate run holds, in its checkout's git common dir.
 const GATE_LOCK: &str = "agent-fleet-merge.lock";
-
-/// The lock a host holds, beside `GATE_LOCK`, while its due self-update goes first (#1468). It
-/// frees itself when the host restarts or dies.
-const UPDATE_LOCK: &str = "agent-fleet-merge-update.lock";
-
-/// `checkout`'s `UPDATE_LOCK`.
-pub(crate) async fn update_lock(checkout: &Path) -> Result<PathBuf> {
-    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = git(checkout, &args)
-        .await
-        .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
-    Ok(PathBuf::from(common).join(UPDATE_LOCK))
-}
 
 /// A gate not started because a host holds `UPDATE_LOCK` at this path.
 #[derive(Debug)]
@@ -1669,19 +1653,10 @@ impl std::error::Error for UpdateFirst {}
 impl UpdateFirst {
     /// Returns once no host holds the lock; the caller runs its merge again.
     pub(crate) async fn wait(&self) {
-        while update_held(&self.0) {
+        while crate::lock::is_held(&self.0) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-}
-
-/// Whether a host holds the `UPDATE_LOCK` at `lock`. A shared probe, dropped at once: waiting
-/// gates do not see each other. A lock that cannot be read holds nothing.
-fn update_held(lock: &Path) -> bool {
-    use rustix::fs::{FlockOperation, flock};
-    std::fs::File::open(lock).is_ok_and(|f| {
-        flock(&f, FlockOperation::NonBlockingLockShared) == Err(rustix::io::Errno::WOULDBLOCK)
-    })
 }
 
 /// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
@@ -1691,9 +1666,7 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
         return false;
     };
     // Only a held lock is a running gate: one that cannot be opened names none (#1413).
-    std::fs::File::open(PathBuf::from(common).join(GATE_LOCK)).is_ok_and(|f| {
-        flock(&f, FlockOperation::NonBlockingLockExclusive) == Err(rustix::io::Errno::WOULDBLOCK)
-    })
+    crate::lock::is_held(&PathBuf::from(common).join(GATE_LOCK))
 }
 
 /// How long a gate may run, and wait for another gate on this machine.
@@ -1715,7 +1688,8 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
     let args = [
         "pr", "view", &pr, "-R", a.repo, "--json", "body", "--jq", ".body",
     ];
-    let body = gh(a.gh, &args, &[])
+    let body = a
+        .run_gh(&args, &[])
         .await
         .with_context(|| format!("#{n}: {base} is red and the PR body is unreadable"))?;
     if crate::red_main::fix_named(&body, &reds) {
@@ -1760,7 +1734,7 @@ async fn required_checks(
     let mut rerun = Rerun::default();
     let polls = if pushed { PUSHED_POLLS } else { 27 };
     for poll in 0..polls {
-        let out = match gh(a.gh, &args, &[1, 8]).await {
+        let out = match a.run_gh(&args, &[1, 8]).await {
             Ok(out) => out,
             // A repository with no checks at all: gh exits 1, empty stdout, and says so on stderr.
             Err(e)
@@ -1873,12 +1847,12 @@ async fn rerun_unrun(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<bool> {
     for (_, job) in &jobs {
-        let read = gh(
-            a.gh,
-            &["api", &format!("repos/{}/actions/jobs/{job}", a.repo)],
-            &[],
-        )
-        .await;
+        let read = a
+            .run_gh(
+                &["api", &format!("repos/{}/actions/jobs/{job}", a.repo)],
+                &[],
+            )
+            .await;
         let ran = read
             .ok()
             .and_then(|o| serde_json::from_str::<Value>(&o).ok())
@@ -1888,8 +1862,7 @@ async fn rerun_unrun(
         }
     }
     for (name, job) in jobs {
-        gh(
-            a.gh,
+        a.run_gh(
             &[
                 "api",
                 "-X",
@@ -1919,8 +1892,7 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
         sha8(sha),
         reason
     );
-    gh(
-        a.gh,
+    a.run_gh(
         &["api", "-X", "POST", &path, "-f", &format!("body={body}")],
         &[],
     )
@@ -2093,7 +2065,7 @@ pub(crate) async fn run_detaching(
     if let Some(g) = &cfg.merge.gate {
         match detach {
             Some(d) => d.run_gate(a, g, &pr.base, &head, say).await,
-            None => run_gate(a, g, &pr.base, &head, say).await,
+            None => run_gate(a, g, &pr.base, &head, say, &|_| {}).await,
         }
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
@@ -2104,18 +2076,18 @@ pub(crate) async fn run_detaching(
     // their own can break each other (#595). So the base must not have moved past the head.
     // The base can still move between this read and `gh pr merge`; the check narrows the window.
     if cfg.merge.up_to_date {
-        let st = gh(
-            a.gh,
-            &[
-                "api",
-                &format!("repos/{}/compare/{}...{head}", a.repo, pr.base),
-                "--jq",
-                ".status",
-            ],
-            &[],
-        )
-        .await
-        .with_context(|| format!("#{n}: cannot tell whether the head contains {}", pr.base))?;
+        let st = a
+            .run_gh(
+                &[
+                    "api",
+                    &format!("repos/{}/compare/{}...{head}", a.repo, pr.base),
+                    "--jq",
+                    ".status",
+                ],
+                &[],
+            )
+            .await
+            .with_context(|| format!("#{n}: cannot tell whether the head contains {}", pr.base))?;
         if !matches!(st.trim(), "ahead" | "identical") {
             bail!(
                 "#{n}: {} moved since the head ({}); update the branch from {} and let its checks run again",
@@ -2144,26 +2116,35 @@ pub(crate) async fn run_detaching(
         main_gate(a, &pr.base, say).await?;
     }
     let nn = n.to_string();
-    gh(
-        a.gh,
-        &[
-            "pr",
-            "merge",
-            &nn,
-            "-R",
-            a.repo,
-            "--squash",
-            "--match-head-commit",
-            &head,
-        ],
-        &[],
-    )
-    .await?;
+    let issued = a
+        .run_gh(
+            &[
+                "pr",
+                "merge",
+                &nn,
+                "-R",
+                a.repo,
+                "--squash",
+                "--match-head-commit",
+                &head,
+            ],
+            &[],
+        )
+        .await;
+    // One that gave no answer may still have merged it: only GitHub showing that counts.
+    let unanswered = match issued {
+        Ok(_) => None,
+        Err(e) if crate::gh::timed_out(&e) => {
+            say(format!("#{n}: {e:#}: reading whether GitHub merged it"));
+            Some(e)
+        }
+        Err(e) => return Err(e),
+    };
     // From here the merge is issued: a read that fails or lags is not a refusal.
     for _ in 0..5 {
         tokio::time::sleep(a.tick * 3).await;
         match pr_view(a).await {
-            Ok(p) if p.state == "MERGED" => {
+            Ok(p) if p.state == "MERGED" && (unanswered.is_none() || p.head == head) => {
                 if let Some(reason) = a.skip_review
                     && let Err(e) = post_skip_review(a, &approved_sha, reason).await
                 {
@@ -2180,6 +2161,9 @@ pub(crate) async fn run_detaching(
             Ok(_) => {}
             Err(e) => say(format!("#{n}: reading the merged PR: {e:#}")),
         }
+    }
+    if let Some(e) = unanswered {
+        bail!("#{n}: gh pr merge gave no answer and the PR is not MERGED: ask again ({e:#})");
     }
     say(format!(
         "#{n}: gh pr merge answered, but the PR is not MERGED after 15 s (a merge queue, or GitHub lagging): check it"
@@ -2304,48 +2288,32 @@ pub async fn wait_result(
     client: &crate::client::Client,
     id: &str,
 ) -> Result<crate::event::MergeResult> {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    let mut last: Option<String> = None;
     let mut waits = None;
-    loop {
-        match client.state().await {
-            Ok(s) => {
-                if let Some(r) = s.merges.get(id).and_then(|m| m.result.clone()) {
-                    return Ok(r);
-                }
-                // Said when it appears and when it changes, not at each poll.
-                if let Some(why) = news(&mut waits, s.merges.get(id)) {
-                    eprintln!("waiting for the merge result: {why}");
-                }
-                last = None;
-            }
-            Err(e) if e.downcast_ref::<crate::client::Refused>().is_some() => {
-                bail!("waiting for the merge result: {e:#}");
-            }
-            Err(e) => {
-                let e = format!("{e:#}");
-                if last.as_deref() != Some(e.as_str()) {
-                    eprintln!("waiting for the merge result: the hub: {e}");
-                }
-                last = Some(e);
-            }
+    let result = |s: crate::state::State| {
+        let merge = s.merges.get(id);
+        let done = merge.and_then(|m| m.result.clone());
+        // Said when it appears and when it changes, not at each poll.
+        if done.is_none()
+            && let Some(why) = news(&mut waits, merge)
+        {
+            eprintln!("waiting for the merge result: {why}");
         }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "no merge.result for {id} within 75 min: the host may be down (or too old an agent-fleet to answer merge requests){}",
-                last.map(|e| format!("; last hub error: {e}"))
-                    .unwrap_or_default()
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
+        done
+    };
+    let poll = Duration::from_secs(2);
+    let done = crate::client::follow(|| client.state(), "merge result", poll, WAIT, result).await?;
+    done.map_err(|last| {
+        anyhow!(
+            "no merge.result for {id} within 75 min: the host may be down (or too old an agent-fleet to answer merge requests){last}"
+        )
+    })
 }
 
 /// This machine's checkout of `repo` for its gate: the connected one (`agent-fleet repo add`,
 /// in `machine`), else `here` when its `origin` is `repo`.
 pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Result<PathBuf> {
     let registered = machine
-        .map(crate::setup::registered)
+        .map(crate::fleet_config::registered)
         .transpose()?
         .and_then(|mut r| r.remove(repo));
     crate::retire::checkout_for(repo, registered, here)
@@ -2354,6 +2322,38 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1607: a gate behind another names it, and only while the holder that noted it lives.
+    #[tokio::test]
+    async fn a_gate_behind_another_names_whose_it_is() {
+        use super::{GateStep, gate_lock, holder};
+        use crate::event::MergeWait;
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("gate.lock");
+        let first = gate_lock(&lock, 6, &|_| {}).await.unwrap();
+        let told = std::sync::Mutex::new(Vec::new());
+        let on = |step| told.lock().unwrap().push(step);
+        let wait = Duration::from_millis(500);
+        assert!(
+            tokio::time::timeout(wait, gate_lock(&lock, 8, &on))
+                .await
+                .is_err()
+        );
+        let six = GateStep::Waits(MergeWait::Gate { pr: 6 });
+        assert_eq!(told.lock().unwrap().first(), Some(&six));
+        drop(first);
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap(),
+            "",
+            "let go, unnamed"
+        );
+        told.lock().unwrap().clear();
+        drop(gate_lock(&lock, 8, &on).await.unwrap());
+        assert!(told.lock().unwrap().is_empty(), "a free lock is no wait");
+        // A note left by a gate that died, over a holder that writes none.
+        std::fs::write(&lock, "6 4294967294").unwrap();
+        assert!(matches!(holder(&lock), MergeWait::Other { .. }));
+    }
 
     #[test]
     fn a_wait_is_said_when_it_appears_and_when_it_changes() {
@@ -2419,6 +2419,9 @@ mod tests {
 
     pub(super) const H: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    /// How long a test waits for a `gh` that hangs; the others of that test must end within it.
+    const HANG: Duration = Duration::from_secs(5);
+
     /// A fake `gh` answering from files in its own directory, logging every call to `calls`.
     pub(super) struct Fake {
         pub(super) dir: tempfile::TempDir,
@@ -2433,6 +2436,11 @@ mod tests {
                 r#"#!/bin/sh
 d={d}
 echo "$*" >> $d/calls
+if [ -f $d/hang ]; then
+  case "$*" in
+    "$(cat $d/hang)"*) [ -f $d/hang_merges ] && touch $d/merged; sleep 600 ;;
+  esac
+fi
 base=$(cat $d/base 2>/dev/null || echo main)
 case "$*" in
   "pr view 7 -R o/r --json state,headRefOid,baseRefName,mergeable,mergeCommit")
@@ -2532,6 +2540,9 @@ esac
             hub_now: Option<&HubNow>,
         ) -> (Result<Merged>, Vec<String>) {
             let gh = self.dir.path().join("gh").display().to_string();
+            // Only a call that hangs is waited out: no other test depends on the machine's speed.
+            let hangs = self.dir.path().join("hang").exists();
+            let gh_limit = if hangs { HANG } else { crate::gh::LIMIT };
             let checkout = self.dir.path().join("checkout");
             let said = std::sync::Mutex::new(vec![]);
             let co = move || Ok(checkout.clone());
@@ -2548,10 +2559,50 @@ esac
                 machine: &self.machine,
                 checkout: &co,
                 tick: Duration::ZERO,
+                gh_limit,
             };
             let r = run(&a, &|l| said.lock().unwrap().push(l)).await;
             (r, said.into_inner().unwrap())
         }
+    }
+
+    #[tokio::test]
+    async fn a_gh_that_gives_no_answer_refuses_the_merge() {
+        let hangs = [
+            "pr view 7 -R o/r --json state",
+            "api --paginate repos/o/r/pulls/7/files",
+            "pr checks 7",
+        ];
+        let run = async |call: &str| {
+            let f = Fake::new();
+            f.put("hang", call);
+            let (r, _) = f.run(H, None).await;
+            let e = format!("{:#}", r.expect_err(call));
+            assert!(e.contains("timed out after 5s"), "{call}: {e}");
+            assert!(f.calls().contains(call), "{call}: {}", f.calls());
+            assert!(!f.calls().contains("pr merge"), "{call}: merged");
+        };
+        futures_util::future::join_all(hangs.map(run)).await;
+    }
+
+    /// `gh pr merge` that gave no answer: GitHub may have merged the PR or not, and only the PR
+    /// says which.
+    #[tokio::test]
+    async fn a_merge_without_an_answer_counts_only_when_the_pr_is_merged() {
+        let run = async |merges: bool| {
+            let f = Fake::new();
+            f.put("hang", "pr merge 7");
+            if merges {
+                f.put("hang_merges", "");
+            }
+            f.run(H, None).await
+        };
+        let ((not, _), (merged, said)) = tokio::join!(run(false), run(true));
+        let e = format!("{:#}", not.unwrap_err());
+        assert!(e.contains("gave no answer and the PR is not MERGED"), "{e}");
+        let m = merged.unwrap();
+        assert_eq!((m.head.as_str(), m.commit.as_deref()), (H, Some("m1")));
+        assert!(said.iter().any(|l| l.contains("timed out")), "{said:?}");
     }
 
     fn apply_agent(state: &mut crate::state::State, id: &str, body: crate::event::Known) {
@@ -2982,7 +3033,8 @@ esac
         let (out, _) = f.run(H, None).await;
         let e = format!("{:#}", out.unwrap_err());
         assert!(
-            e.contains("main is red: ci failed at cccccccc, green last at aaaaaaaa"),
+            e.contains("main is red: ci failed at cccccccc, waiting for a green run")
+                && e.contains("green last at aaaaaaaa"),
             "{e}"
         );
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
@@ -3168,7 +3220,7 @@ esac
     /// The canonical review state this spawn represents, for merge-gate test setup.
     fn review_state_of(sp: &crate::state::Spawn, sha: &str) -> crate::pr_lifecycle::ReviewState {
         use crate::pr_lifecycle::ReviewState;
-        let task = crate::review::task_of(sp);
+        let task = crate::state::task_of(sp);
         let reviewer = sp.request.agent.clone();
         match sp.result() {
             None => ReviewState::Requested {
@@ -3328,7 +3380,7 @@ esac
                 error: None,
             }),
         );
-        let task = crate::review::task_of(&sp);
+        let task = crate::state::task_of(&sp);
         let mut state = with_spawn(sp);
         state.spawns.get_mut("sp").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(1);
         let down = chrono::Utc::now() - crate::state::GONE_AFTER + chrono::Duration::minutes(1);
@@ -4437,7 +4489,7 @@ prefix = \"s-\"
         sh(dir.path(), &["init", "-q"]);
         assert!(!gate_running(dir.path()).await, "no lock file");
         let lock = dir.path().join(".git").join(GATE_LOCK);
-        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+        let held = crate::lock::lock_file(&lock, Duration::ZERO, "test")
             .await
             .unwrap();
         assert!(gate_running(dir.path()).await);
@@ -5141,7 +5193,7 @@ prefix = \"s-\"
         // Another gate holds the lock, then moves the checkout to a PR branch with a red gate.
         // The waiting merge must still use origin/main's gate, never that checkout's.
         let lock = co.join(".git/agent-fleet-merge.lock");
-        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+        let held = crate::lock::lock_file(&lock, Duration::ZERO, "test")
             .await
             .unwrap();
         let other = async {
@@ -5169,7 +5221,7 @@ prefix = \"s-\"
         sh(&co, &["commit", "-qm", "gate"]);
         sh(&co, &["remote", "add", "origin", "."]);
         let lock = update_lock(&co).await.unwrap();
-        let held = crate::retire::lock_file(&lock, Duration::ZERO, "test")
+        let held = crate::lock::lock_file(&lock, Duration::ZERO, "test")
             .await
             .unwrap();
         let (r, _) = f.run(H, None).await;
@@ -5245,7 +5297,8 @@ prefix = \"s-\"
             "absolute"
         );
         let full = "brief = \"b.md\"\n[merge]\ngate = \"g.sh\"\n[profiles.x]\nkind = \"claude\"\n[[rules]]\nprofile = \"x\"\n";
-        crate::spawn::FleetConfig::parse(full).expect("spawn reads a fleet.toml with [merge]");
+        crate::fleet_config::FleetConfig::parse(full)
+            .expect("spawn reads a fleet.toml with [merge]");
     }
 
     #[test]

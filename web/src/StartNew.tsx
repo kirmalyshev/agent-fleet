@@ -5,7 +5,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {Dialog} from '@astryxdesign/core/Dialog';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {useToast} from '@astryxdesign/core/Toast';
 import {Plus, X} from 'lucide-react';
@@ -13,13 +13,19 @@ import type {Board} from './board.ts';
 import {GiveTask} from './GiveTask.tsx';
 import {Caps} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
+import {openStartNew, setOpener} from './opener.ts';
 import {PANEL, useEntrance} from './overlay.ts';
+import {useSeen} from './seen.ts';
 
 const ASKS = 'What should the fleet do?';
+/**
+ * How long after the window a phone's toast comes (#1683). One that comes while the dimming still
+ * lies over the page leaves Safari's status bar and bottom area dimmed until a reload. In the
+ * iPhone simulator 100, 400 and 1000 ms all left them normal.
+ */
+const TOAST_AFTER_MS = 400;
 
-let opener: (() => void) | undefined;
-/** Start new, for a click or a key press; nothing before the board is there. */
-export const openStartNew = () => opener?.();
+export {openStartNew};
 
 export function StartButton() {
   const {isMobile} = useAppShellMobile();
@@ -49,15 +55,21 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
   const [isOpen, setOpen] = useState(false);
   const ref = useEntrance(isOpen);
   const toast = useToast();
+  // With a phone's keyboard up, the window has what is seen above it.
+  const covered = useSeen();
+  const seen = isMobile ? covered : null;
   useEffect(() => {
     // Where the page is the prompt, its field: a window over it would be a second one.
-    opener = () => (isPromptPage ? document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')?.focus() : setOpen(true));
-    return () => void (opener = undefined);
+    setOpener(() => (isPromptPage ? document.querySelector<HTMLTextAreaElement>('[data-give-task] textarea')?.focus() : setOpen(true)));
+    return () => setOpener(undefined);
   }, [isPromptPage]);
   // The window does not list what was sent: it goes, and says where the task went.
   const onSent = () => {
     setOpen(false);
-    toast({body: 'Sent to the coordinator. The Inbox follows it.'});
+    const say = () => void toast({body: 'Sent to the coordinator. The Inbox follows it.'});
+    // Not dropped when this goes with its tab: the task was sent all the same.
+    if (isMobile) setTimeout(say, TOAST_AFTER_MS);
+    else say();
   };
   if (!isOpen) return null;
   return (
@@ -70,16 +82,29 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
       width={720}
       padding={0}
       // In the upper third. A phone's keyboard covers the lower half: at the top, Send in reach.
-      position={isMobile ? {top: 8, start: 16} : {top: '18vh', start: 'max(16px, calc(50vw - 360px))'}}
+      position={isMobile ? {top: (seen?.top ?? 0) + 8, start: 16} : {top: '18vh', start: 'max(16px, calc(50vw - 360px))'}}
+      maxHeight={seen ? seen.height - 16 : undefined}
       style={PANEL}>
-      <VStack gap={0}>
-        <HStack hAlign="between" vAlign="center" style={{padding: '12px 12px 0 20px'}}>
-          <Text type="supporting" color="secondary">
-            {ASKS}
-          </Text>
-          <IconButton label="Close" size="sm" variant="ghost" icon={<Icon icon={X} />} onClick={() => setOpen(false)} />
-        </HStack>
-        <GiveTask given={given} skew={skew} isPrompt isDialog onSent={onSent} />
+      {/* On a phone the title row and the footer stay, and what is between them scrolls. */}
+      <VStack gap={0} style={isMobile ? {minHeight: 0} : undefined}>
+        <GiveTask
+          given={given}
+          skew={skew}
+          isPrompt
+          isDialog
+          onSent={onSent}
+          titleRow={send => (
+            <HStack gap={2} hAlign="between" vAlign="center" style={{padding: '12px 12px 0 20px', flexShrink: 0}}>
+              <StackItem size="fill" style={{minWidth: 0}}>
+                <Text type="supporting" color="secondary">
+                  {ASKS}
+                </Text>
+              </StackItem>
+              {send}
+              <IconButton label="Close" size="sm" variant="ghost" icon={<Icon icon={X} />} onClick={() => setOpen(false)} />
+            </HStack>
+          )}
+        />
       </VStack>
     </Dialog>
   );

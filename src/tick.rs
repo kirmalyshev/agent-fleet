@@ -527,20 +527,8 @@ pub fn read_completed(path: &Path) -> Result<Option<chrono::DateTime<chrono::Utc
 
 /// One tick at a time per machine config. Probes and GitHub calls have timeouts, but several of
 /// them can still outlive a short scheduler interval; overlap must never write two wakes.
-pub fn try_lock(dir: &Path) -> Result<Option<crate::client::Held>> {
-    use rustix::fs::{FlockOperation, flock};
-    let path = dir.join("coordinator-tick.lock");
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    match flock(&f, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(crate::client::Held(f))),
-        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(None),
-        Err(e) => anyhow::bail!("lock {}: {e}", path.display()),
-    }
+pub fn try_lock(dir: &Path) -> Result<Option<crate::lock::Held>> {
+    crate::lock::try_lock(&dir.join("coordinator-tick.lock"))
 }
 
 const OPEN_PRS_LIMIT_ARG: &str = "200";
@@ -664,7 +652,7 @@ pub async fn list_watched(
                 // An agent spawned for another repository holds no branch of this one. An
                 // agent whose branch is unknown adds none.
                 let (branches, _) = crate::orphanpr::live_branches_where(s, |id| {
-                    crate::spawn::find_spawn(s, id)
+                    crate::state::find_spawn(s, id)
                         .is_none_or(|sp| sp.request.repo.eq_ignore_ascii_case(&slug))
                 });
                 our_open_prs(gh, &slug, &branches)
@@ -832,9 +820,9 @@ pub fn checks_rings(
             // An agent without a spawn record names no repository: a same-named branch of
             // another one must not take the ring.
             let mut owners = s.agents.iter().filter(|(id, a)| {
-                crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
+                crate::state::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
                     == Some(pr.branch.as_str())
-                    && crate::spawn::find_spawn(s, id)
+                    && crate::state::find_spawn(s, id)
                         .is_some_and(|sp| sp.request.repo.eq_ignore_ascii_case(slug))
             });
             // Two agents on one branch: which one owns the PR is unknown, so neither is told.
@@ -1153,10 +1141,10 @@ pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
         let (Some(dir), Ok(view)) = (host.cfg.config_dir.as_deref(), host.view()) else {
             continue;
         };
-        let Ok(repos) = crate::setup::registered(dir) else {
+        let Ok(repos) = crate::fleet_config::registered(dir) else {
             continue;
         };
-        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        let gh = crate::gh::bin();
         let open = open_lifecycles(&view.state, repos.keys());
         for o in ended_observations(&gh, &open).await {
             // An unwritten end is asked again on the next pass.
@@ -1858,12 +1846,15 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: at(),
                 started: None,
             },

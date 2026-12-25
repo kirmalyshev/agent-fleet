@@ -76,6 +76,11 @@ fn setup(t: &Path) -> (PathBuf, String) {
     )
     .unwrap();
     std::fs::write(work.join("scripts/merge-gate.known-failures"), "").unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/gate-report.sh"),
+        work.join("scripts/gate-report.sh"),
+    )
+    .unwrap();
     let bin = t.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let cargo = bin.join("cargo");
@@ -83,7 +88,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
         .status()
         .unwrap()
@@ -146,6 +151,65 @@ fn the_gate_builds_the_head_on_a_base_that_moved_after_the_pr_opened() {
     }
     // A second run reuses the warm tree.
     assert!(gate(t.path(), &work, &head, &tip).0);
+}
+
+#[test]
+fn two_hosts_runs_beside_the_other_tests_and_either_failing_refuses() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    std::fs::create_dir_all(work.join("tests/deep")).unwrap();
+    for f in ["tests/a.rs", "tests/two_hosts.rs", "tests/deep/main.rs"] {
+        std::fs::write(work.join(f), "").unwrap();
+    }
+    git(&work, &["add", "tests"]);
+    git(&work, &["commit", "-q", "-m", "tests"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    let (ok, err) = gate(t.path(), &work, &head, &tip);
+    assert!(ok, "{err}");
+    let args = std::fs::read_to_string(t.path().join("cargo.log.args")).unwrap();
+    let mut ran: Vec<&str> = args
+        .lines()
+        .filter(|l| l.starts_with("test ") && *l != "test --no-run")
+        .collect();
+    ran.sort_unstable();
+    assert_eq!(
+        ran,
+        [
+            "test --bins --test a --test deep --",
+            "test --test two_hosts --"
+        ]
+    );
+    for failing in ["test --test two_hosts", "test --bins"] {
+        let env = [("FAKE_CARGO_FAIL", failing)];
+        let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+        assert!(!ok && err.contains("cargo test failed"), "{failing}: {err}");
+    }
+}
+
+#[test]
+fn the_gates_own_target_is_removed_when_over_the_limit_and_only_then() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    // As here: the gate's `git clean` leaves an ignored target/.
+    let tip = commit(&work, ".gitignore", "target/\n");
+    git(&work, &["push", "-q", "origin", "main"]);
+    // The first run makes the gate's tree and, with the fake cargo, its target/.
+    assert!(gate(t.path(), &work, &head, &tip).0);
+    let cleaned = || {
+        let args = std::fs::read_to_string(t.path().join("cargo.log.args")).unwrap();
+        args.lines()
+            .filter(|l| l.starts_with("clean "))
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    assert!(gate(t.path(), &work, &head, &tip).0);
+    assert!(cleaned().is_empty(), "under 20 GB: {:?}", cleaned());
+    let env = [("AGENT_FLEET_GATE_TARGET_MAX_KB", "0")];
+    assert!(gate_with(t.path(), &work, &head, &tip, &env).0);
+    let tree = t.path().canonicalize().unwrap().join("merge-gate.result");
+    let want = format!("clean -q --target-dir {}/target", tree.display());
+    assert_eq!(cleaned(), [want]);
 }
 
 #[test]

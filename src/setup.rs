@@ -6,11 +6,210 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::fleet_config::{
+    MuxKind, coordinator_config, coordinator_model, coordinator_rules, registered, repos_of,
+};
+use crate::program::start::Coordinator;
+use crate::program::{Offer, PROGRAMS, Program};
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 
-/// The agent programs `init` looks for, as profile kinds.
-pub const KINDS: [&str; 5] = ["claude", "codex", "devin", "agy", "omp"];
+/// Grok Build installs itself as `cursor-agent` too, so that name is no proof of Cursor's CLI.
+/// The first line of `--version` when it is proof of Grok; `None` when the program says anything
+/// else or cannot be asked.
+fn grok_line(said: &[u8]) -> Option<String> {
+    let line = String::from_utf8_lossy(said)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    line.starts_with("grok ").then_some(line)
+}
+
+fn version_of(program: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    c.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .env("GROK_DISABLE_AUTOUPDATER", "1");
+    c
+}
+
+/// `path`'s `name`, the one a shell would start.
+pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// A program the fleet needs that this machine lacks, or a `gh` that cannot do its work: its
+/// name, and the line a person reads (what is wrong and what fixes it).
+pub type Missing = (&'static str, String);
+
+/// How long `gh auth status`, which asks GitHub, may take.
+const GH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What `init` and `doctor` report as missing: `git`, `gh` and its sign-in, the multiplexer of
+/// `mux` and `lsof` (#1882). It only reads: nothing is installed or signed in. `mux` is `None`
+/// when `fleet.toml` names none that can be read.
+pub fn missing(path: &std::ffi::OsStr, mux: Option<MuxKind>) -> Vec<Missing> {
+    let (gh, lsof) = (crate::gh::bin(), crate::scan::lsof_path());
+    missing_within(path, mux, &gh, lsof, GH_LIMIT)
+}
+
+/// The multiplexer's program and where to get it.
+fn mux_program(mux: MuxKind) -> Option<(&'static str, &'static str)> {
+    match mux {
+        MuxKind::Herdr => Some(("herdr", "https://herdr.dev")),
+        MuxKind::Tmux => Some(("tmux", "https://github.com/tmux/tmux/wiki/Installing")),
+        MuxKind::Orca => Some((crate::mux::ORCA_BIN, "https://orca.dev")),
+        // A server it is told the address of: no program here.
+        MuxKind::T3Code => None,
+    }
+}
+
+/// The programs [`missing`] looks for, by the names it reports them under.
+pub fn needed(mux: Option<MuxKind>) -> Vec<&'static str> {
+    let mux = mux.and_then(mux_program).map(|(program, _)| program);
+    ["git", "gh"]
+        .into_iter()
+        .chain(mux)
+        .chain(["lsof"])
+        .collect()
+}
+
+/// `gh` and `lsof` are names looked for on `path`, or absolute paths taken as they are.
+fn missing_within(
+    path: &std::ffi::OsStr,
+    mux: Option<MuxKind>,
+    gh: &str,
+    lsof: &str,
+    limit: std::time::Duration,
+) -> Vec<Missing> {
+    let mut out = Vec::new();
+    let mut say = |program, line: String| out.push((program, line));
+    let absent = |program: &str, page: &str| format!("`{program}` is not installed: {page}");
+    if on(path, "git").is_none() {
+        say("git", absent("git", "https://git-scm.com/downloads"));
+    }
+    match on(path, gh) {
+        None => say("gh", absent("gh", "https://cli.github.com")),
+        Some(gh) => {
+            if let Some(line) = gh_sign_in(&gh, limit) {
+                say("gh", line);
+            }
+        }
+    }
+    if let Some((program, page)) = mux.and_then(mux_program)
+        && on(path, program).is_none()
+    {
+        say(program, absent(program, page));
+    }
+    if on(path, lsof).is_none() {
+        say("lsof", absent("lsof", "https://github.com/lsof-org/lsof"));
+    }
+    out
+}
+
+/// What to say of `gh`'s sign-in; `None` when it is signed in. `gh auth status` fails alike for a
+/// refused token and for no network, so "not signed in" is said only on proof: no account at
+/// all, or GitHub's own refusal. Nothing `gh` printed is repeated: it names accounts.
+fn gh_sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
+    let mut c = std::process::Command::new(gh);
+    c.args(["auth", "status"]);
+    let unchecked = "could not check that `gh` is signed in: run `gh auth status`";
+    let Ok(out) = crate::kill::limited_sync(c, limit) else {
+        return Some(unchecked.into());
+    };
+    if out.status.success() {
+        return None;
+    }
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    // Another account that works leaves open which of them `gh` uses.
+    let refused = said.contains("not logged into any")
+        || (said.contains("Bad credentials") && !said.contains("Logged in to"));
+    Some(if refused {
+        "`gh` is not signed in: run `gh auth login`".into()
+    } else {
+        unchecked.into()
+    })
+}
+
+/// Why `path`'s `cursor-agent` cannot be started as Cursor's CLI: it is proven to be Grok.
+pub(crate) async fn cursor_is_grok(path: &std::ffi::OsStr) -> Option<String> {
+    let program = on(path, crate::kill::CURSOR)?;
+    let out = ask_version(&program).await.ok()?;
+    grok_line(&out.stdout).map(|v| refuse_grok(&program, &v))
+}
+
+async fn ask_version(program: &Path) -> Result<std::process::Output> {
+    let c = tokio::process::Command::from(version_of(program));
+    crate::kill::limited(c, std::time::Duration::from_secs(20)).await
+}
+
+/// `path`'s `grok`, only when its `--version` proves it is Grok Build: other programs install
+/// themselves under that name.
+pub(crate) async fn grok_build(path: &std::ffi::OsStr) -> Result<PathBuf> {
+    let program = on(path, crate::kill::GROK).context(
+        "grok is not on PATH: install Grok Build with `curl -fsSL https://x.ai/cli/install.sh | bash`",
+    )?;
+    let out = ask_version(&program)
+        .await
+        .with_context(|| format!("ask {} for its version", program.display()))?;
+    if grok_line(&out.stdout).is_none() {
+        let said = String::from_utf8_lossy(&out.stdout);
+        bail!(
+            "{} is not Grok Build: its `--version` says `{}`, not `grok …`. It is the first \
+             `grok` on the host's PATH: put Grok Build's before it",
+            program.display(),
+            said.lines().next().unwrap_or_default().trim()
+        );
+    }
+    Ok(program)
+}
+
+/// [`ask_version`] for a command a person runs and waits for, within `limit`. `None`: no answer.
+fn version_line_now(program: &Path, limit: std::time::Duration) -> Option<String> {
+    let out = crate::kill::limited_sync(version_of(program), limit).ok()?;
+    grok_line(&out.stdout)
+}
+
+const VERSION_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `path`'s `grok` and its `--version` line. The line is `None` for another program of that
+/// name, and for one that does not answer.
+pub(crate) fn grok_here(path: &std::ffi::OsStr) -> Option<(PathBuf, Option<String>)> {
+    grok_here_within(path, VERSION_LIMIT)
+}
+
+fn grok_here_within(
+    path: &std::ffi::OsStr,
+    limit: std::time::Duration,
+) -> Option<(PathBuf, Option<String>)> {
+    let program = on(path, crate::kill::GROK)?;
+    let line = version_line_now(&program, limit);
+    Some((program, line))
+}
+
+/// [`cursor_is_grok`] for a command a person runs and waits for.
+pub(crate) fn cursor_is_grok_now(path: &std::ffi::OsStr) -> Option<String> {
+    let program = on(path, crate::kill::CURSOR)?;
+    version_line_now(&program, VERSION_LIMIT).map(|v| refuse_grok(&program, &v))
+}
+
+fn refuse_grok(program: &Path, version: &str) -> String {
+    format!(
+        "{} is Grok Build (`{version}`), not Cursor's CLI, and the fleet cannot drive it as \
+         cursor: use another profile or program, or put Cursor's own CLI first on PATH as \
+         `cursor-agent`",
+        program.display()
+    )
+}
+
+/// The executable of a kind: its own name, but for Cursor's.
+fn executable(kind: &str) -> &str {
+    Program::of(kind).map_or(kind, |p| p.process)
+}
 
 /// The reference config is the template: what init writes is what the docs explain.
 const FLEET: &str = include_str!("../docs/fleet.example.toml");
@@ -25,11 +224,24 @@ pub fn kinds_on_path() -> Vec<&'static str> {
 
 fn kinds_in(path: &std::ffi::OsStr) -> Vec<&'static str> {
     use std::os::unix::fs::PermissionsExt;
-    KINDS
+    let grok = cursor_is_grok_now(path);
+    if let Some(why) = &grok {
+        eprintln!("agent-fleet: no cursor profile: {why}");
+    }
+    let not_build = grok_here(path).filter(|(_, line)| line.is_none());
+    if let Some((program, _)) = &not_build {
+        eprintln!(
+            "agent-fleet: no grok profile: {} does not answer as Grok Build",
+            program.display()
+        );
+    }
+    crate::program::offered()
         .into_iter()
+        .filter(|k| *k != "cursor" || grok.is_none())
+        .filter(|k| *k != crate::kill::GROK || not_build.is_none())
         .filter(|k| {
             std::env::split_paths(path).any(|d| {
-                std::fs::metadata(d.join(k))
+                std::fs::metadata(d.join(executable(k)))
                     .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             })
         })
@@ -67,7 +279,8 @@ fn blocks(src: &str) -> Vec<Vec<&str>> {
 /// there is dropped with its block, and every mention of it — a profile's `fallback`, a rule's
 /// `profile` — resolves down the fallback chain to the first program that is there. A mention
 /// with no installed substitute drops its rule; a fallback line with none is removed. If the
-/// whole default chain is missing, use the standalone omp profile. None found: ship verbatim.
+/// whole default chain is missing, use a standalone profile (omp, else cursor, else grok). None found: ship
+/// verbatim.
 pub fn fleet_toml(found: &[&str]) -> String {
     // Pass 1: the profiles' kinds and the fallback chain, from the template's live blocks.
     let mut kind_of: BTreeMap<String, String> = BTreeMap::new();
@@ -172,10 +385,14 @@ pub fn fleet_toml(found: &[&str]) -> String {
                 }
             }
             if resolved.is_empty() {
-                // Keep omp out of the fallback chain, even when another program runs out
-                // of quota. Only replace the default rule when its whole chain is absent:
+                // Keep these (omp and cursor) out of the fallback chain, even when another program
+                // runs out of quota. Only replace the default rule when its whole chain is absent:
                 // its profile line goes, its stale chain comments too, other keys stay.
-                if kept("omp") && !block.iter().any(|l| l.starts_with("match = ")) {
+                let alone = PROGRAMS.iter().filter(|p| p.offered == Offer::Alone);
+                let standalone = alone.map(|p| p.kind).find(|p| kept(p));
+                if let Some(standalone) = standalone
+                    && !block.iter().any(|l| l.starts_with("match = "))
+                {
                     for line in &block {
                         if line.starts_with("profile = ") || line.starts_with('#') {
                             continue;
@@ -183,7 +400,7 @@ pub fn fleet_toml(found: &[&str]) -> String {
                         out.push_str(line);
                         out.push('\n');
                     }
-                    out.push_str("profile = \"omp\"\n");
+                    out.push_str(&format!("profile = \"{standalone}\"\n"));
                 }
                 continue;
             }
@@ -221,6 +438,21 @@ pub fn fleet_toml(found: &[&str]) -> String {
     out
 }
 
+/// The block to paste into a `fleet.toml` kept from before, when a program found here has no
+/// profile in it. Only for Grok Build, which `init` did not write until now.
+pub fn missing_grok_block(dir: &Path, found: &[&str]) -> Option<String> {
+    let has =
+        |line: &str| string_value(line.trim(), "kind").is_some_and(|k| k == crate::kill::GROK);
+    let there = std::fs::read_to_string(dir.join("fleet.toml")).ok()?;
+    if !found.contains(&crate::kill::GROK) || there.lines().any(has) {
+        return None;
+    }
+    let block = blocks(FLEET)
+        .into_iter()
+        .find(|b| b[0] == "[profiles.grok]")?;
+    Some(block.join("\n").trim_end().to_string())
+}
+
 /// Writes `fleet.toml`, `brief.md` and `coordinator.md` into `dir`, each only if it does not exist yet.
 /// Returns each file and whether it was written.
 pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
@@ -250,458 +482,6 @@ pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
     Ok(out)
 }
 
-/// `[tells]` in the machine's fleet.toml: host-wide doorbell delivery. The coordinator digest
-/// is fleet-wide, not per project, so only the machine's file sets it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TellsConfig {
-    /// Seconds between coordinator digest wakes; BLOCKED, ASK, STOP, HOLD and a human's tell go
-    /// direct.
-    #[serde(default = "default_tell_digest_sec")]
-    pub digest_sec: u64,
-}
-
-/// The coordinator tell digest window when `[tells]` is absent.
-pub const DEFAULT_TELL_DIGEST_SEC: u64 = 300;
-
-fn default_tell_digest_sec() -> u64 {
-    DEFAULT_TELL_DIGEST_SEC
-}
-
-impl Default for TellsConfig {
-    fn default() -> Self {
-        Self {
-            digest_sec: default_tell_digest_sec(),
-        }
-    }
-}
-
-impl TellsConfig {
-    pub fn check(&self) -> Result<()> {
-        if self.digest_sec == 0 {
-            bail!("tells.digest_sec must be positive");
-        }
-        Ok(())
-    }
-}
-
-/// `[hub]` in the machine's fleet.toml: what the hub on this machine does beyond serving the log.
-/// Only the machine's file sets it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HubConfig {
-    /// Open the board's Inbox in this machine's browser when an ask lands there (#761).
-    #[serde(default)]
-    pub open_asks: bool,
-}
-
-/// The machine's `[hub]`, or its defaults when there is no fleet.toml.
-pub fn hub_config(dir: &Path) -> Result<HubConfig> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HubConfig::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    Ok(m.hub)
-}
-
-/// `[sweep]` in the machine's fleet.toml: when the host drops stale standing cargo target caches
-/// under `~/.cache` (#428). Only the machine's file sets it.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SweepConfig {
-    /// Caches go only while the host's free disk is under this many GB.
-    #[serde(default = "default_target_cache_free_gb")]
-    pub target_cache_free_gb: f64,
-    /// A cache goes only when nothing in it is newer than this: `<n>d` or `<n>h`.
-    #[serde(default = "default_target_cache_max_age")]
-    pub target_cache_max_age: String,
-    /// Directory names under the cache root that may go; `*` matches any run of characters.
-    #[serde(default = "default_target_cache_globs")]
-    pub target_cache_globs: Vec<String>,
-    /// A connected repo's own cleanup: the argv the disk sweep runs in the checkout under
-    /// disk pressure (#430). Honored only from a checkout's committed
-    /// `.agent-fleet/fleet.toml`; in the machine file it is parsed but never run.
-    #[serde(default)]
-    pub clean: Vec<String>,
-    /// How long a fleet-made worktree's agent must be down before the disk sweep may retire
-    /// the tree (#438): `<n>d` or `<n>h`, at least 1h.
-    #[serde(default = "default_dead_tree_after")]
-    pub dead_tree_after: String,
-    /// Directory names of detached check trees the orphan sweep may take outside the scratch
-    /// and temp roots (#226), e.g. `merge-gate.*`; `*` matches any run of characters.
-    #[serde(default)]
-    pub detached_tree_globs: Vec<String>,
-    /// Prune Docker's stopped containers and unused images, over a day old, when the disk under
-    /// its data root is short (#515). Off unless set: it is machine-wide, and a locally built
-    /// image is gone for good.
-    #[serde(default)]
-    pub docker_prune: bool,
-    /// How often the regular disk sweep runs (#226): `<n>d` or `<n>h`, at least 1h. Every
-    /// removal is proved however often it runs; the cost is a sweep's reads and its GitHub
-    /// lookups, one per proven detached tree whose HEAD no remote branch holds.
-    #[serde(default = "default_every")]
-    pub every: String,
-}
-
-fn default_every() -> String {
-    "3h".into()
-}
-
-fn default_target_cache_free_gb() -> f64 {
-    15.0
-}
-
-fn default_target_cache_max_age() -> String {
-    "2d".into()
-}
-
-fn default_target_cache_globs() -> Vec<String> {
-    vec!["*-target".into()]
-}
-
-fn default_dead_tree_after() -> String {
-    "6h".into()
-}
-
-impl Default for SweepConfig {
-    fn default() -> Self {
-        Self {
-            target_cache_free_gb: default_target_cache_free_gb(),
-            target_cache_max_age: default_target_cache_max_age(),
-            target_cache_globs: default_target_cache_globs(),
-            clean: Vec::new(),
-            dead_tree_after: default_dead_tree_after(),
-            detached_tree_globs: Vec::new(),
-            docker_prune: false,
-            every: default_every(),
-        }
-    }
-}
-
-impl SweepConfig {
-    pub fn check(&self) -> Result<()> {
-        if !self.target_cache_free_gb.is_finite() || self.target_cache_free_gb < 0.0 {
-            bail!("sweep.target_cache_free_gb cannot be negative");
-        }
-        self.max_age()?;
-        for g in &self.target_cache_globs {
-            // A glob of only `*` would name every cache there is, `/` a path outside the root.
-            if g.contains('/') || g.chars().all(|c| c == '*') {
-                bail!("sweep.target_cache_globs {g:?}: a name with some literal text, no `/`");
-            }
-        }
-        for g in &self.detached_tree_globs {
-            if g.contains('/') || g.chars().all(|c| c == '*') {
-                bail!("sweep.detached_tree_globs {g:?}: a name with some literal text, no `/`");
-            }
-        }
-        if self.clean.iter().any(|w| w.is_empty()) {
-            bail!("sweep.clean: no empty words");
-        }
-        self.dead_tree_after()?;
-        self.every()?;
-        Ok(())
-    }
-
-    /// A `<n>d`/`<n>h` string as a duration, with `what` naming the key in the error.
-    fn age_of(what: &str, a: &str) -> Result<std::time::Duration> {
-        let a = a.trim();
-        let bad = || anyhow::anyhow!("sweep.{what} {a:?}: use <n>d or <n>h");
-        let (n, secs) = match (a.strip_suffix('d'), a.strip_suffix('h')) {
-            (Some(n), _) => (n, 86_400),
-            (_, Some(n)) => (n, 3_600),
-            _ => return Err(bad()),
-        };
-        let n: u64 = n.parse().map_err(|_| bad())?;
-        let age = std::time::Duration::from_secs(n.saturating_mul(secs));
-        if age < std::time::Duration::from_secs(3_600) {
-            bail!("sweep.{what} {a:?}: at least 1h");
-        }
-        Ok(age)
-    }
-
-    /// How long a dead agent's worktree must stand before the sweep may take it.
-    pub fn dead_tree_after(&self) -> Result<std::time::Duration> {
-        Self::age_of("dead_tree_after", &self.dead_tree_after)
-    }
-
-    /// The settings an asked sweep (`agent-fleet sweep`, #226) uses: stale target caches go
-    /// however much room the disk has; their age and in-use proofs stand.
-    pub fn asked(&self) -> Self {
-        Self {
-            target_cache_free_gb: f64::INFINITY,
-            ..self.clone()
-        }
-    }
-
-    /// The regular disk sweep's interval.
-    pub fn every(&self) -> Result<std::time::Duration> {
-        Self::age_of("every", &self.every)
-    }
-
-    pub fn max_age(&self) -> Result<std::time::Duration> {
-        // The floor: an hour-old cache may still be a build in the making.
-        Self::age_of("target_cache_max_age", &self.target_cache_max_age)
-    }
-
-    /// Whether a host with `free` of `total` bytes is short enough for a target-cache sweep.
-    pub fn short_on_disk(&self, free: u64, total: u64) -> bool {
-        total > 0 && (free as f64) < self.target_cache_free_gb * 1e9
-    }
-}
-
-/// `[coordinator]` in the machine's fleet.toml: the root coordinator's own upkeep. The trigger
-/// is fleet-wide, not per project, so only the machine's file sets it; everything is off unless set.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct CoordinatorConfig {
-    /// Context tokens at which the host tells the coordinator and the domain-leads to rotate.
-    /// Absent: `DEFAULT_ROTATE_AT_TOKENS` (#1168).
-    #[serde(default)]
-    pub rotate_at_tokens: Option<u64>,
-    /// The model every Claude coordinator starts on (`--model`), by hand or by a rotation.
-    /// Absent: the program's own default, which the operator's settings may set to another.
-    #[serde(default)]
-    pub model: Option<String>,
-    /// User-scope MCP servers (from the claude config) the root keeps, by exact name; the lean
-    /// start drops all others. Only the root and a rotation, never a spawned agent (#1162).
-    #[serde(default)]
-    pub mcp: Vec<String>,
-    /// Keep the claude.ai account connectors and the built-in servers (`--strict-mcp-config`
-    /// is left off). Root and rotation only.
-    #[serde(default)]
-    pub connectors: bool,
-    /// A file name in the config dir whose text is appended to the root's prompt.
-    #[serde(default)]
-    pub rules: Option<String>,
-}
-
-impl CoordinatorConfig {
-    pub fn check(&self) -> Result<()> {
-        if self.rotate_at_tokens == Some(0) {
-            bail!("coordinator.rotate_at_tokens must be positive");
-        }
-        // herdr refuses an empty model or one with a line break.
-        if let Some(m) = &self.model
-            && (m.trim().is_empty() || m.chars().any(char::is_control))
-        {
-            bail!("coordinator.model must be a non-empty single line");
-        }
-        if let Some(n) = self.mcp.iter().find(|n| n.trim().is_empty()) {
-            bail!("coordinator.mcp: `{n}` is not a server name");
-        }
-        if let Some(r) = &self.rules
-            && (r.is_empty() || r == "." || r == ".." || r.contains(['/', '\\', '\0']))
-        {
-            bail!("coordinator.rules must be a file name in the config dir, not `{r}`");
-        }
-        Ok(())
-    }
-}
-
-/// `[doctor]` in the machine's fleet.toml: where `doctor` calls an agent or a stray process group
-/// `heavy`. Unset keys keep the built-in limits (4 GB, 200% CPU).
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct DoctorConfig {
-    #[serde(default)]
-    pub heavy_rss_gb: Option<f64>,
-    #[serde(default)]
-    pub heavy_cpu_pct: Option<u32>,
-    /// Smallest temp folder `doctor` lists, in MB (default 500).
-    #[serde(default)]
-    pub temp_min_mb: Option<u64>,
-    /// Swap in use, in GB, past which `doctor` reports the host (`swap`). Off when absent.
-    #[serde(default)]
-    pub swap_used_gb: Option<f64>,
-}
-
-impl DoctorConfig {
-    pub fn check(&self) -> Result<()> {
-        if let Some(g) = self.heavy_rss_gb
-            && !(g.is_finite() && g > 0.0)
-        {
-            bail!("doctor.heavy_rss_gb must be positive");
-        }
-        if let Some(g) = self.swap_used_gb
-            && !(g.is_finite() && g >= 0.0)
-        {
-            bail!("doctor.swap_used_gb cannot be negative");
-        }
-        if self.heavy_cpu_pct == Some(0) {
-            bail!("doctor.heavy_cpu_pct must be positive");
-        }
-        Ok(())
-    }
-}
-
-/// `[coordinator_tick]` in the machine's fleet.toml: the cheap scheduled probe. `prs` asks
-/// GitHub about open PRs in every connected repository; each probe is a shell command whose
-/// output is part of the state diff. Project-specific checks belong here, never in the binary.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TickConfig {
-    #[serde(default = "default_tick_prs")]
-    pub prs: bool,
-    #[serde(default)]
-    pub probes: BTreeMap<String, String>,
-}
-
-fn default_tick_prs() -> bool {
-    true
-}
-
-impl Default for TickConfig {
-    fn default() -> Self {
-        Self {
-            prs: default_tick_prs(),
-            probes: BTreeMap::new(),
-        }
-    }
-}
-
-impl TickConfig {
-    pub fn check(&self) -> Result<()> {
-        for (name, command) in &self.probes {
-            if name.trim().is_empty() {
-                bail!("coordinator_tick probes need non-empty names");
-            }
-            if name.chars().any(|c| c.is_whitespace() || c == '.') {
-                bail!("coordinator_tick probe name {name:?}: no whitespace or dots");
-            }
-            if command.trim().is_empty() {
-                bail!("coordinator_tick probe {name}: empty command");
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-struct Machine {
-    #[serde(default)]
-    repos: BTreeMap<String, PathBuf>,
-    #[serde(default)]
-    hub: HubConfig,
-    #[serde(default)]
-    tells: TellsConfig,
-    #[serde(default)]
-    coordinator: CoordinatorConfig,
-    #[serde(default)]
-    coordinator_tick: TickConfig,
-    #[serde(default)]
-    doctor: DoctorConfig,
-    #[serde(default)]
-    sweep: SweepConfig,
-    #[serde(default)]
-    heavy: Option<crate::heavy::Config>,
-    #[serde(default)]
-    locks: Vec<LockEntry>,
-    #[serde(default)]
-    leads: BTreeMap<String, crate::fleet_config::LeadDecl>,
-    /// `retire` as a raw value: the scalar hook path or the `[retire]` table. Kept loose so a
-    /// shape `FleetConfig` would reject does not break the machine-only readers.
-    #[serde(default)]
-    retire: Option<toml::Value>,
-    /// Raw for the same reason: a bad value fails the readers of the setting (`watch_prs`),
-    /// not the host's `[repos]`.
-    #[serde(default)]
-    watch_prs: Option<toml::Value>,
-    /// Raw for the same reason (`idle_repos`).
-    #[serde(default)]
-    idle: Option<toml::Value>,
-}
-
-impl Machine {
-    /// The machine file's `[retire] transcripts` switch: `true` only for `"delete"`, an error
-    /// for a present but unknown value; the scalar `retire` form and an absent key keep.
-    fn transcripts_delete(&self) -> Result<bool> {
-        let Some(toml::Value::Table(t)) = &self.retire else {
-            return Ok(false);
-        };
-        match t.get("transcripts") {
-            None => Ok(false),
-            Some(toml::Value::String(s)) if s == "keep" => Ok(false),
-            Some(toml::Value::String(s)) if s == "delete" => Ok(true),
-            Some(v) => {
-                bail!("fleet.toml: retire.transcripts must be \"keep\" or \"delete\", got {v}")
-            }
-        }
-    }
-}
-
-/// `[retire] transcripts = "delete"` in the machine's fleet.toml: whether the disk sweep takes
-/// claude transcript leftovers. Default keep; a bad file or value is an error, as for
-/// `sweep_config`.
-pub fn retire_transcripts_delete(dir: &Path) -> Result<bool> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.transcripts_delete()
-}
-
-/// A `[[locks]]` entry: `notify` lists who hears when the host grants the lock called `name`.
-#[derive(Deserialize)]
-struct LockEntry {
-    name: String,
-    #[serde(default)]
-    notify: Vec<String>,
-}
-
-/// The `notify` list of each `[[locks]]` entry of the machine's `fleet.toml` in `dir`, by lock
-/// name. No file, no entry or no `notify`: no broadcast.
-pub fn lock_notify(dir: &Path) -> Result<BTreeMap<String, Vec<String>>> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    Ok(m.locks
-        .into_iter()
-        .filter(|l| !l.notify.is_empty())
-        .map(|l| (l.name, l.notify))
-        .collect())
-}
-
-/// The context size past which a lead or the coordinator is asked to rotate when the
-/// machine's fleet.toml sets none (#1168: about 80% of a long session's cost is re-reading it).
-pub const DEFAULT_ROTATE_AT_TOKENS: u64 = 400_000;
-
-/// The machine's rotation threshold in context tokens: `[coordinator] rotate_at_tokens`, else
-/// `DEFAULT_ROTATE_AT_TOKENS`. Implementers are never capped (`rotate::lead_rotations`).
-pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
-    Ok(Some(
-        coordinator_config(dir)?
-            .rotate_at_tokens
-            .unwrap_or(DEFAULT_ROTATE_AT_TOKENS),
-    ))
-}
-
-/// The machine's `[coordinator] model`, or none when unset or there is no fleet.toml.
-pub fn coordinator_model(dir: &Path) -> Result<Option<String>> {
-    Ok(coordinator_config(dir)?.model)
-}
-
-/// The text of `[coordinator] rules`, to append to the root's prompt; a missing file is an error.
-pub fn coordinator_rules(dir: &Path) -> Result<Option<String>> {
-    let Some(name) = coordinator_config(dir)?.rules else {
-        return Ok(None);
-    };
-    let p = dir.join(&name);
-    std::fs::read_to_string(&p)
-        .map(Some)
-        .with_context(|| format!("coordinator.rules: read {}", p.display()))
-}
-
 /// `prompt` with the machine's rules file after it, when one is set.
 pub fn with_rules(dir: &Path, prompt: String) -> Result<String> {
     Ok(match coordinator_rules(dir)? {
@@ -710,236 +490,17 @@ pub fn with_rules(dir: &Path, prompt: String) -> Result<String> {
     })
 }
 
-fn coordinator_config(dir: &Path) -> Result<CoordinatorConfig> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.coordinator.check()?;
-    Ok(m.coordinator)
-}
-
-/// The standing leads the machine's `[leads]` declares (#1265), none when there is no fleet.toml.
-pub fn leads(dir: &Path) -> Result<BTreeMap<String, crate::fleet_config::LeadDecl>> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    Ok(m.leads)
-}
-
 /// The machine's `[doctor]` heavy limits, the built-in ones for what it leaves unset.
 pub fn heavy_limits(dir: &Path) -> Result<crate::doctor::HeavyLimits> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.doctor.check()?;
+    let c = crate::fleet_config::doctor_config(dir)?;
     let d = crate::doctor::HeavyLimits::default();
     Ok(crate::doctor::HeavyLimits {
-        rss_kb: m
-            .doctor
+        rss_kb: c
             .heavy_rss_gb
             .map_or(d.rss_kb, |g| (g * 1024.0 * 1024.0) as u64),
-        cpu_pct: m.doctor.heavy_cpu_pct.unwrap_or(d.cpu_pct),
-        swap_used: m.doctor.swap_used_gb.map(crate::spawn::disk_floor_bytes),
+        cpu_pct: c.heavy_cpu_pct.unwrap_or(d.cpu_pct),
+        swap_used: c.swap_used_gb.map(crate::fleet_config::disk_floor_bytes),
     })
-}
-
-/// The smallest temp folder `doctor` lists, in bytes: `[doctor] temp_min_mb`, else the default.
-pub fn temp_min_bytes(dir: &Path) -> Result<u64> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(crate::tempscan::TEMP_MIN);
-        }
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    Ok(m.doctor
-        .temp_min_mb
-        .map_or(crate::tempscan::TEMP_MIN, |mb| mb << 20))
-}
-
-/// The machine's coordinator tick configuration, or its default when there is no fleet.toml.
-pub fn tick_config(dir: &Path) -> Result<TickConfig> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TickConfig::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.coordinator_tick.check()?;
-    Ok(m.coordinator_tick)
-}
-
-/// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or
-/// no table, only ours.
-pub fn watch_prs(dir: &Path) -> Result<crate::fleet_config::WatchPrs> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.watch_prs.map_or_else(
-        || Ok(Default::default()),
-        |v| v.try_into().with_context(|| format!("{}", p.display())),
-    )
-}
-
-/// The machine's `[idle.repos]`, none when there is no fleet.toml or no table. All of `[idle]`
-/// is checked, so a misspelled `repos` is an error too and not an absent table.
-pub fn idle_repos(dir: &Path) -> Result<crate::fleet_config::IdleRepos> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.idle.map_or_else(
-        || Ok(Default::default()),
-        |v| {
-            let idle: crate::idle::Config =
-                v.try_into().with_context(|| format!("{}", p.display()))?;
-            Ok(idle.repos)
-        },
-    )
-}
-
-/// The machine's coordinator tell digest window, or its default when there is no fleet.toml.
-pub fn tell_digest_sec(dir: &Path) -> Result<u64> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DEFAULT_TELL_DIGEST_SEC),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.tells.check()?;
-    Ok(m.tells.digest_sec)
-}
-
-/// The machine's `[sweep]`, or its defaults when there is no fleet.toml.
-pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SweepConfig::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.sweep.check()?;
-    Ok(m.sweep)
-}
-
-/// The machine's `[heavy]` as the queue's admission rule — `run --heavy` and the host's lock
-/// report read it — or `None` when the section is absent: no switch, no queue, `--heavy` runs
-/// at once. The memory floor is the machine report's (`Limits::default`), not a setting here.
-pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
-    let p = dir.join("fleet.toml");
-    let src = match std::fs::read_to_string(&p) {
-        Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
-    };
-    let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
-    m.heavy
-        .map(|h| {
-            h.check()?;
-            Ok(crate::heavy::Rule {
-                max_load_per_core: h.max_load_per_core,
-                min_memory_free: crate::state::Limits::default().min_memory_free,
-            })
-        })
-        .transpose()
-}
-
-fn repos_of(src: &str) -> Result<BTreeMap<String, PathBuf>> {
-    Ok(toml::from_str::<Machine>(src)?.repos)
-}
-
-/// The `[repos]` of the machine's `fleet.toml` in `dir`: `owner/repo` → checkout. No file, none.
-pub fn registered(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    let p = dir.join("fleet.toml");
-    match std::fs::read_to_string(&p) {
-        Ok(src) => repos_of(&src).with_context(|| format!("{}", p.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
-    }
-}
-
-/// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MuxKind {
-    #[default]
-    Herdr,
-    Orca,
-    Tmux,
-    #[serde(rename = "t3code")]
-    T3Code,
-}
-
-/// `[t3code]` in the machine's fleet.toml: where T3 Code's MCP endpoint is, the file holding its
-/// bearer token, and the T3 Code project (one repository) the fleet's threads live in.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct T3Config {
-    pub url: String,
-    pub token_file: PathBuf,
-    pub project: String,
-}
-
-/// The machine's `[t3code]` section, when it has one and the file parses.
-pub fn t3code_config(dir: &Path) -> Result<Option<T3Config>> {
-    let p = dir.join("fleet.toml");
-    let Ok(s) = std::fs::read_to_string(&p) else {
-        return Ok(None);
-    };
-    let table: toml::Table = s.parse().with_context(|| format!("{}", p.display()))?;
-    table
-        .get("t3code")
-        .map(|v| {
-            T3Config::deserialize(v.clone()).with_context(|| format!("{}: t3code", p.display()))
-        })
-        .transpose()
-}
-
-/// `mux` in the machine's `fleet.toml` in `dir`: herdr when there is no file, no key, or a file
-/// that does not parse (the host started on such a file before `mux` existed; the file's other
-/// readers report it). Only a `mux` that names no multiplexer is refused.
-pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
-    let p = dir.join("fleet.toml");
-    let table = match std::fs::read_to_string(&p).map(|s| s.parse::<toml::Table>()) {
-        Ok(Ok(t)) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MuxKind::Herdr),
-        Err(e) => {
-            eprintln!("agent-fleet: read {}: {e}; mux is herdr", p.display());
-            return Ok(MuxKind::Herdr);
-        }
-        Ok(Err(e)) => {
-            eprintln!("agent-fleet: {}: {e}; mux is herdr", p.display());
-            return Ok(MuxKind::Herdr);
-        }
-    };
-    match table.get("mux") {
-        None => Ok(MuxKind::Herdr),
-        Some(v) => MuxKind::deserialize(v.clone()).with_context(|| format!("{}: mux", p.display())),
-    }
 }
 
 /// The one key of a `key = value` line, if it is one.
@@ -1065,7 +626,7 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
             dir.display()
         );
     };
-    match crate::spawn::slug_of(&top) {
+    match crate::fleet_config::slug_of(&top) {
         Some(o) if o.eq_ignore_ascii_case(slug) => {}
         Some(o) => bail!(
             "{}'s origin is {o}, not {slug}: the host would make {o}'s worktrees and branches for {slug}'s issues",
@@ -1084,6 +645,26 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
     }
     replace(&p, &new)?;
     Ok((top, true))
+}
+
+/// The card rule (#1538), as `agents/coordinator.md` and `docs/brief.example.md` state it.
+const CARD_RULE: &str = "\
+A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
+chat repeats it and says that it is on the board. Small, follow-up and repeated questions and
+approvals to merge, close or deploy count. A repeated question whose card is still open needs no
+second card: name the card id. An answer in chat closes the card in the same turn:
+`agent-fleet ask withdraw <ask-id> --reason \"<why>\"`. Some approvals count for a program only when
+the operator types them in one agent's own window (sending mail, signing in): the card then says,
+from the first time, in which window to answer and gives the sentence to paste.";
+
+/// `text` with the card rule after it, unless it states it already. A machine's `coordinator.md`
+/// and a repository's brief are never rewritten, so one written before the rule gets it here.
+pub fn with_card_rule(mut text: String) -> String {
+    let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !flat(&text).contains("A question to the operator is a card in the same turn") {
+        text = format!("{}\n\n{CARD_RULE}\n", text.trim_end());
+    }
+    text
 }
 
 /// Writes the machine's `coordinator.md` unless one is there (a config older than the file).
@@ -1121,6 +702,7 @@ pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => COORDINATOR.to_string(),
         Err(e) => return Err(e).context("read coordinator.md"),
     };
+    out = with_card_rule(out);
     out.push_str("\n\n## Connected repositories\n\n");
     let repos = registered(cfg_dir)?;
     if repos.is_empty() {
@@ -1167,7 +749,7 @@ pub fn write_prompt(cfg_dir: &Path, file: &str, prompt: &str) -> Result<PathBuf>
     Ok(p)
 }
 
-/// Linux refuses one argv element at MAX_ARG_STRLEN (128 KiB): an omp prompt over it fails at
+/// Linux refuses one argv element at MAX_ARG_STRLEN (128 KiB): a prompt over it fails at
 /// exec with E2BIG, so refuse it here with a reason.
 const ARG_STRLEN_MAX: usize = 128 * 1024;
 
@@ -1178,41 +760,52 @@ pub fn coordinator_argv(
     prompt: String,
     pane: Option<(&str, &str)>,
 ) -> Result<Vec<String>> {
-    match program {
-        "claude" => Ok(claude_argv(
+    match Program::of(program).map(|p| p.start.coordinator) {
+        Some(Coordinator::PromptFile) => Ok(claude_argv(
             &write_prompt(cfg_dir, PROMPT_FILE, &with_rules(cfg_dir, prompt)?)?,
             pane,
             COORDINATOR_OPENING,
             coordinator_model(cfg_dir)?.as_deref(),
             &lean_args(cfg_dir)?,
         )),
-        "omp" if pane.is_some() => {
-            bail!("coordinator omp: --pane is not supported; run it in the current terminal")
+        Some(Coordinator::Args(_)) if pane.is_some() => {
+            bail!("coordinator {program}: --pane is not supported; run it in the current terminal")
         }
-        "omp" if prompt.len() >= ARG_STRLEN_MAX => bail!(
-            "coordinator omp: the prompt is {} bytes; one argument may not exceed 128 KiB",
+        Some(Coordinator::Args(_)) if prompt.len() >= ARG_STRLEN_MAX => bail!(
+            "coordinator {program}: the prompt is {} bytes; one argument may not exceed 128 KiB",
             prompt.len()
         ),
-        "omp" => Ok(vec![
-            program.into(),
-            "--append-system-prompt".into(),
-            prompt,
-            COORDINATOR_OPENING.into(),
-        ]),
-        _ => bail!("coordinator: `{program}` is not supported; use `claude` or `omp`"),
+        Some(Coordinator::Args(args)) => {
+            let mut argv = vec![executable(program).to_string()];
+            argv.extend(args(prompt, COORDINATOR_OPENING));
+            Ok(argv)
+        }
+        Some(Coordinator::No) | None => {
+            let can = PROGRAMS
+                .iter()
+                .filter(|p| !matches!(p.start.coordinator, Coordinator::No));
+            let can: Vec<String> = can.map(|p| format!("`{}`", p.kind)).collect();
+            let (last, first) = can.split_last().expect("a program can coordinate");
+            bail!(
+                "coordinator: `{program}` is not supported; use {} or {last}",
+                first.join(", ")
+            )
+        }
     }
 }
 
-/// The root's lean flags (#1162): the spawned agents' own (`spawn::lean_claude_args`), with the
+/// The root's lean flags (#1162): the spawned agents' own (`lean::root_args`), with the
 /// settings and MCP files in `<cfg_dir>/lean`.
 pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     let c = coordinator_config(cfg_dir)?;
-    let keep = crate::spawn::Keep {
+    let received = crate::files::received_for(cfg_dir);
+    let keep = crate::lean::Keep {
+        received: received.as_deref(),
         mcp: &c.mcp,
         connectors: c.connectors,
         checkout: None,
     };
-    crate::spawn::lean_claude_args(&cfg_dir.join("lean"), &keep).context("lean start")
+    crate::lean::root_args(&cfg_dir.join("lean"), &keep).context("lean start")
 }
 
 /// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
@@ -1273,8 +866,8 @@ pub fn rm(cfg_dir: &Path, slug: &str) -> Result<()> {
         bail!("{slug} is not connected (agent-fleet repo ls)");
     }
     let new = set_repo(&src, slug, None).with_context(|| format!("{}", p.display()))?;
-    if crate::spawn::FleetConfig::parse(&src).is_ok() {
-        crate::spawn::FleetConfig::parse(&new)
+    if crate::fleet_config::FleetConfig::parse(&src).is_ok() {
+        crate::fleet_config::FleetConfig::parse(&new)
             .with_context(|| format!("{slug} stays connected; fix {} first", p.display()))?;
     }
     replace(&p, &new)
@@ -1298,21 +891,20 @@ fn skill_dirs_from(
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(dot)))
     };
-    [
-        ("claude", dir("CLAUDE_CONFIG_DIR", ".claude")),
-        ("codex", dir("CODEX_HOME", ".codex")),
-    ]
-    .into_iter()
-    .filter_map(|(k, d)| Some((k, d?.join("skills"))))
-    .collect()
+    PROGRAMS
+        .iter()
+        .filter_map(|p| p.start.home.map(|h| (p.kind, h)))
+        .filter_map(|(k, (var, dot))| Some((k, dir(var, dot)?.join("skills"))))
+        .collect()
 }
 
 /// A checkout's project-level skills dirs.
 pub fn project_skill_dirs(checkout: &Path) -> Vec<(&'static str, PathBuf)> {
-    vec![
-        ("claude", checkout.join(".claude/skills")),
-        ("codex", checkout.join(".codex/skills")),
-    ]
+    PROGRAMS
+        .iter()
+        .filter_map(|p| p.start.home.map(|(_, dot)| (p.kind, dot)))
+        .map(|(k, dot)| (k, checkout.join(dot).join("skills")))
+        .collect()
 }
 
 /// The `<dir>/<skill>/SKILL.md` files that name a terminal multiplexer: (program, file, word).
@@ -1337,7 +929,7 @@ pub fn terminal_skills(
             };
             if let Some(w) = TERMINAL_WORDS
                 .into_iter()
-                .find(|w| crate::spawn::has_word(&text, w))
+                .find(|w| crate::cmdline::has_word(&text, w))
             {
                 out.push((*kind, f, w));
             }
@@ -1364,6 +956,71 @@ pub fn skills_report(found: &[(&'static str, PathBuf, &'static str)]) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet_config::*;
+
+    /// A `PATH` of stand-ins for everything `missing` looks for, and the lines it then says.
+    fn lines_with(gh: &str, without: &str, mux: MuxKind, limit_ms: u64) -> Vec<String> {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["git", "gh", "herdr", "tmux", crate::mux::ORCA_BIN, "lsof"] {
+            if name != without {
+                let body = if name == "gh" { gh } else { "exit 0" };
+                crate::write_script(&d.path().join(name), &format!("#!/bin/sh\n{body}\n"));
+            }
+        }
+        let limit = std::time::Duration::from_millis(limit_ms);
+        missing_within(d.path().as_os_str(), Some(mux), "gh", "lsof", limit)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    #[test]
+    fn nothing_is_missing_when_every_program_is_there_and_gh_is_signed_in() {
+        for mux in [
+            MuxKind::Herdr,
+            MuxKind::Tmux,
+            MuxKind::Orca,
+            MuxKind::T3Code,
+        ] {
+            assert_eq!(lines_with("exit 0", "", mux, 20_000), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn each_absent_program_is_one_line_with_its_page() {
+        for (absent, mux) in [
+            ("git", MuxKind::Herdr),
+            ("gh", MuxKind::Herdr),
+            ("herdr", MuxKind::Herdr),
+            ("tmux", MuxKind::Tmux),
+            (crate::mux::ORCA_BIN, MuxKind::Orca),
+            ("lsof", MuxKind::Herdr),
+        ] {
+            let got = lines_with("exit 0", absent, mux, 20_000);
+            assert_eq!(got.len(), 1, "{absent}: {got:?}");
+            let start = format!("`{absent}` is not installed: https://");
+            assert!(got[0].starts_with(&start), "{got:?}");
+        }
+        // Only the multiplexer the machine names is looked for.
+        assert!(lines_with("exit 0", "tmux", MuxKind::Herdr, 20_000).is_empty());
+    }
+
+    #[test]
+    fn gh_is_not_signed_in_only_on_proof_and_its_output_is_not_repeated() {
+        let out = ["`gh` is not signed in: run `gh auth login`"];
+        let unchecked = ["could not check that `gh` is signed in: run `gh auth status`"];
+        let says = |gh: &str| lines_with(gh, "", MuxKind::Herdr, 20_000);
+        let none = "echo 'You are not logged into any GitHub hosts.' >&2; exit 1";
+        assert_eq!(says(none), out);
+        let refused = "echo 'account someone: 401 Bad credentials'; exit 1";
+        assert_eq!(says(refused), out);
+        let offline = "echo 'account someone: token is invalid: connection refused'; exit 1";
+        assert_eq!(says(offline), unchecked);
+        let second = "echo 'Logged in to h account a'; echo 'Bad credentials'; exit 1";
+        assert_eq!(says(second), unchecked);
+        let hangs = lines_with("sleep 600", "", MuxKind::Herdr, 200);
+        assert_eq!(hangs, unchecked);
+    }
 
     #[test]
     fn mux_is_herdr_unless_the_machine_file_says_orca_or_tmux() {
@@ -1549,7 +1206,7 @@ mod tests {
         let src = "brief = \"brief.md\"\n[hub]\nopen_asks = true\n";
         std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
         assert!(hub_config(dir.path()).unwrap().open_asks);
-        toml::from_str::<crate::spawn::FleetConfig>(src).unwrap();
+        toml::from_str::<crate::fleet_config::FleetConfig>(src).unwrap();
         std::fs::write(dir.path().join("fleet.toml"), "[hub]\nopen = true\n").unwrap();
         assert!(hub_config(dir.path()).is_err(), "an unknown key is refused");
     }
@@ -1569,13 +1226,13 @@ mod tests {
             rule.min_memory_free,
             crate::state::Limits::default().min_memory_free
         );
-        toml::from_str::<crate::spawn::FleetConfig>(src).unwrap();
+        toml::from_str::<crate::fleet_config::FleetConfig>(src).unwrap();
         // A bare `[heavy]` table takes the default ceiling — the queue's own, not the
         // spawn rule's.
         std::fs::write(dir.path().join("fleet.toml"), "[heavy]\n").unwrap();
         assert_eq!(
             heavy_config(dir.path()).unwrap().unwrap().max_load_per_core,
-            crate::heavy::DEFAULT_MAX_LOAD_PER_CORE
+            crate::fleet_config::DEFAULT_HEAVY_LOAD_PER_CORE
         );
         std::fs::write(
             dir.path().join("fleet.toml"),
@@ -1706,8 +1363,8 @@ digest_sec = 0
         toplevel(d.path()).unwrap()
     }
 
-    fn parsed(src: &str) -> crate::spawn::FleetConfig {
-        crate::spawn::FleetConfig::parse(src).unwrap()
+    fn parsed(src: &str) -> crate::fleet_config::FleetConfig {
+        crate::fleet_config::FleetConfig::parse(src).unwrap()
     }
 
     fn words(m: &[String]) -> Vec<&str> {
@@ -1727,6 +1384,8 @@ digest_sec = 0
             ("codex", "codex"),
             ("agy", "agy"),
             ("omp", "omp"),
+            ("cursor", "cursor"),
+            ("grok", "grok"),
             ("opus", "claude"),
         ] {
             assert_eq!(cfg.profiles[p].kind, kind, "{p}");
@@ -1742,6 +1401,8 @@ digest_sec = 0
         }
         assert_eq!(cfg.profiles["agy"].fallback, None);
         assert_eq!(cfg.profiles["opus"].fallback, None);
+        // Grok's own review stops what looks dangerous to it.
+        assert_eq!(cfg.profiles["grok"].args, ["--permission-mode", "auto"]);
         // Caps seat the implementers, in chain order; opus stands uncapped.
         for (p, cap) in [
             ("devin", 5),
@@ -1807,15 +1468,16 @@ digest_sec = 0
 
     #[test]
     fn init_writes_a_valid_fleet_toml_for_every_set_of_programs_on_path() {
-        for mask in 0..(1usize << KINDS.len()) {
-            let found: Vec<&str> = KINDS
-                .into_iter()
+        let kinds = crate::program::offered();
+        for mask in 0..(1usize << kinds.len()) {
+            let found: Vec<&str> = kinds
+                .iter()
                 .enumerate()
                 .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, k)| k)
+                .map(|(_, k)| *k)
                 .collect();
             let src = fleet_toml(&found);
-            crate::spawn::FleetConfig::parse(&src)
+            crate::fleet_config::FleetConfig::parse(&src)
                 .unwrap_or_else(|e| panic!("{found:?}: {e}\n{src}"));
         }
     }
@@ -1859,6 +1521,24 @@ digest_sec = 0
     }
 
     #[test]
+    fn cursor_is_the_default_only_when_no_chain_program_is_there() {
+        for found in [
+            vec!["cursor"],
+            vec!["omp", "cursor"],
+            vec!["claude", "cursor"],
+        ] {
+            let cfg = parsed(&fleet_toml(&found));
+            let default = &cfg.rules.last().unwrap().profile;
+            match found[0] {
+                "cursor" => assert_eq!(default, &["cursor"]),
+                "omp" => assert_eq!(default, &["omp"]),
+                _ => assert!(!default.iter().any(|p| p == "cursor"), "{default:?}"),
+            }
+            assert_eq!(cfg.profiles["cursor"].fallback, None);
+        }
+    }
+
+    #[test]
     fn a_dropped_profile_takes_its_comments_along() {
         assert!(!fleet_toml(&["claude"]).contains("trust this folder"));
         assert!(fleet_toml(&["agy"]).contains("trust this folder"));
@@ -1871,7 +1551,7 @@ digest_sec = 0
         let wrote = init(&dir, &["codex", "devin"]).unwrap();
         assert!(wrote.iter().all(|(_, w)| *w), "{wrote:?}");
         let src = std::fs::read_to_string(dir.join("fleet.toml")).unwrap();
-        let cfg = crate::spawn::FleetConfig::parse(&src).unwrap();
+        let cfg = crate::fleet_config::FleetConfig::parse(&src).unwrap();
         assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["codex", "devin"]);
         assert_eq!(cfg.rules.last().unwrap().profile, ["devin", "codex"]);
         assert!(cfg.repos.is_empty());
@@ -1893,6 +1573,34 @@ digest_sec = 0
             std::fs::read_to_string(dir.join("fleet.toml")).unwrap(),
             "mine"
         );
+    }
+
+    /// #1750: the shipped texts send an implementer's question to its lead, and have a lead or
+    /// the coordinator write "bring it to me" into what it hands on.
+    #[test]
+    fn the_shipped_texts_send_an_agents_question_to_its_lead() {
+        let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat(BRIEF).contains("`agent-fleet ask @@TASK@@ \"<question>\"`"));
+        for text in [COORDINATOR, BRIEF] {
+            assert!(flat(text).contains("`agent-fleet ask answer <id> \"<text>\"`"));
+        }
+        for text in [COORDINATOR, BRIEF] {
+            assert!(flat(text).contains("says \"bring it to me\", never \"ask the operator\""));
+        }
+    }
+
+    /// #1538: the coordinator's file, the brief and `init`'s copies of them state the card rule in
+    /// the same words, and a text written before it gets it once.
+    #[test]
+    fn every_brief_of_a_lead_states_the_card_rule_once() {
+        let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [COORDINATOR, BRIEF] {
+            assert!(flat(text).contains(&flat(CARD_RULE)));
+            assert_eq!(with_card_rule(text.into()), text);
+        }
+        let old = with_card_rule("my own brief\n".into());
+        assert_eq!(old, format!("my own brief\n\n{CARD_RULE}\n"));
+        assert_eq!(with_card_rule(old.clone()), old);
     }
 
     #[test]
@@ -2154,6 +1862,19 @@ digest_sec = 0
     }
 
     #[test]
+    fn cursor_takes_the_rules_as_its_first_message() {
+        let d = tempfile::tempdir().unwrap();
+        let a = coordinator_argv("cursor", d.path(), "PROMPT".into(), None).unwrap();
+        assert_eq!(
+            a,
+            ["cursor-agent", &format!("PROMPT\n\n{COORDINATOR_OPENING}")]
+        );
+        assert!(!d.path().join(PROMPT_FILE).exists());
+        let e = coordinator_argv("cursor", d.path(), "P".into(), Some(("p1", "c"))).unwrap_err();
+        assert!(e.to_string().contains("--pane is not supported"), "{e}");
+    }
+
+    #[test]
     fn the_prompt_file_holds_the_prompt_and_only_its_owner_reads_it() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
@@ -2255,7 +1976,7 @@ digest_sec = 0
             registered(cfg.path()).unwrap(),
             BTreeMap::from([("o/r".into(), top(&co))])
         );
-        crate::spawn::FleetConfig::parse(&after).unwrap();
+        crate::fleet_config::FleetConfig::parse(&after).unwrap();
 
         assert!(
             !add(cfg.path(), "o/r", co.path()).unwrap().1,
@@ -2364,6 +2085,7 @@ digest_sec = 0
                 .collect(),
             config_dir: Some(config_dir.to_path_buf()),
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -2411,7 +2133,7 @@ digest_sec = 0
         let machine = tempfile::tempdir().unwrap();
         init(machine.path(), &["codex"]).unwrap();
         let co = tempfile::tempdir().unwrap();
-        let (cfg, dir) = crate::spawn::load_in(co.path(), Some(machine.path())).unwrap();
+        let (cfg, dir) = crate::fleet_config::load_in(co.path(), Some(machine.path())).unwrap();
         assert_eq!(dir, machine.path());
         assert!(cfg.profiles.contains_key("codex"));
 
@@ -2422,19 +2144,35 @@ digest_sec = 0
             "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n",
         )
         .unwrap();
-        let (cfg, dir) = crate::spawn::load_in(co.path(), Some(machine.path())).unwrap();
+        let (cfg, dir) = crate::fleet_config::load_in(co.path(), Some(machine.path())).unwrap();
         assert_eq!(dir, own);
         assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["p"]);
         // An error names the file that was read.
         std::fs::write(own.join("fleet.toml"), "nope = 1").unwrap();
         let e = format!(
             "{:#}",
-            crate::spawn::load_in(co.path(), Some(machine.path())).unwrap_err()
+            crate::fleet_config::load_in(co.path(), Some(machine.path())).unwrap_err()
         );
         assert!(
             e.contains(&own.join("fleet.toml").display().to_string()),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_cursor_agent_that_is_grok_is_named_and_gets_no_profile() {
+        let bin = tempfile::tempdir().unwrap();
+        let program = bin.path().join("cursor-agent");
+        let path = bin.path().as_os_str();
+        for (says, grok) in [
+            ("grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]", true),
+            ("2026.10.01-e373342", false),
+        ] {
+            crate::write_script(&program, &format!("#!/bin/sh\necho '{says}'\n"));
+            let why = cursor_is_grok_now(path);
+            assert_eq!(why.is_some(), grok, "{says}: {why:?}");
+            assert_eq!(kinds_in(path).contains(&"cursor"), !grok, "{says}");
+        }
     }
 
     #[test]
@@ -2476,8 +2214,11 @@ digest_sec = 0
         file(b.path(), "claude", 0o700);
         file(b.path(), "agy", 0o755);
         file(b.path(), "omp", 0o755);
+        // The desktop app's launcher is `cursor`; the agent program is `cursor-agent`.
+        file(a.path(), "cursor", 0o755);
+        file(b.path(), "cursor-agent", 0o755);
         let path = std::env::join_paths([a.path(), Path::new("/no/such/dir"), b.path()]).unwrap();
-        assert_eq!(kinds_in(&path), ["claude", "codex", "agy", "omp"]);
+        assert_eq!(kinds_in(&path), ["claude", "codex", "agy", "omp", "cursor"]);
         assert!(kinds_in(std::ffi::OsStr::new("")).is_empty());
     }
 
@@ -2577,7 +2318,7 @@ digest_sec = 0
             format!("{src}\n[coordinator_tick]\nprs = false\n[coordinator_tick.probes]\ndecisions = \"true\"\n"),
         )
         .unwrap();
-        crate::spawn::FleetConfig::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        crate::fleet_config::FleetConfig::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
     }
 
     #[test]
@@ -2676,5 +2417,16 @@ digest_sec = 0
             // The host's `[repos]` does not depend on this setting.
             registered(dir.path()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_grok_that_never_answers_is_not_waited_for() {
+        let t = tempfile::tempdir().unwrap();
+        crate::write_script(&t.path().join("grok"), "#!/bin/sh\nsleep 60\n");
+        let path = std::env::join_paths([t.path(), Path::new("/usr/bin"), Path::new("/bin")]);
+        let started = std::time::Instant::now();
+        let got = grok_here_within(&path.unwrap(), std::time::Duration::from_millis(200));
+        assert!(matches!(got, Some((_, None))), "{got:?}");
+        assert!(started.elapsed().as_secs() < 30);
     }
 }

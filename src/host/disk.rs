@@ -3,10 +3,58 @@
 //! agent's own dirs), and the disk sweep (`sweep_once` and the job it runs off the scan loop).
 
 use super::*;
+use crate::cleared::Cleared;
 use crate::sweep::Keep;
 
 /// The expensive disk-use breakdown (`dust`, never du) is refreshed at most this often.
 pub(super) const DUST_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// The report whose breakdown the hub has: it accepted that `host.health` itself (#1526).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Listed {
+    /// The list's `breakdown_at`.
+    measured: DateTime<Utc>,
+    /// The `Host::stream` it was sent under.
+    stream: Instant,
+    at: Instant,
+}
+
+/// One `host.health` about to go out: what decides whether it repeats the breakdown.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Listing {
+    pub measured: Option<DateTime<Utc>>,
+    pub stream: Option<Instant>,
+    pub at: Instant,
+}
+
+impl Listing {
+    /// Whether this report may leave the list out: the hub accepted the same one, and its event
+    /// stream has not ended since, so it is the same hub with the same log. In doubt the list
+    /// goes in, and at least every `DUST_EVERY` whatever this host believes.
+    pub(super) fn leaves_out(&self, listed: Option<Listed>) -> bool {
+        listed.is_some_and(|l| {
+            self.measured == Some(l.measured)
+                && self.stream == Some(l.stream)
+                && self.at.duration_since(l.at) < DUST_EVERY
+        })
+    }
+
+    /// What the hub has after this report. One it did not accept (spooled, refused, lost) leaves
+    /// that in doubt.
+    pub(super) fn sent(&self, listed: Option<Listed>, accepted: bool) -> Option<Listed> {
+        if !accepted {
+            None
+        } else if self.leaves_out(listed) {
+            listed
+        } else {
+            Some(Listed {
+                measured: self.measured?,
+                stream: self.stream?,
+                at: self.at,
+            })
+        }
+    }
+}
 
 /// One whole breakdown's budget (#248): roots it has not reached when this runs out keep the
 /// size they last measured, and are tried first next time.
@@ -97,70 +145,6 @@ fn foreign(p: &Path, home: &Path, mounts: &HashSet<PathBuf>) -> bool {
     mounts
         .iter()
         .any(|m| p.starts_with(m) && !home.starts_with(m))
-}
-
-/// Every mount point on this machine. Read from the table the kernel keeps
-/// (`getmntinfo(MNT_NOWAIT)` asks no filesystem anything); empty if it cannot be read.
-fn mount_points() -> HashSet<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let mut buf: *mut libc::statfs = std::ptr::null_mut();
-        // SAFETY: on success `buf` points at `n` statfs records in libc's own buffer, valid
-        // until the next getmntinfo call; they are copied out before this returns.
-        let n = unsafe { libc::getmntinfo(&mut buf, libc::MNT_NOWAIT) };
-        if n <= 0 || buf.is_null() {
-            return HashSet::new();
-        }
-        let all = unsafe { std::slice::from_raw_parts(buf, n as usize) };
-        all.iter()
-            .map(|m| {
-                // SAFETY: f_mntonname is a NUL-terminated C string the kernel filled.
-                let c = unsafe { std::ffi::CStr::from_ptr(m.f_mntonname.as_ptr()) };
-                PathBuf::from(std::ffi::OsStr::from_bytes(c.to_bytes()))
-            })
-            .collect()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::fs::read_to_string("/proc/self/mounts")
-            .map(|s| parse_mounts(&s))
-            .unwrap_or_default()
-    }
-}
-
-/// The mount points in a `/proc/self/mounts` table; `\040`-style octal escapes decoded.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn parse_mounts(table: &str) -> HashSet<PathBuf> {
-    table
-        .lines()
-        .filter_map(|l| l.split_whitespace().nth(1))
-        .filter(|p| *p != "/")
-        .map(|p| {
-            let b = p.as_bytes();
-            let mut out = Vec::with_capacity(b.len());
-            let mut i = 0;
-            while i < b.len() {
-                let oct = b
-                    .get(i + 1..i + 4)
-                    .filter(|o| o.iter().all(|c| (b'0'..=b'7').contains(c)));
-                match oct {
-                    Some(o) if b[i] == b'\\' => {
-                        out.push(
-                            o.iter()
-                                .fold(0u8, |a, c| a.wrapping_mul(8).wrapping_add(c - b'0')),
-                        );
-                        i += 4;
-                    }
-                    _ => {
-                        out.push(b[i]);
-                        i += 1;
-                    }
-                }
-            }
-            PathBuf::from(String::from_utf8_lossy(&out).into_owned())
-        })
-        .collect()
 }
 
 /// The `dust` argv for one scan: a JSON byte report of each root at `depth`, capped at `lines`
@@ -333,7 +317,13 @@ pub(super) async fn dust_breakdown(
     let home = base.home_dir();
     let worktrees =
         crate::scan::herdr_worktrees().unwrap_or_else(|| home.join(".herdr").join("worktrees"));
-    let (trees, caches) = disk_roots(home, &worktrees, &checkouts, &mount_points(), ios);
+    let (trees, caches) = disk_roots(
+        home,
+        &worktrees,
+        &checkouts,
+        &crate::platform::mounts(),
+        ios,
+    );
     let roots: Vec<(PathBuf, &str)> = trees
         .into_iter()
         .map(|p| (p, "worktrees"))
@@ -413,7 +403,7 @@ fn tmp_pass(
         .chain(herdr_root)
         .map(PathBuf::from);
     let mut protected: Vec<PathBuf> = held
-        .chain(directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        .chain(crate::tmpdir::home())
         .chain(crate::cache::root())
         .chain(crate::tmpdir::base())
         .chain(config_dir.map(Path::to_path_buf))
@@ -439,7 +429,7 @@ struct SweepJob {
     repos: Vec<String>,
     scratch: PathBuf,
     why: Option<&'static str>,
-    target_cfg: Result<crate::setup::SweepConfig, String>,
+    target_cfg: Result<crate::fleet_config::SweepConfig, String>,
     /// The claude `projects` dirs the transcript sweep scans (#443): the default's plus each
     /// claude profile's resolved config dir across the served checkouts.
     transcript_dirs: Vec<PathBuf>,
@@ -557,6 +547,35 @@ impl Host {
         self.tell_ref(to, kind, "disk-sweep", text).await
     }
 
+    /// `tell`, and when the text is a sweep's notice of space freed, its detail by repository
+    /// and kind: one `disk.freed` a repository, naming the notice.
+    async fn tell_cleared(&self, to: String, kind: &str, text: String, cleared: &Cleared) -> bool {
+        let said = crate::freed::said_by_notice(&text);
+        let m = Known::MsgSent(crate::event::MsgSent {
+            to,
+            kind: kind.into(),
+            reference: "disk-sweep".into(),
+            text,
+            closes: Vec::new(),
+            group: None,
+        });
+        let notice = self.presence(m);
+        let id = notice.id.clone();
+        if !self.publish(notice).await {
+            eprintln!("agent-fleet host: the disk-sweep {kind} tell was not sent");
+            return false;
+        }
+        for record in cleared.records(&self.cfg.host, said.unwrap_or(0)) {
+            if !self
+                .publish(self.presence(Known::DiskFreed(record)).re(&id))
+                .await
+            {
+                eprintln!("agent-fleet host: disk.freed: not published");
+            }
+        }
+        true
+    }
+
     /// Attribute extra trees to agents (inline: in memory plus one git call per cwd), then hand
     /// the removals to a spawned task, so `lsof`, git and `uv cache prune` never block the scan
     /// loop. At most one task runs at a time; its result is applied by a later scan.
@@ -651,7 +670,7 @@ impl Host {
             .collect();
         let now = Utc::now();
         for (agent, tops) in tops {
-            let own = crate::spawn::find_spawn(state, agent)
+            let own = crate::state::find_spawn(state, agent)
                 .and_then(|s| s.result()?.worktree.as_deref().map(scan::real));
             // Another agent's herdr worktree, or any tree under herdr's directory, is never an
             // agent's "extra": only scratch trees and other checkouts' worktrees are.
@@ -727,8 +746,8 @@ impl Host {
         // A broken [sweep] never falls back to the defaults, which are the most eager settings:
         // the target-cache sweep is skipped and the notice says so.
         let target_cfg = match self.cfg.config_dir.as_deref() {
-            None => Ok(crate::setup::SweepConfig::default()),
-            Some(d) => crate::setup::sweep_config(d).map_err(|e| format!("{e:#}")),
+            None => Ok(crate::fleet_config::SweepConfig::default()),
+            Some(d) => crate::fleet_config::sweep_config(d).map_err(|e| format!("{e:#}")),
         };
         // Short on disk by the host's floor, or under the target caches' own, larger limit.
         let disk = state.hosts.get(&self.cfg.host).is_some_and(|h| {
@@ -741,8 +760,7 @@ impl Host {
         });
         // Every filesystem the fleet writes to, not only the one the host reports (#515): a
         // full `/` under /tmp and /var/tmp starts a sweep though home has room.
-        let fleet_roots: Vec<PathBuf> = directories::BaseDirs::new()
-            .map(|b| b.home_dir().to_path_buf())
+        let fleet_roots: Vec<PathBuf> = crate::tmpdir::home()
             .into_iter()
             .chain(crate::cache::root())
             .chain([
@@ -841,9 +859,9 @@ impl Host {
         let leads: BTreeMap<String, String> = gone
             .iter()
             .map(|a| {
-                let lead = crate::spawn::find_spawn(state, a).map_or_else(
+                let lead = crate::state::find_spawn(state, a).map_or_else(
                     || crate::event::COORDINATOR.into(),
-                    |sp| crate::spawn::lead_now(state, sp),
+                    |sp| crate::state::lead_now(state, sp),
                 );
                 (a.clone(), lead)
             })
@@ -959,6 +977,7 @@ impl Host {
             let trep =
                 crate::sweep::reap_retired(agent, &job.live_names, cache.as_deref(), probe).await;
             rep.freed += trep.freed;
+            rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
             done.reaped.push((
@@ -966,13 +985,14 @@ impl Host {
                 rep.kept.iter().map(|(p, ..)| p.clone()).collect(),
             ));
             let why_retired = format!("{agent} retired");
+            let cleared = &rep.cleared;
             let to = job.leads[agent].clone();
             // ponytail: a lost INFO is not retried; the removal is in the host log.
             // The agent's own lead hears of its sweep, the coordinator only without one (#456).
             let sent = crate::sweep::send_selected(&rep, &why_retired, &run_told, |kind, text| {
                 let host = self;
                 let to = to.clone();
-                async move { host.tell(to, &kind, text).await }
+                async move { host.tell_cleared(to, &kind, text, cleared).await }
             })
             .await;
             remember_told(sent, &mut done, &mut run_told);
@@ -1157,6 +1177,8 @@ impl Host {
                 .await;
             }
             rep.freed += pads.freed + trep.freed;
+            rep.cleared.absorb(&pads.cleared);
+            rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(pads.removed);
             rep.removed.extend(trep.removed);
             // The clone pass below may name a repository the scratchpad pass already kept.
@@ -1182,9 +1204,15 @@ impl Host {
                         // Every lead's full lines stay in the stored report, though only
                         // the coordinator's share shapes the coordinator's own notice.
                         dead_lead_full = split.lead_full;
+                        let by_lead: BTreeMap<String, Cleared> = split
+                            .leads
+                            .iter()
+                            .map(|(lead, r)| (lead.clone(), r.cleared.clone()))
+                            .collect();
                         let sent = tell_leads(split.leads, why, &run_told, |l, k, t| {
                             let host = self;
-                            async move { host.tell(l, &k, t).await }
+                            let cleared = by_lead.get(&l).cloned().unwrap_or_default();
+                            async move { host.tell_cleared(l, &k, t, &cleared).await }
                         })
                         .await;
                         remember_told(sent, &mut done, &mut run_told);
@@ -1210,7 +1238,7 @@ impl Host {
             // sets `[retire] transcripts = "delete"`; a bad `[retire]` is said by a kept
             // line, like a broken `[sweep]` above.
             let tdel = self.cfg.config_dir.as_deref().map_or(Ok(false), |d| {
-                crate::setup::retire_transcripts_delete(d).map_err(|e| format!("{e:#}"))
+                crate::fleet_config::retire_transcripts_delete(d).map_err(|e| format!("{e:#}"))
             });
             match tdel {
                 Ok(true) => {
@@ -1235,6 +1263,8 @@ impl Host {
                     tdirs.push(job.scratch.clone());
                     let got = crate::transcripts::sweep(&tdirs, &roots, &job.transcript_claimed);
                     rep.freed += got.bytes;
+                    rep.cleared
+                        .add(None, crate::cleared::TRANSCRIPTS, got.bytes);
                     rep.transcripts = got;
                 }
                 Ok(false) => {}
@@ -1275,10 +1305,11 @@ impl Host {
             }
             done.report = Some(full.text(why));
             done.kept = full.kept.clone();
+            let cleared = &rep.cleared;
             let sent = crate::sweep::send_selected(&rep, why, &run_told, |kind, text| {
                 let host = self;
                 async move {
-                    host.tell(crate::event::COORDINATOR.into(), &kind, text)
+                    host.tell_cleared(crate::event::COORDINATOR.into(), &kind, text, cleared)
                         .await
                 }
             })
@@ -1335,19 +1366,19 @@ impl Host {
             let (host, probe) = (&self.cfg.host, self.probe);
             let pr_head = crate::sweep::real_pr_head;
             let got = crate::worktree::idle_tree(repo, at, &own, host, Utc::now(), probe, pr_head);
-            let (got, bytes) = match got.await {
+            let (got, size) = match got.await {
                 Idle::Owned(_) => continue,
                 Idle::Ready { .. } => {
-                    let bytes = crate::sweep::measured_size(tree).await;
+                    let size = crate::sweep::measured_sizes(tree).await;
                     let Some(own) = self.ownership(seen_here).await else {
                         return;
                     };
                     let now = Utc::now();
                     let reaped =
                         crate::worktree::reap_idle(repo, at, &own, host, now, probe, pr_head);
-                    (reaped.await, bytes)
+                    (reaped.await, size)
                 }
-                kept => (Err(kept), crate::sweep::measured_size(tree).await),
+                kept => (Err(kept), crate::sweep::measured_sizes(tree).await),
             };
             let why = match got {
                 Ok(unseen) => {
@@ -1356,8 +1387,11 @@ impl Host {
                     } else {
                         format!("; processes nothing could be read of: {unseen:?}")
                     };
+                    let bytes = size.freed;
                     eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
                     rep.freed += bytes;
+                    let repo = repo.file_name().and_then(|n| n.to_str());
+                    rep.cleared.tree_freed(repo, &size);
                     rep.removed
                         .push(format!("{path} ({:.1} GB){unseen}", bytes as f64 / 1e9));
                     continue;
@@ -1370,7 +1404,7 @@ impl Host {
                 )),
                 Err(Idle::Keep(why)) => why,
             };
-            rep.keep(path, bytes, why);
+            rep.keep(path, size.held, why);
         }
     }
 
@@ -1543,6 +1577,50 @@ mod tests {
             "{why:?}"
         );
         assert!(why[1].ends_with("lies below it"), "{why:?}");
+    }
+
+    /// #1715: a sweep's notice is followed by its detail, one `disk.freed` a repository, which
+    /// names the notice and never says more than it.
+    #[tokio::test]
+    async fn a_sweep_notice_is_followed_by_what_it_freed_by_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let mut cleared = Cleared::default();
+        cleared.tree(Some("app"), 200_000_000, 150_000_000, 0);
+        cleared.add(None, crate::cleared::TEMPORARY, 100_000_000);
+        let text = "disk sweep (daily): freed 0.2 GB unshared".to_string();
+        assert!(
+            host.tell_cleared(crate::event::COORDINATOR.into(), "INFO", text, &cleared)
+                .await
+        );
+        assert!(
+            host.tell_cleared(
+                crate::event::COORDINATOR.into(),
+                "BLOCKED",
+                "a card".into(),
+                &cleared
+            )
+            .await
+        );
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        let events: Vec<crate::event::Event> = spool
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| serde_json::from_value(v.get("event").cloned().unwrap_or(v)).ok())
+            .collect();
+        let mut tally = crate::freed::Tally::default();
+        events.iter().for_each(|e| tally.add(e));
+        let report = tally.report(Utc::now());
+        assert_eq!(report.total, 200_000_000, "{spool}");
+        let named: u64 = report
+            .cuts
+            .iter()
+            .flat_map(|c| c.kinds.values())
+            .map(|k| k.bytes)
+            .sum();
+        assert_eq!(named, 200_000_000, "{spool}");
+        // The second tell is no notice; the first is detailed once a repository.
+        assert_eq!(spool.matches("\"disk.freed\"").count(), 2, "{spool}");
     }
 
     #[tokio::test]
@@ -1831,7 +1909,7 @@ mod tests {
         assert!(!args.contains(&"-X".into()));
 
         assert_eq!(
-            parse_mounts(
+            crate::platform::procfs::parse_mounts(
                 "auto_home /System/Volumes/Data/home autofs rw 0 0\nOrbStack:/OrbStack /home/k/Orb\\040Stack nfs rw 0 0\n/dev/sda1 / ext4 rw 0 0\n"
             ),
             HashSet::from([
@@ -1871,6 +1949,84 @@ mod tests {
             println!("run {run}: {} entries in {took:.1?}", entries.len());
             assert!(took < DUST_TIMEOUT + Duration::from_secs(1), "{took:?}");
         }
+    }
+
+    /// #1526: the hub's fold has this host's list after every report it accepts, whatever
+    /// happened to the ones before; only a change of hub under a report already on its way
+    /// hides it, until the next one.
+    #[test]
+    fn a_host_leaves_the_breakdown_out_only_while_the_hub_has_it() {
+        let (start, day) = (Instant::now(), Utc::now());
+        let mut listed = None;
+        let mut hub = State::default();
+        // The report of minute `min`: sent under `stream`, its list measured at minute `m`.
+        // Whether the list went in, and whether the hub's fold has it.
+        let mut report = |hub: &mut State, min: u64, m: i64, stream: Option<u64>, ok: bool| {
+            let secs = |m: u64| start + Duration::from_secs(m * 60);
+            let ts = day + chrono::Duration::minutes(min as i64);
+            let one = Listing {
+                measured: Some(day + chrono::Duration::minutes(m)),
+                stream: stream.map(secs),
+                at: secs(min),
+            };
+            let list = vec![DiskEntry {
+                root: "cache".into(),
+                path: format!("/measured/{m}"),
+                bytes: 1,
+                agent: None,
+            }];
+            let left_out = one.leaves_out(listed);
+            listed = one.sent(listed, ok);
+            if ok {
+                let health: HostHealth = serde_json::from_value(json!({
+                    "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0,
+                    "disk": DiskReport {
+                        sampled_at: ts,
+                        breakdown_at: one.measured,
+                        breakdown: if left_out { Vec::new() } else { list.clone() },
+                    },
+                }))
+                .unwrap();
+                let actor = Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                };
+                let health = Known::HostHealth(Box::new(health));
+                let mut e = Envelope::new(actor, "p", health).into_event();
+                e.ts = ts;
+                hub.apply(&e);
+            }
+            let has = hub.hosts.get("h").and_then(|h| h.disk.as_ref());
+            (!left_out, has.is_some_and(|d| d.breakdown == list))
+        };
+        let (sent, left_out) = ((true, true), (false, true));
+        assert_eq!(report(&mut hub, 1, 0, None, true), sent, "no stream yet");
+        assert_eq!(report(&mut hub, 2, 0, Some(1), true), sent, "a new stream");
+        assert_eq!(report(&mut hub, 3, 0, Some(1), true), left_out);
+        assert_eq!(report(&mut hub, 4, 0, Some(1), true), left_out);
+        assert_eq!(report(&mut hub, 5, 5, Some(1), true), sent, "measured anew");
+        assert_eq!(report(&mut hub, 6, 5, Some(1), true), left_out);
+        // Spooled or refused: in doubt until the hub has accepted the list again.
+        assert!(!report(&mut hub, 7, 5, Some(1), false).0);
+        assert!(report(&mut hub, 8, 5, Some(1), false).0);
+        assert_eq!(report(&mut hub, 9, 5, Some(1), true), sent);
+        assert_eq!(report(&mut hub, 10, 5, Some(1), true), left_out);
+        // The hub is replaced by one from an older copy: the stream ended.
+        hub = State::default();
+        assert_eq!(report(&mut hub, 11, 5, None, true), sent);
+        assert_eq!(
+            report(&mut hub, 12, 5, None, true),
+            sent,
+            "not followed yet"
+        );
+        assert_eq!(report(&mut hub, 13, 5, Some(12), true), sent);
+        assert_eq!(report(&mut hub, 14, 5, Some(12), true), left_out);
+        // Replaced with the stream's end not seen: hidden, but for no longer than a refresh.
+        hub = State::default();
+        for min in 15..43 {
+            assert_eq!(report(&mut hub, min, 5, Some(12), true), (false, false));
+        }
+        assert_eq!(report(&mut hub, 43, 5, Some(12), true), sent, "30 min on");
     }
 
     #[test]

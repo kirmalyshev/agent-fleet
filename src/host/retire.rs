@@ -475,6 +475,37 @@ pub(super) fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<Strin
     (retired, gone, live)
 }
 
+/// When the dead `agent` ended, as far as the log tells: its down, or the last its spawn
+/// records say where that is later — an agent that never came up has no down, and the create
+/// of a lost tree on `branch` may land `LATE_CREATE` after its answer (#1390). With neither,
+/// the log has forgotten it, so it went down over `AWAY_KEPT` ago: that is the bound, never
+/// the tree's birth.
+fn ended_at(
+    state: &crate::state::State,
+    agent: &str,
+    branch: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    let spawns = state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == agent)
+        .map(|s| {
+            let last = s
+                .answered()
+                .or_else(|| s.start().map(|x| x.at))
+                .unwrap_or(s.since);
+            match branch.is_some_and(|b| s.lost_tree(b)) {
+                true => last + LATE_CREATE,
+                false => last,
+            }
+        });
+    spawns
+        .chain(state.agents.away_since(agent))
+        .max()
+        .unwrap_or(now - crate::presence::AWAY_KEPT)
+}
+
 /// A pane `agent.list` shows no agent in — a bare restored shell — with the workspace it
 /// sits in, so a dead owner can be tied to it (#438).
 struct ShellPane {
@@ -684,7 +715,7 @@ impl Host {
                     return;
                 }
             };
-            let done = match crate::spawn::retire_in(&host, &repo, &wt, &agent).await {
+            let done = match crate::retire::retire_in(&host, &repo, &wt, &agent, false).await {
                 Ok(()) => !Path::new(&wt).exists(),
                 Err(e) => {
                     host.retire_refused(&agent, &repo, issue, &wt, &e).await;
@@ -736,7 +767,7 @@ impl Host {
         let b = Known::BlockerRaised(BlockerRaised {
             what: format!(
                 "retire of {wt} not done: {}",
-                crate::spawn::tail(&format!("{e:#}"))
+                crate::cmdline::tail(&format!("{e:#}"))
             ),
             owner: Some(agent.to_string()),
             unblocks_when: Some("the worktree is retired by hand".into()),
@@ -744,8 +775,8 @@ impl Host {
             pid: None,
             started: None,
         });
-        let env = Envelope::new(self.actor(), crate::spawn::task_project(repo), b)
-            .task(crate::spawn::task_id(repo, issue));
+        let env = Envelope::new(self.actor(), crate::state::task_project(repo), b)
+            .task(crate::state::task_id(repo, issue));
         if !self.publish(env).await {
             eprintln!("agent-fleet host: the blocker for {wt} was not written");
         }
@@ -1042,7 +1073,7 @@ impl Host {
             .filter(|b| !b.is_empty());
         let mut list: &[crate::worktree::Pr] = &[];
         if ahead > 0 {
-            let Some(slug) = crate::spawn::slug_of(Path::new(repo)) else {
+            let Some(slug) = crate::fleet_config::slug_of(Path::new(repo)) else {
                 self.keep_retired_tree(
                     rep,
                     tree,
@@ -1093,25 +1124,7 @@ impl Host {
         // `unseen` counts only same-uid processes the probe could not read — other
         // uids' hardened daemons never land in it, as the orphan `judge` ignores.
         self.mux_trees(&mut cx.wtl, repo).await;
-        // The label an owner's spawn wrote on this worktree at `worktree.create`.
-        let wants: HashSet<String> = cx
-            .state
-            .spawns
-            .values()
-            .filter(|s| {
-                claim.os.contains(&s.request.agent)
-                    && (s
-                        .request
-                        .worktree
-                        .as_deref()
-                        .is_some_and(|w| scan::real(w) == t)
-                        || s.result()
-                            .and_then(|r| r.worktree.as_deref())
-                            .is_some_and(|w| scan::real(w) == t)
-                        || branch.as_deref().is_some_and(|b| s.lost_tree(b)))
-            })
-            .map(|s| crate::spawn::label_of(&s.request))
-            .collect();
+        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::agent_id::short(o)).collect();
         // herdr's `worktree.list` may label a tree with its repo's name, so the label of the
         // window it is open in counts too.
         let owned_ws = cx.wtl[repo]
@@ -1122,13 +1135,19 @@ impl Host {
                 [w["label"].as_str(), cx.windows.get(ws).map(String::as_str)]
                     .into_iter()
                     .flatten()
-                    .any(|l| wants.contains(l))
+                    .any(|l| crate::sweep::owner_window(l, &shorts, tree))
                     .then_some(ws)
             });
-        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::spawn::short(o)).collect();
         // An idle shell counts only in a pane tied to a dead owner — the pane-name
         // memory, or the worktree's label on the workspace it sits in. A shell in any
-        // other pane is a stranger's: the tree stays.
+        // other pane is a stranger's: the tree stays. So does one a person typed into
+        // after the owners ended.
+        let ended = claim
+            .os
+            .iter()
+            .map(|o| ended_at(cx.state, o, branch.as_deref(), cx.now))
+            .max()
+            .unwrap_or(cx.now - crate::presence::AWAY_KEPT);
         let tied: HashMap<u32, &str> = cx
             .shells
             .iter()
@@ -1137,6 +1156,9 @@ impl Host {
                     .get(&p.pane)
                     .is_some_and(|n| shorts.contains(n.as_str()))
                     || owned_ws.is_some_and(|ws| !p.workspace.is_empty() && ws == p.workspace)
+            })
+            .filter(|(pid, _)| {
+                crate::sweep::untyped_since(crate::platform::terminal_input(**pid), ended)
             })
             .map(|(pid, p)| (*pid, p.pane.as_str()))
             .collect();
@@ -1152,6 +1174,23 @@ impl Host {
                 crate::sweep::unseen_after(&cx.procs, &probe.unseen, b)
             })
         };
+        let in_pr = match branch.as_deref() {
+            Some(b) if ahead > 0 => {
+                let (t, b, tip, prs) = (
+                    tree.to_path_buf(),
+                    b.to_string(),
+                    tip.clone(),
+                    list.to_vec(),
+                );
+                // A head it may have to fetch: off the executor.
+                tokio::task::spawn_blocking(move || {
+                    crate::worktree::in_merged_pr(&t, &b, &tip, &prs) == Ok(true)
+                })
+                .await
+                .unwrap_or(false)
+            }
+            _ => false,
+        };
         if let Err(why) = crate::sweep::dead_tree(
             &crate::sweep::Dead {
                 tree: &claim.tree,
@@ -1160,6 +1199,7 @@ impl Host {
                 tip: &tip,
                 prs: list,
                 ahead,
+                in_pr,
                 holders: &probe.holders,
                 shell_panes: &shell_panes,
                 unseen,
@@ -1181,7 +1221,7 @@ impl Host {
                 .as_deref()
                 .is_some_and(|m| m.join("fleet.toml").exists())
         {
-            match crate::spawn::load_in(Path::new(repo), self.cfg.config_dir.as_deref()) {
+            match crate::fleet_config::load_in(Path::new(repo), self.cfg.config_dir.as_deref()) {
                 Ok((c, _)) => Some(c),
                 Err(e) => {
                     self.keep_retired_tree(
@@ -1207,7 +1247,7 @@ impl Host {
         let base = cfg
             .as_ref()
             .map_or_else(|| "origin/main".to_string(), |c| c.base.clone());
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let home = crate::tmpdir::home();
         let patches = match crate::retire::patches_dir(
             cfg.as_ref().and_then(|c| c.retire_patches.as_deref()),
             home.as_deref(),
@@ -1242,17 +1282,17 @@ impl Host {
         } else {
             Default::default()
         };
-        let slug = crate::spawn::slug_of(Path::new(repo));
-        let merged = |sha: &str| {
+        let slug = crate::fleet_config::slug_of(Path::new(repo));
+        let merged = |tree: &Path, sha: &str| {
             slug.as_deref()
-                .is_some_and(|r| crate::retire::merged_head(r, sha))
+                .is_some_and(|r| crate::retire::merged_head(tree, r, sha))
         };
         let reviewer = cx
             .state
             .spawns
             .values()
             .filter(|s| {
-                !crate::review::borrowed(cx.state, s)
+                !crate::state::borrowed(cx.state, s)
                     && s.result()
                         .and_then(|r| r.worktree.as_deref())
                         .is_some_and(|w| scan::real(w) == t)
@@ -1262,24 +1302,24 @@ impl Host {
                 claim
                     .marked
                     .as_deref()
-                    .and_then(|a| crate::spawn::find_spawn(cx.state, a))
+                    .and_then(|a| crate::state::find_spawn(cx.state, a))
             })
-            .is_some_and(crate::review::made);
+            .is_some_and(crate::state::made);
         let decide_cmd = format!("agent-fleet retire --worktree {t}");
         // The tree's owner's claude leftovers (#443): the profile its spawn record names.
         let transcripts = cfg.as_ref().map_or_else(Vec::new, |c| {
             crate::transcripts::for_agent_here(
                 c,
-                crate::spawn::find_spawn(cx.state, &agent).map(|s| s.request.profile.as_str()),
+                crate::state::find_spawn(cx.state, &agent).map(|s| s.request.profile.as_str()),
                 t,
             )
         });
         let devin = cfg.as_ref().map_or_else(Vec::new, |c| {
-            crate::devin::sessions_of(c, crate::spawn::find_spawn(cx.state, &agent), t)
+            crate::devin::sessions_of(c, crate::state::find_spawn(cx.state, &agent), t)
         });
         let plan = crate::retire::Plan {
             checkout: Path::new(repo),
-            script: cfg.as_ref().and_then(|c| c.retire_script()),
+            script: crate::retire::script_of(cfg.as_ref(), Path::new(repo)),
             base: &base,
             patches: &patches,
             decide_cmd: &decide_cmd,
@@ -1391,6 +1431,7 @@ impl Host {
                 };
                 let freed = clean.freed.unwrap_or(0) + clean.extra_freed + clean.cache_freed;
                 rep.freed += freed;
+                rep.cleared.absorb(&clean.cleared);
                 let tail = clean.text();
                 rep.removed.push(format!(
                     "{t} ({:.1} GB){stash}{}",
@@ -1434,9 +1475,9 @@ impl Host {
                 .config_dir
                 .as_deref()
                 .is_some_and(|m| m.join("fleet.toml").exists()))
-        .then(|| crate::spawn::load_in(Path::new(repo), self.cfg.config_dir.as_deref()))
+        .then(|| crate::fleet_config::load_in(Path::new(repo), self.cfg.config_dir.as_deref()))
         .and_then(|r| r.ok().map(|(c, _)| c));
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let home = crate::tmpdir::home();
         let patches = crate::retire::patches_dir(
             cfg.as_ref().and_then(|c| c.retire_patches.as_deref()),
             home.as_deref(),
@@ -1538,7 +1579,7 @@ impl Host {
             // mark a reset log forgot, names an owner this log can never prove dead:
             // the tree is never this sweep's (#903).
             if marked.as_deref().is_some_and(|a| {
-                !a.starts_with(&crate::spawn::agent_prefix(
+                !a.starts_with(&crate::agent_id::agent_prefix(
                     &self.cfg.host,
                     &self.cfg.session,
                 ))
@@ -1552,7 +1593,7 @@ impl Host {
             let branch = crate::retire::branch_of(tree);
             let mut asked: Vec<_> = lost.iter().filter(|s| s.lost_tree(&branch)).collect();
             if !asked.is_empty() {
-                let slug = crate::spawn::slug_of(Path::new(repo));
+                let slug = crate::fleet_config::slug_of(Path::new(repo));
                 let made_at = scan::worktree_gitdir(&t)
                     .and_then(|g| std::fs::metadata(g.join("commondir")).ok())
                     .and_then(|m| m.modified().ok())
@@ -1575,7 +1616,7 @@ impl Host {
                     .map(str::to_string);
                 let label = ws.and_then(|ws| cx.windows.get(&ws));
                 for s in asked {
-                    if label.is_some_and(|l| *l == crate::spawn::label_of(&s.request)) {
+                    if label.is_some_and(|l| *l == crate::state::label_of(&s.request)) {
                         spawned = true;
                         if !os.contains(&s.request.agent) {
                             os.push(s.request.agent.clone());
@@ -1614,8 +1655,8 @@ impl Host {
                 let lead = os
                     .iter()
                     .find_map(|o| {
-                        crate::spawn::find_spawn(&state, o)
-                            .map(|sp| crate::spawn::lead_now(&state, sp))
+                        crate::state::find_spawn(&state, o)
+                            .map(|sp| crate::state::lead_now(&state, sp))
                     })
                     .unwrap_or_else(|| crate::event::COORDINATOR.into());
                 let why = format!("{}{}", att.holders.join(", "), crate::sweep::Phrase::UpInIt);
@@ -1726,7 +1767,7 @@ impl Host {
                 .os
                 .iter()
                 .find_map(|o| {
-                    crate::spawn::find_spawn(&state, o).map(|sp| crate::spawn::lead_now(&state, sp))
+                    crate::state::find_spawn(&state, o).map(|sp| crate::state::lead_now(&state, sp))
                 })
                 .unwrap_or_else(|| crate::event::COORDINATOR.into());
             let rep = reps.entry(lead).or_default();
@@ -3265,16 +3306,15 @@ mod tests {
         failed("early", "o/r", silent);
         failed("elsewhere", "o/other", silent);
         // A pane shell as herdr starts it on Linux: no login dash, no argument. It reads a
-        // pipe nobody writes, so it has no child, and it is reparented like a pane's.
-        let shell = |wt: &Path, fifo: PathBuf| -> u32 {
-            let ok = std::process::Command::new("mkfifo").arg(&fifo).status();
-            assert!(ok.unwrap().success());
+        // terminal nobody types into, so it has no child, and it is reparented like a pane's.
+        // Its stderr is no terminal, so it stays non-interactive and reads no rc file.
+        let shell = |wt: &Path, tty: &Path| -> u32 {
             let out = std::process::Command::new("bash")
                 .args([
                     "-c",
                     "bash -c 'exec -a /usr/bin/zsh bash <>\"$0\"' \"$0\" >/dev/null 2>&1 & echo -n $!",
                 ])
-                .arg(&fifo)
+                .arg(tty)
                 .current_dir(wt)
                 .output()
                 .unwrap();
@@ -3288,7 +3328,10 @@ mod tests {
             }
             panic!("the fake pane shell {pid} never became zsh");
         };
-        let sh1 = shell(&wt1, root.join("in1"));
+        let pty = crate::platform::pty::Pty::open();
+        let sh1 = shell(&wt1, &pty.path);
+        // Last read when the tree was made: a terminal's time starts at its creation.
+        pty.read_at((old + soon).into());
         let pane = json!({ "pane_id": "w9", "workspace_id": "ws9", "agent": null,
             "agent_status": "unknown" });
         *fake.bare.lock().unwrap() = vec![pane];
@@ -3532,8 +3575,25 @@ mod tests {
         let (_co3, wt3) = repo_tree(&root, "inplace");
         let (co4, wt4) = repo_tree(&root, "foreign");
         let (_co5, wt5) = repo_tree(&root, "live");
+        let (co6, wt6) = repo_tree(&root, "typed");
+        // Forgotten by the log: the spawn mark, three days old, is all that is left of its
+        // agent. Its shell was read after the mark was written, over a day ago.
+        let (co7, wt7) = repo_tree(&root, "forgot");
+        let mark = scan::worktree_gitdir(&wt7.to_string_lossy())
+            .unwrap()
+            .join(scan::SPAWN_MARK);
+        std::fs::write(&mark, "agent:h/s/gone").unwrap();
+        let days = |n: u64| std::time::SystemTime::now() - Duration::from_secs(n * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&mark)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(days(3)))
+            .unwrap();
         spawned("agent:h/s/dv", "dv", &wt1, false, false);
         down("agent:h/s/dv");
+        spawned("agent:h/s/ty", "ty", &wt6, false, false);
+        down("agent:h/s/ty");
         spawned("agent:h/s/lead2", "lead2", &wt2, false, false);
         down("agent:h/s/lead2");
         host.replica
@@ -3554,12 +3614,13 @@ mod tests {
         .await;
         // A bare pane's shell: argv[0] `-<shell>`, no children, and reparented — its pane's
         // launcher gone — so `finish` counts it the dead agent's own and stops it.
-        let shell = |wt: &Path| -> u32 {
+        let shell = |wt: &Path, stdin: &Path| -> u32 {
             let out = std::process::Command::new("bash")
                 .args([
                     "-c",
-                    "bash -c 'exec -a -zsh sleep 600' </dev/null &>/dev/null & echo -n $!",
+                    "bash -c 'exec -a -zsh sleep 600' <\"$0\" &>/dev/null & echo -n $!",
                 ])
+                .arg(stdin)
                 .current_dir(wt)
                 .output()
                 .unwrap();
@@ -3575,22 +3636,46 @@ mod tests {
             }
             panic!("the fake pane shell {pid} never became -zsh");
         };
-        let sh1 = shell(&wt1);
-        let sh4 = shell(&wt4);
+        // Real terminals: one read last before its agent ended, one typed into since.
+        let (quiet, used) = (
+            crate::platform::pty::Pty::open(),
+            crate::platform::pty::Pty::open(),
+        );
+        let sh1 = shell(&wt1, &quiet.path);
+        let sh4 = shell(&wt4, Path::new("/dev/null"));
+        let sh6 = shell(&wt6, &used.path);
+        let left = crate::platform::pty::Pty::open();
+        let sh7 = shell(&wt7, &left.path);
+        left.read_at(days(2));
+        quiet.read_at(std::time::SystemTime::from(old) - Duration::from_secs(60));
+        used.read_at(std::time::SystemTime::now());
         *fake.bare.lock().unwrap() = vec![
             json!({ "pane_id": "w9", "workspace_id": "w9ws", "agent": null,
                 "agent_status": "unknown" }),
             json!({ "pane_id": "w10", "workspace_id": "w10ws", "agent": null,
                 "agent_status": "unknown" }),
+            json!({ "pane_id": "w11b", "workspace_id": "w11bws", "agent": null,
+                "agent_status": "unknown" }),
+            json!({ "pane_id": "w12", "workspace_id": "w12ws", "agent": null,
+                "agent_status": "unknown" }),
         ];
-        *fake.shell_pids.lock().unwrap() =
-            HashMap::from([("w9".into(), sh1 as u64), ("w10".into(), sh4 as u64)]);
-        *fake.worktrees.lock().unwrap() = vec![json!({
-            "path": wt1, "label": "dv #1", "open_workspace_id": "w9ws" })];
+        *fake.shell_pids.lock().unwrap() = HashMap::from([
+            ("w9".into(), sh1 as u64),
+            ("w10".into(), sh4 as u64),
+            ("w11b".into(), sh6 as u64),
+            ("w12".into(), sh7 as u64),
+        ]);
+        // Neither label is one a spawn record gives (`dv #1`, `ty #1`): the windows are tied by
+        // the tree's own directory, as once that record is pruned.
+        *fake.worktrees.lock().unwrap() = vec![
+            json!({ "path": wt1, "label": "ret-wt", "open_workspace_id": "w9ws" }),
+            json!({ "path": wt6, "label": "typed-wt", "open_workspace_id": "w11bws" }),
+            json!({ "path": wt7, "label": "forgot-wt", "open_workspace_id": "w12ws" }),
+        ];
         host.panes.lock().unwrap().set_name("w10", "someone-else");
-        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5]
+        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5, &wt6, &wt7]
             .into_iter()
-            .zip([&co1, &_co2, &_co3, &co4, &_co5])
+            .zip([&co1, &_co2, &_co3, &co4, &_co5, &co6, &co7])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
         // A close that lands during a drain retires nothing; the dead-tree sweep below takes
@@ -3634,7 +3719,21 @@ mod tests {
         }
         unsafe {
             libc::kill(sh4 as i32, libc::SIGKILL);
+            libc::kill(sh6 as i32, libc::SIGKILL);
+            libc::kill(sh7 as i32, libc::SIGKILL);
         }
+        // Taken; or, where this machine hides a process younger than the tree, kept for that
+        // and never for its shell.
+        let why = rep.kept.iter().find(|(p, ..)| p.contains("forgot-wt"));
+        match why {
+            None => assert!(!wt7.exists(), "{rep:?}"),
+            Some((.., why)) => assert!(why.contains("unreadable"), "{why}"),
+        }
+        assert!(wt6.exists(), "typed into after its agent ended: {rep:?}");
+        assert!(
+            !fake.closed.lock().unwrap().contains(&"w11b".to_string()),
+            "{rep:?}"
+        );
         // A same-uid process /proc hides keeps the tree only when it started after the
         // spawn landed: session daemons older than it cannot have entered it. The retire
         // case runs wherever nothing unreadable postdates it; the keep asserts either way.
@@ -3662,7 +3761,7 @@ mod tests {
                 "{:?}",
                 rep
             );
-            assert_eq!(*fake.closed.lock().unwrap(), vec!["w9".to_string()]);
+            assert!(fake.closed.lock().unwrap().contains(&"w9".to_string()));
         }
         for keep in [&wt2, &wt3, &wt4, &wt5] {
             assert!(keep.exists(), "{keep:?}");

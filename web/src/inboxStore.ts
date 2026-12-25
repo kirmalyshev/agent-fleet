@@ -1,8 +1,10 @@
 // What the Inbox keeps: presses on their way, drafts and the filter. Drafts and unsaved
 // presses survive a reload.
 import {useSyncExternalStore} from 'react';
+import {MAX_FILES, composed, moved, type Attached, type Move} from './attach.ts';
 import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
-import {TOKEN, load, save} from './storage.ts';
+import {TOKEN, TEAMS, load, save} from './storage.ts';
+import {attached, forgetFile, upload} from './upload.ts';
 import {askBoard} from './useBoard.ts';
 
 /** The task field's place among the presses and the drafts (#1496); an ask's id is never this. */
@@ -68,11 +70,27 @@ async function undo(ask: string, held: string): Promise<Undone> {
 export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), keep: unsaved => write(UNSAVED, unsaved)});
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; note?: string; isConfirming?: boolean; isChanging?: boolean};
+export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
+/** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
+/** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
+export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};
+
+/** A pane composer's place among the drafts; an ask's id never starts so. */
+export const paneField = (agent: string) => `pane:${agent}`;
+export const UNCONFIRMED = 'it is not confirmed that it reached the pane. Check the pane before you send it again';
 /** `open` holds which columns and questions a person opened or closed. */
 type Kept = {filter: string; cards: Readonly<Record<string, Card>>; open: Readonly<Record<string, boolean>>};
 
-let kept: Kept = {filter: '', cards: read<Card>(DRAFTS), open: {}};
+/** An upload the last page did not see the end of has failed: its file went with that page. */
+function reread(cards: Record<string, Card>) {
+  for (const card of Object.values(cards)) {
+    card.files = card.files?.map(file => moved(file, {do: 'fail', error: 'the page closed before it was uploaded; attach it again'}));
+    if (card.send?.at === 'sending') card.send = {at: 'failed', why: UNCONFIRMED};
+  }
+  return cards;
+}
+
+let kept: Kept = {filter: '', cards: reread(read<Card>(DRAFTS)), open: {}};
 const listeners = new Set<() => void>();
 const set = (next: Kept) => {
   kept = next;
@@ -89,9 +107,37 @@ export const setOpen = (key: string, isOpen: boolean) => set({...kept, open: {..
 export const setCard = (ask: string, change: Card) => set({...kept, cards: {...kept.cards, [ask]: {...kept.cards[ask], ...change}}});
 export const cardOf = (ask: string): Card => kept.cards[ask] ?? {};
 
+/** What the card's field would send now. */
+export const draftOf = (ask: string) => composed(cardOf(ask).draft ?? '', cardOf(ask).files);
+
+/** A late word of a file that was removed, or of a card that is gone, changes nothing. */
+function moveFile(field: string, key: string, move: Move) {
+  const files = cardOf(field).files;
+  if (files?.some(file => file.key === key)) setCard(field, {files: files.map(file => (file.key === key ? moved(file, move) : file))});
+}
+
+/** Adds `some` to the card's files and starts their uploads. */
+export function attachFiles(field: string, some: File[]) {
+  let {files = []} = cardOf(field);
+  for (const file of some) {
+    const entry = attached(file, []);
+    const isOver = files.length >= MAX_FILES;
+    files = [...files, isOver ? moved(entry, {do: 'fail', error: `a message takes at most ${MAX_FILES} files`}) : entry];
+    setCard(field, {files});
+    if (!isOver) upload(entry, move => moveFile(field, entry.key, move));
+  }
+}
+
+export function detachFile(field: string, key: string) {
+  forgetFile(key);
+  setCard(field, {files: cardOf(field).files?.filter(file => file.key !== key)});
+}
+
 /** The hub has `text`: the field empties, unless something else was typed since. */
 export function taskArrived(text: string) {
-  if (cardOf(NEW_TASK).draft?.trim() === text) setCard(NEW_TASK, {draft: ''});
+  if (draftOf(NEW_TASK) !== text) return;
+  cardOf(NEW_TASK).files?.forEach(file => forgetFile(file.key));
+  setCard(NEW_TASK, {draft: '', files: []});
 }
 
 /** A card's state goes with an ask that left the Inbox, or that is answered with nothing under way. */
@@ -99,14 +145,18 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
   const open = new Set(inbox.filter(i => !i.answer).map(i => i.id));
   const listed = new Set(inbox.map(i => i.id));
   // A press on its way keeps the note: Undo of a change brings it back.
-  const stays = ([ask, card]: [string, Card]) => ask === NEW_TASK || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
+  const stays = ([ask, card]: [string, Card]) => ask === NEW_TASK || ask.startsWith('pane:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
   const cards = Object.entries(kept.cards);
-  if (!cards.every(stays)) set({...kept, cards: Object.fromEntries(cards.filter(stays))});
+  if (cards.every(stays)) return;
+  cards.filter(entry => !stays(entry)).forEach(([, card]) => card.files?.forEach(file => forgetFile(file.key)));
+  set({...kept, cards: Object.fromEntries(cards.filter(stays))});
 }
 
 /** Signing out forgets all of it; what the hub saved stays saved. */
 export function forget() {
+  Object.values(kept.cards).forEach(card => card.files?.forEach(file => forgetFile(file.key)));
   answers.clear();
+  save(TEAMS, null);
   set({filter: '', cards: {}, open: {}});
 }
 

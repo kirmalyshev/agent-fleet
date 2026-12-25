@@ -1,0 +1,629 @@
+//! What an agent program's screen says to the fleet. Here is what the programs' screens share,
+//! and one function per question, which asks the program's own file (`Program::screen`); an
+//! unknown kind gets the answer that stands here. Pure: reading the pane is the caller's.
+
+use chrono::{DateTime, Duration, Utc};
+
+use super::Program;
+use crate::event::AgentState;
+
+pub(crate) use super::claude::CLAUDE_TRUST_CAUSE;
+pub(crate) use super::codex::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE, limit_reset};
+pub(crate) use super::devin::{queued_text, reset_at};
+
+/// How the fleet reads one program's screen.
+pub(crate) struct ProgramScreen {
+    /// The cause of a startup screen that holds the agent before its brief, off the screen's
+    /// lines in lower case; it names who must act. Answering one is a security decision for the
+    /// operator: the fleet never types into it. `None`: no such screen of it is known.
+    pub blocking: Option<BlockingScreen>,
+    pub state: StateReader,
+    /// Whether the composer shows: the only place a brief can land.
+    pub input_box: fn(&str) -> bool,
+    /// Whether the input box on an ANSI screen holds typed, unsent text; it answers `None` when
+    /// it finds no box. No function: the fleet cannot read this program's box.
+    pub typed: Option<fn(&str) -> Option<bool>>,
+    /// Whether a rule closes the input box: a status line that ticks below it is not input.
+    pub box_closed: bool,
+    pub lines: &'static Lines,
+}
+
+pub(crate) type BlockingScreen = fn(&[String]) -> Option<&'static str>;
+
+/// Whether the screen tells the program's state, and when that counts.
+#[derive(Clone, Copy)]
+pub(crate) enum StateReader {
+    /// It does not: only a multiplexer that knows the state itself runs this program.
+    Unread,
+    /// It does, for a multiplexer that knows no state of its own (tmux).
+    Plain(fn(&str) -> Option<AgentState>),
+    /// It outranks herdr's status too, which does not follow the program's limit notice: Devin
+    /// at a rate limit, Codex at its usage limit.
+    Notice(ScreenReader),
+    /// As `Notice`, and it answers only while its notice shows: it tells no other state, so a
+    /// multiplexer with none of its own cannot run this program.
+    LimitOnly(ScreenReader),
+}
+
+/// What a program's screen says when herdr's status does not follow its notices: the state,
+/// the reset, whether that reset is a clock time off the screen, and the `agent.signal` its
+/// notice stands for (#310, #335).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Screen {
+    pub state: AgentState,
+    pub until: Option<DateTime<Utc>>,
+    pub fixed: bool,
+    pub signal: &'static str,
+}
+
+/// `tz` is the host's local offset, the zone a screen's wall-clock times are in.
+pub(crate) type ScreenReader = fn(&str, DateTime<Utc>, chrono::FixedOffset) -> Option<Screen>;
+
+/// What one line of the program's own UI (`chrome_lines`) says.
+pub(crate) struct Lines {
+    /// The program opens its notices with an alert icon, wherever they sit.
+    pub alert_icons: bool,
+    /// The line is a rate-limit line; `Some(wait)` is the retry window it names.
+    pub rate_limit: fn(&str) -> Option<Duration>,
+    /// The line is an out-of-quota banner.
+    pub out_of_quota: fn(&str) -> bool,
+    /// The line says the context is nearly full.
+    pub context_full: fn(&str) -> bool,
+    /// The line is an error banner.
+    pub error: fn(&str) -> bool,
+}
+
+/// The lines of a program with no wording of its own on record.
+pub(super) const USUAL: Lines = Lines {
+    alert_icons: false,
+    rate_limit: usual_rate_limit,
+    out_of_quota: |l| {
+        let low = l.to_lowercase();
+        low.contains("usage limit") || low.contains("limit reached")
+    },
+    context_full: any_context_full,
+    error: usual_error,
+};
+
+/// The lines of an agent whose program is not known at all: any program's count.
+const ANY: Lines = Lines {
+    alert_icons: true,
+    rate_limit: usual_rate_limit,
+    out_of_quota: |l| {
+        (super::devin::LINES.out_of_quota)(l)
+            || l.to_lowercase().contains("quota exhausted")
+            || (USUAL.out_of_quota)(l)
+    },
+    context_full: any_context_full,
+    error: |l| (super::devin::LINES.error)(l) || usual_error(l),
+};
+
+pub(super) fn usual_rate_limit(line: &str) -> Option<Duration> {
+    let wait = retry_in(line);
+    let low = line.to_lowercase();
+    (low.contains("rate limit") || low.contains("retry after") || wait.is_some())
+        .then(|| wait.unwrap_or(RL_DEFAULT))
+}
+
+fn any_context_full(line: &str) -> bool {
+    [
+        super::devin::LINES.context_full,
+        super::claude::LINES.context_full,
+        super::codex::LINES.context_full,
+    ]
+    .iter()
+    .any(|full| full(line))
+}
+
+fn usual_error(line: &str) -> bool {
+    let low = line.to_lowercase();
+    low.contains("something went wrong")
+        || low.contains("send a message to continue")
+        || low.contains("api error")
+}
+
+impl Lines {
+    /// Those of the program of `kind`; `None` is an agent whose program nobody named.
+    pub fn of(kind: Option<&str>) -> &'static Lines {
+        match kind {
+            None => &ANY,
+            Some(k) => Program::of(k).map_or(&USUAL, |p| p.screen.lines),
+        }
+    }
+}
+
+/// The cause of a known blocking startup screen on a `kind` agent's `screen`, if one shows.
+/// Each screen is one program's: another program's pane quoting the words is never one.
+pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'static str> {
+    let blocking = Program::of(kind?)?.screen.blocking?;
+    let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
+    blocking(&lines)
+}
+
+/// The classifier for `kind` that outranks herdr's status, if it has one.
+pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
+    match Program::of(kind)?.screen.state {
+        StateReader::Notice(read) | StateReader::LimitOnly(read) => Some(read),
+        StateReader::Plain(_) | StateReader::Unread => None,
+    }
+}
+
+/// What the screen alone proves of a `kind` agent's state; `None` when it proves nothing.
+pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
+    match Program::of(kind)?.screen.state {
+        StateReader::Unread => None,
+        StateReader::Plain(read) => read(screen),
+        StateReader::Notice(read) | StateReader::LimitOnly(read) => {
+            read(screen, Utc::now(), *chrono::Local::now().offset()).map(|s| s.state)
+        }
+    }
+}
+
+/// The programs whose state the screen tells.
+pub(crate) fn readable() -> impl Iterator<Item = &'static str> {
+    let read = |p: &&Program| {
+        !matches!(
+            p.screen.state,
+            StateReader::Unread | StateReader::LimitOnly(_)
+        )
+    };
+    super::PROGRAMS.iter().copied().filter(read).map(|p| p.kind)
+}
+
+/// Whether the composer of a `kind` agent shows on `screen`: the only place a brief can land. It
+/// may hold our text, or none of it. A screen without one (a dialog, a spinner, the agent
+/// mid-work) is no place to re-send. An unknown kind answers to the usual `›`/`❯` pair.
+pub(crate) fn input_box_shows(kind: &str, screen: &str) -> bool {
+    Program::of(kind).map_or(prompt_glyph_shows as fn(&str) -> bool, |p| {
+        p.screen.input_box
+    })(screen)
+}
+
+/// `›` or `❯` opens one of the last lines.
+pub(super) fn prompt_glyph_shows(screen: &str) -> bool {
+    let glyph = |l: &&str| l.trim_start().starts_with(['›', '❯']);
+    last_said(screen).iter().any(glyph)
+}
+
+/// The last five lines that say anything, the lowest first.
+pub(super) fn last_said(screen: &str) -> Vec<&str> {
+    let said = screen.lines().rev().filter(|l| !l.trim().is_empty());
+    said.take(5).collect()
+}
+
+/// Whether `kind`'s input box on `ansi` holds typed, unsent text. `None`: no box found, or a
+/// program whose box the fleet cannot read.
+pub(crate) fn typed(kind: &str, ansi: &str) -> Option<bool> {
+    Program::of(kind)?.screen.typed?(ansi)
+}
+
+/// The screen as the quiet clock compares it: through the input box's lower rule, so a status
+/// line that ticks under the box is not input. A box with no rule under it (Codex's) counts all
+/// of its screen.
+pub(crate) fn through_box(kind: &str, ansi: &str) -> String {
+    let plain = plain(ansi);
+    if !Program::of(kind).is_some_and(|p| p.screen.box_closed) {
+        return plain;
+    }
+    let lines: Vec<&str> = plain.lines().collect();
+    let rule = "─".repeat(10);
+    let end = lines
+        .iter()
+        .rposition(|l| l.trim_start().starts_with(&rule))
+        .map_or(lines.len(), |i| i + 1);
+    lines[..end].join("\n")
+}
+
+/// Whether the input box on `screen` (ANSI) holds text that is neither dim nor inverse. The box
+/// starts at the line `start` finds in the plain lines, its text after one of `glyphs`, and it
+/// ends before the first line that `ends` it.
+pub(super) fn draft(
+    screen: &str,
+    glyphs: &[char],
+    start: impl Fn(&[String]) -> Option<usize>,
+    ends: impl Fn(&str) -> bool,
+) -> Option<bool> {
+    let lines = styled_lines(screen);
+    let plain: Vec<String> = lines
+        .iter()
+        .map(|l| l.iter().map(|(c, _)| *c).collect())
+        .collect();
+    let start = start(&plain)?;
+    let body = lines[start..]
+        .iter()
+        .zip(&plain[start..])
+        .take_while(|(_, p)| !ends(p));
+    let mut glyph_seen = false;
+    for (line, _) in body {
+        for &(c, faint) in line {
+            if !glyph_seen && glyphs.contains(&c) {
+                glyph_seen = true;
+            } else if !faint && !c.is_whitespace() {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// A program's own alert icons — `✱`/`▲`/`✗`/`✓`, or `[i]`/`[!]`/`[X]`/`[~]` on a
+/// legacy terminal. A notice opens with one of them and then its title.
+const ALERT_ICONS: [&str; 10] = ["[i]", "[!]", "[x]", "[~]", "✱", "▲", "✗", "✓", "⚠", "ℹ"];
+
+/// `line` opens with an alert icon.
+pub(crate) fn alert_icon(line: &str) -> bool {
+    let t = line.trim_start();
+    ALERT_ICONS
+        .iter()
+        .any(|i| t.get(..i.len()).is_some_and(|h| h.eq_ignore_ascii_case(i)))
+}
+
+/// The text past a leading alert icon — `▲ Quota exhausted` yields `Quota exhausted`;
+/// a line with no icon is itself, trimmed.
+pub(crate) fn notice_text(line: &str) -> &str {
+    let t = line.trim_start();
+    for icon in ALERT_ICONS {
+        if t.get(..icon.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(icon))
+        {
+            return t[icon.len()..].trim_start_matches('\u{fe0f}').trim_start();
+        }
+    }
+    t
+}
+
+/// Which lines of `screen` are the program's own UI, by position — not by first
+/// character. From the input box's top rule down (the box, the `Context:` footer, the
+/// status lines under it) everything is the program's. Above it, a `⏺`/`●`/`•`/`⎿`/`│`/
+/// `└`/`○`/`❯`/`❭`/`›`/`>` line opens an assistant or tool block that runs to the next
+/// blank line or the box; every line inside it is the agent's prose or its tool's
+/// output — a hard-wrapped line resumes at column 0 — and so is every indented line
+/// (a reply paragraph, printed file contents). The exception is a line opening with an
+/// alert icon: the program's notice keeps its shape wherever it sits.
+pub(crate) fn chrome_lines(program: Option<&str>, screen: &str) -> Vec<bool> {
+    let icons = Lines::of(program).alert_icons;
+    let lines: Vec<&str> = screen.lines().collect();
+    let rule = |l: &str| l.starts_with(&"─".repeat(10));
+    let prompt = |l: &str| {
+        let l = l.trim_start();
+        l.starts_with('❭') || l.starts_with('❯') || l.starts_with('›')
+    };
+    // the input box: the last rule directly above a ❭/❯/› prompt line; with its top
+    // scrolled off, the last rule at all still fences the footers below it
+    let top = lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(i, l)| rule(l) && lines.get(i + 1).is_some_and(|l| prompt(l)))
+        .map(|(i, _)| i)
+        .or_else(|| lines.iter().rposition(|l| rule(l)));
+    let mut out = vec![true; lines.len()];
+    let mut block = false;
+    for (i, l) in lines.iter().enumerate() {
+        if top.is_some_and(|b| i >= b) {
+            break;
+        }
+        let t = l.trim_start();
+        if t.is_empty() {
+            block = false;
+            continue;
+        }
+        if t.starts_with(['⏺', '●', '•', '⎿', '│', '└', '○', '❯', '❭', '›', '>'])
+        {
+            block = true;
+            out[i] = false;
+        } else if icons && alert_icon(t) {
+            // a notice keeps its shape even inside a block
+        } else if block || l.starts_with(char::is_whitespace) {
+            out[i] = false;
+        }
+    }
+    out
+}
+
+/// Whether the bottom of `screen` shows a selection dialog (a permission prompt, an
+/// `AskUserQuestion` menu, a plan approval): an Enter typed there would pick an option on
+/// the agent's behalf. Only the last lines count, so prose higher up cannot trip it.
+pub(crate) fn dialog_open(screen: &str) -> bool {
+    // Only what prose cannot produce counts (#825): the program's footer at the start of a line
+    // (maybe behind a box border), or its cursor on a numbered option (any one: it moves). The
+    // cursor is the last `❯`/`›` line: a past prompt has the program's input line below it.
+    let tail: Vec<&str> = screen
+        .lines()
+        .rev()
+        .take(25)
+        .map(|l| l.trim_start_matches([' ', '│', '┃']))
+        .collect();
+    let footer = tail
+        .iter()
+        .any(|t| t.starts_with("Enter to select") || t.starts_with("Esc to cancel"));
+    let cursor = tail
+        .iter()
+        .find_map(|t| t.strip_prefix(['❯', '›']))
+        .is_some_and(|rest| {
+            let rest = rest.trim_start();
+            let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            n > 0 && rest[n..].starts_with(['.', ')'])
+        });
+    footer || cursor
+}
+
+/// A rate-limit line without a number waits this long before the `continue`.
+pub(crate) const RL_DEFAULT: Duration = Duration::minutes(5);
+
+/// "reset(s) in ~?N", "retry after N" and friends: the wait a rate-limit line names,
+/// including a compound one such as `4h2m29s`.
+/// Only a line that is itself about a limit — "git reset in 3 steps" is not one.
+pub(crate) fn retry_in(line: &str) -> Option<Duration> {
+    let low = line.to_lowercase();
+    if !(low.contains("limit") || low.contains("retry") || low.contains("quota")) {
+        return None;
+    }
+    for needle in ["reset", "retry after"] {
+        let Some(pos) = low.find(needle) else {
+            continue;
+        };
+        let rest = low[pos + needle.len()..]
+            .trim_start_matches(['s', ' '])
+            .trim_start();
+        let rest = if needle == "reset" {
+            let Some(r) = rest.strip_prefix("in") else {
+                continue;
+            };
+            r.trim_start().trim_start_matches('~').trim_start()
+        } else {
+            rest
+        };
+        let mut rest = rest;
+        let mut total = Duration::zero();
+        let mut parts = 0;
+        loop {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 {
+                break;
+            }
+            let Ok(n) = rest[..digits].parse::<i64>() else {
+                break;
+            };
+            let after = &rest[digits..];
+            let unit = after.trim_start();
+            let letters = unit.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+            let (wait, word) = match unit.chars().next() {
+                Some('s') => (Duration::seconds(n), true),
+                Some('h') => (Duration::hours(n), true),
+                Some('m') => (Duration::minutes(n), true),
+                _ => (Duration::minutes(n), false),
+            };
+            total += wait;
+            parts += 1;
+            if !word {
+                break;
+            }
+            let letters = letters.max(1);
+            rest = unit[letters..].trim_start();
+            if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                break;
+            }
+        }
+        if parts > 0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+/// Each line of an ANSI screen as its characters, `true` where one is dim or inverse: a
+/// program's placeholder, suggestion or cursor, never typed text.
+pub(crate) fn styled_lines(screen: &str) -> Vec<Vec<(char, bool)>> {
+    let (mut dim, mut inverse) = (false, false);
+    let mut lines = vec![Vec::new()];
+    let mut chars = screen.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                if chars.next_if_eq(&'[').is_none() {
+                    continue;
+                }
+                let mut params = String::new();
+                let mut end = None;
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        end = Some(c);
+                        break;
+                    }
+                    params.push(c);
+                }
+                if end != Some('m') {
+                    continue;
+                }
+                let mut p = params.split(';').map(|v| v.parse::<u32>().unwrap_or(0));
+                while let Some(v) = p.next() {
+                    match v {
+                        0 => (dim, inverse) = (false, false),
+                        2 => dim = true,
+                        22 => dim = false,
+                        7 => inverse = true,
+                        27 => inverse = false,
+                        // An extended color's own numbers are no attributes.
+                        38 | 48 => match p.next() {
+                            Some(5) => drop(p.next()),
+                            Some(2) => drop(p.nth(2)),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            '\n' => lines.push(Vec::new()),
+            '\r' => {}
+            c => lines
+                .last_mut()
+                .expect("one line at least")
+                .push((c, dim || inverse)),
+        }
+    }
+    lines
+}
+
+/// `screen` (ANSI) as plain text.
+pub(crate) fn plain(screen: &str) -> String {
+    let lines: Vec<String> = styled_lines(screen)
+        .iter()
+        .map(|l| l.iter().map(|(c, _)| *c).collect())
+        .collect();
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::tests::DIALOG;
+
+    #[test]
+    fn retry_in_reads_compound_durations() {
+        assert_eq!(
+            retry_in("RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h2m29s."),
+            Some(Duration::hours(4) + Duration::minutes(2) + Duration::seconds(29))
+        );
+        assert_eq!(
+            retry_in("rate limit, retry after 30s"),
+            Some(Duration::seconds(30))
+        );
+        assert_eq!(
+            retry_in("quota resets in ~45 minutes"),
+            Some(Duration::minutes(45))
+        );
+        assert_eq!(retry_in("git reset in 3 steps"), None);
+    }
+
+    #[test]
+    fn typed_reads_each_programs_box() {
+        let rule = "─".repeat(40);
+        let claude = |line: &str| format!("out\n{rule}\n{line}\n{rule}\n  footer\n");
+        assert_eq!(typed("claude", &claude("❯ ")), Some(false));
+        assert_eq!(typed("claude", &claude("❯ half a thought")), Some(true));
+        assert_eq!(
+            typed("codex", "› \x1b[2mAsk anything\x1b[0m\n\n  x"),
+            Some(false)
+        );
+        assert_eq!(typed("codex", "› fix it\n\n  x"), Some(true));
+        let devin = |input: &str| {
+            format!("out\n{rule}\n❭ {input}\n{rule}\nSWE · bypass   Context: 1k / 2k tokens\n")
+        };
+        assert_eq!(typed("devin", &devin("")), Some(false));
+        assert_eq!(typed("devin", &devin("also this")), Some(true));
+        assert_eq!(
+            typed("devin", &devin("Press Enter to send queued")),
+            Some(true)
+        );
+        let agy = |line: &str| format!("out\n{rule}\n{line}\n{rule}\n  footer\n");
+        assert_eq!(typed("agy", &agy(">")), Some(false));
+        assert_eq!(typed("agy", &agy("> one more")), Some(true));
+        for kind in ["claude", "codex", "devin", "agy", "other"] {
+            assert_eq!(typed(kind, "no box here"), None, "{kind}");
+        }
+    }
+
+    /// Codex has no rule under its prompt: a rule in its transcript cuts nothing off.
+    #[test]
+    fn a_rule_in_a_codex_transcript_hides_nothing_below_it() {
+        let rule = "─".repeat(40);
+        let screen = |below: &str| format!("{rule}\n{below}\n› \n");
+        assert_ne!(
+            through_box("codex", &screen("a")),
+            through_box("codex", &screen("b"))
+        );
+        assert_eq!(
+            through_box("claude", &screen("a")),
+            through_box("claude", &screen("b"))
+        );
+    }
+
+    #[test]
+    fn typed_text_is_not_a_placeholder_suggestion_or_cursor() {
+        let box_of = |line: &str| {
+            format!(
+                "out\r\n{r}\r\n{line}\r\n{r}\r\n  footer\r\n",
+                r = "─".repeat(20)
+            )
+        };
+        let claude = |line: &str| typed("claude", &box_of(line));
+        assert_eq!(claude("❯\u{a0}"), Some(false));
+        assert_eq!(
+            claude("❯\u{a0}\x1b[0m\x1b[2mrun ./dev down\x1b[0m"),
+            Some(false)
+        );
+        assert_eq!(
+            claude("❯ \x1b[7mr\x1b[0m\x1b[2mun it\x1b[0m"),
+            Some(false),
+            "the cursor on a suggestion"
+        );
+        assert_eq!(claude("❯\u{a0}retire the other"), Some(true));
+        // A color's numbers (38;2;…) are not the dim attribute.
+        assert_eq!(
+            claude("\x1b[38;2;168;168;168m❯ \x1b[38;2;255;255;255mhalf a thought"),
+            Some(true)
+        );
+        assert_eq!(typed("claude", "❯ 1. Yes\n  2. No\n"), None);
+        assert_eq!(
+            typed("codex", "› \x1b[2mAsk anything\x1b[0m\n\n  x"),
+            Some(false)
+        );
+        assert_eq!(typed("codex", "› fix it\n\n  x"), Some(true));
+    }
+
+    #[test]
+    fn dialog_open_sees_a_permission_menu_and_not_prose() {
+        assert!(dialog_open(DIALOG));
+        assert!(dialog_open("Which?\n❯ 1. A\n  2. B"));
+        assert!(!dialog_open(
+            "⏺ I will ask: Do you want to proceed? later\n\n────────────\n❯ \n────────────"
+        ));
+        // A turn that ends on its own question, indented as a message's later lines are.
+        assert!(!dialog_open(
+            "⏺ Done, PR #12 is up.\n\n  Do you want to merge it now, or wait for review?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(dialog_open(
+            "│ Do you want to proceed?\n│ ❯ 1. Yes\n│   2. No\n│ Esc to cancel"
+        ));
+        // An agent's own numbered list, then its question.
+        assert!(!dialog_open(
+            "⏺ Two ways on:\n\n  1. Merge now.\n  2. Wait for review.\n\n  Do you want to merge it now?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(!dialog_open("────────────\n❯ \n────────────"));
+        // A past human prompt that starts with a number, the input line below it.
+        assert!(!dialog_open(
+            "❯ 0.9.5 broke the ring, look\n\n⏺ Looking.\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
+        ));
+        assert!(!dialog_open(
+            "› 1. Fix the ring\n\n• Fixing.\n\n› Ask Codex to do anything\n\n  gpt medium · Ready"
+        ));
+        // The footer alone, its cursor's option out of the tail.
+        assert!(dialog_open(&format!(
+            "❯ 1. main{}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
+            "\n    preview".repeat(30)
+        )));
+        // Fixtures from rotate.rs (`/exit`), spawn.rs (claude's select, codex's switch picker and
+        // hooks dialog).
+        for screen in [
+            "  Background work is running\n  ❯ 1. Exit and stop tasks\n    2. Move to background and exit\n    3. Stay\n  Enter to confirm · Esc to cancel\n",
+            " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n",
+            "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n\n  Press enter to confirm or esc to go back\n",
+            "  Hooks need review\n\n  1 hook is new or changed.\n\n› 1. Review hooks\n  2. Trust all and continue\n\n  enter confirm · esc skip\n",
+        ] {
+            assert!(dialog_open(screen), "{screen}");
+        }
+        // A tall question with the cursor moved to option 2 and option 1 out of the tail: the
+        // cursor alone, and the footer alone, each show it.
+        let tall = format!(
+            "  1. main{}\n❯ 2. dev\n  3. Type something.",
+            "\n    preview".repeat(30)
+        );
+        assert!(dialog_open(&tall));
+        assert!(dialog_open(&format!(
+            "{tall}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel"
+        )));
+        let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
+        assert!(!dialog_open(&old), "a dialog scrolled far up is history");
+    }
+}

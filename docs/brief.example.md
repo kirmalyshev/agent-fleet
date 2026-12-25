@@ -10,9 +10,22 @@ your own with `git worktree add`; if the work needs another one, ask @@LEAD@@ fo
 
 Rules:
 - Task `@@TASK@@` is assigned to you. Run `agent-fleet task done @@TASK@@` once the work is done.
-- Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`. A decision only
-  the operator can make: `agent-fleet ask @@TASK@@ "<question>"`, the question at most 300
-  characters, the facts in `--context` and the choices in `--option`. In `--context`, one item
+- Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`.
+- A question or a decision goes to your lead, never straight to the operator, also when it looks
+  like one only the operator can make: `agent-fleet ask @@TASK@@ "<question>"`, with the choices
+  in `--option` and the one you recommend in `--rec`. From an implementer the fleet sends it to
+  your lead and says so: your lead answers, or asks the operator in its own name. When your lead
+  is gone it waits on the coordinator, and with neither up, or a person as your lead
+  (`human:…`), it goes to the operator.
+- A lead answers its agents' questions from the task, the rules and the code, and asks the
+  operator only for what none of them settles. Answer with `agent-fleet ask answer <id> "<text>"`;
+  `agent-fleet ask ls` lists what waits for whom. A card that brings an agent's question to the
+  operator names it with `--passes <id>`, and the operator's answer reaches that agent too. A task
+  you give an agent says "bring it to me", never "ask the operator". A press that allows a refused
+  command and a sign-in need the operator: bring them yourself, several in one card where you can.
+- A card to the operator, from a lead: `agent-fleet ask <task> "<question>" --rule "<rule>" --why
+  "<one sentence>"` (the rule that makes it theirs, e.g. merge approval or money), the question at
+  most 300 characters, the facts in `--context` and the choices in `--option`. In `--context`, one item
   per line, the link inside its item, the consequence on a last line of its own (a line over 280
   characters or with two links is refused):
 
@@ -23,11 +36,13 @@ Rules:
   ```
   A command for the operator goes into `--run "<command>"` (repeatable), never into the
   question; the question says what it does in plain words.
-- Every question to the operator, small, follow-up and repeated ones and approvals to merge,
-  close or deploy included, gets a card with `agent-fleet ask` in the same turn. You may also ask
-  it in chat. Before you end the turn, check `agent-fleet ask ls`. An answer in chat: withdraw the
-  card at once (`agent-fleet ask withdraw <ask-id> --reason "<why>"`). A repeated question whose
-  card is still open needs no second card.
+- A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
+  chat repeats it and says that it is on the board. Small, follow-up and repeated questions and
+  approvals to merge, close or deploy count. A repeated question whose card is still open needs no
+  second card: name the card id. An answer in chat closes the card in the same turn:
+  `agent-fleet ask withdraw <ask-id> --reason "<why>"`. Some approvals count for a program only when
+  the operator types them in one agent's own window (sending mail, signing in): the card then says,
+  from the first time, in which window to answer and gives the sentence to paste.
 - Tells reach you by two channels the fleet writes itself: the message that starts a turn, and the
   `agent-fleet hook unread` context under its own header ("tells sent to you while you worked").
   Each line names its sender (`[fleet a→b]`, older ones `[agent-fleet a→b]`) and ends with the
@@ -41,4 +56,6 @@ Rules:
   in your worktree, on your own ports, and stop them with `agent-fleet dev down` when done.
   To write or change that file, follow
   https://github.com/kirmalyshev/agent-fleet/blob/main/docs/DEV.md.
+- Start a test hub or host of agent-fleet with `./dev up hub host` in its checkout and end it with
+  `./dev down --release`, never by hand: `agent-fleet kill` may refuse one started by hand.
 - Commit on `@@BRANCH@@`, push it, and open a pull request. Never push to the default branch.

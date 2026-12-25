@@ -52,6 +52,12 @@ from a binary and a data directory agents cannot write. The hub's data directory
 token and every scoped token, and the hub restarts into a replaced binary, so a binary an agent
 can replace runs the agent's code as the hub.
 
+**Agents can read their API key.** A profile's `env_file` keeps a key out of `fleet.toml`, the
+screen, events, logs and process arguments as the fleet starts the agent. The agent then has it in
+its environment and runs as your user, so it can read the file and print the value, which would put
+it on its pane, on the board and in its transcript. Give the fleet a key of its own with a spending
+cap set at the provider, never your main key.
+
 **`agent-fleet kill`** refuses, and kills nothing, when a pid is herdr, a pane's shell, an agent,
 an agent-fleet daemon, an ancestor of any of these, the caller's own ancestor, or inside another
 agent's process tree. It kills the caller's own processes and orphans `doctor` proved. A
@@ -65,6 +71,16 @@ against slips, not against an agent set on evading it. See
 **Network.** The hub binds the addresses you give it (default `127.0.0.1:7710`) and refuses
 `0.0.0.0` and `::`. It speaks plain HTTP: there is no TLS, so the token and every event cross
 the network in clear text. Bind it to a non-loopback address only on a network you trust.
+
+**Phones.** With `[phones]` in its machine's `fleet.toml` the hub opens a second port, for paired
+phones only, encrypted (Noise) and silent to anyone without the hub's public key. A paired phone
+has the board and its panes, so it is as good as a shell on that machine. It holds a key of its
+own, never a token; `agent-fleet devices remove` cuts it off. See
+[Phones](docs/PROTOCOL.md#phones).
+
+**Opening the board.** `agent-fleet ui` hands the signed-in address, token included, to `$BROWSER`
+(or the system's opener) on its command line, so on a server shared with other users the address is
+briefly visible to them.
 
 **`self-update`.** Anyone with the shared token can write `update.requested`, which makes every
 host pull `main`, rebuild and restart. Treat the token as the right to restart the fleet, and

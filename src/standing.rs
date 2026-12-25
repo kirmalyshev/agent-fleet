@@ -388,20 +388,11 @@ fn request(
     }
 }
 
-fn expand(p: &str) -> std::path::PathBuf {
-    match p.strip_prefix("~/") {
-        Some(rest) => directories::BaseDirs::new()
-            .map(|d| d.home_dir().join(rest))
-            .unwrap_or_else(|| std::path::PathBuf::from(p)),
-        None => std::path::PathBuf::from(p),
-    }
-}
-
 /// The machine's fleet.toml in `dir`, when it declares a lead: else `None`, whatever else the
 /// file leaves out (one that only sets `mux` is no project config, #1456). `Err`: the file
 /// cannot be read, or declares leads and does not parse.
 fn leads_config(dir: &Path) -> anyhow::Result<Option<FleetConfig>> {
-    if crate::setup::leads(dir)?.is_empty() {
+    if crate::fleet_config::leads(dir)?.is_empty() {
         return Ok(None);
     }
     let src = std::fs::read_to_string(dir.join("fleet.toml")).context("read fleet.toml")?;
@@ -448,7 +439,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 let text = format!("its profile {} is not in fleet.toml", d.profile);
                 return Some((Cause::Profile, text));
             };
-            let kind = crate::spawn::quota_kind(p);
+            let kind = crate::fleet_config::quota_kind(p);
             crate::spawn::quota_gate(c, s, &host.cfg.host, &kind, now).map(|q| (Cause::Quota, q))
         };
         let me = Me {
@@ -456,7 +447,8 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             session: &host.cfg.session,
             blocked: &blocked,
         };
-        let brief_of = |p: &str| std::fs::read_to_string(expand(p)).map_err(|e| e.to_string());
+        let brief_of =
+            |p: &str| std::fs::read_to_string(crate::tmpdir::expand(p)).map_err(|e| e.to_string());
         plan(s, decls, &me, &brief_of, seen, now)
     };
     for act in acts {
@@ -474,10 +466,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             }
             Act::Start(req) => {
                 let (repo, why) = (req.repo.clone(), req.why.clone());
-                let project = crate::spawn::task_project(&repo).to_string();
+                let project = crate::state::task_project(&repo).to_string();
                 let e = Envelope::new(host.actor(), project, Known::SpawnRequested(req));
                 match host.publish_outcome(e).await {
-                    PublishOutcome::Written => eprintln!("agent-fleet host: leads: {why}"),
+                    PublishOutcome::Written { .. } => eprintln!("agent-fleet host: leads: {why}"),
                     // The hub's verdict: the same request cannot pass; the root hears it once.
                     PublishOutcome::Refused(r) => {
                         let text = format!(

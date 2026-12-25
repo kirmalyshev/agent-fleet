@@ -1,6 +1,6 @@
 # agent-fleet
 
-Run a team of AI agents. Get the most from your machines. Save your attention and tokens.
+Run a team of AI agents. Get the most from your machines. Save your attention.
 
 ## The problem
 
@@ -9,7 +9,9 @@ on that person.
 
 <img width="500" alt="Without a fleet, Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, OpenCode and Devin each wait in their own terminal with a question, a reached limit or a permission prompt, and their questions pile up on you. With agent-fleet, Claude Code, Codex, Antigravity, Devin and Oh My Pi agents report to leads, leads to a coordinator; they answer most questions, and fewer reach you." src="docs/images/bottleneck.gif">
 
-New here? [Start with your first day](docs/FIRST-DAY.md).
+**Start here: [one text to paste into your agent program](docs/START.md)**, whichever you use. It
+sets up the fleet for you. [Your first day](docs/FIRST-DAY.md) shows when you need it and what to
+say.
 
 ## How the team is set up
 
@@ -25,69 +27,81 @@ An area of work that never ends, such as watching error reports, gets a
 
 ## What you see
 
+<img width="900" alt="The web board and a terminal in a short demo: a coordinator, a lead and two agents start, a question about a pricing page arrives in the Inbox and is answered, the task is merged and shown as done, and its worktree is removed" src="docs/images/demo.gif">
+
+A demo with an invented shop: scripts stand in for the agent program and for GitHub; the board,
+the fleet and git are real.
+
 `agent-fleet ui` opens the web board in the browser on your computer. Questions for you arrive in
 its Inbox.
 
 <img width="900" alt="The web board's Inbox in a browser: a question about a pricing page with two options, one marked recommended, and a second question about release notes" src="docs/images/board-inbox.png">
 
-The Talk tab shows the coordinator's terminal or a lead's, on the hub's machine, and you can type
-into it.
+The Panes tab shows the terminals of the coordinator and the leads, on the hub's machine, and you
+can type into them. A window at least 900 px wide shows up to three at once, split side by side or
+stacked.
 
-<img width="900" alt="The web board's Talk tab in a browser: the agents in a list, one lead's terminal and its question below it" src="docs/images/board-panes-wide.png">
+<img width="900" alt="The web board's Panes tab in a browser: the agents as tabs, the terminals of the coordinator and a lead side by side, and the coordinator's question in one line below them" src="docs/images/board-panes-wide.png">
 
 The same board works on a phone.
 
 <img width="260" alt="The Inbox on a phone" src="docs/images/board-inbox-phone.png">
+
+The Hosts tab also shows how much disk space the fleet cleared: in total, by repository, kind of
+data and machine, and by day ([what it counts](docs/GUIDE.md#what-the-cleanups-freed)).
+
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March and up to 37.5 GB before 2 March counted with shared files, a split by repository with recipes-app the largest at 160.7 GB beside a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="docs/images/disk-card.png">
 
 The terminal version is `agent-fleet tui`
 ([guide](docs/GUIDE.md#watch-and-steer-the-fleet-agent-fleet-tui)).
 
 ## Install
 
-Needs Linux or macOS, Rust, [herdr](https://herdr.dev), git, a signed-in
-[gh](https://cli.github.com) and lsof. Keep the clone on `main` for `self-update`.
+On an Apple Silicon Mac or x86_64 Linux, with [Homebrew](https://brew.sh):
 
 ```sh
-git clone https://github.com/kirmalyshev/agent-fleet
-cd agent-fleet
-cargo install --locked --path .        # puts agent-fleet in ~/.cargo/bin
-agent-fleet init                       # this machine's fleet.toml, brief.md and coordinator.md
+brew install kirmalyshev/tap/agent-fleet
+agent-fleet init
 ```
 
-## If an agent installs this for you
+Update it with `brew upgrade agent-fleet`. Anywhere else, or to follow `main` with automatic
+updates, [build it from source](docs/START.md#step-2-install).
 
-After [Install](#install), run the hub and host as in the quick start. Then:
+To have the whole fleet set up for you, paste the text from [Start with the fleet](docs/START.md) into Claude Code, Codex or another agent
+program. The same page has a table of what works with which program, and
+[the steps](docs/START.md#steps-for-the-agent) one by one, if you want to do them yourself.
 
-- Start a coordinator: `agent-fleet coordinator claude --pane <herdr pane at a shell prompt>`.
-- Give your person the address `agent-fleet ui --url` prints and the lines `agent-fleet init` ends
-  with.
-- If the hub is on another machine than theirs, they run the two `ssh` commands `init` prints.
-- Do not open the TUI unless they ask. Never print the token into your chat.
+Does a fleet already run, here or on a server? [Use it from Cursor or any other program](docs/USE.md).
+
+It needs Linux or macOS, [herdr](https://herdr.dev), git, a signed-in
+[gh](https://cli.github.com), lsof and, to build from source, Rust. The **hub** keeps the fleet's log, and a **host** on each
+machine watches that machine's agents.
 
 ## Quick start
 
-With herdr running. The **hub** keeps the fleet's log, and a **host** on each machine watches that
-machine's agents.
+Tell the coordinator what you want. To start an agent yourself, use a terminal:
 
 ```sh
-agent-fleet hub &                      # first start writes a token file
-agent-fleet host &                     # in a herdr pane; elsewhere add --herdr-socket and --session
-agent-fleet ui                         # the web board, in your browser
-export AGENT_FLEET_AGENT=agent:laptop/main/me   # outside an agent pane: who you are
-cd <checkout of owner/repo>
-agent-fleet repo add owner/repo        # connect the repository
-agent-fleet coordinator claude         # a coordinator to talk to; run it in a herdr pane
-```
-
-Tell the coordinator what you want. To start an agent yourself, use a second terminal:
-
-```sh
-export AGENT_FLEET_AGENT=agent:laptop/main/me   # again: who you are
+export AGENT_FLEET_AGENT=agent:laptop/main/me   # who you are
 cd <checkout of owner/repo>
 agent-fleet spawn owner/repo#123       # an agent on issue 123
 agent-fleet ps                         # what every agent is doing
 agent-fleet retire <agent>             # close it and clean up
 ```
+
+### The hub on your own server
+
+The hub and its agents run on a server you reach over ssh, and you look at the board on your own
+computer. Nothing is installed there, and no port is opened on the server.
+
+- With Cursor or VS Code: open the server over its Remote SSH and run `agent-fleet ui` in the
+  editor's terminal. The board opens in your computer's browser.
+- With plain ssh: run `agent-fleet ui` on the server. Run the `ssh -N` line it prints on your own
+  computer, leave it open, and open the address it prints in that computer's browser.
+
+Over plain ssh, `ui` fills in the user, address and port it can tell; behind NAT it leaves the
+address to you. The address it prints in your terminal signs you in, so do not share it. To keep the hub
+running after you log out, [run it as a service](docs/GUIDE.md#run-the-hub-and-host-as-services).
 
 ## How it works
 

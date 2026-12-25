@@ -1,0 +1,19 @@
+[package]
+name = "agent-fleet-desktop"
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+description = "The agent-fleet board as a desktop app."
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = "2"
+url = "2"
+
+[build-dependencies]
+tauri-build = "2"
+
+# A workspace of its own: the fleet's build and Cargo.lock take nothing from the app (#1845).
+[workspace]

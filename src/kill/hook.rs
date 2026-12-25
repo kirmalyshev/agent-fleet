@@ -2,7 +2,10 @@
 //! outside herdr, herdr writes into another agent's pane and — in an agent pane whose cwd is a
 //! repository's own checkout — commands that move that checkout's HEAD.
 
+use std::path::{Path, PathBuf};
+
 use super::AGENTS;
+use crate::program::{OneShot, PROGRAMS, Program};
 
 /// The words of each simple command in a shell line, roughly: quotes group words, separators
 /// (`;` `&` `|` newline, parentheses, backticks) split commands.
@@ -301,7 +304,12 @@ pub(super) fn raw_kill(line: &str) -> Option<String> {
 }
 
 /// The read-only and admin forms of an agent program — anything else starts a session.
-fn agent_admin(args: &[String]) -> bool {
+fn agent_admin(w: &[String]) -> bool {
+    let args = &w[1..];
+    let own = Program::of_process(base(&w[0])).map_or(&[][..], |p| p.commands.admin);
+    if args.first().is_some_and(|a| own.contains(&a.as_str())) {
+        return true;
+    }
     match args {
         [] => false,
         [f] => matches!(
@@ -318,15 +326,12 @@ fn agent_admin(args: &[String]) -> bool {
     }
 }
 
-/// A one-shot run that answers and exits: `claude -p|--print …`, `codex exec …`, `agy -p|--print|--prompt …`.
+/// A one-shot run that answers and exits, such as `claude -p …` or `codex exec …`.
 fn agent_oneshot(w: &[String]) -> bool {
-    match base(&w[0]) {
-        "claude" => w[1..].iter().any(|a| a == "-p" || a == "--print"),
-        "codex" => first_arg(&w[1..]).is_some_and(|a| a == "exec"),
-        "agy" => w[1..]
-            .iter()
-            .any(|a| matches!(a.as_str(), "-p" | "--print" | "--prompt")),
-        _ => false,
+    match Program::of_process(base(&w[0])).map(|p| &p.commands.one_shot) {
+        Some(OneShot::Option(of)) => w[1..].iter().any(|a| of.contains(&a.as_str())),
+        Some(OneShot::Word(of)) => first_arg(&w[1..]).is_some_and(|a| a == of),
+        Some(OneShot::No) | None => false,
     }
 }
 
@@ -338,7 +343,7 @@ fn agent_pkg(w: &[String]) -> bool {
                 Some(i) if i > 0 => &p[..i],
                 _ => p.as_str(),
             };
-            matches!(name, "@anthropic-ai/claude-code" | "@openai/codex")
+            PROGRAMS.iter().any(|p| p.commands.package == Some(name))
         })
     };
     match base(&w[0]) {
@@ -355,14 +360,13 @@ fn first_arg(w: &[String]) -> Option<&String> {
     w.iter().find(|a| !a.starts_with('-'))
 }
 
-/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy` or `omp` run for a
-/// session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
+/// A command that starts an agent program outside herdr — one of `AGENTS` run for a session, or
+/// an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
 /// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
 pub(super) fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
     scan_cmds(line, 0, false, &|w: &[String], _| {
-        let program = AGENTS.contains(&base(&w[0]))
-            && !agent_admin(&w[1..])
-            && !(in_herdr && agent_oneshot(w));
+        let program =
+            AGENTS.contains(&base(&w[0])) && !agent_admin(w) && !(in_herdr && agent_oneshot(w));
         (program || agent_pkg(w)).then(|| w.join(" "))
     })
 }
@@ -376,7 +380,129 @@ pub(super) const UNMANAGED_REFUSAL: &str = "agent-fleet: every agent runs in her
 `agent-fleet spawn <owner/repo>#<issue>`, or start it in a pane with \
 `herdr agent start <name> --kind <program> --pane <pane>`. The read-only and admin forms \
 (--version, --help, auth status, doctor, models, mcp list|get, update --check) pass, and so \
-do one-shot `claude -p`, `codex exec` and `agy -p` from an agent that is itself in herdr.";
+do one-shot `claude -p`, `codex exec`, `agy -p` and `cursor-agent -p` from an agent that is itself in herdr.";
+
+pub(crate) const GROK_UNKNOWN_CALL: &str = "agent-fleet: this tool call is not one the fleet's \
+guard can read, so it is refused. Tell your lead which command or tool it was.";
+
+/// Grok Build's shell tool, by the names its own hook documentation gives it (2.0.25).
+const GROK_SHELL: &[&str] = &["run_terminal_command", "run_terminal_cmd"];
+
+/// Grok Build's tools that write or delete a file (2.0.25).
+const GROK_WRITES: &[&str] = &["write", "search_replace", "Delete"];
+
+/// Its tools that change no file and start nothing. A tool on neither list is refused.
+const GROK_HARMLESS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep",
+    "glob",
+    "todo_write",
+    "search_tool",
+    "ask_user_question",
+    "exit_plan_mode",
+];
+
+pub(crate) const GROK_PROTECTED: &str = "agent-fleet: this could change what guards this agent: \
+a file tool may not write under a `.grok` folder, to Claude's `settings*.json` or over a whole \
+folder, and a shell line may not name `.grok` or those settings.";
+
+/// Grok's `PreToolUse` payload (`toolName`, `toolInput`) in the shape the guards read. `Err` is
+/// the refusal: a call this cannot read, a command or input Grok cut short included, and a file
+/// tool aimed at what guards the agent. `grok_home` is the host's `GROK_HOME`, when set.
+pub(crate) fn from_grok(stdin: &str, grok_home: Option<&Path>) -> Result<String, &'static str> {
+    let v: serde_json::Value = serde_json::from_str(stdin).map_err(|_| GROK_UNKNOWN_CALL)?;
+    let tool = v["toolName"].as_str().ok_or(GROK_UNKNOWN_CALL)?;
+    if v["toolInputTruncated"].as_bool() == Some(true) {
+        return Err(GROK_UNKNOWN_CALL);
+    }
+    if GROK_HARMLESS.contains(&tool) {
+        // A tool the guards do not look at.
+        return Ok(serde_json::json!({ "tool_name": tool }).to_string());
+    }
+    if GROK_WRITES.contains(&tool) {
+        let targets: Vec<&str> = v["toolInput"]
+            .as_object()
+            .ok_or(GROK_UNKNOWN_CALL)?
+            .iter()
+            .filter(|(k, _)| k.contains("path") || *k == "target_file")
+            .map(|(_, p)| p.as_str().ok_or(GROK_UNKNOWN_CALL))
+            .collect::<Result<_, _>>()?;
+        if targets.is_empty() {
+            return Err(GROK_UNKNOWN_CALL);
+        }
+        let cwd = v["cwd"].as_str().map(Path::new);
+        if targets.iter().any(|t| guards_grok(t, cwd, grok_home)) {
+            return Err(GROK_PROTECTED);
+        }
+        return Ok(serde_json::json!({ "tool_name": tool }).to_string());
+    }
+    if !GROK_SHELL.contains(&tool) {
+        return Err(GROK_UNKNOWN_CALL);
+    }
+    let command = v["toolInput"]["command"]
+        .as_str()
+        .ok_or(GROK_UNKNOWN_CALL)?;
+    // A text match: a glob or a built-up name gets past it, and the sandbox does not hold a
+    // rename of `.grok` or a new file in it.
+    let said = command.to_ascii_lowercase();
+    if said.contains(".grok") || (said.contains(".claude") && said.contains("settings")) {
+        return Err(GROK_PROTECTED);
+    }
+    Ok(serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+        "cwd": v["cwd"],
+    })
+    .to_string())
+}
+
+/// Whether writing `target` could change what guards a Grok agent. Both the path as written and
+/// where its symlinks lead count, and what cannot be resolved counts too.
+fn guards_grok(target: &str, cwd: Option<&Path>, grok_home: Option<&Path>) -> bool {
+    let written = Path::new(target);
+    let full = match cwd {
+        _ if written.is_absolute() => written.to_path_buf(),
+        Some(cwd) if cwd.is_absolute() => cwd.join(written),
+        _ => return true,
+    };
+    let Some(real) = resolved(&full) else {
+        return true;
+    };
+    let home = grok_home.and_then(resolved);
+    real.is_dir()
+        || home.is_some_and(|h| real.starts_with(h))
+        || [&full, &real].into_iter().any(|p| names_a_guard(p))
+}
+
+fn names_a_guard(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    parts.iter().any(|p| p == ".grok")
+        || parts.last().is_some_and(|p| p == ".claude")
+        || parts
+            .windows(2)
+            .any(|w| w[0] == ".claude" && w[1].starts_with("settings") && w[1].ends_with(".json"))
+}
+
+/// `path` with its symlinks followed, for a file that may not exist yet. `None` when that cannot
+/// be said: a link that leads nowhere, or `..` after a folder that is not there.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut there = path;
+    while there.symlink_metadata().is_err() {
+        there = there.parent()?;
+    }
+    let mut real = there.canonicalize().ok()?;
+    for part in path.strip_prefix(there).ok()?.components() {
+        match part {
+            std::path::Component::Normal(p) => real.push(p),
+            _ => return None,
+        }
+    }
+    Some(real)
+}
 
 /// The PreToolUse hook for Claude Code and Devin CLI (same format): the tool call on stdin,
 /// refused with exit 2 when it is a shell command running a raw kill or starting an agent
@@ -604,11 +730,11 @@ async fn agent_pane_env(env: &impl Fn(&str) -> Option<String>) -> bool {
 /// Whether herdr at `sock` says a running agent holds `pane` — a second to answer, no hub.
 async fn pane_is_agents(sock: &std::path::Path, pane: &str) -> bool {
     let mux = crate::mux::Mux::herdr(sock.to_path_buf());
-    let call = crate::host::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
+    let call = crate::mux::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
     let Ok(Ok(got)) = tokio::time::timeout(std::time::Duration::from_secs(1), call).await else {
         return false;
     };
-    crate::host::running_agent(&got).is_some()
+    crate::mux::running_agent(&got).is_some()
 }
 
 /// The first `Bash`/`exec` `command` in the payload that would move the HEAD of a
@@ -799,7 +925,7 @@ pub(super) fn pane_holder(
     w: &HerdrWrite,
     got: &serde_json::Value,
 ) -> Option<(String, String)> {
-    let a = crate::host::running_agent(got)?;
+    let a = crate::mux::running_agent(got)?;
     let pane = a["pane_id"].as_str()?;
     let mine = me.is_some_and(|(session, own)| {
         own == pane && w.session.as_deref().is_none_or(|s| s == session)
@@ -825,9 +951,9 @@ Blocked: {} (agent {agent} holds pane {pane})",
 }
 
 /// The herdr half of `hook bash`: the first write in the line into a pane another agent holds,
-/// as herdr answers `agent.get` (`--session <name>` asks that session's socket). A caller
-/// without `HERDR_SESSION` is in herdr's default session. No socket, no answer, or no agent
-/// there: the write passes; every lookup together gets a second.
+/// as herdr answers `agent.get` (`--session <name>` asks that session's socket). The caller's
+/// own session is `agent_id::session_here`'s. No socket, no answer, or no agent there: the write
+/// passes; every lookup together gets a second.
 pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
     let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
     if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
@@ -839,7 +965,7 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
     }
     let env = |k: &str| std::env::var(k).ok();
     let sock = std::path::PathBuf::from(env("HERDR_SOCKET_PATH")?);
-    let session = env("HERDR_SESSION").unwrap_or_else(|| "default".into());
+    let session = crate::agent_id::session_here(env)?;
     let pane = env("HERDR_PANE_ID");
     let me = pane.as_deref().map(|p| (session.as_str(), p));
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -850,7 +976,7 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
             };
             let params = serde_json::json!({ "target": w.target });
             let Ok(got) =
-                crate::host::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
+                crate::mux::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
             else {
                 continue;
             };
@@ -1459,5 +1585,127 @@ mod tests {
             None
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// The `PreToolUse` example of Grok Build 2.0.25's own hook documentation.
+    #[test]
+    fn groks_call_is_read_and_one_that_cannot_be_is_refused() {
+        let call = json!({
+            "hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
+            "sessionId": "abc-123", "cwd": "/w", "workspaceRoot": "/w",
+            "permissionMode": "default", "toolName": "run_terminal_command",
+            "toolInput": { "command": "kill 4242" }, "toolUseId": "t1",
+            "toolInputTruncated": false,
+        });
+        let read = |call: &str| from_grok(call, None);
+        let known = read(&call.to_string()).unwrap();
+        assert!(hook(&known).unwrap().contains("kill 4242"));
+        // The same call unread would have passed: that is why `--grok` exists.
+        assert_eq!(hook(&call.to_string()), None);
+        let mut older = call.clone();
+        older["toolName"] = json!("run_terminal_cmd");
+        older["toolInput"]["command"] = json!("git status");
+        assert_eq!(hook(&read(&older.to_string()).unwrap()), None);
+        for (from, to) in [("toolName", "tool_name"), ("toolInput", "tool_input")] {
+            let renamed = call
+                .to_string()
+                .replace(&format!("\"{from}\""), &format!("\"{to}\""));
+            assert!(read(&renamed).is_err(), "{from}");
+        }
+        let renamed = call.to_string().replace("\"command\"", "\"cmd\"");
+        assert!(read(&renamed).is_err());
+        for (field, value) in [
+            ("toolName", json!("use_tool")),
+            ("toolName", json!("Bash")),
+            ("toolInput", json!({})),
+            ("toolInputTruncated", json!(true)),
+        ] {
+            let mut bad = call.clone();
+            bad[field] = value;
+            assert!(read(&bad.to_string()).is_err(), "{bad}");
+        }
+        assert!(read("not json").is_err());
+        for line in [
+            "mv .grok .grok-moved",
+            "echo '{}' > .GROK/hooks/new.json",
+            "cd .claude && echo x > settings.json",
+        ] {
+            let mut aimed = call.clone();
+            aimed["toolInput"]["command"] = json!(line);
+            assert_eq!(read(&aimed.to_string()), Err(GROK_PROTECTED), "{line}");
+        }
+    }
+
+    /// The file tools' names and inputs as Grok Build 2.0.25 printed its own calls; no hook
+    /// payload of one was captured, so the envelope is the shell tool's.
+    #[test]
+    fn groks_file_tools_cannot_change_what_guards_the_agent() {
+        let d = tempfile::tempdir().unwrap();
+        let (tree, home) = (d.path().join("repo"), d.path().join("home"));
+        for dir in [
+            tree.join(".grok/hooks"),
+            tree.join("src"),
+            home.join(".claude"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(tree.join(".grok"), tree.join("innocent")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("nowhere"), tree.join("dangling")).unwrap();
+        let grok_home = d.path().join("elsewhere");
+        std::fs::create_dir_all(&grok_home).unwrap();
+        let call = |tool: &str, input: serde_json::Value| {
+            let call = json!({"toolName": tool, "cwd": &tree, "toolInput": input,
+                              "toolInputTruncated": false});
+            from_grok(&call.to_string(), Some(&grok_home))
+        };
+        let at = |p: &Path| p.display().to_string();
+
+        let hook_file = at(&tree.join(".grok/hooks/agent-fleet.json"));
+        assert_eq!(
+            call("Delete", json!({ "path": hook_file })),
+            Err(GROK_PROTECTED)
+        );
+        let written = json!({ "file_path": hook_file, "content": "{\"hooks\":{}}" });
+        assert_eq!(call("write", written), Err(GROK_PROTECTED));
+        for target in [
+            at(&home.join(".claude/settings.json")),
+            at(&home.join(".claude")),
+            ".claude/settings.local.json".into(),
+            ".GROK/hooks/new.json".into(),
+            "innocent/hooks/agent-fleet.json".into(),
+            "src/../.grok/config.toml".into(),
+            "dangling".into(),
+            "no-such/../x".into(),
+            "src".into(),
+            ".".into(),
+            at(&grok_home.join("trusted_folders.toml")),
+        ] {
+            for tool in GROK_WRITES {
+                assert_eq!(
+                    call(tool, json!({ "file_path": target })),
+                    Err(GROK_PROTECTED),
+                    "{tool} {target}"
+                );
+            }
+        }
+        let second = json!({ "file_path": "src/a.rs", "new_path": ".grok/x" });
+        assert_eq!(call("search_replace", second), Err(GROK_PROTECTED));
+
+        for target in ["src/a.rs", "note.txt", ".claude/skills/a.md"] {
+            let passed = call("write", json!({ "file_path": target })).unwrap();
+            assert_eq!(hook(&passed), None, "{target}");
+        }
+        for tool in GROK_HARMLESS {
+            assert!(call(tool, json!({ "path": hook_file })).is_ok(), "{tool}");
+        }
+        for (tool, input) in [
+            ("write", json!({ "content": "x" })),
+            ("write", json!({ "file_path": 1 })),
+            ("write", json!("x")),
+            ("use_tool", json!({})),
+            ("image_gen", json!({})),
+        ] {
+            assert_eq!(call(tool, input), Err(GROK_UNKNOWN_CALL), "{tool}");
+        }
     }
 }

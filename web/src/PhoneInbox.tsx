@@ -14,15 +14,15 @@ import {folded} from './answers.ts';
 import {age, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
 import {GiveTask} from './GiveTask.tsx';
+import {OpenPane, usePanes} from './OpenPane.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
 import {setCard, useAnswers, useKept} from './inboxStore.ts';
+import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
-import {
-  Answered, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
-  useCardGuards,
-} from './tabs/Inbox.tsx';
+import {Answered, AskerMark, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
+  useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const ago = (since: string, skew: number) => age(Date.now() + skew - Date.parse(since));
@@ -48,7 +48,7 @@ function Group({title, count, mark, children}: {title: string; count?: number; m
     <VStack gap={2}>
       <Heading level={5} accessibilityLevel={2} color="secondary">
         {/* The group that needs you says so in its hue as well as in its words. */}
-        <span style={mark === 'needs' ? {color: 'var(--color-text-orange)'} : undefined}>{count === undefined ? title : `${title} ${count}`}</span>
+        <span style={mark === 'asking' ? {color: 'var(--color-text-orange)'} : undefined}>{count === undefined ? title : `${title} ${count}`}</span>
       </Heading>
       <Card padding={0}>
         <List hasDividers density="spacious">
@@ -122,7 +122,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
         key={item.id}
         to={href(item.id)}
         // A gone asker's question that blocks work still needs you.
-        mark={item.gone && !item.blocks ? 'idle' : 'needs'}
+        mark={item.gone && !item.blocks ? 'down' : 'asking'}
         state={item.gone && !item.blocks ? 'the asker is gone' : 'needs you'}
         label={heading(item)}
         description={[short(item.lead?.agent ?? item.ask.by), item.blocks && 'blocks work', mine[item.id]?.phase === 'failed' && 'not sent'].filter(Boolean).join(' · ')}
@@ -130,17 +130,16 @@ export function PhoneList({board, skew, askedAt}: Props) {
       />
     ));
   const groups: [string, Item[], Mark?][] = [
-    ['Needs you', open(now), 'needs'],
+    ['Needs you', open(now), 'asking'],
     ['Not urgent', open(later)],
     ['The agent that asked is gone', open(gone)],
   ];
   return (
     <VStack gap={5}>
       <Heading level={1}>Inbox</Heading>
+      {/* Nothing above the field but the title: with a keyboard up, Send has to stay over it. */}
       {board.given && (
-        <div style={{marginTop: isEmpty ? '10vh' : 0}}>
-          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
-        </div>
+        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
       )}
       {/* What was just chosen, with its Undo, and what did not go through. */}
       {all.map(item => {
@@ -197,9 +196,13 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
   const kept = useKept().cards[id] ?? {};
   const mine = useAnswers()[id];
   const actions = useActions(toList);
+  const pane = usePanes(token, true)(lead?.agent ?? ask.by);
   useBoardTruth(board, askedAt);
   useCardGuards();
   const root = useRef<HTMLDivElement>(null);
+  // With the keyboard up, the screen is what is seen above it, its footer at the bottom of that.
+  const seen = useSeen();
+  useKeptInSight(root, seen);
   useLayoutEffect(() => {
     // A second tap of the one that opened the screen must not answer it.
     markMoved();
@@ -217,7 +220,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
 
   return (
     <ManyRepos value={many}>
-      <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions)} style={{height: '100%', outline: 'none'}}>
+      <div ref={root} data-card={id} data-open={going || isAnswered ? undefined : ''} data-question="" tabIndex={-1} onKeyDown={cardKeys(item, kept, actions, pane)} style={{outline: 'none', ...(seen ? {position: 'fixed', insetInline: 0, top: seen.top, height: seen.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100%'})}}>
         <Layout
           height="fill"
           header={
@@ -227,7 +230,10 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                 <StackItem size="fill" style={{minWidth: 0}}>
                   {/* Stretched, so a long name is cut inside its column and never lies over Back. */}
                   <VStack gap={0} style={{textAlign: 'center'}}>
-                    <Text weight="semibold" display="block" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
+                    <HStack gap={1} hAlign="center" vAlign="center">
+                      <AskerMark item={item} board={board} />
+                      <Text weight="semibold" display="block" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
+                    </HStack>
                     <Text type="supporting" color="secondary" hasTabularNumbers>
                       {item.blocks && !answer && (
                         <span style={{color: 'var(--color-text-orange)'}}>Blocks work · </span>
@@ -246,6 +252,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
               <VStack gap={4}>
                 {banner}
                 <Heading level={2} accessibilityLevel={1}><PlainWords text={heading} /></Heading>
+                <OpenPane to={pane} isFinger />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
                 {ask.context && <Context text={ask.context} />}
                 {shots.map(name => (
@@ -270,13 +277,14 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                   </HStack>
                 )}
                 {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
+                <WhyYou ask={item.ask} />
               </VStack>
             </LayoutContent>
           }
           footer={
             <LayoutFooter hasDivider padding={3}>
               {/* Many or long options scroll here; the question stays on the screen. */}
-              <div style={{maxHeight: '55dvh', overflowY: 'auto'}}>
+              <div style={{maxHeight: seen ? seen.height * 0.55 : '55dvh', overflowY: 'auto'}}>
                 <VStack gap={2}>
                   {late && <Text wordBreak="break-word">{late}</Text>}
                   {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}

@@ -5,17 +5,18 @@ import {useEffect, useState} from 'react';
 const TICK_MS = 3000;
 /** A request that hangs must not keep the next one from being made. */
 const ANSWER_MS = 120_000;
-type Kept = {data: unknown; at: number; isBusy: boolean; listeners: Set<() => void>};
+type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; listeners: Set<() => void>};
 const kept = new Map<string, Kept>();
 
 /** The last answer for `path`, or null until the first one lands. */
-export function useAsked<T>(path: string, token: string, everyMs: number): T | null {
+export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true): T | null {
   const key = `${token} ${path}`;
   let entry = kept.get(key);
-  if (!entry) kept.set(key, (entry = {data: null, at: 0, isBusy: false, listeners: new Set()}));
+  if (!entry) kept.set(key, (entry = {data: null, at: 0, readAt: 0, isBusy: false, listeners: new Set()}));
   const mine = entry;
   const [, setSeen] = useState(0);
   useEffect(() => {
+    if (!isWanted) return;
     const redraw = () => setSeen(n => n + 1);
     mine.listeners.add(redraw);
     const ask = async () => {
@@ -25,7 +26,9 @@ export function useAsked<T>(path: string, token: string, everyMs: number): T | n
       try {
         const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(ANSWER_MS)});
         if (!reply.ok) throw new Error();
+        const asked = mine.at;
         mine.data = await reply.json();
+        mine.readAt = asked;
         mine.listeners.forEach(listener => listener());
       } catch {
         // Asked again at the next tick; what was there stays.
@@ -40,6 +43,9 @@ export function useAsked<T>(path: string, token: string, everyMs: number): T | n
       mine.listeners.delete(redraw);
       clearInterval(timer);
     };
-  }, [mine, path, token, everyMs]);
+  }, [mine, path, token, everyMs, isWanted]);
   return mine.data as T | null;
 }
+
+/** When what `useAsked` holds was asked for. */
+export const readAt = (path: string, token: string): number => kept.get(`${token} ${path}`)?.readAt ?? 0;

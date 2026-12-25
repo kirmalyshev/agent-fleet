@@ -6,7 +6,7 @@
 //! `spawn/pane.rs`; what it knows about each agent program is in `spawn/programs.rs`; fleet.toml
 //! itself is in `fleet_config.rs`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,145 +15,41 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-pub(crate) use crate::agent_id::{agent_prefix, short};
+use crate::agent_id::short;
 use crate::client::Refused;
 use crate::event::*;
-use crate::host::{Busy, Host, herdr_call};
-use crate::idle::{idle, still_waiting};
-use crate::slow::slow;
+use crate::host::{Busy, Host};
+use crate::mux::herdr_call;
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
-use crate::stuck::{handoffs, stuck};
 
+mod grok;
 mod pane;
 mod programs;
 
-/// The lean-start flags for the root coordinator's claude (#1162), through the same
-/// `browser_off_args` every spawned claude uses: the fleet's hooks and status line in
-/// `<scratch>/fleet-settings.json`, no user plugins, skills, MCP servers, CLAUDE.md or browser server.
-pub(crate) fn lean_claude_args(
-    scratch: &std::path::Path,
-    keep: &programs::Keep<'_>,
-) -> anyhow::Result<Vec<String>> {
-    // A test never reads the operator's own configs.
-    let home = if cfg!(test) {
-        crate::tmpdir::base()
-    } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
-    }
-    .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))?;
-    let config = programs::agent_config("claude", &[], &Default::default(), &home, |v| {
-        std::env::var_os(v).filter(|_| !cfg!(test))
-    })
-    .ok_or_else(|| anyhow::anyhow!("lean start: no claude config"))?;
-    programs::lean_claude_args(&config, scratch, keep)
-}
 mod routing;
 pub(crate) use routing::HOST_DOWN_AFTER;
 
 pub(crate) use pane::*;
-pub(crate) use programs::*;
+use programs::*;
 pub(crate) use routing::*;
 
-pub(crate) use crate::fleet_config::*;
+use crate::brief::*;
+use crate::fleet_config::*;
+use crate::git::text as git;
+use crate::lean::*;
+use crate::program::Program;
+use crate::program::screen::*;
+use crate::program::start::{At, Setup, claude_setup, setup_of};
+use crate::rejects::*;
+use crate::retire::retire_in;
 
-pub(crate) use crate::handoff::{
-    Tree, canonicalize_worktree_at_writer, hand_off, handed_tree_problem, handoff_moves,
-    handoff_request, handoff_tree, host_handoff_request, lead_name,
-};
 use crate::handoff::{
-    fresh_handoff_path, handoff_attempts, handoff_tell_result, name_pending_tell, scanned_tree,
+    fresh_handoff_path, handed_tree_problem, handoff_attempts, handoff_moves, handoff_tell_result,
+    name_pending_tell, scanned_tree,
 };
 
-// ---------- the brief ----------
-
-/// The text after a `--- brief ---` line, or the whole file.
-pub fn brief_body(src: &str) -> &str {
-    src.split_once("--- brief ---")
-        .map_or(src, |(_, t)| t.trim_start_matches('\n'))
-}
-
-/// Replace every `@@KEY@@` (A-Z, 0-9, _) in one pass over the template: a value holding `@@X@@`
-/// is never re-expanded. A placeholder with no value refuses the render and names it.
-pub fn render(template: &str, vals: &BTreeMap<String, String>) -> Result<String> {
-    let mut out = String::with_capacity(template.len());
-    let mut missing = BTreeSet::new();
-    let mut rest = template;
-    while let Some(i) = rest.find("@@") {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 2..];
-        let len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
-            .count();
-        if len > 0 && after[len..].starts_with("@@") {
-            let key = &after[..len];
-            match vals.get(key) {
-                Some(v) => out.push_str(v),
-                None => {
-                    missing.insert(key.to_string());
-                    out.push_str(&rest[i..i + len + 4]);
-                }
-            }
-            rest = &after[len + 2..];
-        } else {
-            out.push_str("@@");
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    if !missing.is_empty() {
-        bail!(
-            "brief template: no value for {}",
-            missing.into_iter().collect::<Vec<_>>().join(", ")
-        );
-    }
-    Ok(out)
-}
-
-pub(crate) use crate::state::task_project;
-/// `task:<repo name>/<issue>`: the one id an issue has, whether a spawn assigns it or the agent
-/// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
-pub fn task_id(repo: &str, issue: u64) -> String {
-    format!("task:{}/{issue}", task_project(repo))
-}
-
-/// `task:<repo name>/<name>`: the task of a `--title` spawn, which has no issue.
-pub fn title_task_id(repo: &str, name: &str) -> String {
-    format!("task:{}/{name}", task_project(repo))
-}
-
-pub(crate) use crate::state::issue_of;
-/// Whether the task names the repository: its project is the repository's name, or its url
-/// points into it. The match `repo rm`'s sweep uses (#785).
-pub fn names_repo(repo: &str, project: &str, url: Option<&str>) -> bool {
-    task_project(repo) == project
-        || url.is_some_and(|u| u.starts_with(&format!("https://github.com/{repo}/")))
-}
-
-/// The task an ok spawn assigns to its agent: the issue's, or a `--title` spawn's own. A handoff
-/// with no issue has none; the replaced agent's task stays where it is.
-pub fn spawn_task(r: &SpawnRequested) -> Option<String> {
-    match (r.issue, &r.replaces) {
-        (Some(i), _) => Some(task_id(&r.repo, i)),
-        (None, None) => Some(title_task_id(&r.repo, &r.name)),
-        (None, Some(_)) => None,
-    }
-}
-
-pub(crate) use crate::state::lead_of;
-/// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
-/// (#743), else the spawn's (`lead_of`).
-pub fn lead_now(state: &State, sp: &Spawn) -> String {
-    state
-        .roles
-        .get(&sp.request.agent)
-        .and_then(|r| r.lead.clone())
-        .filter(|l| is_agent_id(l))
-        .unwrap_or_else(|| lead_of(sp))
-}
-
-pub(crate) use crate::state::find_spawn;
-pub(crate) use crate::state::find_spawn_entry;
+use crate::cmdline::tail;
+use crate::state::{label_of, name_problem, task_project};
 
 /// The worktree `agent`'s latest spawn answered ok put it in (`find_spawn`'s "latest"
 /// rule): where its branch lives while it is down or being spawned again.
@@ -184,7 +80,7 @@ pub(crate) const WAIT: Duration = Duration::from_secs(600);
 /// the worktree up to `/`, and `cargo_home`'s. A value already in the environment is kept.
 pub fn cargo_debuginfo_line(
     wt: &std::path::Path,
-    macos: bool,
+    unpacked: bool,
     cargo_home: Option<&std::path::Path>,
 ) -> Option<String> {
     let sets = |p: &std::path::Path| {
@@ -196,7 +92,7 @@ pub fn cargo_debuginfo_line(
         .chain(cargo_home.map(std::path::Path::to_path_buf))
         .flat_map(|d| [d.join("config.toml"), d.join("config")]);
     let set_by_config = sets(&wt.join("Cargo.toml")) || configs.into_iter().any(|p| sets(&p));
-    (macos && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
+    (unpacked && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
         ["DEV", "TEST"]
             .iter()
             .map(|p| {
@@ -209,38 +105,27 @@ pub fn cargo_debuginfo_line(
 
 /// Follows the hub until the request's `spawn.result` arrives (10 min); fails on !ok.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        match client.state().await {
-            Ok(s) => {
-                if let Some(r) = s.spawns.get(id).and_then(|s| s.result().cloned()) {
-                    if r.ok {
-                        println!(
-                            "{} is up (pane {}, {})",
-                            r.agent,
-                            r.pane.as_deref().unwrap_or("-"),
-                            r.worktree.as_deref().unwrap_or("-")
-                        );
-                        return Ok(());
-                    }
-                    bail!("spawn failed: {}", r.error.unwrap_or_default());
-                }
-            }
-            Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                bail!("waiting for the spawn result: {e:#}");
-            }
-            Err(_) => {}
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!("no spawn.result for {id} within 10 min — the host may be down");
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    let result = |s: State| s.spawns.get(id).and_then(|s| s.result().cloned());
+    let poll = Duration::from_secs(2);
+    let done = crate::client::follow(|| client.state(), "spawn result", poll, WAIT, result).await?;
+    let r = done.map_err(|last| {
+        anyhow!("no spawn.result for {id} within 10 min — the host may be down{last}")
+    })?;
+    if !r.ok {
+        bail!("spawn failed: {}", r.error.unwrap_or_default());
     }
+    println!(
+        "{} is up (pane {}, {})",
+        r.agent,
+        r.pane.as_deref().unwrap_or("-"),
+        r.worktree.as_deref().unwrap_or("-")
+    );
+    Ok(())
 }
 
 // ---------- the host executes ----------
 
-pub(crate) use crate::state::REQUEST_MAX_AGE;
+use crate::state::REQUEST_MAX_AGE;
 /// Default `host --stall-min`; doctor's `stalled` finding uses the same.
 pub const STALL_MIN: u64 = 15;
 /// What a spawn took, so a failure hands back exactly that.
@@ -270,32 +155,6 @@ fn fetch_remote(origin: &str, slug: &str) -> String {
         format!("ssh://git@github.com/{slug}.git")
     } else {
         format!("https://github.com/{slug}.git")
-    }
-}
-
-pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .await
-        .with_context(|| format!("run git {}", args.join(" ")))?;
-    if !out.status.success() {
-        bail!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-pub(crate) fn label_of(r: &SpawnRequested) -> String {
-    match r.issue {
-        Some(i) => format!("{} #{i}", r.name),
-        None => r.name.clone(),
     }
 }
 
@@ -497,21 +356,14 @@ async fn repo_ready(wt: &Path) -> bool {
     if !wt.join(REPO_READY).is_file() {
         return false;
     }
-    let key = format!("origin/HEAD:{REPO_READY}");
-    let checked = match crate::sweep::git(wt, &["cat-file", "-e", &key]).await {
-        Err(e) => Err(format!("not committed on origin/HEAD ({e})")),
-        Ok(_) => crate::sweep::git(wt, &["diff", "--quiet", "origin/HEAD", "--", REPO_READY])
-            .await
-            .map_err(|_| "differs from origin/HEAD".to_string()),
-    };
+    let checked = crate::git::repo_script(wt, REPO_READY);
     if let Err(why) = &checked {
         eprintln!(
-            "agent-fleet host: {} not run in {}: {why}",
-            REPO_READY,
+            "agent-fleet host: {REPO_READY} not run in {}: {why}",
             wt.display()
         );
     }
-    checked.is_ok()
+    checked == Ok(true)
 }
 
 async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
@@ -533,114 +385,6 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     Ok(())
 }
 
-/// `retire` runs with the closed agent's worktree as $1 (the script is the host checkout's copy,
-/// as for `ready`), through `retire::guarded`: locked, and stopped before the script over real
-/// uncommitted changes. Err carries the reason — the changes and how to decide, or the script's
-/// own words: a refusal is a finding, not a retry. `agent` names the closed agent in that text.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_retire<'a>(
-    checkout: &Path,
-    worktree: &str,
-    retire: &str,
-    base: &str,
-    agent: &str,
-    cache: &[PathBuf],
-    extra: &[PathBuf],
-    unproven: &[String],
-    reviewer: bool,
-    transcripts: &[PathBuf],
-    devin: &[String],
-    protect: Option<Box<crate::scan::Protect<'a>>>,
-) -> Result<()> {
-    let patches = PathBuf::new(); // unused: no decision is made on a close
-    let cmd = format!("agent-fleet retire {}", short(agent));
-    let plan = crate::retire::Plan {
-        checkout,
-        script: Some(retire),
-        base,
-        patches: &patches,
-        decide_cmd: &cmd,
-        cache,
-        extra,
-        unproven,
-        merged: &crate::retire::none_merged,
-        reviewer,
-        transcripts,
-        devin,
-        protect,
-        agent: Some(agent),
-    };
-    match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
-        (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
-        (_, clean) => {
-            if !clean.empty() {
-                eprintln!("agent-fleet host: retire of {worktree}: {}", clean.text());
-            }
-            Ok(())
-        }
-    }
-}
-/// Retire `worktree` of `repo` with the HOST checkout's `retire` script. Ok and silent when the
-/// repo's fleet.toml has none; Err names a refusal.
-pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &str) -> Result<()> {
-    let Some(checkout) = host.cfg.checkouts_now()?.remove(repo) else {
-        return Err(no_checkout(repo));
-    };
-    let (cfg, _) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    match cfg.retire_script() {
-        Some(r) => {
-            // No view, no proof: the caches, extra trees and claude leftovers stay (doctor
-            // names them once the view is back), and no process stop is proved safe.
-            let view = host.view().ok();
-            let (cache, extra, reviewer) = match &view {
-                Some(v) => (
-                    crate::cache::root()
-                        .map(|root| {
-                            crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
-                        })
-                        .unwrap_or_default(),
-                    crate::retire::extras(
-                        &v.state,
-                        &crate::retire::clones(&v.state, &host.cfg.host, &checkout),
-                        worktree,
-                        agent,
-                    ),
-                    find_spawn(&v.state, agent).is_some_and(crate::review::made),
-                ),
-                None => (Vec::new(), Default::default(), false),
-            };
-            let transcripts = view.as_ref().map_or_else(Vec::new, |v| {
-                crate::transcripts::for_agent_here(
-                    &cfg,
-                    find_spawn(&v.state, agent).map(|s| s.request.profile.as_str()),
-                    worktree,
-                )
-            });
-            let devin = view.as_ref().map_or_else(Vec::new, |v| {
-                crate::devin::sessions_of(&cfg, find_spawn(&v.state, agent), worktree)
-            });
-            let protect = view
-                .as_ref()
-                .map(|v| crate::retire::protect_for(&v.state, &host.cfg.host, None));
-            run_retire(
-                &checkout,
-                worktree,
-                r,
-                &cfg.base,
-                agent,
-                &cache,
-                &extra.take,
-                &extra.kept,
-                reviewer,
-                &transcripts,
-                &devin,
-                protect,
-            )
-            .await
-        }
-        None => Ok(()),
-    }
-}
 /// Wire fields that reach git or a shell must not look like flags; `branch` must be a ref.
 async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
     for (what, v) in [("name", &r.name), ("branch", &r.branch)] {
@@ -658,123 +402,15 @@ async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
     Ok(())
 }
 
-/// The profile the request names, read from the host's checkout's fleet.toml, or the machine's
-/// when it has none: the host decides `kind`, `args`, `unset_env`, `env` and `ready` itself — a request
-/// never carries them. Errors name the file that was used.
-fn host_profile(
-    checkout: &Path,
-    machine: Option<&Path>,
-    r: &SpawnRequested,
-) -> Result<(FleetConfig, Profile)> {
-    let (cfg, dir) = load_in(checkout, machine)?;
-    let p = cfg
-        .profiles
-        .get(&r.profile)
-        .with_context(|| {
-            format!(
-                "profile {:?} is not in {}",
-                r.profile,
-                dir.join("fleet.toml").display()
-            )
-        })?
-        .clone();
-    Ok((cfg, p))
-}
-
 /// Refuses MCP servers named for an agent whose program cannot keep them by name (#1271): the
 /// CLI before it writes the request, the host before it makes anything.
 pub(crate) fn check_mcp_kind(profile: &str, kind: &str, mcp: &[String]) -> Result<()> {
-    if !mcp.is_empty() && kind != "claude" {
+    if !mcp.is_empty() && !claude_setup(kind) {
         bail!(
             "mcp: profile {profile:?} runs {kind}; only a claude agent keeps MCP servers by name"
         );
     }
     Ok(())
-}
-
-/// The config file `prof`'s program reads in its pane; a test never sees the operator's env.
-fn pane_config(prof: &Profile, home: &Path) -> Option<PathBuf> {
-    agent_config(&prof.kind, &prof.unset_env, &prof.env, home, |v| {
-        std::env::var_os(v).filter(|_| !cfg!(test))
-    })
-}
-
-/// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
-pub(crate) fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
-    let own = [
-        crate::tmpdir::dir(agent),
-        host.cfg.config_dir.as_ref().map(|d| d.join("lean")),
-    ];
-    let own: Vec<PathBuf> = own
-        .into_iter()
-        .flatten()
-        .map(|d| d.join("fleet-settings.json"))
-        .collect();
-    args.windows(2)
-        .filter(|w| w[0] == "--settings")
-        .map(|w| PathBuf::from(&w[1]))
-        .find(|f| own.contains(f))
-}
-
-/// What a restart gives an agent that runs with `args` so that it has the MCP servers its
-/// profile and its spawn `r` name now, and the ones `asked` for (#1271): its own `mcp.json` and
-/// that file's new servers. `None` with nothing to add. Nothing is written here.
-pub(crate) fn restart_mcp(
-    host: &Host,
-    r: Option<&SpawnRequested>,
-    wt: &str,
-    args: &[String],
-    asked: &[String],
-) -> Result<Option<(PathBuf, serde_json::Map<String, Value>)>> {
-    let own = r.and_then(|r| {
-        let file = crate::tmpdir::dir(&r.agent)?.join("mcp.json");
-        let is = |w: &[String]| w[0] == "--mcp-config" && Path::new(&w[1]) == file;
-        args.windows(2).any(is).then_some((r, file))
-    });
-    let Some((r, file)) = own else {
-        if asked.is_empty() {
-            return Ok(None);
-        }
-        bail!("mcp: it was not started with an mcp.json of the fleet");
-    };
-    let load = || -> Result<(PathBuf, Profile)> {
-        let checkout = host.cfg.checkouts_now()?.remove(&r.repo);
-        let checkout = checkout.ok_or_else(|| no_checkout(&r.repo))?;
-        let (_, prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
-        Ok((checkout, prof))
-    };
-    let (checkout, prof) = match load() {
-        Ok(found) => found,
-        // A restart that asks for no server needs no profile: the agent keeps what it has.
-        Err(e) if asked.is_empty() => {
-            eprintln!(
-                "agent-fleet host: restart of {}: its mcp.json stays: {e:#}",
-                r.name
-            );
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
-    let mut names = prof.mcp.clone();
-    names.extend(r.mcp.iter().chain(asked).cloned());
-    if names.is_empty() {
-        return Ok(None);
-    }
-    let home = if cfg!(test) {
-        crate::tmpdir::base()
-    } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
-    };
-    let config = home
-        .and_then(|h| pane_config(&prof, &h))
-        .context("mcp: no claude config")?;
-    let servers = mcp_with(&file, &config, wt, &checkout, &names)?;
-    Ok(Some((file, servers)))
-}
-
-/// No checkout of `repo` on this host: how to connect one.
-pub fn no_checkout(repo: &str) -> anyhow::Error {
-    anyhow!("no checkout for {repo} on this host: run `agent-fleet repo add {repo} <dir>` there")
 }
 
 /// A handoff gives the replacement another tree only once the replaced agent's own is gone:
@@ -893,11 +529,58 @@ async fn run_spawn(
     // The profile and its launch config always come from the HOST's checkout — a handoff's
     // worktree is the agent's own tree and is never read for config.
     let (cfg, mut prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
-    if prof.kind == "agy" {
-        agy_log_arg(host, &r.name, &mut prof)?;
-    }
+    log_arg(host, &r.name, &mut prof)?;
     check_wire_fields(&checkout, r).await?;
+    let mut grok_program = None;
+    if prof.kind == "grok" {
+        grok::admit(&prof.args, r.in_place).with_context(|| format!("profile {:?}", r.profile))?;
+        if !host.cfg.mux.has_shell() {
+            bail!("grok needs a pane with a shell, for the agent's own HOME");
+        }
+        // A test's spawn asks its own stand-in, never the machine's program.
+        let path = if cfg!(test) {
+            crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+        } else {
+            std::env::var_os("PATH")
+        };
+        let program = crate::setup::grok_build(&path.unwrap_or_default()).await?;
+        // A key in an env_file reaches the pane alone, so Grok cannot be asked here.
+        if prof.env_file.is_empty() {
+            grok::signed_in(&program, &prof.env, &prof.unset_env).await?;
+        }
+        grok_program = Some(program);
+    }
+    if !prof.env_file.is_empty() {
+        // Without the key the program would run on whatever account it is signed in to.
+        if !host.cfg.mux.has_shell() {
+            bail!(
+                "profile {:?} sets env_file, and this host's multiplexer has no shell to read it",
+                r.profile
+            );
+        }
+        let home = if cfg!(test) {
+            crate::tmpdir::base()
+        } else {
+            crate::tmpdir::home()
+        };
+        let home = home.context("env_file: no home directory")?;
+        check_env_files(&prof.env_file, &home)
+            .with_context(|| format!("profile {:?}", r.profile))?;
+    }
     check_mcp_kind(&r.profile, &prof.kind, &r.mcp)?;
+    if prof.kind == "cursor" {
+        // A test's spawn asks its own stand-in, never the machine's program.
+        let path = if cfg!(test) {
+            crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+        } else {
+            std::env::var_os("PATH")
+        };
+        if let Some(path) = path
+            && let Some(why) = crate::setup::cursor_is_grok(&path).await
+        {
+            bail!("profile {:?}: {why}", r.profile);
+        }
+    }
     if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
     }
@@ -916,9 +599,9 @@ async fn run_spawn(
     let home = if cfg!(test) {
         crate::tmpdir::base()
     } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        crate::tmpdir::home()
     };
-    let config = home.and_then(|h| pane_config(&prof, &h));
+    let config = home.as_deref().and_then(|h| pane_config(&prof, h));
     // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused before any
     // tree or pane is made when the config Claude reads would ask to trust the tree; the screen
     // read stays the second guard. A fresh tree's path is herdr's to pick unless a handoff plans
@@ -936,7 +619,7 @@ async fn run_spawn(
         .map(PathBuf::from)
         .or_else(|| Some(crate::scan::herdr_worktrees()?.join(checkout.file_name()?)))
         .unwrap_or_default();
-    if prof.kind == "claude"
+    if claude_setup(&prof.kind)
         && let Some(c) = config.as_deref()
         && claude_trusts_tree(c, &checkout, &tree) == Some(false)
     {
@@ -1135,10 +818,15 @@ async fn run_spawn(
     // retire-by-path trust it where a record's 24 h would run out, and while the spawn is
     // still in flight the agent it names claims the tree where the record cannot yet. A
     // marker that did not write only reverts the proof to what the record alone shows.
-    if made.fresh
-        && let Some(gd) = crate::scan::worktree_gitdir(&wt)
-    {
-        let _ = std::fs::write(gd.join(crate::scan::SPAWN_MARK), &r.agent);
+    if made.fresh {
+        crate::born::record(&crate::born::Birth {
+            path: answer_wt.clone(),
+            agent: r.agent.clone(),
+            session: None,
+            task: r.issue.map(|i| format!("{}#{i}", r.repo)),
+            at: Utc::now(),
+            command: None,
+        });
     }
     // A host-made reviewer's fresh tree is light (#713): positioned at the PR's commit with a
     // detached HEAD — the reviewer only reads the diff there — and the ready hook is skipped
@@ -1249,7 +937,7 @@ async fn run_spawn(
         let home = if cfg!(test) {
             crate::tmpdir::base()
         } else {
-            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+            crate::tmpdir::home()
         };
         let needs_home = prof.env.values().any(|v| v == "~" || v.starts_with("~/"));
         if needs_home && home.is_none() {
@@ -1272,6 +960,24 @@ async fn run_spawn(
         )
         .await
         .context("env export")?;
+    }
+    if !prof.env_file.is_empty() {
+        let home = if cfg!(test) {
+            crate::tmpdir::base()
+        } else {
+            crate::tmpdir::home()
+        };
+        let home = home.context("env_file: no home directory")?;
+        pane_run_confirmed(
+            &host.cfg.mux,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+            "key file export",
+            &env_file_line(&prof.env_file, &home),
+            &env_file_guard(&prof.env_file, &home),
+        )
+        .await
+        .context("key file export")?;
     }
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
@@ -1298,13 +1004,26 @@ async fn run_spawn(
             r.name, r.agent
         ),
     }
+    if let Some(program) = &grok_program {
+        grok_prepare(
+            host,
+            r,
+            &prof,
+            program,
+            &wt,
+            made.pane.as_deref().unwrap_or_default(),
+        )
+        .await?;
+        let added = grok::args(&prof.args);
+        prof.args.extend(added.into_iter().map(String::from));
+    }
     // Best effort as TMPDIR: a pane that refuses it costs disk, not the spawn.
     if let Some(line) = cargo_debuginfo_line(
         std::path::Path::new(&wt),
-        cfg!(target_os = "macos"),
+        crate::platform::FACTS.unpacked_debuginfo,
         std::env::var_os("CARGO_HOME")
             .map(std::path::PathBuf::from)
-            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".cargo")))
+            .or_else(|| crate::tmpdir::home().map(|h| h.join(".cargo")))
             .as_deref(),
     ) && shell
         && let Err(e) = pane_run_confirmed(
@@ -1327,31 +1046,25 @@ async fn run_spawn(
             .await
             .context("ctrl-c before agent.start")?;
     }
-    if prof.kind == "codex" {
-        prof.args.extend(codex_start_args(&wt));
+    if let Some(args) = Program::of(&prof.kind).and_then(|p| p.start.args) {
+        let more = args(&At {
+            tree: &wt,
+            real: crate::scan::real(&wt),
+            home: home.as_deref(),
+            level: r.level,
+            args: &prof.args,
+        })?;
+        prof.args.extend(more);
     }
-    if prof.kind == "agy" {
-        let home = if cfg!(test) {
-            crate::tmpdir::base()
-        } else {
-            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
-        };
-        let home = home.context("agy trust: no home directory")?;
-        agy_trust_worktree(&home.join(".gemini/antigravity-cli/settings.json"), &wt)
-            .context("trusting the worktree for agy")?;
-    }
-    prof.args
-        .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
+    let setup = setup_of(&prof.kind);
     let note = match (config, crate::tmpdir::dir(&r.agent)) {
-        _ if !matches!(prof.kind.as_str(), "claude" | "codex")
-            || (prof.browser && prof.kind != "claude") =>
-        {
-            None
-        }
+        _ if setup == Setup::Untouched || (prof.browser && setup != Setup::Claude) => None,
         (Some(config), Some(scratch)) => {
             let mut mcp = prof.mcp.clone();
             mcp.extend(r.mcp.iter().filter(|n| !prof.mcp.contains(n)).cloned());
+            let received = crate::files::received(&host.cfg.data_dir);
             let keep = Keep {
+                received: Some(&received),
                 mcp: &mcp,
                 checkout: Some(&checkout),
                 connectors: false,
@@ -1361,10 +1074,20 @@ async fn run_spawn(
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
     let pane = made.pane.as_deref().unwrap_or_default();
-    let brief = match note {
-        Some(n) => format!("{}\n\n{n}", r.brief),
-        None => r.brief.clone(),
+    // A coordinator or a lead (#1538), whichever brief file it was rendered from.
+    let brief = match r.level {
+        Some(Level::Implementer) | None => r.brief.clone(),
+        Some(_) => crate::setup::with_card_rule(r.brief.clone()),
     };
+    let brief = match note {
+        Some(n) => format!("{brief}\n\n{n}"),
+        None => brief,
+    };
+    // A brief may quote a file the operator attached (#1713): it is named on this machine.
+    let received = crate::files::received(&host.cfg.data_dir);
+    let brief = crate::files::localized(&host.client, &received, &brief, host.fs, Utc::now())
+        .await
+        .0;
     let brief = if shell {
         brief
     } else {
@@ -1411,7 +1134,13 @@ async fn run_spawn(
     }
     match sent {
         Ok(Brief::Taken { .. }) => {}
-        Ok(Brief::Blocked { cause }) => bail!("{cause}; the screen:\n{screen}"),
+        Ok(Brief::Blocked { cause }) => {
+            let file = grok_program
+                .iter()
+                .map(|p| format!(" (the program here: {})", p.display()))
+                .collect::<String>();
+            bail!("{cause}{file}; the screen:\n{screen}")
+        }
         Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
         Ok(_) => bail!("the brief is undelivered; the screen:\n{screen}"),
         Err(e) => bail!("{e:#}; the screen:\n{screen}"),
@@ -1589,7 +1318,7 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             crate::tmpdir::remove_logged(&d);
         }
         if let Some(wt) = &made.worktree
-            && let Err(e) = retire_in(host, &r.repo, wt, &r.agent).await
+            && let Err(e) = retire_in(host, &r.repo, wt, &r.agent, true).await
         {
             // Refused (or no script runnable): the tree may hold work, so it and its branch stay.
             host.retire_refused(&r.agent, &r.repo, r.issue, wt, &e)
@@ -1797,7 +1526,7 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
         },
         // Gone, or not an agent's pane: nothing of the replaced agent is left to close.
         Err(e)
-            if crate::host::mux_gone(
+            if crate::mux::mux_gone(
                 &e,
                 &["pane_not_found", "terminal_not_found", "agent_not_found"],
             ) =>
@@ -1817,7 +1546,7 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
     // own gone codes count: another refusal is a real failure.
     let mut closed = match herdr_call(sock, "pane.close", json!({ "pane_id": pane })).await {
         Ok(_) => true,
-        Err(e) if crate::host::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => true,
+        Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => true,
         Err(e) => {
             eprintln!("agent-fleet host: close replaced pane {pane} of {agent}: {e:#}");
             false
@@ -1831,27 +1560,13 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
             // error leaves an empty tab at worst: the pane is what `old_closed` tracks.
             Ok(_) if sock.workspace_close_closes_panes() => closed = true,
             Ok(_) => {}
-            Err(e) if crate::host::mux_gone(&e, &["workspace_not_found"]) => closed = true,
+            Err(e) if crate::mux::mux_gone(&e, &["workspace_not_found"]) => closed = true,
             Err(e) => {
                 eprintln!("agent-fleet host: close replaced workspace {ws} of {agent}: {e:#}")
             }
         }
     }
     closed
-}
-
-/// The last 4 KiB of `s`, on a char boundary: herdr or script spew stays a one-line finding.
-pub(crate) fn tail(s: &str) -> String {
-    tail_bytes(s, 4096)
-}
-
-/// The last `n` bytes of `s`, on a char boundary.
-fn tail_bytes(s: &str, n: usize) -> String {
-    let mut i = s.len().saturating_sub(n);
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    s[i..].to_string()
 }
 
 /// Answers request `id` with a failed `spawn.result`, unless its attempt state is cooling or
@@ -1926,7 +1641,7 @@ async fn write_reject(
     let event = event.to_string();
     let outcome = host.publish_outcome(answer).await;
     let mv = match outcome {
-        crate::host::PublishOutcome::Written => RejectMove::Written { event },
+        crate::host::PublishOutcome::Written { .. } => RejectMove::Written { event },
         crate::host::PublishOutcome::Unwritten(_) => RejectMove::Unwritten { event },
         crate::host::PublishOutcome::Refused(why) => RejectMove::Refused { event, why },
     };
@@ -1971,6 +1686,8 @@ fn adoptable(state: &State, host: &str, session: &str, run: &str) -> Vec<String>
 /// the mark of the start that began then, not of an earlier agent of the same name.
 fn marked_since(path: &str, agent: &str, since: DateTime<Utc>) -> bool {
     crate::scan::marked_agent(path).as_deref() == Some(agent)
+        // A tree the agent made itself is not its spawn's (#1830).
+        && !crate::born::by_command(path)
         && crate::scan::worktree_gitdir(path)
             .and_then(|gd| std::fs::metadata(gd.join(crate::scan::SPAWN_MARK)).ok())
             .and_then(|m| m.modified().ok())
@@ -2032,7 +1749,7 @@ async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
     let got = herdr_call(&host.cfg.mux, "agent.get", json!({ "target": r.name }))
         .await
         .ok()?;
-    let agent = crate::host::running_agent(&got)?;
+    let agent = crate::mux::running_agent(&got)?;
     if agent["name"].as_str().is_some_and(|n| n != r.name) {
         return None;
     }
@@ -2669,30 +2386,6 @@ pub fn replacement_open(state: &State, agent: &str) -> bool {
     })
 }
 
-/// The tasks `sp`'s agent works on, the one its brief names first: its spawn's own task while
-/// it still owns it open, then every other open task it owns in id order (#743: the operator
-/// may have given a `--title` agent other work), else its spawn's task. A replacement has no
-/// spawn task of its own (#722): it owns the ones it took over. So an issue agent whose issue
-/// task is done but which owns another open task hands off with REF the issue and TASK that
-/// other task.
-pub fn current_tasks(state: &State, sp: &Spawn) -> Vec<String> {
-    let mut owned: Vec<String> = state
-        .tasks
-        .iter()
-        .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(&sp.request.agent))
-        .map(|(id, _)| id.clone())
-        .collect();
-    match spawn_task(&sp.request) {
-        Some(own) if owned.contains(&own) => {
-            owned.retain(|t| t != &own);
-            owned.insert(0, own);
-        }
-        Some(own) if owned.is_empty() => owned.push(own),
-        _ => {}
-    }
-    owned
-}
-
 /// What closing a pane stops besides its agent (#743): the shells running anywhere under the
 /// agent program (a child of the pane's `shell`; codex's tool shells sit under a node
 /// wrapper), a tool call or a background job, as `name(pid) argv`. A shell counts once, not
@@ -2712,11 +2405,11 @@ pub fn background_shells(procs: &crate::scan::Procs, shell: u32) -> Vec<String> 
             continue;
         }
         let Some(p) = procs.0.get(&pid) else { continue };
-        if crate::watch::is_mcp(p) {
+        if crate::scan::is_mcp(p) {
             continue;
         }
         if p.ppid != shell && SHELLS.contains(&p.name.rsplit('/').next().unwrap_or(&p.name)) {
-            let args = p.args.as_deref().map(crate::watch::short_cmd);
+            let args = p.args.as_deref().map(crate::cmdline::short_cmd);
             let line = format!("{}({pid}) {}", p.name, args.unwrap_or_default());
             out.push((pid, line.trim_end().to_string()));
             continue;
@@ -2740,312 +2433,6 @@ pub fn live_sub_agents<'a>(state: &'a State, agent: &str) -> Vec<&'a str> {
         })
         .map(|(id, _)| id.as_str())
         .collect()
-}
-
-/// The agent's task's title, read from the state or the issue itself.
-pub(crate) async fn task_title(state: &State, sp: &Spawn) -> String {
-    let issue = sp.request.issue;
-    let task = current_tasks(state, sp).into_iter().next();
-    let title = task
-        .as_ref()
-        .and_then(|t| state.tasks.get(t))
-        .map(|t| t.title.clone())
-        .filter(|t| Some(t) != task.as_ref());
-    match (title, issue) {
-        (Some(t), _) => t,
-        (None, Some(i)) => gh_issue(&sp.request.repo, i)
-            .await
-            .map(|x| x.title)
-            .unwrap_or_else(|_| format!("#{i}")),
-        _ => String::new(),
-    }
-}
-
-/// How long after a failed reject answer attempt `attempt` the next one is due: 1 min,
-/// doubling to a 15-minute cap.
-fn reject_retry_after(attempt: u32) -> chrono::Duration {
-    let minutes = match attempt {
-        0 | 1 => 1,
-        2 => 2,
-        3 => 4,
-        4 => 8,
-        _ => 15,
-    };
-    chrono::Duration::minutes(minutes)
-}
-
-/// How many times one failed answer is sent before this process stops retrying it. At the
-/// backoff above, the eighth send is one hour after the first; the spool itself still replays
-/// anything it holds, so more copies of the same answer do not help a fold that never took it.
-const REJECT_RETRY_MAX: u32 = 8;
-
-/// One spawn's failed answer. `Ready` is no attempt yet, `Writing` is the publish in this
-/// scan, `Cooling` waits out the backoff after it, and `Refused` and `Capped` are terminal:
-/// the hub gave a verdict retrying cannot change, or the answer never folded by the cap. The
-/// answer text lives on the attempt so a later scan can re-send the same answer rather than
-/// reinterpret the request.
-#[derive(Debug, Clone, PartialEq)]
-enum RejectPhase {
-    Ready,
-    Writing {
-        attempt: u32,
-        at: DateTime<Utc>,
-        error: String,
-        event: String,
-    },
-    Cooling {
-        attempt: u32,
-        at: DateTime<Utc>,
-        error: String,
-        event: String,
-    },
-    Refused {
-        attempt: u32,
-        event: String,
-        why: String,
-    },
-    Capped {
-        attempt: u32,
-        event: String,
-    },
-}
-
-/// What happens to one reject answer attempt.
-#[derive(Debug, Clone, PartialEq)]
-enum RejectMove {
-    /// A scan begins an answer at `at`, as event `event`.
-    Begin {
-        at: DateTime<Utc>,
-        error: String,
-        event: String,
-    },
-    /// Its `spawn.result` reached the hub or the spool.
-    Written { event: String },
-    /// Its `spawn.result` did not reach the replica, for a reason a retry may repair.
-    Unwritten { event: String },
-    /// The hub refused this answer event outright, now or when its spool replayed.
-    Refused { event: String, why: String },
-}
-
-/// The reject-answer transition table. `None` is a move it does not list; no side effects.
-/// A verdict or completion names its event, so one attempt never ends another.
-fn reject_next(phase: &RejectPhase, mv: &RejectMove) -> Option<RejectPhase> {
-    use RejectMove as M;
-    use RejectPhase as P;
-    match (phase, mv) {
-        (P::Ready, M::Begin { at, error, event }) => Some(P::Writing {
-            attempt: 1,
-            at: *at,
-            error: error.clone(),
-            event: event.clone(),
-        }),
-        (
-            P::Cooling {
-                attempt,
-                at: since,
-                error,
-                ..
-            },
-            M::Begin { at, event, .. },
-        ) if *attempt < REJECT_RETRY_MAX && *at >= *since + reject_retry_after(*attempt) => {
-            Some(P::Writing {
-                attempt: attempt + 1,
-                at: *at,
-                error: error.clone(),
-                event: event.clone(),
-            })
-        }
-        (
-            P::Writing {
-                attempt,
-                at,
-                error,
-                event: writing,
-            },
-            M::Written { event } | M::Unwritten { event },
-        ) if writing == event => {
-            if *attempt >= REJECT_RETRY_MAX {
-                Some(P::Capped {
-                    attempt: *attempt,
-                    event: event.clone(),
-                })
-            } else {
-                Some(P::Cooling {
-                    attempt: *attempt,
-                    at: *at,
-                    error: error.clone(),
-                    event: event.clone(),
-                })
-            }
-        }
-        (
-            P::Writing {
-                attempt,
-                event: writing,
-                ..
-            },
-            M::Refused { event, why },
-        ) if writing == event => Some(P::Refused {
-            attempt: *attempt,
-            event: event.clone(),
-            why: why.clone(),
-        }),
-        (
-            P::Cooling {
-                attempt,
-                event: written,
-                ..
-            },
-            M::Refused { event, why },
-        ) if written == event => Some(P::Refused {
-            attempt: *attempt,
-            event: event.clone(),
-            why: why.clone(),
-        }),
-        _ => None,
-    }
-}
-
-fn reject_apply(phase: &mut RejectPhase, mv: &RejectMove) -> bool {
-    let Some(next) = reject_next(phase, mv) else {
-        return false;
-    };
-    *phase = next;
-    true
-}
-
-/// The reject attempts this host process has begun, keyed by spawn request id.
-#[derive(Default)]
-pub(crate) struct Rejects {
-    inner: BTreeMap<String, RejectPhase>,
-}
-
-impl Rejects {
-    /// Begin a first answer attempt if the phase table lists the move. False means not due,
-    /// already being written, or terminal.
-    fn begin(&mut self, id: &str, error: &str, at: DateTime<Utc>) -> bool {
-        let phase = self
-            .inner
-            .entry(id.to_string())
-            .or_insert(RejectPhase::Ready);
-        reject_apply(
-            phase,
-            &RejectMove::Begin {
-                at,
-                error: error.into(),
-                event: new_id(),
-            },
-        )
-    }
-
-    /// Begin the next attempt of an answer already recorded, keeping its original text. False
-    /// means no such answer, not due, already being written, or terminal.
-    fn begin_retry(&mut self, id: &str, at: DateTime<Utc>) -> bool {
-        let Some(error) = self.error(id) else {
-            return false;
-        };
-        self.inner.get_mut(id).is_some_and(|phase| {
-            reject_apply(
-                phase,
-                &RejectMove::Begin {
-                    at,
-                    error,
-                    event: new_id(),
-                },
-            )
-        })
-    }
-
-    /// The event and answer text of the attempt already in `Writing` (this scan chose it), or
-    /// of an attempt a direct writer may begin now. `None` means not due or terminal. The text
-    /// comes from the attempt, so a retry re-sends the first answer even when its caller names a
-    /// newer failure.
-    fn writing_or_begin(
-        &mut self,
-        id: &str,
-        error: &str,
-        at: DateTime<Utc>,
-    ) -> Option<(String, String)> {
-        if let Some(answer) = self.writing_answer(id) {
-            return Some(answer);
-        }
-        let began = if self.contains(id) {
-            self.begin_retry(id, at)
-        } else {
-            self.begin(id, error, at)
-        };
-        if began { self.writing_answer(id) } else { None }
-    }
-
-    /// The event and answer text of an attempt in flight.
-    fn writing_answer(&self, id: &str) -> Option<(String, String)> {
-        match self.inner.get(id) {
-            Some(RejectPhase::Writing { event, error, .. }) => Some((event.clone(), error.clone())),
-            _ => None,
-        }
-    }
-
-    /// Whether this answer reached its retry cap without folding.
-    fn capped(&self, id: &str) -> bool {
-        matches!(self.inner.get(id), Some(RejectPhase::Capped { .. }))
-    }
-
-    /// Whether a recorded answer is due for its next attempt now. Pure selection uses this;
-    /// only the writer, after it re-takes the spawn record, applies the `Begin` move.
-    fn retry_due(&self, id: &str, now: DateTime<Utc>) -> bool {
-        match self.inner.get(id) {
-            Some(RejectPhase::Cooling { attempt, at, .. }) => {
-                *attempt < REJECT_RETRY_MAX && now >= *at + reject_retry_after(*attempt)
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether this request already has a reject attempt, due or not.
-    fn contains(&self, id: &str) -> bool {
-        self.inner.contains_key(id)
-    }
-
-    /// The answer text of an attempt in flight or cooling.
-    fn error(&self, id: &str) -> Option<String> {
-        match self.inner.get(id) {
-            Some(RejectPhase::Writing { error, .. } | RejectPhase::Cooling { error, .. }) => {
-                Some(error.clone())
-            }
-            _ => None,
-        }
-    }
-
-    /// Record how the attempt begun in this scan ended. False means it was not `Writing`.
-    fn finish(&mut self, id: &str, mv: RejectMove) -> bool {
-        self.inner
-            .get_mut(id)
-            .is_some_and(|phase| reject_apply(phase, &mv))
-    }
-
-    /// Move every spooled answer the hub has since refused to `Refused`. Returns the requests
-    /// newly terminal, for one log line each.
-    fn apply_verdicts(&mut self, verdicts: &[crate::client::Verdict]) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for (id, phase) in &mut self.inner {
-            for v in verdicts {
-                let mv = RejectMove::Refused {
-                    event: v.id.clone(),
-                    why: v.why.clone(),
-                };
-                if reject_apply(phase, &mv) {
-                    out.push((id.clone(), v.why.clone()));
-                }
-            }
-        }
-        out
-    }
-
-    /// A spawn record is the bound of the retry's meaning: once it prunes, this process can
-    /// forget its answer attempts too.
-    fn retain_spawns(&mut self, state: &State) {
-        self.inner.retain(|id, _| state.spawns.contains_key(id));
-    }
 }
 
 /// How long a host stays silent before another host answers its unstarted requests failed
@@ -3156,131 +2543,95 @@ fn select(
     (expired, todo, lost, retry)
 }
 
-/// Executes this host's `spawn.requested` events and hands off its stalling or out-of-quota
-/// agents. Polls the replica; `host.wake` stays for the doorbell loop alone.
-pub async fn spawn_loop(host: Arc<Host>) {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut warned: HashSet<String> = HashSet::new();
-    let mut stuck_seen = crate::stuck::Seen::default();
-    let mut agy_logs = crate::stuck::AgyLogs::default();
-    let mut devin_logs = crate::stuck::DevinLogs::default();
-    let mut retire_served = crate::retire::Served::load(&host.cfg.data_dir);
-    let mut sweep_seen: HashSet<String> = HashSet::new();
-    let mut adopt_seen: HashSet<String> = HashSet::new();
-    let mut rename_failed = std::collections::HashMap::new();
-    let mut successions_failed = std::collections::HashMap::new();
-    let mut merge_seen: HashSet<String> = HashSet::new();
-    let mut merge_terminal_seen: HashSet<String> = HashSet::new();
-    let mut review_warned: HashSet<String> = HashSet::new();
-    let mut review_open_checks = std::collections::BTreeMap::new();
-    let mut chores_seen = crate::chores::Seen::default();
-    let mut leads_seen = crate::standing::Seen::default();
-    let mut queued_seen = crate::queued::Seen::default();
-    // Names this process in every `spawn.started` it writes, so a restart can tell them apart.
-    let run = ulid::Ulid::new().to_string();
-    let booted = Utc::now();
-    let mut finished_lost = false;
-    loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        // A self-update restart is waiting for the work in flight: start none.
-        if host.is_draining() {
-            continue;
+/// What the host remembers between two passes of `serve`.
+pub(crate) struct Seen {
+    ids: HashSet<String>,
+    /// Names this process in every `spawn.started` it writes, so a restart can tell them apart.
+    run: String,
+    booted: DateTime<Utc>,
+    finished_lost: bool,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            ids: HashSet::new(),
+            run: ulid::Ulid::new().to_string(),
+            booted: Utc::now(),
+            finished_lost: false,
         }
-        let view = match host.view() {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("agent-fleet host: replica: {err}");
-                continue;
-            }
-        };
-        let (state, events) = (&view.state, &view.events);
-        if !finished_lost {
-            finished_lost = finish_lost(&host, booted).await;
-        }
-        seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
-        host.reject_rings
-            .lock()
-            .unwrap()
-            .retain(|id| state.spawns.contains_key(id));
-        let (expired, todo, lost, retry) = {
-            let mut rejects = host.rejects.lock().unwrap();
-            rejects.retain_spawns(state);
-            if let Ok(verdicts) = host.client.verdicts() {
-                for (id, why) in rejects.apply_verdicts(&verdicts) {
-                    eprintln!(
-                        "agent-fleet host: spawn {id}: the hub refused its spooled reject answer permanently: {why}"
-                    );
-                }
-            }
-            select(
-                state,
-                &host.cfg.host,
-                &host.cfg.session,
-                &run,
-                &mut seen,
-                &rejects,
-                Utc::now(),
-            )
-        };
-        for id in expired {
-            if let Some(sp) = state.spawns.get(&id) {
-                reject(&host, &id, sp, SPAWN_EXPIRED, state).await;
+    }
+}
+
+/// One pass over the `spawn.requested` events for this host: answers the ones that are over and
+/// starts the ones that are due.
+pub(crate) async fn serve(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut Seen) {
+    if !seen.finished_lost {
+        seen.finished_lost = finish_lost(host, seen.booted).await;
+    }
+    seen.ids
+        .retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
+    host.reject_rings
+        .lock()
+        .unwrap()
+        .retain(|id| state.spawns.contains_key(id));
+    let (expired, todo, lost, retry) = {
+        let mut rejects = host.rejects.lock().unwrap();
+        rejects.retain_spawns(state);
+        if let Ok(verdicts) = host.client.verdicts() {
+            for (id, why) in rejects.apply_verdicts(&verdicts) {
+                eprintln!(
+                    "agent-fleet host: spawn {id}: the hub refused its spooled reject answer permanently: {why}"
+                );
             }
         }
-        for id in adoptable(state, &host.cfg.host, &host.cfg.session, &run) {
-            if let Some(sp) = state.spawns.get(&id) {
-                adopt_started(&host, &id, sp, state, events).await;
-            }
+        select(
+            state,
+            &host.cfg.host,
+            &host.cfg.session,
+            &seen.run,
+            &mut seen.ids,
+            &rejects,
+            Utc::now(),
+        )
+    };
+    for id in expired {
+        if let Some(sp) = state.spawns.get(&id) {
+            reject(host, &id, sp, SPAWN_EXPIRED, state).await;
         }
-        for id in lost {
-            if let Some(sp) = state.spawns.get(&id) {
-                // First hand back what the cut-off attempt took, then answer for it: once the
-                // result stands nothing follows the spawn, and undo's proofs — not the
-                // answer — decide what is safe to remove. What was left is the answer's text.
-                let since = sp.start().map(|x| x.at);
-                let note = undo_cutoff(&host, &id, &sp.request, since, state).await;
-                let error = format!("host restarted{}", note.unwrap_or_default());
-                reject(&host, &id, sp, &error, state).await;
-            }
+    }
+    for id in adoptable(state, &host.cfg.host, &host.cfg.session, &seen.run) {
+        if let Some(sp) = state.spawns.get(&id) {
+            adopt_started(host, &id, sp, state, events).await;
         }
-        for id in retry {
-            let error = host.rejects.lock().unwrap().error(&id);
-            if let (Some(sp), Some(error)) = (state.spawns.get(&id), error) {
-                reject(&host, &id, sp, &error, state).await;
-            }
+    }
+    for id in lost {
+        if let Some(sp) = state.spawns.get(&id) {
+            // First hand back what the cut-off attempt took, then answer for it: once the
+            // result stands nothing follows the spawn, and undo's proofs — not the
+            // answer — decide what is safe to remove. What was left is the answer's text.
+            let since = sp.start().map(|x| x.at);
+            let note = undo_cutoff(host, &id, &sp.request, since, state).await;
+            let error = format!("host restarted{}", note.unwrap_or_default());
+            reject(host, &id, sp, &error, state).await;
         }
-        for (id, error) in silent_host_requests(state, &host.cfg.host, Utc::now()) {
-            let known = host.rejects.lock().unwrap().contains(&id);
-            if let (false, Some(sp)) = (known, state.spawns.get(&id)) {
-                reject(&host, &id, sp, &error, state).await;
-            }
+    }
+    for id in retry {
+        let error = host.rejects.lock().unwrap().error(&id);
+        if let (Some(sp), Some(error)) = (state.spawns.get(&id), error) {
+            reject(host, &id, sp, &error, state).await;
         }
-        for id in todo {
-            if let Some(sp) = state.spawns.get(&id) {
-                start_and_run(&host, &id, sp, state, &run, &mut seen).await;
-            }
+    }
+    for (id, error) in silent_host_requests(state, &host.cfg.host, Utc::now()) {
+        let known = host.rejects.lock().unwrap().contains(&id);
+        if let (false, Some(sp)) = (known, state.spawns.get(&id)) {
+            reject(host, &id, sp, &error, state).await;
         }
-        crate::retire::serve(&host, &mut retire_served).await;
-        host.restarts_serve().await;
-        crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
-        crate::adopt::serve(&host, events, &mut adopt_seen).await;
-        host.successions(state, &mut successions_failed).await;
-        host.renamed(state, &mut rename_failed).await;
-        crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
-        crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
-        crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
-        host.program_screens(state).await;
-        host.background_jobs(state).await;
-        handoffs(&host, state, events, &mut warned).await;
-        stuck(&host, state, events, &mut stuck_seen).await;
-        still_waiting(&host, state).await;
-        idle(&host, state).await;
-        slow(&host, state, events).await;
-        // A missing standing lead goes ahead of reviewers and the queue (#1265).
-        crate::standing::serve(&host, state, &mut leads_seen).await;
-        crate::review::serve(&host, state, &mut review_warned, &mut review_open_checks).await;
-        crate::chores::serve(&host, state, &mut chores_seen).await;
-        crate::queued::serve(&host, state, &mut queued_seen).await;
+    }
+    for id in todo {
+        if let Some(sp) = state.spawns.get(&id) {
+            start_and_run(host, &id, sp, state, &seen.run, &mut seen.ids).await;
+        }
     }
 }
 
@@ -3300,8 +2651,116 @@ fn shellless_brief(brief: &str, vars: &[(String, String)]) -> String {
     )
 }
 
+/// The agent's own `HOME`, the fleet's hook in its tree, and the proof that Grok loads that hook
+/// and no permission rule. Not best effort: a grok agent without them does not start.
+async fn grok_prepare(
+    host: &Host,
+    r: &SpawnRequested,
+    prof: &Profile,
+    program: &Path,
+    tree: &str,
+    pane: &str,
+) -> Result<()> {
+    // A test's spawn reads nothing of the machine's home.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    };
+    let home = home.context("grok: no home directory")?;
+    let scratch = crate::tmpdir::dir(&r.agent).context("grok: no scratch dir")?;
+    let var = |k: &str| {
+        if cfg!(test) {
+            None
+        } else {
+            std::env::var(k).ok()
+        }
+    };
+    let env = grok::env(&var, &home, &scratch, &host.cfg.data_dir);
+    for dir in ["home", "tmp"] {
+        std::fs::create_dir_all(scratch.join(dir)).context("grok: make the agent's folders")?;
+    }
+    let tree = Path::new(tree);
+    // What agents that ended without a retire left there.
+    crate::scan::remove_sandbox_leftovers(Path::new(&env["GROK_HOME"]));
+    // The herdr a test's spawn asks is its own stand-in.
+    let path = if cfg!(test) {
+        crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+    } else {
+        std::env::var_os("PATH")
+    };
+    if matches!(host.cfg.mux, crate::mux::Mux::Herdr(_)) {
+        let herdr = crate::setup::on(&path.unwrap_or_default(), "herdr")
+            .context("herdr is not on the host's PATH")?;
+        grok::integration(&herdr, Path::new(&env["GROK_HOME"])).await?;
+    }
+    let guard = grok::guard_program()?;
+    grok::write_hook(tree, &env, &guard).await?;
+    let mut inspected = prof.env.clone();
+    inspected.extend(env.clone());
+    grok::check(program, tree, &inspected, &prof.unset_env, &guard).await?;
+    pane_run_confirmed(
+        &host.cfg.mux,
+        pane,
+        &r.name,
+        "grok HOME export",
+        &env_export_line(&env, &home),
+        &env_arithmetic_guard(&env, &home),
+    )
+    .await
+    .context("grok HOME export")?;
+    // The pane has a `PATH` of its own: it must start the file that was checked, not the first
+    // `grok` it finds.
+    let bin = scratch.join("bin");
+    let link = bin.join(crate::kill::GROK);
+    std::fs::create_dir_all(&bin).context("grok: make the agent's bin")?;
+    if let Err(e) = std::fs::remove_file(&link)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).context("grok: replace the link");
+    }
+    std::os::unix::fs::symlink(program, &link).context("grok: link the checked program")?;
+    pane_run_confirmed(
+        &host.cfg.mux,
+        pane,
+        &r.name,
+        "grok PATH export",
+        &path_first_line(&bin),
+        &resolves_guard(crate::kill::GROK, &link),
+    )
+    .await
+    .context("grok PATH export")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_tree_the_agent_made_itself_is_not_its_spawns_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now() - chrono::Duration::seconds(5);
+        for (name, command, own) in [
+            ("spawned", None, true),
+            ("extra", Some("git worktree add ../extra"), false),
+        ] {
+            let gd = tmp.path().join(format!("{name}.git"));
+            let wt = tmp.path().join(name);
+            std::fs::create_dir_all(&gd).unwrap();
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+            let path = wt.to_string_lossy().into_owned();
+            assert!(crate::born::record(&crate::born::Birth {
+                path: path.clone(),
+                agent: "agent:h/s/a".into(),
+                session: None,
+                task: None,
+                at: chrono::Utc::now(),
+                command: command.map(str::to_string),
+            }));
+            let marked = super::marked_since(&path, "agent:h/s/a", since);
+            assert_eq!(marked, own, "{name}");
+        }
+    }
+
     #[test]
     fn a_pane_without_a_shell_gets_its_identity_and_project_in_the_brief() {
         let vars = vec![
@@ -3438,6 +2897,9 @@ pub(crate) mod tests {
     }
 
     use super::*;
+    use crate::program::{cursor::CURSOR_LOGIN_CAUSE, grok::GROK_SIGNIN_CAUSE};
+    use crate::retire::run_retire;
+    use std::collections::BTreeMap;
 
     /// A clone of a new bare origin whose default branch commits `REPO_READY` (`origin/HEAD`
     /// set, as a fleet checkout has it). Returns the clone.
@@ -3552,6 +3014,7 @@ pub(crate) mod tests {
     }
     use crate::client::Client;
     pub(crate) use crate::fleet_config::tests::{CFG, cfg};
+    use crate::handoff::{Tree, handoff_request, handoff_tree};
     use crate::host::Config;
     use crate::store::Store;
     use std::sync::Mutex;
@@ -3603,17 +3066,19 @@ pub(crate) mod tests {
                 cores: 8,
                 memory_used: 1_000_000_000,
                 memory_total: 32_000_000_000,
-                swap_used: 0,
-                swap_total: 0,
+                ..Default::default()
             }),
             disk: None,
             repos: vec!["o/r".into()],
+            mux_down: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: Utc::now(),
             started: None,
         }
@@ -3836,7 +3301,7 @@ pub(crate) mod tests {
         assert!(!host.is_busy(), "the refused guard is not counted");
     }
 
-    pub(super) fn host_at(dir: &Path, sock: PathBuf, stuck_act: bool) -> Arc<Host> {
+    pub(crate) fn host_at(dir: &Path, sock: PathBuf, stuck_act: bool) -> Arc<Host> {
         host_of(dir, host_cfg(dir, sock, stuck_act))
     }
 
@@ -3878,6 +3343,7 @@ pub(crate) mod tests {
             checkouts: [("o/r".to_string(), dir.join("co"))].into_iter().collect(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act,
@@ -4356,7 +3822,7 @@ profile = "devin"
             "agent:h/s/dv READY o/r#12 at 01234567; profile devin has review = \"sonnet\"".into();
         let mut sp = answered(r, "agent:h/s/s-rv12-01234567", "/w", secs);
         sp.by = "host:h".into();
-        assert!(crate::review::borrowed(&State::default(), &sp));
+        assert!(crate::state::borrowed(&State::default(), &sp));
         sp
     }
     #[test]
@@ -4574,9 +4040,9 @@ profile = "devin"
         prove_handoff(&mut s, 1, "agent:h/s/x-rv12");
         s.agents
             .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(15));
-        let h = crate::spawn::find_spawn(&s, "agent:h/s/x-rv12").unwrap();
+        let h = crate::state::find_spawn(&s, "agent:h/s/x-rv12").unwrap();
         assert!(
-            crate::review::borrowed(&s, h),
+            crate::state::borrowed(&s, h),
             "follows replaces to the reviewer"
         );
         assert_eq!(s.retire_target("agent:h/s/x-rv12", "h"), None);
@@ -6000,6 +5466,33 @@ profile = "devin"
         assert!(result(&host).unwrap().ok);
     }
 
+    /// #1538: a brief from a file older than the card rule still brings it to a lead.
+    #[tokio::test]
+    async fn a_spawned_lead_gets_the_card_rule_and_an_implementer_does_not() {
+        for (level, ruled) in [
+            (Level::RootCoordinator, true),
+            (Level::DomainLead, true),
+            (Level::ImplementationLead, true),
+            (Level::Implementer, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let wt = checkout(dir.path()).join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let made = vec![created(wt.to_str().unwrap())];
+            let (host, stub) = run(dir.path(), &[("worktree.create", made)]).await;
+            let mut r = req(None);
+            r.level = Some(level);
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            assert!(result(&host).unwrap().ok, "{level:?}");
+            let calls = stub.calls.lock().unwrap().clone();
+            let sent = calls.iter().find(|(m, _)| m == "agent.prompt").unwrap();
+            let text = sent.1["text"].as_str().unwrap();
+            assert!(text.contains("do it"), "{text}");
+            let rule = "A question to the operator is a card in the same turn";
+            assert_eq!(text.contains(rule), ruled, "{level:?}: {text}");
+        }
+    }
+
     #[tokio::test]
     async fn an_unconfirmed_env_scrub_is_cleared_and_retried_before_the_agent_starts() {
         let dir = tempfile::tempdir().unwrap();
@@ -6181,10 +5674,10 @@ profile = "devin"
     }
 
     /// codex's startup screen for a hook it has not reviewed (#368).
-    pub(super) const HOOK_REVIEW: &str = "  ⚠ 1 hook needs review before it can run\n\n  (SessionStart: 3 installed, 1 needs review)   t trust all · enter review\n";
+    pub(crate) const HOOK_REVIEW: &str = "  ⚠ 1 hook needs review before it can run\n\n  (SessionStart: 3 installed, 1 needs review)   t trust all · enter review\n";
 
     /// codex 0.172's first startup dialog for a new or changed hook (#368).
-    pub(super) const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
+    pub(crate) const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
 
     /// #813: a trust entry on herdr's folder for this repo's trees lets a fresh claude spawn
     /// through; the same spawn with none is refused before any herdr call.
@@ -6225,10 +5718,10 @@ profile = "devin"
     }
 
     /// Claude Code 2.1's input box at rest, as a fresh pane shows it.
-    pub(super) const READY_BOX: &str = " ▐▛███▜▌   Claude Code v2.1\n\n────────────────────────\n❯ Try \"how do I log an error?\"\n────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+    pub(crate) const READY_BOX: &str = " ▐▛███▜▌   Claude Code v2.1\n\n────────────────────────\n❯ Try \"how do I log an error?\"\n────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
 
     /// Claude Code 2.1's folder-trust dialog, as a fresh untrusted folder shows it (#487).
-    pub(super) const CLAUDE_TRUST: &str = "────────\n Accessing workspace:\n\n /work/repo\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n";
+    pub(crate) const CLAUDE_TRUST: &str = "────────\n Accessing workspace:\n\n /work/repo\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n";
 
     #[tokio::test]
     async fn a_hook_review_screen_fails_the_spawn_without_a_key() {
@@ -6245,6 +5738,188 @@ profile = "devin"
         assert!(!calls.contains(&"agent.prompt"), "{calls:?}");
         assert!(!calls.contains(&"agent.send_keys"), "{calls:?}");
         assert!(calls.contains(&"pane.close"), "{calls:?}");
+    }
+
+    /// `tmux capture-pane` of a signed-out `cursor-agent` 2026.10.01 in a 40-row pane.
+    pub(crate) const CURSOR_LOGIN: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\
+\x20                                              Cursor Agent\n\
+\x20                                              v2026.10.01-e373342\n\
+\x20                                              Press any key to log in...\n\
+\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+
+    /// A stand-in `grok` that answers `inspect` for the tree it runs in, with `loaded` rules.
+    fn grok_stand_in(loaded: u32) {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let guard = super::grok::guard_program().unwrap();
+        let guard = guard.display();
+        let hook = |matcher: &str| {
+            format!(
+                "{{\"event\":\"pre_tool_use\",\"matcher\":\"{matcher}\",\
+                 \"target\":\"{guard} hook bash --grok\",\
+                 \"source\":{{\"type\":\"project\",\"path\":\"%s/.grok/hooks\"}}}}"
+            )
+        };
+        let body = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'grok 2.0.25'; exit; }}\n\
+             [ \"$1\" = models ] && exit\n\
+             printf '{{\"projectTrusted\":true,\"permissions\":{{\"loaded\":{loaded},\
+             \"sources\":[]}},\"hooks\":[{},{}]}}' \"$PWD\" \"$PWD\"\n",
+            hook("Bash"),
+            hook(".*")
+        );
+        crate::write_script(&bin.join("grok"), &body);
+        crate::write_script(
+            &bin.join("herdr"),
+            "#!/bin/sh\nmkdir -p \"$GROK_HOME/hooks\" && cd \"$GROK_HOME/hooks\" && \
+             touch herdr.json herdr-agent-state.sh\n",
+        );
+    }
+
+    async fn grok_spawn(screen: &str) -> (Vec<(String, Value)>, SpawnResult) {
+        program_spawn("grok", &[("pane.read", vec![pane_read(screen)])]).await
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_grok_is_refused_before_a_tree() {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::write_script(
+            &bin.join("grok"),
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'grok 2.0.25'; exit; }\n\
+             echo 'You are not authenticated.'\n",
+        );
+        let (calls, r) = grok_spawn("").await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok && e.contains("signed out"), "{e}");
+        assert!(e.contains("login"), "{e}");
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grok_with_rules_of_someone_elses_is_not_started() {
+        grok_stand_in(3);
+        let (calls, r) = grok_spawn("").await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok && e.contains("permission rules"), "{e}");
+        assert!(!calls.iter().any(|(m, _)| m == "agent.start"), "{calls:?}");
+    }
+
+    /// The old npm `grok-cli` answers `--version` with a bare number.
+    #[tokio::test]
+    async fn another_program_called_grok_is_refused_by_its_file_before_a_tree() {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::write_script(&bin.join("grok"), "#!/bin/sh\necho 1.0.1\n");
+        let (calls, r) = grok_spawn("").await;
+        let e = r.error.unwrap_or_default();
+        let file = bin.join("grok").display().to_string();
+        assert!(!r.ok && e.contains(&file), "{e}");
+        assert!(
+            e.contains("is not Grok Build") && e.contains("1.0.1"),
+            "{e}"
+        );
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
+
+    /// The pane's line and its proof, run by a shell: another `grok` in front fails the guard.
+    #[test]
+    fn the_pane_is_proven_to_start_the_checked_grok() {
+        let d = tempfile::tempdir().unwrap();
+        let (bin, other) = (d.path().join("a bin"), d.path().join("other"));
+        for dir in [&bin, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            crate::write_script(&dir.join("grok"), "#!/bin/sh\n");
+        }
+        let run = |setup: String| {
+            let guard = resolves_guard("grok", &bin.join("grok"));
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("{setup}; echo $((0{guard}))")])
+                .env("PATH", format!("{}:/usr/bin:/bin", other.display()))
+                .output()
+                .unwrap();
+            out.status.success()
+        };
+        assert!(run(path_first_line(&bin)));
+        assert!(!run(":".to_string()), "the other program is still first");
+    }
+
+    /// The signed-out screen of Grok Build 2.0.25 (`tmux capture-pane`), art left out.
+    #[tokio::test]
+    async fn a_guarded_grok_starts_asking_and_a_signed_out_one_gets_no_key() {
+        grok_stand_in(0);
+        let screen = "  Grok Build\n    v2.0.25\n  Choose a sign-in method\n  ▶ Sign in with Grok Build\n\
+                      \x20 Select ↑/↓ | Continue Enter | Continue signed out Esc | Quit Ctrl+q\n\n";
+        let (calls, r) = grok_spawn(screen).await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok && e.starts_with(GROK_SIGNIN_CAUSE), "{e}");
+        let start = &calls.iter().find(|(m, _)| m == "agent.start").unwrap().1;
+        assert_eq!(
+            start["args"],
+            json!([
+                "--trust",
+                "--sandbox",
+                "agent-fleet",
+                "--allow",
+                "Bash(agent-fleet *)",
+                "--permission-mode",
+                "default"
+            ]),
+            "{start}"
+        );
+        for export in ["GROK_HOME=", "export PATH="] {
+            assert!(
+                calls.iter().any(|(_, p)| p.to_string().contains(export)),
+                "{export}: {calls:?}"
+            );
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, _)| m == "agent.prompt" || m == "agent.send_keys"),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cursor_profile_that_would_start_grok_is_refused_before_a_tree() {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("cursor-agent");
+        crate::write_script(&program, "#!/bin/sh\necho 'grok 2.0.25 (d45bc0d81417)'\n");
+        let (calls, r) = program_spawn("cursor", &[]).await;
+        std::fs::remove_file(&program).unwrap();
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok);
+        assert!(e.contains("is Grok Build"), "{e}");
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_cursor_fails_the_spawn_without_a_key() {
+        let (calls, r) =
+            program_spawn("cursor", &[("pane.read", vec![pane_read(CURSOR_LOGIN)])]).await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok);
+        assert!(e.starts_with(CURSOR_LOGIN_CAUSE), "{e}");
+        let start = &calls.iter().find(|(m, _)| m == "agent.start").unwrap().1;
+        assert_eq!(start["args"], json!(["--trust"]), "{start}");
+        // Any key on that screen starts a login.
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, _)| m == "agent.prompt" || m == "agent.send_keys"),
+            "{calls:?}"
+        );
     }
 
     pub(crate) fn pane_read(text: &str) -> Value {
@@ -6631,7 +6306,7 @@ profile = "devin"
     }
 
     /// A spawn of profile `kind` (prefix `cx-`) against the stub, `script` after the worktree.
-    async fn program_spawn(
+    pub(crate) async fn program_spawn(
         kind: &str,
         script: &[(&str, Vec<Value>)],
     ) -> (Vec<(String, Value)>, SpawnResult) {
@@ -10211,7 +9886,7 @@ profile = "devin"
 
     #[test]
     fn an_issue_has_one_task_id() {
-        assert_eq!(task_id("owner/repo", 7), "task:repo/7");
+        assert_eq!(crate::state::task_id("owner/repo", 7), "task:repo/7");
         assert_eq!(task_project("owner/repo"), "repo");
     }
 
@@ -10297,9 +9972,9 @@ profile = "devin"
 
     #[test]
     fn handoffs_match_this_host_and_session() {
-        assert!("agent:h/s/a".starts_with(&agent_prefix("h", "s")));
-        assert!(!"agent:h/other/a".starts_with(&agent_prefix("h", "s")));
-        assert!(!"agent:g/s/a".starts_with(&agent_prefix("h", "s")));
+        assert!("agent:h/s/a".starts_with(&crate::agent_id::agent_prefix("h", "s")));
+        assert!(!"agent:h/other/a".starts_with(&crate::agent_id::agent_prefix("h", "s")));
+        assert!(!"agent:g/s/a".starts_with(&crate::agent_id::agent_prefix("h", "s")));
     }
 
     #[test]
@@ -10694,6 +10369,54 @@ profile = "devin"
     }
 
     #[tokio::test]
+    async fn a_spawn_reads_a_key_file_in_the_pane_and_refuses_one_that_is_not_there() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for there in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let key = dir.path().join("key");
+            if there {
+                std::fs::write(&key, "invented-key\n").unwrap();
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let fleet = HOST_CFG.replace(
+                "unset_env = [\"SCRUB_ME\"]",
+                &format!(
+                    "unset_env = [\"SCRUB_ME\"]\nenv_file = {{ API_KEY = {:?} }}",
+                    key.to_str().unwrap()
+                ),
+            );
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let (host, stub) = run(
+                dir.path(),
+                &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+            )
+            .await;
+            let mut r = req(None);
+            r.profile = "sonnet".into();
+            r.name = "s-7".into();
+            r.agent = "agent:h/s/s-7".into();
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let calls = format!("{:?}", stub.calls.lock().unwrap());
+            assert!(!calls.contains("invented-key"), "{calls}");
+            let got = result(&host).unwrap();
+            if there {
+                assert!(got.ok, "{:?}", got.error);
+                let read = calls
+                    .find("API_KEY=\\\"$(/bin/cat ")
+                    .expect("the key file line");
+                assert!(read < calls.find("agent.start").unwrap(), "{calls}");
+            } else {
+                let error = got.error.unwrap_or_default();
+                assert!(error.contains("env_file API_KEY"), "{error}");
+                assert!(!stub.calls().contains(&"worktree.create".to_string()));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_spawn_exports_the_profiles_env_before_the_agent_starts() {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
@@ -10730,7 +10453,7 @@ profile = "devin"
         assert!(
             export.contains(&format!(
                 "CLAUDE_CONFIG_DIR={}",
-                crate::rotate::sh_quote(&home.join("claude-work").to_string_lossy())
+                crate::cmdline::sh_quote(&home.join("claude-work").to_string_lossy())
             )),
             "{export}"
         );
@@ -11026,20 +10749,28 @@ profile = "devin"
             args.windows(2).any(|w| w == ["--name", "coordinator"]),
             "{args:?}"
         );
-        let none: &[String] = &[];
-        assert!(coordinator_name_args("claude", Some(Level::Implementer), none).is_empty());
-        assert!(coordinator_name_args("claude", None, none).is_empty());
-        assert!(coordinator_name_args("codex", Some(Level::RootCoordinator), none).is_empty());
+        let more = |kind: &str, level, args: &[String]| {
+            let at = crate::program::start::At {
+                tree: "/w/a",
+                real: "/w/a".into(),
+                home: None,
+                level,
+                args,
+            };
+            Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()
+        };
+        let root = Some(Level::RootCoordinator);
+        assert_eq!(more("claude", root, &[]), ["--name", "coordinator"]);
+        assert!(more("claude", Some(Level::Implementer), &[]).is_empty());
+        assert!(more("claude", None, &[]).is_empty());
+        assert!(!more("codex", root, &[]).contains(&"--name".to_string()));
         // A profile that names the session already, in any of claude's spellings.
         for named in [
             vec!["-n".to_string(), "c".to_string()],
             vec!["--name".to_string(), "c".to_string()],
             vec!["--name=c".to_string()],
         ] {
-            assert!(
-                coordinator_name_args("claude", Some(Level::RootCoordinator), &named).is_empty(),
-                "{named:?}"
-            );
+            assert!(more("claude", root, &named).is_empty(), "{named:?}");
         }
     }
 
@@ -11063,7 +10794,7 @@ profile = "devin"
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = stalled_state(None);
         s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
-        let path = crate::host::agy_log_path(dir.path(), "a");
+        let path = crate::host::log_path(dir.path(), "agy", "a");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let stamp = chrono::Local::now().format("%m%d %H:%M:%S");
         let line = format!(
@@ -11132,7 +10863,7 @@ profile = "devin"
         s2.agents.get_mut("agent:h/s/b").unwrap().kind = Some("agy".into());
         s2.agents.remove("agent:h/s/a");
         let old = chrono::Local::now() - chrono::Duration::hours(2);
-        let path = crate::host::agy_log_path(dir.path(), "b");
+        let path = crate::host::log_path(dir.path(), "agy", "b");
         std::fs::write(
             &path,
             format!(
@@ -11153,7 +10884,7 @@ profile = "devin"
         s3.agents.get_mut("agent:h/s/c").unwrap().kind = Some("agy".into());
         s3.agents.remove("agent:h/s/a");
         let old = chrono::Local::now() - chrono::Duration::hours(3);
-        let path = crate::host::agy_log_path(dir.path(), "c");
+        let path = crate::host::log_path(dir.path(), "agy", "c");
         std::fs::write(
             &path,
             format!(
@@ -11172,7 +10903,7 @@ profile = "devin"
         s4.agents.insert("agent:h/s/d".into(), d);
         s4.agents.get_mut("agent:h/s/d").unwrap().kind = Some("agy".into());
         s4.agents.remove("agent:h/s/a");
-        let path = crate::host::agy_log_path(dir.path(), "d");
+        let path = crate::host::log_path(dir.path(), "agy", "d");
         let start = format!(
             "E{}.123456 99 x] RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h",
             chrono::Local::now().format("%m%d %H:%M:%S")
@@ -11196,7 +10927,7 @@ profile = "devin"
         s5.agents.insert("agent:h/s/e".into(), e);
         s5.agents.get_mut("agent:h/s/e").unwrap().kind = Some("agy".into());
         s5.agents.remove("agent:h/s/a");
-        let path = crate::host::agy_log_path(dir.path(), "e");
+        let path = crate::host::log_path(dir.path(), "agy", "e");
         std::fs::write(&path, format!("{}\n", "x".repeat(400))).unwrap();
         crate::stuck::agy_logs(&host, &s5, &mut logs).await;
         assert_eq!(signals(), 3, "the filler line is only consumed");
@@ -11321,7 +11052,7 @@ profile = "devin"
         (host, got, stub.calls())
     }
 
-    pub(super) fn codex_pane(above: &str) -> String {
+    pub(crate) fn codex_pane(above: &str) -> String {
         format!(
             "› TASK 7: go\n\n\n{above}\n\n\n› Ask Codex to do anything\n\n  gpt medium · ~/w/x-1 · Ready · 5h 0% left\n  ← for agents · ? for shortcuts\n"
         )
@@ -11388,7 +11119,7 @@ profile = "devin"
     }
 
     /// codex 0.172's pre-limit model-switch picker (#385); wording from the binary's strings.
-    pub(super) const SWITCH_PICKER: &str = "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n  3. Keep current model (never show again)   Hide future rate limit reminders about switching models\n\n  Press enter to confirm or esc to go back\n";
+    pub(crate) const SWITCH_PICKER: &str = "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n  3. Keep current model (never show again)   Hide future rate limit reminders about switching models\n\n  Press enter to confirm or esc to go back\n";
 
     #[tokio::test]
     async fn a_switch_picker_spawn_fails_without_a_key() {
@@ -12047,7 +11778,7 @@ profile = "devin"
         // No `retire` in fleet.toml: a close leaves the tree, though `agent-fleet retire` would not.
         let kept = dir.path().join("kept");
         std::fs::create_dir(&kept).unwrap();
-        retire_in(&host, "o/r", kept.to_str().unwrap(), a)
+        retire_in(&host, "o/r", kept.to_str().unwrap(), a, false)
             .await
             .unwrap();
         assert!(kept.exists());
@@ -12058,14 +11789,40 @@ profile = "devin"
         let wt = dir.path().join("wt");
         std::fs::create_dir(&wt).unwrap();
         let wt = wt.to_str().unwrap();
-        retire_in(&host, "o/r", wt, a).await.unwrap();
+        retire_in(&host, "o/r", wt, a, false).await.unwrap();
         assert!(co.join("retired-wt").exists());
         retire_cfg(&co, "#!/bin/sh\necho dirty >&2\nexit 1\n");
-        let e = retire_in(&host, "o/r", wt, a)
+        let e = retire_in(&host, "o/r", wt, a, false)
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("dirty"), "{e}");
+    }
+    /// #1897: nobody asked for a retire, so a `retire.sh` found by its place starts none.
+    #[tokio::test]
+    async fn a_closed_pane_keeps_the_tree_of_a_repository_with_its_own_retire_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let script = co.join(crate::retire::REPO_RETIRE);
+        crate::write_script(&script, "#!/bin/sh\nrm -rf \"$1\"\n");
+        assert_eq!(
+            crate::retire::script_of(None, &co),
+            Some(crate::retire::REPO_RETIRE),
+            "a retire would find it"
+        );
+        let kept = dir.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        retire_in(&host, "o/r", kept.to_str().unwrap(), "agent:h/s/a", false)
+            .await
+            .unwrap();
+        assert!(kept.exists());
+        // A failed spawn asks the script: uncommitted here, so it refuses and the tree stays.
+        let e = retire_in(&host, "o/r", kept.to_str().unwrap(), "agent:h/s/a", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("not committed"), "{e:#}");
+        assert!(kept.exists());
     }
     #[tokio::test]
     async fn a_failed_spawn_runs_retire_on_its_new_worktree_before_removing_it() {
@@ -12700,6 +12457,52 @@ profile = "devin"
             .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
             .collect();
         assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
+    }
+
+    /// #1644: a retry whose target cannot start an agent stays queued, and holds up no
+    /// younger one.
+    #[tokio::test]
+    async fn a_queue_retry_waits_for_a_host_that_cannot_start_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        crate::write_script(&exe, "#!/bin/sh\necho no agent can start >&2\nexit 69\n");
+        let mut s = State::default();
+        for (id, n) in [("Q1", 1), ("Q2", 2)] {
+            s.queued.insert(
+                id.into(),
+                crate::queued::Queued {
+                    request: crate::event::SpawnQueued {
+                        target: format!("o/r#{n}"),
+                        args: vec!["spawn".into(), format!("o/r#{n}")],
+                        host: host.cfg.host.clone(),
+                        dir: dir.path().display().to_string(),
+                        reason: "load".into(),
+                    },
+                    by: "agent:h/s/me".into(),
+                    project: "p".into(),
+                    since: Utc::now(),
+                    phase: crate::queued::Phase::default(),
+                    tell_sent: false,
+                },
+            );
+        }
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        let written: Vec<&str> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(k) => Some(k.type_name()),
+                _ => None,
+            })
+            .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
+            .collect();
+        assert_eq!(written, ["spawn.retry", "spawn.retry"]);
     }
 
     /// #716: the host service has no pane environment; its retry still runs in the host's

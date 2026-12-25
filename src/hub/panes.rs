@@ -14,15 +14,16 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, rejection};
-use axum::extract::{Extension, Query, State as AxState};
+use axum::extract::{ConnectInfo, Extension, Query, State as AxState};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{OnceCell, mpsc, watch};
 
+use super::phones::Peer;
 use super::{Scope, Shared, Tokens, error, operator_only, reject};
 use crate::event::AgentState;
 use crate::event::Level;
@@ -102,16 +103,16 @@ pub struct Seat {
     pub state: AgentState,
     #[serde(skip)]
     pub pane: Option<String>,
+    /// The paired phone that opened it; `None` on the board's own port.
+    #[serde(skip)]
+    pub peer: Option<Peer>,
 }
 
 /// The root coordinator, then the domain leads that are up, by declared role and never by name.
 pub fn seats(state: &State) -> Vec<Seat> {
-    let root = state.coordinator();
-    let leads = state.roles.iter().filter_map(|(id, r)| {
-        (r.level == Level::DomainLead && Some(id.as_str()) != root).then_some(id.as_str())
-    });
-    root.into_iter()
-        .chain(leads)
+    state
+        .board_seats()
+        .into_iter()
         .filter_map(|id| {
             let a = state.agents.get(id)?;
             let r = state.roles.get(id)?;
@@ -123,6 +124,7 @@ pub fn seats(state: &State) -> Vec<Seat> {
                 life: a.life.clone(),
                 state: a.state,
                 pane: a.pane.clone(),
+                peer: None,
             })
         })
         .collect()
@@ -207,7 +209,7 @@ pub(super) struct PaneQuery {
 
 /// Only a page this hub served may open a pane: a browser names the page's origin, and another
 /// site's cannot be made to match the hub's address.
-fn same_origin(headers: &HeaderMap) -> bool {
+pub(super) fn same_origin(headers: &HeaderMap) -> bool {
     let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
     let (Some(origin), Some(host)) = (header(header::ORIGIN), header(header::HOST)) else {
         return false;
@@ -249,12 +251,37 @@ pub(super) async fn open_pane(
     if let Err(r) = operator_only(&scope) {
         return reject(r);
     }
-    let (local, fleet, Some(seat)) = seat_of(&hub, &q.agent) else {
+    open(hub, &q.agent, ws, None).await
+}
+
+/// The same on the phones' port: the Noise handshake said who this is, so no token is asked and
+/// one offered is not read.
+pub(super) async fn open_for_phone(
+    AxState(hub): AxState<Shared>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Query(q): Query<PaneQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    if !same_origin(&headers) {
+        return error(StatusCode::FORBIDDEN, "not this hub's own page");
+    }
+    open(hub, &q.agent, ws, Some(peer)).await
+}
+
+async fn open(
+    hub: Shared,
+    agent: &str,
+    ws: Result<WebSocketUpgrade, rejection::WebSocketUpgradeRejection>,
+    peer: Option<Peer>,
+) -> Response {
+    let (local, fleet, Some(mut seat)) = seat_of(&hub, agent) else {
         return error(
             StatusCode::FORBIDDEN,
             "only the coordinator and the domain leads that are up can be opened",
         );
     };
+    seat.peer = peer;
     let sessions = sessions(&local.herdr).await;
     let orca = OrcaPanes::new();
     let target = match locate(&local, fleet.as_deref(), &seat, &sessions, &orca).await {
@@ -282,17 +309,46 @@ enum Input {
     Paste {
         text: String,
     },
+    /// An uploaded file (#1713), pasted as a terminal pastes a dropped one, with no Enter.
+    File {
+        file: String,
+    },
+    /// The composer's message (#1465): the text and the files as one bracketed paste, then
+    /// Enter, typed only once the paste was written. One message, so a refused paste is never
+    /// followed by an Enter.
+    Send {
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
+        /// The person chose to send text to a pane that waits at a prompt.
+        #[serde(default)]
+        anyway: bool,
+    },
     /// Encoded for the pane's cursor-key mode.
     Key {
         key: Arrow,
     },
-    History,
+    /// The recent output; `lines` asks for less than all of it, for a phone's Read.
+    History {
+        #[serde(default)]
+        lines: Option<u32>,
+    },
     /// Hold the pane at this size, which its own terminal shows too; only on a press.
     Fit {
         cols: u16,
         rows: u16,
     },
     Release,
+    /// Answered at once with `probed`: the page asks whether this socket still reaches the hub.
+    Probe,
+}
+
+/// One message and the page's number for it: `typed` and `refused` name it back.
+#[derive(Deserialize)]
+struct Sent {
+    n: Option<u64>,
+    #[serde(flatten)]
+    input: Input,
 }
 
 impl Input {
@@ -344,7 +400,12 @@ async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), Str
     }
     target
         .occupied(session_and_name(&seat.agent).map(|(_, n)| n))
-        .await
+        .await?;
+    // Last, right before the write: what a removed phone sent may still wait in the hub.
+    if seat.peer.as_ref().is_some_and(|p| !p.still_paired()) {
+        return Err("this device was removed".into());
+    }
+    Ok(())
 }
 
 fn gone(why: &str) -> String {
@@ -353,6 +414,11 @@ fn gone(why: &str) -> String {
 
 fn refused(why: &str) -> String {
     json!({ "type": "refused", "reason": why }).to_string()
+}
+
+/// Everything numbered up to `n` is written to the pane, or was refused by a message before this one.
+fn confirmed(n: u64) -> Message {
+    Message::Text(json!({ "type": "typed", "n": n }).to_string().into())
 }
 
 /// Whether this socket holds the pane's size.
@@ -386,20 +452,44 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         let said = json!({ "type": "reads" }).to_string();
         let _ = out.send(Message::Text(said.into())).await;
     }
+    // Before any frame: from a hub that says so, silence means the socket is dead, and the page
+    // may offer its composer.
+    for said in ["answers", "composes"] {
+        let said = json!({ "type": said }).to_string();
+        let _ = out.send(Message::Text(said.into())).await;
+    }
     let heard = Arc::new(Mutex::new(Instant::now()));
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
-    let (typed, mut inputs) = mpsc::channel(1024);
+    let (typed, mut inputs) = mpsc::channel::<(Input, Option<u64>)>(1024);
+    // Apart from the input task, so a probe's answer never waits for a pane call. Only the newest
+    // waits: the page asks several at once and listens for the last one's number.
+    let (probe, mut probes) = watch::channel(None);
+    let prober = {
+        let out = out.clone();
+        async move {
+            while probes.changed().await.is_ok() {
+                let n = *probes.borrow_and_update();
+                let said = json!({ "type": "probed", "n": n }).to_string();
+                if out.send(Message::Text(said.into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    };
     let reader = {
         let heard = heard.clone();
         async move {
             while let Some(Ok(message)) = stream.next().await {
                 *heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 if let Message::Text(text) = message
-                    && let Ok(input) = serde_json::from_str::<Input>(&text)
-                    && typed.send(input).await.is_err()
+                    && let Ok(Sent { n, input }) = serde_json::from_str(&text)
                 {
-                    return;
+                    if matches!(input, Input::Probe) {
+                        let _ = probe.send(n);
+                    } else if typed.send((input, n)).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -409,20 +499,37 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         let (hub, seat, target, out) = (hub.clone(), seat.clone(), target.clone(), out.clone());
         async move {
             let mut held = None;
+            // The last number written and not yet said. It waits for room, never the typing.
+            let mut unsaid = None;
             loop {
                 let next = match held.take() {
                     Some(input) => Some(input),
-                    None => inputs.recv().await,
+                    None => loop {
+                        tokio::select! {
+                            room = out.reserve(), if unsaid.is_some() => {
+                                let Ok(room) = room else { return };
+                                if let Some(n) = unsaid.take() {
+                                    room.send(confirmed(n));
+                                }
+                            }
+                            input = inputs.recv() => break input,
+                        }
+                    },
                 };
-                let Some(mut input) = next else { return };
+                let Some((mut input, mut n)) = next else {
+                    return;
+                };
                 // A call can take 100 ms while panes render: what was typed meanwhile
                 // goes as one write. Enter and every control key stay their own write, so a
                 // program cannot read a burst ending in one as a paste.
                 while input.is_plain() {
                     let Ok(more) = inputs.try_recv() else { break };
                     match (&mut input, more) {
-                        (Input::Text { text }, Input::Text { text: more }) if printable(&more) => {
-                            text.push_str(&more)
+                        (Input::Text { text }, (Input::Text { text: more }, last))
+                            if printable(&more) =>
+                        {
+                            text.push_str(&more);
+                            n = last;
                         }
                         (_, other) => {
                             held = Some(other);
@@ -444,12 +551,36 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                         }
                         Err(why) => Some(refused(&why)),
                     },
-                    other => take(&hub, &seat, &target, other).await,
+                    other => match take(&hub, &seat, &target, other).await {
+                        None => {
+                            unsaid = n.or(unsaid);
+                            if let Some(written) = unsaid
+                                && let Ok(room) = out.try_reserve()
+                            {
+                                room.send(confirmed(written));
+                                unsaid = None;
+                            }
+                            None
+                        }
+                        Some(answer) => Some(answer),
+                    },
                 };
-                if let Some(answer) = answer
-                    && out.send(Message::Text(answer.into())).await.is_err()
-                {
-                    return;
+                if let Some(mut answer) = answer {
+                    // What was written before it is said first, so it does not cover this one.
+                    if let Some(written) = unsaid.take()
+                        && out.send(confirmed(written)).await.is_err()
+                    {
+                        return;
+                    }
+                    if let Some(n) = n
+                        && let Ok(Value::Object(mut said)) = serde_json::from_str(&answer)
+                    {
+                        said.insert("n".into(), n.into());
+                        answer = Value::Object(said).to_string();
+                    }
+                    if out.send(Message::Text(answer.into())).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -462,6 +593,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         }
         () = reader => {}
         () = input => {}
+        () = prober => {}
     }
     drop(out);
     let abort = writer.abort_handle();
@@ -470,25 +602,113 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     }
 }
 
+/// The path of an uploaded file as typed; `None` for a name the hub does not have. The pane is
+/// on this machine, so the hub's own copy is the one it can open.
+fn uploaded(hub: &Shared, file: &str) -> Option<String> {
+    let dir = hub.lock().unwrap().files.clone()?;
+    // The space keeps the next file, or the next word, apart.
+    crate::files::here(&dir, file).then(|| format!("{} ", crate::files::dropped(&dir.join(file))))
+}
+
+/// The pane waits at a prompt, where a paste and an Enter would pick what is highlighted.
+fn at_prompt() -> String {
+    json!({ "type": "refused", "reason": "the agent waits at a prompt", "blocked": true })
+        .to_string()
+}
+
+/// The composer's message as one paste: the words, then each file's path. A line ends as the
+/// Enter key does, and no other control is let in, so nothing can end the bracket early.
+fn message(hub: &Shared, text: &str, files: &[String]) -> Result<String, String> {
+    let text = text.replace("\r\n", "\n");
+    let text: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\r'),
+            '\t' => Some(c),
+            c => (!c.is_control()).then_some(c),
+        })
+        .collect();
+    let mut out = text.trim().to_string();
+    if !files.is_empty() {
+        if !out.is_empty() {
+            out.push('\r');
+        }
+        for file in files {
+            out.push_str(&uploaded(hub, file).ok_or("the hub no longer has a file of it")?);
+        }
+    }
+    if out.is_empty() {
+        return Err("there is nothing to send".into());
+    }
+    Ok(out)
+}
+
+/// Whether the fold has the agent wait at a prompt.
+fn is_blocked(hub: &Shared, seat: &Seat) -> bool {
+    seat_of(hub, &seat.agent)
+        .2
+        .is_some_and(|s| s.state == AgentState::Blocked)
+}
+
+/// Pastes the message, then types Enter. Both are asked again between the two: an agent that left
+/// after the paste must not leave an Enter to a shell, and a prompt that came up must not take it.
+async fn compose(
+    hub: &Shared,
+    seat: &Seat,
+    target: &View,
+    text: &str,
+    files: &[String],
+    anyway: bool,
+) -> Result<(), String> {
+    still_there(hub, seat, target).await?;
+    target.paste(&message(hub, text, files)?).await?;
+    let entered = match still_there(hub, seat, target).await {
+        Ok(()) if !anyway && is_blocked(hub, seat) => Err("the agent waits at a prompt".into()),
+        Ok(()) => target.text("\r").await,
+        Err(why) => Err(why),
+    };
+    entered.map_err(|why| format!("it was pasted into the pane, but Enter was not typed: {why}"))
+}
+
 /// One message from the browser, typed into the pane; `Some` is what to answer.
 async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<String> {
     let typed = match input {
-        Input::History => {
-            return Some(match target.history().await {
+        Input::History { lines } => {
+            return Some(match target.history(lines).await {
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),
                 Err(why) => refused(&why),
             });
         }
+        Input::Send {
+            text,
+            files,
+            anyway,
+        } => {
+            // The page's state is seconds old: the hub asks its own, now.
+            if !anyway && is_blocked(hub, seat) {
+                return Some(at_prompt());
+            }
+            let sent = compose(hub, seat, target, &text, &files, anyway).await;
+            return sent.err().map(|why| refused(&why));
+        }
         // Sizes are the pane's processes' owner's, not typing.
-        Input::Fit { .. } | Input::Release => return None,
+        Input::Fit { .. } | Input::Release | Input::Probe => return None,
         typed => typed,
     };
     let sent = match still_there(hub, seat, target).await {
         Ok(()) => match typed {
             Input::Text { text } => target.text(&text).await,
             Input::Paste { text } => target.paste(&text).await,
+            Input::File { file } => match uploaded(hub, &file) {
+                Some(path) => target.paste(&path).await,
+                None => Err("the hub no longer has that file".into()),
+            },
             Input::Key { key } => target.key(key.name()).await,
-            Input::History | Input::Fit { .. } | Input::Release => Ok(()),
+            Input::Send { .. }
+            | Input::History { .. }
+            | Input::Fit { .. }
+            | Input::Release
+            | Input::Probe => Ok(()),
         },
         Err(why) => Err(why),
     };

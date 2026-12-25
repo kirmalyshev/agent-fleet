@@ -6,12 +6,13 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 
+use crate::agent_id::short;
+use crate::brief::{brief_body, current_tasks, render, spawn_task, task_title};
 use crate::event::*;
+use crate::fleet_config::no_checkout;
+use crate::fleet_config::{FleetConfig, load_in};
 use crate::host::Host;
-use crate::spawn::{
-    FleetConfig, brief_body, current_tasks, load_in, name_problem, no_checkout, render, short,
-    spawn_task, task_title,
-};
+use crate::state::name_problem;
 use crate::state::{Spawn, State};
 
 /// What a handoff can move, and what it must not mistake for a clean empty list.
@@ -424,9 +425,10 @@ pub fn handoff_request(
         takes_name,
         in_place: old.in_place,
         // The work still needs them; another program cannot take them by name.
-        mcp: match p.kind.as_str() {
-            "claude" => old.mcp.clone(),
-            _ => Vec::new(),
+        mcp: if crate::program::start::claude_setup(&p.kind) {
+            old.mcp.clone()
+        } else {
+            Vec::new()
         },
         why,
     })
@@ -692,7 +694,11 @@ pub async fn host_handoff_request(
         .checkouts_now()?
         .remove(&sp.request.repo)
         .ok_or_else(|| no_checkout(&sp.request.repo))?;
-    let (cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    let (mut cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    // A host told its session by flag has none in its environment for fleet.toml to take.
+    if cfg.session.is_empty() {
+        cfg.session.clone_from(&host.cfg.session);
+    }
     let mut req = handoff_request(
         state,
         &cfg,
@@ -752,7 +758,7 @@ pub async fn hand_off(
         ))
         .await
     {
-        crate::host::PublishOutcome::Written => Ok(()),
+        crate::host::PublishOutcome::Written { .. } => Ok(()),
         // The hub's status and text, or the transport error: the HANDOFF? ring and log name it.
         crate::host::PublishOutcome::Refused(why) | crate::host::PublishOutcome::Unwritten(why) => {
             bail!("the handoff spawn.requested was not written: {why}")

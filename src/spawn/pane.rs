@@ -8,13 +8,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde_json::json;
 
-use super::{
-    Profile, blocking_screen, claude_ready, claude_ready_wait, expand_tilde, input_box_shows,
-    tail_bytes,
-};
+use super::{Profile, blocking_screen, expand_tilde, input_box_shows, input_box_wait};
 use crate::event::*;
-use crate::host::{Host, herdr_call};
-use crate::mux::Mux;
+use crate::host::Host;
+use crate::mux::{Mux, herdr_call};
+use crate::program::start::{BeforeBrief, before_brief};
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
@@ -35,12 +33,45 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
         .map(|(name, value)| {
             format!(
                 "{name}={}",
-                crate::rotate::sh_quote(&expand_tilde(value, home))
+                crate::cmdline::sh_quote(&expand_tilde(value, home))
             )
         })
         .fold("export".to_string(), |line, assignment| {
             format!("{line} {assignment}")
         })
+}
+
+/// Puts `bin` first on the pane's `PATH`.
+pub(super) fn path_first_line(bin: &Path) -> String {
+    let bin = crate::cmdline::sh_quote(&bin.to_string_lossy());
+    format!("export PATH={bin}:\"$PATH\"")
+}
+
+/// Arithmetic guard proving the pane's shell would start `file` for `name`: an alias, a function
+/// or another `PATH` entry in front of it fails the guard.
+pub(super) fn resolves_guard(name: &str, file: &Path) -> String {
+    output_guard(
+        &format!("command -v {name}"),
+        &format!("{}\n", file.display()),
+    )
+}
+
+/// Compares what `command` prints, as hex, with `said`; see [`env_arithmetic_guard`].
+fn output_guard(command: &str, said: &str) -> String {
+    let expr = crate::platform::FACTS.expr;
+    let bytes = format!("x:{said}y");
+    let expected = format!(
+        "h{}",
+        bytes
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let probe = format!(
+        "printf h; {{ printf x:; {command}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
+    );
+    let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
+    format!("{g}{g}")
 }
 
 /// Arithmetic guards proving each exported variable is visible to a child process at its exact
@@ -51,36 +82,54 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
 /// string. `expr` prints `1` only when the output is exact and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
 /// reply can split the print off the export, but cannot make the print skip it.
 pub(super) fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
-    #[cfg(target_os = "macos")]
-    let expr = "/bin/expr";
-    #[cfg(not(target_os = "macos"))]
-    let expr = "/usr/bin/expr";
     env.iter()
-        .flat_map(|(name, value)| {
-            let bytes = format!("x:{}\ny", expand_tilde(value, home));
-            let expected = format!("h{}", bytes.bytes().map(|b| format!("{b:02x}")).collect::<String>());
-            let probe = format!(
-                "printf h; {{ printf x:; /usr/bin/printenv {name}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
-            );
-            let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
-            [g.clone(), g]
+        .map(|(name, value)| {
+            let said = format!("{}\n", expand_tilde(value, home));
+            output_guard(&format!("/usr/bin/printenv {name}"), &said)
         })
         .collect()
 }
 
-/// The effective value `var` has in the pane: the profile's own `env` first, else the inherited
-/// environment unless the profile unsets it. Empty values name no directory or account override.
-pub(crate) fn profile_env_value(
-    profile_env: &BTreeMap<String, String>,
-    unset_env: &[String],
-    home: &Path,
-    var: &str,
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Option<std::ffi::OsString> {
-    if let Some(value) = profile_env.get(var) {
-        return (!value.is_empty()).then(|| expand_tilde(value, home).into());
+/// Refuses a profile's `env_file` the pane must not be given: a file that is missing, not a
+/// regular file, open to other users, or holding no one-line value. An error names the variable
+/// and the path as configured, never anything read from the file.
+pub(super) fn check_env_files(env_file: &BTreeMap<String, String>, home: &Path) -> Result<()> {
+    for (name, path) in env_file {
+        crate::fleet_config::read_env_file(name, path, home)?;
     }
-    env(var).filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
+    Ok(())
+}
+
+/// The line that exports each `env_file` variable. The pane's shell reads the file itself, so the
+/// typed line, and so the screen and the shell's history, hold the path alone; `export` is a
+/// builtin, so no process is started with the value in its arguments. Tracing is switched off
+/// first: it would print the value.
+pub(super) fn env_file_line(env_file: &BTreeMap<String, String>, home: &Path) -> String {
+    let exports: Vec<String> = env_file
+        .iter()
+        .map(|(name, path)| {
+            let path = crate::cmdline::sh_quote(&expand_tilde(path, home));
+            format!("{name}=\"$(/bin/cat {path})\" && export {name}")
+        })
+        .collect();
+    format!("set +x +v; {}", exports.join(" && "))
+}
+
+/// Arithmetic guards proving a child process sees each `env_file` variable with its file's value.
+/// Unlike [`env_arithmetic_guard`] no form of the value is typed: the shell compares the two
+/// itself, with the builtin `test`.
+pub(super) fn env_file_guard(env_file: &BTreeMap<String, String>, home: &Path) -> String {
+    env_file
+        .iter()
+        .flat_map(|(name, path)| {
+            let path = crate::cmdline::sh_quote(&expand_tilde(path, home));
+            let child = format!("\"$(/usr/bin/printenv {name})\"");
+            let g = format!(
+                " + 0/$(test -n {child} && test {child} = \"$(/bin/cat {path})\" && echo 1 || echo 0)"
+            );
+            [g.clone(), g]
+        })
+        .collect()
 }
 
 /// `agent.start` retries on `agent_pane_busy`: a fresh pane's shell needs a moment first.
@@ -402,9 +451,10 @@ pub(super) async fn brief_send(
             }),
         )
     };
-    // claude gets no key until its own input box shows (#487): not a known dialog's absence,
+    // Such a program (claude) gets no key until its own input box shows (#487): not a known dialog's absence,
     // which a new wording defeats, but the ready prompt's presence. Checked before every key.
-    let claude = kind == "claude";
+    let gate = before_brief(kind);
+    let needs_box = gate == BeforeBrief::InputBox;
     // No screen, no dialog, no key: the agent rests at idle or done, and the brief goes once.
     if !sock.has_shell() {
         wait(&["idle", "done"], 120_000)
@@ -424,7 +474,7 @@ pub(super) async fn brief_send(
                     .context("the agent never went idle or done")?;
                 // A blocking startup screen takes keys as answers: the brief must never land
                 // on it, so a screen that cannot be read is no go either.
-                if kind == "codex" {
+                if gate == BeforeBrief::NoBlockingScreen {
                     let screen = screen_text(sock, pane)
                         .await
                         .context("cannot read the screen before the brief")?;
@@ -436,8 +486,8 @@ pub(super) async fn brief_send(
                 state = Brief::Prompted { n: 1 };
             }
             Brief::Prompted { n } => {
-                if claude {
-                    claude_ready_wait(sock, pane).await?;
+                if needs_box {
+                    input_box_wait(sock, pane, kind).await?;
                 }
                 if prompt(30_000).await.is_ok() {
                     state = Brief::Taken { n };
@@ -450,8 +500,8 @@ pub(super) async fn brief_send(
             Brief::Nudged { n } => {
                 // The Enter is a key like the brief: a dialog that came up after the stalled
                 // send would take it as an answer, so the screen is read before it too (#489).
-                if claude {
-                    claude_ready_wait(sock, pane).await?;
+                if needs_box {
+                    input_box_wait(sock, pane, kind).await?;
                 } else {
                     let screen = screen_text(sock, pane)
                         .await
@@ -477,11 +527,7 @@ pub(super) async fn brief_send(
                 let screen = screen_text(sock, pane)
                     .await
                     .context("cannot read the screen before the re-send")?;
-                let takes_more = if claude {
-                    claude_ready(&screen)
-                } else {
-                    input_box_shows(kind, &screen)
-                };
+                let takes_more = input_box_shows(kind, &screen);
                 if let Some(cause) = blocking_screen(Some(kind), &screen) {
                     state = Brief::Blocked { cause };
                 } else if !takes_more {
@@ -518,7 +564,7 @@ pub(super) async fn screen_tail(sock: &Mux, pane: &str) -> String {
             if screen.len() <= BYTES {
                 return screen;
             }
-            format!("…{}", tail_bytes(&screen, BYTES))
+            format!("…{}", crate::cmdline::tail_bytes(&screen, BYTES))
         }
         Err(e) => format!("(unreadable: {e:#})"),
     }
@@ -564,7 +610,8 @@ mod tests {
         );
         // A tmux pane has no HERDR_* env either.
         let tmux =
-            crate::mux::for_host(crate::setup::MuxKind::Tmux, None, "inst", "s", None).unwrap();
+            crate::mux::for_host(crate::fleet_config::MuxKind::Tmux, None, "inst", "s", None)
+                .unwrap();
         assert_eq!(
             pane_identity(&tmux, "agent:h/s/w-1"),
             pane_identity(&orca, "agent:h/s/w-1")
@@ -648,8 +695,8 @@ mod tests {
             ("PAD", " lead trail ", "lead trail"),
             ("DBL", "a  b", "a b"),
         ] {
-            let was = format!("{name}={}", crate::rotate::sh_quote(value));
-            let now = format!("{name}={}", crate::rotate::sh_quote(altered));
+            let was = format!("{name}={}", crate::cmdline::sh_quote(value));
+            let now = format!("{name}={}", crate::cmdline::sh_quote(altered));
             let wrong = line.replacen(&was, &now, 1);
             assert_ne!(wrong, line, "{name} was not altered");
             assert_ne!(run(&wrong), marker, "{name}: a whitespace change must fail");
@@ -675,7 +722,7 @@ mod tests {
         assert!(line.contains("PLAIN=one"), "{line}");
         assert!(line.contains("SPACED='two words'\\'' worth'"), "{line}");
         assert_eq!(
-            crate::rotate::sh_quote("=printf"),
+            crate::cmdline::sh_quote("=printf"),
             "'=printf'",
             "zsh expands an unquoted leading equals as a command path"
         );
@@ -713,7 +760,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(String::from_utf8(run(&line).stdout).unwrap().trim(), marker);
-        let quoted = crate::rotate::sh_quote("two words' worth");
+        let quoted = crate::cmdline::sh_quote("two words' worth");
         let wrong = line.replacen(&format!("SPACED={quoted}"), "SPACED=wrong", 1);
         assert_ne!(wrong, line, "the export assignment alone was corrupted");
         assert_ne!(
@@ -752,6 +799,96 @@ mod tests {
             marker,
             "a corrupted comparison cannot confirm the export"
         );
+    }
+
+    /// A file holding `text` at `mode`, and the `env_file` that names it.
+    fn key_file(dir: &Path, text: &str, mode: u32) -> BTreeMap<String, String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("it's a key");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        BTreeMap::from([("KEY".to_string(), path.to_str().unwrap().to_string())])
+    }
+
+    #[test]
+    fn a_key_file_line_exports_the_value_and_never_types_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "invented-key $(x) 'q'";
+        let vars = key_file(dir.path(), &format!("{key}\n"), 0o600);
+        let home = Path::new("/home/x");
+        let line = env_file_line(&vars, home);
+        let guard = env_file_guard(&vars, home);
+        let (marker, typed) = confirmed_line("s-7", "key file export", 0, &line, &guard);
+        let hex: String = key.bytes().map(|b| format!("{b:02x}")).collect();
+        assert!(
+            !typed.contains("invented") && !typed.contains(&hex),
+            "{typed}"
+        );
+
+        let (_, print) = arithmetic_confirmation("s-7", "key file export", 0, &guard);
+        for shell in ["sh", "bash", "zsh"] {
+            let run = |script: String| {
+                std::process::Command::new(shell)
+                    .arg("-c")
+                    .arg(script)
+                    .env_remove("KEY")
+                    .output()
+            };
+            // Not every machine has every shell.
+            let Ok(out) = run(format!("set -x; {typed}; /usr/bin/printenv KEY")) else {
+                continue;
+            };
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("{marker}\n{key}\n"),
+                "{shell}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("invented"),
+                "{shell}: tracing printed the value"
+            );
+            for (broken, why) in [
+                (line.replacen("export KEY", "true", 1), "not exported"),
+                (format!("{line}; export KEY=other"), "another value"),
+                (String::new(), "never read"),
+            ] {
+                let out = run(format!("{broken}; {print}")).unwrap();
+                assert!(
+                    !String::from_utf8(out.stdout).unwrap().contains(&marker),
+                    "{shell}: {why}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_file_that_is_missing_empty_open_or_no_one_line_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |vars: &BTreeMap<String, String>| {
+            check_env_files(vars, dir.path()).map_err(|e| format!("{e:#}"))
+        };
+        for text in ["invented", "invented\n"] {
+            check(&key_file(dir.path(), text, 0o600)).unwrap();
+        }
+        check(&key_file(dir.path(), "invented", 0o400)).unwrap();
+        for (text, mode, why) in [
+            ("", 0o600, "is empty"),
+            ("\n\n", 0o600, "is empty"),
+            ("invented", 0o640, "open to other users (mode 640)"),
+            ("invented", 0o604, "open to other users"),
+            ("invented\r\n", 0o600, "control character"),
+            ("invented\nsecond", 0o600, "more than one line"),
+        ] {
+            let e = check(&key_file(dir.path(), text, mode)).unwrap_err();
+            assert!(e.contains(why) && e.contains("env_file KEY: "), "{e}");
+            assert!(!e.contains("invented") && !e.contains("second"), "{e}");
+        }
+        for (path, why) in [("~/absent", "No such file"), ("~", "is not a file")] {
+            let vars = BTreeMap::from([("KEY".to_string(), path.to_string())]);
+            let e = check(&vars).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     /// #799: a typed agent command with a stray `~` is a mangled start; a clean screen is not.

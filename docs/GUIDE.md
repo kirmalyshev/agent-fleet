@@ -1,7 +1,8 @@
 # agent-fleet guide
 
-New here? Read [your first day](FIRST-DAY.md): when you need the fleet, what to say to it and
-where you decide.
+New here? [Start with the fleet](START.md): one text to paste into your agent program, and it sets
+everything up. [Your first day](FIRST-DAY.md): when you need the fleet, what to say to it and where
+you decide.
 
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
 Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
@@ -75,7 +76,8 @@ protocol can still change without notice.
 
 ## Prerequisites
 
-- **Rust** (stable, with `cargo`) to build. A host that runs `self-update` needs `cargo` too.
+- **Rust** (stable, with `cargo`) to build from source. A host that runs `self-update` needs
+  `cargo` too. A Homebrew install needs neither.
 - **[herdr](https://herdr.dev)**: the agents run in its panes, and the host reads presence from it.
   Or **[Orca](https://orca.dev)** or **tmux** instead, per machine: see [Run on Orca](#run-on-orca)
   and [Run on tmux](#run-on-tmux).
@@ -84,18 +86,19 @@ protocol can still change without notice.
   `doctor` uses it to find open PRs no agent owns.
 - **lsof**: the host's watch tick uses it to tell hung processes from busy ones.
 
+`agent-fleet init` and `agent-fleet doctor` name what of these is missing (git, `gh` and its
+sign-in, the multiplexer `fleet.toml` names, `lsof`) and what fixes it; `doctor` does so with no
+hub up too. Neither installs or signs in anything.
+
 ## Install
 
-Build from a clone and install the binary. `self-update` later pulls `main` in this same clone
-and rebuilds, so keep the clone on `main`.
-
-```sh
-git clone https://github.com/kirmalyshev/agent-fleet
-cd agent-fleet
-cargo install --locked --path .        # puts agent-fleet in ~/.cargo/bin
-agent-fleet --version                  # the crate version and the commit it was built from
-agent-fleet init
-```
+The commands are in [Start with the fleet, step 2](START.md#step-2-install): Homebrew, which
+installs a release and updates by hand with `brew upgrade agent-fleet`, or a build from source.
+There `self-update` later pulls `main` in the same clone and rebuilds, so keep the clone on
+`main`. In the service files below, a Homebrew install's program is
+`$(brew --prefix)/opt/agent-fleet/bin/agent-fleet` (write the path out), and `PATH` needs
+`$(brew --prefix)/bin`. `brew uninstall` removes the program only: stop the hub, the host and their
+services first.
 
 `agent-fleet init` writes this machine's `fleet.toml`, `brief.md` and `coordinator.md` into the user config dir
 (`~/.config/agent-fleet` on Linux, `instances/<name>` under it for an instance other than
@@ -109,11 +112,12 @@ separate `omp` profile. It is the default only when no other supported program i
 Otherwise use `agent-fleet spawn owner/repo#123 --profile omp`; installing OMP does not change
 the other profiles' routing or fallbacks. The target host's herdr must support `agent.start`
 with kind `omp` for that spawn to work; tmux starts only claude, codex, devin and agy, so on a tmux host omp
-is not a working default, and whether Orca detects it is untested. It never overwrites a file. It also
+is not a working default, and whether Orca detects it is untested. Cursor's CLI, found as
+`cursor-agent`, gets a `cursor` profile in the same way ([Cursor agents](#cursor-agents)). It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
-into each other's panes. Edit the two files, then start the hub and the host as in the quick
-start below.
+into each other's panes. Edit the two files, then start the hub and the host
+([step 3](START.md#step-3-start-the-hub-and-the-host)).
 
 Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
 `coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
@@ -139,20 +143,14 @@ rotate it. Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a 
 
 ## Quick start
 
-On one machine, with herdr running:
+[Start with the fleet](START.md#steps-for-the-agent) has every step from nothing to an open board
+with a coordinator. Inside a herdr pane, herdr's variables name the socket and the session (in
+herdr's default session it sets no `HERDR_SESSION`, which reads as `default`), so there
+`agent-fleet host` needs no flags. Elsewhere, take the name and the socket from
+`herdr session list`:
 
 ```sh
-agent-fleet hub &                      # first start writes a token file and the hub's URL
-herdr session list                     # the name and socket of your herdr session
-agent-fleet host --herdr-socket <socket> --session <name> &
-```
-
-Inside a herdr pane, `HERDR_SOCKET_PATH` and `HERDR_SESSION` are set, so there `agent-fleet host`
-needs no flags. Open the web board, where you answer agents' questions and talk to the
-coordinator (the TUI, `agent-fleet tui`, is the terminal view of the same fleet):
-
-```sh
-agent-fleet ui                         # signs you in; `agent-fleet ui --url` prints the address
+agent-fleet host --herdr-socket <socket> --session <name>
 ```
 
 Now start an agent in a herdr pane (for example `claude`). The host reports it:
@@ -186,6 +184,62 @@ agent-fleet hub --listen 127.0.0.1:7799 &       # later commands find this hub t
 An agent's CLI reads its pane shell's environment, not yours: export the same two variables in
 that shell before you start the agent, or its commands go to your other fleet.
 
+### The hub on your own server
+
+The hub and its agents run on a server you reach over ssh, and you look at the board on your own
+computer. Nothing is installed there, and no port is opened on the server.
+
+- With Cursor or VS Code: open the server over its Remote SSH and run `agent-fleet ui` in the
+  editor's terminal. The board opens in your computer's browser.
+- With plain ssh: run `agent-fleet ui` on the server. Run the `ssh -N` line it prints on your own
+  computer, leave it open, and open the address it prints in that computer's browser.
+
+Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `agent-fleet ui` still
+runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
+computer and forwards the port. That helper takes the signed-in address on its command line, which
+other users of the server can see while it runs. Without `$BROWSER`, or when it fails, `ui` opens no
+browser and prints a line such as this and the board's address. It does the same on a Linux server
+with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
+herdr run as a service, and leaves the address to you:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710 you@203.0.113.7
+```
+
+- The signed-in address is printed only to a person's terminal. Run by an agent, or with a pipe,
+  `ui` prints the address without the token. It stays in your terminal's scrollback.
+- The address behind NAT is not known, so you fill it in. Through a jump host, or with a name in
+  `~/.ssh/config`, use what you type to ssh.
+- If the port is taken on your computer, the line fails. Change the first port number and the one
+  in the address.
+- herdr keeps the `SSH_CONNECTION` it was started with. At the server's own screen,
+  `env -u SSH_CONNECTION -u TMUX agent-fleet ui` opens the browser there.
+
+### A phone
+
+**A paired phone is as good as a shell on the hub's machine**: it types into your agents' panes.
+The phone app is not released yet (#1853); this is the hub's side of it.
+
+1. In the `fleet.toml` of the hub's machine, name the one address the phone will reach: that of
+   your own network or VPN.
+
+   ```toml
+   [phones]
+   listen = "192.168.1.20:7443"
+   ```
+
+   Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the
+   whole file, so take the section out before you roll a machine back.
+2. Restart the hub.
+3. In a terminal of your own on any machine that reaches the hub: `agent-fleet pair`. Scan the
+   code with the app, or open the link on the phone. It pairs one phone, within 10 minutes.
+4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
+   `agent-fleet devices remove <name>`, which closes its connections at once.
+
+The connection is encrypted end to end and the port answers nobody who does not have the hub's
+key. The board's own port stays as it was. A phone has the board and its panes, not the event log,
+the state or the numbers. [PROTOCOL.md](PROTOCOL.md#phones) has the wire and every refusal.
+
 ## Sessions you started yourself
 
 An agent you already run in your own terminal, your own tmux server included, is not a fleet
@@ -194,7 +248,7 @@ tab of `agent-fleet ui` list it under `Running outside the fleet`: program, fold
 how long. The fleet sees these, but cannot message, steer or retire them; new work started with
 `agent-fleet spawn` is managed.
 
-Detected: a `claude`, `devin`, `codex`, `agy` or `omp` process that no pane of the fleet's
+Detected: a `claude`, `devin`, `codex`, `agy`, `omp` or `cursor-agent` process that no pane of the fleet's
 multiplexer holds (the folder is known on Linux only; macOS shows `?`). The host scans 10 s after
 it starts and then every 5 minutes, so a session can take a few minutes to appear, and as long to
 go once it exits.
@@ -273,8 +327,9 @@ the agent; an instance that cannot be read keeps it, and is named.
 
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
-default branch, or is in `origin/<branch>`. A branch with an open PR, or with commits nowhere else,
-is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
+default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
+of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
+PR, or with commits nowhere else, is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
 Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
 an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
@@ -285,14 +340,16 @@ worktree is kept. It never unlocks a worktree: a lock whose pid is gone is calle
 `git worktree unlock` command. `ls` also shows each worktree's dev slot, ports and running
 services, and `clean` runs `dev down --release` for a worktree before it retires it. A worktree is
 retired as the TUI's `x` does it:
-`.agent-fleet/hook retire <path>`, else `git worktree remove`. `gh` (`AGENT_FLEET_GH`) reads the
+`.agent-fleet/hook retire <path>`, else `git worktree remove`, forced only for a tree with
+submodules that are clean and pushed. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, one `gh pr list` per repository.
 
 While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
 put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
 tool. The fleet touches only a lock with that reason. Its own removals (retire, the sweeps,
 `clean`) lift it once their proofs pass; on a tree the fleet did not make, or one gone from disk,
-the scan lifts it once the agent is proven gone. When the tree of an up agent vanishes anyway
+the scan lifts it once the agent is proven gone. A tree the agent added with its own command is
+not locked: the agent removes it itself. When the tree of an up agent vanishes anyway
 (`rm -rf`), its lead is told at once.
 
 A linked worktree nobody owns goes once it has been idle for 3 days, whoever made it and whatever
@@ -316,9 +373,51 @@ keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and t
 with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
-A connected repository can also hand the host its own cleanup: `[sweep] clean = ["./dev",
-"clean", "--yes"]` in the `.agent-fleet/fleet.toml` committed on its default branch (never the
-machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is skipped). On a
+A connected repository can hand the fleet its own scripts by their place, with no
+`fleet.toml`:
+
+| File | Used when | Runs |
+|---|---|---|
+| `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
+| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane |
+| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
+
+A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it yet.
+
+`agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
+usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
+`agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
+there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
+the agent opens a draft pull request it never merges. A second call names the agent that is at it.
+
+With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
+samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
+and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
+
+| Script | Without it |
+|---|---|
+| `ready.sh` | a new worktree gets nothing prepared (dependencies, env files) |
+| `retire.sh` | only the folder goes; databases, containers and ports stay |
+| `clean.sh` | the repository's own leftovers are never cleaned |
+| `left.sh` | the fleet cannot say what stayed behind |
+
+Only the executable copy committed on the default branch (`origin/HEAD`), unmodified and inside
+the checkout, runs, read from the main checkout: keep it on its default branch. A `retire.sh`
+that does not qualify, or cannot start, refuses the retire: a retire never removes the tree
+without it. The scripts get the host process's `PATH`.
+
+Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
+decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
+work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
+found by its place it also refuses a locked worktree and commits on no branch. The script has to
+see to the rest itself: stop the processes it started, drop its databases and containers, and
+remove the worktree.
+
+`clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
+`.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
+(never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
+skipped). A committed `fleet.toml` replaces the machine's whole file for spawns there, so prefer
+the script's place. On a
 disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
@@ -327,7 +426,11 @@ command is one deduplicated BLOCKED tell, not retried inside the sweep.
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
 long and not come back, with no commit on no remote — or its tip the head of a merged or
-closed PR — and nothing rooted in it but the idle shell of a pane no agent runs in. A tree a
+closed PR, or behind a merged one of its branch — and nothing rooted in it but the idle shell of a
+pane no agent runs in: a pane known by its agent's name, or in the tree's own window labelled for
+that agent or for the tree's directory, with nothing typed into its terminal since the agent
+ended (for an agent that never came up, since its spawn; once the log has forgotten the agent, a
+day after it went down: nothing typed in the last day). A tree a
 spawn's unanswered `worktree.create` left behind counts as that agent's for a day.
 The pane is closed, uncommitted changes are stashed as a patch under the data dir
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
@@ -345,6 +448,9 @@ BLOCKED tell per episode, and so is a uv cache that another process holds: it is
 the tell names the holders (pid, agent when known, since when) and the next sweep tries again.
 An unreadable path inside a tree instead raises one ask naming
 the path, its owner uid when proven and the repo retire hook that can make it removable.
+"Freed" leaves out a file that a hard link outside the removed directory still holds (a package
+cache's), and the word `unshared` after a size says it was counted that way. A tree that is still
+there after its removal is named, with nothing counted for it.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or
@@ -361,6 +467,47 @@ non-alphanumeric character a dash — and the same-named dir under the scratch r
 no live path still encodes to it, so a checkout's own folder is never taken. In the machine's
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
+
+### What the cleanups freed
+
+The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
+the total, the days and the averages in a terminal.
+
+Both count only what was measured exactly. A record from before files held by a hard link
+elsewhere were left out counts those files too, so less was really freed than it says: such
+records are in no total, split, day or average, and one line names their sum, "and up to … before
+…, counted with shared files".
+
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March and up to 37.5 GB before 2 March counted with shared files, a split by repository with recipes-app the largest at 160.7 GB beside a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+
+The card splits the same total three ways:
+
+- **Repository:** whose data it was.
+- **Kind of data:** worktree files, build output, packages, caches, temporary folders or
+  transcripts. A removed worktree with no record of its kinds is listed whole, as "Removed
+  worktrees".
+- **Machine:** the host that cleared it.
+
+Past seven names, the smallest are one row, "Other". The columns are UTC days, the last 60 of
+them. Pointing at, focusing or tapping a row or a day shows its details.
+
+A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
+notice of one disk sweep on one machine. "Per cleanup" is the total by their number; "per day" is
+the total by the days from the first cleanup to today, empty days too. A file that a hard link
+outside the removed directory still holds is not counted. A sweep that freed under 0.1 GB and had
+nothing to tell sends no notice, so it is not counted either.
+
+**Not recorded** is what the log does not say, and nothing is guessed. After a retire's answer or
+a sweep's notice the host writes `disk.freed` records: the bytes by kind, and the repository of a
+removed linked worktree. So "Not recorded" holds:
+
+- by repository, what no record and no retire's path gives one: for a sweep, all but the linked
+  worktrees it removed;
+- by kind, what a sweep removed with no record of its kind, such as what a repository's own
+  `clean` command or `docker prune` freed, and the sweeps from before these records;
+- by machine, nothing: every cleanup has its host.
+
+The line under the card says how much has no record of kinds.
 
 ## Per-worktree dev environments
 
@@ -382,9 +529,23 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 
 ## Run the hub and host as services
 
+**A Homebrew install** (#1834) has no clone and builds nothing: `brew upgrade agent-fleet` is its
+update. It changes no file of Homebrew's, `self-update` answers with that command, and `doctor`
+names a Homebrew host whose build differs from the others'. After the upgrade a running hub and
+host go on to the new version by themselves, in the same process; a sealed host exits for its
+supervisor instead. Only a higher version (or the same commit) is followed: after a downgrade,
+restart them by hand. In a service file name `$(brew --prefix)/opt/agent-fleet/bin/agent-fleet`,
+never a `Cellar` path. Run one release on every machine: a host older than the hub skips the
+events it cannot read, and a hub older than a host refuses them; the host's log says which.
+
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
+A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
+has tested: it follows a merge later than a Linux host (CI publishes about one build in five
+merges on a busy day, typically more than an hour after the merge, so wait for that too between the
+two steps of a wire change), and `doctor` names it after 2 hours with no
+build to take. In a fork whose CI publishes no builds, a Mac does not update.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
@@ -448,6 +609,9 @@ After=agent-fleet-hub.service
 ExecStart=%h/.cargo/bin/agent-fleet host --herdr-socket %h/.config/herdr/herdr.sock --session default
 Restart=on-failure
 RestartSec=2
+# With tmux the host starts the tmux server: without this, a stop or restart of the unit ends
+# that server and every agent in it.
+KillMode=process
 
 [Install]
 WantedBy=default.target
@@ -527,6 +691,67 @@ The hub warns at start when it cannot run `gh`.
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
 
+## Cursor agents
+
+The fleet starts Cursor's CLI, the executable `cursor-agent`, not the Cursor desktop app. On each
+machine that is to run one:
+
+1. Install Cursor's CLI, so that `cursor-agent` is on `PATH`.
+2. Sign in there once, yourself: `cursor-agent login`. The fleet never signs in and reads no key.
+3. `herdr integration install cursor`.
+4. Add the `cursor` profile to `fleet.toml` if `init` did not (see `docs/fleet.example.toml`).
+
+Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. Where
+`cursor-agent --version` answers `grok …`, a `cursor` spawn and `coordinator cursor` refuse, and
+`init` writes no `cursor` profile: use [Grok Build](#grok-build-agents).
+
+Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for
+another machine. A spawn on a machine that is signed out fails and says so, without typing
+anything into the pane: any key there starts a login.
+
+Not there yet: a tmux host cannot start one, no usage limit is reported for it, so nothing hands
+it off when its account runs out, and a tell reaches it at the turn boundary. The fleet's guard,
+which refuses a raw `kill` or an agent started outside herdr, has not been seen to run inside
+Cursor, and the profile's `--force` lets such an agent run any command: know that before the first
+spawn.
+
+## Grok Build agents
+
+Three steps on the machine that is to run them:
+
+1. Install Grok Build (`curl -fsSL https://x.ai/cli/install.sh | bash`) and sign in once, yourself:
+   `grok login`. The fleet never signs in and reads no key.
+2. `agent-fleet init` writes the `grok` profile. Where `fleet.toml` exists already, it prints the
+   block to paste.
+3. Start an agent as with any program: the board's start field, the coordinator, or
+   `agent-fleet spawn owner/repo#123 --profile grok`.
+
+The fleet does the rest. Each agent gets a `HOME` of its own, its guard hook in its tree and Grok's
+kernel sandbox. Where herdr's integration for grok is missing, the fleet installs it into your
+`GROK_HOME` (`~/.grok`). A spawn says before it starts when Grok is not installed, is another
+program of that name, or is signed out. A used-up account cannot be asked beforehand: the agent
+starts, meets the limit and shows as blocked on quota, with its lead told.
+
+The profile may pick the model, the reasoning effort and `--permission-mode`. `init` writes
+`auto`: Grok's own review reads each command that needs one and stops what looks dangerous to
+it. `default`, also used when the profile names no mode, asks before most commands. A profile
+pasted without the line stays in `default`: add `args = ["--permission-mode", "auto"]`. The
+fleet's guard and sandbox hold in both, and the fleet always allows `agent-fleet` commands, so a
+tell or `task done` waits for nobody.
+
+Know before the first spawn:
+
+- Grok does not ask before every command: in `default` mode `touch` runs unasked. What bounds an
+  agent is the sandbox and the guard hook, not the prompt.
+- `git push -u` pushes, but cannot record the upstream: the sandbox keeps `.git/config`.
+- A usage limit is seen only once Grok shows it, at the start or later: `ps` shows QUOTA and the
+  lead is told. The screen names no reset, so no `on_quota` handoff runs on a guess, and the fleet
+  reads the screen again after 30 minutes. `Try Again` there is yours to press.
+- It needs herdr for its state; a tmux host does not read its screen.
+- The guard was proven on Grok Build 2.0.25, on Linux, in both modes with a stand-in model
+  (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version
+  `doctor` says so.
+
 ## Wire the agents
 
 For Claude Code, add this to the project's `.claude/settings.json` (Devin CLI reads the same
@@ -580,7 +805,9 @@ show each tell twice.
   `hook mail`; Codex and Antigravity (`agy`) have no tool-call hook that adds context for the
   agent, so theirs arrive as before.
 - `hook signal` reports rate limits, permission prompts, questions and turn ends as
-  `agent.signal`, so `ps` and `doctor` can say why an agent is stuck.
+  `agent.signal`, so `ps` and `doctor` can say why an agent is stuck. On `Stop` it also keeps a
+  coordinator's or a lead's turn going, once, when its last message asks a question and the turn
+  raised or named no open ask of its own (see `docs/PROTOCOL.md`).
 - Devin CLI's compactions are counted only when they complete: add
   `"PostCompaction": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ]`
   to the `hooks` of `~/.config/devin/config.json`. Without it a Devin agent is never handed off
@@ -598,6 +825,8 @@ show each tell twice.
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
 as `coordinator.md` in the config dir; edit that copy to change it for the machine.
+The rule that a question to the operator is a card is added to the coordinator prompt and to a
+spawned lead's brief when the file behind it does not state it.
 `agent-fleet coordinator` prints it followed by a "Connected repositories" section: for each
 repository, the project rules to read first (`.agent-fleet/coordinator.md`
 and `AGENTS.md`, whichever exist; a repository with none is listed as
@@ -607,6 +836,7 @@ with that prompt:
 ```sh
 agent-fleet coordinator claude              # in this terminal
 agent-fleet coordinator omp                 # Oh My Pi, in this terminal
+agent-fleet coordinator cursor              # Cursor, in this terminal
 agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 ```
 
@@ -615,9 +845,35 @@ declare a root: the hub refuses it with a 403, so run that command once with the
 spawn with `--level root-coordinator` from the root). With no connected repository
 it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
 `--append-system-prompt` and uses its own model settings. The prompt is visible in the process
-arguments, so keep secrets out of it. Only Claude supports `--pane` and `coordinator rotate`.
+arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets
+the same text as its first message, under its own model and permission settings. Only Claude
+supports `--pane` and `coordinator rotate`.
 Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.
+
+One coordinator serves every repository, so it need not stand in one checkout. `[coordinator] cwd`
+in the machine's `fleet.toml` names its folder, the one above the checkouts say:
+
+```toml
+[coordinator]
+cwd = "/path/to/repos"   # absolute
+```
+
+`coordinator claude` and `coordinator rotate` both use it (so do `coordinator omp` and `cursor`);
+unset, the program starts where the shell stands. With `--pane` and in a rotation the pane's shell
+is moved there first, and the program starts only when the OS says the shell stands there. A folder
+that is missing or no folder, one claude does not trust (run `claude` there once and accept) and a
+pane whose shell cannot be read are refused before anything starts; a rotation refuses before the
+old session is told to exit. If the `cd` still fails after the old session left, the rotation
+starts the new one in the old folder, says so in its prompt and sends one `BLOCKED`.
+
+In a folder above the checkouts the coordinator loads no repository's `CLAUDE.md`, settings or
+permission allow-list by itself (its prompt names each repository's rules to read), `ps` shows no
+repository for it, and Claude keeps transcripts and its auto memory by folder: the old folder's
+stay where they are. Move the memory over by hand if you want it.
+
+A binary from before this key refuses a `fleet.toml` that has it. Set it only once every
+`agent-fleet` on the machine (CLI, hub, host) knows it, and remove it before a rollback.
 
 To have the hub run it for you, spawn it: `agent-fleet spawn owner/repo --title coordinator
 --name coordinator --level root-coordinator`. A root-coordinator spawn gets this prompt as its
@@ -636,10 +892,10 @@ repository (`[watch_prs]`, above), and the shell probes configured in `[coordina
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
 one line and no model turn. An agent that ended its turn waiting on CI gets one `CHECKS` tell
 when its PR's checks at that head end, green or red, unless it already sent READY there.
-A repository with a `[merge] gate` whose default branch is red (a workflow that also runs on PRs failed its newest
-push run; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
+A repository with a `[merge] gate` whose default branch is red (a job of a workflow that also runs on PRs failed in a
+push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
-whose body has `Fixes-main: <failed sha>` until a run there is green.
+whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -814,18 +1070,20 @@ task or a question by name, switches light and dark, and signs out. `G` then a l
 `C` is Start new, `/` goes to the tab's filter and `?` lists every key. `J` and `K`, or the arrows, mark the next
 question, card or row, and `Enter` opens it. No key answers or approves on its own, and
 while you type in a field or a terminal the keys are its own. `Ctrl+Shift+.` leaves a pane's
-terminal. **Talk** has a few chords of its own, below.
+terminal. **Panes** has a few chords of its own, below.
 
-The board's **Talk** tab (#1397, #1465) shows the root coordinator's and the domain leads' panes
+The board's **Panes** tab (#1397, #1465) shows the root coordinator's and the domain leads' panes
 as real terminals: give the coordinator a task there and it spreads it across the leads. The
-agents are a list on the left, one large pane on the right, and the board's own menu folds to
-icons. Click the terminal to type into it.
+agents are tabs above one large pane (a phone has them as a list), and the board's menu stays as
+you left it, folded or not. Click the terminal to type into it.
 
-A row has a state mark, the name, how long ago this browser saw it change, and its open question,
-or its domain and host. Unread (bold, a blue dot) is a change since this browser last showed that
-agent. The coordinator is first, then who needs you, unread done, working and the rest; rows keep
-their places while the pointer or focus is in the list. A question that agent asked is under its
-terminal, the Inbox's own card with its Undo.
+A tab has a state mark and the name, how long ago this browser saw it change when it waits for
+you, and its host when that is not the hub's machine. A row of the phone's list has its open
+question, or its domain and host. Unread (bold, a blue dot) is a change since this browser last showed that
+agent. The coordinator is first, then who needs you, unread done, working and the rest; they keep
+their places while the pointer or focus is on them. A question that agent asked is one line under
+its terminal: **Answer** opens the Inbox's own card there, with its Undo, and Escape or your
+answer closes it; **Open in Inbox** goes to it.
 
 | Keys | Does |
 |---|---|
@@ -834,16 +1092,46 @@ terminal, the Inbox's own card with its Undo.
 | Alt+Backquote | Back to the previous agent |
 | ⌘+K (Ctrl+K off a Mac) | The command menu: an agent's name and Enter open it here |
 | Alt+T | Focus the terminal |
+| Alt+I | Focus the composer |
+| Alt+U | Read back, or jump to live |
+| ⌘+F (Ctrl+F off a Mac) | Find, while reading back |
 | Alt+/ | Show every key |
+| Alt+D / Alt+Shift+D | Split right / down |
+| Alt+[ / Alt+] | Previous / next split |
+| Alt+W | Close the split |
 
 With the focus in the terminal these chords are still the board's; every other one, `?`, `J` and
 `/` included, reaches the pane.
+
+A window at least 900 px wide shows up to three panes, side by side or stacked: the two split
+chords, or their two buttons on the focused pane's row, add the next agent not on the screen. All
+panes go one way; the other chord turns them. The focused pane has a border, takes the typing and
+shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pane that has it. Drag
+a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
+machine. Narrower, the focused pane is shown alone and these chords reach the program.
+
+**The composer** is the box under the focused pane, beside the terminal: typing into the terminal
+works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
+line and the button sends. A message goes whole, as one paste and then Enter, with the paths of its
+files. Each agent keeps its own draft, also over a reload, and the draft goes only once the hub says
+it was typed; a refused or unconfirmed one stays with the reason and is never sent again by itself.
+↑ in an empty composer brings back what you sent from here. While the agent waits at a prompt
+(`blocked`), where Enter would pick what is highlighted, the composer does not send: it offers the
+prompt's keys (`1` `2` `3`, the arrows, Enter, Esc) and **Send text anyway**.
+
+**Reading back:** scroll up at the top of the live screen, press **History** or Alt+U for the last
+2000 lines, with **Find** and **Jump to live**. New output is announced and the view stays; a key
+that types goes back to live and into the pane. A narrow screen wraps the lines to its width. On a
+phone the pane opens as **Read**, the last 200 lines brought up to date about every 2 s while the
+page is in sight; **Screen** is the exact terminal, and dragging up there reads back all 2000. An
+Orca pane has no read-back.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 
 It works on herdr and on tmux (`mux = "tmux"`). Opening the view resizes nothing and takes
-nothing over. A wide pane gets a smaller font, down to 12 px; past that the view scrolls.
+nothing over. A wide pane gets a smaller font, down to 12 px; past that the view scrolls, and keeps the
+cursor’s row in sight.
 **Fit to this screen**, off until you press it, gives
 the pane the size that reads well here: **the pane has that size in its own terminal too** until
 you press `Release size`, pick another pane, leave the tab or lose the connection. It never takes
@@ -852,7 +1140,7 @@ over a pane another page or client holds.
 On herdr the hub reads the pane with `herdr terminal session observe`, types through herdr's
 socket, and fits with `herdr terminal session control`. On tmux it talks only to the fleet's own
 server (`agent-fleet-<instance>`), never your default one, and only to a pane in a window the fleet
-made that still carries the agent's name. It reads with a read-only control mode client, types
+made that still carries the agent's name. It reads with a control mode client it never writes to, types
 through a paste buffer, and fits with `resize-window`. Nothing is typed while the pane is in
 tmux's copy mode or its window has `synchronize-panes` on.
 
@@ -869,12 +1157,12 @@ What differs from the terminal:
   has no stream. No colors, no cursor, no blank rows, no `History` and no `Fit to this screen`.
   What is typed in the agent's composer shows on its prompt line.
 - No mouse.
-- No live scrollback: `History` reads the last 2000 lines once, to scroll through, by wheel
+- No live scrollback: reading back reads the last 2000 lines once, to scroll through, by wheel
   or by finger.
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
 
 On a touch screen a row of keys under the terminal sends what a phone keyboard lacks: Esc,
-Ctrl+C, Tab and the arrows. On a phone the tab opens on the list, with what needs you and its
+Ctrl+C, Tab and the arrows, and `1` `2` `3` and Enter while the agent waits at a prompt. On a phone the tab opens on the list, with what needs you and its
 answer buttons first; a row opens that agent on a screen of its own, and the hint beside the
 buttons is left out, though a refusal and a lost connection still show.
 
@@ -887,12 +1175,24 @@ same `--instance` and `TMUX_TMPDIR`.
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question
 (a long one under its task's title, with its lists on their own lines and the closing question set
 apart), its
-context with its links, the options (each its own button, `label — detail` with the detail under
-the label, the recommended one highlighted), and any pictures the asker attached
+context with its links, the options (each its own small button with its number, `label — detail`
+with the detail under the label, the recommended one with a star and the word; the buttons stand between `+`
+and Send when they fit on that one line, else above the field, wrapping, each as wide as its text,
+and always above when one has a detail), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
-when no lead is known it names the asker.
+when no lead is known it names the asker. A mark beside the name is that agent's state, the same
+shapes as in Panes and in the Agents and Tree tables: a spinner while it works, a question while it
+waits for a person, a check when done, a ring when idle, a triangle when stuck. Where that agent, the
+lead when the card names one and else the asker, has a terminal in Panes, **Open pane** (Alt+O on
+the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
+and its icon carries a dot.
+Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
+--why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
+without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
+and a host's own escalation has none. It changes nothing in who decides what. When the answer came
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
@@ -920,15 +1220,16 @@ Tree; with all their tasks done it says so. A day after it was read, with no wor
 it leaves the list. One not delivered in 10 minutes says so. With
 no coordinator up the prompt says so and keeps your text.
 
-On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Talk, Agents and
+On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or
 dark is the button on the page's title line, beside Start new. A phone also has its own look: neutral
 greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
-at the card's address `#inbox/<id>`, with one large button per option at the bottom, the
-recommended one first, and a field for a note or your own answer. After an answer the list says
+at the card's address `#inbox/<id>`, with a field for a note or your own answer at the bottom and
+one button per option, the recommended one first, filled and starred: beside Send when one line holds them,
+else above the field. After an answer the list says
 what you chose, with Undo. The list has no filter.
 
 ## Configuration
@@ -967,10 +1268,91 @@ instance (`--instance <name>`).
 loopback (`--listen 127.0.0.1:7710 --listen <address>:7710`); it refuses `0.0.0.0`. On each other
 machine run a host with `AGENT_FLEET_HUB=http://<address>:7710` and a token file: a copy of the
 shared token, or better a token minted for that host (see [SECURITY.md](../SECURITY.md)).
+[Add a second machine](START.md#steps-for-the-agent-a-second-machine) has every step, from one
+pasted text, with an SSH tunnel so that the hub stays on loopback.
 If the hub machine's address can change, give every address it may have, comma-separated
 (`AGENT_FLEET_HUB=http://<address>:7710,http://<other address>:7710`): the host and the commands
 use the first that answers with their token, and look again when it fails. The token is sent to
 every address in the list, so list only addresses of your own hub.
+
+From another machine the commands fetch the fleet's state compressed, through a tunnel too. On the
+hub's own machine they fetch it plain, which is faster there.
+
+### Pay with an API key
+
+A profile can run its program on a provider's API key in place of your subscription. An API key
+is not an agent: the profile names the program (`claude` or `codex`), the provider's address and
+model, and the file that holds the key. `docs/fleet.example.toml` has ready OpenRouter profiles
+for both programs, commented out.
+
+1. At [OpenRouter](https://openrouter.ai), make a key for the fleet alone and give it a spending
+   cap.
+2. On each host that runs such an agent, put the key in a file only you can read, without it
+   passing through your shell's history:
+
+   ```sh
+   mkdir -p ~/.config/agent-fleet
+   (umask 077; cat > ~/.config/agent-fleet/openrouter.key)   # paste, Enter, ctrl-d
+   ```
+
+3. Upgrade every host and CLI, then uncomment a profile in `fleet.toml`.
+4. Give the profile's own config directory what yours has, then run the program in it once.
+   For the claude profile, on each host:
+
+   ```sh
+   mkdir -p ~/.claude-openrouter
+   # your settings, without the three keys that would replace the profile's address, key or model
+   jq 'del(.env, .apiKeyHelper, .model)' ~/.claude/settings.json > ~/.claude-openrouter/settings.json
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter herdr integration install claude
+   ```
+
+   The fleet's own hooks (the kill guard, signals, unread tells) and status line need no step: a
+   spawned claude gets them from the fleet, whatever its config directory. herdr's hook and your
+   `permissions` and `autoMode` rules are read from that directory, so without these lines a
+   restart cannot resume the agent and your deny rules do not apply to it. Run these lines again
+   after you change those rules. A `claude` you start by hand reads the whole file, and an `env`
+   or `apiKeyHelper` in it wins over your shell's variables; a spawned one reads only the parts
+   named here. Then, in a checkout of each repository, get through claude's
+   first-run screens and trust the folder:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-openrouter ANTHROPIC_BASE_URL=https://openrouter.ai/api \
+     ANTHROPIC_API_KEY= ANTHROPIC_AUTH_TOKEN="$(cat ~/.config/agent-fleet/openrouter.key)" claude
+   ```
+
+   For the codex profile, whose directory must exist:
+
+   ```sh
+   mkdir -p ~/.codex-openrouter
+   CODEX_HOME=~/.codex-openrouter herdr integration install codex
+   CODEX_HOME=~/.codex-openrouter OPENROUTER_API_KEY="$(cat ~/.config/agent-fleet/openrouter.key)" \
+     codex -c model_provider=openrouter -c model_providers.openrouter.name=openrouter \
+     -c model_providers.openrouter.base_url=https://openrouter.ai/api/v1 \
+     -c model_providers.openrouter.env_key=OPENROUTER_API_KEY
+   ```
+
+   Trust herdr's hook when codex asks.
+
+5. `agent-fleet spawn <issue> --profile openrouter`.
+
+`env_file` is read by the pane's shell, so the key is not in `fleet.toml`, on the screen, in the
+shell's history, in an event or in a process's arguments. It does not protect the key from the
+agent: see [Security](#security). A pane herdr restores after a restart of herdr is a fresh shell
+without the profile's variables, and a T3 Code agent has no shell, so a spawn with `env_file` is
+refused there.
+
+OpenRouter guarantees Claude Code only with Anthropic's own models. Codex says at its start that
+it has no metadata for an OpenRouter model name; it runs with defaults.
+
+**Money.** A profile with `env_file` is not counted with your subscription: its quota account is
+the key file, `key@<path>`, shared by every profile that names it. For an OpenRouter profile each
+host that has the file asks OpenRouter every 5 minutes what the key may still spend; the quota
+list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
+left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
+moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. The
+balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
+an empty account shows money left until a request is refused. For another provider the account
+is separate, and no balance is read.
 
 ### Run on Orca
 
@@ -1273,6 +1655,19 @@ reports the agent as not come back.
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
 
+An implementer's question goes to its lead: `agent-fleet ask` and an `ASK` tell from an
+implementer raise a question for the lead, not a card. The lead answers it (`agent-fleet ask answer
+<id> "<text>"`) or passes it on to the operator in its own name (`--passes <id>` on its card), and
+the operator's answer reaches both. With the lead gone it waits on the coordinator, and with no
+coordinator either, on the operator. One left unanswered rings the lead again, then the coordinator
+(`host --waiting-min`). A `BLOCKED` tell raises a blocker its recipient owns, as before.
+
+`agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
+the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and
+asker, and the `ASK` and `QUESTION` tells between agents (their reply is paired by `ref`, a
+guess). `--guesses <file>` counts judgements of old questions beside the ticks, never as ticks;
+the command judges nothing itself (#1741).
+
 ### Standing leads
 
 A repository's lead is declared, not remembered by a coordinator session (#1265). In the
@@ -1331,11 +1726,13 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
 | `top` | What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last. The host line shows free disk; an agent with cached disk use (its worktree or an attributed cache) shows it and its share of the disk |
+| `peek` | Print what is on an agent's screen, without opening its window. It only reads, and for an agent of this machine only |
 | `room` | How many more agents each host has room for, heavy and light, from its last health report and what its agents held in the last day; the line names what gave none. It changes nothing |
 | `self-update` | Every host that is up pulls `main` in the clone its binary was built from, rebuilds and restarts when the pulled commits change the binary, and prints the commit each one then runs. A dirty clone or one not on `main` refuses. A host with a merge under way is skipped, and named |
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
+| `setup` | Look at this machine and its fleet: each thing in one line, with a check mark or what fixes it. Changes nothing; exits 1 while something is to fix |
 | `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
@@ -1369,18 +1766,24 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks. The root gets the same text once a day as `DIGEST` |
-| `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today |
+| `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
 | `state` | The folded state |
-| `ui` | The board in the browser (live, every status), or with --text here |
+| `ui` | The board in the browser (live, every status), or with --text here. Over ssh: the line that opens it on your own computer |
+| `pair` | Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one phone. Only in a terminal of your own |
+| `devices` | The phones paired with this hub and when each was last seen |
 
 ## Security
 
 The hub needs a bearer token for every request, binds a specific address, and has no TLS.
 Agents run as the same Unix user as their host and can read its token. `agent-fleet kill` refuses
 other agents' processes and checks every hung report against the live process before it signals.
+An agent can also read an `env_file` key, and print it: protect yourself with a key made for the
+fleet, with a spending cap at the provider, never your main key.
+A paired phone ([A phone](#a-phone)) is as good as a shell; the port for phones is closed unless
+you open it.
 [SECURITY.md](../SECURITY.md) has the trust model and how to report a vulnerability.
 
 ## More

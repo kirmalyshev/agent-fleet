@@ -17,7 +17,10 @@ export function fakeHub(answers: (path: string) => unknown) {
     const {pathname} = new URL(request.url!, 'http://hub');
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
     asked.push(pathname);
-    const body = answers(pathname);
+    // The terminal's code, unless a test gives another.
+    if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
+    // A tab asks for it beside `/board`; a test that does not care gets an empty list.
+    const body = answers(pathname) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });
@@ -34,7 +37,7 @@ export function fakeHub(answers: (path: string) => unknown) {
   });
 
   /** Opens the page and fails on a script error, a policy violation, or a request to anywhere else. */
-  async function open(hash: string, options: BrowserContextOptions, run: (page: Page) => Promise<void>) {
+  async function open(hash: string, options: BrowserContextOptions, run: (page: Page) => Promise<void>, expected?: RegExp) {
     const context = await browser.newContext(options);
     const problems: string[] = [];
     try {
@@ -50,7 +53,7 @@ export function fakeHub(answers: (path: string) => unknown) {
       });
       await tab.goto(base + hash);
       await run(tab);
-      assert.deepEqual(problems, []);
+      assert.deepEqual(problems.filter(problem => !expected?.test(problem)), []);
     } finally {
       await context.close();
     }
@@ -71,13 +74,17 @@ export const overflow = (page: Page) =>
       let parent = node.parentElement;
       let clip: DOMRect | null = null;
       let scrolls = false;
+      // Inside a box of 1 px that hides the rest: for a screen reader only.
+      let unseen = false;
       for (; parent; parent = parent.parentElement) {
         const {overflowX} = getComputedStyle(parent);
+        unseen ||= overflowX === 'hidden' && parent.getBoundingClientRect().width <= 1;
         if (overflowX === 'auto' || overflowX === 'scroll') scrolls = parent.scrollWidth > parent.clientWidth && parent.tagName !== 'MAIN' && !!parent.querySelector('table');
         if (scrolls) break;
         // The first box that cuts, such as a table's cell. Go on: the table around it may scroll.
         if (overflowX === 'hidden' && !clip && parent.getBoundingClientRect().width > 1) clip = parent.getBoundingClientRect();
       }
+      if (unseen) continue;
       const isText = [...node.childNodes].some(c => c.nodeType === 3 && c.textContent?.trim());
       const isControl = /^(BUTTON|INPUT|svg)$/.test(node.tagName);
       // Past the window's side is fine inside a scrolling table; cut off by its own box never is.
@@ -92,6 +99,12 @@ export const shortened = () =>
     .filter(node => getComputedStyle(node).textOverflow === 'ellipsis' && node.scrollWidth > node.clientWidth)
     .map(node => node.textContent!.slice(0, 80));
 
-/** How many tables are wider than the box they are in. */
+/** Letters 6% wider than this machine's, as on a machine with other fonts, CI's runner among them. */
+export const widen = (page: Page) => page.addStyleTag({content: '* { letter-spacing: 0.06em !important; }'});
+
+/** How many tables are wider than the box they are in. One for a screen reader only is in a box of 1 px. */
 export const cutTables = () =>
-  [...document.querySelectorAll('table')].filter(table => table.getBoundingClientRect().right > table.parentElement!.getBoundingClientRect().right + 1).length;
+  [...document.querySelectorAll('table')].filter(table => {
+    const box = table.parentElement!.getBoundingClientRect();
+    return box.width > 1 && table.getBoundingClientRect().right > box.right + 1;
+  }).length;

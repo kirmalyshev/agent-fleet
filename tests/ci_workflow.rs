@@ -1,6 +1,5 @@
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 fn workflow() -> String {
     std::fs::read_to_string(
@@ -77,7 +76,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 40"),
+            .any(|line| line == "    timeout-minutes: 34"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -86,7 +85,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the Intel times without a cache measured in #1519; together they fit the job's 40.
+    // About 1.4x the Intel times without a cache measured in #1519; together they fit the job's 34.
     for (name, limit) in [("Clippy", 10), ("Run tests", 22)] {
         assert!(
             step(macos, name)
@@ -98,7 +97,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
 }
 
 #[test]
-fn both_systems_install_tmux_and_require_it_for_the_live_tmux_tests() {
+fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     let text = workflow();
     let linux = &text[..text.find("\n  build-macos:\n").expect("build-macos job")];
     // A missing tmux fails the live tmux tests there (`src/mux/tmux.rs`, `Server::start`).
@@ -114,10 +113,22 @@ fn both_systems_install_tmux_and_require_it_for_the_live_tmux_tests() {
         linux.contains("        RUST_TEST_THREADS: \"32\"\n"),
         "the tests mostly wait: one a core takes three times as long"
     );
-    // #1528: macOS has another `sh`, `ps` and tmux build, and a skipped test passes.
-    let macos = macos_job(&text);
-    assert!(step(macos, "Install tmux").contains("brew install tmux"));
-    assert!(step(macos, "Run tests").contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""));
+    // The distribution's tmux is older than the one that changed pastes (#1867).
+    assert!(
+        linux.contains("    - name: The live tmux tests on the newer tmux\n"),
+        "the live tmux tests run on a newer tmux too"
+    );
+    // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
+    assert!(!macos_job(&text).contains("tmux"));
+    // So a Mac's tmux tests are a job on Apple Silicon, after the merge, that no job waits for.
+    let mac = job(&text, "tmux-mac");
+    assert!(mac.contains("    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"));
+    assert!(mac.contains("    runs-on: macos-26\n"));
+    assert!(mac.contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""));
+    assert!(step(mac, "Install tmux").contains("brew install tmux"));
+    for line in text.lines().filter(|l| l.trim_start().starts_with("needs")) {
+        assert!(!line.contains("tmux-mac"), "{line}");
+    }
 }
 
 /// #1370: a machine runs the published binary with its agents' rights.
@@ -125,8 +136,7 @@ fn both_systems_install_tmux_and_require_it_for_the_live_tmux_tests() {
 fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     let text = workflow();
     let publish = job(&text, "publish");
-    // `changes` is skipped on a push, and a skip runs down the whole chain unless the condition
-    // has a status function; with one, each need's result has to be asked for by name.
+    // With a status function in the condition, each need's result has to be asked for by name.
     let needs = [
         "clippy",
         "test",
@@ -148,9 +158,10 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         top.contains("\npermissions:\n  contents: read\n"),
         "without it the jobs take the repository's default rights"
     );
+    let release = job(&text, "release");
     assert_eq!(
         text.matches(": write").count(),
-        publish.matches(": write").count(),
+        publish.matches(": write").count() + release.matches(": write").count(),
         "another job may write"
     );
     let code = |job: &str| -> String {
@@ -177,15 +188,17 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     ] {
         assert!(binaries[1].contains(line), "{line}");
     }
-    for own in ["checkout", "cargo", "rustup"] {
-        assert!(
-            !code(publish).contains(own),
-            "the job that can write must run no code of the crate: {own}"
-        );
+    for own in ["checkout", "cargo ", "rustup"] {
+        for writer in [publish, release] {
+            assert!(
+                !code(writer).contains(own),
+                "a job that can write must run no code of the crate: {own}"
+            );
+        }
     }
     assert!(!text.contains("write-all"));
     // A moved tag must not reach a binary the machines run.
-    for j in [binaries[0], binaries[1], publish] {
+    for j in [binaries[0], binaries[1], publish, release] {
         for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
@@ -221,7 +234,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 4, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
@@ -234,7 +247,8 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 2);
+    // Two Intel places for the build, and the tmux tests on Apple Silicon (#1528).
+    assert_eq!(text.matches("runs-on: macos").count(), 3);
     // The arm64 binary takes the second place, on a push only and after the first.
     assert!(job(&text, "binary-macos").contains("    needs: build-macos\n"));
     let binary = job(&text, "binary");
@@ -242,10 +256,14 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     // The web tests' two machines are Linux.
     let shards = job(&text, "web-shard");
     assert!(shards.contains("    runs-on: ubuntu-latest\n"));
+    // A release's Homebrew proof is one job for both systems, after a tag only.
+    let proof = job(&text, "homebrew-proof");
+    assert!(proof.contains("needs.homebrew.result == 'success'"));
     assert!(
         !text
             .replace(binary, "")
             .replace(shards, "")
+            .replace(proof, "")
             .contains("matrix")
     );
     let lint = step(macos_job(&text), "Lint AGENTS.md rules");
@@ -253,184 +271,32 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     assert!(macos_job(&text).contains("fetch-depth: 0"));
 }
 
+/// #1751: no PR waits for a Mac unless it asks. The label starts a run, and `main` always runs.
 #[test]
-fn only_an_explicit_false_skips_the_macos_build() {
+fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     let text = workflow();
     let macos = macos_job(&text);
-    for line in [
-        "    needs: changes\n",
-        "    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}\n",
-    ] {
-        assert!(macos.contains(line), "{line}");
-    }
-    assert!(text.contains("  changes:\n    if: github.event_name == 'pull_request'\n"));
+    assert!(macos.contains(
+        "\n    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')\n"
+    ));
+    assert!(!macos.contains("\n    needs:"));
+    assert!(text.contains(
+        "  pull_request:\n    branches: [ \"main\" ]\n    # `labeled`: so that adding `mac` starts the run that has the macOS job.\n    types: [opened, synchronize, reopened, labeled]\n"
+    ));
 }
 
-fn macos_needed(paths: &[&str]) -> String {
-    macos_needed_in(Path::new(env!("CARGO_MANIFEST_DIR")), paths)
-}
-
-/// The script run from `root` as the checkout.
-fn macos_needed_in(root: &Path, paths: &[&str]) -> String {
-    let mut child =
-        Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-macos-needed.sh"))
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(paths.join("\n").as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{paths:?}");
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
-}
-
+/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, beside the other jobs.
 #[test]
-fn a_pr_takes_the_macos_build_only_for_code_that_deletes_stops_or_updates() {
-    let after_merge = [
-        "README.md",
-        "Cargo.lock",
-        "web/src/findings.ts",
-        "src/state.rs",
-        "src/event.rs",
-        "src/state/mail.rs",
-        "src/host.rs",
-        "tests/ci_workflow.rs",
-        "a/new/thing",
-    ];
-    assert_eq!(macos_needed(&after_merge), "false");
-    for path in [
-        "src/kill.rs",
-        "src/kill/groups.rs",
-        "src/mux/tmux.rs",
-        "src/scan/stop.rs",
-        "src/worktree.rs",
-        "src/update.rs",
-        "src/merge.rs",
-        "src/host/disk.rs",
-        "src/cli/teardown.rs",
-        // Code under a macOS `cfg`, outside the list.
-        "src/stats.rs",
-        ".github/workflows/rust.yml",
-        "scripts/ci-macos-needed.sh",
-    ] {
-        assert_eq!(macos_needed(&["README.md", path]), "true", "{path}");
-    }
-    assert_eq!(macos_needed(&[]), "true", "an empty diff proves nothing");
-}
-
-/// The lines of `text` that delete or signal, outside its test modules.
-fn deletes_or_signals(text: &str) -> usize {
-    let mut lines = text.lines().peekable();
-    let mut found = 0;
-    while let Some(line) = lines.next() {
-        let module = |l: &&str| l.starts_with("mod ") || l.starts_with("pub(crate) mod ");
-        if line.ends_with("#[cfg(test)]") && lines.peek().is_some_and(module) {
-            // `mod x;` is that line; `mod x {` ends at the `}` in column 0.
-            if lines.next().is_some_and(|m| m.ends_with('{')) {
-                lines.by_ref().find(|l| l.starts_with('}'));
-            }
-            continue;
-        }
-        let calls = [
-            "remove_dir",
-            "remove_file",
-            "libc::kill",
-            "killpg",
-            ".kill()",
-            "start_kill",
-            "\"worktree\", \"remove\"",
-        ];
-        if !line.trim_start().starts_with("//") && calls.iter().any(|c| line.contains(c)) {
-            found += 1;
-        }
-    }
-    found
-}
-
-/// Every file with code outside tests: a `tests.rs` or a `tests` folder is a test module.
-fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() && !path.ends_with("tests") {
-            sources(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
-            out.push(path);
-        }
-    }
-}
-
-/// Whatever file of src/ deletes or signals takes the macOS build: listed by name, or found by
-/// the script's own read of it.
-#[test]
-fn every_file_that_deletes_or_signals_takes_the_macos_build() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    sources(&root.join("src"), &mut files);
-    let mut read = 0;
-    for file in files {
-        if deletes_or_signals(&std::fs::read_to_string(&file).unwrap()) > 0 {
-            let path = file.strip_prefix(root).unwrap().to_str().unwrap();
-            assert_eq!(macos_needed(&[path]), "true", "{path}");
-            read += 1;
-        }
-    }
-    assert!(read > 10, "found only {read} such files");
-}
-
-/// The script reads the changed file itself, from the checkout's root: a call in the product code
-/// counts, one in a comment or in the test module does not.
-#[test]
-fn a_changed_file_is_read_for_a_delete_or_a_signal() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("src")).unwrap();
-    let needed = |text: &str| {
-        std::fs::write(dir.path().join("src/new.rs"), text).unwrap();
-        macos_needed_in(dir.path(), &["src/new.rs"])
-    };
-    for call in [
-        "std::fs::remove_dir_all(p)",
-        "std::fs::remove_file(p)",
-        "libc::kill(pid, 0)",
-        "libc::killpg(pid, 0)",
-        "child.kill()",
-        "child.start_kill()",
-        "git(&[\"worktree\", \"remove\", p])",
-    ] {
-        assert_eq!(
-            needed(&format!("fn f() {{\n    {call};\n}}\n")),
-            "true",
-            "{call}"
-        );
-    }
-    assert_eq!(
-        needed("#[cfg(test)]\nfn helper() {}\nfn f() {\n    std::fs::remove_file(p);\n}\n"),
-        "true"
-    );
-    assert_eq!(
-        needed(
-            "// remove_file\n#[cfg(test)]\nmod tests {\n    fn f() {\n        child.kill();\n    }\n}\n"
-        ),
-        "false"
-    );
-    // What follows a test module is product code again, whichever way the module is written.
-    for module in ["mod tests;\n", "mod tests {\n    fn f() {}\n}\n"] {
-        let text = format!("#[cfg(test)]\n{module}fn f() {{\n    child.kill();\n}}\n");
-        assert_eq!(needed(&text), "true", "{module}");
-        assert_eq!(deletes_or_signals(&text), 1, "{module}");
-    }
-    // A file that cannot be read proves nothing. (Root reads it anyway.)
-    use std::os::unix::fs::PermissionsExt;
-    let new = dir.path().join("src/new.rs");
-    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o0)).unwrap();
-    if std::fs::read(&new).is_err() {
-        assert_eq!(macos_needed_in(dir.path(), &["src/new.rs"]), "true");
-    }
+fn a_pr_checks_the_mac_target_on_linux() {
+    let text = workflow();
+    let job = job(&text, "clippy-mac");
+    // No condition: a PR runs it, and main does to save the cache it restores.
+    assert!(!job.contains("\n    if:") && !job.contains("needs:"));
+    assert!(job.contains("\n    runs-on: ubuntu-latest\n"));
+    assert!(job.contains("uses: ./.github/actions/rust-cache\n"));
+    assert!(job.contains("run: scripts/clippy-mac.sh\n"));
+    let script = include_str!("../scripts/clippy-mac.sh");
+    assert!(script.contains("cargo clippy --all-targets --target \"$target\" -- -D warnings\n"));
 }
 
 /// `agent-fleet merge` rebuilds the files the web job calls stale (#1459).
@@ -443,8 +309,7 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
         .output()
         .unwrap();
     let listed = String::from_utf8(out.stdout).unwrap();
-    let proved =
-        "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-next.licenses.md";
+    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md";
     assert!(
         workflow().contains(proved),
         "the web job changed: check --list"
@@ -601,6 +466,105 @@ fn publish_skips_a_commit_its_token_may_not_tag_and_fails_on_any_other_refusal()
     assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
 }
 
+/// The script of the step `name` of `release`, run in an empty folder with `gh` as told.
+fn release_step(name: &str, gh: &str, env: &[(&str, &str)]) -> (i32, String) {
+    let text = workflow();
+    let (_, step) = job(&text, "release")
+        .split_once(&format!("    - name: {name}\n"))
+        .expect("the step");
+    let (_, run) = step.split_once("      run: |\n").expect("its script");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("agent-fleet-x"), "program").unwrap();
+    let out = Command::new("bash")
+        .args(["-eo", "pipefail", "-c", &format!("{gh}\n{script}")])
+        .current_dir(dir.path())
+        .env("GITHUB_SHA", "0123456789abcdef")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code().unwrap(), said)
+}
+
+#[test]
+fn a_tag_is_released_only_when_it_is_the_crates_version_on_main() {
+    let text = workflow();
+    assert!(text.contains("    tags: [ \"v*\" ]\n"));
+    let release = job(&text, "release");
+    assert!(
+        release
+            .contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&\n")
+    );
+    for need in [
+        "clippy",
+        "test",
+        "build-macos",
+        "web",
+        "host-install",
+        "binary",
+        "binary-macos",
+    ] {
+        assert!(
+            release.contains(&format!("needs.{need}.result == 'success'")),
+            "{need}"
+        );
+    }
+    // The real manifest, so that the version is read as it is written.
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let gh = r#"gh() { case "$*" in *Cargo.toml*) command cat "$MANIFEST" ;; *) echo "$STATUS" ;; esac; }"#;
+    let check = |tag: &str, status: &str| {
+        let env = [
+            ("MANIFEST", manifest),
+            ("STATUS", status),
+            ("GITHUB_REF_NAME", tag),
+        ];
+        release_step("The tag is the crate's version, on main", gh, &env).0
+    };
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    assert_eq!(check(tag, "behind"), 0);
+    assert_eq!(check(tag, "identical"), 0);
+    assert_eq!(check(tag, "ahead"), 1, "not merged");
+    assert_eq!(check(tag, "diverged"), 1, "not merged");
+    assert_eq!(check("v999.0.0", "behind"), 1, "another version");
+}
+
+#[test]
+fn a_release_has_its_sums_and_is_never_deleted_by_the_cleanup_of_builds() {
+    let gh = r#"gh() {
+      case "$1 $2" in
+        "release view") echo "$DRAFT"; [ -n "$DRAFT" ] ;;
+        *) echo "$*" >&2 ;;
+      esac
+    }"#;
+    let run = |draft: &str| {
+        release_step(
+            "Release",
+            gh,
+            &[("DRAFT", draft), ("GITHUB_REF_NAME", "v1.2.3")],
+        )
+    };
+    let (code, made) = run("");
+    assert_eq!(code, 0, "{made}");
+    assert!(
+        made.starts_with("release create v1.2.3 agent-fleet-x SHA256SUMS --verify-tag --latest "),
+        "{made}"
+    );
+    // Out already: left as it is. A draft of a cut-off run: made anew, its tag kept.
+    assert_eq!(run("false"), (0, String::new()));
+    let (code, again) = run("true");
+    assert!(
+        code == 0 && again.starts_with("release delete v1.2.3 --yes\nrelease create "),
+        "{again}"
+    );
+    assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
+}
+
 /// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.
 #[test]
 fn a_closed_pr_cancels_its_run_and_runs_no_job() {
@@ -639,4 +603,112 @@ fn a_failed_toolchain_download_is_not_waited_for() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(dir.path().join("rustup.done").exists(), "waited for ever");
+}
+
+/// #1488: a slow browser download made main red. The browser is cached by the Playwright version,
+/// and each of two tries has a limit of its own.
+#[test]
+fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
+    let text = workflow();
+    for name in ["web-shard", "host-install"] {
+        let job = job(&text, name);
+        assert!(
+            job.contains("uses: ./.github/actions/playwright-cache\n"),
+            "{name}"
+        );
+        assert!(job.contains("../scripts/playwright-install.sh\n"), "{name}");
+    }
+    assert!(
+        !text.contains("playwright install "),
+        "an unbounded install"
+    );
+    // WebKit takes the same tries, and stays out of the cache the shards read.
+    let webkit = job(&text, "web-webkit");
+    assert!(webkit.contains("run: ../scripts/playwright-install.sh --with-deps webkit\n"));
+    assert!(!webkit.contains("playwright-cache"));
+    let script = include_str!("../scripts/playwright-install.sh");
+    assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
+}
+
+/// The install script with an `npx` that runs `body`, where `$n` is the try. Returns the exit
+/// code and the number of tries.
+#[cfg(target_os = "linux")]
+fn browser_install(body: &str) -> (i32, String) {
+    browser_install_of(&[], body)
+}
+
+#[cfg(target_os = "linux")]
+fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
+    let dir =
+        std::env::temp_dir().join(format!("pw-install-{}-{}", std::process::id(), body.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let npx = format!(
+        "#!/bin/sh\necho x >>'{0}/tries'\nn=$(wc -l <'{0}/tries')\n{body}\n",
+        dir.display()
+    );
+    // A child writes it: a descriptor held here would be shared by another test's fork.
+    let written = Command::new("sh")
+        .args([
+            "-c",
+            "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+            "sh",
+            &npx,
+        ])
+        .arg(dir.join("npx"))
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let status = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/playwright-install.sh"))
+        .args(args)
+        .env("PATH", path)
+        .env("PLAYWRIGHT_TRY_SECONDS", "2")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    let tries = std::fs::read_to_string(dir.join("tries")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (status.code().unwrap(), tries.lines().count().to_string())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_red() {
+    assert_eq!(browser_install("exit 0"), (0, "1".into()));
+    assert_eq!(
+        browser_install("[ $n = 2 ] || exec sleep 60"),
+        (0, "2".into())
+    );
+    assert_eq!(browser_install("[ $n = 2 ] || exit 1"), (0, "2".into()));
+    assert_eq!(browser_install("exit 7"), (1, "2".into()));
+    let chromium = r#"[ "$*" = "playwright install --only-shell chromium" ]"#;
+    assert_eq!(browser_install(chromium), (0, "1".into()));
+    let webkit = r#"[ "$*" = "playwright install --with-deps webkit" ]"#;
+    let args = ["--with-deps", "webkit"];
+    assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
+    // #1859: `apt-get` runs as root, out of the try's reach, and holds a lock the next try needs.
+    // The first try leaves such a child; the second passes only once it is gone.
+    let left = r#"d=${0%/*}; [ $n = 2 ] && { test -e "$d/done"; exit; }
+setsid sh -c "sleep 4; : >'$d/done'" & exec sleep 60"#;
+    assert_eq!(browser_install(left), (0, "2".into()));
+}
+
+#[test]
+fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
+    let text = workflow();
+    let homebrew = job(&text, "homebrew");
+    assert!(homebrew.contains("startsWith(github.ref, 'refs/tags/v')"));
+    assert!(homebrew.contains("\n    environment: homebrew-tap\n"));
+    let (before, push) = homebrew
+        .split_once("    - name: Push it to the tap\n")
+        .expect("the step");
+    assert!(push.contains("KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}"));
+    assert!(push.contains("StrictHostKeyChecking=yes"));
+    // The other steps learn only whether there is a key.
+    assert!(!before.contains("${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}"));
+    assert_eq!(
+        text.matches("secrets.HOMEBREW_TAP_DEPLOY_KEY }}").count(),
+        1
+    );
 }

@@ -27,10 +27,27 @@ pub struct Ask {
     /// `ask.raised`'s `reference` (#1252).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
+    /// `ask.raised`'s `rule` (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// `ask.raised`'s `why` (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// `ask.raised`'s `addressee` (#1750); `None`: the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addressee: Option<String>,
+    /// `ask.raised`'s `passes` (#1750).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<String>,
+    /// A host rang the one it waits on again (#1750), then the root coordinator: once each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rung_lead: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rung_root: bool,
     pub since: DateTime<Utc>,
 }
 
-/// An ask the operator answered on the board, and how far the answer got.
+/// An answered ask, and how far the answer got.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Answered {
     pub ask: Ask,
@@ -46,6 +63,20 @@ pub struct Answered {
     /// The hold it was sent from (#1269); `None` for an answer sent at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<AnswerHold>,
+    /// `ask.answered`'s `avoidable` (#1741); `None`: not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
+    /// The agent that answered (#1750); `None`: the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// A question for a lead that one card to the operator passes on (#1750).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Passed {
+    pub ask: Ask,
+    /// The card's `ask.raised` id.
+    pub card: String,
 }
 
 /// The identity of a held answer (#1269).
@@ -74,6 +105,9 @@ pub struct Pending {
     pub at: DateTime<Utc>,
     /// The answer in force until this one is sent: an Undo goes back to it.
     pub prior: Option<Box<Answered>>,
+    /// `answer.held`'s `avoidable` (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
 }
 
 /// An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the
@@ -82,6 +116,9 @@ pub struct Pending {
 pub struct Withdrawn {
     pub ask: Ask,
     pub reason: String,
+    /// `ask.withdrawn`'s `answer`: what the operator said in chat (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
     /// The actor that wrote the `ask.withdrawn`.
     pub by: String,
     pub at: DateTime<Utc>,
@@ -91,8 +128,10 @@ pub struct Withdrawn {
 /// `asks`/`answers`/`withdrawn` maps it always had, and a pending one also in `pending`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AskState {
-    /// Open on the board.
+    /// Not answered: on the board, or, with an `addressee`, waiting on that agent.
     Open(Ask),
+    /// Passed on to the operator in another card (#1750): it waits on that card.
+    Passed(Passed),
     /// The operator pressed an answer; it is saved, the asker is not told yet, and an Undo takes
     /// it back until its deadline.
     Pending(Pending),
@@ -103,7 +142,8 @@ pub enum AskState {
 }
 
 /// What may move an ask: the `answer.held`/`answer.undone`/`ask.answered`/`ask.withdrawn`
-/// bodies, or a `msg.delivered` of the answer's own tell (`msg` is its event id).
+/// bodies, a card that passes it on or is withdrawn, or a `msg.delivered` of the answer's own
+/// tell (`msg` is its event id). Who may write a move is [`State::may_answer`]'s, not the table's.
 pub enum AskMove<'a> {
     Held {
         /// The `answer.held` event's id.
@@ -118,12 +158,23 @@ pub enum AskMove<'a> {
     },
     Answered {
         d: &'a crate::event::AskAnswered,
+        /// The agent that wrote it; `None`: a person.
+        agent: Option<&'a str>,
         at: DateTime<Utc>,
     },
     Withdrawn {
         reason: &'a str,
+        answer: Option<&'a str>,
         by: &'a str,
         at: DateTime<Utc>,
+    },
+    /// The card `card` passes this question on.
+    Passed {
+        card: &'a str,
+    },
+    /// The card `card` was withdrawn.
+    Returned {
+        card: &'a str,
     },
     Delivered {
         msg: &'a str,
@@ -131,12 +182,25 @@ pub enum AskMove<'a> {
     },
 }
 
+impl Ask {
+    /// A host's offer to have a repository's cleanup written (#1891), cause
+    /// `cleanup:<reason>:<owner/repo>@<host>`. No stall is behind it: the slow pass neither
+    /// withdraws it nor rings it as an escalation, and it blocks no work. Only the host that
+    /// raised it knows whether it still stands.
+    pub fn cleanup_offer(&self) -> bool {
+        self.cause
+            .as_deref()
+            .is_some_and(|c| c.starts_with("cleanup:"))
+    }
+}
+
 impl AskState {
     /// The transition table; `None`: refused — a withdrawn ask moves no more. An answered one
     /// takes a new answer (it replaces the old and waits for its own tell's ack) or the one
     /// `msg.delivered` of its own tell that flips the ack. A pending answer (#1269) is taken back
     /// only by its own id and before its deadline, is sent as it was pressed, and refuses another
-    /// press: the first one wins.
+    /// press: the first one wins. An agent answers only an open question that is for an agent;
+    /// a passed one waits for the operator, or goes back when its card is withdrawn (#1750).
     pub fn next(&self, e: &AskMove) -> Option<AskState> {
         let pend = |ask: &Ask, prior: Option<&Answered>, e: &AskMove| match e {
             AskMove::Held { held, d, by, at } => Some(AskState::Pending(Pending {
@@ -152,6 +216,7 @@ impl AskState {
                 by: (*by).into(),
                 at: *at,
                 prior: prior.cloned().map(Box::new),
+                avoidable: d.avoidable,
             })),
             _ => None,
         };
@@ -171,7 +236,36 @@ impl AskState {
                     None => AskState::Open(p.ask.clone()),
                 })
             }
-            (AskState::Pending(p), AskMove::Answered { d, at })
+            (AskState::Open(ask), AskMove::Passed { card }) if ask.addressee.is_some() => {
+                Some(AskState::Passed(Passed {
+                    ask: ask.clone(),
+                    card: (*card).into(),
+                }))
+            }
+            (AskState::Passed(p), AskMove::Returned { card }) if p.card == *card => {
+                Some(AskState::Open(p.ask.clone()))
+            }
+            (
+                AskState::Open(ask),
+                AskMove::Answered {
+                    d,
+                    agent: Some(agent),
+                    at,
+                },
+            ) if ask.addressee.is_some() && !d.approve => Some(AskState::Answered(Answered {
+                ask: ask.clone(),
+                answer: d.answer.clone(),
+                approve: false,
+                approves: None,
+                msg: d.msg.clone(),
+                at: *at,
+                acked: None,
+                hold: None,
+                avoidable: None,
+                by: Some((*agent).into()),
+            })),
+            (_, AskMove::Answered { agent: Some(_), .. }) => None,
+            (AskState::Pending(p), AskMove::Answered { d, at, .. })
                 if d.answer == p.answer && d.approve == p.approve =>
             {
                 Some(AskState::Answered(Answered {
@@ -183,6 +277,8 @@ impl AskState {
                     at: *at,
                     acked: None,
                     hold: Some(p.hold.clone()),
+                    avoidable: d.avoidable,
+                    by: None,
                 }))
             }
             // The tell of the answer in force may still be acked meanwhile.
@@ -198,8 +294,10 @@ impl AskState {
                 }))
             }
             (
-                AskState::Open(ask) | AskState::Answered(Answered { ask, .. }),
-                AskMove::Answered { d, at },
+                AskState::Open(ask)
+                | AskState::Passed(Passed { ask, .. })
+                | AskState::Answered(Answered { ask, .. }),
+                AskMove::Answered { d, at, .. },
             ) => Some(AskState::Answered(Answered {
                 ask: ask.clone(),
                 answer: d.answer.clone(),
@@ -209,13 +307,23 @@ impl AskState {
                 at: *at,
                 acked: None,
                 hold: None,
+                avoidable: d.avoidable,
+                by: None,
             })),
             (
-                AskState::Open(ask) | AskState::Pending(Pending { ask, .. }),
-                AskMove::Withdrawn { reason, by, at },
+                AskState::Open(ask)
+                | AskState::Passed(Passed { ask, .. })
+                | AskState::Pending(Pending { ask, .. }),
+                AskMove::Withdrawn {
+                    reason,
+                    answer,
+                    by,
+                    at,
+                },
             ) => Some(AskState::Withdrawn(Withdrawn {
                 ask: ask.clone(),
                 reason: (*reason).into(),
+                answer: answer.map(Into::into),
                 by: (*by).into(),
                 at: *at,
             })),
@@ -231,21 +339,22 @@ impl AskState {
     }
 
     /// The ask itself, however far it got.
-    #[cfg(test)]
     pub fn ask(&self) -> &Ask {
         match self {
             AskState::Open(a) => a,
+            AskState::Passed(p) => &p.ask,
             AskState::Pending(p) => &p.ask,
             AskState::Answered(a) => &a.ask,
             AskState::Withdrawn(w) => &w.ask,
         }
     }
 
-    /// While the asker still waits for an answer: open, or a first answer is pending (the asker
-    /// is told only when it is sent).
+    /// While the asker still waits for an answer: open, passed on, or a first answer is pending
+    /// (the asker is told only when it is sent).
     pub fn open(&self) -> Option<&Ask> {
         match self {
             AskState::Open(a) => Some(a),
+            AskState::Passed(p) => Some(&p.ask),
             AskState::Pending(p) if p.prior.is_none() => Some(&p.ask),
             _ => None,
         }
@@ -295,6 +404,9 @@ pub struct AskWire {
     /// Asks with an answer pressed and not sent yet (#1269).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending: BTreeMap<String, Pending>,
+    /// The card of each open ask passed on to the operator (#1750); it is in `asks` too.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passed: BTreeMap<String, String>,
 }
 
 pub mod ask_wire {
@@ -310,6 +422,10 @@ pub mod ask_wire {
             match a {
                 AskState::Open(ask) => {
                     w.asks.insert(id.clone(), ask.clone());
+                }
+                AskState::Passed(p) => {
+                    w.asks.insert(id.clone(), p.ask.clone());
+                    w.passed.insert(id.clone(), p.card.clone());
                 }
                 AskState::Pending(p) => {
                     match &p.prior {
@@ -350,6 +466,12 @@ pub mod ask_wire {
                 .into_iter()
                 .map(|(id, p)| (id, AskState::Pending(p))),
         );
+        for (id, card) in w.passed {
+            if let Some(AskState::Open(ask)) = out.get(&id) {
+                let ask = ask.clone();
+                out.insert(id, AskState::Passed(Passed { ask, card }));
+            }
+        }
         Ok(out)
     }
 }
@@ -421,6 +543,9 @@ pub struct PendingAnswer {
     pub until: DateTime<Utc>,
     pub by: String,
     pub at: DateTime<Utc>,
+    /// The held tick (#1741).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
 }
 
 impl From<&Pending> for PendingAnswer {
@@ -432,6 +557,7 @@ impl From<&Pending> for PendingAnswer {
             until: p.hold.until,
             by: p.by.clone(),
             at: p.at,
+            avoidable: p.avoidable,
         }
     }
 }
@@ -439,7 +565,7 @@ impl From<&Pending> for PendingAnswer {
 impl State {
     /// Whether `writer` may write the `ask.withdrawn` for `ask`: it is the asker, sits on the
     /// asker's lead chain, or holds the root-coordinator role; a host's escalation, any host or
-    /// the root coordinator.
+    /// the root coordinator, and one about a PR's review rounds also a lead of that work (#1326).
     /// The hub refuses anyone else.
     pub fn may_withdraw(&self, writer: &str, ask: &Ask) -> bool {
         let root = self
@@ -448,14 +574,123 @@ impl State {
             .is_some_and(|r| r.level == Level::RootCoordinator);
         // A host's escalation is the root's host's to withdraw, and the root may have moved.
         if ask.by.starts_with("host:") {
-            return root || writer.starts_with("host:");
+            return root || writer.starts_with("host:") || self.leads_review(writer, ask);
         }
         writer == ask.by || self.chain(&ask.by).contains(&writer) || root
     }
 
+    /// Whether `writer` leads the work of the PR that `ask` calls too wide to converge. A host
+    /// from before #1326 raises such an ask; a newer one tells the lead.
+    fn leads_review(&self, writer: &str, ask: &Ask) -> bool {
+        let Some(pr) = ask
+            .cause
+            .as_deref()
+            .and_then(|c| c.strip_prefix("review-rounds:"))
+            .and_then(|c| c.rsplit_once('@'))
+            .map(|(pr, _)| pr)
+        else {
+            return false;
+        };
+        let Some((repo, n)) = pr.rsplit_once('#') else {
+            return false;
+        };
+        let of_worker = n
+            .parse()
+            .ok()
+            .and_then(|n| self.implementer_of(repo, n))
+            .is_some_and(|who| self.chain(who).contains(&writer));
+        of_worker || self.leads_domain(writer, repo)
+    }
+
+    /// Whether `writer`, an agent, may answer `ask` (#1750): the question is for an agent, and
+    /// `writer` is that agent, after renames and handoffs, or the root coordinator. Never the
+    /// asker, never an approval, and it does not matter who else is up.
+    pub fn may_answer(&self, writer: &str, ask: &Ask) -> bool {
+        let Some(to) = ask.addressee.as_deref() else {
+            return false;
+        };
+        let asker = writer == ask.by || writer == self.running_now(&ask.by);
+        let lead = self.recipient(to).map(|l| self.running_now(l));
+        !asker && (lead.as_deref() == Some(writer) || self.coordinator() == Some(writer))
+    }
+
+    /// Whom `ask` waits on now (#1750), computed and never stored: its addressee when it is up,
+    /// else the root coordinator when up, else the operator (`None`), so no question is lost.
+    pub fn answerer(&self, ask: &Ask) -> Option<String> {
+        let to = self.recipient(ask.addressee.as_deref()?);
+        let asker = self.running_now(&ask.by);
+        to.map(|l| self.running_now(l))
+            .into_iter()
+            .chain(self.coordinator().map(str::to_string))
+            .find(|a| *a != asker && self.agents.contains_key(a))
+    }
+
+    /// Whom a question `me` raises is for (#1750): an implementer's goes to its lead, one with no
+    /// lead to the coordinator. `None`: the operator, as for anyone else, and for an implementer
+    /// whose lead is a person.
+    pub fn addressee_of(&self, me: &str) -> Option<String> {
+        if self.roles.get(me)?.level != Level::Implementer {
+            return None;
+        }
+        match self.tree_lead(me) {
+            Some(l) if l != COORDINATOR && !crate::event::is_agent_id(&l) => None,
+            Some(l) => Some(l),
+            None => Some(COORDINATOR.into()),
+        }
+    }
+
+    /// The questions waiting on the agents under `prefix` (one host's session, `agent_prefix`) to ring again (#1750), as `(ask, whom, question)`: after
+    /// `min` without an answer the one it waits on, after twice that the root coordinator. It
+    /// never becomes the operator's by this.
+    pub fn asks_to_ring<'a>(
+        &'a self,
+        prefix: &str,
+        now: DateTime<Utc>,
+        min: chrono::Duration,
+    ) -> Vec<(&'a String, String, &'a Ask)> {
+        self.asks
+            .iter()
+            .filter_map(|(id, a)| match a {
+                AskState::Open(a) if a.addressee.is_some() => Some((id, a)),
+                _ => None,
+            })
+            .filter_map(|(id, a)| {
+                let waits_on = self.answerer(a)?;
+                let to = if !a.rung_lead {
+                    (now - a.since >= min).then_some(waits_on)?
+                } else {
+                    let root = self.coordinator()?;
+                    let due = !a.rung_root && now - a.since >= min * 2;
+                    (due && root != waits_on && root != a.by).then(|| root.to_string())?
+                };
+                to.starts_with(prefix).then_some((id, to, a))
+            })
+            .collect()
+    }
+
+    /// A host's `STILL-WAITING` about the question `ask`.
+    pub(super) fn ask_rung(&mut self, ask: &str) {
+        if let Some(AskState::Open(a)) = self.asks.get_mut(ask) {
+            if a.rung_lead {
+                a.rung_root = true;
+            }
+            a.rung_lead = true;
+        }
+    }
+
+    /// The ask of `a`, while the operator is the one it waits on: not one for a lead that can
+    /// take it, nor one another card passes on (#1750).
+    pub fn operators_open<'a>(&self, a: &'a AskState) -> Option<&'a Ask> {
+        if matches!(a, AskState::Passed(_)) {
+            return None;
+        }
+        a.open().filter(|a| self.answerer(a).is_none())
+    }
+
     /// The questions the board's Inbox shows: asks from any agent with a declared role (an
     /// implementer's too, #1181) or a host's escalation (#567), open first, then the answered
-    /// ones. Agents with no declared role go through their lead.
+    /// ones. Agents with no declared role go through their lead. A question for an agent shows
+    /// only while nobody but the operator can take it, and an agent's answer never (#1750).
     pub fn inbox(&self) -> Vec<InboxItem> {
         // A host's escalation rings the root: it shows at the root's level.
         let level = |by: &str| {
@@ -467,6 +702,9 @@ impl State {
         self.asks
             .iter()
             .filter_map(|(id, a)| match a {
+                AskState::Passed(_) => None,
+                AskState::Open(_) if self.operators_open(a).is_none() => None,
+                AskState::Answered(x) if x.by.is_some() => None,
                 AskState::Open(ask) => Some(InboxItem {
                     id: id.clone(),
                     level: level(&ask.by)?,
@@ -546,7 +784,7 @@ impl State {
             let (repo, n) = r.split_once('#')?;
             Some((repo, n.parse::<u64>().ok()?))
         });
-        let task = work.and_then(|(repo, n)| self.tasks.get(&crate::spawn::task_id(repo, n)));
+        let task = work.and_then(|(repo, n)| self.tasks.get(&crate::state::task_id(repo, n)));
         let named = ask
             .lead
             .clone()
@@ -625,7 +863,7 @@ impl State {
     /// The [`State::task_lead`] of the task `reference` names.
     fn reference_lead(&self, reference: Option<&str>) -> Option<String> {
         let (repo, n) = reference?.split_once('#')?;
-        let id = crate::spawn::task_id(repo, n.parse().ok()?);
+        let id = crate::state::task_id(repo, n.parse().ok()?);
         self.task_lead(self.tasks.get(&id)?)
     }
 
@@ -648,7 +886,7 @@ impl State {
     /// Whether answering `ask` unblocks work: a host's escalation (a stall only a person can
     /// clear), or its task is in the `blocked_by` of another task that is still open.
     pub fn ask_blocks(&self, ask: &Ask) -> bool {
-        ask.cause.is_some()
+        ask.cause.is_some() && !ask.cleanup_offer()
             || ask.task.as_ref().is_some_and(|t| {
                 self.tasks.values().any(|o| {
                     o.blocked_by.contains(t) && !matches!(o.phase, TaskPhase::Finished { .. })
@@ -670,7 +908,7 @@ impl State {
             .mail
             .iter()
             .map(|(id, m)| (id, &m.msg))
-            .filter(|(_, m)| m.carries_answer() && m.reference == ask && m.since >= a.at)
+            .filter(|(_, m)| m.carries_answer_of(a) && m.reference == ask && m.since >= a.at)
             .collect();
         tells.sort_by_key(|(id, m)| (m.since, *id));
         tells
@@ -679,19 +917,14 @@ impl State {
     /// The host saw `tell` taken, or its recipient read it. Whoever takes a doorbell that carries
     /// an answer, the asker or one it was handed on to, acks the answer (#1350).
     pub(super) fn answer_taken(&mut self, tell: &str, at: DateTime<Utc>) {
-        let answer = self
-            .mail
-            .get(tell)
-            .map(|m| &m.msg)
-            .filter(|m| m.carries_answer())
-            .and_then(|m| {
-                let a = match self.asks.get(&m.reference)? {
-                    AskState::Answered(a) => a,
-                    AskState::Pending(p) => p.prior.as_deref()?,
-                    _ => return None,
-                };
-                (m.since >= a.at).then(|| a.msg.clone())
-            });
+        let answer = self.mail.get(tell).map(|m| &m.msg).and_then(|m| {
+            let a = match self.asks.get(&m.reference)? {
+                AskState::Answered(a) => a,
+                AskState::Pending(p) => p.prior.as_deref()?,
+                _ => return None,
+            };
+            (m.carries_answer_of(a) && m.since >= a.at).then(|| a.msg.clone())
+        });
         let msg = answer.as_deref().unwrap_or(tell);
         for a in self.asks.values_mut() {
             if let Some(next) = a.next(&AskMove::Delivered { msg, at }) {
@@ -727,6 +960,19 @@ impl State {
         let ts = e.ts;
         match k {
             Known::AskRaised(d) => {
+                // A card passes on what its writer may answer; the operator's card alone does.
+                if d.addressee.is_none() {
+                    for id in &d.passes {
+                        let may = (self.asks.get(id))
+                            .is_some_and(|a| self.may_answer(&e.actor.id, a.ask()));
+                        if may
+                            && let Some(ask) = self.asks.get_mut(id)
+                            && let Some(next) = ask.next(&AskMove::Passed { card: &e.id })
+                        {
+                            *ask = next;
+                        }
+                    }
+                }
                 self.asks.insert(
                     e.id.clone(),
                     AskState::Open(Ask {
@@ -742,14 +988,31 @@ impl State {
                         not_urgent: d.not_urgent,
                         lead: d.lead.clone(),
                         reference: d.reference.clone(),
+                        rule: d.rule.clone(),
+                        why: d.why.clone(),
+                        addressee: d.addressee.clone(),
+                        passes: d.passes.clone(),
+                        rung_lead: false,
+                        rung_root: false,
                         since: ts,
                     }),
                 );
+                if e.actor.kind == ActorKind::Host
+                    && d.cause
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("root-idle@"))
+                {
+                    self.carded_for = self.coordinator_work_ids(ts);
+                }
             }
             Known::AskAnswered(d) => {
+                let agent = (e.actor.kind == ActorKind::Agent).then_some(e.actor.id.as_str());
                 if let Some(re) = &e.re
+                    && agent.is_none_or(|w| {
+                        (self.asks.get(re)).is_some_and(|a| self.may_answer(w, a.ask()))
+                    })
                     && let Some(ask) = self.asks.get_mut(re)
-                    && let Some(next) = ask.next(&AskMove::Answered { d, at: ts })
+                    && let Some(next) = ask.next(&AskMove::Answered { d, agent, at: ts })
                 {
                     *ask = next;
                 }
@@ -759,11 +1022,31 @@ impl State {
                     && let Some(ask) = self.asks.get_mut(re)
                     && let Some(next) = ask.next(&AskMove::Withdrawn {
                         reason: &d.reason,
+                        answer: d.answer.as_deref(),
                         by: &e.actor.id,
                         at: ts,
                     })
                 {
                     *ask = next;
+                    if matches!(ask, AskState::Withdrawn(_)) {
+                        for other in self.asks.values_mut() {
+                            // Answered in chat: the questions are closed with that answer, not
+                            // put back to the lead as if nobody had answered.
+                            let moved = match other {
+                                AskState::Passed(p) if p.card == *re && d.answer.is_some() => other
+                                    .next(&AskMove::Withdrawn {
+                                        reason: &d.reason,
+                                        answer: d.answer.as_deref(),
+                                        by: &e.actor.id,
+                                        at: ts,
+                                    }),
+                                _ => other.next(&AskMove::Returned { card: re }),
+                            };
+                            if let Some(next) = moved {
+                                *other = next;
+                            }
+                        }
+                    }
                 }
             }
             Known::AnswerHeld(d) => {
@@ -857,10 +1140,18 @@ mod tests {
     use crate::event::*;
     use crate::state::tests::{agent_ev, ev, role, role_led};
 
+    fn host_ev(body: Known) -> Event {
+        ev(ActorKind::Host, body).into_event()
+    }
+
     fn raised(question: &str) -> AskRaised {
         AskRaised {
+            addressee: None,
+            passes: vec![],
             note_options: vec![],
             not_urgent: false,
+            rule: None,
+            why: None,
             lead: None,
             reference: None,
             question: question.into(),
@@ -871,13 +1162,177 @@ mod tests {
         }
     }
 
+    /// #1750: who may answer a question for a lead, whom it waits on, and what the operator
+    /// sees of it: folded from events, as the hub replays them.
+    #[test]
+    fn an_agent_answers_only_a_question_for_it() {
+        let (root, lead, asker, other) = (
+            "agent:h/s/root",
+            "agent:h/s/lead",
+            "agent:h/s/a",
+            "agent:h/s/x",
+        );
+        let mut s = State::default();
+        s.apply(&role(root, Level::RootCoordinator));
+        s.apply(&role_led(asker, Level::Implementer, Some(lead)));
+        for id in [root, lead, asker, other] {
+            s.apply(&host_ev(Known::AgentUp(AgentUp {
+                agent: id.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            })));
+        }
+        let by = |who: &str, body: Known| {
+            let mut e = agent_ev(body);
+            e.actor.id = who.into();
+            e.into_event()
+        };
+        let ask = |to: Option<&str>, passes: Vec<String>| {
+            by(
+                if passes.is_empty() { asker } else { lead },
+                Known::AskRaised(AskRaised {
+                    addressee: to.map(Into::into),
+                    passes,
+                    ..raised("q")
+                }),
+            )
+        };
+        let answer = |who: &str, re: &str, approve: bool| {
+            let mut e = by(
+                who,
+                Known::AskAnswered(AskAnswered {
+                    avoidable: None,
+                    answer: "a".into(),
+                    approve,
+                    approves: None,
+                    msg: "m".into(),
+                }),
+            );
+            e.re = Some(re.into());
+            e
+        };
+        let withdraw = |re: &str| {
+            let mut e = by(
+                lead,
+                Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
+                    reason: "r".into(),
+                }),
+            );
+            e.re = Some(re.into());
+            e
+        };
+
+        // For the operator: no agent answers it.
+        let theirs = ask(None, vec![]);
+        s.apply(&theirs);
+        s.apply(&answer(lead, &theirs.id, false));
+        assert!(s.asks[&theirs.id].open().is_some());
+
+        // For the lead: not on the operator's board, and only the lead or the root answers it.
+        let q = ask(Some(lead), vec![]);
+        s.apply(&q);
+        assert!(!s.inbox().iter().any(|i| i.id == q.id));
+        for who in [asker, other] {
+            s.apply(&answer(who, &q.id, false));
+        }
+        s.apply(&answer(lead, &q.id, true));
+        assert!(s.asks[&q.id].open().is_some(), "nobody else, no approval");
+
+        // The lead gone: the root; the root gone too: the operator, on the board.
+        let waits_on = |s: &State| s.answerer(s.asks[&q.id].ask());
+        let down = |agent: &str| {
+            host_ev(Known::AgentDown(AgentDown {
+                agent: agent.into(),
+                reason: None,
+                session: None,
+            }))
+        };
+        assert_eq!(waits_on(&s).as_deref(), Some(lead));
+        let mut gone = s.clone();
+        gone.apply(&down(lead));
+        assert_eq!(waits_on(&gone).as_deref(), Some(root));
+        gone.apply(&down(root));
+        assert_eq!(waits_on(&gone), None);
+        assert!(gone.inbox().iter().any(|i| i.id == q.id));
+
+        // Passed on: it waits on the card, comes back when the card is withdrawn, and a card
+        // by another agent passes nothing.
+        let card = ask(None, vec![q.id.clone()]);
+        let mut foreign = card.clone();
+        foreign.id = "01J0000000000000000000000X".into();
+        foreign.actor.id = other.into();
+        s.apply(&foreign);
+        assert!(matches!(s.asks[&q.id], AskState::Open(_)));
+        s.apply(&card);
+        assert!(matches!(&s.asks[&q.id], AskState::Passed(p) if p.card == card.id));
+        assert!(!s.inbox().iter().any(|i| i.id == q.id));
+        s.apply(&answer(lead, &q.id, false));
+        assert!(matches!(s.asks[&q.id], AskState::Passed(_)));
+        s.apply(&answer(lead, &card.id, false));
+        assert!(
+            s.asks[&card.id].open().is_some(),
+            "a card is the operator's"
+        );
+        let wire = serde_json::to_value(&s).unwrap();
+        assert!(
+            wire["asks"].get(&q.id).is_some(),
+            "an older reader sees it open"
+        );
+        let back: State = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.asks[&q.id], s.asks[&q.id]);
+        s.apply(&withdraw(&card.id));
+        assert!(matches!(s.asks[&q.id], AskState::Open(_)));
+
+        // A lead renamed and a coordinator replaced lose no question; an unanswered one rings the
+        // lead again, then the coordinator, once each, and stays the lead's.
+        let min = chrono::Duration::minutes(5);
+        let t = s.asks[&q.id].ask().since;
+        let rings = |s: &State, at: i32| {
+            (s.asks_to_ring("agent:h/s/", t + min * at, min).into_iter())
+                .filter(|(id, ..)| **id == q.id)
+                .map(|(_, to, _)| to)
+                .collect::<Vec<_>>()
+        };
+        let mut r = s.clone();
+        assert!(rings(&r, 0).is_empty());
+        assert_eq!(rings(&r, 1), [lead]);
+        // Another session's host on the same machine rings nothing.
+        assert!(r.asks_to_ring("agent:h/t/", t + min, min).is_empty());
+        r.ask_rung(&q.id);
+        assert!(rings(&r, 1).is_empty());
+        assert_eq!(rings(&r, 2), [root]);
+        r.ask_rung(&q.id);
+        assert!(rings(&r, 9).is_empty());
+        r.roles.remove(root);
+        r.apply(&role(other, Level::RootCoordinator));
+        r.apply(&down(lead));
+        assert_eq!(r.answerer(r.asks[&q.id].ask()).as_deref(), Some(other));
+        r.renamed.insert(lead.into(), "agent:h/s/lead2".into());
+        r.agents
+            .insert("agent:h/s/lead2".into(), r.agents[root].clone());
+        assert_eq!(
+            r.answerer(r.asks[&q.id].ask()).as_deref(),
+            Some("agent:h/s/lead2")
+        );
+        assert!(r.may_answer("agent:h/s/lead2", r.asks[&q.id].ask()));
+
+        // The lead's answer is kept as the lead's, off the board, and the first one stays.
+        s.apply(&answer(lead, &q.id, false));
+        s.apply(&answer(root, &q.id, false));
+        assert_eq!(s.asks[&q.id].answered().unwrap().by.as_deref(), Some(lead));
+        assert!(!s.inbox().iter().any(|i| i.id == q.id));
+    }
+
     /// #1415: an asker is gone when it is down and no agent that is up has its place; the card
     /// then says who gets the answer, as the hub hands it on.
     #[test]
     fn an_inbox_card_says_when_its_asker_is_gone() {
         let (root, lead, asker) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/s/a");
         let host = |s: &mut State, body: Known| {
-            s.apply(&crate::state::tests::ev(ActorKind::Host, body).into_event());
+            s.apply(&host_ev(body));
         };
         let up = |s: &mut State, id: &str| {
             host(
@@ -994,7 +1449,7 @@ mod tests {
             crate::state::task_for_test("r", "Fix the login", TaskState::Working, None, t0);
         work.lead = Some("agent:h/s/lead-1".into());
         work.url = Some("https://github.com/o/r/issues/7".into());
-        s.tasks.insert(crate::spawn::task_id("o/r", 7), work);
+        s.tasks.insert(crate::state::task_id("o/r", 7), work);
         let raise = |s: &mut State, r: AskRaised| {
             let e = agent_ev(Known::AskRaised(r));
             let id = e.id.clone();
@@ -1236,8 +1691,12 @@ mod tests {
         let bid = b.id.clone();
         s.apply(&b.into_event());
         let ask = agent_ev(Known::AskRaised(AskRaised {
+            addressee: None,
+            passes: vec![],
             note_options: vec![],
             not_urgent: false,
+            rule: None,
+            why: None,
             lead: None,
             reference: None,
             question: "a or b?".into(),
@@ -1293,8 +1752,12 @@ mod tests {
         let mut e = ev(
             ActorKind::Agent,
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: q.into(),
@@ -1345,6 +1808,7 @@ mod tests {
         let mut w = ev(
             ActorKind::Agent,
             Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
                 reason: "merged already".into(),
             }),
         )
@@ -1412,6 +1876,7 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "b".into(),
                 approve: false,
                 approves: None,
@@ -1475,6 +1940,7 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "b".into(),
                 approve: false,
                 approves: None,
@@ -1506,6 +1972,7 @@ mod tests {
             ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    avoidable: None,
                     answer: answer.into(),
                     approve: false,
                     approves: None,
@@ -1544,7 +2011,10 @@ mod tests {
         s.apply(
             &ev(
                 ActorKind::Agent,
-                Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }),
+                Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
+                    reason: "x".into(),
+                }),
             )
             .re(&aid)
             .into_event(),
@@ -1564,7 +2034,10 @@ mod tests {
         s.apply(
             &ev(
                 ActorKind::Agent,
-                Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }),
+                Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
+                    reason: "x".into(),
+                }),
             )
             .re(&ask2.id)
             .into_event(),
@@ -1614,6 +2087,8 @@ mod tests {
         let open = s.asks[&raised.id].clone();
         let ask = open.ask().clone();
         let given = |answer: &str, msg: &str, hold: Option<AnswerHold>| Answered {
+            by: None,
+            avoidable: None,
             ask: ask.clone(),
             answer: answer.into(),
             approve: false,
@@ -1630,6 +2105,7 @@ mod tests {
         };
         let pend = |held: &str, answer: &str, prior: Option<Answered>| {
             AskState::Pending(Pending {
+                avoidable: None,
                 ask: ask.clone(),
                 hold: hold(held),
                 answer: answer.into(),
@@ -1646,12 +2122,23 @@ mod tests {
         };
         let old = given("old", "m-old", None);
         let withdrawn = AskState::Withdrawn(Withdrawn {
+            answer: None,
             ask: ask.clone(),
             reason: "r".into(),
             by: "agent:h/s/dl".into(),
             at: t0,
         });
+        let for_lead = Ask {
+            addressee: Some("agent:h/s/dl".into()),
+            ..ask.clone()
+        };
+        let passed = AskState::Passed(Passed {
+            ask: for_lead.clone(),
+            card: "c1".into(),
+        });
         let states = [
+            ("for-lead", AskState::Open(for_lead.clone())),
+            ("passed", passed.clone()),
             ("open", open.clone()),
             ("pending", pend("h1", "b", None)),
             ("change", pend("h1", "b", Some(old.clone()))),
@@ -1660,6 +2147,7 @@ mod tests {
         ];
 
         let held = |replaces: Option<&str>| AnswerHeld {
+            avoidable: None,
             answer: "c".into(),
             approve: false,
             replaces: replaces.map(str::to_string),
@@ -1667,6 +2155,7 @@ mod tests {
             until,
         };
         let answered = |answer: &str| AskAnswered {
+            avoidable: None,
             answer: answer.into(),
             approve: false,
             approves: None,
@@ -1681,18 +2170,47 @@ mod tests {
             at: t0,
         };
         let undo = |held, at| AskMove::Undone { held, at };
+        let agent_send = |d| AskMove::Answered {
+            d,
+            agent: Some("agent:h/s/dl"),
+            at: t0,
+        };
+        let approval = AskAnswered {
+            approve: true,
+            ..answered("b")
+        };
         let moves = [
+            ("pass", AskMove::Passed { card: "c1" }),
+            ("return", AskMove::Returned { card: "c1" }),
+            ("return-other", AskMove::Returned { card: "c0" }),
+            ("agent-send", agent_send(&same)),
+            ("agent-approve", agent_send(&approval)),
             ("press", press(&first)),
             ("press-change", press(&change)),
             ("press-stale", press(&stale)),
             ("undo", undo("h1", t0)),
             ("undo-late", undo("h1", late)),
             ("undo-other", undo("h0", t0)),
-            ("send", AskMove::Answered { d: &same, at: t0 }),
-            ("send-other", AskMove::Answered { d: &other, at: t0 }),
+            (
+                "send",
+                AskMove::Answered {
+                    d: &same,
+                    agent: None,
+                    at: t0,
+                },
+            ),
+            (
+                "send-other",
+                AskMove::Answered {
+                    d: &other,
+                    agent: None,
+                    at: t0,
+                },
+            ),
             (
                 "withdraw",
                 AskMove::Withdrawn {
+                    answer: None,
                     reason: "r",
                     by: "agent:h/s/dl",
                     at: t0,
@@ -1715,7 +2233,44 @@ mod tests {
         ];
 
         let sent = |answer: &str, hold| AskState::Answered(given(answer, "m-new", hold));
+        let of_lead = |a: Answered| Answered {
+            ask: for_lead.clone(),
+            ..a
+        };
+        let withdrawn_lead = AskState::Withdrawn(Withdrawn {
+            answer: None,
+            ask: for_lead.clone(),
+            reason: "r".into(),
+            by: "agent:h/s/dl".into(),
+            at: t0,
+        });
+        let pend_lead = |answer: &str| match pend("h2", answer, None) {
+            AskState::Pending(p) => AskState::Pending(Pending {
+                ask: for_lead.clone(),
+                ..p
+            }),
+            other => other,
+        };
+        let sent_lead = |answer: &str| AskState::Answered(of_lead(given(answer, "m-new", None)));
+        let by_agent = AskState::Answered(Answered {
+            by: Some("agent:h/s/dl".into()),
+            ..of_lead(given("b", "m-new", None))
+        });
         let legal = [
+            (("for-lead", "pass"), passed.clone()),
+            (("for-lead", "agent-send"), by_agent),
+            // A person answers it too.
+            (("for-lead", "press"), pend_lead("c")),
+            (("for-lead", "press-change"), pend_lead("c")),
+            (("for-lead", "press-stale"), pend_lead("c")),
+            (("for-lead", "send"), sent_lead("b")),
+            (("for-lead", "send-other"), sent_lead("z")),
+            (("for-lead", "withdraw"), withdrawn_lead.clone()),
+            // Passed on, it is the operator's: no agent answers it.
+            (("passed", "return"), AskState::Open(for_lead.clone())),
+            (("passed", "send"), sent_lead("b")),
+            (("passed", "send-other"), sent_lead("z")),
+            (("passed", "withdraw"), withdrawn_lead),
             // A press names what it replaces only on a change; on an open ask it is ignored.
             (("open", "press"), pend("h2", "c", None)),
             (("open", "press-change"), pend("h2", "c", None)),
@@ -1772,6 +2327,7 @@ mod tests {
             ev(
                 ActorKind::Human,
                 Known::AnswerHeld(AnswerHeld {
+                    avoidable: None,
                     answer: "b".into(),
                     approve: false,
                     replaces: replaces.map(str::to_string),
@@ -1788,6 +2344,7 @@ mod tests {
             &ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    avoidable: None,
                     answer: "a".into(),
                     approve: false,
                     approves: None,
@@ -1808,5 +2365,109 @@ mod tests {
         assert!(back.asks.values().all(|a| a.pending().is_some()));
         assert!(back.asks[&first.id].open().is_some(), "the asker waits on");
         assert!(back.asks[&change.id].open().is_none());
+    }
+
+    /// #1741, wire rule step 1: the events and the snapshot of before read, and nothing new is
+    /// written for what they do not say: a missing tick stays missing.
+    #[test]
+    fn the_old_shapes_of_an_ask_read_and_write_no_new_field() {
+        fn same<T: serde::de::DeserializeOwned + Serialize>(json: &str) {
+            let old: T = serde_json::from_str(json).unwrap();
+            let want: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_value(&old).unwrap(), want);
+        }
+        same::<AskRaised>(r#"{"question":"q"}"#);
+        same::<AskAnswered>(r#"{"answer":"a","msg":"m"}"#);
+        same::<AnswerHeld>(r#"{"answer":"a","press":"p","until":"2026-01-01T00:00:00Z"}"#);
+        same::<AskWithdrawn>(r#"{"reason":"r"}"#);
+
+        let mut s = State::default();
+        let e = ask_by("agent:h/s/dl", "q");
+        s.apply(&e);
+        let v = serde_json::to_value(&s).unwrap();
+        for field in ["rule", "why", "avoidable"] {
+            assert!(v["asks"][&e.id].get(field).is_none(), "{field}");
+        }
+        let back: State = serde_json::from_value(v).unwrap();
+        assert_eq!(back.asks, s.asks);
+    }
+
+    /// #1741: the rule and the reason stay on the ask, the tick on its answer, held or sent, and
+    /// the chat answer on a withdrawal; all of it comes back from a snapshot.
+    #[test]
+    fn the_rule_the_tick_and_the_chat_answer_reach_the_state() {
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/dl", Level::DomainLead));
+        let mut ask = ask_by("agent:h/s/dl", "q");
+        let chat = ask_by("agent:h/s/dl", "chat");
+        if let crate::event::Body::Known(Known::AskRaised(d)) = &mut ask.body {
+            d.rule = Some("merge approval".into());
+            d.why = Some("A merge needs the operator.".into());
+        }
+        s.apply(&ask);
+        s.apply(&chat);
+        let human = |body: Known, re: &str| ev(ActorKind::Human, body).re(re).into_event();
+        let held = |replaces: Option<&str>, answer: &str, avoidable: bool| {
+            human(
+                Known::AnswerHeld(AnswerHeld {
+                    answer: answer.into(),
+                    approve: false,
+                    replaces: replaces.map(str::to_string),
+                    press: answer.into(),
+                    until: chrono::Utc::now() + chrono::Duration::seconds(60),
+                    avoidable: Some(avoidable),
+                }),
+                &ask.id,
+            )
+        };
+        let sent = |answer: &str, avoidable: bool| {
+            human(
+                Known::AskAnswered(AskAnswered {
+                    answer: answer.into(),
+                    approve: false,
+                    approves: None,
+                    msg: "m".into(),
+                    avoidable: Some(avoidable),
+                }),
+                &ask.id,
+            )
+        };
+        let card = |s: &State| s.inbox().into_iter().find(|i| i.id == ask.id).unwrap();
+
+        s.apply(&held(None, "a", false));
+        assert_eq!(card(&s).pending.unwrap().avoidable, Some(false));
+        s.apply(&sent("a", false));
+        let a = card(&s).answer.unwrap();
+        assert_eq!(a.avoidable, Some(false));
+        assert_eq!(a.ask.rule.as_deref(), Some("merge approval"));
+        assert_eq!(a.ask.why.as_deref(), Some("A merge needs the operator."));
+
+        // An Undo of a change goes back to the tick of the answer in force.
+        let change = held(Some("a"), "b", true);
+        s.apply(&change);
+        s.apply(&human(
+            Known::AnswerUndone(AnswerUndone {
+                held: change.id.clone(),
+            }),
+            &ask.id,
+        ));
+        assert_eq!(card(&s).answer.unwrap().avoidable, Some(false));
+
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AskWithdrawn(AskWithdrawn {
+                    reason: "answered in chat".into(),
+                    answer: Some("yes, merge".into()),
+                }),
+            )
+            .re(&chat.id)
+            .into_event(),
+        );
+        let w = s.asks[&chat.id].withdrawal().unwrap();
+        assert_eq!(w.answer.as_deref(), Some("yes, merge"));
+
+        let back: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back.asks, s.asks);
     }
 }

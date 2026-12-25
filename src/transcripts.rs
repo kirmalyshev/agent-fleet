@@ -10,8 +10,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::program::account::{Sessions, sessions_of};
+
 /// Claude's truncation length: at it the folder name picks up a hash we cannot decode.
 const MAX_NAME: usize = 200;
+
+/// Whether an agent of `profile` leaves what this file reads.
+fn claudes(profile: &crate::fleet_config::Profile) -> bool {
+    sessions_of(&profile.kind) == Sessions::Claude
+}
 
 /// The folder name for `path` under `<config dir>/projects/` and the scratch root: every char
 /// that is not an ASCII letter or digit a `-`.
@@ -29,7 +36,7 @@ pub fn config_dir(
     home: &Path,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> PathBuf {
-    crate::spawn::profile_env_value(profile_env, unset_env, home, "CLAUDE_CONFIG_DIR", env)
+    crate::fleet_config::profile_env_value(profile_env, unset_env, home, "CLAUDE_CONFIG_DIR", env)
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"))
 }
@@ -275,6 +282,16 @@ pub fn exists(name: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && decodes_in(Path::new("/"), rest))
 }
 
+type BeforeRemove = Box<dyn Fn(&Path) + Send + Sync>;
+
+static BEFORE_REMOVE: std::sync::OnceLock<BeforeRemove> = std::sync::OnceLock::new();
+
+/// What runs on a folder `remove_dead` is about to take, set once by the host: the count of
+/// its transcripts' tokens (#1721). It stops no removal.
+pub fn before_remove(f: impl Fn(&Path) + Send + Sync + 'static) {
+    let _ = BEFORE_REMOVE.set(Box::new(f));
+}
+
 /// The folder `dir` — an exact `<root>/<enc>` — removed, returning the bytes it held; `None`
 /// when it is absent or a path the name encodes still exists (a main checkout, a dash-named
 /// sibling, a live agent's tree).
@@ -283,7 +300,10 @@ pub fn remove_dead(dir: &Path) -> Option<u64> {
     if !dir.is_dir() || exists(&name) {
         return None;
     }
-    let bytes = crate::tmpdir::size(dir);
+    if let Some(f) = BEFORE_REMOVE.get() {
+        f(dir);
+    }
+    let bytes = crate::tmpdir::sizes(dir).freed;
     std::fs::remove_dir_all(dir).ok().map(|_| bytes)
 }
 
@@ -291,7 +311,7 @@ pub fn remove_dead(dir: &Path) -> Option<u64> {
 /// projects folder and scratch dir for `wt`'s canonical path. Empty for `keep`, a profile
 /// the config does not name, or a non-claude kind.
 pub fn for_agent(
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     profile: Option<&str>,
     wt: &str,
     home: &Path,
@@ -304,7 +324,7 @@ pub fn for_agent(
     let Some(prof) = profile.and_then(|p| cfg.profiles.get(p)) else {
         return Vec::new();
     };
-    if prof.kind != "claude" {
+    if !claudes(prof) {
         return Vec::new();
     }
     let name = encode(&crate::scan::real(wt));
@@ -323,16 +343,13 @@ fn live_dirs() -> (Option<PathBuf>, PathBuf) {
         let t = crate::tmpdir::base();
         return (t.clone(), t.unwrap_or_else(|| PathBuf::from("/tmp")));
     }
-    (
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()),
-        scratch_root(),
-    )
+    (crate::tmpdir::home(), scratch_root())
 }
 
 /// `for_agent` with this process's resolution inputs (`live_dirs`) and environment, the
 /// latter scrubbed under `cfg!(test)` as the spawn does.
 pub fn for_agent_here(
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     profile: Option<&str>,
     wt: &str,
 ) -> Vec<PathBuf> {
@@ -357,10 +374,10 @@ pub fn project_dirs<'a>(
 ) -> Vec<PathBuf> {
     let mut dirs = std::collections::BTreeSet::from([home.join(".claude")]);
     for c in checkouts {
-        let Ok((cfg, _)) = crate::spawn::load_in(c, machine) else {
+        let Ok((cfg, _)) = crate::fleet_config::load_in(c, machine) else {
             continue;
         };
-        for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
+        for p in cfg.profiles.values().filter(|p| claudes(p)) {
             dirs.insert(config_dir(&p.unset_env, &p.env, home, &env));
         }
     }
@@ -411,8 +428,8 @@ pub fn config_dirs(
         if !table.contains_key("profiles") {
             continue;
         }
-        let (cfg, _) = crate::spawn::load_in(&c, machine).map_err(|e| format!("{e:#}"))?;
-        for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
+        let (cfg, _) = crate::fleet_config::load_in(&c, machine).map_err(|e| format!("{e:#}"))?;
+        for p in cfg.profiles.values().filter(|p| claudes(p)) {
             dirs.insert(config_dir(&p.unset_env, &p.env, home, &env));
         }
     }
@@ -532,7 +549,7 @@ mod tests {
 
     /// A fleet config with a claude profile, a codex profile and the `[retire]` table `src`
     /// carries — `None` for a fleet file without one.
-    fn cfg(src: Option<&str>) -> crate::spawn::FleetConfig {
+    fn cfg(src: Option<&str>) -> crate::fleet_config::FleetConfig {
         let mut f = r#"session = "s"
 brief = "b.md"
 [profiles.sonnet]
@@ -546,7 +563,7 @@ profile = "sonnet"
         if let Some(t) = src {
             f.push_str(t);
         }
-        crate::spawn::FleetConfig::parse(&f).unwrap()
+        crate::fleet_config::FleetConfig::parse(&f).unwrap()
     }
 
     #[test]

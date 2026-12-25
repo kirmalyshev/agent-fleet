@@ -4,6 +4,7 @@
 //! Outside the worktree so a tool that walks the repository never meets the agent's mktemps.
 
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Where every agent's scratch dir on this machine lives: the platform cache dir's
@@ -25,6 +26,19 @@ static KEPT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// From now on this process's `base` is inside `data_dir` (a scratch host, #1559).
 pub fn keep_inside(data_dir: &std::path::Path) {
     let _ = KEPT.set(data_dir.join("tmp"));
+}
+
+/// The home directory of the user this program runs as.
+pub(crate) fn home() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+}
+
+/// `p` with a leading `~/` as the home directory; as it is without one.
+pub(crate) fn expand(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), home()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(p),
+    }
 }
 
 /// The real scratch root, also under `cfg(test)`.
@@ -166,10 +180,186 @@ pub fn size_known(d: &Path) -> (u64, bool) {
     .fold((0, true), |(b, ok), (x, k)| (b + x, ok && k))
 }
 
+/// The size of a tree that is about to be removed (#1343).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Sizes {
+    /// As `size` counts it: every file's length, every link of it. What a kept tree holds.
+    pub held: u64,
+    /// File lengths that removing the tree frees: each file once, and none that a hard link
+    /// outside the tree still holds (a package cache's).
+    pub freed: u64,
+    /// The same in disk blocks, directories and links included: `du`'s number less the shared.
+    pub disk: u64,
+    /// False when something under the tree could not be read: the numbers are lower bounds.
+    pub exact: bool,
+    /// Of `freed` and `disk`, what is under a cargo target dir.
+    pub built: Part,
+    /// Of `freed` and `disk`, what is under a `node_modules` or a Python virtualenv.
+    pub packages: Part,
+}
+
+/// A part of `Sizes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Part {
+    pub freed: u64,
+    pub disk: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Within {
+    Other,
+    Built,
+    Packages,
+}
+
+/// A file with more than one link: the links seen under the tree, all of them, and what it holds.
+struct Linked {
+    seen: u64,
+    links: u64,
+    len: u64,
+    blocks: u64,
+    at: Within,
+}
+
+impl Sizes {
+    fn count(&mut self, within: Within, freed: u64, disk: u64) {
+        self.freed += freed;
+        self.disk += disk;
+        let part = match within {
+            Within::Other => return,
+            Within::Built => &mut self.built,
+            Within::Packages => &mut self.packages,
+        };
+        part.freed += freed;
+        part.disk += disk;
+    }
+}
+
+/// What a directory is by the mark its tool leaves; its name alone proves nothing for `target`.
+fn within(dir: &Path) -> Within {
+    match dir.file_name().and_then(|n| n.to_str()) {
+        Some("node_modules") => Within::Packages,
+        Some("target") if dir.join("CACHEDIR.TAG").is_file() => Within::Built,
+        _ if dir.join("pyvenv.cfg").is_file() => Within::Packages,
+        _ => Within::Other,
+    }
+}
+
+/// `Sizes` of `d`, symlinks not followed; a missing `d` is read and holds nothing.
+pub fn sizes(d: &Path) -> Sizes {
+    let mut out = Sizes {
+        exact: true,
+        ..Sizes::default()
+    };
+    // Files with more than one link: (links seen under `d`, all links, length, blocks, where).
+    let mut linked: std::collections::HashMap<(u64, u64), Linked> = Default::default();
+    let mut todo = vec![(d.to_path_buf(), Within::Other)];
+    while let Some((p, mut at)) = todo.pop() {
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) => {
+                out.exact &= p == d && e.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        let blocks = meta.blocks() * 512;
+        if meta.is_dir() {
+            if matches!(at, Within::Other) {
+                at = within(&p);
+            }
+            out.count(at, 0, blocks);
+            match std::fs::read_dir(&p) {
+                Ok(rd) => {
+                    for e in rd {
+                        match e {
+                            Ok(e) => todo.push((e.path(), at)),
+                            Err(_) => out.exact = false,
+                        }
+                    }
+                }
+                Err(_) => out.exact = false,
+            }
+            continue;
+        }
+        let len = if meta.is_file() { meta.len() } else { 0 };
+        out.held += len;
+        if meta.nlink() > 1 {
+            linked
+                .entry((meta.dev(), meta.ino()))
+                .or_insert(Linked {
+                    seen: 0,
+                    links: meta.nlink(),
+                    len,
+                    blocks,
+                    at,
+                })
+                .seen += 1;
+        } else {
+            out.count(at, len, blocks);
+        }
+    }
+    for l in linked.into_values() {
+        if l.seen >= l.links {
+            out.count(l.at, l.len, l.blocks);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1343: a package cache's hard link keeps the file, so removing the tree frees none of it;
+    /// a file linked twice inside the tree goes, and counts once.
+    #[test]
+    fn sizes_leaves_out_what_a_link_outside_the_tree_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let (tree, cache) = (root.path().join("tree"), root.path().join("cache"));
+        std::fs::create_dir_all(tree.join("venv")).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(tree.join("own"), [1u8; 10_000]).unwrap();
+        std::fs::hard_link(tree.join("own"), tree.join("venv/again")).unwrap();
+        std::fs::write(cache.join("pkg"), [2u8; 70_000]).unwrap();
+        std::fs::hard_link(cache.join("pkg"), tree.join("venv/pkg")).unwrap();
+        let got = sizes(&tree);
+        assert_eq!(got.held, size(&tree));
+        assert_eq!(got.held, 90_000);
+        assert_eq!(got.freed, 10_000);
+        assert!(got.exact && (10_000..70_000).contains(&got.disk), "{got:?}");
+        assert_eq!(
+            sizes(&root.path().join("none")),
+            Sizes {
+                exact: true,
+                ..Sizes::default()
+            }
+        );
+    }
     use std::process::Command;
+
+    #[test]
+    fn sizes_names_what_is_build_output_and_what_is_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let t = root.path();
+        for (path, len) in [
+            ("target/CACHEDIR.TAG", 1),
+            ("target/debug/bin", 1_000),
+            ("web/node_modules/a/i.js", 200),
+            (".venv/pyvenv.cfg", 2),
+            (".venv/lib/x.py", 30),
+            // A directory only named like a build dir is the tree's own.
+            ("src/target/mod.rs", 5_000),
+        ] {
+            let p = t.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0u8; len]).unwrap();
+        }
+        let got = sizes(t);
+        assert_eq!(got.built.freed, 1_001);
+        assert_eq!(got.packages.freed, 232);
+        assert_eq!(got.freed, 6_233);
+        assert!(got.built.disk + got.packages.disk < got.disk, "{got:?}");
+    }
 
     /// #1444: a held scratch is kept while its tree is there; a respawn under the name releases
     /// it, so the older retire's success leaves the new agent's scratch alone.

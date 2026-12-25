@@ -16,12 +16,11 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
     let sock = std::env::var_os("HERDR_SOCKET_PATH")
         .map(mux::Mux::herdr)
         .ok_or("this is no herdr pane: HERDR_SOCKET_PATH is unset")?;
-    // Without HERDR_SESSION the caller is in herdr's default session, as `kill` reads it (#762).
-    let here = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+    let here = agent_id::session_here(|k| std::env::var(k).ok()).ok_or("this is no herdr pane")?;
     if here != session {
         return Err(format!("it runs in herdr session {session}, not {here}"));
     }
-    let info = host::herdr_call(&sock, "pane.process_info", json!({ "pane_id": pane }))
+    let info = mux::herdr_call(&sock, "pane.process_info", json!({ "pane_id": pane }))
         .await
         .map_err(|e| format!("{e:#}"))?;
     let shell = info["process_info"]["shell_pid"]
@@ -31,11 +30,11 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
 }
 
 /// The tree `handoff --worktree`/`--fresh` asks for (#779); clap refuses both together.
-fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> spawn::Tree {
+fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> crate::handoff::Tree {
     match (worktree, fresh) {
-        (Some(p), _) => spawn::Tree::At(p.to_string()),
-        (None, true) => spawn::Tree::Fresh,
-        (None, false) => spawn::Tree::Recorded,
+        (Some(p), _) => crate::handoff::Tree::At(p.to_string()),
+        (None, true) => crate::handoff::Tree::Fresh,
+        (None, false) => crate::handoff::Tree::Recorded,
     }
 }
 
@@ -54,6 +53,119 @@ fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
             .get(task)
             .is_none_or(|t| !t.state().is_terminal() && t.owner().is_none())
     })
+}
+
+/// The name of the agent that writes a repository's scripts.
+fn sample_name(repo: &str) -> String {
+    let words = repo.replace('/', " ");
+    format!("scripts-{}", crate::brief::title_slug(&words, 24))
+}
+
+/// The agent already at `repo`'s scripts, up or being started: there is one at a time. By the
+/// repository of its spawn, so two names cut to the same words are not taken for one.
+fn sample_open(state: &State, repo: &str, name: &str, now: DateTime<Utc>) -> Option<String> {
+    let suffix = format!("/{name}");
+    state
+        .spawns
+        .values()
+        .filter(|s| s.request.repo == repo && s.request.agent.ends_with(&suffix))
+        .find(|s| state.agents.contains_key(&s.request.agent) || state.spawn_pending(s, now))
+        .map(|s| s.request.agent.clone())
+}
+
+/// `repo sample [owner/repo]` (#1902): the spawn that has one of the person's agents write or
+/// improve the repository's scripts, after saying what it starts. `None`: nothing to start.
+pub(crate) async fn sample_agent(
+    ctx: &Ctx,
+    repo: Option<String>,
+    profile: Option<String>,
+    yes: bool,
+) -> Result<Option<Cmd>> {
+    let repo = match repo {
+        Some(r) => r,
+        None => {
+            let cwd = std::env::current_dir()?;
+            scan::repo_of(&cwd.to_string_lossy())
+                .await
+                .and_then(|top| crate::fleet_config::slug_of(std::path::Path::new(&top)))
+                .context("not in a checkout with an origin remote: name the repository")?
+        }
+    };
+    let name = sample_name(&repo);
+    let (cfg, _) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
+    let (state, note) = caps_state(ctx).await?;
+    if let Some(n) = note {
+        eprintln!("agent-fleet: {n}");
+    }
+    if let Some(agent) = sample_open(&state, &repo, &name, Utc::now()) {
+        println!("{agent} is already on {repo}'s scripts");
+        return Ok(None);
+    }
+    let issue = crate::brief::Issue {
+        repo: repo.clone(),
+        title: "fleet scripts".into(),
+        labels: Vec::new(),
+    };
+    let overrides = spawn::Overrides {
+        profile: profile.as_deref(),
+        host: None,
+        level: None,
+    };
+    let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
+    println!(
+        "Starting an agent on {repo}: {} (profile {}) on {}. It opens a draft pull request with \
+         the scripts and never merges it.",
+        cfg.profiles[&d.profile].kind, d.profile, d.host
+    );
+    if !yes {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            bail!("not a terminal to ask in: pass --yes to start it");
+        }
+        print!("Start it? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut said = String::new();
+        std::io::stdin().read_line(&mut said)?;
+        if !matches!(said.trim(), "y" | "Y" | "yes") {
+            return Ok(None);
+        }
+    }
+    // One file for a repository, written anew each time.
+    let brief = ctx.paths.dir.join(format!("{name}.md"));
+    std::fs::create_dir_all(&ctx.paths.dir)?;
+    std::fs::write(
+        &brief,
+        format!("Repository: {repo}\n\n{}", crate::repo_scripts::BRIEF),
+    )
+    .with_context(|| format!("write {}", brief.display()))?;
+    let brief = brief.to_string_lossy().into_owned();
+    Ok(Some(sample_spawn(
+        &repo, &name, &brief, &d.profile, &d.host,
+    )?))
+}
+
+/// The `spawn` that `repo sample` runs.
+/// `profile` and `host` are what the person agreed to: the spawn decides neither again.
+fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str, host: &str) -> Result<Cmd> {
+    // `--no-queue`: a queued retry would run `repo sample` again, not the spawn.
+    let args = [
+        "agent-fleet",
+        "spawn",
+        repo,
+        "--title",
+        "fleet scripts",
+        "--name",
+        name,
+        "--brief",
+        brief,
+        "--profile",
+        profile,
+        "--host",
+        host,
+        "--no-queue",
+    ];
+    use clap::Parser;
+    Ok(Cli::try_parse_from(args)?.cmd)
 }
 
 /// The `spawn.requested` of a spawn; `queued` is the entry it retries, its `re`.
@@ -135,7 +247,7 @@ fn default_name(
     title: &str,
 ) -> String {
     if level == Level::DomainLead {
-        return spawn::title_slug(title, 32);
+        return crate::brief::title_slug(title, 32);
     }
     match (issue, reviews) {
         (Some(n), _) => format!("{prefix}{n}"),
@@ -143,7 +255,7 @@ fn default_name(
         // herdr caps an agent name at 32 characters.
         (None, None) => format!(
             "{prefix}{}",
-            spawn::title_slug(title, 32usize.saturating_sub(prefix.len()))
+            crate::brief::title_slug(title, 32usize.saturating_sub(prefix.len()))
         ),
     }
 }
@@ -212,15 +324,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     });
     let issue = match (issue_n, title) {
         (Some(_), Some(_)) => bail!("--title is for a target with no issue"),
-        (Some(n), None) => spawn::gh_issue(&repo, n).await?,
-        (None, Some(t)) => spawn::Issue {
+        (Some(n), None) => crate::brief::gh_issue(&repo, n).await?,
+        (None, Some(t)) => crate::brief::Issue {
             repo: repo.clone(),
             title: t.clone(),
             labels: Vec::new(),
         },
         (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
     };
-    let (mut cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &repo)?;
+    let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
     if reviews.is_some() {
         // A reviewer drains the review backlog, so the backlog never holds one (#565).
         cfg.review.max_waiting = None;
@@ -275,13 +387,19 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 bail!("--reviews {slug}#{pr} refused: {why}");
             }
         } else if issue_n.is_none()
-            && let Some(why) = spawn::uncounted_review(&repo, &issue.title, &d.profile)
+            && let Some(why) =
+                crate::fleet_config::uncounted_review(&repo, &issue.title, &d.profile)
         {
             bail!("{why}");
         }
     }
     let d = match decided {
         Ok(d) => d,
+        // Queued already: it waits for the multiplexer, as it waits for room.
+        Err(e) if e.downcast_ref::<spawn::CannotStart>().is_some() && queued.is_some() => {
+            eprintln!("{e:#}");
+            std::process::exit(queued::EXIT_CANNOT_START);
+        }
         Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() && !*dry_run => {
             if *no_queue {
                 eprintln!("agent-fleet: {e:#}");
@@ -325,7 +443,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 reason: reason.clone(),
             });
             let id = ctx
-                .write(Envelope::new(me, spawn::task_project(&repo), body))
+                .write(Envelope::new(me, state::task_project(&repo), body))
                 .await?;
             let place = ctx
                 .client()?
@@ -358,13 +476,13 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             &issue.title,
         )
     });
-    if let Some(why) = spawn::name_problem(&name) {
+    if let Some(why) = crate::state::name_problem(&name) {
         bail!("{why}");
     }
     // A reviewer that --reviews names counts, so the warning is not for it.
     let handmade_review = reviews
         .is_none()
-        .then(|| spawn::handmade_review_note(&cfg, &name, &issue.title, &d.profile))
+        .then(|| crate::fleet_config::handmade_review_note(&cfg, &name, &issue.title, &d.profile))
         .flatten();
     let branch_given = branch.is_some();
     let branch = branch.clone().unwrap_or_else(|| name.clone());
@@ -386,8 +504,8 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Err(e) => return Err(anyhow::anyhow!("{e:#}")),
     };
     let task = match issue_n {
-        Some(n) => spawn::task_id(&repo, n),
-        None => spawn::title_task_id(&repo, &name),
+        Some(n) => crate::state::task_id(&repo, n),
+        None => crate::brief::title_task_id(&repo, &name),
     };
     let target_ref = match issue_n {
         Some(n) => format!("{repo}#{n}"),
@@ -410,15 +528,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         ("SCOPE", scope.as_deref().unwrap_or("")),
         ("HOST", d.host.as_str()),
         ("LEVEL", &d.level.to_string()),
-        ("LEAD", &spawn::lead_name(&state, &lead)),
+        ("LEAD", &crate::handoff::lead_name(&state, &lead)),
         ("HANDOFF", ""),
     ] {
         vals.insert(k.into(), v.to_string());
     }
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
-    let brief = spawn::render(spawn::brief_body(&src), &vals)?;
-    let machine = spawn::machine_dir(&ctx.cli.instance)
+    let brief = crate::brief::render(crate::brief::brief_body(&src), &vals)?;
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let brief = match &reviews {
         Some((slug, pr)) => format!("{brief}\n{}", review_brief(slug, *pr)),
@@ -432,6 +550,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     };
     if brief.trim().is_empty() {
         bail!("the brief is empty");
+    }
+    // What the spawner wrote itself: the scope, or a whole brief file (#1750).
+    let written = brief_file
+        .as_ref()
+        .map_or_else(|| scope.as_deref().unwrap_or(""), |_| brief.as_str());
+    if d.level == Level::Implementer && sends_to_the_operator(written) {
+        eprintln!(
+            "agent-fleet: warning: your brief tells {name} to ask the operator; an implementer's question goes to its lead. Write \"bring it to me\""
+        );
     }
     if *dry_run {
         println!("spawn {target_ref} \"{}\"", issue.title);
@@ -485,7 +612,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if !state.tasks.contains_key(&task) {
         let created = Envelope::new(
             me.clone(),
-            spawn::task_project(&repo),
+            state::task_project(&repo),
             Known::TaskCreated(TaskCreated {
                 title: issue.title.clone(),
                 url: issue_n.map(|n| format!("https://github.com/{repo}/issues/{n}")),
@@ -496,7 +623,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     // What the waiting CLI may still need to assign with (a host older than #376).
     let assign = Envelope::new(
         me.clone(),
-        spawn::task_project(&repo),
+        state::task_project(&repo),
         Known::TaskAssigned(TaskAssigned {
             expect: Some(expect),
             agent: agent.clone(),
@@ -642,7 +769,7 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     };
     let state = ctx.state().await?;
     let Some((_, sp)) =
-        spawn::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
+        state::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
     else {
         bail!("{agent} has no spawn record; it was not spawned by the fleet");
     };
@@ -653,7 +780,7 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
             sp.handoff
         );
     }
-    let (mut cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &sp.request.repo)?;
+    let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &sp.request.repo)?;
     cfg.vars.extend(set.iter().cloned());
     let to = match to {
         Some(t) => t.clone(),
@@ -710,8 +837,8 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
             sp.request.name
         )),
     }
-    let title = spawn::task_title(&state, &sp).await;
-    let mut req = spawn::handoff_request(
+    let title = crate::brief::task_title(&state, &sp).await;
+    let mut req = crate::handoff::handoff_request(
         &state,
         &cfg,
         &cfg_dir,
@@ -719,13 +846,13 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
         &to,
         &note,
         &title,
-        spawn::machine_dir(&ctx.cli.instance).as_deref(),
+        crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
     )?;
-    spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
+    crate::handoff::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
     let tree = handoff_tree_of(worktree.as_deref(), *fresh);
     // On the agent's host the disk answers for its tree; elsewhere the host's scan does.
     let local = req.host == ctx.host_name();
-    spawn::handoff_tree(&state, &sp, &mut req, &tree, local)?;
+    crate::handoff::handoff_tree(&state, &sp, &mut req, &tree, local)?;
     if state.agents.contains_key(&req.agent) {
         bail!("{} is already up", req.agent);
     }
@@ -743,9 +870,37 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Whether `text` tells its reader to ask the operator, rather than not to.
+fn sends_to_the_operator(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.match_indices("ask the operator").any(|(at, _)| {
+        let before = flat[..at].trim_end_matches([' ', '"']);
+        !["never", "not", "don't"]
+            .iter()
+            .any(|no| before.ends_with(no))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1750: a brief that sends an implementer to the operator is told apart from one that
+    /// says not to.
+    #[test]
+    fn a_brief_that_sends_an_implementer_to_the_operator_is_noticed() {
+        for text in ["Ask the operator which.", "then ask  the\noperator"] {
+            assert!(sends_to_the_operator(text), "{text}");
+        }
+        for text in [
+            "bring it to me",
+            "never \"ask the operator\"",
+            "do not ask the operator",
+        ] {
+            assert!(!sends_to_the_operator(text), "{text}");
+        }
+    }
 
     #[test]
     fn a_domain_lead_is_named_for_its_job_without_prefix_or_issue() {
@@ -861,14 +1016,17 @@ mod tests {
             } => handoff_tree_of(worktree.as_deref(), fresh),
             _ => panic!("not handoff"),
         };
-        assert_eq!(f(&["agent-fleet", "handoff", "a"]), spawn::Tree::Recorded);
+        assert_eq!(
+            f(&["agent-fleet", "handoff", "a"]),
+            crate::handoff::Tree::Recorded
+        );
         assert_eq!(
             f(&["agent-fleet", "handoff", "a", "--fresh"]),
-            spawn::Tree::Fresh
+            crate::handoff::Tree::Fresh
         );
         assert_eq!(
             f(&["agent-fleet", "handoff", "a", "--worktree", "/w/t"]),
-            spawn::Tree::At("/w/t".into())
+            crate::handoff::Tree::At("/w/t".into())
         );
         assert!(
             Cli::try_parse_from(["agent-fleet", "handoff", "a", "--fresh", "--worktree", "/w"])
@@ -920,5 +1078,63 @@ mod tests {
             !spawn_fallback_may_assign(None, "task:p/1"),
             "an unreadable hub state is not proof the task is open"
         );
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+    use crate::event::{Actor, ActorKind, Envelope};
+
+    #[test]
+    fn a_repository_has_one_scripts_agent_name_a_spawn_takes() {
+        for repo in [
+            "o/demo",
+            "o/A.Very_long repository-name that goes on and on",
+        ] {
+            let name = sample_name(repo);
+            assert_eq!(crate::state::name_problem(&name), None, "{name}");
+        }
+        assert_ne!(sample_name("o1/app"), sample_name("o2/app"));
+    }
+
+    #[test]
+    fn the_spawn_it_runs_parses_and_is_never_queued() {
+        let cmd = sample_spawn("o/demo", "scripts-o-demo", "/b.md", "p", "h").unwrap();
+        let Cmd::Spawn {
+            target,
+            brief,
+            host,
+            no_queue,
+            ..
+        } = cmd
+        else {
+            panic!("not a spawn")
+        };
+        assert_eq!(target, "o/demo");
+        assert_eq!(brief, Some("/b.md".into()));
+        assert_eq!(host.as_deref(), Some("h"));
+        assert!(no_queue);
+    }
+
+    #[test]
+    fn a_pending_spawn_of_that_repository_is_the_open_one() {
+        let name = sample_name("o/demo");
+        let agent = format!("agent:h/s/{name}");
+        let request: SpawnRequested = serde_json::from_value(json!({
+            "host": "h", "repo": "o/demo", "issue": null,
+            "agent": agent, "name": name, "session": "s", "branch": name, "profile": "p",
+            "brief": "b", "why": "",
+        }))
+        .unwrap();
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/root".into(),
+        };
+        let e = Envelope::new(actor, "demo", Known::SpawnRequested(Box::new(request))).into_event();
+        let state = State::fold(std::slice::from_ref(&e));
+        let now = Utc::now();
+        assert_eq!(sample_open(&state, "o/demo", &name, now), Some(agent));
+        assert_eq!(sample_open(&state, "o/other", &name, now), None);
     }
 }

@@ -1,7 +1,7 @@
 //! `state = fold(events)`. Pure: no I/O, no clock.
 
 pub(crate) use crate::agent_id::agent_host;
-use crate::idle_state::{Episode, RingEvent};
+use crate::idle_state::{Episode, RingEvent, WakeEvent};
 use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::program::Compaction;
 use crate::proof::{self, ProofWrite};
 pub use crate::proof::{Kept, Orphan, ProcProof, Service};
 
@@ -45,6 +46,7 @@ mod spawns;
 mod succession;
 mod sweeps;
 mod tasks;
+mod tokens;
 pub(crate) use asks::*;
 pub(crate) use episodes::*;
 pub(crate) use mail::*;
@@ -55,6 +57,7 @@ pub(crate) use retire::*;
 pub(crate) use spawns::*;
 pub(crate) use succession::*;
 pub(crate) use tasks::*;
+pub use tokens::TOKEN_DAYS;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
@@ -110,6 +113,15 @@ pub struct State {
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
+    /// The tasks the coordinator was last woken for (`coordinator_work`, #1779).
+    #[serde(default)]
+    pub woken_for: BTreeSet<String>,
+    /// The tasks the last `root-idle` card was raised for (#1779).
+    #[serde(default)]
+    pub carded_for: BTreeSet<String>,
+    /// Whether the coordinator answered its last such `WAKE` (#1852).
+    #[serde(default, skip_serializing_if = "crate::idle_state::Wake::is_quiet")]
+    pub coordinator_wake: crate::idle_state::Wake,
     /// Agents' tells of the last `broadcast::LOOP_WINDOW`, for the same-text loop guard.
     #[serde(default)]
     pub recent_tells: Vec<RecentTell>,
@@ -202,6 +214,9 @@ pub struct State {
     /// The newest items disk sweeps kept (`sweep.kept`), oldest first, capped at `SWEEP_KEPT_CAP`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sweep_kept: Vec<sweeps::KeptItem>,
+    /// Tokens spent per day, agent, task and host (`tokens.used`): the newest `TOKEN_DAYS` days.
+    #[serde(default, skip_serializing_if = "tokens::Tokens::is_empty")]
+    pub tokens: tokens::Tokens,
     /// Agent programs outside the fleet on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
@@ -266,6 +281,10 @@ pub struct State {
     /// session. `crate::stall::next_never_started` is its only transition table (#659).
     #[serde(default)]
     pub never_started: BTreeMap<String, crate::stall::NeverStarted>,
+    /// Whether each profile's agents start work, keyed `host:profile` (#1881). Absent is closed
+    /// with no failure. `crate::stall::next_breaker` is its only transition table.
+    #[serde(default)]
+    pub breakers: BTreeMap<String, crate::stall::Breaker>,
     /// `episodes` in the shape served before it, so an older `ps`, `tui` or board still reads
     /// this hub. Written by `episode_move` only; nothing here reads them.
     #[serde(default)]
@@ -361,6 +380,10 @@ pub struct Host {
     /// Repositories the host says it serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
+    /// Why no agent can start there: its last report lists the multiplexer as not reached
+    /// (#1644). Only where a spawn goes reads it; the host is otherwise up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux_down: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
@@ -379,10 +402,42 @@ pub struct Host {
     /// When its last worktree scan began, as its last `host.health` said (#801).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_at: Option<DateTime<Utc>>,
+    /// Running heavy jobs, as its last `host.health` said (#1646); a report without it clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_running: Option<u32>,
+    /// Its last `host.health` said its binary was installed with Homebrew (#1834).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub homebrew: bool,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+}
+
+/// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
+pub const MUX_SUBJECT: &str = "presence";
+/// How a host's sentence about that begins.
+pub const NO_START: &str = "no agent can start here: ";
+
+/// `Host.mux_down` of one report: an entry of that kind and subject that has not recovered. Its
+/// words are only shown; a host of another version words them otherwise, and gets a sentence
+/// naming `session` instead. No entry, or no stats, says nothing.
+fn mux_down(d: &crate::event::HostHealth, session: &str) -> Option<String> {
+    // The newest of them: the list keeps one for each text, the latest last.
+    let e = d
+        .stats
+        .as_ref()?
+        .recent
+        .iter()
+        .rev()
+        .find(|e| e.kind == "herdr" && e.subject == MUX_SUBJECT && e.recovered_at.is_none())?;
+    Some(if e.text.starts_with(NO_START) {
+        e.text.clone()
+    } else {
+        format!(
+            "{NO_START}its multiplexer (session `{session}`) cannot be reached. Open it on that machine."
+        )
+    })
 }
 
 impl Host {
@@ -1430,6 +1485,7 @@ impl State {
     /// Drops what `agent`'s life that just ended left behind: what it was asked, told and
     /// seen doing. Its tasks, PRs and spawn record are the id's, and stay.
     fn end_life(&mut self, agent: &str) {
+        self.wake_move(WakeEvent::Turn { agent });
         self.waiting.remove(agent);
         self.idle.remove(agent);
         self.reports.remove(agent);
@@ -1452,9 +1508,15 @@ impl State {
         }
     }
 
+    fn wake_move(&mut self, e: WakeEvent) {
+        if let Some(next) = self.coordinator_wake.next(e) {
+            self.coordinator_wake = next;
+        }
+    }
+
     /// A host's `IDLE`/`HELD`/`UNMANAGED`. Refused for an agent that is not up, and an idle
     /// ring also for one that works or has worked since the host decided (`re`: the stretch).
-    fn host_ring(&mut self, d: &MsgSent, re: Option<&str>, ts: DateTime<Utc>) {
+    fn host_ring(&mut self, d: &MsgSent, id: &str, re: Option<&str>, ts: DateTime<Utc>) {
         let Some(a) = self.agents.get(&d.reference) else {
             return;
         };
@@ -1469,6 +1531,13 @@ impl State {
             }),
             _ => Some(RingEvent::HostIdle { at: ts }),
         };
+        if d.kind == "WAKE" && d.text.starts_with(IDLE_WITH) {
+            self.woken_for = self.coordinator_work_ids(ts);
+            self.wake_move(WakeEvent::Sent {
+                agent: &d.reference,
+                id,
+            });
+        }
         let lead = self
             .roles
             .get(&d.reference)
@@ -1543,15 +1612,18 @@ impl State {
         }
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
+            self.wake_move(WakeEvent::Turn { agent });
             self.episode_move(agent, EpisodeInput::Working);
             let cur_session = self.agents.get(agent).map(|a| a.session.clone());
-            self.never_started_move(
+            if self.never_started_move(
                 agent,
                 Some(was_started),
                 crate::stall::NeverStartedInput::Worked {
                     session: cur_session,
                 },
-            );
+            ) {
+                self.profile_worked(agent, ts);
+            }
         }
         if was != Some(state) {
             reset_ring(&mut self.idle, agent);
@@ -1633,6 +1705,17 @@ impl State {
     }
 
     pub fn apply(&mut self, e: &Event) {
+        self.fold_renamed(e);
+        // The events that can hold a task back (#1779).
+        if matches!(
+            e.body,
+            Body::Known(Known::BlockerRaised(_) | Known::AskRaised(_) | Known::DepAdded(_))
+        ) {
+            self.forget_held(e.ts);
+        }
+    }
+
+    fn fold_renamed(&mut self, e: &Event) {
         // A replica holds the copy its own host wrote, not the hub's rewrite of it: the fold
         // rewrites an id a rename replaced too, so both fold the same (#711).
         if !self.renamed.is_empty()
@@ -1766,14 +1849,16 @@ impl State {
                     self.drop_context(&d.agent, ts);
                     self.idle.remove(&d.agent);
                     self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
-                    self.never_started_move(
+                    if self.never_started_move(
                         &d.agent,
                         None,
                         crate::stall::NeverStartedInput::Up {
                             session: e.id.clone(),
                             working: d.state == AgentState::Working,
                         },
-                    );
+                    ) {
+                        self.profile_worked(&d.agent, ts);
+                    }
                 } else {
                     if old.as_ref().is_some_and(|a| a.state != d.state) {
                         reset_ring(&mut self.idle, &d.agent);
@@ -1788,14 +1873,16 @@ impl State {
                     {
                         self.stall_move(&d.agent, crate::stall::LadderInput::Reset { at: ts });
                     }
-                    self.never_started_move(
+                    if self.never_started_move(
                         &d.agent,
                         None,
                         crate::stall::NeverStartedInput::ReUp {
                             session: e.id.clone(),
                             working: d.state == AgentState::Working,
                         },
-                    );
+                    ) {
+                        self.profile_worked(&d.agent, ts);
+                    }
                 }
                 // Another pane or program: the previous one's stopped episode ends with it
                 // (#455). A host restart re-ups the same program in the same pane, whose
@@ -1819,6 +1906,7 @@ impl State {
                 if d.state == AgentState::Working {
                     self.episode_move(&d.agent, EpisodeInput::Working);
                     clear_asks(&mut self.waiting, &mut self.idle, &d.agent);
+                    self.wake_move(WakeEvent::Turn { agent: &d.agent });
                 }
                 if let Some(life) = self.agents.get(&d.agent).map(|a| a.life.clone()) {
                     for r in self.retires.values_mut() {
@@ -2101,17 +2189,15 @@ impl State {
             }
             // Hooks of an agent that is not up (a pane-id name after a rename) are dropped (#455).
             Known::AgentSignal(d) if !self.agents.contains_key(&d.agent) => {}
-            // Devin CLI fires `PreCompact` for every background compaction attempt, each
-            // retry of a rate-limited one included: it says nothing about the context (#651).
-            Known::AgentSignal(d) if d.program == "devin" && d.signal == "compacting" => {}
+            // An attempt to compact says nothing about the context of a program that fires it for
+            // every retry (#651).
+            Known::AgentSignal(d)
+                if d.signal == "compacting" && Compaction::of(&d.program) == Compaction::After => {}
             Known::AgentSignal(d) if d.signal == "context_reset" => self.note_reset(&d.agent, ts),
             Known::AgentSignal(d) => {
-                // What proves a compaction: devin's `PostCompaction` hook, which fires only
-                // on success; the others' automatic `PreCompact`.
-                let proof = if d.program == "devin" {
-                    "compacted"
-                } else {
-                    "compacting"
+                let proof = match Compaction::of(&d.program) {
+                    Compaction::Before => "compacting",
+                    Compaction::After => "compacted",
                 };
                 if d.signal == proof {
                     let c = self
@@ -2195,6 +2281,7 @@ impl State {
                     _ => (d.repos.clone(), d.claude_untrusted.clone()),
                 };
                 let starting = !known && d.disk.is_none() && d.stats.is_none();
+                let mux_down = mux_down(d, &e.project);
                 let agents = match before {
                     Some(h) if starting => h.agents,
                     _ => d.agents,
@@ -2218,12 +2305,15 @@ impl State {
                         machine: d.machine.clone(),
                         disk,
                         repos,
+                        mux_down,
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
                         renames: d.renames == Some(true),
                         succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
+                        heavy_running: d.heavy_running,
+                        homebrew: d.homebrew == Some(true),
                         ts,
                         started: d
                             .stats
@@ -2381,6 +2471,9 @@ impl State {
                         }
                     }
                     ActorKind::Host if d.kind == STILL_WAITING => {
+                        if let Some(re) = &e.re {
+                            self.ask_rung(re);
+                        }
                         if let Some(w) = self
                             .waiting
                             .values_mut()
@@ -2392,7 +2485,7 @@ impl State {
                     ActorKind::Host
                         if ["IDLE", "HELD", "UNMANAGED", "WAKE"].contains(&d.kind.as_str()) =>
                     {
-                        self.host_ring(d, e.re.as_deref(), ts);
+                        self.host_ring(d, &e.id, e.re.as_deref(), ts);
                     }
                     ActorKind::Host
                         if [
@@ -2538,8 +2631,20 @@ impl State {
                     if from_host {
                         self.answer_taken(re, ts);
                         if d.attempts != Some(0) {
+                            // A `WAKE` to the coordinator may arrive in its digest.
+                            let working = d.observed == AgentState::Working;
+                            self.wake_move(WakeEvent::Delivered {
+                                id: re,
+                                at: ts,
+                                working,
+                            });
                             self.stall_delivered(re, &d.to, ts);
                             for batched in self.batched(re) {
+                                self.wake_move(WakeEvent::Delivered {
+                                    id: &batched,
+                                    at: ts,
+                                    working,
+                                });
                                 self.stall_delivered(&batched, &d.to, ts);
                             }
                         }
@@ -2650,6 +2755,9 @@ impl State {
                 );
             }
             Known::SweepKept(_) => self.fold_sweeps(e, k),
+            // The state keeps nothing of it: `freed::Tally` reads it off the log.
+            Known::DiskFreed(_) => {}
+            Known::TokensUsed(_) => self.fold_tokens(e, k),
             Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
                 self.fold_proofs(e, k)
             }
@@ -3001,7 +3109,7 @@ impl State {
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
         self.asks.retain(|_, a| match a {
-            AskState::Open(_) | AskState::Pending(_) => true,
+            AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => true,
             AskState::Answered(a) => e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT,
             AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
         });
@@ -6384,12 +6492,12 @@ mod tests {
         // A request nobody answered within the host's pickup window is expired — derived,
         // since nothing writes it.
         let w = &s.sweeps[&id];
-        assert!(!w.expired(w.since + crate::spawn::REQUEST_MAX_AGE));
+        assert!(!w.expired(w.since + crate::state::REQUEST_MAX_AGE));
         let mut s2 = State::default();
         s2.apply(&by("host:mac", Known::TreesRequested(w.request.clone())).into_event());
         let w2 = s2.sweeps.values().next().unwrap();
         assert!(
-            w2.expired(w2.since + crate::spawn::REQUEST_MAX_AGE + chrono::Duration::seconds(1))
+            w2.expired(w2.since + crate::state::REQUEST_MAX_AGE + chrono::Duration::seconds(1))
         );
     }
 
@@ -6435,6 +6543,8 @@ mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
+                    homebrew: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -6451,6 +6561,56 @@ mod tests {
         );
         s.apply(&health(None));
         assert_eq!(s.hosts["h"].started, None, "an old host says nothing");
+    }
+
+    /// #1644: `mux_down` follows the entry's kind, subject and missing `recovered_at`, never
+    /// its words, and a report with no entry clears it.
+    #[test]
+    fn a_host_says_no_agent_can_start_there_from_the_unrecovered_entry_alone() {
+        let mut s = State::default();
+        let mut secs = 0;
+        let mut report = |entries: serde_json::Value| {
+            let data = serde_json::json!({
+                "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0,
+                "stats": { "uptime_s": 1, "max_rss_kb": 0, "cpu_ms": 0, "rings": 0,
+                    "ring_failures": 0, "herdr_errors": 1, "write_failures": 0, "spooled": 0,
+                    "recent": entries },
+            });
+            let d = serde_json::from_value(data).unwrap();
+            let mut e = ev(ActorKind::Host, Known::HostHealth(Box::new(d)));
+            secs += 10;
+            e.ts += chrono::Duration::seconds(secs);
+            let e = e.into_event();
+            s.apply(&e);
+            (s.hosts["h"].mux_down.clone(), e.project)
+        };
+        let entry = |kind: &str, subject: &str, text: &str| serde_json::json!([{ "at": Utc::now(), "kind": kind, "subject": subject, "text": text }]);
+        let own = format!("{NO_START}the herdr session `s` is not running.");
+        let got = report(entry("herdr", MUX_SUBJECT, &own)).0;
+        assert_eq!(got.as_deref(), Some(own.as_str()));
+        // A host of today words it otherwise.
+        let old = entry("herdr", "presence", "The watch on herdr's panes stopped.");
+        let (got, session) = report(old.clone());
+        let got = got.unwrap();
+        assert!(got.starts_with(NO_START), "{got}");
+        assert!(got.contains(&format!("`{session}`")), "{got}");
+        // Two ways it went unreached are two entries: the newest is shown.
+        let newer = format!("{NO_START}a newer reason.");
+        let mut two = entry("herdr", MUX_SUBJECT, &own);
+        let second = entry("herdr", MUX_SUBJECT, &newer)[0].clone();
+        two.as_array_mut().unwrap().push(second);
+        assert_eq!(report(two).0.as_deref(), Some(newer.as_str()));
+        let mut recovered = old;
+        recovered[0]["recovered_at"] = serde_json::json!(Utc::now());
+        for quiet in [
+            recovered,
+            serde_json::json!([]),
+            entry("herdr", "watch", &own),
+            entry("ring", MUX_SUBJECT, &own),
+        ] {
+            assert!(report(entry("herdr", MUX_SUBJECT, &own)).0.is_some());
+            assert_eq!(report(quiet.clone()).0, None, "{quiet}");
+        }
     }
 
     /// #1332: the report of a host that has not read its repositories yet keeps the earlier ones;
@@ -6557,6 +6717,24 @@ mod tests {
     }
 
     #[test]
+    fn host_health_says_a_homebrew_install_and_an_older_report_does_not() {
+        // The shape every host writes now: no `homebrew`.
+        let old = serde_json::json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 0});
+        let mut new = old.clone();
+        new["homebrew"] = true.into();
+        let mut s = State::default();
+        for (body, said) in [(&old, false), (&new, true), (&old, false)] {
+            let health: HostHealth = serde_json::from_value(body.clone()).unwrap();
+            s.apply(&by("host:h", Known::HostHealth(Box::new(health))).into_event());
+            assert_eq!(s.hosts["h"].homebrew, said, "{body}");
+        }
+        assert_eq!(
+            serde_json::to_value(&s.hosts["h"]).unwrap().get("homebrew"),
+            None
+        );
+    }
+
+    #[test]
     fn an_older_host_health_does_not_rewind_the_record() {
         let mut s = State::default();
         let health = |commit: &str, plus: i64| {
@@ -6576,6 +6754,8 @@ mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
+                    homebrew: None,
                     stats: None,
                 })),
             );
@@ -6877,6 +7057,8 @@ mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
+                    homebrew: None,
                     stats: None,
                 })),
             );
@@ -6928,6 +7110,8 @@ mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
+                    homebrew: None,
                     stats: None,
                 })),
             );
@@ -6984,6 +7168,8 @@ mod tests {
                 renames: None,
                 succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: None,
                 stats: None,
             })),
         )
@@ -6996,12 +7182,15 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now,
             started: None,
         };
@@ -7078,6 +7267,8 @@ mod tests {
                 renames: None,
                 succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: None,
                 stats: None,
             })),
         )
@@ -7133,8 +7324,7 @@ mod tests {
                 cores: 8,
                 memory_used: 4_000_000_000,
                 memory_total: 8_000_000_000,
-                swap_used: 0,
-                swap_total: 0,
+                ..Default::default()
             }),
             disk: Some(DiskReport {
                 sampled_at: Utc::now(),
@@ -7154,6 +7344,8 @@ mod tests {
             renames: None,
             succeeds: None,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());
@@ -7816,6 +8008,7 @@ mod tests {
             include_str!("state/spawns.rs"),
             include_str!("state/sweeps.rs"),
             include_str!("state/tasks.rs"),
+            include_str!("state/tokens.rs"),
         ];
         assert_eq!(
             sent.len(),

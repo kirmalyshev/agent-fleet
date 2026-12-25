@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::event::{AgentState, Level};
 use crate::state::{Agent, Hold, State, Worktree};
-pub(crate) use crate::state::{workers, worktree_of};
+use crate::state::{workers, worktree_of};
 use crate::ui::{ago, at, dur, hold};
 use crate::update::short;
 
@@ -84,8 +84,14 @@ pub const HUNG_FRESH: Duration = Duration::minutes(6);
 pub const HOG_FRESH: Duration = Duration::minutes(10);
 /// A stopped hot group stays visible this long.
 pub const HOG_STOPPED: Duration = Duration::hours(1);
-/// A host whose `host.health` is older than this is not compared for `build`.
+/// A host whose last `host.health` is older than this is not live (`host_live`).
 pub const HOST_LIVE: Duration = Duration::minutes(10);
+
+/// Whether a host whose last report came at `last` is live at `now`: `HOST_LIVE` old still is.
+pub fn host_live(last: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - last <= HOST_LIVE
+}
+
 /// Hosts that agree on a commit `origin/main` left behind this long are a `build` finding: the
 /// self-update (asked within 5 min, done in minutes) did not take.
 pub const BEHIND: Duration = Duration::minutes(15);
@@ -124,8 +130,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick` and `shipped` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven` and `missing` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -140,12 +146,43 @@ fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Fi
     }
 }
 
+/// #1882: what this machine lacks. `missing` is `setup::missing`'s answer.
+pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
+    missing
+        .into_iter()
+        .map(|(program, line)| finding("missing", program, line))
+        .collect()
+}
+
 /// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
 pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
     crate::shipped::stale(dir)
         .into_iter()
         .map(|s| finding("shipped", s.path.display().to_string(), s.detail(instance)))
         .collect()
+}
+
+/// This machine's Grok Build is of another major version than the fleet's guard was proven on.
+/// `here` is `setup::grok_here`'s answer.
+pub fn grok_findings(here: Option<(std::path::PathBuf, Option<String>)>) -> Vec<Finding> {
+    let major = |v: &str| v.split('.').next().map(str::to_string);
+    let proven = crate::program::grok::PROVEN_VERSION;
+    let Some((program, Some(line))) = here else {
+        return Vec::new();
+    };
+    // `grok 2.0.25 (…)`
+    let here = line.split_whitespace().nth(1).unwrap_or_default();
+    if major(here) == major(proven) {
+        return Vec::new();
+    }
+    vec![finding(
+        "unproven",
+        program.display().to_string(),
+        format!(
+            "Grok Build {here} is here; the fleet's guard was proven on {proven} and not on this \
+             major version: run scripts/grok-live-proof.sh from the agent-fleet repository"
+        ),
+    )]
 }
 
 /// Agents herdr lists in the fleet's session that the hub has no record of (`panes`: pane id and
@@ -156,7 +193,7 @@ pub fn unknown_panes(
     session: &str,
     panes: &[(String, Option<String>)],
 ) -> Vec<Finding> {
-    let prefix = crate::spawn::agent_prefix(host, session);
+    let prefix = crate::agent_id::agent_prefix(host, session);
     panes
         .iter()
         // herdr's empty name is no name (the host takes it so)
@@ -195,7 +232,7 @@ pub fn name_mismatches(
     session: &str,
     panes: &[(String, Option<String>)],
 ) -> Vec<Finding> {
-    let prefix = crate::spawn::agent_prefix(host, session);
+    let prefix = crate::agent_id::agent_prefix(host, session);
     panes
         .iter()
         .filter_map(|(pane, name)| {
@@ -204,7 +241,7 @@ pub fn name_mismatches(
                 .agents
                 .iter()
                 .find(|(id, a)| id.starts_with(&prefix) && a.pane.as_deref() == Some(pane))?;
-            let ours = crate::spawn::short(id);
+            let ours = crate::agent_id::short(id);
             if ours == name {
                 return None;
             }
@@ -296,7 +333,7 @@ pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Fi
 pub fn review_capacity(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Option<Finding> {
     // Claude workers run review subagents themselves: they need no reviewer profile.
@@ -313,7 +350,7 @@ pub fn review_capacity(
     let hosts: Vec<&String> = s
         .hosts
         .iter()
-        .filter(|(_, h)| now - h.ts <= HOST_LIVE && h.repos.iter().any(|r| r == repo))
+        .filter(|(_, h)| host_live(h.ts, now) && h.repos.iter().any(|r| r == repo))
         .map(|(n, _)| n)
         .collect();
     if implementers.is_empty() {
@@ -328,7 +365,7 @@ pub fn review_capacity(
             let Some(prof) = cfg.profiles.get(*rv) else {
                 continue;
             };
-            let kind = crate::spawn::quota_kind(prof);
+            let kind = crate::fleet_config::quota_kind(prof);
             if let Some(c) = prof
                 .cap
                 .filter(|c| crate::spawn::profile_load(s, rv, repo) >= *c as usize)
@@ -388,10 +425,10 @@ pub struct SeatIdle {
 pub fn seat_idle(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Vec<SeatIdle> {
-    let project = crate::spawn::task_project(repo);
+    let project = crate::state::task_project(repo);
     let mut queued: Vec<String> = s
         .tasks
         .iter()
@@ -487,7 +524,7 @@ impl SeatIdle {
 pub fn seat_findings(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Vec<Finding> {
     seat_idle(s, repo, cfg, now)
@@ -670,10 +707,8 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
 /// stray worktrees), with its size, owner by positive proof or unknown, and whether the owner is
 /// up. Report only.
 pub fn temp_findings(s: &State, host: &str, min: u64, procs: &crate::scan::Procs) -> Vec<Finding> {
-    let mut roots = vec![std::path::PathBuf::from("/tmp")];
-    if cfg!(target_os = "macos") {
-        roots.push(std::path::PathBuf::from("/private/tmp"));
-    }
+    let tmp = crate::platform::FACTS.tmp;
+    let roots: Vec<_> = tmp.iter().map(std::path::PathBuf::from).collect();
     let own = crate::tmpdir::cache_base();
     let cands =
         crate::tempscan::candidates(&roots, &crate::transcripts::scratch_root(), own.as_deref());
@@ -861,7 +896,7 @@ pub fn lead_findings(
 /// `watch`: the machine's `[idle]` in `dir` does not load, so this host retires no agent for
 /// an ended task (#1422).
 pub fn idle_findings(dir: &std::path::Path) -> Option<Finding> {
-    let e = crate::setup::idle_repos(dir).err()?;
+    let e = crate::fleet_config::idle_repos(dir).err()?;
     Some(finding(
         "watch",
         dir.join("fleet.toml").display().to_string(),
@@ -1213,15 +1248,6 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         })
 }
 
-/// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
-/// recipient) is answered once the lead told it something since; that is no hold, so the lead is
-/// not rung HELD with the question it already answered.
-pub(crate) fn answered(s: &State, id: &str, b: &crate::state::Blocker) -> bool {
-    b.by == id
-        && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
-        && s.told.get(id).is_some_and(|t| *t > b.since)
-}
-
 /// The intentional hold on an agent's open task: an open blocker, else an unfinished dep.
 /// `None` when no open task of its is held.
 pub fn held(s: &State, id: &str) -> Option<String> {
@@ -1230,7 +1256,7 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             continue;
         }
         for b in s.blockers.values() {
-            if b.task.as_deref() == Some(tid) && !answered(s, id, b) {
+            if b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b) {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
@@ -1252,20 +1278,9 @@ pub fn held(s: &State, id: &str) -> Option<String> {
     declared_wait(s, id)
 }
 
-/// How long after a declared wait the agent may still be seen working before the wait counts as
-/// over: the turn that raised it is still ending.
-const WAIT_GRACE: Duration = Duration::minutes(2);
-
-/// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the agent
-/// itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
+/// An agent's own `agent-fleet wait` ([`State::wait_of`]), as `held` says it.
 pub fn declared_wait(s: &State, id: &str) -> Option<String> {
-    let worked = s.agents.get(id).and_then(|a| a.worked);
-    let b = s
-        .blockers
-        .values()
-        .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
-        .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
-        .max_by_key(|b| b.since)?;
+    let b = s.wait_of(id)?;
     Some(match &b.unblocks_when {
         Some(w) => format!("held: {} · until {w}", b.what),
         None => format!("held: {}", b.what),
@@ -1430,7 +1445,7 @@ pub fn deaf(
             "{} {} from {} unread for {}m",
             m.kind,
             m.reference,
-            crate::host::short(&m.from),
+            crate::agent_id::short(&m.from),
             (now - m.since).num_minutes()
         ),
     ))
@@ -1720,7 +1735,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, h) in &s.hosts {
-        if now - h.ts > HOST_LIVE {
+        if !host_live(h.ts, now) {
             continue;
         }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
@@ -1791,8 +1806,8 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         // A lead spawned `--in-place`, or a domain lead or the root in its repository's main
         // checkout, shares it on purpose (#702, #775).
         if let Some((key, w)) = wt
-            && !crate::spawn::find_spawn(s, id)
-                .is_some_and(|sp| crate::review::borrowed(s, sp) || sp.request.in_place)
+            && !crate::state::find_spawn(s, id)
+                .is_some_and(|sp| crate::state::borrowed(s, sp) || sp.request.in_place)
             && !(w.state.path == w.state.repo
                 && s.roles
                     .get(id)
@@ -2167,11 +2182,11 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
                 h.command
                     .as_deref()
-                    .map_or("?".into(), crate::watch::short_cmd),
+                    .map_or("?".into(), crate::cmdline::short_cmd),
                 h.pid,
                 h.agent
                     .as_deref()
-                    .map(|a| format!(", {}", crate::host::short(a)))
+                    .map(|a| format!(", {}", crate::agent_id::short(a)))
                     .unwrap_or_default(),
                 h.since.map_or("?".into(), |t| ago(now, t)),
                 h.evidence.as_deref().unwrap_or("?"),
@@ -2325,7 +2340,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     // its host rang the lead (`UNMANAGED`), like `unanswered`.
     for (id, a) in &s.agents {
         if s.idle.get(id).is_some_and(|e| e.unmanaged.is_some())
-            && crate::spawn::find_spawn(s, id).is_none()
+            && crate::state::find_spawn(s, id).is_none()
         {
             let wt = worktree_of(s, a)
                 .map(|(_, w)| w.state.path.clone())
@@ -2399,48 +2414,55 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             _ => {}
         }
     }
-    // Hosts that reported lately but run different builds: one of them missed an update.
+    // A fact, not a fault: a host may be one that never runs agents (#1644).
+    for (name, h) in s.hosts.iter().filter(|(_, h)| host_live(h.ts, now)) {
+        if let Some(why) = &h.mux_down {
+            out.push(finding("host", name, why.clone()));
+        }
+    }
+    // Hosts that reported lately and missed an update they could take. That they run different
+    // builds says nothing by itself: a macOS host follows only published ones (#1751), and
+    // reports `behind_since` once it has one to take, or has waited too long for one.
     let hosts: Vec<_> = s
         .hosts
         .iter()
-        .filter(|(_, h)| now - h.ts < HOST_LIVE)
+        .filter(|(_, h)| host_live(h.ts, now))
         .collect();
-    let live: Vec<(&String, Option<&str>)> = hosts
-        .iter()
-        .map(|(n, h)| (*n, h.commit.as_deref()))
-        .collect();
-    if live.iter().any(|(_, c)| *c != live[0].1) {
-        for (name, commit) in &live {
-            let others: Vec<String> = live
+    let differ = hosts.iter().any(|(_, h)| h.commit != hosts[0].1.commit);
+    for (name, h) in &hosts {
+        let others = || {
+            let others: Vec<String> = hosts
                 .iter()
                 .filter(|(n, _)| n != name)
-                .map(|(n, c)| format!("{n} {}", short(*c)))
+                .map(|(n, h)| format!("{n} {}", short(h.commit.as_deref())))
                 .collect();
-            out.push(finding(
-                "build",
-                *name,
-                format!(
-                    "runs {}; {} (agent-fleet self-update)",
-                    short(*commit),
-                    others.join(", ")
-                ),
-            ));
-        }
-    } else {
-        // They agree, on a commit `origin/main` has moved past.
-        for (name, h) in &hosts {
-            if let Some(since) = h.behind_since.filter(|t| now - *t >= BEHIND) {
-                out.push(finding(
-                    "build",
-                    *name,
-                    format!(
-                        "runs {}, behind origin/main for {} (agent-fleet self-update)",
-                        short(h.commit.as_deref()),
-                        ago(now, since)
-                    ),
-                ));
+            others.join(", ")
+        };
+        let runs = short(h.commit.as_deref());
+        let detail = match h.behind_since.filter(|t| now - *t >= BEHIND) {
+            // It has no clone, so it is never behind and `self-update` cannot help it.
+            _ if h.homebrew && differ => format!(
+                "runs {runs}; {} ({})",
+                others(),
+                crate::cmdline::HOMEBREW_UPDATE
+            ),
+            _ if h.homebrew => continue,
+            Some(since) => format!(
+                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build)",
+                ago(now, since),
+                if differ {
+                    format!("; {}", others())
+                } else {
+                    String::new()
+                }
+            ),
+            // No commit: nothing tells what it runs, so nothing would ever call it behind.
+            None if differ && h.commit.is_none() => {
+                format!("runs {runs}; {} (agent-fleet self-update)", others())
             }
-        }
+            None => continue,
+        };
+        out.push(finding("build", *name, detail));
     }
     // In place of the line above: what the update waits for, whether or not the hosts agree.
     for (name, _) in &hosts {
@@ -3440,12 +3462,15 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
             },
@@ -3494,12 +3519,15 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
         };
@@ -3568,12 +3596,15 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now,
             started: None,
         };
@@ -3627,12 +3658,15 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
             },
@@ -3703,12 +3737,15 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now - reported_ago,
             started: None,
         };
@@ -3760,12 +3797,15 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
         };
@@ -4358,6 +4398,54 @@ mod tests {
         assert!(findings(&s, now).is_empty(), "inside the grace");
     }
 
+    /// #1751: a macOS host that waits for CI's build differs from the Linux ones for an hour at a
+    /// time, and is no finding until it says it is behind.
+    #[test]
+    fn a_host_waiting_for_a_published_build_is_no_finding_until_it_says_it_is_behind() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let host = |s: &mut State, name: &str, commit: Option<&str>, since: Option<i64>| {
+            let h = crate::state::Host {
+                disk_free: 50_000_000_000,
+                disk_total: 100_000_000_000,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: Vec::new(),
+                mux_down: None,
+                claude_untrusted: None,
+                commit: commit.map(str::to_string),
+                behind_since: since.map(|m| now - Duration::minutes(m)),
+                renames: false,
+                succeeds: false,
+                scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
+                ts: now,
+                started: None,
+            };
+            s.hosts.insert(name.into(), h);
+        };
+        host(&mut s, "linux", Some("2222222bbbb"), None);
+        host(&mut s, "mac", Some("1111111aaaa"), None);
+        assert!(findings(&s, now).is_empty(), "the ordinary wait");
+        host(&mut s, "mac", Some("1111111aaaa"), Some(120));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "mac")], "{f:#?}");
+        assert_eq!(
+            f[0].detail,
+            "runs 1111111, behind origin/main for 2h00m; linux 2222222 (agent-fleet self-update; a macOS host takes only a published build)"
+        );
+        // A host that does not say what it runs can never be called behind.
+        host(&mut s, "mac", None, None);
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "mac")], "{f:#?}");
+        assert_eq!(
+            f[0].detail,
+            "runs unknown; linux 2222222 (agent-fleet self-update)"
+        );
+    }
+
     #[test]
     fn hosts_running_different_builds_are_a_finding() {
         let now = Utc::now();
@@ -4370,12 +4458,15 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now - Duration::minutes(age),
                 started: None,
             };
@@ -4388,16 +4479,53 @@ mod tests {
             findings(&s, now).is_empty(),
             "a long-silent host is not compared"
         );
+        // At exactly `HOST_LIVE` a host is live for every finding (#1541).
+        let mut edge = s.clone();
+        host(&mut edge, "edge", Some("2222222"), HOST_LIVE.num_minutes());
+        let e = edge.hosts.get_mut("edge").unwrap();
+        e.mux_down = Some("no answer".into());
+        e.behind_since = Some(now - BEHIND);
+        let f = findings(&edge, now);
+        for kind in ["host", "build"] {
+            assert!(kinds(&f).contains(&(kind, "edge")), "{kind}: {f:#?}");
+        }
         host(&mut s, "c", None, 0);
         let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "c")], "{f:#?}");
         assert_eq!(
-            kinds(&f),
-            vec![("build", "a"), ("build", "b"), ("build", "c")],
-            "{f:#?}"
+            f[0].detail,
+            "runs unknown; a 1111111, b 1111111 (agent-fleet self-update)"
+        );
+    }
+
+    #[test]
+    fn a_homebrew_host_on_another_build_is_told_brew_upgrade_and_not_self_update() {
+        let now = Utc::now();
+        let host = |commit: &str, homebrew: bool| {
+            let body = serde_json::json!({
+                "disk_free": 50_000_000_000u64, "disk_total": 100_000_000_000u64,
+                "agents": 0, "commit": commit, "homebrew": homebrew, "ts": now,
+            });
+            serde_json::from_value::<crate::state::Host>(body).unwrap()
+        };
+        let detail = |brew: &str| {
+            let mut s = State::default();
+            s.hosts.insert("a".into(), host("1111111aaaa", false));
+            s.hosts.insert("b".into(), host(brew, true));
+            findings(&s, now)
+                .iter()
+                .filter(|f| f.kind == "build")
+                .map(|f| format!("{}: {}", f.subject, f.detail))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            detail("2222222bbbb"),
+            ["b: runs 2222222; a 1111111 (installed with Homebrew: `brew upgrade agent-fleet`)"]
         );
         assert_eq!(
-            f[2].detail,
-            "runs unknown; a 1111111, b 1111111 (agent-fleet self-update)"
+            detail("1111111aaaa"),
+            [""; 0],
+            "the same build: nothing to say"
         );
     }
 
@@ -4413,12 +4541,15 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
             };
@@ -4436,7 +4567,7 @@ mod tests {
         assert_eq!(kinds(&f), vec![("build", "a"), ("build", "b")], "{f:#?}");
         assert_eq!(
             f[0].detail,
-            "runs 1111111, behind origin/main for 40m (agent-fleet self-update)"
+            "runs 1111111, behind origin/main for 40m (agent-fleet self-update; a macOS host takes only a published build)"
         );
         // #1468: held by a merge, it is said from 10 min on, and in place of that line.
         for name in ["a", "b"] {
@@ -6011,8 +6142,7 @@ mod tests {
                     cores: 8,
                     memory_used: 1_000_000_000,
                     memory_total: 32_000_000_000,
-                    swap_used: 0,
-                    swap_total: 0,
+                    ..Default::default()
                 }),
                 disk: Some(crate::event::DiskReport {
                     sampled_at: now,
@@ -6025,12 +6155,15 @@ mod tests {
                     }],
                 }),
                 repos: Vec::new(),
+                mux_down: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
             },
@@ -6284,7 +6417,7 @@ profile = "devin"
     #[test]
     fn an_idle_agent_at_cap_while_work_queues_is_a_seat_finding() {
         let now = Utc::now();
-        let cfg = crate::spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             r#"
 session = "s"
 brief = "b.md"
@@ -6348,7 +6481,7 @@ profile = "devin"
         // Below the cap a spawn is not refused.
         s.agents
             .insert(id.into(), agent(AgentState::Idle, ago(20), "/w/a", 0, 0));
-        let roomy = crate::spawn::FleetConfig::parse(
+        let roomy = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\ncap = 2\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
@@ -6514,5 +6647,16 @@ profile = "devin"
         std::fs::create_dir(&path).unwrap();
         let bad = find(&s, "h").unwrap();
         assert!(bad.starts_with("unknown whether"), "{bad}");
+    }
+
+    #[test]
+    fn a_grok_of_another_major_version_is_named_and_the_proven_one_is_not() {
+        let here =
+            |line: Option<&str>| grok_findings(Some(("/x/grok".into(), line.map(String::from))));
+        assert!(here(Some("grok 2.9.0 (abc)")).is_empty());
+        assert!(here(None).is_empty(), "another program of that name");
+        assert!(grok_findings(None).is_empty());
+        let got = here(Some("grok 3.0.1 (abc)"));
+        assert!(got[0].detail.contains("3.0.1"), "{got:?}");
     }
 }

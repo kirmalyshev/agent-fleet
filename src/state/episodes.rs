@@ -2,6 +2,8 @@
 //! and never-started ladders, and hot and hung process reports, each with its transition table.
 
 use super::*;
+use crate::program::account::{floors, shares_rate_limit};
+use crate::program::screen::{RL_DEFAULT, retry_in};
 use chrono::Duration;
 
 /// Why a stopped agent is stopped — an `agent.stuck` cause or a program signal's stop kind,
@@ -177,10 +179,10 @@ impl SignalKind {
     /// The stop kind this signal is, with the reset its `detail` names read against `at`:
     /// a `rate_limit` with no readable wait retries in 5 min, a `quota` names one or none.
     fn stop_cause(&self, detail: Option<&str>, at: DateTime<Utc>) -> Option<EpisodeCause> {
-        let wait = || detail.and_then(crate::state::retry_in);
+        let wait = || detail.and_then(retry_in);
         Some(match self {
             Self::RateLimit => EpisodeCause::RateLimit {
-                until: Some(at + wait().unwrap_or(crate::state::RL_DEFAULT)),
+                until: Some(at + wait().unwrap_or(RL_DEFAULT)),
             },
             Self::Quota => EpisodeCause::Quota {
                 until: wait().map(|w| at + w),
@@ -880,6 +882,47 @@ impl State {
         }
     }
 
+    /// The breaker `agent`'s spawn counts for, and when it was asked for. An agent the fleet
+    /// did not spawn, or adopted, has no profile to hold anything against.
+    fn breaker_of(&self, agent: &str) -> Option<(String, DateTime<Utc>)> {
+        let sp = self.spawn_of(agent).filter(|sp| !sp.adopted)?;
+        let key = format!("{}:{}", sp.request.host, sp.request.profile);
+        Some((key, sp.since))
+    }
+
+    /// `agent` reached work for the first time: its profile starts agents there.
+    pub(super) fn profile_worked(&mut self, agent: &str, at: DateTime<Utc>) {
+        if let Some((key, _)) = self.breaker_of(agent) {
+            self.breaker_step(key, &crate::stall::BreakerInput::Worked { at });
+        }
+    }
+
+    pub(super) fn breaker_step(&mut self, key: String, input: &crate::stall::BreakerInput) {
+        if let Some(to) = crate::stall::next_breaker(self.breakers.get(&key), input) {
+            self.breakers.insert(key, to);
+        }
+    }
+
+    /// Why no agent of `profile` may be spawned on `host` now: its last ones never started.
+    pub(crate) fn profile_held(
+        &self,
+        host: &str,
+        profile: &str,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let until = self
+            .breakers
+            .get(&format!("{host}:{profile}"))?
+            .held_until()?;
+        (now < until).then(|| {
+            format!(
+                "the last agents of profile {profile} never started work; one spawn is tried \
+                 again after {}",
+                until.format("%H:%M UTC")
+            )
+        })
+    }
+
     /// Move one agent's never-started lifecycle through `stall::next_never_started`; a refused
     /// move changes nothing. When an up agent has no row yet (a pre-upgrade `/state` or
     /// synthetic test), seed from `Agent` (or `was_started`, captured before `Agent` mutated on
@@ -889,7 +932,7 @@ impl State {
         agent: &str,
         was_started: Option<bool>,
         input: crate::stall::NeverStartedInput,
-    ) {
+    ) -> bool {
         use crate::stall::{NeverStarted, NeverStartedInput};
         let seeded = !self.never_started.contains_key(agent);
         let from = self.never_started.get(agent).cloned().or_else(|| {
@@ -914,7 +957,9 @@ impl State {
         });
         match crate::stall::next_never_started(from.as_ref(), &input) {
             Some(Some(to)) => {
+                let started = to.has_started() && from.as_ref().is_none_or(|f| !f.has_started());
                 self.never_started.insert(agent.to_string(), to);
+                return started;
             }
             Some(None) => {
                 self.never_started.remove(agent);
@@ -930,6 +975,7 @@ impl State {
                 }
             }
         }
+        false
     }
 
     /// Whether `agent` is a non-queuing pane with an unread tell rung at least twice: a ring's
@@ -1000,6 +1046,12 @@ impl State {
         };
         let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
         let session = re.map(str::to_string);
+        let told = |s: &Self| {
+            s.never_started
+                .get(&agent)
+                .is_some_and(|n| n.requester_told() || n.lead_told())
+        };
+        let was_told = told(self);
         match d.kind.as_str() {
             "HUNG" | "STALLED" => self.stall_move(
                 &agent,
@@ -1019,43 +1071,62 @@ impl State {
                     msg_id: msg_id.to_string(),
                 },
             ),
-            "QUOTA" => self.never_started_move(
-                &agent,
-                None,
-                crate::stall::NeverStartedInput::QuotaTold {
-                    session,
-                    notice: crate::stall::Notice {
-                        to,
-                        at: ts,
-                        msg_id: msg_id.to_string(),
+            "QUOTA" => {
+                self.never_started_move(
+                    &agent,
+                    None,
+                    crate::stall::NeverStartedInput::QuotaTold {
+                        session,
+                        notice: crate::stall::Notice {
+                            to,
+                            at: ts,
+                            msg_id: msg_id.to_string(),
+                        },
                     },
-                },
-            ),
-            "SPAWN-FAILED" => self.never_started_move(
-                &agent,
-                None,
-                crate::stall::NeverStartedInput::RequesterTold {
-                    session,
-                    notice: crate::stall::Notice {
-                        to,
-                        at: ts,
-                        msg_id: msg_id.to_string(),
+                );
+            }
+            "SPAWN-FAILED" => {
+                self.never_started_move(
+                    &agent,
+                    None,
+                    crate::stall::NeverStartedInput::RequesterTold {
+                        session,
+                        notice: crate::stall::Notice {
+                            to,
+                            at: ts,
+                            msg_id: msg_id.to_string(),
+                        },
                     },
-                },
-            ),
-            "NEVER_STARTED" => self.never_started_move(
-                &agent,
-                None,
-                crate::stall::NeverStartedInput::LeadTold {
-                    session,
-                    notice: crate::stall::Notice {
-                        to,
-                        at: ts,
-                        msg_id: msg_id.to_string(),
+                );
+            }
+            "NEVER_STARTED" => {
+                self.never_started_move(
+                    &agent,
+                    None,
+                    crate::stall::NeverStartedInput::LeadTold {
+                        session,
+                        notice: crate::stall::Notice {
+                            to,
+                            at: ts,
+                            msg_id: msg_id.to_string(),
+                        },
                     },
-                },
-            ),
+                );
+            }
             _ => {}
+        }
+        // The first notice of a never-start counts against its profile, unless quota explains it.
+        if !was_told
+            && told(self)
+            && d.text.contains(crate::stall::NEVER_WORKED)
+            && let Some((key, asked)) = self.breaker_of(&agent)
+        {
+            let input = crate::stall::BreakerInput::NeverStarted {
+                agent: &agent,
+                asked,
+                at: ts,
+            };
+            self.breaker_step(key, &input);
         }
     }
 
@@ -1276,70 +1347,6 @@ impl State {
 /// its work moves to the profile's `on_quota`.
 pub const QUOTA_WAIT: Duration = Duration::minutes(30);
 
-/// A rate-limit line without a number waits this long before the `continue`.
-pub(crate) const RL_DEFAULT: Duration = Duration::minutes(5);
-
-/// "reset(s) in ~?N", "retry after N" and friends: the wait a rate-limit line names,
-/// including a compound one such as `4h2m29s`.
-/// Only a line that is itself about a limit — "git reset in 3 steps" is not one.
-pub(crate) fn retry_in(line: &str) -> Option<Duration> {
-    let low = line.to_lowercase();
-    if !(low.contains("limit") || low.contains("retry") || low.contains("quota")) {
-        return None;
-    }
-    for needle in ["reset", "retry after"] {
-        let Some(pos) = low.find(needle) else {
-            continue;
-        };
-        let rest = low[pos + needle.len()..]
-            .trim_start_matches(['s', ' '])
-            .trim_start();
-        let rest = if needle == "reset" {
-            let Some(r) = rest.strip_prefix("in") else {
-                continue;
-            };
-            r.trim_start().trim_start_matches('~').trim_start()
-        } else {
-            rest
-        };
-        let mut rest = rest;
-        let mut total = Duration::zero();
-        let mut parts = 0;
-        loop {
-            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits == 0 {
-                break;
-            }
-            let Ok(n) = rest[..digits].parse::<i64>() else {
-                break;
-            };
-            let after = &rest[digits..];
-            let unit = after.trim_start();
-            let letters = unit.chars().take_while(|c| c.is_ascii_alphabetic()).count();
-            let (wait, word) = match unit.chars().next() {
-                Some('s') => (Duration::seconds(n), true),
-                Some('h') => (Duration::hours(n), true),
-                Some('m') => (Duration::minutes(n), true),
-                _ => (Duration::minutes(n), false),
-            };
-            total += wait;
-            parts += 1;
-            if !word {
-                break;
-            }
-            let letters = letters.max(1);
-            rest = unit[letters..].trim_start();
-            if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                break;
-            }
-        }
-        if parts > 0 {
-            return Some(total);
-        }
-    }
-    None
-}
-
 /// When a limit `cause` stopped at `since` lifts, as `recorded_reset`.
 pub(crate) fn reset_of(cause: crate::state::EpisodeCause, since: DateTime<Utc>) -> DateTime<Utc> {
     cause.until().unwrap_or_else(|| {
@@ -1378,8 +1385,8 @@ pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     own || s.agents.get(id).is_some_and(|a| {
         a.state != crate::event::AgentState::Working
             && match a.kind.as_deref() {
-                Some("devin") => {
-                    crate::state::quota_block_reason(s, &a.host, "devin", now).is_some()
+                Some(k) if shares_rate_limit(k) => {
+                    crate::state::quota_block_reason(s, &a.host, k, now).is_some()
                 }
                 Some(k) => s
                     .quotas
@@ -1396,25 +1403,11 @@ pub(crate) fn limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
 pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
     reset_of(stop.cause, stop.since)
 }
-/// agy's 5-hour Gemini bucket must have at least this much left to start a session when its
-/// reset is far away. The weekly bucket must have at least 15% left. The figures are the issue's
-/// measured operating floor: two heavy agents can drain half a 5-hour bucket in under an hour.
-pub const AGY_5H_MIN_REMAINING_PCT: f64 = 50.0;
-
-pub const AGY_WEEK_MIN_REMAINING_PCT: f64 = 15.0;
-
-pub const AGY_FAR_RESET: chrono::Duration = chrono::Duration::minutes(30);
-
-pub const AGY_QUOTA_STALE: chrono::Duration = chrono::Duration::minutes(10);
-
-fn agy_window<'a>(q: &'a crate::state::Quota, name: &str) -> Option<&'a QuotaWindow> {
-    q.windows.iter().find(|w| w.name == name)
-}
 
 /// Why `kind` cannot start on `host` for lack of quota or login. Most kinds are blocked only by
-/// their generic exhausted state. agy is stricter because its account is shared per host and its
-/// CLI tells us both buckets: no fresh login/quota row, a logged-out probe, a 5-hour Gemini bucket
-/// under 50% with a reset over 30 minutes away, or a Gemini week under 15% all refuse the spawn.
+/// their generic exhausted state. One with `Floors` (agy) is stricter because its account is
+/// shared per host and its CLI tells us each bucket: no fresh login/quota row, a logged-out
+/// probe, or a bucket under its floor all refuse the spawn.
 pub(crate) fn quota_block_reason(
     state: &State,
     host: &str,
@@ -1423,10 +1416,11 @@ pub(crate) fn quota_block_reason(
 ) -> Option<String> {
     // Devin's free-model rate limit, read off one agent's screen, is the host's login: every
     // devin there waits for its reset (#297). Another program's `rate_limit` is its turn's.
+    let shares = shares_rate_limit(kind);
     let limited = state
         .agents
         .iter()
-        .filter(|(_, a)| kind == "devin" && a.host == host && a.kind.as_deref() == Some(kind))
+        .filter(|(_, a)| shares && a.host == host && a.kind.as_deref() == Some(kind))
         .filter_map(|(id, _)| state.episodes.get(id)?.program.as_ref())
         .filter(|p| matches!(p.cause, crate::state::EpisodeCause::RateLimit { .. }))
         .map(crate::state::recorded_reset)
@@ -1439,11 +1433,8 @@ pub(crate) fn quota_block_reason(
         ));
     }
     let q = state.quotas.get(&format!("{host}:{kind}"));
-    if kind == "agy" && q.is_none() {
-        return Some("no agy quota/login report on this host".into());
-    }
-    let q = q?;
-    if kind != "agy" {
+    let Some(floors) = floors(kind) else {
+        let q = q?;
         return if q.exhausted_at(now) {
             Some(format!("{kind} quota exhausted"))
         } else if q.state_at(now) == crate::state::QuotaState::Unknown {
@@ -1452,37 +1443,34 @@ pub(crate) fn quota_block_reason(
         } else {
             None
         };
-    }
-    if now - q.read_at > AGY_QUOTA_STALE {
-        return Some("agy quota report is stale".into());
+    };
+    let Some(q) = q else {
+        return Some(format!("no {kind} quota/login report on this host"));
+    };
+    if now - q.read_at > floors.stale {
+        return Some(format!("{kind} quota report is stale"));
     }
     if q.windows.is_empty() && q.exhausted {
-        return Some("agy is not logged in".into());
+        return Some(format!("{kind} is not logged in"));
     }
-    // Claude/GPT buckets share the report but not this profile's model: only the Gemini rows
-    // gate an agy spawn.
-    let Some(five_h) = agy_window(q, "gemini 5h") else {
-        return Some("agy quota report has no Gemini 5-hour bucket".into());
-    };
-    let five_h_remaining = 100.0 - five_h.used_pct;
-    let far = five_h
-        .resets_at
-        .is_none_or(|reset| reset - now > AGY_FAR_RESET);
-    if five_h_remaining < AGY_5H_MIN_REMAINING_PCT && far {
-        return Some(format!(
-            "agy Gemini 5-hour quota has {five_h_remaining:.0}% left and resets too far out"
-        ));
-    }
-    let Some(week) = agy_window(q, "gemini week") else {
-        return Some("agy quota report has no Gemini weekly bucket".into());
-    };
-    let week_remaining = 100.0 - week.used_pct;
-    if week_remaining < AGY_WEEK_MIN_REMAINING_PCT {
-        return Some(format!(
-            "agy Gemini weekly quota has {week_remaining:.0}% left"
-        ));
-    }
-    None
+    floors.windows.iter().find_map(|floor| {
+        let Some(w) = q.windows.iter().find(|w| w.name == floor.window) else {
+            return Some(format!("{kind} quota report has no {} bucket", floor.label));
+        };
+        let left = 100.0 - w.used_pct;
+        let near = |within| w.resets_at.is_some_and(|reset| reset - now <= within);
+        if left >= floor.min_left || floor.near_reset.is_some_and(near) {
+            return None;
+        }
+        let far = match floor.near_reset {
+            Some(_) => " and resets too far out",
+            None => "",
+        };
+        Some(format!(
+            "{kind} {} quota has {left:.0}% left{far}",
+            floor.label
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -3690,23 +3678,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_in_reads_compound_durations() {
-        assert_eq!(
-            retry_in("RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h2m29s."),
-            Some(Duration::hours(4) + Duration::minutes(2) + Duration::seconds(29))
-        );
-        assert_eq!(
-            retry_in("rate limit, retry after 30s"),
-            Some(Duration::seconds(30))
-        );
-        assert_eq!(
-            retry_in("quota resets in ~45 minutes"),
-            Some(Duration::minutes(45))
-        );
-        assert_eq!(retry_in("git reset in 3 steps"), None);
-    }
-
-    #[test]
     fn agy_spawn_quota_requires_login_and_gemini_headroom() {
         let now = Utc::now();
         let far = now + chrono::Duration::hours(2);
@@ -3833,5 +3804,100 @@ mod tests {
         p.detail = String::new();
         s.episodes.insert("agent:h/s/c-1".into(), sig);
         assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
+    }
+
+    /// #1881: the breaker is folded from the notices the log already has.
+    #[test]
+    fn three_never_starts_in_a_row_hold_a_profile_and_one_start_of_work_frees_it() {
+        use crate::event::{Actor, ActorKind, AgentUp, Envelope, Known, MsgSent, SpawnRequested};
+        use crate::stall::Breaker;
+        let t0: DateTime<Utc> = "2026-11-22T10:00:00Z".parse().unwrap();
+        let at = |min: i64| t0 + chrono::Duration::minutes(min);
+        let ev = |min: i64, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut e = Envelope::new(actor, "p", body).into_event();
+            e.ts = at(min);
+            e
+        };
+        let agent = |n: u8| format!("agent:h/s/a{n}");
+        let spawn = |s: &mut State, n: u8, min: i64| {
+            let request = SpawnRequested {
+                name: format!("a{n}"),
+                agent: agent(n),
+                ..crate::spawn::tests::req(None)
+            };
+            s.apply(&ev(min, Known::SpawnRequested(Box::new(request))));
+        };
+        let up = |s: &mut State, n: u8, min: i64, state: AgentState| {
+            let body = Known::AgentUp(AgentUp {
+                agent: agent(n),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: Some(format!("w:{n}")),
+                state,
+            });
+            s.apply(&ev(min, body));
+        };
+        let told = |s: &mut State, n: u8, min: i64, kind: &str, text: &str| {
+            let body = Known::MsgSent(MsgSent {
+                to: "agent:h/s/me".into(),
+                kind: kind.into(),
+                reference: agent(n),
+                text: text.into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            s.apply(&ev(min, body));
+        };
+        // One agent asked for, up, and reported to both as never started.
+        let dead = |s: &mut State, n: u8, min: i64, text: &str| {
+            spawn(s, n, min);
+            up(s, n, min + 1, AgentState::Idle);
+            told(s, n, min + 6, "SPAWN-FAILED", text);
+            told(s, n, min + 6, "NEVER_STARTED", text);
+        };
+        let never = "a never reached working within 5m";
+        let key = "h:devin";
+        let held = |s: &State, min: i64| s.profile_held("h", "devin", at(min)).is_some();
+
+        let mut s = State::default();
+        dead(&mut s, 1, 0, never);
+        dead(&mut s, 2, 10, never);
+        // Both notices of one agent count once.
+        assert!(matches!(
+            s.breakers.get(key),
+            Some(Breaker::Closed { fails: 2, .. })
+        ));
+        dead(&mut s, 3, 20, "a3 is out of quota until 12:00");
+        assert!(matches!(
+            s.breakers.get(key),
+            Some(Breaker::Closed { fails: 2, .. })
+        ));
+
+        // A start of work between them begins the count again.
+        spawn(&mut s, 4, 30);
+        up(&mut s, 4, 31, AgentState::Working);
+        dead(&mut s, 5, 40, never);
+        dead(&mut s, 6, 50, never);
+        assert!(!held(&s, 57));
+        dead(&mut s, 7, 60, never);
+        assert!(held(&s, 67));
+        assert!(!held(&s, 96), "30 min later one may try");
+
+        // The probe never starts: held again, the same outage.
+        dead(&mut s, 8, 100, never);
+        assert!(held(&s, 110));
+        assert_eq!(s.breakers[key].opened(), Some(at(66)));
+        // A late notice about an agent of before changes nothing.
+        let before = s.breakers[key].clone();
+        told(&mut s, 3, 111, "NEVER_STARTED", never);
+        assert_eq!(s.breakers[key], before);
+
+        // Any of them reaching work frees the profile.
+        up(&mut s, 1, 120, AgentState::Working);
+        assert!(!held(&s, 121));
     }
 }

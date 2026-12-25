@@ -1,23 +1,16 @@
 //! The host's quota: each agent program's usage read on the quota tick (agy's `/usage` probe
-//! among them) and published when it changed, and the coordinator's rotation nudge that runs on
-//! the same tick.
+//! among them, `Account::quota`) and published when it changed, and the coordinator's rotation
+//! nudge that runs on the same tick.
 
 use super::*;
+use crate::program::account::{Quota, QuotaProbe, own_account};
+use crate::program::{PROGRAMS, Program};
+use crate::provider::Provider;
 
+/// How often a key's balance is asked for.
+const BALANCE_EVERY: Duration = Duration::from_secs(300);
 /// How often the host reads each agent program's usage quota.
 pub(super) const QUOTA_EVERY: Duration = Duration::from_secs(60);
-
-/// `devin auth status` refreshes devin's cached quota; run at most this often.
-const DEVIN_STATUS_EVERY: Duration = Duration::from_secs(15 * 60);
-
-/// agy's `/usage` probe starts a CLI process; five minutes is fresh enough for the ten-minute
-/// spawn gate without multiplying its logs or process churn. The probe's own log goes to the
-/// null device, so it does not write one `cli-*.log` per read.
-const AGY_PROBE_EVERY: Duration = Duration::from_secs(5 * 60);
-#[cfg(not(windows))]
-const NULL_DEVICE: &str = "/dev/null";
-#[cfg(windows)]
-const NULL_DEVICE: &str = "NUL";
 
 /// What the quota sampler remembers between reads.
 #[derive(Default)]
@@ -26,10 +19,11 @@ pub(super) struct Quotas {
     published: HashMap<String, AgentQuota>,
     /// Sources already reported missing this run.
     missing: HashSet<String>,
-    /// When `devin auth status` last ran.
-    devin_status: Option<Instant>,
-    /// The asynchronous `agy /usage` probe; joining it never blocks the scan loop.
-    agy_probe: Job<Option<AgentQuota>>,
+    /// When each program was last run to write its file anew.
+    refreshed: HashMap<&'static str, Instant>,
+    /// The probe of each program, asynchronous: joining one never blocks the scan loop.
+    probes: HashMap<&'static str, Job<Option<AgentQuota>>>,
+    balances: Job<Vec<(String, Result<AgentQuota, String>)>>,
 }
 
 struct ProbeOutput {
@@ -99,20 +93,29 @@ async fn command_output_partial(
     })
 }
 
-/// One `agy -p "/usage"` probe. stdin is /dev/null because a logged-out CLI otherwise waits for
-/// an authentication code; the timeout kills the process rather than letting it hold the host's
-/// quota loop.
-async fn agy_probe(host: String) -> Option<AgentQuota> {
-    agy_probe_cmd(
-        Path::new("agy"),
-        host,
-        tokio::time::sleep(Duration::from_secs(20)),
-    )
-    .await
+/// Reads each key's file as a spawn does and asks its provider what it may still spend.
+async fn balances(host: String, keys: Keys, home: PathBuf) -> Vec<(String, Balance)> {
+    let mut out = Vec::new();
+    for (kind, (provider, var, path)) in keys {
+        let read = match crate::fleet_config::read_env_file(&var, &path, &home) {
+            Ok(key) => provider.balance_of(&host, &kind, &key).await,
+            Err(e) => Err(format!("{e:#}")),
+        };
+        out.push((kind, read));
+    }
+    out
 }
 
-async fn agy_probe_cmd(
+/// By quota account: whose key it is, and the variable and file that hold it.
+type Keys = BTreeMap<String, (&'static Provider, String, String)>;
+type Balance = Result<AgentQuota, String>;
+
+/// One probe of `program`. stdin is /dev/null because a logged-out CLI (agy) otherwise waits for
+/// an authentication code; `stop` kills the process rather than letting it hold the host's quota
+/// loop.
+async fn probe_once(
     program: &Path,
+    probe: &QuotaProbe,
     host: String,
     stop: impl std::future::Future<Output = ()>,
 ) -> Option<AgentQuota> {
@@ -121,23 +124,14 @@ async fn agy_probe_cmd(
     let read_at = Utc::now();
     let mut command = tokio::process::Command::new(program);
     command
-        .args([
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--log-file",
-            NULL_DEVICE,
-        ])
+        .args(probe.run.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let out = command_output_partial(command, stop).await?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    crate::quota::agy_output(&host, &stdout, read_at)
-        .or_else(|| crate::quota::agy_output(&host, &stderr, read_at))
+    let read = |bytes: &[u8]| (probe.read)(&host, &String::from_utf8_lossy(bytes), read_at);
+    read(&out.stdout).or_else(|| read(&out.stderr))
 }
 
 impl Host {
@@ -231,7 +225,7 @@ impl Host {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
         };
-        let threshold = match crate::setup::coordinator_rotate_at_tokens(dir) {
+        let threshold = match crate::fleet_config::coordinator_rotate_at_tokens(dir) {
             Ok(t) => t,
             Err(err) => {
                 if !*cfg_warned {
@@ -457,39 +451,63 @@ impl Host {
         }
     }
 
+    /// Every profile of this host's checkouts. The flag is false when one's could not be read.
+    fn every_profile(&self) -> (Vec<crate::fleet_config::Profile>, bool) {
+        let mut out = Vec::new();
+        let mut complete = true;
+        let Ok(checkouts) = self.cfg.checkouts_now() else {
+            return (out, false);
+        };
+        for checkout in checkouts.values() {
+            match crate::fleet_config::load_in(checkout, self.cfg.config_dir.as_deref()) {
+                Ok((cfg, _)) => out.extend(cfg.profiles.into_values()),
+                Err(e) => {
+                    eprintln!("quota: the profiles of a checkout are unknown: {e:#}");
+                    complete = false;
+                }
+            }
+        }
+        (out, complete)
+    }
+
+    /// Each key this host's profiles name that a known provider can be asked about (#1694).
+    fn provider_keys(&self) -> Keys {
+        let mut out = BTreeMap::new();
+        for profile in self.every_profile().0 {
+            if let Some((provider, var)) = crate::provider::of(&profile) {
+                let path = profile.env_file[&var].clone();
+                let account = crate::fleet_config::quota_kind(&profile);
+                out.insert(account, (provider, var, path));
+            }
+        }
+        out
+    }
+
     /// The claude accounts this host's profiles can start beyond the stock one: quota key and
     /// locally expanded config dir. The key uses the profile's raw configured value, matching
     /// what the routing CLI can compute without knowing this host's home directory.
     /// The flag is false when a checkout's profiles could not be read, so which files are claimed is
     /// unknown.
     fn claude_account_sources(&self) -> (Vec<(String, PathBuf)>, bool) {
-        let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) else {
+        let Some(home) = crate::tmpdir::home() else {
             return (Vec::new(), false);
         };
-        let mut out = BTreeMap::new();
-        let mut complete = true;
-        let Ok(checkouts) = self.cfg.checkouts_now() else {
-            return (Vec::new(), false);
-        };
-        for checkout in checkouts.values() {
-            let cfg = match crate::spawn::load_in(checkout, self.cfg.config_dir.as_deref()) {
-                Ok((cfg, _)) => cfg,
-                Err(e) => {
-                    eprintln!("quota: claude accounts unknown, reading the stock file only: {e:#}");
-                    complete = false;
-                    continue;
-                }
+        let mut out = BTreeSet::new();
+        let (profiles, complete) = self.every_profile();
+        for profile in profiles {
+            // Any claude profile with a config dir of its own writes its own file, whatever
+            // account it is counted under.
+            let Some(raw) = own_account(&profile.kind, &profile.env) else {
+                continue;
             };
-            for profile in cfg.profiles.values() {
-                if profile.kind != "claude" || crate::spawn::quota_kind(profile) == "claude" {
-                    continue;
-                }
-                let raw = &profile.env["CLAUDE_CONFIG_DIR"];
-                out.insert(
-                    crate::spawn::quota_kind(profile),
-                    PathBuf::from(crate::spawn::expand_tilde(raw, &home)),
-                );
+            let program = Program::of(&profile.kind);
+            if !program.is_some_and(|p| matches!(p.account.quota, Quota::StatusLine)) {
+                continue;
             }
+            out.insert((
+                crate::fleet_config::quota_kind(&profile),
+                PathBuf::from(crate::fleet_config::expand_tilde(raw, &home)),
+            ));
         }
         (out.into_iter().collect(), complete)
     }
@@ -498,32 +516,28 @@ impl Host {
     /// anything but `read_at` changed — and once at start. A source that is not there is
     /// skipped; each is logged as missing at most once per host start.
     pub(super) async fn quota_once(&self, q: &mut Quotas) {
-        // The devin CLI refreshes its own cache when a Devin starts; nudge it otherwise.
-        if q.devin_status
-            .is_none_or(|t| t.elapsed() >= DEVIN_STATUS_EVERY)
-            && on_path("devin")
-        {
-            q.devin_status = Some(Instant::now());
-            tokio::spawn(async {
-                let mut c = tokio::process::Command::new("devin");
-                c.args(["auth", "status"]);
-                let _ = crate::kill::limited(c, Duration::from_secs(30)).await;
-            });
-        }
         let host = &self.cfg.host;
-        for (kind, read) in [
-            (
-                "codex",
-                crate::quota::codex_sessions().map(|d| crate::quota::codex(host, &d)),
-            ),
-            (
-                "devin",
-                crate::quota::devin_cache().map(|d| crate::quota::devin(host, &d)),
-            ),
-        ] {
-            self.publish_quota(q, kind, read.flatten(), false).await;
+        for p in PROGRAMS {
+            let Quota::File(file) = &p.account.quota else {
+                continue;
+            };
+            if let Some(run) = &file.refresh
+                && q.refreshed
+                    .get(p.kind)
+                    .is_none_or(|t| t.elapsed() >= run.every)
+                && on_path(p.process)
+            {
+                q.refreshed.insert(p.kind, Instant::now());
+                tokio::spawn(async {
+                    let mut c = tokio::process::Command::new(p.process);
+                    c.args(run.args);
+                    let _ = crate::kill::limited(c, run.limit).await;
+                });
+            }
+            let read = (file.dir)().and_then(|d| crate::quota::from_file(host, &d, file));
+            self.publish_quota(q, p.kind, read, false).await;
         }
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let home = crate::tmpdir::home();
         let (sources, complete) = self.claude_account_sources();
         let accounts: Vec<(String, PathBuf)> = sources
             .into_iter()
@@ -544,22 +558,52 @@ impl Host {
             claude.push((kind, Some(read)));
         }
         for (kind, read) in claude {
-            self.publish_quota(q, &kind, read.flatten(), false).await;
+            // An API key has no rate limits to write: nothing is missing when it wrote none.
+            let read = read.flatten();
+            if read.is_some() || !kind.starts_with(crate::fleet_config::KEY_ACCOUNT) {
+                self.publish_quota(q, &kind, read, false).await;
+            }
         }
-        if !q.agy_probe.running()
-            && q.agy_probe
+        if !q.balances.running()
+            && q.balances
                 .last()
-                .is_none_or(|t| t.elapsed() >= AGY_PROBE_EVERY)
-            && on_path("agy")
+                .is_none_or(|t| t.elapsed() >= BALANCE_EVERY)
         {
-            q.agy_probe.start(agy_probe(host.clone()));
+            let keys = self.provider_keys();
+            if let (false, Some(home)) = (keys.is_empty(), home) {
+                q.balances.start(balances(host.clone(), keys, home));
+            }
         }
-        if let Some(res) = q.agy_probe.take_finished().await {
-            let read = res.ok().flatten();
-            // Unlike the file/cache readers, this probe's `read_at` is the only freshness fact
-            // the fleet has. Publish it even when the buckets are unchanged; a suppressed
-            // heartbeat would look exactly like a dead probe ten minutes later.
-            self.publish_quota(q, "agy", read, true).await;
+        if let Some(res) = q.balances.take_finished().await {
+            for (kind, read) in res.unwrap_or_default() {
+                if let Err(e) = &read
+                    && !q.missing.contains(&kind)
+                {
+                    eprintln!("agent-fleet host: balance of {kind}: {e}");
+                }
+                // As agy: an empty account stays believed only while its read is fresh.
+                self.publish_quota(q, &kind, read.ok(), true).await;
+            }
+        }
+        for p in PROGRAMS {
+            let Quota::Probe(probe) = &p.account.quota else {
+                continue;
+            };
+            let job = q.probes.entry(p.kind).or_default();
+            if !job.running()
+                && job.last().is_none_or(|t| t.elapsed() >= probe.run.every)
+                && on_path(p.process)
+            {
+                let stop = tokio::time::sleep(probe.run.limit);
+                job.start(probe_once(Path::new(p.process), probe, host.clone(), stop));
+            }
+            if let Some(res) = job.take_finished().await {
+                let read = res.ok().flatten();
+                // Unlike the file/cache readers, this probe's `read_at` is the only freshness fact
+                // the fleet has. Publish it even when the buckets are unchanged; a suppressed
+                // heartbeat would look exactly like a dead probe ten minutes later.
+                self.publish_quota(q, p.kind, read, true).await;
+            }
         }
     }
 }
@@ -571,6 +615,13 @@ mod tests {
 
     /// Above every platform's pid_max (macOS 99999, Linux 4194304), so never a live process.
     const DEAD_PID: u32 = 999_999_999;
+
+    fn agy() -> &'static QuotaProbe {
+        match &Program::of("agy").unwrap().account.quota {
+            Quota::Probe(probe) => probe,
+            _ => panic!("agy's quota is its own answer"),
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -593,7 +644,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        let q = agy_probe_cmd(&program, "h".into(), stop).await.unwrap();
+        let q = probe_once(&program, agy(), "h".into(), stop).await.unwrap();
         assert!(
             q.exhausted && q.windows.is_empty(),
             "the partial output still proves the host is logged out"
@@ -620,7 +671,11 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        assert!(agy_probe_cmd(&program, "h".into(), stop).await.is_some());
+        assert!(
+            probe_once(&program, agy(), "h".into(), stop)
+                .await
+                .is_some()
+        );
         let pid: i32 = std::fs::read_to_string(&helper)
             .unwrap()
             .trim()
@@ -1980,6 +2035,7 @@ profile = "work"
             checkouts: [("o/r".to_string(), checkout)].into_iter().collect(),
             config_dir: Some(machine),
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -2007,7 +2063,7 @@ profile = "work"
         assert!(
             accounts
                 .iter()
-                .all(|(_, dir)| dir.starts_with(directories::BaseDirs::new().unwrap().home_dir())),
+                .all(|(_, dir)| dir.starts_with(crate::tmpdir::home().unwrap())),
             "{accounts:?}"
         );
     }

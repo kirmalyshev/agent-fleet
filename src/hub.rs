@@ -30,11 +30,14 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
+use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
 use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod files;
 mod panes;
+mod phones;
 mod wait;
 
 /// How many recent `POST /events` timings the hub keeps for its percentiles.
@@ -51,6 +54,12 @@ pub struct Hub {
     outcomes: BTreeMap<&'static str, u64>,
     /// Where asks' pictures are kept, one directory per ask id (#761); `None`: nowhere.
     images: Option<PathBuf>,
+    /// Where the board's uploaded files are kept (#1713); `None`: nowhere.
+    files: Option<PathBuf>,
+    /// The phones this hub listens for (#1853); `None`: none.
+    phones: Option<phones::Door>,
+    /// The hosts that said they bring those files to their agents, and when.
+    fetchers: std::collections::HashMap<String, Instant>,
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
     /// whole-log fold never sits inside this lock (#774).
     db: Option<PathBuf>,
@@ -68,6 +77,9 @@ pub struct Hub {
     stats_gate: StatsGate,
     /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
     flow_gate: StatsGate,
+    /// The freed-space tally and the log position it has read to (#1715): each `/disk` answer
+    /// adds only what the log got since.
+    freed: Arc<tokio::sync::Mutex<(crate::freed::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -111,21 +123,7 @@ All are green and need one approval. This only asks for reviews; nothing merges.
 pub const MAX_ASK_IMAGES: usize = 8;
 pub const MAX_IMAGE_BYTES: usize = 5 << 20;
 
-/// A picture's file extension, read off its first bytes: PNG, JPEG, GIF or WebP, never SVG or
-/// anything else a browser could run as a page.
-pub fn image_kind(b: &[u8]) -> Option<&'static str> {
-    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if b.starts_with(b"\xff\xd8\xff") {
-        Some("jpg")
-    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
-        Some("gif")
-    } else if b.len() >= 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP" {
-        Some("webp")
-    } else {
-        None
-    }
-}
+pub use crate::files::image_kind;
 
 /// The most bytes all asks' pictures together may take; past it the hub refuses another (#767
 /// prunes them).
@@ -154,6 +152,16 @@ fn prune_images(hub: &Shared, now: chrono::DateTime<chrono::Utc>) -> usize {
 async fn prune_images_forever(hub: Shared) {
     loop {
         let h = hub.clone();
+        let dir = hub.lock().unwrap().files.clone();
+        if let Some(dir) = dir {
+            let pruned =
+                tokio::task::spawn_blocking(move || crate::files::prune(&dir, chrono::Utc::now()));
+            if let Ok(n) = pruned.await
+                && n > 0
+            {
+                eprintln!("agent-fleet hub: removed {n} files older than 7 days");
+            }
+        }
         // The disk work stays off the async threads and outside the hub lock.
         if let Ok(n) =
             tokio::task::spawn_blocking(move || prune_images(&h, chrono::Utc::now())).await
@@ -335,6 +343,9 @@ impl Hub {
             post_us: VecDeque::with_capacity(TIMINGS),
             outcomes: BTreeMap::new(),
             images: None,
+            files: None,
+            phones: None,
+            fetchers: Default::default(),
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
@@ -343,6 +354,7 @@ impl Hub {
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            freed: Default::default(),
             stats_folds: 0,
             local: panes::Local::default(),
             instance: None,
@@ -352,6 +364,12 @@ impl Hub {
     /// Keeps asks' pictures under `dir`.
     pub fn with_images(mut self, dir: PathBuf) -> Self {
         self.images = Some(dir);
+        self
+    }
+
+    /// Keeps the board's uploaded files under `dir`.
+    pub fn with_files(mut self, dir: PathBuf) -> Self {
+        self.files = Some(dir);
         self
     }
 
@@ -382,7 +400,7 @@ impl Hub {
             .asks
             .iter()
             .filter(|(_, a)| match a {
-                AskState::Open(_) | AskState::Pending(_) => false,
+                AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => false,
                 AskState::Answered(a) => a.at < cutoff,
                 AskState::Withdrawn(w) => w.at < cutoff,
             })
@@ -546,7 +564,7 @@ impl Hub {
             .refuses_rename(&raw_event)
             .or_else(|| {
                 self.state
-                    .takeover_unfollowed(&raw_event, crate::update::COMMIT)
+                    .takeover_unfollowed(&raw_event, crate::cmdline::COMMIT)
             })
             .or_else(|| self.state.refuses_succession(&raw_event))
             .or_else(|| self.state.refuses_task_rename(&raw_event))
@@ -589,6 +607,45 @@ impl Hub {
         if let Some(why) = self.state.refuses_handoff_request(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
+        // An agent never answers for the operator (#1750): only a question that is for an agent,
+        // by that agent or the root coordinator, and only the first answer.
+        if let (Known::AskAnswered(d), Some(ask)) = (&e.body, &e.re)
+            && e.actor.kind == ActorKind::Agent
+        {
+            match self.state.asks.get(ask) {
+                Some(crate::state::AskState::Open(a))
+                    if !d.approve && self.state.may_answer(&e.actor.id, a) => {}
+                Some(crate::state::AskState::Open(_)) => {
+                    return Err(Reject::Forbidden(format!(
+                        "{} may not answer {ask}: an agent answers a question for it (or as the root coordinator), never its own, and approves nothing",
+                        e.actor.id
+                    )));
+                }
+                Some(_) => {
+                    return Err(Reject::Conflict(format!(
+                        "{ask} is answered, passed on to the operator or withdrawn"
+                    )));
+                }
+                None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
+            }
+            let (ask, d) = (ask.clone(), d.clone());
+            return self.agent_answer(e.into_event(), ask, d);
+        }
+        // A card passes on open questions its writer may answer, one card for each (#1750).
+        if let Known::AskRaised(d) = &e.body {
+            for id in &d.passes {
+                let may = matches!(
+                    self.state.asks.get(id),
+                    Some(crate::state::AskState::Open(a)) if self.state.may_answer(&e.actor.id, a)
+                );
+                if !may {
+                    return Err(Reject::Conflict(format!(
+                        "{id} is not an open question {} may pass on",
+                        e.actor.id
+                    )));
+                }
+            }
+        }
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
@@ -603,17 +660,95 @@ impl Hub {
                 None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
                 Some(
                     crate::state::AskState::Open(a)
+                    | crate::state::AskState::Passed(crate::state::Passed { ask: a, .. })
                     | crate::state::AskState::Pending(crate::state::Pending { ask: a, .. }),
                 ) if !self.state.may_withdraw(&e.actor.id, a) => {
                     return Err(Reject::Forbidden(format!(
-                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator)",
+                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator; one about a PR's review rounds, also a lead of that work)",
                         e.actor.id
                     )));
                 }
                 _ => {}
             }
         }
+        // A card answered in chat: each question it passed on hears that answer (#1750).
+        if let (Known::AskWithdrawn(d), Some(card)) = (&e.body, &e.re)
+            && let Some(answer) = &d.answer
+        {
+            let (actor, now) = (e.actor.clone(), e.ts);
+            let by = actor.id.clone();
+            let mut events: Vec<event::Event> = self
+                .state
+                .asks
+                .iter()
+                .filter_map(|(id, a)| match a {
+                    AskState::Passed(p) if p.card == *card => Some((id, &p.ask)),
+                    _ => None,
+                })
+                .map(|(id, q)| {
+                    let text = format!(
+                        "the operator answered your question \"{}\" in chat, as {by} reports it: {answer}",
+                        q.question
+                    );
+                    let mut tell = board_event(q, now, answer_tell(&q.by, id, "ANSWER", text));
+                    tell.actor = actor.clone();
+                    checked(tell)
+                })
+                .collect::<Result<_, _>>()?;
+            if !events.is_empty() {
+                events.insert(0, e.into_event());
+                let id = events[0].id.clone();
+                self.append_answer(events)?;
+                return Ok(Accepted {
+                    id,
+                    duplicate: false,
+                });
+            }
+        }
         self.append(e.into_event())
+    }
+
+    /// An agent's `ask.answered`, already checked (#1750), with the doorbell to the asker that it
+    /// names, written here so that both are in the log or neither is.
+    fn agent_answer(
+        &mut self,
+        answered: event::Event,
+        ask: String,
+        d: event::AskAnswered,
+    ) -> Result<Accepted, Reject> {
+        if !canonical(&d.msg) || self.state.mail.contains_key(&d.msg) {
+            return Err(Reject::BadRequest(format!(
+                "`msg` {:?} is not a new tell id",
+                d.msg
+            )));
+        }
+        let Some(AskState::Open(open)) = self.state.asks.get(&ask) else {
+            return Err(Reject::Conflict(format!("{ask} is not open")));
+        };
+        let by = answered.actor.id.clone();
+        let who = if self.state.coordinator() == Some(by.as_str()) {
+            "the coordinator"
+        } else {
+            "your lead"
+        };
+        let text = format!(
+            "{by} ({who}, not the operator) answered your question \"{}\": {}",
+            open.question, d.answer
+        );
+        let mut tell = board_event(
+            open,
+            answered.ts,
+            answer_tell(&open.by, &ask, "ANSWER", text),
+        );
+        tell.actor = answered.actor.clone();
+        tell.id = d.msg.clone();
+        let tell = checked(tell)?;
+        let id = answered.id.clone();
+        self.append_answer(vec![tell, answered])?;
+        Ok(Accepted {
+            id,
+            duplicate: false,
+        })
     }
 
     fn append(&mut self, e: event::Event) -> Result<Accepted, Reject> {
@@ -650,19 +785,20 @@ impl Hub {
         &mut self,
         ask: &str,
         answer: &str,
-        approve: bool,
+        said: impl Into<Said>,
         replaces: Option<&str>,
     ) -> Result<Accepted, Reject> {
+        let said = said.into();
         let now = chrono::Utc::now();
         self.send_due(now);
-        match self.answerable(ask, answer, approve, replaces)? {
+        match self.answerable(ask, answer, said, replaces)? {
             Answerable::Duplicate(id) => Ok(Accepted {
                 id,
                 duplicate: true,
             }),
-            Answerable::New { open, prior } => {
+            Answerable::New { open, prior, said } => {
                 let events =
-                    self.answer_events(ask, &open, prior.as_deref(), answer.trim(), approve, now)?;
+                    self.answer_events(ask, &open, prior.as_deref(), answer.trim(), said, now)?;
                 self.append_answer(events)
             }
         }
@@ -701,6 +837,8 @@ impl Hub {
         if text.is_empty() {
             return Err(Reject::BadRequest("the task is empty".into()));
         }
+        let root = self.state.coordinator().map(str::to_string);
+        self.check_files(text, &root.iter().map(String::as_str).collect::<Vec<_>>())?;
         // The event's `project` is the coordinator's session, as on a host's own events.
         let project = self
             .state
@@ -813,12 +951,18 @@ impl Hub {
         &self,
         ask: &str,
         answer: &str,
-        approve: bool,
+        said: Said,
         replaces: Option<&str>,
     ) -> Result<Answerable, Reject> {
         let (open, prior) = match self.state.asks.get(ask) {
             Some(AskState::Answered(a)) => (&a.ask, Some(a)),
             Some(AskState::Open(a)) => (a, None),
+            Some(AskState::Passed(p)) => {
+                return Err(Reject::Conflict(format!(
+                    "{ask} is passed on; answer the card {}",
+                    p.card
+                )));
+            }
             // The first press wins, whichever device it came from (#1269).
             Some(AskState::Pending(p)) => {
                 return Err(Reject::Conflict(format!(
@@ -828,7 +972,8 @@ impl Hub {
             }
             _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
-        if !self.state.inbox().iter().any(|i| i.id == ask) {
+        // A person may answer a question for an agent at any time (#1750), on the board or not.
+        if open.addressee.is_none() && !self.state.inbox().iter().any(|i| i.id == ask) {
             return Err(Reject::Forbidden(format!(
                 "{} has no declared role; its lead answers for it",
                 open.by
@@ -838,9 +983,16 @@ impl Hub {
         if answer.is_empty() {
             return Err(Reject::BadRequest("the answer is empty".into()));
         }
+        // A host's escalation is no asker's question: it takes no tick (#1741).
+        let said = Said {
+            avoidable: said.avoidable.filter(|_| !open.by.starts_with("host:")),
+            ..said
+        };
         if let Some(a) = prior {
             let held = &a.answer;
-            if answer == *held && approve == a.approve {
+            // Another tick is another answer; a post that shows none repeats the one held.
+            let same_tick = said.avoidable.is_none_or(|t| a.avoidable == Some(t));
+            if answer == *held && said.approve == a.approve && same_tick {
                 return Ok(Answerable::Duplicate(a.msg.clone()));
             }
             // An implementer acts on the first answer (its lead may have answered it already, or
@@ -856,9 +1008,28 @@ impl Hub {
                 )));
             }
         }
+        // The asker, and an implementer's lead, who is told the answer too.
+        let lead = self
+            .is_implementer(&open.by)
+            .then(|| {
+                self.state
+                    .roles
+                    .get(&open.by)
+                    .and_then(|r| r.lead.as_deref())
+            })
+            .flatten();
+        // A host's escalation goes to whoever is the coordinator then; with none up there is
+        // no machine to ask about files.
+        let asker = match host_of(open) {
+            Some(_) => self.state.recipient(event::COORDINATOR),
+            None => Some(open.by.as_str()),
+        };
+        let to: Vec<&str> = [asker, lead].into_iter().flatten().collect();
+        self.check_files(answer, &to)?;
         Ok(Answerable::New {
             open: Box::new(open.clone()),
             prior: prior.map(|a| a.answer.clone()),
+            said,
         })
     }
 
@@ -877,7 +1048,7 @@ impl Hub {
         open: &crate::state::Ask,
         prior: Option<&str>,
         answer: &str,
-        approve: bool,
+        Said { approve, avoidable }: Said,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<event::Event>, Reject> {
         let tell = |to: &str, kind: &str, text: String| {
@@ -902,7 +1073,19 @@ impl Hub {
         if let Some(old) = prior {
             text = format!("{text} (replaces: {old})");
         }
-        let msg = tell(&open.by, if approve { "APPROVED" } else { "ANSWER" }, text);
+        // A host has no inbox and acts on no free text: the coordinator hears the answer to its
+        // escalation, with the question, which says nothing of who asked (#1758).
+        let to = match host_of(open) {
+            Some(host) => {
+                text = format!(
+                    "{text} [the operator's answer to the escalation of host {host}; see to it. Question: \"{}\"]",
+                    open.question
+                );
+                event::COORDINATOR
+            }
+            None => open.by.as_str(),
+        };
+        let msg = tell(to, if approve { "APPROVED" } else { "ANSWER" }, text);
         // The implementer's lead hears what the operator told it.
         let lead_msg = self
             .is_implementer(&open.by)
@@ -922,6 +1105,7 @@ impl Hub {
             open,
             now,
             Known::AskAnswered(event::AskAnswered {
+                avoidable,
                 answer: answer.into(),
                 approve,
                 approves: approve.then(|| open.question.clone()),
@@ -930,11 +1114,49 @@ impl Hub {
         )
         .re(ask);
         answered.task = open.task.clone();
-        [Some(msg), lead_msg, Some(answered)]
+        let mut events: Vec<_> = [Some(msg), lead_msg, Some(answered)]
             .into_iter()
             .flatten()
-            .map(checked)
-            .collect()
+            .collect();
+        // The questions this card passes on get the same answer, in the same transaction
+        // (#1750); a changed answer replaces the one they had from this card.
+        for id in &open.passes {
+            let question = match self.state.asks.get(id) {
+                Some(AskState::Passed(p)) if p.card == ask => &p.ask,
+                Some(AskState::Answered(a))
+                    if a.by.is_none() && prior.is_some_and(|old| old == a.answer) =>
+                {
+                    &a.ask
+                }
+                _ => continue,
+            };
+            let mut text = format!(
+                "the operator answered your question \"{}\", passed on by {}: {answer}",
+                question.question, open.by
+            );
+            if approve {
+                text = format!("{text} (approves: {})", open.question);
+            }
+            if let Some(old) = prior {
+                text = format!("{text} (replaces: {old})");
+            }
+            let msg = board_event(question, now, answer_tell(&question.by, id, "ANSWER", text));
+            let mut answered = board_event(
+                question,
+                now,
+                Known::AskAnswered(event::AskAnswered {
+                    avoidable: None,
+                    answer: answer.into(),
+                    approve: false,
+                    approves: None,
+                    msg: msg.id.clone(),
+                }),
+            )
+            .re(id);
+            answered.task = question.task.clone();
+            events.extend([msg, answered]);
+        }
+        events.into_iter().map(checked).collect()
     }
 
     /// Appends an answer's events together: the log has the answer and its tell, or neither.
@@ -957,11 +1179,12 @@ impl Hub {
         &mut self,
         ask: &str,
         answer: &str,
-        approve: bool,
+        said: impl Into<Said>,
         replaces: Option<&str>,
         press: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Held, Reject> {
+        let said = said.into();
         check_press(press)?;
         self.send_due(now);
         let known = match self.state.asks.get(ask) {
@@ -975,7 +1198,7 @@ impl Hub {
                 duplicate: true,
             });
         }
-        let (open, prior) = match self.answerable(ask, answer, approve, replaces)? {
+        let (open, prior, said) = match self.answerable(ask, answer, said, replaces)? {
             // The answer in force already says this: there is nothing to hold or to undo.
             Answerable::Duplicate(_) => {
                 return Ok(Held {
@@ -983,19 +1206,20 @@ impl Hub {
                     duplicate: true,
                 });
             }
-            Answerable::New { open, prior } => (open, prior),
+            Answerable::New { open, prior, said } => (open, prior, said),
         };
         let answer = answer.trim();
         // What the deadline will write is checked now, while the operator can still be told.
-        self.answer_events(ask, &open, prior.as_deref(), answer, approve, now)?;
+        self.answer_events(ask, &open, prior.as_deref(), answer, said, now)?;
         let until = now + HOLD;
         let e = checked(
             board_event(
                 &open,
                 now,
                 Known::AnswerHeld(event::AnswerHeld {
+                    avoidable: said.avoidable,
                     answer: answer.into(),
-                    approve,
+                    approve: said.approve,
                     replaces: prior,
                     press: press.into(),
                     until,
@@ -1042,7 +1266,7 @@ impl Hub {
                     "that is not the answer waiting to be sent, or its time is up: \"{}\"",
                     p.answer
                 ),
-                AskState::Open(_) => "there is no answer to undo".into(),
+                AskState::Open(_) | AskState::Passed(_) => "there is no answer to undo".into(),
                 AskState::Withdrawn(_) => {
                     "there is no answer to undo: the ask was withdrawn".into()
                 }
@@ -1075,7 +1299,17 @@ impl Hub {
         for (ask, p) in due {
             let prior = p.prior.as_ref().map(|a| a.answer.as_str());
             let sent = self
-                .answer_events(&ask, &p.ask, prior, &p.answer, p.approve, now)
+                .answer_events(
+                    &ask,
+                    &p.ask,
+                    prior,
+                    &p.answer,
+                    Said {
+                        approve: p.approve,
+                        avoidable: p.avoidable,
+                    },
+                    now,
+                )
                 .and_then(|events| self.append_answer(events));
             if let Err(e) = sent {
                 eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
@@ -1093,7 +1327,10 @@ impl Hub {
             .asks
             .iter()
             .filter_map(|(ask, state)| match state {
-                AskState::Answered(a) if a.acked.is_none() => Some((ask, a)),
+                // A host's escalation is answered to the coordinator: nobody stands above.
+                AskState::Answered(a) if a.acked.is_none() && host_of(&a.ask).is_none() => {
+                    Some((ask, a))
+                }
                 _ => None,
             })
             .filter_map(|(ask, a)| {
@@ -1104,6 +1341,10 @@ impl Hub {
                     return None;
                 }
                 let by = a.ask.by.as_str();
+                let whose = a
+                    .by
+                    .as_ref()
+                    .map_or_else(|| "the operator's".into(), |l| format!("{l}'s"));
                 let next = s.next_up(by, |to| tells.iter().any(|(_, m)| m.to == to))?;
                 let e = board_event(
                     &a.ask,
@@ -1113,7 +1354,7 @@ impl Hub {
                         kind: first.kind.clone(),
                         reference: ask.clone(),
                         text: format!(
-                            "[the operator's answer, relayed from {by}, who did not take it; see to it. Question: \"{}\"] {}",
+                            "[{whose} answer, relayed from {by}, who did not take it; see to it. Question: \"{}\"] {}",
                             a.ask.question, first.text
                         ),
                         closes: Vec::new(),
@@ -1131,6 +1372,11 @@ impl Hub {
             }
         }
     }
+}
+
+/// The host that raised `ask` as its escalation.
+fn host_of(ask: &crate::state::Ask) -> Option<&str> {
+    ask.by.strip_prefix("host:")
 }
 
 /// How long a held answer waits for an Undo before the hub sends it (#1269). The page keeps an
@@ -1182,6 +1428,24 @@ pub struct Held {
     duplicate: bool,
 }
 
+/// What the operator says with an answer's words: an approval, and the tick (#1741).
+#[derive(Debug, Clone, Copy)]
+pub struct Said {
+    pub approve: bool,
+    /// "The asker should have answered this"; `None`: no tick was shown.
+    pub avoidable: Option<bool>,
+}
+
+/// An answer with no tick shown.
+impl From<bool> for Said {
+    fn from(approve: bool) -> Self {
+        Self {
+            approve,
+            avoidable: None,
+        }
+    }
+}
+
 /// What an answer the operator may give would do.
 enum Answerable {
     /// The answer in force says the same: the id of its tell.
@@ -1190,6 +1454,8 @@ enum Answerable {
         open: Box<crate::state::Ask>,
         /// The answer it replaces.
         prior: Option<String>,
+        /// As it is to be written.
+        said: Said,
     },
 }
 
@@ -1198,6 +1464,18 @@ fn board_operator() -> event::Actor {
         kind: ActorKind::Human,
         id: event::BOARD_ACTOR.into(),
     }
+}
+
+/// The doorbell that carries an answer about the ask `reference`.
+fn answer_tell(to: &str, reference: &str, kind: &str, text: String) -> Known {
+    Known::MsgSent(event::MsgSent {
+        to: to.into(),
+        kind: kind.into(),
+        reference: reference.into(),
+        text,
+        closes: Vec::new(),
+        group: None,
+    })
 }
 
 /// An event the board's operator writes about the ask `open`.
@@ -1344,20 +1622,6 @@ type Shared = Arc<Mutex<Hub>>;
 /// How often the hub looks whether its binary was replaced.
 const BINARY_POLL: Duration = Duration::from_secs(5);
 
-/// A file's identity (device, inode): a rename over the path gives it a new one.
-fn file_id(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino()))
-}
-
-/// The command that starts this same hub again: the same arguments and environment.
-fn restart_command(exe: &Path) -> std::process::Command {
-    let mut c = std::process::Command::new(exe);
-    c.args(std::env::args_os().skip(1));
-    c
-}
-
 /// Names the listening sockets a restarting hub hands to the binary that replaces it (#789):
 /// `<addr>=<fd>,…`. Every hub reads it since #790, so the writer is on (#793).
 const HANDED_FDS: &str = "AGENT_FLEET_HUB_FDS";
@@ -1476,199 +1740,6 @@ fn restart_in_place(exe: &Path) -> ! {
     std::process::exit(crate::update::RESTART_STATUS)
 }
 
-/// A file's identity: enough to tell one binary from its replacement.
-type FileId = (u64, u64);
-
-/// What the file at the followed path is this poll: `Same` is the binary the hub started as, or
-/// a file briefly missing (a rename's in-between is not a change).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Now {
-    Same,
-    Other(FileId),
-}
-
-/// What the check said about the `Checking` file, with what the file is now.
-#[derive(Debug, PartialEq)]
-enum FollowEvent {
-    /// A poll read the file's identity.
-    Poll { now: Now, at: tokio::time::Instant },
-    /// `verify` answered: `why` is its refusal reason when it has one. `retry` is how soon an
-    /// inconclusive one is asked again.
-    Checked {
-        verdict: Result<(), String>,
-        definite: bool,
-        now: Now,
-        at: tokio::time::Instant,
-        retry: Duration,
-    },
-}
-
-/// The hub's follow of its own binary as one state: a file that stays replaced for two polls is
-/// checked; a check that passes while the file still stands ends in `Exec`. A definite refusal
-/// keeps that file out for good — a revert and return does not ask again — while a check that
-/// proved nothing is asked again after `retry`.
-#[derive(Debug, Clone, PartialEq)]
-enum Follow {
-    /// The file is the running binary (or briefly missing).
-    Quiet,
-    /// A different file seen once; it must stand for two polls in a row.
-    Settling(FileId),
-    /// Settled: the check is running. `said` is the refusal reason already logged, kept from a
-    /// `Retry` so a repeated one is not said twice.
-    Checking { id: FileId, said: Option<String> },
-    /// The check said no for good (does not run, a rollback): the file stays out.
-    Refused { id: FileId, why: String },
-    /// The check proved nothing: asked again at `at`.
-    Retry {
-        id: FileId,
-        why: String,
-        at: tokio::time::Instant,
-    },
-    /// Passed and still there: hand the exec to the caller.
-    Exec(FileId),
-}
-
-impl Follow {
-    /// The transition table; `None`: not a legal move, nothing changes. `Checking` is the only
-    /// state a `Checked` may land on — a verdict for no running check, or of an older file,
-    /// is refused; `Exec` is terminal.
-    fn next(&self, e: &FollowEvent) -> Option<Follow> {
-        match (self, e) {
-            (
-                Follow::Quiet,
-                FollowEvent::Poll {
-                    now: Now::Other(id),
-                    ..
-                },
-            ) => Some(Follow::Settling(*id)),
-            (Follow::Settling(p), FollowEvent::Poll { now, .. }) => match now {
-                Now::Other(id) if id == p => Some(Follow::Checking {
-                    id: *id,
-                    said: None,
-                }),
-                Now::Other(id) => Some(Follow::Settling(*id)),
-                Now::Same => Some(Follow::Quiet),
-            },
-            (
-                Follow::Refused { id, .. },
-                FollowEvent::Poll {
-                    now: Now::Other(other),
-                    ..
-                },
-            ) if other != id => Some(Follow::Settling(*other)),
-            (Follow::Retry { id, why, at }, FollowEvent::Poll { now, at: t }) => match now {
-                Now::Other(other) if other == id => (t >= at).then(|| Follow::Checking {
-                    id: *id,
-                    said: Some(why.clone()),
-                }),
-                Now::Other(other) => Some(Follow::Settling(*other)),
-                Now::Same => Some(Follow::Quiet),
-            },
-            (
-                Follow::Checking { id, .. },
-                FollowEvent::Checked {
-                    verdict,
-                    definite,
-                    now,
-                    at,
-                    retry,
-                },
-            ) => match (verdict, definite, now) {
-                (Ok(()), _, Now::Other(still)) if still == id => Some(Follow::Exec(*id)),
-                (Ok(()), _, Now::Other(still)) => Some(Follow::Settling(*still)),
-                (Ok(()), _, Now::Same) => Some(Follow::Quiet),
-                (Err(why), true, _) => Some(Follow::Refused {
-                    id: *id,
-                    why: why.clone(),
-                }),
-                (Err(why), false, _) => Some(Follow::Retry {
-                    id: *id,
-                    why: why.clone(),
-                    at: *at + *retry,
-                }),
-            },
-            _ => None,
-        }
-    }
-
-    /// The refusal reason a `Refused` or `Retry` carries, and whether it is definite.
-    fn why(&self) -> Option<(&str, bool)> {
-        match self {
-            Follow::Refused { why, .. } => Some((why, true)),
-            Follow::Retry { why, .. } => Some((why, false)),
-            _ => None,
-        }
-    }
-}
-
-/// Calls `changed` once when the file at `path` has been replaced by one that `verify` accepts
-/// (a host's self-update renames a new binary over the installed one, and a hub still running the
-/// old one would stay on the old code and protocol). Settled but refused (a binary that does not
-/// run, a rollback): the hub keeps running, says why once, and looks again only when the file is
-/// replaced again. A file that is briefly missing is not a change.
-async fn follow_binary<V, Fut>(
-    path: PathBuf,
-    start: Option<(u64, u64)>,
-    poll: Duration,
-    retry: Duration,
-    verify: V,
-    changed: impl FnOnce(),
-) where
-    V: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<(), crate::update::Refusal>>,
-{
-    use crate::update::Refusal;
-    let mut state = Follow::Quiet;
-    loop {
-        tokio::time::sleep(poll).await;
-        let at = tokio::time::Instant::now();
-        let now = match file_id(&path) {
-            Some(id) if Some(id) != start => Now::Other(id),
-            _ => Now::Same,
-        };
-        if let Some(next) = state.next(&FollowEvent::Poll { now, at }) {
-            state = next;
-        }
-        let Follow::Checking { said, .. } = &state else {
-            continue;
-        };
-        let said = said.clone();
-        let (verdict, definite) = match verify().await {
-            Ok(()) => (Ok(()), false),
-            Err(r) => (Err(r.why().to_string()), matches!(r, Refusal::Definite(_))),
-        };
-        // The checks took a while: if the file was replaced again meanwhile, what passed is not
-        // what would be run. Look at the new one (the poll sees it).
-        let still = match file_id(&path) {
-            Some(other) if Some(other) != start => Now::Other(other),
-            _ => Now::Same,
-        };
-        let at = tokio::time::Instant::now();
-        if let Some(next) = state.next(&FollowEvent::Checked {
-            verdict,
-            definite,
-            now: still,
-            at,
-            retry,
-        }) {
-            state = next;
-        }
-        if let Follow::Exec(_) = &state {
-            changed();
-            return;
-        }
-        if let Some((why, definite)) = state.why()
-            && said.as_deref() != Some(why)
-        {
-            eprintln!(
-                "agent-fleet hub: {} was replaced but is not followed{}: {why}",
-                path.display(),
-                if definite { "" } else { " yet" }
-            );
-        }
-    }
-}
-
 /// How long the new binary may take to read the whole log.
 const CHECK_LIMIT: Duration = Duration::from_secs(120);
 /// How soon a follow check that proved nothing is run again.
@@ -1678,11 +1749,13 @@ const RETRY: Duration = Duration::from_secs(60);
 /// as this one or built on it (not a rollback; unknown refuses), and it can run this hub's log
 /// (`hub --check`, read-only, with this hub's own arguments): replacing the only hub with a
 /// binary that cannot start would leave no hub.
-async fn followable(exe: &Path) -> Result<(), crate::update::Refusal> {
+async fn followable(exe: &Path) -> Result<(), Refusal> {
+    // A Homebrew install has no clone: the version orders two builds.
+    let clone = Path::new(crate::update::CLONE);
     followable_with(
         exe,
-        Path::new(crate::update::CLONE),
-        crate::update::COMMIT,
+        crate::cmdline::homebrew().is_none().then_some(clone),
+        crate::cmdline::COMMIT,
         CHECK_LIMIT,
     )
     .await
@@ -1690,16 +1763,18 @@ async fn followable(exe: &Path) -> Result<(), crate::update::Refusal> {
 
 async fn followable_with(
     exe: &Path,
-    clone: &Path,
+    clone: Option<&Path>,
     running: Option<&str>,
     limit: Duration,
-) -> Result<(), crate::update::Refusal> {
-    use crate::update::Refusal;
+) -> Result<(), Refusal> {
     // It did not run, or not in time: nothing is proved either way.
     let says = crate::update::binary_says(exe)
         .await
         .map_err(|e| Refusal::Retry(format!("{e:#}")))?;
-    crate::update::can_follow(clone, running, &says).await?;
+    match clone {
+        Some(clone) => crate::update::can_follow(clone, running, &says).await?,
+        None => version_follows(env!("CARGO_PKG_VERSION"), running, &says)?,
+    }
     let mut check = tokio::process::Command::from(restart_command(exe));
     check.arg("--check");
     crate::update::probe(check, limit)
@@ -1725,6 +1800,7 @@ pub fn hub_file_for(db: Option<&Path>, paths: &crate::client::Paths) -> Option<P
 /// look: the loopback one when given, so a client on this host does not
 /// depend on the network the other addresses ride (3 Nov: a Tailscale blip cut the hub off from
 /// its own host).
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listen: &[SocketAddr],
     db: &Path,
@@ -1733,13 +1809,14 @@ pub async fn serve(
     open_asks: bool,
     host: String,
     instance: String,
+    phones: Option<crate::fleet_config::PhonesConfig>,
 ) -> Result<()> {
     if let Some(a) = listen.iter().find(|a| a.ip().is_unspecified()) {
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
     }
     // Taken before the log loads, which can take a while: a replacement meanwhile is noticed.
-    let exe = crate::update::this_exe();
-    let started_as = exe.as_ref().ok().and_then(|e| file_id(e));
+    let exe = crate::cmdline::this_exe();
+    let started_as = crate::cmdline::running_exe().ok().and_then(|e| file_id(&e));
     // Bound before the log loads (#789): a client meanwhile waits in the accept queue instead of
     // being refused. A restarted hub takes the sockets its predecessor handed over.
     let mut from = std::env::var(HANDED_FDS)
@@ -1772,7 +1849,9 @@ pub async fn serve(
     }
     // Pictures live beside the log, one directory per ask (#761).
     let images = db.with_file_name("ask-images");
-    let mut hub = Hub::new(Store::open(db)?)?.with_images(images);
+    let mut hub = Hub::new(Store::open(db)?)?
+        .with_images(images)
+        .with_files(db.with_file_name("files"));
     hub.local.host = host;
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
@@ -1797,7 +1876,7 @@ pub async fn serve(
         shown.join(", ")
     );
     // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     if let Err(e) = std::process::Command::new(&gh).arg("--version").output() {
         eprintln!(
             "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
@@ -1814,6 +1893,14 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
+    if let Some(config) = phones
+        && hub_file.is_some()
+    {
+        let dir = db.parent().unwrap_or(Path::new("."));
+        let operator = Scope::Shared(tokens.own.clone());
+        phones::start(&shared, config, dir, operator);
+    }
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -1848,7 +1935,7 @@ pub async fn serve(
     let mut set = tokio::task::JoinSet::new();
     for l in listeners {
         let app = app.clone();
-        set.spawn(async move { axum::serve(l, app).await });
+        set.spawn(async move { axum::serve(at_once(l), app).await });
     }
     for a in late {
         let app = app.clone();
@@ -1857,7 +1944,7 @@ pub async fn serve(
                 tokio::time::sleep(LATE_BIND_RETRY).await;
                 if let Ok(l) = tokio::net::TcpListener::bind(a).await {
                     eprintln!("agent-fleet hub: now also listening on http://{a}");
-                    return axum::serve(l, app).await;
+                    return axum::serve(at_once(l), app).await;
                 }
             }
         });
@@ -1866,6 +1953,19 @@ pub async fn serve(
         r??;
     }
     Ok(())
+}
+
+/// Each message leaves as it is written. A pane writes several small ones in a row, and held back
+/// for the reader's acknowledgement a frame would wait tens of milliseconds behind the word before
+/// it (#1855).
+fn at_once(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Addr = std::net::SocketAddr> {
+    use axum::serve::ListenerExt;
+    listener.tap_io(|stream| {
+        // A socket that refuses is only slower.
+        let _ = stream.set_nodelay(true);
+    })
 }
 
 /// Prints the board's Inbox address for every ask that lands there, and with `[hub] open_asks`
@@ -1949,6 +2049,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/state", get(get_state))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
+        .route("/disk", get(get_disk))
+        .route("/kept", get(get_kept))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
@@ -1959,12 +2061,21 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
             post(post_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
         )
         .route("/asks/{ask}/images/{name}", get(get_image))
+        .route(
+            "/files",
+            get(files::get_fetcher)
+                .post(files::post_file)
+                .layer(DefaultBodyLimit::max(crate::files::MAX_FILE_BYTES)),
+        )
+        .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
+        .merge(phones::operator_routes())
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
     Router::new()
         .route("/", get(board_page))
+        .route("/board/term.js", get(board_term))
         .route(
             "/board/pane",
             get(panes::open_pane).layer(Extension(tokens)),
@@ -1973,64 +2084,80 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .with_state(hub)
 }
 
-/// The board page as `/` sends it, gzipped once. Each encoding has its own strong `ETag` from
-/// the page's bytes, so a binary with another page never answers 304 for the old one.
+/// A file of the board as it is sent, gzipped once. Each encoding has its own strong `ETag`
+/// from the file's bytes, so a binary with another one never answers 304 for the old one.
 struct Page {
+    plain: &'static str,
     zipped: Bytes,
     tag: String,
     zipped_tag: String,
 }
 
-static PAGE: LazyLock<Page> = LazyLock::new(|| {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    let zipped = encoder
-        .write_all(BOARD.as_bytes())
-        .and_then(|()| encoder.finish())
-        .expect("gzip into memory cannot fail");
-    let hash = fnv1a(FNV_START, BOARD.as_bytes());
-    Page {
-        zipped: zipped.into(),
-        tag: format!("\"{hash:016x}\""),
-        zipped_tag: format!("\"{hash:016x}-gz\""),
+impl Page {
+    fn new(plain: &'static str) -> Page {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let zipped = encoder
+            .write_all(plain.as_bytes())
+            .and_then(|()| encoder.finish())
+            .expect("gzip into memory cannot fail");
+        let hash = fnv1a(FNV_START, plain.as_bytes());
+        Page {
+            plain,
+            zipped: zipped.into(),
+            tag: format!("\"{hash:016x}\""),
+            zipped_tag: format!("\"{hash:016x}-gz\""),
+        }
     }
-});
 
-/// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
-/// design, still open it (#1253). The browser keeps the page and asks each time whether it is
-/// still this one (#1534).
-async fn board_page(headers: HeaderMap) -> Response {
-    let gzip = accepts_gzip(&headers);
-    let etag = if gzip { &PAGE.zipped_tag } else { &PAGE.tag };
-    let mut response = if if_none_match(&headers, etag) {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let mut response = if gzip {
-            PAGE.zipped.clone().into_response()
+    /// The browser keeps the file and asks each time whether it is still this one (#1534).
+    fn send(&self, headers: &HeaderMap, content_type: &'static str) -> Response {
+        let gzip = accepts_gzip(headers);
+        let etag = if gzip { &self.zipped_tag } else { &self.tag };
+        let mut response = if if_none_match(headers, etag) {
+            StatusCode::NOT_MODIFIED.into_response()
         } else {
-            BOARD.into_response()
+            let mut response = if gzip {
+                self.zipped.clone().into_response()
+            } else {
+                self.plain.into_response()
+            };
+            let h = response.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if gzip {
+                h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            response
         };
         let h = response.headers_mut();
         h.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
+            header::ETAG,
+            HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
         );
-        if gzip {
-            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        }
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
         response
-    };
-    let h = response.headers_mut();
-    h.insert(
-        header::ETAG,
-        HeaderValue::from_str(etag).expect("the hub builds ASCII etags"),
-    );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-    h.insert(
+    }
+}
+
+static PAGE: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD));
+static TERM: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD_TERM));
+
+/// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
+/// design, still open it (#1253).
+async fn board_page(headers: HeaderMap) -> Response {
+    let mut response = PAGE.send(&headers, "text/html; charset=utf-8");
+    response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(BOARD_CSP),
     );
     response
+}
+
+/// The terminal's code, which the page fetches when a pane is first shown (#1767). Its first
+/// line names the build, so a page of another one loads again. Open like the page: it holds no
+/// data.
+async fn board_term(headers: HeaderMap) -> Response {
+    TERM.send(&headers, "text/javascript; charset=utf-8")
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
@@ -2181,7 +2308,7 @@ async fn get_board(
 
     let gzip = accepts_gzip(&headers);
     let body = if gzip {
-        match gzip_body(&body) {
+        match gzip_body(&body, flate2::Compression::default()) {
             Ok(body) => Bytes::from(body),
             Err(r) => return reject(r),
         }
@@ -2311,16 +2438,16 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
-fn gzip_body(body: &[u8]) -> Result<Vec<u8>, Reject> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder
         .write_all(body)
         .and_then(|()| encoder.finish())
         .map_err(|e| Reject::Internal(e.to_string()))
 }
 
-/// `/board` without its pictures and its `now`. `findings`, `worktree_of` and the Inbox are computed from
-/// the full state; `state` itself is only what the browser's views read.
+/// `/board` without its pictures and its `now`. `findings`, `worktree_of`, `under` and the Inbox are
+/// computed from the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
     all_tasks: bool,
@@ -2330,7 +2457,7 @@ fn board_json(
     let worktree_of: BTreeMap<&String, &String> = s
         .agents
         .iter()
-        .filter_map(|(id, a)| Some((id, crate::doctor::worktree_of(s, a)?.0)))
+        .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
     let inbox = s.inbox();
     let mut projected = s.board_projection(now, all_tasks);
@@ -2343,6 +2470,7 @@ fn board_json(
         &crate::doctor::findings(s, now),
     )?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
+    put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(
@@ -2434,6 +2562,10 @@ struct AnswerBody {
     answer: String,
     #[serde(default)]
     approve: bool,
+    /// The tick "the asker should have answered this" (#1741), as the card showed it; absent
+    /// from a page or a command that shows none.
+    #[serde(default)]
+    avoidable: Option<bool>,
     /// The answer the card held, on a re-answer; a re-answer naming anything else is refused.
     #[serde(default)]
     replaces: Option<String>,
@@ -2490,10 +2622,14 @@ async fn post_answer(
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
     let replaces = b.replaces.as_deref();
+    let said = Said {
+        approve: b.approve,
+        avoidable: b.avoidable,
+    };
     let done = operator_only(&scope).and_then(|()| {
         if b.hold {
             let press = b.press.as_deref().unwrap_or("");
-            let h = hub.hold(&b.ask, &b.answer, b.approve, replaces, press, now)?;
+            let h = hub.hold(&b.ask, &b.answer, said, replaces, press, now)?;
             Ok(json!({
                 "held": h.hold.as_ref().map(|x| &x.held),
                 "until": h.hold.as_ref().map(|x| x.until),
@@ -2501,7 +2637,7 @@ async fn post_answer(
                 "now": now,
             }))
         } else {
-            let a = hub.answer(&b.ask, &b.answer, b.approve, replaces)?;
+            let a = hub.answer(&b.ask, &b.answer, said, replaces)?;
             Ok(json!({ "id": a.id, "duplicate": a.duplicate, "now": now }))
         }
     });
@@ -2657,7 +2793,7 @@ async fn post_event(
     EventJson(raw): EventJson,
 ) -> Response {
     let started = Instant::now();
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let result = take(&hub, &gh, raw, &scope).await;
     let mut h = hub.lock().unwrap();
     let outcome = match &result {
@@ -2683,22 +2819,47 @@ async fn post_event(
 struct Cursor {
     after: Option<String>,
     limit: Option<usize>,
+    /// Comma-separated event types: only these (#1722). A hub from before ignores it and
+    /// answers every type, so a reader still picks its own.
+    types: Option<String>,
 }
 
 async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Response {
-    let events = hub
-        .lock()
-        .unwrap()
-        .store
-        .after(q.after.as_deref(), q.limit.unwrap_or(1000));
+    let limit = q.limit.unwrap_or(1000);
+    let events = {
+        let h = hub.lock().unwrap();
+        match &q.types {
+            None => h.store.after(q.after.as_deref(), limit),
+            Some(types) => h.store.position(q.after.as_deref()).and_then(|seq| {
+                let types: Vec<&str> = types.split(',').collect();
+                let got = h.store.of_types(&types, seq, "", limit)?;
+                Ok(got.into_iter().map(|(_, e)| e).collect())
+            }),
+        }
+    };
     match events {
         Ok(v) => Json(v).into_response(),
         Err(e) => read_error(e),
     }
 }
 
-async fn get_state(AxState(hub): AxState<Shared>) -> Response {
-    Json(hub.lock().unwrap().state.clone()).into_response()
+/// Gzipped for a client that asks (#1664), at the fastest level: it is another body each time.
+async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
+    let state = hub.lock().unwrap().state.clone();
+    if !accepts_gzip(&headers) {
+        return Json(state).into_response();
+    }
+    let body = serde_json::to_vec(&state).map_err(|e| Reject::Internal(e.to_string()));
+    match body.and_then(|b| gzip_body(&b, flate2::Compression::fast())) {
+        Ok(body) => {
+            let kind = [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CONTENT_ENCODING, "gzip"),
+            ];
+            (kind, body).into_response()
+        }
+        Err(r) => reject(r),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2778,6 +2939,41 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     }
 }
 
+/// The space retires and sweeps freed (#1715). The first answer reads every record of the log
+/// that can carry a size, off the runtime; each later one only what was appended since.
+async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
+    let kept = hub.lock().unwrap().freed.clone();
+    let mut kept = kept.lock_owned().await;
+    let r = tokio::task::spawn_blocking(move || {
+        let (tally, read) = &mut *kept;
+        let db = hub.lock().unwrap().db.clone();
+        let types = crate::freed::TYPES;
+        let new_of = |s: &Store| s.of_types(&types, *read, "", usize::MAX);
+        let new = match db {
+            Some(db) => new_of(&Store::open_readonly(&db)?)?,
+            None => new_of(&hub.lock().unwrap().store)?,
+        };
+        for (seq, e) in new {
+            tally.add(&e);
+            *read = seq;
+        }
+        Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `GET /kept`: what disk sweeps kept (#1716), as the state holds it. A route of its own, so
+/// `/board` does not carry it to every tab.
+async fn get_kept(AxState(hub): AxState<Shared>) -> Response {
+    let kept = hub.lock().unwrap().state.sweep_kept.clone();
+    Json(kept).into_response()
+}
+
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
 /// Folds the log on a blocking thread, like `/stats`, so it never sits inside the hub lock.
 async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
@@ -2797,10 +2993,12 @@ async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
             (h.db.clone(), h.state.clone())
         };
         let min = flow::window_start_id(now);
+        let read = |s: &Store| s.of_types(&flow::TYPES, 0, &min, usize::MAX);
         let events = match db {
-            Some(db) => Store::open_readonly(&db)?.since_id(&min)?,
-            None => hub.lock().unwrap().store.since_id(&min)?,
+            Some(db) => read(&Store::open_readonly(&db)?)?,
+            None => read(&hub.lock().unwrap().store)?,
         };
+        let events: Vec<_> = events.into_iter().map(|(_, e)| e).collect();
         let v = Arc::new(json!(flow::compute(&events, &state, now)));
         *last = Some((Instant::now(), 0, v.clone()));
         Ok::<_, anyhow::Error>(v)
@@ -2841,9 +3039,11 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
 
 /// Built from `web/` and committed, so `cargo build` needs no Node; CI fails while it is stale.
 const BOARD: &str = include_str!("board-next.html");
+const BOARD_TERM: &str = include_str!("board-term.js");
 
 #[cfg(test)]
 mod tests {
+    use crate::follow::{Follow, FollowEvent, Now};
     #[tokio::test]
     async fn a_file_replaced_again_while_it_was_being_checked_is_checked_again_before_the_exec() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2960,11 +3160,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_new_binary_must_pass_the_check_with_the_hubs_own_arguments_to_be_followed() {
-        use crate::update::Refusal;
         let f = follow_fx();
         let limit = Duration::from_secs(5);
         script(&f, &f.new, 0, 0);
-        followable_with(&f.exe, &f.clone, Some(&f.old), limit)
+        followable_with(&f.exe, Some(&f.clone), Some(&f.old), limit)
             .await
             .unwrap();
         let said = std::fs::read_to_string(&f.argv).unwrap();
@@ -2974,7 +3173,7 @@ mod tests {
         );
         // The check fails: definite, and it says why.
         script(&f, &f.new, 1, 0);
-        let e = followable_with(&f.exe, &f.clone, Some(&f.old), limit)
+        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.old), limit)
             .await
             .unwrap_err();
         assert!(
@@ -2983,9 +3182,14 @@ mod tests {
         );
         // It does not finish in time: nothing proved, ask again.
         script(&f, &f.new, 0, 30);
-        let e = followable_with(&f.exe, &f.clone, Some(&f.old), Duration::from_millis(300))
-            .await
-            .unwrap_err();
+        let e = followable_with(
+            &f.exe,
+            Some(&f.clone),
+            Some(&f.old),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&e, Refusal::Retry(w) if w.contains("hub --check")),
             "{e:?}"
@@ -2994,10 +3198,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_older_build_is_refused_before_it_is_ever_asked_to_check_the_log() {
-        use crate::update::Refusal;
         let f = follow_fx();
         script(&f, &f.old, 0, 0);
-        let e = followable_with(&f.exe, &f.clone, Some(&f.new), Duration::from_secs(5))
+        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.new), Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(matches!(e, Refusal::Definite(_)), "{e:?}");
@@ -3006,7 +3209,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_check_that_proved_nothing_is_asked_again_and_a_definite_refusal_is_not() {
-        use crate::update::Refusal;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("agent-fleet");
@@ -3180,7 +3382,7 @@ mod tests {
                 let n = count.fetch_add(1, Ordering::SeqCst);
                 async move {
                     if n == 0 {
-                        Err(crate::update::Refusal::Definite("half written".to_string()))
+                        Err(crate::follow::Refusal::Definite("half written".to_string()))
                     } else {
                         Ok(())
                     }
@@ -4489,7 +4691,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                assert!(body.len() < 560_000, "{} bytes on the wire", body.len());
+                // 600 000 until the terminal code became a file of its own (#1767): the page is
+                // about 497 000 since, and the lower limit keeps that.
+                assert!(body.len() < 520_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),
@@ -4526,6 +4730,39 @@ mod tests {
             tags.push(etag);
         }
         assert_ne!(tags[0], tags[1], "one strong tag per encoding");
+    }
+
+    /// #1767: the terminal's code is the build the page asks for, and no part of the page.
+    #[tokio::test]
+    async fn the_terminal_code_is_a_file_of_its_own_and_the_one_the_page_knows() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/board/term.js", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let get = || http.get(&url).header(header::ACCEPT_ENCODING, "identity");
+        let first = get().send().await.unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(
+            first.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        let etag = first.headers()[header::ETAG].clone();
+        let code = first.text().await.unwrap();
+        let mark = code.lines().next().unwrap();
+        assert!(mark.starts_with("/* agent-fleet terminal "), "{mark}");
+        assert!(
+            super::BOARD.contains(mark),
+            "the page was built with other code"
+        );
+        assert!(code.contains("xterm-helper-textarea"));
+        assert!(!super::BOARD.contains("xterm-helper-textarea"));
+        let again = get()
+            .header(header::IF_NONE_MATCH, etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.status(), 304);
     }
 
     #[tokio::test]
@@ -4688,6 +4925,120 @@ mod tests {
             shared.lock().unwrap().stats_folds,
             1,
             "two callers in flight must run one fold"
+        );
+    }
+
+    /// #1722: `types` narrows the read, and its cursor works on an event of any type.
+    #[tokio::test]
+    async fn events_of_reads_only_the_asked_types_after_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let ev = |n: u32, ty: &str, data: Value| -> Event {
+            serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z", "actor": {"kind": "host", "id": "host:h"},
+                "project": "p", "type": ty, "data": data
+            }))
+            .unwrap()
+        };
+        let down = || json!({"agent": "agent:h/s/a"});
+        let read = || json!({});
+        for (n, ty, data) in [
+            (1, "agent.down", down()),
+            (2, "msg.read", read()),
+            (3, "agent.down", down()),
+        ] {
+            store.append(&ev(n, ty, data)).unwrap();
+        }
+        let app = router(Hub::new(store).unwrap(), "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
+        let ids = |v: Vec<Event>| -> Vec<String> {
+            v.into_iter().map(|e| e.id[25..].to_string()).collect()
+        };
+        let got = client.events_of(&["agent.down"], None).await.unwrap();
+        assert_eq!(ids(got), ["1", "3"]);
+        let after = ev(2, "msg.read", read()).id;
+        let got = client.events_of(&["agent.down"], Some(&after)).await;
+        assert_eq!(ids(got.unwrap()), ["3"]);
+    }
+
+    /// #1715: `/disk` keeps its tally: a record appended after an answer is added to the next,
+    /// and no record counts twice.
+    #[tokio::test]
+    async fn disk_adds_what_the_log_got_since_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let retired = |n: u32| {
+            let e = serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+                "type": "retire.result",
+                "data": {"agent": "agent:h/s/a", "ok": true,
+                         "text": "retired /w/a (freed 2.0 GB unshared)"}
+            }))
+            .unwrap();
+            shared.lock().unwrap().store.append(&e).unwrap();
+        };
+        let disk = async || {
+            http.get(format!("{base}/disk"))
+                .bearer_auth("tok")
+                .send()
+                .await
+                .unwrap()
+                .json::<crate::freed::Report>()
+                .await
+                .unwrap()
+        };
+        assert_eq!(disk().await.total, 0);
+        retired(1);
+        assert_eq!(disk().await.total, 2_000_000_000);
+        retired(2);
+        let got = disk().await;
+        assert_eq!((got.total, got.cleanups), (4_000_000_000, 2));
+        assert_eq!(disk().await.total, 4_000_000_000);
+    }
+
+    /// #1716: `/kept` answers what the state holds of sweeps' kept items.
+    #[tokio::test]
+    async fn kept_is_what_the_state_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let mut hub = Hub::new(store).unwrap();
+        hub.state.apply(
+            &serde_json::from_value(json!({
+                "id": "01J00000000000000000000001", "v": 1, "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+                "type": "sweep.kept",
+                "data": {"host": "h", "path": "/w/a", "reason": "dirty", "bytes": 7}
+            }))
+            .unwrap(),
+        );
+        let app = router(hub, "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let kept: Value = reqwest::Client::new()
+            .get(format!("{base}/kept"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            (kept[0]["path"].as_str(), kept[0]["bytes"].as_u64()),
+            (Some("/w/a"), Some(7))
         );
     }
 
@@ -5180,6 +5531,30 @@ mod tests {
         );
     }
 
+    /// #1664: `/state` compresses for a client that asks, and is the same state.
+    #[tokio::test]
+    async fn the_state_compresses_only_when_the_client_accepts_gzip() {
+        let mut h = hub();
+        for n in 0..120 {
+            write_task(&mut h, &format!("task:p/{n}"), None);
+        }
+        let (base, http) = board_server(h).await;
+        let get = || http.get(format!("{base}/state")).bearer_auth("tok");
+        let plain = get().send().await.unwrap();
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain = plain.bytes().await.unwrap();
+
+        let get = get().header(header::ACCEPT_ENCODING, "gzip");
+        let zipped = get.send().await.unwrap();
+        assert_eq!(zipped.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(zipped.headers()[header::CONTENT_TYPE], "application/json");
+        let zipped = zipped.bytes().await.unwrap();
+        assert!(zipped.len() * 3 < plain.len(), "{}", zipped.len());
+        let read: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&zipped[..])).unwrap();
+        assert_eq!(read, serde_json::from_slice::<Value>(&plain).unwrap());
+    }
+
     /// #849: gzip and plain share one validator, so it is weak; `If-None-Match` still uses
     /// the weak comparison a conditional GET spells.
     #[test]
@@ -5327,12 +5702,15 @@ console.log("ok");
                 machine: None,
                 disk: None,
                 repos: vec!["o/r".into()],
+                mux_down: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
                 renames: true,
                 succeeds: true,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: Some(now),
             },
@@ -5399,8 +5777,12 @@ console.log("ok");
         h.state.asks.insert(
             "ask".into(),
             crate::state::AskState::Open(crate::state::Ask {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 project: "p".into(),
@@ -5411,6 +5793,8 @@ console.log("ok");
                 recommendation: None,
                 context: None,
                 cause: None,
+                rung_lead: false,
+                rung_root: false,
                 since: now,
             }),
         );
@@ -5587,8 +5971,12 @@ console.log("ok");
             agent(who),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -5602,6 +5990,125 @@ console.log("ok");
         let id = ask.id.clone();
         h.submit(&serde_json::to_value(ask).unwrap()).unwrap();
         id
+    }
+
+    /// A host's escalation of a stall, as the host writes it.
+    fn host_escalates(h: &mut Hub) -> String {
+        let actor = event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let ask = Envelope::new(
+            actor,
+            "p",
+            Known::AskRaised(AskRaised {
+                note_options: vec![],
+                not_urgent: false,
+                rule: None,
+                why: None,
+                lead: None,
+                reference: None,
+                addressee: None,
+                passes: vec![],
+                question: "who signs in?".into(),
+                options: vec!["done".into()],
+                recommendation: None,
+                context: None,
+                cause: Some("quota:x@h".into()),
+            }),
+        );
+        let id = ask.id.clone();
+        h.submit(&serde_json::to_value(ask).unwrap()).unwrap();
+        id
+    }
+
+    /// (to, kind, text) of the tells about `ask`, oldest first.
+    fn told(h: &Hub, ask: &str) -> Vec<(String, String, String)> {
+        let msgs = h.state.msgs();
+        let mut m: Vec<_> = msgs.iter().filter(|(_, m)| m.reference == ask).collect();
+        m.sort_by_key(|(id, _)| (*id).clone());
+        m.into_iter()
+            .map(|(_, m)| (m.to.clone(), m.kind.clone(), m.text.clone()))
+            .collect()
+    }
+
+    /// #1758: an answer to a host's escalation posted on the board goes to the coordinator,
+    /// with the host and the question; with none up it is kept, shown and not refused.
+    #[tokio::test]
+    async fn a_hosts_escalation_is_answered_to_the_coordinator() {
+        let shared: Shared = Arc::new(Mutex::new(hub()));
+        let ask = host_escalates(&mut shared.lock().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router_shared(shared.clone(), Tokens::new("shared".into()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let to = |path: &str, body: Value| {
+            reqwest::Client::new()
+                .post(format!("{base}/board/{path}"))
+                .bearer_auth("shared")
+                .json(&body)
+                .send()
+        };
+        let post = |body: Value| to("answer", body);
+        // Held, taken back: nothing is told.
+        let body = json!({ "ask": ask, "answer": "done", "hold": true, "press": "p1" });
+        let res = post(body).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let kept: Value = res.json().await.unwrap();
+        let body = json!({ "ask": ask, "held": kept["held"] });
+        assert_eq!(to("undo", body).await.unwrap().status(), 200);
+        assert!(told(&shared.lock().unwrap(), &ask).is_empty());
+        let res = post(json!({ "ask": ask, "answer": "done" })).await.unwrap();
+        assert_eq!(res.status(), 200, "{:?}", res.text().await);
+        let res = post(json!({ "ask": ask, "answer": "no, wait", "replaces": "done" }))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "a change");
+
+        let mut h = shared.lock().unwrap();
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 2);
+        for (to, kind, text) in &tells {
+            assert_eq!((to.as_str(), kind.as_str()), ("coordinator", "ANSWER"));
+            assert!(
+                text.contains("host h;") && text.contains("who signs in?"),
+                "{text}"
+            );
+        }
+        assert!(
+            tells[1].2.starts_with("no, wait (replaces: done)"),
+            "{tells:?}"
+        );
+        let card = h.state.inbox().into_iter().find(|i| i.id == ask).unwrap();
+        assert_eq!(
+            card.answer.unwrap().acked,
+            None,
+            "no coordinator is up: shown"
+        );
+        assert_eq!(card.holder.as_deref(), Some("coordinator"));
+        // Nobody stands above the coordinator, so it is not handed on, up or not.
+        let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
+        h.hand_on(chrono::Utc::now() + chrono::Duration::minutes(10));
+        assert_eq!(told(&h, &ask).len(), 2);
+    }
+
+    /// #1758: a held answer to a host's escalation can be taken back, and is sent otherwise.
+    #[test]
+    fn a_held_answer_to_a_hosts_escalation_is_undone_or_sent() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = host_escalates(&mut h);
+        let id = held(&h.hold(&ask, "done", false, None, "p1", t0).unwrap());
+        h.undo(&ask, &id, t0).unwrap();
+        assert!(h.state.asks[&ask].open().is_some());
+        assert!(told(&h, &ask).is_empty());
+        h.hold(&ask, "done", true, None, "p2", t0).unwrap();
+        assert!(h.send_due(t0 + secs(5)));
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 1);
+        assert_eq!(
+            (tells[0].0.as_str(), tells[0].1.as_str()),
+            ("coordinator", "APPROVED")
+        );
     }
 
     #[test]
@@ -5795,8 +6302,12 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),
@@ -5833,12 +6344,160 @@ console.log("ok");
         assert_eq!(h.state.asks[&ask].answered().unwrap().answer, "b");
     }
 
+    /// #1750: the hub takes an agent's `ask.answered` only for a question that is for it: never
+    /// one for the operator, and never a card that passes a question on.
+    #[test]
+    fn an_agent_never_answers_for_the_operator() {
+        let mut h = hub();
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let post = |h: &mut Hub, who: &str, body: Known, re: Option<&str>| {
+            let mut e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            e.re = re.map(Into::into);
+            let id = e.id.clone();
+            h.submit(&serde_json::to_value(e).unwrap()).map(|_| id)
+        };
+        let ask = |to: Option<&str>, passes: Vec<String>| {
+            Known::AskRaised(AskRaised {
+                passes,
+                addressee: to.map(Into::into),
+                ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
+            })
+        };
+        let answer = || {
+            Known::AskAnswered(event::AskAnswered {
+                avoidable: None,
+                answer: "a".into(),
+                approve: false,
+                approves: None,
+                msg: ulid::Ulid::new().to_string(),
+            })
+        };
+        let for_operator = post(&mut h, worker, ask(None, vec![]), None).unwrap();
+        let for_lead = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        for who in [lead, worker] {
+            assert!(matches!(
+                post(&mut h, who, answer(), Some(&for_operator)),
+                Err(Reject::Forbidden(_))
+            ));
+        }
+        assert!(matches!(
+            post(&mut h, worker, answer(), Some(&for_lead)),
+            Err(Reject::Forbidden(_))
+        ));
+        let card = post(&mut h, lead, ask(None, vec![for_lead.clone()]), None).unwrap();
+        assert!(matches!(
+            post(&mut h, lead, answer(), Some(&card)),
+            Err(Reject::Forbidden(_))
+        ));
+        assert!(matches!(
+            post(&mut h, lead, answer(), Some(&for_lead)),
+            Err(Reject::Conflict(_))
+        ));
+        // One card for each question.
+        assert!(matches!(
+            post(&mut h, lead, ask(None, vec![for_lead.clone()]), None),
+            Err(Reject::Conflict(_))
+        ));
+        let other = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        post(&mut h, lead, answer(), Some(&other)).unwrap();
+        assert_eq!(
+            h.state.asks[&other].answered().unwrap().by.as_deref(),
+            Some(lead)
+        );
+    }
+
+    /// #1750: an implementer's question, a lead's card that passes it on, and what reaches the
+    /// implementer: the operator's answer in the card's transaction, across a hub restart, a
+    /// changed answer, and an answer given in chat.
+    #[test]
+    fn a_cards_answer_reaches_the_questions_it_passes_on() {
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/worker");
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let open = || Hub::new(Store::open(&db).unwrap()).unwrap();
+        let mut h = open();
+        let post = |h: &mut Hub, who: &str, body: Known, re: Option<&str>| {
+            let mut e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            e.re = re.map(Into::into);
+            let id = e.id.clone();
+            h.submit(&serde_json::to_value(e).unwrap()).map(|_| id)
+        };
+        let ask = |to: Option<&str>, passes: Vec<String>| {
+            Known::AskRaised(AskRaised {
+                passes,
+                addressee: to.map(Into::into),
+                ..serde_json::from_value(serde_json::json!({ "question": "q" })).unwrap()
+            })
+        };
+        post(
+            &mut h,
+            lead,
+            Known::AgentRole(AgentRole {
+                agent: lead.into(),
+                level: Some(Level::DomainLead),
+                lead: None,
+                domain: None,
+            }),
+            None,
+        )
+        .unwrap();
+        let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        let card = post(&mut h, lead, ask(None, vec![q.clone()]), None).unwrap();
+        let told = |h: &Hub, q: &str| {
+            let mut tells: Vec<_> = h
+                .state
+                .mail
+                .values()
+                .filter(|m| m.msg.to == worker && m.msg.reference == q)
+                .map(|m| (m.msg.since, m.msg.text.clone()))
+                .collect();
+            tells.sort();
+            tells.into_iter().map(|t| t.1).collect::<Vec<_>>()
+        };
+        let now = chrono::Utc::now();
+        h.hold(&card, "a", false, None, "press", now).unwrap();
+        drop(h);
+        let mut h = open();
+        h.send_due(now + HOLD);
+        assert_eq!(h.state.asks[&q].answered().unwrap().answer, "a");
+        assert_eq!(told(&h, &q).len(), 1);
+        h.answer(&card, "b", false, Some("a")).unwrap();
+        assert_eq!(h.state.asks[&q].answered().unwrap().answer, "b");
+        assert!(told(&h, &q).iter().any(|t| t.contains("(replaces: a)")));
+
+        let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        let card = post(&mut h, lead, ask(None, vec![q.clone()]), None).unwrap();
+        let chat = Known::AskWithdrawn(AskWithdrawn {
+            answer: Some("do it".into()),
+            reason: "answered in chat".into(),
+        });
+        post(&mut h, lead, chat, Some(&card)).unwrap();
+        assert_eq!(
+            h.state.asks[&q].withdrawal().unwrap().answer.as_deref(),
+            Some("do it")
+        );
+        assert!(told(&h, &q)[0].contains("do it"));
+
+        // The lead's own answer reaches the asker as the lead's.
+        let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
+        let answer = Known::AskAnswered(event::AskAnswered {
+            avoidable: None,
+            answer: "yes".into(),
+            approve: false,
+            approves: None,
+            msg: ulid::Ulid::new().to_string(),
+        });
+        post(&mut h, lead, answer, Some(&q)).unwrap();
+        assert!(told(&h, &q)[0].contains("(your lead, not the operator)"));
+    }
+
     /// An `ask.withdrawn` of `ask` written by `actor`.
     fn withdraw(h: &mut Hub, actor: &str, ask: &str) -> Result<Accepted, Reject> {
         let e = Envelope::new(
             agent(actor),
             "p",
             Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
                 reason: "stale".into(),
             }),
         )
@@ -5884,8 +6543,12 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -5921,8 +6584,12 @@ console.log("ok");
                     agent(worker),
                     "p",
                     Known::AskRaised(AskRaised {
+                        addressee: None,
+                        passes: vec![],
                         note_options: vec![],
                         not_urgent: false,
+                        rule: None,
+                        why: None,
                         lead: None,
                         reference: None,
                         question: "which one?".into(),
@@ -5993,8 +6660,12 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "which one?".into(),
@@ -6167,6 +6838,71 @@ console.log("ok");
         assert_eq!(h.state.msgs().len(), 1, "sent once");
     }
 
+    /// #1741: a tick already held in the log goes out with the answer at its deadline.
+    #[test]
+    fn a_held_tick_is_sent_with_its_answer() {
+        let (mut h, t0) = (hub(), chrono::Utc::now());
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let open = h.state.asks[&ask].open().unwrap().clone();
+        let held = Known::AnswerHeld(AnswerHeld {
+            answer: "b".into(),
+            approve: false,
+            replaces: None,
+            press: "p1".into(),
+            until: t0 + secs(5),
+            avoidable: Some(false),
+        });
+        h.append(checked(board_event(&open, t0, held).re(&ask)).unwrap())
+            .unwrap();
+        assert!(h.send_due(t0 + secs(5)));
+        assert_eq!(
+            h.state.asks[&ask].answered().unwrap().avoidable,
+            Some(false)
+        );
+    }
+
+    /// #1741: an equal answer with another tick is a change, and one with no tick shown repeats
+    /// the answer held.
+    #[test]
+    fn another_tick_is_another_answer() {
+        let mut h = hub();
+        let ask = lead_asks(&mut h, "agent:h/s/lead", Level::DomainLead);
+        let tick = |avoidable: Option<bool>| Said {
+            approve: false,
+            avoidable,
+        };
+        let kept = |h: &Hub| h.state.asks[&ask].answered().unwrap().avoidable;
+        h.answer(&ask, "b", tick(Some(true)), None).unwrap();
+        assert_eq!(kept(&h), Some(true));
+        assert!(h.answer(&ask, "b", false, Some("b")).unwrap().duplicate);
+        let same = h.answer(&ask, "b", tick(Some(true)), Some("b")).unwrap();
+        assert!(same.duplicate);
+        let flipped = h.answer(&ask, "b", tick(Some(false)), Some("b")).unwrap();
+        assert!(!flipped.duplicate);
+        assert_eq!(kept(&h), Some(false));
+    }
+
+    /// #1741: a host's escalation is no asker's question: a tick sent with it is not written.
+    #[test]
+    fn a_hosts_escalation_takes_no_tick() {
+        let mut h = hub();
+        // Makes `who` the root, so the escalation is in the Inbox like any.
+        let other = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
+        let mut open = h.state.asks[&other].open().unwrap().clone();
+        open.by = "host:h".into();
+        let id = ulid::Ulid::new().to_string();
+        h.state.asks.insert(id.clone(), AskState::Open(open));
+        let said = Said {
+            approve: false,
+            avoidable: Some(true),
+        };
+        let answerable = h.answerable(&id, "done", said, None).unwrap();
+        let Answerable::New { said, .. } = answerable else {
+            panic!("a new answer");
+        };
+        assert_eq!(said.avoidable, None);
+    }
+
     #[test]
     fn an_undo_after_the_send_is_refused_and_the_answer_stands() {
         let (mut h, t0) = (hub(), chrono::Utc::now());
@@ -6324,6 +7060,7 @@ console.log("ok");
         for who in [agent(lead), host, human] {
             for body in [
                 Known::AnswerHeld(AnswerHeld {
+                    avoidable: None,
                     answer: "b".into(),
                     approve: false,
                     replaces: None,
@@ -6865,6 +7602,7 @@ console.log("ok");
                 false,
                 "h".into(),
                 "i".into(),
+                None,
             )
             .await
         });
@@ -6909,6 +7647,107 @@ console.log("ok");
         assert!(hub_file_addr(&[]).is_err());
     }
 
+    /// A code is the right to type into this machine's terminals: the operator's three take the
+    /// shared token only.
+    #[tokio::test]
+    async fn pairing_and_the_device_list_take_the_shared_token_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("tokens");
+        std::fs::write(&table, "host:h scoped\n").unwrap();
+        let tokens = Tokens::load("shared".into(), &table).unwrap();
+        let hub = Arc::new(Mutex::new(Hub::new(Store::memory().unwrap()).unwrap()));
+        let app = router_shared(hub.clone(), tokens);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/phones", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let ask = async |path: &str, token: Option<&str>| {
+            let url = format!("{base}/{path}");
+            let req = match path {
+                "devices" => client.get(url),
+                _ => client.post(url).json(&json!({ "name": "pocket" })),
+            };
+            let req = match token {
+                Some(t) => req.bearer_auth(t),
+                None => req,
+            };
+            let res = req.send().await.unwrap();
+            let status = res.status().as_u16();
+            (status, res.json::<Value>().await.unwrap_or_default())
+        };
+        // A hub that listens for no phones says so.
+        for path in ["pair", "devices", "remove"] {
+            assert_eq!(ask(path, Some("shared")).await.0, 409, "{path}");
+        }
+        let (_peer, phones) = phones::test_peer(dir.path());
+        hub.lock().unwrap().phones = Some(phones::test_door(phones));
+        for path in ["pair", "devices", "remove"] {
+            assert_eq!(ask(path, None).await.0, 401, "{path}");
+            assert_eq!(ask(path, Some("scoped")).await.0, 403, "{path}");
+        }
+        let (status, made) = ask("pair", Some("shared")).await;
+        assert_eq!(status, 200, "{made}");
+        let link = made["link"].as_str().unwrap();
+        assert!(
+            link.starts_with("agentfleet://pair?v=1&a=hub.example:7443&k="),
+            "{link}"
+        );
+        let (_, listed) = ask("devices", Some("shared")).await;
+        assert_eq!(listed["devices"][0]["name"], "pocket", "{listed}");
+        assert!(listed["devices"][0].get("key").is_none(), "{listed}");
+        assert_eq!(ask("remove", Some("shared")).await.1["removed"], true);
+        assert_eq!(ask("remove", Some("shared")).await.1["removed"], false);
+    }
+
+    /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes
+    /// its key before anything else is served.
+    async fn phones_opened(own_db: bool, listen_for_phones: bool) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let free = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        };
+        let board = free();
+        let phones = listen_for_phones.then(|| crate::fleet_config::PhonesConfig {
+            listen: free(),
+            address: None,
+        });
+        let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        let task = tokio::spawn(async move {
+            serve(
+                &[board],
+                &db,
+                own_db.then_some(hub_file.as_path()),
+                Tokens::new("t".into()),
+                false,
+                "h".into(),
+                "i".into(),
+                phones,
+            )
+            .await
+        });
+        let page = format!("http://{board}/");
+        for _ in 0..500 {
+            if reqwest::get(&page).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reqwest::get(&page).await.is_ok(), "the hub serves");
+        let opened = dir.path().join("phone-key").exists();
+        task.abort();
+        opened
+    }
+
+    #[tokio::test]
+    async fn only_the_instances_own_hub_with_a_phones_section_listens_for_phones() {
+        assert!(phones_opened(true, true).await);
+        assert!(!phones_opened(false, true).await);
+        assert!(!phones_opened(true, false).await);
+    }
+
     #[tokio::test]
     async fn refuses_unspecified_listen_address() {
         let dir = tempfile::tempdir().unwrap();
@@ -6926,6 +7765,7 @@ console.log("ok");
                 false,
                 "h".into(),
                 "i".into(),
+                None,
             )
             .await
             .unwrap_err();
@@ -7069,8 +7909,12 @@ console.log("ok");
             },
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "disk full?".into(),
@@ -7094,8 +7938,12 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: "q".into(),

@@ -3,10 +3,11 @@
 //! `coordinator tick` (wake the coordinator only on change).
 
 use crate::*;
+use std::path::PathBuf;
 
 /// The end of `init`: what an agent that installs for somebody tells them (#1419). Printed to
 /// everyone; who runs `init` is not detected.
-fn for_the_person(token: &std::path::Path) -> String {
+fn for_the_person() -> String {
     format!(
         "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
          1. The board: <the address `agent-fleet ui --url` prints>. `agent-fleet ui` opens it signed in.\n  \
@@ -15,19 +16,16 @@ fn for_the_person(token: &std::path::Path) -> String {
          4. An agent on an issue, from a herdr pane in the repository's checkout: \
          agent-fleet spawn owner/repo#123 --as agent:<machine>/<session>/me (the machine's hostname, the herdr session)\n  \
          5. The guide: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md\n\
-         Board on another machine than theirs? They run these two on their own computer (<port> is the \
-         one in that address). Do not print the token yourself.\n  \
-         ssh -L <port>:127.0.0.1:<port> <this machine>    # leave it open; browse to http://127.0.0.1:<port>/\n  \
-         ssh <this machine> \"cat '{}'\"    # paste it into the sign-in page\n",
-        token.display()
+         Board on another machine than theirs? The hub on your own server:\n{}\n",
+        crate::cli::remote_board::STEPS
     )
 }
 
 /// `init` and `repo`: the instance's config dir only; no hub.
-pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
+pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
     let (cmd, instance) = (&cli.cmd, cli.instance.as_str());
-    let dir =
-        spawn::machine_dir(instance).context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+    let dir = crate::fleet_config::machine_dir(instance)
+        .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     match cmd {
         Cmd::Init => {
             let found = setup::kinds_on_path();
@@ -38,13 +36,28 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
             for stale in crate::shipped::stale(&dir) {
                 println!("{}", stale.line(instance));
             }
+            if let Some(block) = setup::missing_grok_block(&dir, &found) {
+                println!(
+                    "\nGrok Build is here and fleet.toml has no profile for it. Add this block to \
+                     {}:\n\n{block}\n",
+                    dir.join("fleet.toml").display()
+                );
+            }
             if found.is_empty() {
                 println!(
                     "no agent program ({}) on PATH: every profile is in; keep the ones you use",
-                    setup::KINDS.join(", ")
+                    crate::program::offered().join(", ")
                 );
             } else {
                 println!("profiles: {}", found.join(", "));
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let missing = setup::missing(&path, crate::fleet_config::mux_kind(&dir).ok());
+            if !missing.is_empty() {
+                println!("\nMissing on this machine:");
+                for (_, line) in missing {
+                    println!("  {line}");
+                }
             }
             println!(
                 "\nNext:\n  1. Read the comments in fleet.toml and brief.md and adjust them.\n  \
@@ -54,11 +67,7 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
                  5. Start the coordinator: agent-fleet coordinator claude --pane <a herdr pane at a shell prompt>\n  \
                  6. Open the web board: agent-fleet ui (agent-fleet ui --url prints its address)"
             );
-            let token = match &cli.token_file {
-                Some(f) => f.clone(),
-                None => Paths::resolve(instance)?.token(),
-            };
-            print!("{}", for_the_person(&token));
+            print!("{}", for_the_person());
             let found = setup::terminal_skills(&setup::user_skill_dirs());
             print!("{}", setup::skills_report(&found));
         }
@@ -78,6 +87,8 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
             println!("{what} {repo} {}", top.display());
             let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
             print!("{}", setup::skills_report(&found));
+            let scripts = crate::repo_scripts::check_all(&top, Some(&dir)).await;
+            print!("scripts:\n{}", crate::repo_scripts::report(&scripts));
         }
         Cmd::Coordinator { program, pane, .. } => {
             let prompt = setup::coordinator_prompt(&dir)?;
@@ -88,22 +99,40 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
                 print!("{prompt}");
                 return Ok(());
             };
+            // Resolved before the start, and absolute: the program starts in another folder.
+            let folder = rotate::coordinator_folder(&dir)?;
+            let dir = std::path::absolute(&dir)?;
             let argv = setup::coordinator_argv(
                 program,
                 &dir,
                 prompt,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
             )?;
-            if setup::registered(&dir)?.is_empty() {
+            if program == "cursor"
+                && let Some(why) =
+                    std::env::var_os("PATH").and_then(|p| setup::cursor_is_grok_now(&p))
+            {
+                bail!("coordinator cursor: {why}");
+            }
+            if crate::fleet_config::registered(&dir)?.is_empty() {
                 eprintln!(
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
                 );
             }
             let Some(pane) = pane else {
                 use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
+                let mut start = std::process::Command::new(&argv[0]);
+                if let Some(folder) = &folder {
+                    start.current_dir(folder);
+                }
+                let err = start.args(&argv[1..]).exec();
                 return Err(anyhow::Error::new(err).context(format!("start {}", argv[0])));
             };
+            if let Some(folder) = &folder {
+                let sock = mux::Mux::herdr(herdr_socket()?);
+                rotate::folder_reachable(&sock, pane, folder).await?;
+                rotate::enter_folder(&sock, pane, folder, rotate::CD_WAIT).await?;
+            }
             let st = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .status()
@@ -121,14 +150,84 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
             }
         }
         Cmd::Repo { cmd: RepoCmd::Ls } => {
-            for (repo, co) in setup::registered(&dir)? {
-                let gone = if co.is_dir() { "" } else { "  (missing)" };
-                println!("{repo:<30} {}{gone}", co.display());
+            for (repo, co) in crate::fleet_config::registered(&dir)? {
+                let said = if co.is_dir() {
+                    crate::repo_scripts::word(
+                        &crate::repo_scripts::check_all(&co, Some(&dir)).await,
+                    )
+                } else {
+                    "(missing)"
+                };
+                println!("{repo:<30} {}  {said}", co.display());
+            }
+        }
+        Cmd::Repo {
+            cmd: RepoCmd::Check { repo },
+        } => {
+            let mut repos = crate::fleet_config::registered(&dir)?;
+            if let Some(one) = repo {
+                repos.retain(|r, _| r == one);
+                if repos.is_empty() {
+                    bail!("{one} is not connected (`agent-fleet repo add`)");
+                }
+            }
+            for (repo, co) in repos {
+                println!("{repo} {}", co.display());
+                let scripts = crate::repo_scripts::check_all(&co, Some(&dir)).await;
+                print!("{}", crate::repo_scripts::report(&scripts));
+            }
+        }
+        Cmd::Repo {
+            cmd: RepoCmd::Sample { print, write, .. },
+        } => {
+            use crate::repo_scripts::Script;
+            if let Some(which) = print {
+                let text = match which.as_str() {
+                    "ready" => Script::Ready.sample(),
+                    "retire" => Script::Retire.sample(),
+                    "clean" => Script::Clean.sample(),
+                    "left" => Script::Left.sample(),
+                    _ => crate::repo_scripts::BRIEF,
+                };
+                print!("{text}");
+            } else if *write {
+                let cwd = std::env::current_dir()?;
+                let Some(top) = crate::scan::repo_of(&cwd.to_string_lossy()).await else {
+                    bail!("not in a git checkout");
+                };
+                let written = crate::repo_scripts::write(std::path::Path::new(&top))?;
+                for path in &written {
+                    println!("wrote {path}");
+                }
+                println!(
+                    "A script counts once it is filled in, its `agent-fleet:sample` line is gone \
+                     and it is committed on the default branch."
+                );
             }
         }
         _ => unreachable!(),
     }
     Ok(())
+}
+
+/// The `[coordinator] cwd` folder of a rotation and the prompt file its new session reads.
+type Moved = (PathBuf, PathBuf);
+
+/// The socket the `herdr` CLI talks to from here.
+fn herdr_socket() -> Result<std::path::PathBuf> {
+    if let Some(s) = std::env::var_os("HERDR_SOCKET_PATH") {
+        return Ok(s.into());
+    }
+    let out = std::process::Command::new("herdr")
+        .args(["status", "server", "--json"])
+        .output()
+        .context("herdr status server")?;
+    let got: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("herdr status server --json")?;
+    got["socket"]
+        .as_str()
+        .map(Into::into)
+        .context("herdr status server names no socket")
 }
 
 /// What the detached finish child proved before its rotation attempt may start.
@@ -440,13 +539,13 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
-    let dir = spawn::machine_dir(&ctx.cli.instance)
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let Some(_lock) = tick::try_lock(&dir)? else {
         println!("coordinator tick: already running");
         return Ok(());
     };
-    let cfg = setup::tick_config(&dir)?;
+    let cfg = crate::fleet_config::tick_config(&dir)?;
     let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
@@ -464,7 +563,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     };
     let limits = match std::fs::read_to_string(dir.join("fleet.toml")) {
-        Ok(src) => match spawn::FleetConfig::parse(&src) {
+        Ok(src) => match crate::fleet_config::FleetConfig::parse(&src) {
             Ok(cfg) => cfg.limits(),
             Err(e) => {
                 // The tick is the fleet's alarm path: a bad routing config must not keep
@@ -482,9 +581,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // #848: the agents whose PR's checks ended while they wait.
     let mut rings = Vec::new();
     if cfg.prs {
-        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-        let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
-        let watch = setup::watch_prs(&dir);
+        let gh = crate::gh::bin();
+        let slugs: Vec<String> = crate::fleet_config::registered(&dir)?
+            .keys()
+            .cloned()
+            .collect();
+        let watch = crate::fleet_config::watch_prs(&dir);
         let listed = tick::list_watched(&gh, &state, slugs, &watch).await;
         let results = &listed.results;
         // An agent whose branch is unknown might own any PR: then none is unowned.
@@ -677,7 +779,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let mut observed = observed;
     observed.extend(tick::ended_observations(&gh, &ended).await);
     let host = Actor {
@@ -724,7 +826,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     else {
         unreachable!()
     };
-    let dir = spawn::machine_dir(&ctx.cli.instance)
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let (Ok(pane), Some(sock)) = (
         std::env::var("HERDR_PANE_ID"),
@@ -818,7 +920,9 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
             return Err(anyhow::Error::msg(reason));
         }
-        let prep = || -> Result<(String, Vec<String>)> {
+        let prep = || -> Result<(String, Vec<String>, Option<Moved>)> {
+            let folder = rotate::coordinator_folder(&dir)?;
+            let dir = std::path::absolute(&dir)?;
             let name = rotate::name_of(&me.id, pane)?.to_string();
             let prompt = rotate::rotated_prompt(
                 &setup::with_rules(&dir, setup::coordinator_prompt(&dir)?)?,
@@ -831,12 +935,12 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 &file,
                 Some((pane, &name)),
                 rotate::ROTATED_OPENING,
-                setup::coordinator_model(&dir)?.as_deref(),
+                crate::fleet_config::coordinator_model(&dir)?.as_deref(),
                 &setup::lean_args(&dir)?,
             );
-            Ok((name, argv))
+            Ok((name, argv, folder.map(|f| (f, file))))
         };
-        let (name, argv) = match prep() {
+        let (name, argv, folder) = match prep() {
             Ok(prepared) => prepared,
             Err(e) => {
                 let reason = format!("{e:#}");
@@ -899,6 +1003,9 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 rotate::FinishWatch {
                     late: Some(&late_tx),
                     steps: Some(&step_tx),
+                    folder: folder
+                        .as_ref()
+                        .map(|(path, prompt)| rotate::Folder { path, prompt }),
                 },
             )
             .await;
@@ -907,7 +1014,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             if let Err(e) = step_writer.await {
                 eprintln!("agent-fleet: rotate: rotation step writer: {e:#}");
             }
-            done.map(|()| name)
+            done.map(|elsewhere| (name, elsewhere))
         };
         let stalls = async {
             while let Some(why) = late_rx.recv().await {
@@ -920,7 +1027,24 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         };
         let (done, ()) = tokio::join!(swap, stalls);
         let e = match done {
-            Ok(name) => {
+            Ok((name, elsewhere)) => {
+                if let Some(said) = elsewhere {
+                    eprintln!("agent-fleet: rotate: {said}");
+                    let body = Known::MsgSent(MsgSent {
+                        to: COORDINATOR.into(),
+                        kind: "BLOCKED".into(),
+                        reference: "coordinator-rotate".into(),
+                        text: said,
+                        closes: Vec::new(),
+                        group: None,
+                    });
+                    if let Err(w) = ctx
+                        .write(Envelope::new(me.clone(), &ctx.cli.project, body))
+                        .await
+                    {
+                        eprintln!("agent-fleet: rotate: tell the folder: {w:#}");
+                    }
+                }
                 // The file must know the swap succeeded before this process exits:
                 // the host fails a Rotating whose finish child is gone. A refusal is
                 // final; an I/O error is retried for a few seconds. Success is never
@@ -1045,7 +1169,10 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     }
     rotate::read_handover(&dir, std::time::SystemTime::now())?;
     // A bad fleet.toml refuses here, before the old session is told to end its turn.
-    setup::coordinator_model(&dir)?;
+    crate::fleet_config::coordinator_model(&dir)?;
+    if let Some(folder) = rotate::coordinator_folder(&dir)? {
+        rotate::folder_reachable(&sock, &pane, &folder).await?;
+    }
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1053,7 +1180,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         .with_context(|| format!("open {}", log_path.display()))?;
     // Its own process group: the old session's exit must not take the swap with it.
     use std::os::unix::process::CommandExt;
-    let child = std::process::Command::new(std::env::current_exe()?)
+    let child = std::process::Command::new(crate::cmdline::this_exe()?)
         .args(["--instance", &ctx.cli.instance, "coordinator", "rotate"])
         .args(["--finish", &pane])
         .stdin(std::process::Stdio::null())

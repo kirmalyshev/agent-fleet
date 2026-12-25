@@ -411,6 +411,10 @@ pub enum EarlyQueueKind {
 /// reducer has no clock).
 pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
+/// Past `SPAWN_KEPT`, how much older a marker must be before the state's silence about its agent
+/// means anything.
+pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
+
 /// How long an open PR's last `pr.state` stands unrefreshed (#855).
 pub const PR_OPEN_KEPT: chrono::Duration = chrono::Duration::days(30);
 
@@ -1170,6 +1174,13 @@ impl State {
             self.given.insert((d.host.clone(), w));
         }
         self.successors.remove(&d.agent);
+        self.breaker_step(
+            format!("{}:{}", d.host, d.profile),
+            &crate::stall::BreakerInput::Spawned {
+                agent: &d.agent,
+                at,
+            },
+        );
         let spawn = Spawn::requested(d, by, project, at);
         self.spawns.insert(id.to_string(), spawn);
         if let Some(sp) = target.and_then(|t| self.spawns.get_mut(&t))
@@ -1308,6 +1319,26 @@ impl State {
             .collect()
     }
 
+    /// Whether `agent` is a root coordinator whose first folder is above this host's trees
+    /// (#1828): it holds them and is in none. It works in no tree, so it claims none, or every
+    /// tree below would read as the coordinator's.
+    fn above_the_trees(&self, agent: &str, host: &str, cwd: &str) -> bool {
+        use std::path::Path;
+        let root = self
+            .roles
+            .get(agent)
+            .is_some_and(|r| r.level == crate::event::Level::RootCoordinator);
+        let trees = || {
+            self.worktrees
+                .values()
+                .map(|w| &w.state)
+                .filter(|w| w.host == host)
+                .map(|w| Path::new(&w.path))
+        };
+        root && !trees().any(|t| Path::new(cwd).starts_with(t))
+            && trees().any(|t| t.starts_with(cwd))
+    }
+
     /// `assigned_worktrees`, with whether the assigning spawn was `--in-place` or inherited that
     /// home through a handoff chain: that checkout is the agent's home, where a spawn into an
     /// existing checkout is not.
@@ -1357,7 +1388,9 @@ impl State {
             }
         }
         for (id, a) in &self.agents {
-            if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id)) {
+            if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id))
+                && !self.above_the_trees(id, host, cwd)
+            {
                 out.entry(id)
                     .or_insert((a.since, Some(cwd.clone()), false, false));
             }
@@ -1539,6 +1572,25 @@ pub fn lead_of(sp: &Spawn) -> String {
         .unwrap_or_else(|| COORDINATOR.into())
 }
 
+/// What the pane of a spawn is called: its name, with the issue it is for.
+pub(crate) fn label_of(r: &SpawnRequested) -> String {
+    match r.issue {
+        Some(i) => format!("{} #{i}", r.name),
+        None => r.name.clone(),
+    }
+}
+
+/// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
+/// (#743), else the spawn's (`lead_of`).
+pub fn lead_now(state: &State, sp: &Spawn) -> String {
+    state
+        .roles
+        .get(&sp.request.agent)
+        .and_then(|r| r.lead.clone())
+        .filter(|l| is_agent_id(l))
+        .unwrap_or_else(|| lead_of(sp))
+}
+
 /// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
 /// session.
 pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {
@@ -1626,6 +1678,52 @@ mod tests {
     }
 
     /// #1430: adopted without a worktree, it keeps the root its first cwd gave it.
+    #[test]
+    fn a_root_coordinator_above_the_trees_claims_none_of_them() {
+        const ROOT: &str = "agent:h/s/coordinator";
+        let mut s = State::default();
+        for (path, repo) in [("/w/repos/a", "/w/repos/a"), ("/w/trees/x", "/w/repos/a")] {
+            let w = serde_json::from_value(serde_json::json!(
+                {"state": {"host": "h", "path": path, "repo": repo, "head": "h", "unpushed": 0,
+                  "dirty": 0, "files": [], "last_commit": Utc::now()},
+                 "since": Utc::now()}
+            ))
+            .unwrap();
+            s.worktrees.insert(path.into(), w);
+        }
+        for agent in [ROOT, "agent:h/s/hand"] {
+            s.agents.insert(
+                agent.into(),
+                serde_json::from_value(
+                    serde_json::json!({"host": "h", "state": "idle", "since": Utc::now()}),
+                )
+                .unwrap(),
+            );
+            s.first_cwd.insert(agent.into(), "/w/repos".into());
+        }
+        let claim = |s: &State, who: &str| {
+            s.assigned_worktrees("h")
+                .into_iter()
+                .find(|(a, _)| a == who)
+                .and_then(|(_, t)| t)
+        };
+        assert_eq!(claim(&s, ROOT).as_deref(), Some("/w/repos"), "no role yet");
+        s.roles.insert(
+            ROOT.into(),
+            serde_json::from_value(serde_json::json!(
+                {"level": "root-coordinator", "by": "x", "since": Utc::now()}
+            ))
+            .unwrap(),
+        );
+        assert_eq!(claim(&s, ROOT), None);
+        assert_eq!(claim(&s, "agent:h/s/hand").as_deref(), Some("/w/repos"));
+        // In a checkout, or in a folder with no tree below, it stays the record.
+        for at in ["/w/repos/a", "/w/repos/a/sub", "/elsewhere"] {
+            s.first_cwd.insert(ROOT.into(), at.into());
+            assert_eq!(claim(&s, ROOT).as_deref(), Some(at));
+        }
+    }
+
     #[test]
     fn an_adoption_without_a_worktree_keeps_the_agents_first_cwd() {
         let mut s = started_by_hand();
@@ -3327,7 +3425,7 @@ mod tests {
         let a = "agent:h/s/a";
         let mut s = State::default();
         s.apply(&crate::state::tests::spawn_req_ev(a, None));
-        let later = Utc::now() + crate::spawn::REQUEST_MAX_AGE * 2;
+        let later = Utc::now() + crate::state::REQUEST_MAX_AGE * 2;
         assert!(s.seat_holders(later).is_empty(), "never started: expired");
         let sp = s.spawns.values_mut().next().unwrap();
         sp.set_start_for_test("run", Utc::now());

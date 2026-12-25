@@ -183,7 +183,8 @@ pub(super) async fn remove_trees(
     rep: &mut Report,
 ) -> Result<(), (PathBuf, Keep)> {
     for t in trees {
-        let size = super::measured_size(t).await;
+        let sizes = super::measured_sizes(t).await;
+        let (size, repo) = (sizes.freed, crate::retire::repo_name(t));
         let gone = match judge_scratch_tree(t, pr_head).await {
             Ok(head) => super::remove_tree(t, &head).await,
             Err(e) => Err(e),
@@ -192,6 +193,7 @@ pub(super) async fn remove_trees(
             return Err((t.clone(), e.remove_failed()));
         }
         rep.freed += size;
+        rep.cleared.tree_freed(repo.as_deref(), &sizes);
         rep.removed
             .push(format!("{} ({:.1} GB)", t.display(), size as f64 / 1e9));
     }
@@ -309,12 +311,12 @@ pub async fn sweep_scratchpads(
             .newest
             .is_some_and(|t| t.elapsed().unwrap_or_default() >= LEFTOVER_IDLE);
         if old {
-            super::reap_target(&pad, probe, None, rep).await;
+            super::reap_target(&pad, probe, None, rep, crate::cleared::TEMPORARY).await;
             continue;
         }
         for c in &again.clones {
             if c.exists() && *c != pad {
-                super::reap_target(c, probe, None, rep).await;
+                super::reap_target(c, probe, None, rep, crate::cleared::TEMPORARY).await;
             }
         }
         let left = super::measured_size(&pad).await;

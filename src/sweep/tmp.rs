@@ -27,10 +27,11 @@ fn roots_unless_moved(scratch: Option<std::ffi::OsString>) -> Vec<PathBuf> {
     if scratch.is_some_and(|r| !r.is_empty()) {
         return Vec::new();
     }
-    let mut out: Vec<PathBuf> = roots_in(cfg!(target_os = "macos"), &std::env::temp_dir())
-        .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .collect();
+    let mut out: Vec<PathBuf> =
+        roots_in(crate::platform::FACTS.tmpdir_is_apps, &std::env::temp_dir())
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect();
     out.sort();
     out.dedup();
     out
@@ -38,10 +39,10 @@ fn roots_unless_moved(scratch: Option<std::ffi::OsString>) -> Vec<PathBuf> {
 
 /// `/tmp`, and `$TMPDIR` unless it is the system's per-user dir: on macOS `/var/folders/.../T`
 /// is where other apps keep files they leave untouched for days and still need.
-fn roots_in(macos: bool, tmpdir: &Path) -> Vec<PathBuf> {
+fn roots_in(is_apps: bool, tmpdir: &Path) -> Vec<PathBuf> {
     let mut out = vec![PathBuf::from("/tmp")];
     let system = ["/var/folders", "/private/var/folders"];
-    if !macos && !system.iter().any(|d| tmpdir.starts_with(d)) {
+    if !is_apps && !system.iter().any(|d| tmpdir.starts_with(d)) {
         out.push(tmpdir.to_path_buf());
     }
     out
@@ -85,26 +86,6 @@ pub fn memory_full(
     roots
         .iter()
         .any(|r| in_memory(r) && fs(r).is_some_and(|(_, free, total)| free < total / 2))
-}
-
-#[cfg(target_os = "linux")]
-pub fn in_memory(p: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `statfs` is plain integers, for which all-zero is a value.
-    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is NUL-terminated and `s` is a `statfs` the call writes.
-    let ok = unsafe { libc::statfs(path.as_ptr(), &mut s) } == 0;
-    // TMPFS_MAGIC.
-    ok && s.f_type as u32 == 0x0102_1994
-}
-
-/// macOS keeps no temp dir in memory.
-#[cfg(not(target_os = "linux"))]
-pub fn in_memory(_: &Path) -> bool {
-    false
 }
 
 /// Remove the old leftovers of `uid` directly under `roots`. An entry that is, or holds, one of
@@ -166,18 +147,20 @@ pub async fn sweep_tmp(
             Err((_, why)) => Some(why),
             Ok(()) => judge(&path, is_dir, &found, &clones, probe, pr_head).await,
         };
-        let bytes = super::measured_size(&path).await;
+        let size = super::measured_sizes(&path).await;
+        let bytes = size.freed;
         if let Some(why) = why {
-            rep.keep(path.display().to_string(), bytes, why);
+            rep.keep(path.display().to_string(), size.held, why);
             continue;
         }
         match remove(&path, is_dir, uid, probe, pr_head).await {
             Ok(()) => {
                 rep.freed += bytes;
+                rep.cleared.add(None, crate::cleared::TEMPORARY, bytes);
                 rep.removed
                     .push(format!("{} ({:.1} GB)", path.display(), bytes as f64 / 1e9));
             }
-            Err(why) => rep.keep(path.display().to_string(), bytes, why),
+            Err(why) => rep.keep(path.display().to_string(), size.held, why),
         }
     }
 }

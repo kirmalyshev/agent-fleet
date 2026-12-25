@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
-use rustix::fs::{FlockOperation, flock};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -240,17 +240,6 @@ pub fn write_new_token(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// Holds an flock until dropped, then unlocks it outright. Closing the file is not enough: a
-/// child that another thread forked meanwhile shares the open file and keeps the lock until it
-/// execs, so the next flush would wrongly see a replay in progress.
-pub(crate) struct Held(pub(crate) File);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
-    }
-}
-
 /// Appends `line` and syncs it. A writer killed mid-line leaves a tail with no newline; start
 /// on a fresh line so this one is not glued onto it.
 fn append_line(path: &Path, line: &str) -> Result<()> {
@@ -355,6 +344,31 @@ impl Hubs {
     }
 }
 
+/// A hub writes its log at least this often: each host reports every minute.
+const LOG_FRESH: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a hub runs on the log `db`: the file, or its write-ahead log, changed within
+/// `LOG_FRESH`. A hub that moved to another machine leaves its log behind.
+fn hub_runs_on(db: &Path) -> bool {
+    [db.to_path_buf(), db.with_extension("db-wal")]
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok()?.modified().ok())
+        // A time ahead of the clock is a write just now.
+        .any(|t| t.elapsed().is_ok_and(|age| age < LOG_FRESH) || t.elapsed().is_err())
+}
+
+/// Whether a hub's URL is written as this machine's: `localhost`, `127.0.0.0/8` or `::1`. The
+/// near end of a tunnel is too (`hub_runs_on` tells them apart).
+fn on_this_machine(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    url.host_str().is_some_and(|h| {
+        let ip = h.trim_start_matches('[').trim_end_matches(']').parse();
+        h == "localhost" || ip.is_ok_and(|ip: std::net::IpAddr| ip.is_loopback())
+    })
+}
+
 /// The URL a request goes to.
 struct Target {
     i: usize,
@@ -432,6 +446,50 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// Reads the hub's state each `poll` until `pick` takes an answer from it, for `limit`. A hub that
+/// refuses the read ends the wait. One that does not answer is asked again, and why is said once
+/// per reason. `Err` inside is the time limit: the hub's last error for the caller's message, or
+/// nothing when the hub answered to the end.
+pub(crate) async fn follow<T, Fut>(
+    fetch: impl Fn() -> Fut,
+    what: &str,
+    poll: Duration,
+    limit: Duration,
+    mut pick: impl FnMut(State) -> Option<T>,
+) -> Result<std::result::Result<T, String>>
+where
+    Fut: Future<Output = Result<State>>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut last: Option<String> = None;
+    loop {
+        match fetch().await {
+            Ok(s) => {
+                if let Some(answer) = pick(s) {
+                    return Ok(Ok(answer));
+                }
+                last = None;
+            }
+            Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                bail!("waiting for the {what}: {e:#}");
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if last.as_deref() != Some(e.as_str()) {
+                    eprintln!("waiting for the {what}: the hub did not answer: {e}");
+                }
+                last = Some(e);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Err(last
+                .map(|e| format!("; the hub's last error: {e}"))
+                .unwrap_or_default()));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
 
 #[derive(Clone)]
 enum Post {
@@ -780,12 +838,8 @@ impl Client {
 
     /// Runs `f` holding the spool lock. Held only for local file work, never across a request.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.spool.with_extension("lock"))?;
-        flock(&lock, FlockOperation::LockExclusive)?;
-        let _held = Held(lock);
+        let lock = self.spool.with_extension("lock");
+        let _held = crate::lock::lock_blocking_read_only_too(&lock)?;
         f()
     }
 
@@ -881,29 +935,18 @@ impl Client {
             if pending == 0 {
                 return Ok((0, None));
             }
-            let flusher = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.spool.with_extension("flush"))?;
-            match flock(&flusher, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    if let Some(line) = &line {
-                        append_line(&self.spool, line)?;
-                    }
-                    Ok((pending, Some(Held(flusher))))
+            // The line goes to the spool either way: this flush sends it, or the one that runs.
+            let flusher = crate::lock::try_lock(&self.spool.with_extension("flush"))?;
+            if let Some(line) = &line {
+                #[cfg(test)]
+                if let Some(hook) = &self.before_spool_append
+                    && flusher.is_none()
+                {
+                    hook();
                 }
-                Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                    if let Some(line) = &line {
-                        #[cfg(test)]
-                        if let Some(hook) = &self.before_spool_append {
-                            hook();
-                        }
-                        append_line(&self.spool, line)?;
-                    }
-                    Ok((pending, None))
-                }
-                Err(e) => Err(e.into()),
+                append_line(&self.spool, line)?;
             }
+            Ok((pending, flusher))
         })?;
         if pending == 0 {
             return Ok((Flushed::default(), None));
@@ -1006,8 +1049,18 @@ impl Client {
     }
 
     async fn get_within(&self, path: &str, limit: Duration) -> Result<reqwest::Response> {
+        self.get_with(path, limit, |_, r| r).await
+    }
+
+    /// `more` adds to the request, given the URL of the hub it goes to.
+    async fn get_with(
+        &self,
+        path: &str,
+        limit: Duration,
+        more: impl Fn(&str, reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let res = self
-            .send(|hub| self.http.get(format!("{hub}{path}")).timeout(limit))
+            .send(|hub| more(hub, self.http.get(format!("{hub}{path}")).timeout(limit)))
             .await?;
         if !res.status().is_success() {
             let status = res.status();
@@ -1021,13 +1074,52 @@ impl Client {
         Ok(res)
     }
 
+    /// One uploaded file's bytes (#1713).
+    pub async fn file(&self, file: &str) -> Result<Vec<u8>> {
+        let path = format!("/files/{file}");
+        let res = self.get_within(&path, Duration::from_secs(60)).await?;
+        Ok(res.bytes().await?.into())
+    }
+
+    /// Says `host` brings uploaded files to its agents.
+    pub async fn brings_files(&self, host: &str) -> Result<()> {
+        self.get_with("/files", Duration::from_secs(10), |_, r| {
+            r.query(&[("host", host)])
+        })
+        .await
+        .map(drop)
+    }
+
     pub async fn state(&self) -> Result<State> {
         self.state_within(Duration::from_secs(10)).await
     }
 
     /// `state`, for a caller that would rather wait for a slow hub than do without it.
     pub(crate) async fn state_within(&self, limit: Duration) -> Result<State> {
-        let mut state: State = self.get_within("/state", limit).await?.json().await?;
+        // Megabytes: gzip pays over a network and only costs time on this machine (#1664). A hub
+        // that does not know it answers plain. The spool lies beside this instance's hub log.
+        let log = self.spool.with_file_name("hub.db");
+        let zipped = |hub: &str, r: reqwest::RequestBuilder| match on_this_machine(hub)
+            && hub_runs_on(&log)
+        {
+            true => r,
+            false => r.header(ACCEPT_ENCODING, "gzip"),
+        };
+        let res = self.get_with("/state", limit, zipped).await?;
+        let gzip = res
+            .headers()
+            .get(CONTENT_ENCODING)
+            .is_some_and(|e| e == "gzip");
+        let body = res.bytes().await?;
+        let mut state: State = if gzip {
+            let mut plain = Vec::new();
+            flate2::read::GzDecoder::new(&body[..])
+                .read_to_end(&mut plain)
+                .context("unpack the hub's state")?;
+            serde_json::from_slice(&plain)?
+        } else {
+            serde_json::from_slice(&body)?
+        };
         state.read_starts();
         Ok(state)
     }
@@ -1068,6 +1160,38 @@ impl Client {
         Ok(self.get("/flow").await?.json().await?)
     }
 
+    pub async fn disk(&self) -> Result<crate::freed::Report> {
+        Ok(self.get("/disk").await?.json().await?)
+    }
+
+    /// `GET /phones/devices` (#1853).
+    pub async fn phones(&self) -> Result<Value> {
+        Ok(self.get("/phones/devices").await?.json().await?)
+    }
+
+    /// A request of the operator's that is no event: sent once, never spooled.
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let limit = Duration::from_secs(30);
+        let res = self
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}{path}"))
+                    .timeout(limit)
+                    .json(body)
+            })
+            .await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body: Value = res.json().await.unwrap_or_default();
+            return Err(Refused {
+                status,
+                message: body["error"].as_str().unwrap_or("").to_string(),
+            }
+            .into());
+        }
+        Ok(res.json().await?)
+    }
+
     pub async fn events_after(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let path = match after {
             Some(id) => format!("/events?after={id}"),
@@ -1093,6 +1217,28 @@ impl Client {
                 return Ok(all);
             }
             all.extend(page);
+        }
+    }
+
+    /// The events of `types` after the event `after`, oldest first; a hub that does not filter
+    /// sends every type, and they are dropped here.
+    pub async fn events_of(&self, types: &[&str], after: Option<&str>) -> Result<Vec<Event>> {
+        let query = format!("/events?types={}", types.join(","));
+        let mut all: Vec<Event> = Vec::new();
+        let mut cursor = after.map(str::to_string);
+        loop {
+            let path = match &cursor {
+                Some(id) => format!("{query}&after={id}"),
+                None => query.clone(),
+            };
+            let page: Vec<Event> = self.get(&path).await?.json().await?;
+            let Some(last) = page.last() else {
+                return Ok(all);
+            };
+            cursor = Some(last.id.clone());
+            all.extend(page.into_iter().filter(|e| {
+                matches!(&e.body, crate::event::Body::Known(k) if types.contains(&k.type_name()))
+            }));
         }
     }
 
@@ -1160,6 +1306,59 @@ mod tests {
     use crate::hub::{Hub, router};
     use axum::response::IntoResponse;
 
+    /// One wait for every command that follows a request: found, refused, and out of time with
+    /// and without a hub that answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_followed_answer_is_taken_refused_or_out_of_time() {
+        let asked = std::cell::Cell::new(0);
+        let sec = Duration::from_secs(1);
+        let run = |answers: fn(u32) -> Result<State>, found: u32| {
+            asked.set(0);
+            let asked = &asked;
+            let fetch = move || {
+                asked.set(asked.get() + 1);
+                std::future::ready(answers(asked.get()))
+            };
+            async move {
+                let pick = |_: State| (asked.get() == found).then_some(found);
+                follow(fetch, "test result", sec, 5 * sec, pick).await
+            }
+        };
+        let up = |_| Ok(State::default());
+        // A hub that restarts is asked again.
+        let back = |n| {
+            if n < 3 {
+                Err(anyhow!("down"))
+            } else {
+                Ok(State::default())
+            }
+        };
+        assert_eq!(run(back, 4).await.unwrap(), Ok(4));
+        assert_eq!(run(up, 99).await.unwrap(), Err(String::new()));
+        assert_eq!(
+            asked.get(),
+            6,
+            "asked once more at the limit, then no longer"
+        );
+        let down = |_| Err(anyhow!("down"));
+        let silent = run(down, 99).await.unwrap().unwrap_err();
+        assert_eq!(silent, "; the hub's last error: down");
+        // An error the hub got over is not why the answer is missing.
+        assert_eq!(run(back, 99).await.unwrap(), Err(String::new()));
+        let refused = |_| {
+            Err(anyhow!(Refused {
+                status: StatusCode::UNAUTHORIZED,
+                message: "no token".into(),
+            }))
+        };
+        let why = run(refused, 1).await.unwrap_err().to_string();
+        assert!(
+            why.starts_with("waiting for the test result: hub refused"),
+            "{why}"
+        );
+        assert_eq!(asked.get(), 1, "a refusal is not asked again");
+    }
+
     #[test]
     fn named_instances_live_under_instances() {
         let base = Path::new("/base");
@@ -1206,6 +1405,108 @@ mod tests {
         assert_eq!(session_instance(base, DEFAULT_INSTANCE), None);
         assert_eq!(session_instance(base, "../instances/web"), None);
         assert_eq!(session_instance(base, ""), None);
+    }
+
+    /// #1664: the state comes gzipped from a hub reached over a network or a tunnel, plain from one
+    /// on this machine and from a hub that does not know gzip.
+    #[tokio::test]
+    async fn the_state_is_asked_for_gzipped_only_from_another_machine() {
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
+        // `written`: how many minutes ago the hub's log in this data dir was written, if there is one.
+        for (name, old, written, want) in [
+            ("hub.example", false, None, (true, true)),
+            ("hub.example", false, Some(0), (true, true)),
+            ("hub.example", true, None, (true, false)),
+            ("127.0.0.1", false, Some(0), (false, false)),
+            ("localhost", false, Some(5), (false, false)),
+            // A tunnel; the last one on a machine the hub has moved away from.
+            ("127.0.0.1", false, None, (true, true)),
+            ("localhost", false, Some(60), (true, true)),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            if let Some(min) = written {
+                let f = std::fs::File::create(data.path().join("hub.db")).unwrap();
+                let at = std::time::SystemTime::now() - Duration::from_secs(min * 60);
+                f.set_modified(at).unwrap();
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Seen::default();
+            let log = seen.clone();
+            let db = data.path().join("other.db");
+            let hub = Hub::new(Store::open(&db).unwrap()).unwrap();
+            let app = router(hub, "tok".into()).layer(axum::middleware::from_fn(
+                move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                    let log = log.clone();
+                    async move {
+                        let asked = req.headers().contains_key(ACCEPT_ENCODING);
+                        if old {
+                            req.headers_mut().remove(ACCEPT_ENCODING);
+                        }
+                        let res = next.run(req).await;
+                        let zipped = res.headers().contains_key(CONTENT_ENCODING);
+                        log.lock().unwrap().push((asked, zipped));
+                        res
+                    }
+                },
+            ));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let url = format!("http://{name}:{}", addr.port());
+            let mut c = Client::new(&url, "tok".into(), data.path().join("spool.jsonl"));
+            c.http = reqwest::Client::builder()
+                .resolve(name, addr)
+                .build()
+                .unwrap();
+            let got = c.state().await.unwrap();
+            assert!(got.agents.is_empty());
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [want],
+                "{name}, old {old}, {written:?}"
+            );
+            server.abort();
+        }
+    }
+
+    /// A running hub writes to the write-ahead log first; the file itself can be hours old.
+    #[test]
+    fn a_fresh_write_ahead_log_is_a_running_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let write = |f: &str, min: u64| {
+            let at = std::time::SystemTime::now() - Duration::from_secs(min * 60);
+            let f = std::fs::File::create(dir.path().join(f)).unwrap();
+            f.set_modified(at).unwrap();
+        };
+        assert!(!hub_runs_on(&db), "no log");
+        write("hub.db", 180);
+        assert!(!hub_runs_on(&db), "left behind");
+        write("hub.db-wal", 1);
+        assert!(hub_runs_on(&db));
+        write("hub.db-wal", 180);
+        assert!(!hub_runs_on(&db), "a hub that was killed leaves both");
+    }
+
+    #[test]
+    fn only_an_address_written_as_loopback_is_this_machine() {
+        for url in [
+            "http://127.0.0.1:7710",
+            "http://127.0.1.1",
+            "http://localhost:1",
+            "http://[::1]:7710",
+        ] {
+            assert!(on_this_machine(url), "{url}");
+        }
+        for url in [
+            "http://192.0.2.7:7710",
+            "http://hub.example",
+            "http://127.example",
+            "http://[2001:db8::1]:1",
+            "nonsense",
+            "",
+        ] {
+            assert!(!on_this_machine(url), "{url}");
+        }
     }
 
     async fn start_hub(
@@ -2011,20 +2312,8 @@ mod tests {
 
         // Check the lock while the first POST is still paused: on the old path GO has not
         // locked it yet, while the fixed path holds it through the append. No timing guess.
-        let probe = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(spool.with_extension("lock"))
-            .unwrap();
-        let replay_can_finish_before_go =
-            match flock(&probe, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    flock(&probe, FlockOperation::Unlock).unwrap();
-                    true
-                }
-                Err(rustix::io::Errno::WOULDBLOCK) => false,
-                Err(err) => panic!("spool lock probe failed: {err}"),
-            };
+        let probe = crate::lock::try_lock(&spool.with_extension("lock")).unwrap();
+        let replay_can_finish_before_go = probe.is_some();
         drop(probe);
         release.notify_one();
         if replay_can_finish_before_go {

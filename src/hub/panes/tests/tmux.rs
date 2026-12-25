@@ -165,6 +165,7 @@ impl Fleet {
         })
         .await;
         let mut socket = self.rig.open(LEAD, Some("shared"), None).await.unwrap();
+        hello(&mut socket).await;
         let first = screen(&mut socket, "ready").await;
         (socket, first)
     }
@@ -220,12 +221,12 @@ async fn a_tmux_pane_is_shown_typed_into_and_read_back() {
         json!({"type": "text", "text": "ab;"}),
         json!({"type": "text", "text": "é\r"}),
         json!({"type": "text", "text": "\u{3}\u{1b}\t\u{7f}\u{0}\n"}),
-        json!({"type": "paste", "text": "x\ry"}),
+        json!({"type": "paste", "text": "x\r\u{3}\u{1b}\u{7f}y"}),
         json!({"type": "key", "key": "up"}),
     ] {
         say(&mut socket, input).await;
     }
-    let want = "ab;é\r\u{3}\u{1b}\t\u{7f}\u{0}\nx\ry\u{1b}[A";
+    let want = "ab;é\r\u{3}\u{1b}\t\u{7f}\u{0}\nx\r\u{3}\u{1b}\u{7f}y\u{1b}[A";
     until("every byte arrived", || fleet.rig.read("pay.got") == want).await;
     say(&mut socket, json!({"type": "text", "text": "live!"})).await;
     screen(&mut socket, "live!").await;
@@ -243,6 +244,73 @@ async fn a_tmux_pane_is_shown_typed_into_and_read_back() {
         "",
         "no text stays behind"
     );
+}
+
+#[tokio::test]
+async fn fast_typing_with_pastes_and_control_keys_arrives_in_order() {
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let (mut socket, _) = fleet.lead().await;
+    let mut want = String::new();
+    // Sent without waiting, as keys held down are. Few rounds: each key is two `tmux` processes,
+    // and a CI runner busy with the whole suite types only some 30 keys a second.
+    for i in 0..20 {
+        for (input, bytes) in [
+            (
+                json!({"type": "text", "text": format!("{i};")}),
+                format!("{i};"),
+            ),
+            (json!({"type": "text", "text": "k"}), "k".into()),
+            (json!({"type": "text", "text": "\u{3}"}), "\u{3}".into()),
+            (json!({"type": "paste", "text": "p;"}), "p;".into()),
+            (json!({"type": "key", "key": "left"}), "\u{1b}[D".into()),
+            (json!({"type": "text", "text": "\r"}), "\r".into()),
+        ] {
+            say(&mut socket, input).await;
+            want.push_str(&bytes);
+        }
+    }
+    arrives_in_order(&fleet, "pay.got", &want).await;
+    assert_eq!(
+        fleet.tmux.run(&["list-buffers"]),
+        "",
+        "no text stays behind"
+    );
+}
+
+/// Waits for `want` in `file`. At each look what is there is a start of it, so a byte lost or
+/// out of order fails at once and names the place; else a failure says how much had arrived.
+async fn arrives_in_order(fleet: &Fleet, file: &str, want: &str) {
+    let started = std::time::Instant::now();
+    loop {
+        let got = fleet.rig.read(file);
+        let same = got
+            .bytes()
+            .zip(want.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let at = |s: &str| {
+            String::from_utf8_lossy(&s.as_bytes()[same..s.len().min(same + 20)]).into_owned()
+        };
+        assert!(
+            same == got.len(),
+            "lost or out of order at byte {same} of {}: sent {:?}, arrived {:?}",
+            want.len(),
+            at(want),
+            at(&got),
+        );
+        if got.len() == want.len() {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "in order but too slow: {same} of {} bytes in 20 s, next {:?}",
+            want.len(),
+            at(want),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -347,6 +415,7 @@ async fn a_tmux_window_is_resized_only_on_a_press_and_gets_its_size_back() {
     until("fitted", || fleet.tmux.size(&fleet.lead) == "90x40").await;
 
     let mut second = fleet.rig.open(LEAD, Some("shared"), None).await.unwrap();
+    hello(&mut second).await;
     say(&mut second, press.clone()).await;
     let got = word(&mut second).await;
     assert_eq!(got["on"], true, "{got}");

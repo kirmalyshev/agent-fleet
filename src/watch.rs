@@ -74,21 +74,12 @@ impl Evidence {
         let deepest = self
             .deepest
             .as_deref()
-            .map(|d| format!("; deepest: {}", short_cmd(d)))
+            .map(|d| format!("; deepest: {}", crate::cmdline::short_cmd(d)))
             .unwrap_or_default();
         format!(
             "{}% CPU, {out}, no working child for {ticks_min}m{deepest}",
             self.cpu_pct
         )
-    }
-}
-
-/// A command line cut to fit a one-line notice.
-pub fn short_cmd(c: &str) -> String {
-    const MAX: usize = 120;
-    match c.char_indices().nth(MAX) {
-        Some((i, _)) => format!("{}…", &c[..i]),
-        None => c.to_string(),
     }
 }
 
@@ -150,6 +141,8 @@ pub struct Watch {
     silent: Vec<(Attempt, Vec<u32>)>,
     /// The last step only remembered its table: it classified nothing.
     fresh: bool,
+    /// When that last happened: no connection before it is known (a restart, a sleep).
+    since: Option<DateTime<Utc>>,
 }
 
 impl Watch {
@@ -178,7 +171,7 @@ impl Watch {
             .take()
             .filter(|(_, then)| at - *then <= Duration::from_std(EVERY * 2).unwrap_or(MIN_AGE))
         else {
-            (self.prev, self.fresh) = (Some((now, at)), true);
+            (self.prev, self.fresh, self.since) = (Some((now, at)), true, Some(at));
             self.idle.clear();
             self.net.clear();
             self.silent.clear();
@@ -189,34 +182,47 @@ impl Watch {
         let mut t = Tick::new(&now, &before, then, at, ms, seen, &self.idle);
         let mut net = HashMap::new();
         let mut silent = Vec::new();
+        let (known, since) = (&self.net, self.since);
+        // Whether the command `root` waits on the network: it holds a connection, or held one
+        // not long ago. `poller`: only when a poller is in it.
+        let mut waits = |root: u32, poller_only: bool| {
+            let key = (root, now.0[&root].started);
+            let tree = now.tree(root);
+            // A poller waits for two of its own intervals more. With no connection of it seen
+            // yet, from its start, or from when this watch began: a host that has just
+            // restarted cannot have seen one, however old the poller is (#1380).
+            let poller = tree
+                .iter()
+                .filter_map(|p| poll_every(&now.0[p]).zip(now.0[p].started))
+                .max();
+            if poller_only && poller.is_none() {
+                return false;
+            }
+            if tree.iter().any(|p| seen.connected.contains(p)) {
+                net.insert(key, at);
+                return true;
+            }
+            let grace =
+                NET_GRACE + poller.map_or(Duration::zero(), |(every, _)| (every * 2).min(WAIT_MAX));
+            let last = known.get(&key).copied();
+            let Some(last) = last
+                .or(poller.map(|(_, started)| since.map_or(started, |s| s.max(started))))
+                .filter(|l| at - *l <= grace)
+            else {
+                return false;
+            };
+            net.insert(key, last);
+            if poller.is_some() {
+                silent.push((key, tree));
+            }
+            true
+        };
         for (agent, apid) in &seen.agents {
             for &shell in t.kids(*apid).to_vec().iter() {
                 if SHELLS.contains(&now.0[&shell].name.as_str()) {
                     // A tool shell runs one command; a connection anywhere in it (`gh … --watch
                     // | tail`) makes all of it a network wait, not classified, its streaks ended.
-                    let key = (shell, now.0[&shell].started);
-                    let tree = now.tree(shell);
-                    // A poller waits for two of its own intervals more, from its start when no
-                    // connection of it was seen yet (#1380).
-                    let poller = tree
-                        .iter()
-                        .filter_map(|p| poll_every(&now.0[p]).zip(now.0[p].started))
-                        .max();
-                    let grace = NET_GRACE
-                        + poller.map_or(Duration::zero(), |(every, _)| (every * 2).min(WAIT_MAX));
-                    let last = self.net.get(&key).copied();
-                    if tree.iter().any(|p| seen.connected.contains(p)) {
-                        net.insert(key, at);
-                    } else if let Some(last) = last
-                        .or(poller.map(|(_, started)| started))
-                        .filter(|l| at - *l <= grace)
-                    {
-                        net.insert(key, last);
-                        if poller.is_some() {
-                            silent.push((key, tree));
-                        }
-                    }
-                    if net.contains_key(&key) {
+                    if waits(shell, false) {
                         t.skip(shell);
                         continue;
                     }
@@ -261,6 +267,10 @@ impl Watch {
                 continue;
             };
             if p.zombie || t.visited.contains(&(*pid, p.started)) {
+                continue;
+            }
+            if waits(*pid, true) {
+                t.skip(*pid);
                 continue;
             }
             t.visit(*pid, agent);
@@ -1039,7 +1049,7 @@ impl<'a> Tick<'a> {
         }
         // An MCP server is skipped, not busy: its parent can still be hung. A listener is a
         // server it keeps, and keeps its parent busy. A skipped subtree's streaks end.
-        let mcp = is_mcp(p);
+        let mcp = crate::scan::is_mcp(p);
         if mcp || self.seen.listening.contains(&pid) {
             self.skip(pid);
             return !mcp;
@@ -1084,15 +1094,6 @@ impl<'a> Tick<'a> {
         push(self, verdict);
         false
     }
-}
-
-/// ponytail: "mcp" in a non-flag argv word marks an MCP server started through a shell
-/// (`npx -y some-mcp`, `docker run … github-mcp-server`); a task naming mcp counts too.
-pub(crate) fn is_mcp(p: &Proc) -> bool {
-    p.args.as_deref().is_some_and(|a| {
-        a.split_whitespace()
-            .any(|w| !w.starts_with('-') && w.to_lowercase().contains("mcp"))
-    })
 }
 
 // ---------- the host's tick ----------
@@ -1312,7 +1313,7 @@ fn agent_in(s: &State, host: &str, cwd: &str) -> Option<String> {
         .iter()
         .filter(|(_, a)| a.host == host)
         .filter_map(|(id, a)| {
-            let (_, w) = crate::doctor::worktree_of(s, a)?;
+            let (_, w) = crate::state::worktree_of(s, a)?;
             let p = &w.state.path;
             (cwd == p || cwd.starts_with(&format!("{p}/"))).then_some((p.len(), id))
         })
@@ -1455,7 +1456,7 @@ impl Sample {
                 p.name
             ));
         }
-        if command == Some(pid) || is_mcp(p) {
+        if command == Some(pid) || crate::scan::is_mcp(p) {
             return Some(format!(
                 "pid {pid} ({}) is an agent's own child or an MCP server, which the watch never reports",
                 p.name
@@ -1544,7 +1545,7 @@ fn booted_devices(s: &str) -> Vec<SimDevice> {
 
 /// The simulators booted on this host; empty off macOS or when `simctl` gives no answer.
 async fn booted() -> Vec<SimDevice> {
-    if !cfg!(target_os = "macos") {
+    if !crate::platform::FACTS.apple_devices {
         return Vec::new();
     }
     let Some(out) = run("xcrun", &["simctl", "list", "devices", "booted"]).await else {
@@ -1729,7 +1730,7 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
     if cfgs.is_empty() {
         return Ok(());
     }
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     orphan_apply(host, &gh, cfgs).await
 }
 
@@ -1739,7 +1740,7 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
 async fn orphan_apply(
     host: &Arc<Host>,
     gh: &str,
-    cfgs: Vec<crate::orphanpr::Config>,
+    cfgs: Vec<crate::fleet_config::OrphanPrConfig>,
 ) -> anyhow::Result<()> {
     let view = host.view()?;
     let now = Utc::now();
@@ -1926,7 +1927,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             .0
             .get(&pid)
             .map_or((String::from("?"), String::new()), |p| {
-                let cmd = short_cmd(p.args.as_deref().unwrap_or(&p.name));
+                let cmd = crate::cmdline::short_cmd(p.args.as_deref().unwrap_or(&p.name));
                 let age = p
                     .started
                     .map(|t| format!(", up {}", crate::ui::ago(now, t)))
@@ -2048,7 +2049,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         } else if report_only {
             c.agent.as_deref().map_or_else(
                 || "a live agent's tree holds it".to_string(),
-                |a| format!("ask {}", crate::spawn::short(a)),
+                |a| format!("ask {}", crate::agent_id::short(a)),
             )
         } else {
             orphan_kill(procs, top, &pids)
@@ -2132,7 +2133,7 @@ impl HungNotice {
     fn text(&self, s: &State, to: &str) -> String {
         let owner = self.record.agent.as_deref();
         match owner.filter(|a| *a != to && can_act(s, a)) {
-            Some(a) => format!("{} — ask {}", self.what, crate::spawn::short(a)),
+            Some(a) => format!("{} — ask {}", self.what, crate::agent_id::short(a)),
             None => {
                 let pids: Vec<String> = self.record.pids.iter().map(u32::to_string).collect();
                 format!("{} — kill: agent-fleet kill {}", self.what, pids.join(" "))
@@ -2206,7 +2207,7 @@ pub(crate) async fn tell_seats(host: &Host, now: DateTime<Utc>) {
     let Ok(checkouts) = host.cfg.checkouts_now() else {
         return;
     };
-    let cfgs: Vec<(String, crate::spawn::FleetConfig)> = checkouts
+    let cfgs: Vec<(String, crate::fleet_config::FleetConfig)> = checkouts
         .iter()
         .filter_map(|(repo, dir)| {
             let (c, _) = crate::fleet_config::load_in(dir, host.cfg.config_dir.as_deref()).ok()?;
@@ -2224,7 +2225,7 @@ pub fn seat_tells(
     s: &State,
     events: &[Event],
     host: &str,
-    cfgs: &[(String, crate::spawn::FleetConfig)],
+    cfgs: &[(String, crate::fleet_config::FleetConfig)],
     now: DateTime<Utc>,
 ) -> Vec<MsgSent> {
     let mut out = Vec::new();
@@ -2285,9 +2286,9 @@ pub fn orphan_tells(s: &State, events: &[Event], host: &str, now: DateTime<Utc>)
         if question.chars().count() > crate::hub::MAX_ASK_QUESTION {
             question = asked("A worktree");
         }
-        let q = crate::rotate::sh_quote;
+        let q = crate::cmdline::sh_quote;
         let text = format!(
-            "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --option push --option 'remove the worktree' --option keep --context {}",
+            "{key}: {} unpushed commits on {branch}, no agent for {}; nothing is pushed. Ask: agent-fleet ask {} {} --rule 'deleting or irreversible' --why 'Only you decide what becomes of unpushed work.' --option push --option 'remove the worktree' --option keep --context {}",
             st.unpushed,
             crate::ui::ago(now, w.agentless_since()),
             q(&task),
@@ -4545,24 +4546,86 @@ mod tests {
     fn a_live_poller_is_never_hung_wherever_the_tick_meets_it() {
         for every in [30, 60, 90, 120, 300, 600] {
             for phase in (0..every).step_by(5) {
-                let mut w = Watch::default();
-                let mut s = seen();
-                s.output_at = Some(HashMap::new());
-                let polled = |secs: i64| (secs + phase) % every < 25;
-                for secs in (0..7200).step_by(120) {
-                    s.connected = polled(secs).then_some(31).into_iter().collect();
-                    let v = w.step(poller(every), at(0) + Duration::seconds(secs), &s);
-                    let hung = v.iter().any(|c| matches!(c.verdict, Verdict::Hung(_)));
-                    assert!(!hung, "every {every}, phase {phase}, {secs} s");
-                    for look in 1..EVERY.as_secs() / LOOK.as_secs() {
-                        let secs = secs + (look * LOOK.as_secs()) as i64;
-                        if polled(secs) {
-                            w.saw(&[31].into(), at(0) + Duration::seconds(secs));
-                        }
-                    }
+                watched(every, phase, |every| (poller(every), Vec::new()), 0);
+            }
+        }
+    }
+
+    /// The host's loop over two hours, from the host's start `from` seconds into the life of
+    /// `gh` (pid 31), which is connected for the first 25 s of each interval.
+    fn watched(
+        every: i64,
+        phase: i64,
+        table: impl Fn(i64) -> (Procs, Vec<(String, u32)>),
+        from: i64,
+    ) {
+        let mut w = Watch::default();
+        let mut s = seen();
+        s.output_at = Some(HashMap::new());
+        let polled = |secs: i64| (secs + phase) % every < 25;
+        for secs in (from..from + 7200).step_by(120) {
+            s.connected = polled(secs).then_some(31).into_iter().collect();
+            let (procs, detached) = table(every);
+            s.detached = detached;
+            let v = w.step(procs, at(0) + Duration::seconds(secs), &s);
+            let hung = v.iter().any(|c| matches!(c.verdict, Verdict::Hung(_)));
+            assert!(
+                !hung,
+                "every {every}, phase {phase}, up {secs} s, host up {} s",
+                secs - from
+            );
+            for look in 1..EVERY.as_secs() / LOOK.as_secs() {
+                let secs = secs + (look * LOOK.as_secs()) as i64;
+                if polled(secs) {
+                    w.saw(&[31].into(), at(0) + Duration::seconds(secs));
                 }
             }
         }
+    }
+
+    /// #1380, as seen live: `gh run watch <run> -i 60` right under the tool shell, 5 min old when
+    /// the host restarts for an update. The new process has seen no connection of it, and its
+    /// start is further back than the bound at the first tick that judges.
+    #[test]
+    fn a_live_poller_older_than_a_restarted_host_is_not_hung() {
+        let gh = |every: i64| {
+            let args = format!("gh run watch 51550444371 -i {every}");
+            (tree(&[(31, SHELL, "gh", &args, 0, 0)]), Vec::new())
+        };
+        for phase in (0..60).step_by(5) {
+            for from in [301, 3600, 14_400] {
+                watched(60, phase, gh, from);
+            }
+        }
+    }
+
+    /// #1380: a poller in a `run --detach` job is under no tool shell and waits the same way.
+    #[test]
+    fn a_live_poller_in_a_detached_job_is_not_hung() {
+        let job = |every: i64| {
+            let args = format!("gh pr checks 7 --watch --interval {every}");
+            let t = tree(&[
+                (30, 1, "zsh", "zsh wait.sh", 0, 0),
+                (31, 30, "gh", &args, 0, 0),
+            ]);
+            (t, vec![("agent:h/s/a".to_string(), 30)])
+        };
+        for phase in (0..60).step_by(5) {
+            watched(60, phase, job, 0);
+        }
+    }
+
+    /// A poller that never connects is hung also after a restart, within its bound from there.
+    #[test]
+    fn a_wedged_poller_is_hung_after_a_restart_too() {
+        let mut w = Watch::default();
+        let mut s = seen();
+        s.output_at = Some(HashMap::new());
+        let first = (60..90).step_by(2).find(|&m| {
+            let v = w.step(poller(60), at(m), &s);
+            matches!(verdict(&v, 30), Some(Verdict::Hung(_)))
+        });
+        assert_eq!(first, Some(70));
     }
 
     #[test]
@@ -4592,10 +4655,12 @@ mod tests {
         let mut s = seen();
         s.output_at = Some([(32, at(-4))].into());
         s.connected.insert(99);
-        for m in [0, 2] {
-            w.step(pipeline(), at(m), &s);
+        // This watch began at 0, so the poller in it has its whole wait from there (#1380).
+        for m in [0, 2, 4, 6] {
+            let v = w.step(pipeline(), at(m), &s);
+            assert!(v.iter().all(|c| !matches!(c.verdict, Verdict::Hung(_))));
         }
-        let v = w.step(pipeline(), at(4), &s);
+        let v = w.step(pipeline(), at(8), &s);
         for pid in [30, 31, 32] {
             assert!(matches!(verdict(&v, pid), Some(Verdict::Hung(_))), "{v:#?}");
         }
@@ -5712,6 +5777,7 @@ esac
                 checkouts: Default::default(),
                 config_dir: None,
                 locks: Vec::new(),
+                heavy_root: None,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,
@@ -5793,7 +5859,7 @@ esac
             }
             std::fs::write(&landed2, "x").unwrap();
         });
-        let cfg = crate::orphanpr::Config {
+        let cfg = crate::fleet_config::OrphanPrConfig {
             repos: Some(vec!["o/r".into()]),
             apply: true,
             ..Default::default()

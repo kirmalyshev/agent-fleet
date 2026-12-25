@@ -56,13 +56,9 @@ impl tui::Fleet for Ctx {
 
     fn cli(&self) -> Vec<String> {
         // After a self-update the running binary's file is replaced: run the new one.
-        let exe = std::env::current_exe().map_or_else(
+        let exe = crate::cmdline::this_exe().map_or_else(
             |_| "agent-fleet".to_string(),
-            |p| {
-                p.to_string_lossy()
-                    .trim_end_matches(" (deleted)")
-                    .to_string()
-            },
+            |p| p.to_string_lossy().into_owned(),
         );
         let c = &self.cli;
         let mut v = vec![
@@ -224,11 +220,11 @@ impl Ctx {
             std::env::var("HERDR_PANE_ID"),
             std::env::var("HERDR_SOCKET_PATH"),
         ) {
-            // herdr leaves HERDR_SESSION unset in its default session (#146).
-            let session = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+            let session = agent_id::session_here(|k| std::env::var(k).ok())
+                .context("this pane names no herdr session")?;
             // The pane id stands in only for an agent herdr knows to be unnamed, as `agent-fleet host`
             // does; a failed lookup must not quietly give this agent a second identity.
-            let got = host::herdr_call(&mux::Mux::herdr(sock), "agent.get", json!({ "target": pane }))
+            let got = mux::herdr_call(&mux::Mux::herdr(sock), "agent.get", json!({ "target": pane }))
                 .await
                 .map_err(|err| {
                     anyhow::anyhow!(
@@ -456,7 +452,11 @@ impl Ctx {
     pub(crate) async fn ask_id(&self, ask: &str) -> Result<String> {
         let s = self.state().await?;
         match s.asks.get(ask) {
-            Some(crate::state::AskState::Open(_) | crate::state::AskState::Pending(_)) => {
+            Some(
+                crate::state::AskState::Open(_)
+                | crate::state::AskState::Passed(_)
+                | crate::state::AskState::Pending(_),
+            ) => {
                 return Ok(ask.to_string());
             }
             Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),
@@ -509,7 +509,7 @@ pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
     let mut all = Vec::new();
     for name in dirs.iter().map(|(name, _)| name.as_str()).chain([own]) {
         if let Some(dir) = crate::fleet_config::machine_dir(name) {
-            all.extend(crate::setup::registered(&dir)?.into_values());
+            all.extend(crate::fleet_config::registered(&dir)?.into_values());
         }
     }
     Ok(all)

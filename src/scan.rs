@@ -17,6 +17,10 @@ mod open_files;
 mod stop;
 mod worktrees;
 
+pub use crate::platform::Proc;
+pub(crate) use crate::platform::{
+    argvs as argvs_of, cwd as cwd_of, program_file as exe_of, started as started_of,
+};
 pub(crate) use attribution::*;
 pub(crate) use leftbehind::*;
 pub(crate) use locks::*;
@@ -24,150 +28,31 @@ pub(crate) use open_files::*;
 pub(crate) use stop::*;
 pub(crate) use worktrees::*;
 
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Proc {
-    pub ppid: u32,
-    /// CPU time so far, reaped children included.
-    pub cpu_ms: u64,
-    pub rss_kb: u64,
-    pub name: String,
-    /// `None` when unreadable; a deleted directory keeps its old path and `deleted`.
-    pub cwd: Option<String>,
-    pub deleted: bool,
-    /// The argv as one line, when the platform reports it.
-    pub args: Option<String>,
-    /// When the process started, when the platform reports it.
-    pub started: Option<DateTime<Utc>>,
-    /// The start's boot identity (Linux only): boot id and start ticks, which a wall-clock
-    /// step cannot move.
-    pub start: Option<crate::proof::BootStart>,
-    /// The process-group id — the group leader's pid — when the platform reports it.
-    pub pgid: Option<u32>,
-    /// The session id (Linux `/proc/<pid>/stat`, readable even under `PR_SET_DUMPABLE=0`);
-    /// macOS `ps` reports none (#470).
-    pub sid: Option<u32>,
-    /// STAT Z: exited, waiting for its parent to reap it.
-    pub zombie: bool,
-    /// The service manager unit that owns it (a systemd `*.service`, a launchd label):
-    /// intentional, never an orphan.
-    pub service: Option<String>,
+/// ponytail: "mcp" in a non-flag argv word marks an MCP server started through a shell
+/// (`npx -y some-mcp`, `docker run … github-mcp-server`); a task naming mcp counts too.
+pub(crate) fn is_mcp(p: &Proc) -> bool {
+    p.args.as_deref().is_some_and(|a| {
+        a.split_whitespace()
+            .any(|w| !w.starts_with('-') && w.to_lowercase().contains("mcp"))
+    })
 }
 
 /// Every process on this machine at one moment. Empty outside Linux and macOS.
 #[derive(Debug, Default)]
 pub struct Procs(pub HashMap<u32, Proc>);
 
+/// `all`, each process that runs an agent program under another name named by it.
+fn named(mut all: HashMap<u32, Proc>) -> HashMap<u32, Proc> {
+    for (&pid, p) in &mut all {
+        let args = p.args.as_deref().unwrap_or("");
+        crate::kill::name_program(pid, &mut p.name, || args.split(' ').collect());
+    }
+    all
+}
+
 impl Procs {
-    #[cfg(target_os = "linux")]
     pub fn read() -> Self {
-        // SAFETY: sysconf only reads configuration.
-        let (tick, page) = unsafe {
-            (
-                libc::sysconf(libc::_SC_CLK_TCK).max(1) as u64,
-                libc::sysconf(libc::_SC_PAGESIZE).max(1) as u64,
-            )
-        };
-        let boot = std::fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|s| parse_btime(&s));
-        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        // The unit this scan itself runs in never exempts: a ready-script leftover
-        // reparented into the host's own service must stay provable.
-        let own = std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|s| service_unit(&s));
-        let mut all = HashMap::new();
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return Self(all);
-        };
-        for entry in dir.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some((ppid, ticks, pages, boot_ticks, pgid, sid)) = parse_stat(&stat) else {
-                continue;
-            };
-            let cwd = std::fs::read_link(entry.path().join("cwd"))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            let deleted = cwd.as_deref().is_some_and(|c| c.ends_with(" (deleted)"));
-            let name = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-            let args = std::fs::read(entry.path().join("cmdline"))
-                .ok()
-                .map(|b| {
-                    b.split(|&c| c == 0)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| String::from_utf8_lossy(s).into_owned())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .filter(|s| !s.is_empty());
-            let started =
-                boot.and_then(|b| DateTime::from_timestamp(b + (boot_ticks / tick) as i64, 0));
-            let service = unless_own(
-                std::fs::read_to_string(entry.path().join("cgroup"))
-                    .ok()
-                    .and_then(|s| service_unit(&s)),
-                own.as_deref(),
-            );
-            all.insert(
-                pid,
-                Proc {
-                    ppid,
-                    cpu_ms: ticks * 1000 / tick,
-                    rss_kb: pages * page / 1024,
-                    name: name.trim().to_string(),
-                    cwd: cwd.map(|c| c.trim_end_matches(" (deleted)").to_string()),
-                    deleted,
-                    args,
-                    started,
-                    start: boot_id.clone().map(|boot_id| crate::proof::BootStart {
-                        boot_id,
-                        ticks: boot_ticks,
-                    }),
-                    pgid: Some(pgid),
-                    sid: Some(sid),
-                    zombie: stat_zombie(&stat),
-                    service,
-                },
-            );
-        }
-        Self(all)
-    }
-
-    /// One `ps` call for the whole table; `comm` gives no cwd, so `cwd`/`deleted` stay empty.
-    /// `launchctl list` names the launchd jobs their pids belong to.
-    #[cfg(target_os = "macos")]
-    pub fn read() -> Self {
-        let out = std::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,pgid=,rss=,time=,lstart=,stat=,args="])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let mut all = out.map(|s| parse_ps(&s)).unwrap_or_default();
-        let units = std::process::Command::new("launchctl")
-            .arg("list")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| launchd_units(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-        for (&pid, p) in all.iter_mut() {
-            p.service = units.get(&pid).cloned();
-        }
-        Self(all)
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub fn read() -> Self {
-        Self::default()
+        Self(named(crate::platform::processes()))
     }
 
     /// `root` and everything under it; empty if `root` is gone.
@@ -326,139 +211,6 @@ pub fn by_worktree(
     out
 }
 
-/// `ps -axo pid=,ppid=,pgid=,rss=,time=,lstart=,stat=,args=` → pid → Proc (macOS; `ps` reports no
-/// cwd). `lstart` is five words (`Sat Nov 15 21:31:45 2025`), `args` the rest, and the
-/// name is argv[0]'s basename — which also covers a path with a space in it.
-#[cfg(any(target_os = "macos", test))]
-pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
-    s.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            let (pid, ppid, pgid, rss_kb) = (
-                f.first()?.parse().ok()?,
-                f.get(1)?.parse().ok()?,
-                f.get(2)?.parse().ok()?,
-                f.get(3)?.parse().ok()?,
-            );
-            let cpu_ms = parse_ps_time(f.get(4)?)?;
-            let started = parse_lstart(&f.get(5..10)?.join(" "));
-            let zombie = f.get(10)?.starts_with('Z');
-            let argv0 = f.get(11)?;
-            // macOS gives a path, and a login shell is `-zsh`.
-            let name = argv0
-                .rsplit('/')
-                .next()?
-                .trim_start_matches('-')
-                .to_string();
-            let args = f.get(11..).map(|a| a.join(" ")).filter(|a| !a.is_empty());
-            Some((
-                pid,
-                Proc {
-                    start: None,
-                    ppid,
-                    cpu_ms,
-                    rss_kb,
-                    name,
-                    cwd: None,
-                    deleted: false,
-                    args,
-                    started,
-                    pgid: Some(pgid),
-                    sid: None,
-                    zombie,
-                    service: None,
-                },
-            ))
-        })
-        .collect()
-}
-
-/// `ps` lstart, `Sat Nov 15 21:31:45 2025` in the local zone, → Utc.
-#[cfg(any(target_os = "macos", test))]
-fn parse_lstart(s: &str) -> Option<DateTime<Utc>> {
-    chrono::NaiveDateTime::parse_from_str(s, "%a %b %d %H:%M:%S %Y")
-        .ok()?
-        .and_local_timezone(chrono::Local)
-        .single()
-        .map(|t| t.to_utc())
-}
-
-/// `ps` TIME, `[[dd-]hh:]mm:ss[.ss]` → milliseconds.
-#[cfg(any(target_os = "macos", test))]
-fn parse_ps_time(s: &str) -> Option<u64> {
-    let (days, s) = match s.split_once('-') {
-        Some((d, r)) => (d.parse::<u64>().ok()?, r),
-        None => (0, s),
-    };
-    let mut f = s.rsplitn(3, ':');
-    let sec = f.next()?;
-    let min: u64 = f.next()?.parse().ok()?;
-    let hour: u64 = f.next().map_or(Ok(0), |h| h.parse()).ok()?;
-    let (sec, frac) = sec.split_once('.').unwrap_or((sec, "0"));
-    let ms = frac.parse::<u64>().ok()? * 1000 / 10u64.pow(frac.len().min(19) as u32);
-    Some(((days * 24 + hour) * 3600 + min * 60 + sec.parse::<u64>().ok()?) * 1000 + ms)
-}
-
-/// `/proc/<pid>/stat` → (ppid, utime + stime + cutime + cstime ticks, rss pages,
-/// starttime ticks since boot, pgrp).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux reads /proc; tests parse it everywhere
-pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32, u32)> {
-    // The command name may hold spaces and parens; the fields after the last `)` do not.
-    let f: Vec<&str> = s[s.rfind(')')? + 1..].split_whitespace().collect();
-    let n = |i: usize| f.get(i)?.parse::<u64>().ok();
-    Some((
-        n(1)? as u32,
-        n(11)? + n(12)? + n(13)? + n(14)?,
-        n(21)?,
-        n(19)?,
-        n(2)? as u32,
-        n(3)? as u32,
-    ))
-}
-
-/// Whether `/proc/<pid>/stat` says STAT Z (the state is the first field after the command).
-#[cfg(any(target_os = "linux", test))]
-pub fn stat_zombie(s: &str) -> bool {
-    s.rfind(')')
-        .is_some_and(|i| s[i + 1..].split_whitespace().next() == Some("Z"))
-}
-
-/// `/proc/stat`'s `btime` line: the epoch second the machine booted.
-#[cfg(target_os = "linux")]
-pub fn parse_btime(s: &str) -> Option<i64> {
-    s.lines()
-        .find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
-}
-
-/// When `pid` started — the same `/proc` fields `Procs::read` folds on Linux, a one-pid
-/// `ps lstart` on macOS. `None` when the platform cannot say; the seat is still named,
-/// keyed weaker.
-pub fn started_of(pid: u32) -> Option<DateTime<Utc>> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let (_, _, _, boot_ticks, _, _) = parse_stat(&stat)?;
-        let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-        let boot = std::fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|s| parse_btime(&s))?;
-        DateTime::from_timestamp(boot + (boot_ticks / tick) as i64, 0)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
 /// Whether `pid` in `table` is still the process attempt `pinned` names: the exact start,
 /// readable, and not a zombie. `kill` checks it before TERM and again before KILL.
 pub fn same_attempt(table: &Procs, pid: u32, pinned: Option<DateTime<Utc>>) -> bool {
@@ -475,6 +227,47 @@ pub fn alive(pid: u32) -> bool {
     pid > 0
         && (unsafe { libc::kill(pid as i32, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// What Grok Build's sandbox leaves in its own folder for every run: an empty locked file and an
+/// empty locked folder, named by the host pid of the `bwrap` around that Grok. Those of ended
+/// processes go. Even a run that still had them mounted would keep its denials
+/// (`scripts/grok-live-proof.sh`).
+/// Only an empty one can: a file with bytes is kept, and a folder is removed with `rmdir`.
+pub fn remove_sandbox_leftovers(grok_home: &Path) {
+    let Ok(entries) = std::fs::read_dir(grok_home) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((kind, pid)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if pid.parse().map_or(true, alive) {
+            continue;
+        }
+        let path = e.path();
+        let gone = match kind {
+            "sandbox-blocked-dir" => std::fs::remove_dir(&path),
+            "sandbox-blocked"
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) =>
+            {
+                std::fs::remove_file(&path)
+            }
+            _ => continue,
+        };
+        if let Err(why) = gone {
+            eprintln!("agent-fleet host: {} kept: {why}", path.display());
+        }
+    }
+}
+
+/// `GROK_HOME` as an agent the fleet starts gets it.
+pub fn grok_home(home: &Path) -> std::path::PathBuf {
+    std::env::var_os("GROK_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".grok"), Into::into)
 }
 
 fn mtime(p: &Path) -> Option<DateTime<Utc>> {
@@ -729,51 +522,6 @@ pub fn spare_fleet_waits(procs: &Procs, proved: &mut HashMap<u32, String>) {
     proved.retain(|&p, _| !procs.under_any(p, &waiting));
 }
 
-/// The systemd unit a `/proc/<pid>/cgroup` file proves owns the process: the leaf of its
-/// systemd hierarchy path when it is a `*.service` unit (a `*.scope` leaf — a login
-/// session, a tmux or herdr pane — a slice, or the root, is no service). cgroup v2's
-/// `0::` line and v1's `name=systemd` line carry the unit; other v1 controllers don't.
-#[cfg(any(target_os = "linux", test))]
-pub fn service_unit(cgroup: &str) -> Option<String> {
-    cgroup.lines().find_map(|l| {
-        let mut f = l.splitn(3, ':');
-        let (ctrls, path) = (f.nth(1)?, f.next()?);
-        if !ctrls.is_empty() && !ctrls.split(',').any(|c| c == "name=systemd") {
-            return None;
-        }
-        let leaf = path.rsplit('/').next()?;
-        leaf.ends_with(".service").then(|| leaf.to_string())
-    })
-}
-
-/// `launchctl list`'s PID/Status/Label rows → pid → job label; the header and a job not
-/// running (pid `-`) have no pid and drop out. `application.*` rows — every GUI app the
-/// person runs — and the fleet's own `agent-fleet.*` jobs are no service ownership:
-/// the first would exempt every agent, the second must stay provable itself.
-#[cfg(any(target_os = "macos", test))]
-pub fn launchd_units(s: &str) -> HashMap<u32, String> {
-    s.lines()
-        .filter_map(|l| {
-            let mut f = l.split('\t');
-            let pid: u32 = f.next()?.trim().parse().ok()?;
-            f.next()?;
-            let label = f.next()?.trim();
-            (!label.is_empty()
-                && !label.starts_with("application.")
-                && !label.starts_with("agent-fleet."))
-            .then_some((pid, label.to_string()))
-        })
-        .collect()
-}
-
-/// `unit`, unless it is the scanning process's own (`own`): whatever unit `agent-fleet`
-/// itself runs in — the host's service, a hub or tick job — never exempts a process
-/// from the proofs; a leftover reparented into it stays provable.
-#[cfg(any(target_os = "linux", test))]
-pub fn unless_own(unit: Option<String>, own: Option<&str>) -> Option<String> {
-    unit.filter(|u| own != Some(u.as_str()))
-}
-
 /// Of the pids `proved`, drop every one a service manager owns: service-managed is
 /// intentional, never an orphan. Returns pid → unit for exactly the spared pids — the
 /// set `proc.service` reports.
@@ -834,36 +582,12 @@ pub fn descendants(procs: &Procs, proved: &mut HashMap<u32, String>) {
 /// `app-server` or `daemon` in the subcommand slot. Only the first argument counts: a
 /// `daemon` inside a `-p` prompt (which `ps -o args=` shows unquoted) is no daemon.
 pub fn daemonish(pid: u32) -> bool {
-    is_infra(&argv_of(pid))
+    is_infra(&crate::platform::argv(pid))
 }
 
 fn is_infra(argv: &[String]) -> bool {
     argv.get(1)
         .is_some_and(|t| t == "app-server" || t == "daemon")
-}
-
-fn argv_of(pid: u32) -> Vec<String> {
-    if cfg!(target_os = "linux") {
-        return std::fs::read(format!("/proc/{pid}/cmdline"))
-            .map(|b| {
-                b.split(|&c| c == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    std::process::Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// `cwd` inside `dir` (`dir` itself or under it).
@@ -1469,37 +1193,18 @@ pub fn live_strays(
     strays_in(procs, before, trees, exclude, now, min, LIVE_WHY)
 }
 
-/// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
-/// `du` on a big tree blocks and can take a while: `dir_bytes_wait` runs it off the runtime
-/// under `BLOCK_MAX` — a retire reports the bytes only when `du` answered in time.
-pub async fn dir_bytes_wait(dir: &Path) -> Option<u64> {
+/// The disk that removing `dir` frees (`tmpdir::Sizes::disk`), measured off the runtime under
+/// `BLOCK_MAX`; `None` when part of it could not be read or it took too long.
+pub async fn freeable_wait(dir: &Path) -> Option<crate::tmpdir::Sizes> {
     let d = dir.to_path_buf();
-    tokio::time::timeout(
+    let got = tokio::time::timeout(
         BLOCK_MAX,
-        tokio::task::spawn_blocking(move || dir_bytes(&d)),
+        tokio::task::spawn_blocking(move || crate::tmpdir::sizes(&d)),
     )
     .await
     .ok()?
-    .ok()?
-}
-
-/// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
-pub fn dir_bytes(dir: &Path) -> Option<u64> {
-    let out = std::process::Command::new("du")
-        .arg("-sk")
-        .arg(dir)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| {
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .next()
-                .and_then(|k| k.parse::<u64>().ok())
-                .map(|k| k * 1024)
-        })
-        .flatten()
+    .ok()?;
+    got.exact.then_some(got)
 }
 
 /// A byte count in the unit that names it best: `3.6 GB`, `412 MB`, `8 KB`, `120 B`.
@@ -1519,6 +1224,8 @@ pub fn bytes(b: u64) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::platform::procfs::*;
+    use crate::platform::tools::{launchd_units, parse_argvs, ps_argvs};
 
     #[test]
     fn entry_cased_gives_the_directory_entrys_casing() {
@@ -2320,7 +2027,7 @@ pub(crate) mod tests {
     fn an_agent_program_is_never_a_leftover() {
         // Every `kill::AGENTS` program is in the fleet floor: a retiring agent's leftovers
         // never include one, and a loose `omp` reads as an unmanaged agent, not a leftover.
-        for program in crate::kill::AGENTS {
+        for program in &crate::kill::AGENTS {
             let s = format!(
                 "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
                  \x20   9      1      9   1024   1:00.00 Sat Nov 15 20:01:00 2025 S /usr/bin/{program}"
@@ -2328,6 +2035,44 @@ pub(crate) mod tests {
             let t = Procs(parse_ps(&s));
             assert!(fleet_pids(&t).contains(&9), "{program}");
         }
+    }
+
+    #[test]
+    fn argvs_of_answers_for_this_process_beside_a_gone_one() {
+        let me = std::process::id();
+        let program = std::env::args().next().unwrap();
+        // The real case of a gone pid: a child that ended between the two reads. macOS `ps`
+        // refuses the whole list for a pid above its largest.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        for got in [argvs_of(&[me, gone]), ps_argvs(&[me, gone])] {
+            let argv = &got.iter().find(|(p, _)| *p == me).expect("own pid").1;
+            assert_eq!(argv.first(), Some(&program), "{got:?}");
+            assert!(got.iter().all(|(p, a)| *p == me || a.is_empty()), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn one_ps_answers_the_argv_of_many_pids() {
+        assert_eq!(
+            parse_argvs("    9 /h/node /h/index.js\n10 node\n"),
+            [
+                (9, vec!["/h/node".into(), "/h/index.js".into()]),
+                (10, vec!["node".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_macos_ps_line_of_cursors_node_is_named_cursor_agent() {
+        let js = "/h/.local/share/cursor-agent/versions/1/index.js";
+        let t = parse_ps(&format!(
+            "  9 1 9 1024 1:00.00 Sat Nov 15 20:01:00 2025 S /h/.local/bin/agent {js}\n\
+             10 9 9 1024 1:00.00 Sat Nov 15 20:01:00 2025 S /h/node {js} worker-server\n"
+        ));
+        assert_eq!(t[&9].name, "cursor-agent");
+        assert_eq!(t[&10].name, "node");
     }
 
     #[test]
@@ -3117,12 +2862,35 @@ pub(crate) mod tests {
         assert_eq!(bytes(3_650_000_000), "3.6 GB");
     }
 
+    /// A `ps` table as `Procs::read` has it on macOS.
+    fn parse_ps(s: &str) -> HashMap<u32, Proc> {
+        named(crate::platform::tools::parse_ps(s))
+    }
+
     #[test]
-    fn dir_bytes_counts_what_du_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("f"), [0u8; 4096]).unwrap();
-        let n = dir_bytes(dir.path()).unwrap();
-        assert!(n >= 4096, "{n}");
-        assert!(dir_bytes(&dir.path().join("none")).is_none());
+    fn only_the_empty_leftovers_of_ended_processes_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let ended = child.id();
+        child.wait().unwrap();
+        let live = std::process::id();
+        let path = |name: String| t.path().join(name);
+        for pid in [ended, live] {
+            std::fs::write(path(format!("sandbox-blocked.{pid}")), "").unwrap();
+            let dir = path(format!("sandbox-blocked-dir.{pid}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        let written = path(format!("sandbox-blocked.0{ended}"));
+        std::fs::write(&written, "x").unwrap();
+        let other = path(format!("config.{ended}"));
+        std::fs::write(&other, "").unwrap();
+        remove_sandbox_leftovers(t.path());
+        assert!(!path(format!("sandbox-blocked.{ended}")).exists());
+        assert!(!path(format!("sandbox-blocked-dir.{ended}")).exists());
+        assert!(path(format!("sandbox-blocked.{live}")).exists());
+        assert!(path(format!("sandbox-blocked-dir.{live}")).exists());
+        assert!(written.exists() && other.exists());
     }
 }

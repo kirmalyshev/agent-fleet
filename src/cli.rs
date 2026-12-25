@@ -6,6 +6,10 @@ pub(crate) mod ctx;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod merges;
+pub(crate) mod onboard;
+pub(crate) mod peek;
+pub(crate) mod phones;
+pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
 pub(crate) mod teardown;
@@ -85,8 +89,9 @@ pub(crate) enum Cmd {
         /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"` or `"tmux"`.
         #[arg(long, env = "HERDR_SOCKET_PATH")]
         herdr_socket: Option<PathBuf>,
+        /// The session's name. In a herdr pane it may be left out.
         #[arg(long, env = "HERDR_SESSION")]
-        session: String,
+        session: Option<String>,
         /// A repository whose worktrees to watch even when no agent works in it, as
         /// `<owner/repo>=<checkout>` also the checkout a `spawn.requested` runs against.
         /// Repeatable. Adds to the repos connected with `agent-fleet repo add` (re-read at each
@@ -151,6 +156,12 @@ pub(crate) enum Cmd {
     Ps,
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
+    /// Print what is on an agent's screen, without opening its window. It only reads, and for
+    /// an agent of this machine only.
+    Peek {
+        /// The agent's short name or full id.
+        agent: String,
+    },
     /// How many more agents each host has room for, heavy and light, from its last health
     /// report and what its agents held in the last day; the line names what gave none. It
     /// changes nothing.
@@ -180,9 +191,16 @@ pub(crate) enum Cmd {
     /// program on PATH and one default rule. Never overwrites an existing file. Lists the
     /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
     Init,
+    /// Look at this machine and its fleet: each thing in one line, with a check mark or what
+    /// fixes it. Changes nothing; exits 1 while something is to fix.
+    Setup {
+        /// Only look. Required: `setup` does no step by itself yet.
+        #[arg(long, required = true)]
+        check: bool,
+    },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
-    /// with the project rules to read for it. With `claude` or `omp`, start that program in this
+    /// with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this
     /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
     /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
     /// and probes and wakes the coordinator only on change.
@@ -190,7 +208,7 @@ pub(crate) enum Cmd {
     Coordinator {
         #[command(subcommand)]
         cmd: Option<CoordinatorCmd>,
-        /// The agent program to start (`claude` or `omp`). Omit to print the prompt.
+        /// The agent program to start (`claude`, `omp` or `cursor`). Omit to print the prompt.
         program: Option<String>,
         /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
         #[arg(long, requires = "program")]
@@ -349,6 +367,17 @@ pub(crate) enum Cmd {
         task: Option<String>,
         /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
+        /// The rule by which this is the operator's decision, e.g. "merge approval"; the card
+        /// shows it and the record groups on it. Required to raise an ask.
+        #[arg(long)]
+        rule: Option<String>,
+        /// One sentence: why the rule applies here. Required to raise an ask.
+        #[arg(long)]
+        why: Option<String>,
+        /// A question of your team that this card passes on to the operator (its ask id);
+        /// repeatable. The operator's answer reaches its asker too.
+        #[arg(long)]
+        passes: Vec<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
         /// question. "label — one-line detail" puts the detail under the label on the card,
@@ -738,6 +767,10 @@ pub(crate) enum Cmd {
         /// idle seat-hours today.
         #[arg(long, conflicts_with_all = ["log", "wakes"])]
         flow: bool,
+        /// The disk space the fleet cleared: total, since when, by day and by kind, how many
+        /// cleanups and the averages. All of the log, not a window.
+        #[arg(long, conflicts_with_all = ["log", "flow", "wakes", "since"])]
+        disk: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -790,7 +823,8 @@ pub(crate) enum Cmd {
         #[arg(long, required = true)]
         json: bool,
     },
-    /// The board in the browser (live, every status), or with --text here.
+    /// The board in the browser (live, every status), or with --text here. Over ssh: the line
+    /// that opens it on your own computer.
     Ui {
         /// Print the board here instead of opening it in the browser.
         #[arg(long)]
@@ -799,6 +833,20 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with = "text")]
         url: bool,
     },
+    /// Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one
+    /// phone. Only in a terminal of your own.
+    Pair,
+    /// The phones paired with this hub and when each was last seen.
+    Devices {
+        #[command(subcommand)]
+        cmd: Option<DevicesCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DevicesCmd {
+    /// Forget a phone: its open connections close at once.
+    Remove { name: String },
 }
 
 fn parse_expect(s: &str) -> Result<i64, String> {
@@ -911,8 +959,35 @@ pub(crate) enum RepoCmd {
         repo: String,
         dir: Option<PathBuf>,
     },
-    /// The connected repositories and their checkouts.
+    /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
+    /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
+    /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
+    Check {
+        /// `owner/repo` [default: every connected one].
+        repo: Option<String>,
+    },
+    /// Have one of your agents write a repository's scripts, or improve them: it opens a draft
+    /// pull request. `--print` and `--write` give you their starting points instead.
+    #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
+    Sample {
+        /// `owner/repo` [default: the checkout you stand in].
+        #[arg(conflicts_with = "what")]
+        repo: Option<String>,
+        /// The agent's profile [default: what the rules pick].
+        #[arg(long, conflicts_with = "what")]
+        profile: Option<String>,
+        /// Start it without asking.
+        #[arg(long, conflicts_with = "what")]
+        yes: bool,
+        /// Print one.
+        #[arg(long, value_parser = ["ready", "retire", "clean", "left", "brief"])]
+        print: Option<String>,
+        /// Put the missing scripts into the checkout you stand in. Overwrites, commits and
+        /// pushes nothing.
+        #[arg(long)]
+        write: bool,
+    },
     /// Disconnect a repository; its checkout is left alone. Its open tasks end canceled —
     /// the record is out of this machine's sight — unless another live host still serves it,
     /// and only what the caller's identity may end (run as the coordinator for all of it).
@@ -985,6 +1060,23 @@ pub(crate) enum TaskCmd {
 pub(crate) enum AskCmd {
     /// The open asks: id, age, task, asker and the head of each question.
     Ls,
+    /// Answer a question that is for you: an implementer's to its lead, or any such question as
+    /// the root coordinator. The asker is told it is yours, not the operator's.
+    Answer { ask: String, text: String },
+    /// Every question in the log, open or not, with its answer, the operator's tick and the time
+    /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
+    Log {
+        /// Only those asked in this window: `24h`, `7d`. Default: the whole log.
+        #[arg(long, value_parser = parse_window)]
+        since: Option<i64>,
+        /// Every field, as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Judgements to count beside the ticks, never as ticks: a JSON array of
+        /// {"id", "rule", "avoidable", "reason", "by"}; avoidable: true, false or "unclear".
+        #[arg(long)]
+        guesses: Option<PathBuf>,
+    },
     /// Withdraw an open ask that went stale, without answering it — it decides nothing, so
     /// the asker, an agent on its lead chain or the root coordinator may; the hub refuses
     /// anyone else and an ask already answered or withdrawn. <ask> is the `ask.raised` id,
@@ -994,6 +1086,10 @@ pub(crate) enum AskCmd {
         /// Why the ask no longer needs an answer.
         #[arg(long)]
         reason: String,
+        /// What the operator answered in chat, when that is why. It is kept in the record and
+        /// decides nothing by itself.
+        #[arg(long)]
+        answer: Option<String>,
     },
 }
 
@@ -1002,7 +1098,12 @@ pub(crate) enum HookCmd {
     /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
     /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
     /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
-    Bash,
+    Bash {
+        /// The call is Grok Build's: one whose tool or command this does not recognise is
+        /// refused, not passed.
+        #[arg(long)]
+        grok: bool,
+    },
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
     /// passes its stdout through. Always exits 0.
@@ -1145,6 +1246,125 @@ pub(crate) enum DepCmd {
 mod tests {
     use super::*;
 
+    const START: &str = include_str!("../docs/START.md");
+    const USE: &str = include_str!("../docs/USE.md");
+
+    /// The cells of START.md's table of programs, a row each, without the head.
+    fn program_rows() -> Vec<Vec<&'static str>> {
+        START
+            .lines()
+            .skip_while(|l| !l.starts_with("| Program |"))
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .map(|l| l.trim_matches('|').split('|').map(str::trim).collect())
+            .collect()
+    }
+
+    /// The program's name in `fleet.toml`, which the first cell gives in brackets.
+    fn kind_of(row: &[&'static str]) -> Option<&'static str> {
+        Some(row[0].split_once("(`")?.1.trim_end_matches("`)"))
+    }
+
+    #[test]
+    fn the_start_page_names_the_programs_the_code_knows() {
+        let rows = program_rows();
+        let mut kinds: Vec<&str> = rows.iter().filter_map(|r| kind_of(r)).collect();
+        let mut known = crate::program::offered();
+        kinds.sort();
+        known.sort();
+        assert_eq!(
+            kinds, known,
+            "docs/START.md's table and program::offered() differ"
+        );
+        let d = tempfile::tempdir().unwrap();
+        for row in &rows {
+            assert_eq!(row.len(), 6, "{row:?}");
+            let (worker, coordinator) = (row[2], row[3]);
+            let Some(kind) = kind_of(row) else {
+                assert!(
+                    !worker.starts_with("yes") && !coordinator.starts_with("yes"),
+                    "{row:?}"
+                );
+                continue;
+            };
+            // Cursor's row is open until it is decided which of its two programs the fleet takes.
+            if kind == "cursor" {
+                continue;
+            }
+            assert!(worker.starts_with("yes"), "{row:?}");
+            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None).is_ok();
+            assert_eq!(coordinator.starts_with("yes"), runs, "{row:?}");
+        }
+    }
+
+    /// Every `agent-fleet ...` on a page, with a word for each `<placeholder>`.
+    fn commands_on(page: &str) -> Vec<Vec<String>> {
+        let mut found = Vec::new();
+        let mut in_code = false;
+        for line in page.lines() {
+            if line.starts_with("```") {
+                in_code = !in_code;
+                continue;
+            }
+            let spans: Vec<&str> = if !in_code {
+                line.split('`').skip(1).step_by(2).collect()
+            } else if line.starts_with("agent-fleet ") {
+                // What it is piped into is not ours to parse.
+                line.split(" | ").take(1).collect()
+            } else {
+                line.split('"').skip(1).step_by(2).collect()
+            };
+            for span in spans.iter().filter(|s| s.starts_with("agent-fleet ")) {
+                let mut words = Vec::new();
+                for (i, part) in span.split('"').enumerate() {
+                    if i % 2 == 1 {
+                        words.push(part.to_string());
+                        continue;
+                    }
+                    // `<a b>` becomes `1`, which is a name and a number.
+                    let mut plain = String::new();
+                    let mut depth = 0;
+                    for c in part.chars() {
+                        match c {
+                            '<' => {
+                                depth += 1;
+                                plain.push('1');
+                            }
+                            '>' => depth -= 1,
+                            _ if depth == 0 => plain.push(c),
+                            _ => {}
+                        }
+                    }
+                    words.extend(plain.split_whitespace().map(str::to_string));
+                }
+                found.push(words);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn each_command_on_the_start_and_use_pages_exists() {
+        use clap::error::ErrorKind;
+        let (start, used) = (commands_on(START), commands_on(USE));
+        assert!(start.len() > 15, "{start:?}");
+        assert!(used.len() > 12, "{used:?}");
+        for words in start.into_iter().chain(used) {
+            let Err(e) = <Cli as CommandFactory>::command().try_get_matches_from(&words) else {
+                continue;
+            };
+            // The page may name a command without its arguments.
+            let named_only = matches!(
+                e.kind(),
+                ErrorKind::MissingRequiredArgument
+                    | ErrorKind::MissingSubcommand
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    | ErrorKind::DisplayVersion
+            );
+            assert!(named_only, "{words:?}: {e}");
+        }
+    }
+
     #[test]
     fn a_repo_arg_with_an_equals_inside_a_path_stays_a_path() {
         assert_eq!(
@@ -1259,7 +1479,7 @@ mod tests {
         .cmd
         {
             Cmd::Ask {
-                cmd: Some(AskCmd::Withdraw { ask, reason }),
+                cmd: Some(AskCmd::Withdraw { ask, reason, .. }),
                 ..
             } => {
                 assert_eq!(ask, "task:p/1");
@@ -1396,6 +1616,8 @@ mod tests {
             scorecard::By::Kind
         );
         assert!(Cli::try_parse_from(["agent-fleet", "stats", "--by", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--disk", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--disk", "--since", "7d"]).is_err());
     }
 
     #[test]

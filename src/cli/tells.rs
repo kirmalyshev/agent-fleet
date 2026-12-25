@@ -18,7 +18,10 @@ fn report_text(
         return Ok(text);
     }
     if !force {
-        let lines: Vec<String> = mail.iter().map(|(id, m)| ui::mail_line(id, m)).collect();
+        let lines: Vec<String> = mail
+            .iter()
+            .map(|(id, m)| crate::tell::mail_line(id, m))
+            .collect();
         return Err(lines.join("\n"));
     }
     let tells: Vec<String> = mail
@@ -89,16 +92,29 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     };
     let me = ctx.me().await?;
     ack_shown(ctx, &me).await?;
-    let state = ctx.state_to_show().await?;
+    let mut state = ctx.state_to_show().await?;
     let now = chrono::Utc::now();
+    let waiting = files::localize_mail(
+        &ctx.client()?,
+        &files::received(&ctx.paths.dir),
+        &mut state,
+        &me.id,
+        sweep::real_fs,
+        now,
+    )
+    .await;
     let mail = state.unread_for(&me.id, now);
     if mail.is_empty() {
         println!("no unread tells");
     }
     for (id, m) in &mail {
-        println!("{}", ui::mail_line(id, m));
+        println!("{}", crate::tell::mail_line(id, m));
     }
+    // One whose file is still to come stays unread: its ring brings the path.
     for ack in read_acks(&state, &me, &ctx.cli.project, now) {
+        if ack.re.as_ref().is_some_and(|id| waiting.contains(id)) {
+            continue;
+        }
         ctx.write(ack).await?;
     }
     Ok(())
@@ -149,8 +165,8 @@ pub(crate) async fn broadcast(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: {note}");
     }
     let me = ctx.me().await?;
-    let checkouts = match spawn::machine_dir(&ctx.cli.instance) {
-        Some(d) => setup::registered(&d)?,
+    let checkouts = match crate::fleet_config::machine_dir(&ctx.cli.instance) {
+        Some(d) => crate::fleet_config::registered(&d)?,
         None => Default::default(),
     };
     let out = broadcast::resolve(&state, &audience, &me.id, &checkouts);
@@ -371,7 +387,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         else {
             anyhow::bail!("{}", ready_unmatched(reference, repo));
         };
-        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        let gh = crate::gh::bin();
         match crate::tick::not_a_pr(&gh, &slug, n).await {
             Some(crate::tick::NotAPr::Number) => {
                 anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR")
@@ -442,8 +458,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                 let event = if ask {
                     let (lead, reference, _) = state.ask_names(&me.id, &task, None, None);
                     Known::AskRaised(AskRaised {
+                        addressee: state.addressee_of(&me.id).map(|_| to.clone()),
+                        passes: vec![],
                         note_options: vec![],
                         not_urgent: false,
+                        rule: None,
+                        why: None,
                         lead,
                         reference,
                         question: said.clone(),
@@ -477,7 +497,11 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
             }
         };
         if let Some(id) = raised.filter(|_| ask) {
-            text = format!("{text} {}", state::ask_note(&id));
+            let note = match state.addressee_of(&me.id) {
+                Some(_) => state::how_to_answer(&id),
+                None => state::ask_note(&id),
+            };
+            text = format!("{text} {note}");
         }
     }
     let text = if rerouted {

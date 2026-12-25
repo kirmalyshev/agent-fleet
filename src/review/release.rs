@@ -153,7 +153,7 @@ pub(crate) async fn run(
     warned: &mut std::collections::HashSet<String>,
 ) {
     for d in due(state, &host.cfg.host, &host.cfg.session, repos) {
-        let what = format!("{}#{} ({})", d.repo, d.pr, crate::host::short(&d.agent));
+        let what = format!("{}#{} ({})", d.repo, d.pr, crate::agent_id::short(&d.agent));
         let why = match refusal(&d.tree, &d.sha).await {
             Some(why) => why,
             None => {
@@ -259,7 +259,7 @@ fn fixes(
         {
             continue;
         }
-        let Some((spawn, sp)) = crate::spawn::find_spawn_entry(s, imp) else {
+        let Some((spawn, sp)) = crate::state::find_spawn_entry(s, imp) else {
             continue;
         };
         let Some(repo) = repos.get(&sp.request.repo) else {
@@ -282,7 +282,8 @@ fn fixes(
             _ => None,
         };
         let blocked = |p: &crate::fleet_config::Profile| {
-            crate::spawn::quota_block_reason(s, host, &crate::spawn::quota_kind(p), now).is_some()
+            crate::spawn::quota_block_reason(s, host, &crate::fleet_config::quota_kind(p), now)
+                .is_some()
         };
         let to = if blocked(prof) {
             match prof
@@ -307,8 +308,8 @@ fn fixes(
             to,
             note: format!(
                 "{slug}#{pr} was reviewed at {sha} by {}: {n}. Read the review comment on the PR, fix them, push, and report READY with the new sha. {} was released at READY and this is its worktree.",
-                crate::host::short(by),
-                crate::host::short(imp)
+                crate::agent_id::short(by),
+                crate::agent_id::short(imp)
             ),
             repo: slug,
             pr,
@@ -335,7 +336,7 @@ pub(crate) async fn run_fixes(
                 format!("its last try failed ({why}); not retried, send a new READY or hand it off")
             }
             None => {
-                match crate::spawn::hand_off(
+                match crate::handoff::hand_off(
                     host,
                     state,
                     &f.spawn,
@@ -352,7 +353,7 @@ pub(crate) async fn run_fixes(
                             f.repo,
                             f.pr,
                             f.to,
-                            crate::host::short(&f.agent)
+                            crate::agent_id::short(&f.agent)
                         );
                         continue;
                     }
@@ -422,7 +423,7 @@ pub(crate) fn clean_due(
         {
             continue;
         }
-        let Some((_, sp)) = crate::spawn::find_spawn_entry(s, imp) else {
+        let Some((_, sp)) = crate::state::find_spawn_entry(s, imp) else {
             continue;
         };
         let released = repos.get(&sp.request.repo).is_some_and(|r| {

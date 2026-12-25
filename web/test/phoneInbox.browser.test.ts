@@ -74,9 +74,8 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       assert.equal(await page.locator('a[href="#agents"]').count(), 3 + 1 + 1 + 1, 'three working, "2 more", the stuck one, the bar');
       await page.getByRole('link', {name: '2 more'}).waitFor();
       await page.getByText('silent: nothing for 50 minutes').waitFor();
-      // Amber is working, orange needs you, red is stuck: and each is said in a word.
-      const hue = (name: string) => page.getByRole('img', {name}).first().evaluate(dot => getComputedStyle(dot).backgroundColor);
-      assert.equal(new Set([await hue('working'), await hue('needs you'), await hue('stuck')]).size, 3);
+      // Working, needs you and stuck each have their shape (#1465), and each is said in a word.
+      for (const [shape, word] of [['working', 'working'], ['asking', 'needs you'], ['stuck', 'stuck']]) assert.equal(await page.locator(`[data-mark="${shape}"]`).first().getAttribute('aria-label'), word);
       assert.equal(await page.locator('[data-card]').count(), 0);
       await page.getByRole('button', {name: 'Start new'}).click();
       assert.equal(await page.locator('[data-give-task] kbd').count(), 0, 'no Ctrl key on Send');
@@ -96,7 +95,8 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByText('Blocks work ·', {exact: false}).waitFor();
       // The recommended option first and filled, each a finger high, all on the screen.
       const options = await screen(page).getByRole('button', {name: /first|Something/}).all();
-      assert.match((await options[0].innerText()), /Yearly first · recommended/);
+      assert.match((await options[0].getAttribute('aria-label'))!, /^Yearly first, recommended/);
+      assert.equal(await options[0].locator('svg[aria-hidden="true"]').count(), 1);
       for (const o of options) {
         assert.ok((await box(o)).height >= 44);
         await onScreen(page, o);
@@ -258,4 +258,120 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await row(page, 'second').click();
       await screen(page).getByRole('heading', {name: 'Delete the 2024 import files?'}).waitFor();
     }));
+
+  // Playwright has no on-screen keyboard: what iOS tells the page about one is told by hand (#1659).
+  const KEYBOARD_UP = 420;
+  const keyboard = (page: Page, height: number, top = 0) =>
+    page.evaluate(
+      ([height, top]) => {
+        const view = window.visualViewport!;
+        Object.defineProperty(view, 'height', {configurable: true, get: () => height});
+        Object.defineProperty(view, 'offsetTop', {configurable: true, get: () => top});
+        view.dispatchEvent(new Event('resize'));
+      },
+      [height, top],
+    );
+  /**
+   * `l` is whole inside what is seen, and nothing lies over it or cuts it off. Waited for: the page
+   * scrolls to it a frame or more after it is told (#1706).
+   */
+  const inSight = async (l: Locator, height: number, top = 0) => {
+    const look = () => l.evaluate((node, [top, height]) => {
+      const r = node.getBoundingClientRect();
+      if (r.top < top || r.bottom > top + height) return `at ${r.top}, ${r.height} high, seen ${top} to ${top + height}`;
+      return [r.top + 2, r.bottom - 2].every(y => node.contains(document.elementFromPoint(r.left + r.width / 2, y))) ? '' : 'covered';
+    }, [top, height]);
+    let wrong = await look();
+    for (const until = Date.now() + 5000; wrong && Date.now() < until; wrong = await look()) await l.page().waitForTimeout(50);
+    assert.equal(wrong, '');
+  };
+  const lines = (n: number) => Array.from({length: n}, (_, i) => `Step ${i + 1} of the plan`).join('\n');
+
+  for (const down of [false, true]) {
+    test(`Start new with the keyboard up: Send is seen with 1, 12 and 40 lines${down ? ', and with no coordinator up' : ''}`, () =>
+      open(async (page, hub) => {
+        if (down) {
+          hub.given(g => void (g.coordinator = null));
+          await polled(page);
+        }
+        await page.getByRole('button', {name: 'Start new'}).click();
+        const dialog = page.getByRole('dialog');
+        const send = dialog.getByRole('button', {name: 'Send'});
+        const field = dialog.getByRole('textbox');
+        await field.waitFor();
+        for (const top of [0, 60]) {
+          await keyboard(page, KEYBOARD_UP, top);
+          for (const n of [0, 1, 12, 40]) {
+            await field.fill(n ? lines(n) : '');
+            await soon(page, send.waitFor());
+            await inSight(send, KEYBOARD_UP, top);
+            await inSight(dialog.getByRole('button', {name: 'Close'}), KEYBOARD_UP, top);
+          }
+        }
+        // Safari has reported 100 px more than its keyboard leaves, and stayed there: Send is above that too.
+        for (const n of [0, 40]) {
+          await keyboard(page, KEYBOARD_UP + 100);
+          await field.fill(n ? lines(n) : '');
+          await inSight(send, KEYBOARD_UP);
+          await inSight(dialog.getByRole('button', {name: 'Close'}), KEYBOARD_UP);
+          // The layout's height: the window's entrance scales what a box measures.
+          assert.ok(await send.evaluate(node => (node as HTMLElement).offsetHeight) >= 44);
+        }
+        assert.equal(await send.count(), 1);
+        if (down) await dialog.getByText('No coordinator is up.', {exact: false}).waitFor();
+        // The keyboard is put away: the window is as it was.
+        await keyboard(page, 844);
+        await soon(page, send.waitFor());
+        const y = async () => Math.round((await box(dialog)).y);
+        for (const until = Date.now() + 5000; (await y()) !== 8 && Date.now() < until; ) await page.waitForTimeout(50);
+        assert.equal(await y(), 8);
+      }));
+  }
+
+  test('a question with the keyboard up: what is typed and its Send are seen', () =>
+    open(async page => {
+      await openRow(page, 'first');
+      const field = screen(page).getByRole('textbox');
+      await field.fill(lines(12));
+      await field.focus();
+      await keyboard(page, KEYBOARD_UP, 60);
+      await inSight(screen(page).getByRole('button', {name: 'Send', exact: true}), KEYBOARD_UP, 60);
+      await inSight(button(page, 'Back'), KEYBOARD_UP, 60);
+      // The options are a scroll of the footer away (#1879).
+      for (const name of [/^Yearly first/, /^Monthly first/, /^Something else/]) {
+        await button(page, name).scrollIntoViewIfNeeded();
+        await inSight(button(page, name), KEYBOARD_UP, 60);
+      }
+    }));
+
+  test('a sent task with a long text keeps when it was sent on one line (#1683)', () =>
+    open(async (page, hub) => {
+      hub.given(g => void g.sent.push({id: 't1', press: 'p', text: 'Fix the failing tests in my-repo and then open a pull request for review', since, state: 'sent'}));
+      await polled(page);
+      const said = page.locator('[data-given]').getByText(/^Sent · /);
+      await soon(page, said.waitFor());
+      assert.ok((await box(said)).height < 30, `${(await box(said)).height} px high`);
+      await noOverflow(page);
+    }));
+
+
+  test('the toast after Send comes once the window has gone, and a moment later (#1683)', () =>
+    open(async page => {
+      await page.getByRole('button', {name: 'Start new'}).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByRole('textbox').fill('tidy the release notes');
+      // When the window left the page and when the toast's words came, by the page's own clock.
+      await page.evaluate(() => {
+        const at = ((window as unknown as {at: {gone?: number; said?: number}}).at = {} as {gone?: number; said?: number});
+        new MutationObserver(() => {
+          if (!document.querySelector('[role=dialog] textarea, dialog textarea')) at.gone ??= performance.now();
+          if (document.body.textContent!.includes('The Inbox follows it.')) at.said ??= performance.now();
+        }).observe(document.body, {childList: true, subtree: true, characterData: true});
+      });
+      await dialog.getByRole('button', {name: 'Send'}).click();
+      await soon(page, page.getByText('The Inbox follows it.').first().waitFor());
+      const {gone, said} = await page.evaluate(() => (window as unknown as {at: {gone: number; said: number}}).at);
+      assert.ok(said - gone >= 300, `${said - gone} ms after the window went`);
+    }));
+
 });

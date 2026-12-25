@@ -45,7 +45,9 @@ decision from them.
 - Where. The machine the person named (`--host`); else what the `fleet.toml` rule says. A rule
   that names no host starts on your own machine: if another one has the repository
   (`agent-fleet state --json`, `hosts.<host>.repos`) and more room (load, memory and disk in
-  `agent-fleet ps`), pass `--host`. `spawn` itself refuses or queues a host over its limits.
+  `agent-fleet ps`), pass `--host`. Choose one where agents can start: `ps` says
+  `no agent can start here` beside a host whose multiplexer is not running. `spawn` itself
+  refuses or queues a host over its limits, and refuses one where no agent can start.
 - Say which task. For work that came as a `TASK` from the board, send every agent you start or
   give it to `agent-fleet tell <agent> GO <id> "<the work>"`, where `<id>` is the event id
   `agent-fleet read` showed with that `TASK`: the board then shows the agent under the task. A
@@ -126,15 +128,34 @@ and store submissions stay with the person or agent the project's rules name.
 An approved research result is not done. In the same step, open an implementation issue for it,
 with the decision and the evidence linked, then spawn on that issue. Never leave only a report.
 
+## Questions from your agents
+
+An agent brings a question to its lead, and one with no lead to you. Answer it from the task, the
+rules and the code: `agent-fleet ask answer <id> "<text>"` for one that has an id (`agent-fleet
+ask ls` lists what waits for whom), else `agent-fleet tell <agent> ANSWER <ref> "<text>"`. Ask the
+human only for what none of them settles, in your own name, and name the agent's question with
+`--passes <id>`: the human's answer then reaches that agent too. A task, a scope or a brief you write says "bring it to
+me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
+bring them yourself, several in one card where you can.
+
 ## Asking the human
 
-Every question to the operator, small, follow-up and repeated ones and approvals to merge, close
-or deploy included, gets a card with `agent-fleet ask` in the same turn. You may also ask it in
-chat. Before you end the turn, check `agent-fleet ask ls`. An answer in chat: withdraw the card
-at once. A repeated question whose card is still open needs no second card.
+A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
+chat repeats it and says that it is on the board. Small, follow-up and repeated questions and
+approvals to merge, close or deploy count. A repeated question whose card is still open needs no
+second card: name the card id. An answer in chat closes the card in the same turn:
+`agent-fleet ask withdraw <ask-id> --reason "<why>"`. Some approvals count for a program only when
+the operator types them in one agent's own window (sending mail, signing in): the card then says,
+from the first time, in which window to answer and gives the sentence to paste.
 
-Use one decisions surface: `agent-fleet ask <task> "<question>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
+Use one decisions surface: `agent-fleet ask <task> "<question>" --rule "<rule>" --why "<one sentence>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
+`--rule` names the rule that makes this the operator's decision and `--why` says in one sentence
+why it applies here; without both nothing is raised. Use one of these names when it fits: merge
+approval, deploy or shared environment, money, deleting or irreversible, sending or publishing
+outside, access or login, personal or customer data, product choice, fleet settings or guards,
+or, for a question your lead cannot decide, my lead cannot decide this.
+A question no rule makes theirs is yours or your lead's to settle.
 A command for the operator goes into `--run "<command>"` (repeatable), never into the question;
 the question says what it does in plain words.
 In `--context`, write one item per line with `- `, the link inside its item, and the consequence on

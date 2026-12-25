@@ -12,12 +12,17 @@ use serde_json::{Value, json};
 
 use crate::client::Paths;
 use crate::event::*;
-use crate::host::herdr_call;
+use crate::mux::herdr_call;
 use crate::state::State;
+
+mod card;
+pub use card::hook as card_hook;
 
 /// The cap on one hook write, stdin read aside: a hook never slows the program.
 const HOOK_BUDGET: Duration = Duration::from_secs(1);
 
+/// The context fullness past which `hook unread` advises an implementer to write its state down.
+const CONTEXT_ADVICE_PCT: f64 = 75.0;
 /// The Claude Code statusline's context fullness that names `context_full`.
 pub const CONTEXT_FULL_PCT: f64 = 90.0;
 
@@ -83,7 +88,7 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
 /// The event id in a doorbell typed as a prompt, or nothing for any other prompt: the prompt
 /// text itself never leaves the machine.
 fn doorbell_id(prompt: &str) -> String {
-    crate::host::doorbell_id(prompt)
+    crate::tell::doorbell_id(prompt)
         .unwrap_or_default()
         .to_string()
 }
@@ -102,8 +107,7 @@ async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(S
     let (Some(pane), Some(sock)) = (var("HERDR_PANE_ID"), var("HERDR_SOCKET_PATH")) else {
         return None;
     };
-    // herdr leaves HERDR_SESSION unset in its default session (#146).
-    let session = var("HERDR_SESSION").unwrap_or_else(|| "default".into());
+    let session = crate::agent_id::session_here(&var)?;
     let got = herdr_call(
         &crate::mux::Mux::herdr(&sock),
         "agent.get",
@@ -315,7 +319,7 @@ pub fn unread_output(
             h.acks.push(crate::read_ack(me, project, id));
             taken.push(id);
         } else if !hold.contains(id) {
-            let line = crate::ui::mail_line(id, m);
+            let line = crate::tell::mail_line(id, m);
             size += line.len();
             // The first one always goes, however long: held back, it would never come.
             if size <= MAX_TEXT || h.printed.is_empty() {
@@ -361,16 +365,20 @@ pub async fn unread_with(
     transcript: &Path,
 ) -> Option<String> {
     use crate::shown::{self, Fate, Handed};
-    let _held = crate::retire::lock_file(lock, Duration::ZERO, "another hook unread")
+    let _held = crate::lock::lock_file(lock, Duration::ZERO, "another hook unread")
         .await
         .ok()?;
     let offset = shown::length(transcript);
-    let state = tokio::time::timeout(HOOK_BUDGET, client.state())
+    let mut state = tokio::time::timeout(HOOK_BUDGET, client.state())
         .await
         .ok()?
         .ok()?;
     let now = chrono::Utc::now();
     let (mut seen, mut hold, mut keep, mut lost) = (vec![], vec![], vec![], vec![]);
+    // The host brings the files; the hook only names what is here, and holds the rest, so a slow
+    // file keeps no other tell from the agent.
+    let received = crate::files::received(handed.parent().unwrap_or(handed));
+    hold.extend(crate::files::name_mail(&received, &mut state, &me.id, now));
     let mut given_up: Vec<String> = vec![];
     for h in shown::load(handed) {
         match h.fate(now) {
@@ -431,7 +439,54 @@ pub async fn unread_with(
         }
     }
     // Acked as printed (no transcript): never kept back.
-    h.out.filter(|_| saved || offset.is_none())
+    let tells = h.out.filter(|_| saved || offset.is_none());
+    match context_advice(&state, me, handed.parent()?, transcript, now) {
+        Some(advice) => Some(with_context(tells, &advice)),
+        None => tells,
+    }
+}
+
+/// One short advice to a Claude implementer whose context passed `CONTEXT_ADVICE_PCT`, once per
+/// session (#1883). Not to a lead or the coordinator, whose sessions rotate; a Claude Code
+/// subagent never gets here. `transcript` names the running session: a snapshot of another one
+/// (before a `/clear`) says nothing.
+fn context_advice(
+    state: &State,
+    me: &Actor,
+    data_dir: &Path,
+    transcript: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let snap = crate::context_snapshot::fresh_context(data_dir, &me.id, now)?;
+    let pct = snap.used_pct.filter(|p| *p >= CONTEXT_ADVICE_PCT)?;
+    if transcript.file_stem()?.to_str()? != snap.session || state.lead_or_root(&me.id) {
+        return None;
+    }
+    let advised = data_dir.join("claude-context-advised.json");
+    if reported(&advised, &snap.session) {
+        return None;
+    }
+    remember(&advised, &snap.session);
+    Some(format!(
+        "agent-fleet advice: your context is {pct:.0}% full. Before it is compacted, commit and \
+         push what you have and write down where you stand (what is done, what is next) in the \
+         repository or the pull request. Then go on with your task."
+    ))
+}
+
+/// The hook's output with `text` added to what it already hands the agent.
+fn with_context(out: Option<String>, text: &str) -> String {
+    let had = out
+        .and_then(|o| serde_json::from_str::<Value>(&o).ok())
+        .and_then(|v| {
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .map(|t| format!("{t}\n\n"))
+        })
+        .unwrap_or_default();
+    json!({ "hookSpecificOutput": {
+        "hookEventName": "PostToolUse", "additionalContext": format!("{had}{text}") } })
+    .to_string()
 }
 
 /// `name` as a file-name part: ASCII letters, digits and `-` kept, anything else `_`.
@@ -1199,6 +1254,66 @@ mod tests {
         assert!(got.is_ok(), "a claude's tool call never asked herdr");
     }
 
+    /// #1883: one advice a session, past the threshold, for a worker only.
+    #[test]
+    fn an_implementer_is_advised_once_a_session_as_its_context_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/a".into(),
+        };
+        let status = |session: &str, pct: Option<f64>| {
+            let mut window = json!({ "current_usage": { "input_tokens": 10 } });
+            if let Some(pct) = pct {
+                window["used_percentage"] = pct.into();
+            }
+            let input = json!({ "session_id": session, "context_window": window });
+            crate::context_snapshot::store_context(dir.path(), &me.id, &input);
+        };
+        let state = State::default();
+        let advice = |s: &State, session: &str| {
+            let t = dir.path().join(format!("{session}.jsonl"));
+            context_advice(s, &me, dir.path(), &t, chrono::Utc::now())
+        };
+        assert_eq!(advice(&state, "one"), None, "no snapshot");
+        status("one", None);
+        assert_eq!(advice(&state, "one"), None, "no percentage");
+        status("one", Some(74.0));
+        assert_eq!(advice(&state, "one"), None);
+        status("one", Some(76.0));
+        assert_eq!(advice(&state, "two"), None, "another session's snapshot");
+
+        let mut lead = State::default();
+        lead.roles.insert(
+            me.id.clone(),
+            crate::state::Role {
+                level: crate::event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: chrono::Utc::now(),
+            },
+        );
+        assert_eq!(advice(&lead, "one"), None);
+
+        let got = advice(&state, "one").expect("advised");
+        assert!(got.contains("76% full"), "{got}");
+        assert_eq!(advice(&state, "one"), None, "once");
+        status("two", Some(80.0));
+        assert!(advice(&state, "two").is_some(), "a new session");
+
+        std::fs::write(
+            crate::context_snapshot::context_file(dir.path(), &me.id),
+            "{broken",
+        )
+        .unwrap();
+        assert_eq!(advice(&state, "three"), None);
+
+        assert_eq!(added(&with_context(None, "x")), "x");
+        let tells = with_context(None, "tells");
+        assert_eq!(added(&with_context(Some(tells), "x")), "tells\n\nx");
+    }
+
     fn client(base: &str, dir: &Path) -> crate::client::Client {
         crate::client::Client::new(base, "tok".into(), dir.join("spool"))
     }
@@ -1295,6 +1410,27 @@ mod tests {
         c.write(&up).await.unwrap();
         c.write(&es[0]).await.unwrap();
         (c, b)
+    }
+
+    /// #1713: a file still on its way holds its own tell and no other.
+    #[tokio::test]
+    async fn a_tell_whose_file_has_not_come_hides_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = crate::files::new_name("png");
+        let text = format!("LOOK {}", crate::files::marker("shot", &file));
+        let (c, b) = hub_with_a_tell(dir.path(), &text).await;
+        let (_, _, es) = tell_to_b("the other one");
+        c.write(&es[0]).await.unwrap();
+        let out = unread(&c, &b, dir.path()).await.expect("the other tell");
+        assert!(
+            out.contains("the other one") && !out.contains("LOOK"),
+            "{out}"
+        );
+        // Once the host has brought it, it is printed with its path.
+        let received = crate::files::received(dir.path());
+        let path = crate::files::write_private(&received, &file, b"x").unwrap();
+        let out = unread(&c, &b, dir.path()).await.expect("the held tell");
+        assert!(out.contains(path.to_str().unwrap()), "{out}");
     }
 
     #[tokio::test]
@@ -1459,7 +1595,7 @@ mod tests {
         let lock = dir.path().join("lock");
         let (c, b) = hub_with_a_tell(dir.path(), "gate: DECIDE").await;
         drop(
-            crate::retire::lock_file(&lock, Duration::ZERO, "x")
+            crate::lock::lock_file(&lock, Duration::ZERO, "x")
                 .await
                 .unwrap(),
         );

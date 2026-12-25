@@ -8,7 +8,7 @@ pub const RENAME: &str = "rename";
 
 /// The state fields that hold what a session said, was told and left of its presence: all that a
 /// herdr pane renamed for a while leaves under the other name (#1533).
-const SESSION_RECORDS: [&str; 13] = [
+const SESSION_RECORDS: [&str; 14] = [
     "mail",
     "recent_tells",
     "escalated",
@@ -22,6 +22,7 @@ const SESSION_RECORDS: [&str; 13] = [
     "context",
     "context_dropped",
     "resets",
+    "tokens",
 ];
 
 impl State {
@@ -293,6 +294,7 @@ impl State {
                 }
             }
             Known::AgentUsage(d) => swap(&mut d.agent),
+            Known::TokensUsed(d) => swap(&mut d.agent),
             Known::AgentAdopted(d) => {
                 swap(&mut d.agent);
                 if let Some(l) = d.lead.as_mut() {
@@ -425,7 +427,9 @@ impl State {
         let mut agents = std::mem::take(&mut self.agents);
         let mut idle = std::mem::take(&mut self.idle);
         let updates = std::mem::take(&mut self.updates);
-        let restore = |s: &mut State, agents, idle, updates| {
+        let mut tokens = std::mem::take(&mut self.tokens);
+        let restore = |s: &mut State, agents, idle, updates, tokens| {
+            s.tokens = tokens;
             s.agents = agents;
             s.idle = idle;
             s.updates = updates;
@@ -433,12 +437,12 @@ impl State {
         // ponytail: a whole-state round trip per rename; renames are rare. A state that would
         // not round-trip is left as it was (the rename tests prove it does).
         let Ok(mut v) = serde_json::to_value(&*self) else {
-            restore(self, agents, idle, updates);
+            restore(self, agents, idle, updates, tokens);
             return;
         };
         swap(&mut v, from, to);
         let Ok(mut s) = serde_json::from_value::<State>(v) else {
-            restore(self, agents, idle, updates);
+            restore(self, agents, idle, updates, tokens);
             return;
         };
         s.read_starts();
@@ -456,7 +460,8 @@ impl State {
         if let Some(e) = idle.remove(from) {
             idle.insert(to.to_string(), e);
         }
-        restore(&mut s, agents, idle, updates);
+        tokens.rename(from, to);
+        restore(&mut s, agents, idle, updates, tokens);
         // `to` is in use now: no older alias of it stands (the swap also pointed every alias of
         // `from` at `to`).
         s.renamed.remove(to);
@@ -495,6 +500,34 @@ impl State {
             .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(id))
             .max_by_key(|(_, r)| r.since)
             .map(|(id, _)| id.as_str())
+    }
+
+    /// The agents the board names by themselves (#1718): the coordinator, then the domain leads
+    /// that are up. Panes offers these; every other tab folds the rest under them.
+    pub fn board_seats(&self) -> Vec<&str> {
+        let root = self.coordinator();
+        let leads = self.roles.iter().filter_map(|(id, r)| {
+            (r.level == Level::DomainLead
+                && Some(id.as_str()) != root
+                && self.agents.contains_key(id))
+            .then_some(id.as_str())
+        });
+        root.into_iter().chain(leads).collect()
+    }
+
+    /// The board seat each other up agent stands under: the first one up its lead chain, past a
+    /// lead that is down. An agent with none above it is not listed, and stands by itself.
+    pub fn folded_under(&self) -> BTreeMap<&str, &str> {
+        let seats = self.board_seats();
+        self.agents
+            .keys()
+            .map(String::as_str)
+            .filter(|id| !seats.contains(id))
+            .filter_map(|id| {
+                let head = self.chain(id).into_iter().find(|l| seats.contains(l))?;
+                Some((id, head))
+            })
+            .collect()
     }
 
     /// The newest root-coordinator role holder, up or down. Rotation recovery needs the id even
@@ -571,7 +604,7 @@ impl State {
     }
 
     /// `id`'s lead in the tree: its declared role's lead, else its spawn record's
-    /// (`spawn::lead_of`, which falls back to `coordinator`). A requester pane that is
+    /// (`lead_of`, which falls back to `coordinator`). A requester pane that is
     /// itself outside the fleet — an agent id with no role and no spawn — acts for the
     /// coordinator: the spawn joins the tree under it.
     pub(crate) fn tree_lead(&self, id: &str) -> Option<String> {
@@ -885,6 +918,81 @@ mod tests {
         // The queued message still names the role, not a pane.
         assert_eq!(s.msgs().values().next().unwrap().to, COORDINATOR);
         assert_eq!(s.recipient("agent:h/s/b"), Some("agent:h/s/b"));
+    }
+
+    #[test]
+    fn an_agent_stands_under_the_next_shown_seat_up_its_chain_and_never_nowhere() {
+        let a = |name: &str| format!("agent:h/s/{name}");
+        let mut s = State::default();
+        let up = |s: &mut State, name: &str, level: Level, lead: Option<&str>| {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentUp(AgentUp {
+                        agent: a(name),
+                        host: "h".into(),
+                        kind: None,
+                        state: AgentState::Idle,
+                        pane: None,
+                    }),
+                )
+                .into_event(),
+            );
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentRole(AgentRole {
+                        agent: a(name),
+                        level: Some(level),
+                        lead: lead.map(a),
+                        domain: None,
+                    }),
+                )
+                .into_event(),
+            );
+        };
+        up(&mut s, "root", Level::RootCoordinator, None);
+        up(&mut s, "domain", Level::DomainLead, Some("root"));
+        up(
+            &mut s,
+            "impl-lead",
+            Level::ImplementationLead,
+            Some("domain"),
+        );
+        up(&mut s, "worker", Level::Implementer, Some("impl-lead"));
+        up(&mut s, "loose", Level::Implementer, None);
+        let under = |s: &State, name: &str| {
+            s.folded_under()
+                .get(a(name).as_str())
+                .map(|h| h.to_string())
+        };
+        assert_eq!(s.board_seats(), [a("root"), a("domain")]);
+        assert_eq!(under(&s, "impl-lead"), Some(a("domain")));
+        assert_eq!(under(&s, "worker"), Some(a("domain")));
+        assert_eq!(under(&s, "loose"), None);
+        let down = |s: &mut State, name: &str| {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentDown(AgentDown {
+                        agent: a(name),
+                        reason: None,
+                        session: None,
+                    }),
+                )
+                .into_event(),
+            )
+        };
+        down(&mut s, "impl-lead");
+        assert_eq!(
+            under(&s, "worker"),
+            Some(a("domain")),
+            "past a lead that is down"
+        );
+        down(&mut s, "domain");
+        assert_eq!(under(&s, "worker"), Some(a("root")));
+        down(&mut s, "root");
+        assert_eq!(under(&s, "worker"), None, "by itself");
     }
 
     #[test]

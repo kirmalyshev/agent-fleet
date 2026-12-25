@@ -36,11 +36,8 @@ Your agent installs the other programs. It may need you to sign in to GitHub on 
 
 ### 1. Let your agent install it
 
-Say this to Claude Code, with the name of your repository:
-
-> Install agent-fleet from https://github.com/kirmalyshev/agent-fleet. Follow the README,
-> including "If an agent installs this for you". Connect my repository OWNER/NAME, start a
-> coordinator and give me the address of the web board.
+Paste the text from [Start with the fleet](START.md#1-copy-this) into Claude Code, with the name
+of your repository. It asks for your yes on the way.
 
 ### 2. Open the board
 
@@ -48,12 +45,15 @@ Say:
 
 > Open the agent-fleet web board for me, signed in.
 
-You need two tabs. **Inbox** holds the questions for you. **Talk** is where you talk to the
+Is the fleet on a server you reach over ssh? Then follow
+[The hub on your own server](../README.md#the-hub-on-your-own-server) instead.
+
+You need two tabs. **Inbox** holds the questions for you. **Panes** is where you talk to the
 coordinator.
 
 ### 3. Give the coordinator the first task
 
-In **Talk**, open the coordinator. Say what should come out, what not to touch and what you
+In **Panes**, open the coordinator. Say what should come out, what not to touch and what you
 decide. For example:
 
 > Update the services page: add three packages with the prices from prices.md. Do not change the

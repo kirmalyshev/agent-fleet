@@ -1,6 +1,7 @@
 //! Tells and mail: the doorbells, their read model and the queries the host's delivery loop asks.
 
 use super::*;
+use crate::program::Program;
 use chrono::Duration;
 
 /// One agent's `msg.sent`, kept for `broadcast::LOOP_WINDOW`.
@@ -101,10 +102,10 @@ pub const MSG_FRESH: chrono::Duration = chrono::Duration::hours(6);
 /// its recipient's host hands it to the coordinator as a dead letter. Nothing is dropped.
 pub const MSG_EXPIRE: chrono::Duration = chrono::Duration::hours(24);
 
-/// Whether an agent of this program takes a prompt typed mid-turn: Claude Code queues it and
-/// reads it at the next turn boundary. Any other program is never typed into while busy.
+/// Whether an agent of this program takes a prompt typed mid-turn (`Program::queues_input`). An
+/// unknown program is never typed into while busy.
 pub fn queues_input(kind: Option<&str>) -> bool {
-    kind == Some("claude")
+    kind.and_then(Program::of).is_some_and(|p| p.queues_input)
 }
 
 impl Msg {
@@ -112,6 +113,12 @@ impl Msg {
     pub fn carries_answer(&self) -> bool {
         self.from == crate::event::BOARD_ACTOR
             && ["ANSWER", "APPROVED"].contains(&self.kind.as_str())
+    }
+
+    /// Whether this doorbell carries the answer `a`: the operator's, or the answering agent's
+    /// own tell (#1750).
+    pub fn carries_answer_of(&self, a: &super::Answered) -> bool {
+        self.carries_answer() || (self.kind == "ANSWER" && a.by.as_deref() == Some(&self.from))
     }
 
     /// Why ringing this doorbell now would be a false alarm, if it would: a status report that
@@ -383,6 +390,13 @@ pub enum TellRaise {
 /// so the root gets no `DECISION` for an ask answered by tell.
 pub fn ask_note(id: &str) -> String {
     format!("[ask {id}: answer, then `agent-fleet ask withdraw {id} --reason answered`]")
+}
+
+/// What a tell that brings a question to a lead says of it (#1750).
+pub fn how_to_answer(id: &str) -> String {
+    format!(
+        "[ask {id}: `agent-fleet ask answer {id} \"<text>\"`; only the operator can decide it: `agent-fleet ask <task> \"<question>\" --passes {id} --rule <rule> --why <why>`]"
+    )
 }
 
 /// A tell whose recipient is not up this long after it was sent goes to the coordinator.
@@ -3156,8 +3170,12 @@ mod tests {
         };
         let ask = |q: &str, context: Option<&str>| {
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
+                rule: None,
+                why: None,
                 lead: None,
                 reference: None,
                 question: q.into(),
@@ -3202,9 +3220,15 @@ mod tests {
             "an ask is no blocker"
         );
         s.apply(
-            &from(me, Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }))
-                .re(&by_tell)
-                .into_event(),
+            &from(
+                me,
+                Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
+                    reason: "x".into(),
+                }),
+            )
+            .re(&by_tell)
+            .into_event(),
         );
         assert_eq!(decide(&s, COORDINATOR, true, "q"), raise, "withdrawn");
 

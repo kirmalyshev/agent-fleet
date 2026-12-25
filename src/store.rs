@@ -150,6 +150,9 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE events ADD COLUMN {name} {ty}"))?;
             }
         }
+        // #1722: a read of a few types out of the whole log. An older binary runs on the file
+        // unchanged: SQLite keeps the index for it.
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS events_type ON events(type)")?;
         Ok(Self {
             conn,
             tail_sql: Self::TAIL_SQL,
@@ -292,6 +295,48 @@ impl Store {
         rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
     }
 
+    /// Up to `limit` events of `types` that stand after position `seq` and have an id of
+    /// `min_id` or later, each with its position, in log order. `events_type` finds them; a
+    /// file without it (read-only, never written by this binary) gives the same answer slower.
+    pub fn of_types(
+        &self,
+        types: &[&str],
+        seq: i64,
+        min_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, Event)>> {
+        if types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; types.len()].join(",");
+        // `+id`: else the window's lower bound picks the id index, and every type in it is read.
+        let sql = format!(
+            "SELECT seq, json FROM events WHERE type IN ({marks}) AND seq > ? AND +id >= ? \
+             ORDER BY seq LIMIT ?"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut args: Vec<&dyn rusqlite::ToSql> = types.iter().map(|t| t as _).collect();
+        args.extend([&seq as &dyn rusqlite::ToSql, &min_id, &limit]);
+        let args = rusqlite::params_from_iter(args);
+        let rows = stmt.query_map(args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (seq, json) = row?;
+            Ok((seq, serde_json::from_str(&json)?))
+        })
+        .collect()
+    }
+
+    /// The position of the event `id`, for `of_types`; `None` for no cursor.
+    pub fn position(&self, id: Option<&str>) -> Result<i64> {
+        match id {
+            None => Ok(0),
+            Some(id) => self
+                .seq_of(id)?
+                .ok_or_else(|| UnknownCursor(id.to_string()).into()),
+        }
+    }
+
     pub fn all(&self) -> Result<Vec<Event>> {
         self.after(None, usize::MAX >> 1)
     }
@@ -352,6 +397,53 @@ mod tests {
             status: 409,
             why: "a tightened rule".into(),
         }
+    }
+
+    /// #1722: the read by types finds its events through the index, keeps log order and the
+    /// cursor, and reads a file that has no index.
+    #[test]
+    fn of_types_reads_those_types_after_a_position_in_log_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let s = Store::open(&path).unwrap();
+        let ev = |n: u32, ty: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z", "actor": {"kind": "host", "id": "host:h"},
+                "project": "p", "type": ty, "data": {}
+            }))
+            .unwrap()
+        };
+        for (n, ty) in [(1, "a.b"), (2, "c.d"), (3, "e.f"), (4, "a.b")] {
+            s.append(&ev(n, ty)).unwrap();
+        }
+        let ids = |got: Vec<(i64, Event)>| -> Vec<String> {
+            got.into_iter()
+                .map(|(_, e)| e.id[25..].to_string())
+                .collect()
+        };
+        let read = |s: &Store, seq, min: &str, limit| {
+            ids(s.of_types(&["a.b", "c.d"], seq, min, limit).unwrap())
+        };
+        assert_eq!(read(&s, 0, "", 10), ["1", "2", "4"]);
+        assert_eq!(read(&s, 0, "", 2), ["1", "2"]);
+        let after = s.position(Some(&ev(2, "c.d").id)).unwrap();
+        assert_eq!(read(&s, after, "", 10), ["4"]);
+        assert_eq!(read(&s, 0, &ev(2, "c.d").id, 10), ["2", "4"]);
+        assert!(s.position(Some("01UNKNOWN")).is_err());
+        assert!(s.of_types(&[], 0, "", 10).unwrap().is_empty());
+        let plan: String = s
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT json FROM events WHERE type IN ('a.b') AND seq > 0 AND +id >= '' ORDER BY seq",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("events_type"), "{plan}");
+        s.conn.execute_batch("DROP INDEX events_type").unwrap();
+        let ro = Store::open_readonly(&path).unwrap();
+        assert_eq!(read(&ro, 0, "", 10), ["1", "2", "4"]);
     }
 
     /// #1563: only a test build may skip the fsync. The product's log is opened with SQLite's

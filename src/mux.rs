@@ -65,6 +65,18 @@ impl Mux {
         }
     }
 
+    /// Why a failed `ping` means no agent can start, with what opens the multiplexer again.
+    pub fn unreached(&self, session: &str) -> String {
+        match self {
+            Mux::Herdr(_) => format!(
+                "the herdr session `{session}` is not running. Open it with `herdr --session {session}`."
+            ),
+            Mux::Orca(_) => "Orca is not ready. Open Orca on that machine.".into(),
+            Mux::Tmux(_) => "tmux cannot be run on that machine.".into(),
+            Mux::T3Code(_) => "T3 Code cannot be reached. Start its server on that machine.".into(),
+        }
+    }
+
     /// Whether a pane is a terminal with a shell the host can type setup lines into (env exports,
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {
@@ -138,28 +150,43 @@ impl Mux {
 /// The host's multiplexer: herdr needs its socket; Orca and tmux need none. tmux runs the
 /// fleet `session` as a tmux session on the instance's own server (`Tmux::new`, in `mux/tmux.rs`).
 pub fn for_host(
-    kind: crate::setup::MuxKind,
+    kind: crate::fleet_config::MuxKind,
     herdr_socket: Option<PathBuf>,
     instance: &str,
     session: &str,
     t3code: Option<T3Settings>,
 ) -> Result<Mux> {
     match (kind, herdr_socket) {
-        (crate::setup::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
-        (crate::setup::MuxKind::T3Code, _) => match t3code {
+        (crate::fleet_config::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
+        (crate::fleet_config::MuxKind::T3Code, _) => match t3code {
             Some(s) => Ok(Mux::T3Code(Arc::new(T3Code::new(s, instance)?))),
             None => bail!(
                 "mux = \"t3code\" needs a [t3code] section in the machine's fleet.toml: url, token_file, project"
             ),
         },
-        (crate::setup::MuxKind::Tmux, _) => Ok(Mux::Tmux(Arc::new(Tmux::new(instance, session)?))),
-        (crate::setup::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
-        (crate::setup::MuxKind::Herdr, None) => {
+        (crate::fleet_config::MuxKind::Tmux, _) => {
+            Ok(Mux::Tmux(Arc::new(Tmux::new(instance, session)?)))
+        }
+        (crate::fleet_config::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
+        (crate::fleet_config::MuxKind::Herdr, None) => {
             bail!(
                 "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\", \"tmux\" or \"t3code\" in the machine's fleet.toml"
             )
         }
     }
+}
+
+/// The `[t3code]` section of the machine's `config_dir` as the adapter takes it; `data_dir`
+/// holds its ledger of launched threads.
+pub(crate) fn t3_settings(config_dir: &Path, data_dir: &Path) -> Result<Option<T3Settings>> {
+    Ok(
+        crate::fleet_config::t3code_config(config_dir)?.map(|c| T3Settings {
+            url: c.url,
+            token_file: c.token_file,
+            project: c.project,
+            data_dir: data_dir.to_path_buf(),
+        }),
+    )
 }
 
 /// How often the shared poller reads the multiplexer's panes.
@@ -400,7 +427,7 @@ pub(crate) mod tests {
 
     #[test]
     fn t3code_needs_its_section_has_no_shell_and_reads_no_herdr_ground() {
-        use crate::setup::MuxKind;
+        use crate::fleet_config::MuxKind;
         let e = for_host(MuxKind::T3Code, None, "i", "s", None).unwrap_err();
         assert!(format!("{e:#}").contains("[t3code]"), "{e:#}");
         let d = tempfile::tempdir().unwrap();
@@ -482,7 +509,7 @@ pub(crate) mod tests {
 
     #[test]
     fn herdr_needs_its_socket_and_orca_none() {
-        use crate::setup::MuxKind;
+        use crate::fleet_config::MuxKind;
         assert!(matches!(
             for_host(MuxKind::Orca, None, "i", "s", None).unwrap(),
             Mux::Orca(_)
@@ -502,7 +529,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tmux_needs_no_socket_is_told_its_instance_and_its_window_takes_its_panes() {
-        use crate::setup::MuxKind;
+        use crate::fleet_config::MuxKind;
         let m = for_host(MuxKind::Tmux, Some("/s".into()), "inst", "sess", None).unwrap();
         assert!(
             matches!(m, Mux::Tmux(_)),

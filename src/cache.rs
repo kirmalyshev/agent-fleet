@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::program::PROGRAMS;
 use crate::state::State;
 
 /// The legacy per-user cache root agents wrote beside their fleet scratch: `~/.cache` on
@@ -23,17 +24,15 @@ fn root_from(env: Option<std::ffi::OsString>) -> Option<PathBuf> {
             std::env::temp_dir().join(format!("agent-fleet-cache-test-{}-{t}", std::process::id())),
         );
     }
-    directories::BaseDirs::new().map(|b| b.home_dir().join(".cache"))
+    crate::tmpdir::home().map(|h| h.join(".cache"))
 }
 
 /// Shared tool caches no agent name ever owns, whatever an agent is called (a prefix match).
+/// The agent programs' own are `Program::cache_dir`.
 const NEVER_AN_AGENTS: &[&str] = &[
     "agent-fleet",
     "cargo",
     "chromium",
-    "claude",
-    "codex",
-    "devin",
     "go-build",
     "google-chrome",
     "huggingface",
@@ -233,7 +232,11 @@ pub(crate) async fn remove_unused_with(
     else {
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
-    let (bytes, exact) = crate::tmpdir::size_known(dir);
+    let crate::tmpdir::Sizes {
+        freed: bytes,
+        exact,
+        ..
+    } = crate::tmpdir::sizes(dir);
     let first = probe(dir).await?;
     if !first.holders.is_empty() {
         return Ok(None);
@@ -348,8 +351,8 @@ pub fn in_use(s: &State, agent: &str) -> bool {
 
 pub fn respawning(s: &State, agent: &str) -> bool {
     s.spawns.values().any(|sp| {
-        // The short name too, as `spawn::find_spawn` matches it (#534).
-        (sp.request.agent == agent || crate::spawn::short(&sp.request.agent) == agent)
+        // The short name too, as `state::find_spawn` matches it (#534).
+        (sp.request.agent == agent || crate::agent_id::short(&sp.request.agent) == agent)
             && sp.result().is_none()
     })
 }
@@ -385,7 +388,9 @@ pub fn owned_in(s: &State, host: &str, root: &Path) -> Vec<Owned> {
         .filter(|path| {
             path.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
-                !NEVER_AN_AGENTS.iter().any(|d| n.starts_with(d))
+                let programs = PROGRAMS.iter().filter_map(|p| p.cache_dir);
+                let mut shared = NEVER_AN_AGENTS.iter().copied().chain(programs);
+                !shared.any(|d| n.starts_with(d))
             })
         })
         .filter_map(|path| {
@@ -758,6 +763,7 @@ pub(crate) mod tests {
             "pre-commit",
             "google-chrome-headless",
             "agent-fleet",
+            "cursor-compile-cache",
         ] {
             std::fs::create_dir(d.path().join(dir)).unwrap();
         }
@@ -769,6 +775,7 @@ pub(crate) mod tests {
             "agent:h/s/pre-commit",
             "agent:h/s/google-chrome",
             "agent:h/s/agent-fleet",
+            "agent:h/s/cursor",
         ] {
             s.spawned.insert(id.into());
         }

@@ -1,0 +1,516 @@
+//! `agent-fleet setup --check` (#1899): what is on this machine and in its fleet, each in one line
+//! with a check mark or what fixes it. It only reads: nothing is written, installed, started or
+//! signed in.
+
+use std::fmt::Write as _;
+use std::io::IsTerminal;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Result;
+use chrono::Utc;
+
+use super::ctx::Ctx;
+use crate::client::DEFAULT_INSTANCE;
+use crate::program::Program;
+use crate::{doctor, fleet_config, kill, platform, setup, ui};
+
+/// How long a program may take to say whether it is signed in, and a hub to answer.
+const ASK_LIMIT: Duration = Duration::from_secs(10);
+/// How many of the health check's findings are listed here.
+const FINDINGS_SHOWN: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mark {
+    Good,
+    /// To fix: the fleet does not work, or not all of it.
+    Fix,
+    /// Worth a look, or not known: it fails no check.
+    Note,
+}
+
+#[derive(Debug, PartialEq)]
+struct Line {
+    mark: Mark,
+    text: String,
+}
+
+fn good(text: impl Into<String>) -> Line {
+    Line {
+        mark: Mark::Good,
+        text: text.into(),
+    }
+}
+
+fn fix(text: impl Into<String>) -> Line {
+    Line {
+        mark: Mark::Fix,
+        text: text.into(),
+    }
+}
+
+fn note(text: impl Into<String>) -> Line {
+    Line {
+        mark: Mark::Note,
+        text: text.into(),
+    }
+}
+
+struct Report(Vec<(&'static str, Vec<Line>)>);
+
+impl Report {
+    fn to_fix(&self) -> usize {
+        let lines = self.0.iter().flat_map(|(_, lines)| lines);
+        lines.filter(|l| l.mark == Mark::Fix).count()
+    }
+
+    fn render(&self, colour: bool) -> String {
+        let mut out = String::new();
+        for (title, lines) in &self.0 {
+            let _ = writeln!(out, "{title}");
+            for l in lines {
+                let (sign, code) = match l.mark {
+                    Mark::Good => ("✓", "32"),
+                    Mark::Fix => ("✗", "31"),
+                    Mark::Note => ("!", "33"),
+                };
+                let _ = match colour {
+                    true => writeln!(out, "  \x1b[{code}m{sign}\x1b[0m {}", l.text),
+                    false => writeln!(out, "  {sign} {}", l.text),
+                };
+            }
+            out.push('\n');
+        }
+        let _ = match self.to_fix() {
+            0 => writeln!(out, "Nothing to fix."),
+            1 => writeln!(out, "1 thing to fix."),
+            n => writeln!(out, "{n} things to fix."),
+        };
+        out
+    }
+}
+
+/// An agent program on `PATH` and whether it is signed in; `None`: not known.
+struct Found {
+    kind: &'static str,
+    signed_in: Option<bool>,
+}
+
+fn programs(needed: &[&str], missing: &[setup::Missing], agents: &[Found]) -> Vec<Line> {
+    let mut out: Vec<Line> = needed
+        .iter()
+        .map(|name| match missing.iter().find(|(p, _)| p == name) {
+            Some((_, line)) => fix(line.clone()),
+            None if *name == "gh" => good("gh, signed in"),
+            None => good(*name),
+        })
+        .collect();
+    if agents.is_empty() {
+        out.push(fix(format!(
+            "no agent program is installed: install one of {}",
+            crate::program::offered().join(", ")
+        )));
+    }
+    // One signed out is to fix only when no other one may do the work.
+    let usable = agents.iter().any(|a| a.signed_in != Some(false));
+    for a in agents {
+        let login = Program::of(a.kind).and_then(|p| p.sign_in.as_ref());
+        out.push(match a.signed_in {
+            Some(true) => good(format!("{}, signed in", a.kind)),
+            None => note(format!(
+                "{}: whether it is signed in is not checked",
+                a.kind
+            )),
+            Some(false) => {
+                let text = format!(
+                    "{} is not signed in: run `{}`",
+                    a.kind,
+                    login.map_or(a.kind, |s| s.login)
+                );
+                if usable { note(text) } else { fix(text) }
+            }
+        });
+    }
+    out
+}
+
+/// What the hub's address gave.
+#[derive(Debug, PartialEq)]
+enum Hub {
+    /// It answers to this token; with its state's lines.
+    Up,
+    /// Nothing answers there.
+    Down,
+    /// Something answers, and not to this token.
+    Other,
+}
+
+/// What a check learned of the fleet on this machine.
+struct Fleet {
+    url: String,
+    hub: Hub,
+    /// The hub's database is in this data dir: the hub ran on this machine.
+    hub_is_ours: bool,
+    /// The command that starts an installed service of each.
+    hub_service: Option<String>,
+    host_service: Option<String>,
+    host: String,
+    /// How long ago this machine's host reported; `None`: never.
+    reported: Option<chrono::Duration>,
+    /// The repositories of this machine's fleet.toml, with their checkout.
+    repos: Vec<(String, PathBuf)>,
+    /// The ones the host says it serves.
+    served: Vec<String>,
+    coordinator: Option<String>,
+    findings: Vec<doctor::Finding>,
+}
+
+fn fleet(f: &Fleet) -> Vec<Line> {
+    let mut out = Vec::new();
+    let url = &f.url;
+    out.push(match (&f.hub, &f.hub_service) {
+        (Hub::Up, _) => good(format!("the hub answers at {url}")),
+        (Hub::Other, _) => fix(format!(
+            "something else answers at {url}, not to this instance's token: stop it, or start the \
+             hub on another port with `agent-fleet hub --listen 127.0.0.1:<port>`"
+        )),
+        (Hub::Down, Some(start)) => fix(format!(
+            "the hub is installed as a service and does not answer at {url}: run `{start}`"
+        )),
+        (Hub::Down, None) if !f.hub_is_ours && !local(url) => fix(format!(
+            "the hub at {url} does not answer: it runs on another machine, start it there or \
+             open the way to it"
+        )),
+        (Hub::Down, None) => fix(format!(
+            "no hub answers at {url}: run `agent-fleet hub` in a pane that stays"
+        )),
+    });
+    let up = f.hub == Hub::Up;
+    let host = &f.host;
+    let recent = f
+        .reported
+        .is_some_and(|ago| ago < crate::state::HOST_DOWN_AFTER);
+    let run_host = match &f.host_service {
+        Some(start) => format!("run `{start}`"),
+        None => "run `agent-fleet host` in a pane that stays".into(),
+    };
+    out.push(match (up, f.reported) {
+        (false, _) => note("the host: not known while the hub does not answer"),
+        (true, Some(_)) if recent => good(format!("this machine's host ({host}) reports")),
+        (true, Some(ago)) => fix(format!(
+            "this machine's host ({host}) has not reported for {} min: {run_host}",
+            ago.num_minutes()
+        )),
+        (true, None) => fix(format!("this machine ({host}) has no host: {run_host}")),
+    });
+    if f.repos.is_empty() {
+        out.push(fix(
+            "no repository is connected: run `agent-fleet repo add <owner/repo>` in its checkout",
+        ));
+    }
+    for (slug, dir) in &f.repos {
+        out.push(if !dir.is_dir() {
+            fix(format!(
+                "{slug}: its checkout {} is gone: run `agent-fleet repo add {slug} <checkout>`",
+                dir.display()
+            ))
+        } else if up && recent && !f.served.contains(slug) {
+            note(format!(
+                "{slug} is connected, and the host does not report it yet"
+            ))
+        } else {
+            good(format!("{slug} is connected ({})", dir.display()))
+        });
+    }
+    out.push(match (up, &f.coordinator) {
+        (false, _) => note("the coordinator: not known while the hub does not answer"),
+        (true, Some(id)) => good(format!("the coordinator is up ({id})")),
+        (true, None) => fix(
+            "no coordinator is up: run `agent-fleet coordinator claude --pane <a pane at a shell \
+             prompt>`",
+        ),
+    });
+    out
+}
+
+fn health(findings: &[doctor::Finding]) -> Vec<Line> {
+    if findings.is_empty() {
+        return vec![good("the health check finds nothing")];
+    }
+    let all = ui::doctor(findings);
+    // Its `== <group> (n)` titles say nothing here.
+    let mut lines = all.lines().filter(|l| !l.starts_with("=="));
+    let mut out: Vec<Line> = lines
+        .by_ref()
+        .take(FINDINGS_SHOWN)
+        .map(|l| note(l.trim()))
+        .collect();
+    out.push(note(match lines.count() {
+        0 => "`agent-fleet doctor` says more".into(),
+        n => format!("and {n} lines more: run `agent-fleet doctor`"),
+    }));
+    out
+}
+
+/// Whether `url` names this machine.
+fn local(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|h| {
+            let ip = h.trim_start_matches('[').trim_end_matches(']');
+            h == "localhost"
+                || ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|a| a.is_loopback())
+        })
+    })
+}
+
+/// Whether anything takes a connection at `url`: all that can be asked with no token.
+fn listens(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs = (host, port).to_socket_addrs().ok();
+    addrs
+        .into_iter()
+        .flatten()
+        .any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok())
+}
+
+fn signed_in(path: &std::ffi::OsStr, kind: &str) -> Option<bool> {
+    let program = Program::of(kind)?;
+    let ask = program.sign_in.as_ref()?;
+    let mut c = std::process::Command::new(setup::on(path, program.process)?);
+    c.args(ask.status).stdin(std::process::Stdio::null());
+    let out = kill::limited_sync(c, ASK_LIMIT).ok()?;
+    (ask.says)(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn service(role: &str, instance: &str) -> Option<String> {
+    // The guide's service files are the default instance's.
+    if instance != DEFAULT_INSTANCE {
+        return None;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    platform::service_files(&home, config, role)
+        .into_iter()
+        .find_map(|(file, start)| file.is_file().then_some(start))
+}
+
+fn settings(dir: &Path) -> Vec<Line> {
+    let gone: Vec<&str> = ["fleet.toml", "brief.md", "coordinator.md"]
+        .into_iter()
+        .filter(|f| !dir.join(f).is_file())
+        .collect();
+    if !gone.is_empty() {
+        return vec![fix(format!(
+            "no {} in {}: run `agent-fleet init`",
+            gone.join(", "),
+            dir.display()
+        ))];
+    }
+    let read = fleet_config::mux_kind(dir).and_then(|_| fleet_config::registered(dir).map(drop));
+    vec![match read {
+        Ok(()) => good(format!(
+            "fleet.toml, brief.md and coordinator.md in {}",
+            dir.display()
+        )),
+        Err(e) => fix(format!(
+            "{}/fleet.toml cannot be read: {e:#}",
+            dir.display()
+        )),
+    }]
+}
+
+async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
+    let client = ctx.client().ok();
+    let url = match &client {
+        Some(c) => c.hub_url().await.to_string(),
+        None => ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url()),
+    };
+    let mut state = None;
+    let hub = match client {
+        Some(c) => match c.state_within(ASK_LIMIT).await {
+            Ok(s) => {
+                state = Some(s);
+                Hub::Up
+            }
+            Err(e) => match e.downcast_ref::<reqwest::Error>() {
+                Some(e) if e.is_connect() || e.is_timeout() => Hub::Down,
+                _ => Hub::Other,
+            },
+        },
+        // No token here: this instance's hub never ran, so whatever listens is not it.
+        None if listens(&url) => Hub::Other,
+        None => Hub::Down,
+    };
+    let now = Utc::now();
+    let host = ctx.host_name();
+    let reported = state.as_ref().and_then(|s| s.hosts.get(&host));
+    Ok(Fleet {
+        url,
+        hub,
+        hub_is_ours: ctx.paths.hub_db().exists(),
+        hub_service: service("hub", &ctx.cli.instance),
+        host_service: service("host", &ctx.cli.instance),
+        reported: reported.map(|h| now - h.ts),
+        served: reported.map(|h| h.repos.clone()).unwrap_or_default(),
+        host,
+        repos: fleet_config::registered(dir)
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        coordinator: state
+            .as_ref()
+            .and_then(|s| s.coordinator().map(str::to_string)),
+        findings: state
+            .as_ref()
+            .map(|s| doctor::findings(s, now))
+            .unwrap_or_default(),
+    })
+}
+
+/// `setup --check`. Ends the process with 1 while something is to fix.
+pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
+    let dir = fleet_config::machine_dir(&ctx.cli.instance);
+    let dir =
+        dir.ok_or_else(|| anyhow::anyhow!("no user config dir; set AGENT_FLEET_CONFIG_DIR"))?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // A fleet.toml that cannot be read is said under Settings; the default one is looked for.
+    let mux = fleet_config::mux_kind(&dir).unwrap_or_default();
+    let agents: Vec<Found> = setup::kinds_on_path()
+        .into_iter()
+        .map(|kind| Found {
+            kind,
+            signed_in: signed_in(&path, kind),
+        })
+        .collect();
+    let looked = look_at_fleet(ctx, &dir).await?;
+    let mut report = Report(vec![
+        (
+            "Programs",
+            programs(
+                &setup::needed(Some(mux)),
+                &setup::missing(&path, Some(mux)),
+                &agents,
+            ),
+        ),
+        ("Settings", settings(&dir)),
+        ("Fleet", fleet(&looked)),
+    ]);
+    // A missing script is a fact and nothing to fix (#1902).
+    let mut scripts = Vec::new();
+    for (slug, co) in looked.repos.iter().filter(|(_, co)| co.is_dir()) {
+        let found = crate::repo_scripts::check_all(co, Some(&dir)).await;
+        let word = crate::repo_scripts::word(&found);
+        scripts.push(note(format!(
+            "{slug}: {word} (`agent-fleet repo check {slug}`)"
+        )));
+    }
+    if !scripts.is_empty() {
+        report.0.push(("Repositories", scripts));
+    }
+    if looked.hub == Hub::Up {
+        report.0.push(("Health", health(&looked.findings)));
+    }
+    print!("{}", report.render(std::io::stdout().is_terminal()));
+    if report.to_fix() > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(kind: &'static str, signed_in: Option<bool>) -> Found {
+        Found { kind, signed_in }
+    }
+
+    fn up() -> Fleet {
+        Fleet {
+            url: "http://127.0.0.1:7710".into(),
+            hub: Hub::Up,
+            hub_is_ours: true,
+            hub_service: None,
+            host_service: None,
+            host: "h".into(),
+            reported: Some(chrono::Duration::seconds(30)),
+            repos: vec![("o/r".into(), std::env::temp_dir())],
+            served: vec!["o/r".into()],
+            coordinator: Some("agent:h/s/coordinator".into()),
+            findings: Vec::new(),
+        }
+    }
+
+    fn marks(lines: &[Line]) -> Vec<Mark> {
+        lines.iter().map(|l| l.mark).collect()
+    }
+
+    #[test]
+    fn a_working_fleet_has_a_check_mark_on_every_line() {
+        assert_eq!(marks(&fleet(&up())), [Mark::Good; 4]);
+    }
+
+    #[test]
+    fn a_hub_that_is_down_leaves_the_rest_unknown_and_names_how_to_start_it() {
+        let lines = fleet(&Fleet {
+            hub: Hub::Down,
+            reported: None,
+            coordinator: None,
+            hub_service: Some("systemctl --user start agent-fleet-hub".into()),
+            ..up()
+        });
+        assert_eq!(
+            marks(&lines),
+            [Mark::Fix, Mark::Note, Mark::Good, Mark::Note]
+        );
+        assert!(lines[0].text.contains("systemctl --user start"));
+        let far = fleet(&Fleet {
+            url: "http://192.0.2.10:7710".into(),
+            hub: Hub::Down,
+            hub_is_ours: false,
+            ..up()
+        });
+        assert!(far[0].text.contains("another machine"), "{}", far[0].text);
+    }
+
+    #[test]
+    fn a_silent_host_and_no_coordinator_are_two_to_fix() {
+        let f = Fleet {
+            reported: Some(chrono::Duration::minutes(12)),
+            coordinator: None,
+            ..up()
+        };
+        let report = Report(vec![("Fleet", fleet(&f))]);
+        assert_eq!(report.to_fix(), 2);
+        let said = report.render(false);
+        assert!(said.contains("has not reported for 12 min"), "{said}");
+        assert!(said.ends_with("2 things to fix.\n"), "{said}");
+    }
+
+    #[test]
+    fn a_program_signed_out_is_to_fix_only_when_no_other_may_work() {
+        let needed = ["git", "gh"];
+        let alone = programs(&needed, &[], &[found("claude", Some(false))]);
+        assert_eq!(marks(&alone), [Mark::Good, Mark::Good, Mark::Fix]);
+        assert!(alone[2].text.contains("claude auth login"));
+        let two = [found("claude", Some(false)), found("codex", None)];
+        let other = programs(&needed, &[], &two);
+        assert_eq!(
+            marks(&other),
+            [Mark::Good, Mark::Good, Mark::Note, Mark::Note]
+        );
+        let none = programs(&needed, &[("gh", "gone".into())], &[]);
+        assert_eq!(marks(&none), [Mark::Good, Mark::Fix, Mark::Fix]);
+    }
+}

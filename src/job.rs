@@ -2,6 +2,7 @@
 //! writes its result there, and the host follows the directory, so a restarted host adopts a
 //! running gate instead of losing it.
 
+use crate::merge::GateStep;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -19,6 +20,8 @@ const KEPT: Duration = Duration::from_secs(24 * 3600);
 const SPEC: &str = "spec.json";
 const OWNER: &str = "owner.json";
 const RESULT: &str = "result.json";
+/// How far the gate got (`merge::GateStep`), for the host that follows it.
+const STEP: &str = "step.json";
 const LOG: &str = "log";
 
 /// What a job runs, written by the host before it starts it.
@@ -161,7 +164,7 @@ fn prune(data_dir: &Path) {
 
 fn tail(dir: &Path) -> String {
     let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
-    crate::spawn::tail(String::from_utf8_lossy(&log).trim())
+    crate::cmdline::tail(String::from_utf8_lossy(&log).trim())
 }
 
 /// Find the job of `spec`, or start it, and wait for its result: Err is the gate's own
@@ -171,6 +174,7 @@ pub(crate) async fn run(
     spec: &Spec,
     start: &(dyn Fn(&Path) -> Result<Child> + Sync),
     say: &(dyn Fn(String) + Sync),
+    on: &(dyn Fn(GateStep) + Sync),
     poll: Duration,
 ) -> Result<()> {
     prune(data_dir);
@@ -217,7 +221,11 @@ pub(crate) async fn run(
             Seen::Absent if exited => {
                 bail!("#{}: the merge gate did not start: {}", spec.pr, tail(&dir))
             }
-            Seen::Absent | Seen::Running => {}
+            Seen::Absent | Seen::Running => {
+                if let Some(step) = read::<GateStep>(&dir.join(STEP)) {
+                    on(step);
+                }
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
@@ -235,7 +243,7 @@ pub(crate) async fn can_survive() -> bool {
     static CAN: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     *CAN.get_or_init(|| async {
         // launchd stops the service's process group; a job has its own.
-        if cfg!(target_os = "macos") {
+        if !crate::platform::FACTS.service_stops_all {
             return true;
         }
         // Linux stops the service's whole cgroup, so the job needs a scope of its own.
@@ -266,8 +274,8 @@ pub(crate) fn start(dir: &Path, survives: bool) -> Result<Child> {
 fn start_with(lead: &[&str], dir: &Path, survives: bool) -> Result<Child> {
     // The file at this binary's path, a self-update's new one too. Not `/proc/<pid>/exe`: a
     // host makes itself undumpable, so no child of it may follow that link.
-    let exe = crate::update::this_exe().context("the agent-fleet binary")?;
-    let mut cmd = if survives && cfg!(target_os = "linux") {
+    let exe = crate::cmdline::this_exe().context("the agent-fleet binary")?;
+    let mut cmd = if survives && crate::platform::FACTS.service_stops_all {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "--quiet", "--collect", "--"]);
         c.arg(&exe);
@@ -293,7 +301,11 @@ pub(crate) async fn main(dir: &Path) -> Result<()> {
     let pid = std::process::id();
     let started = crate::scan::started_of(pid).context("this process's start time")?;
     write(&dir.join(OWNER), &Owner { pid, started })?;
-    let ran = crate::merge::gate_job(&spec).await;
+    // The file says the newest step; a note that cannot be written only leaves the host silent.
+    let ran = crate::merge::gate_job(&spec, &|step| {
+        let _ = write(&dir.join(STEP), &step);
+    })
+    .await;
     write(&dir.join(RESULT), &Done::of(ran))
 }
 
@@ -335,7 +347,29 @@ mod tests {
         request: &str,
         start: &(dyn Fn(&Path) -> Result<Child> + Sync),
     ) -> Result<()> {
-        run(data, &spec(request), start, &|_| {}, POLL).await
+        run(data, &spec(request), start, &|_| {}, &|_| {}, POLL).await
+    }
+
+    /// What the job's process notes reaches the host that follows it (#1607).
+    #[tokio::test]
+    async fn the_step_a_job_notes_is_told_to_its_follower() {
+        let data = tempfile::tempdir().unwrap();
+        let owner = serde_json::json!({ "pid": std::process::id(),
+            "started": crate::scan::started_of(std::process::id()).unwrap() });
+        let start = |d: &Path| {
+            std::fs::write(d.join(OWNER), owner.to_string()).unwrap();
+            sh(
+                d,
+                r#"echo '{"waits":{"kind":"gate","pr":6}}' > "$0/step.json"; sleep 1; echo '{}' > "$0/result.json""#,
+            )
+        };
+        let told = std::sync::Mutex::new(Vec::new());
+        let on = |step| told.lock().unwrap().push(step);
+        run(data.path(), &spec("req"), &start, &|_| {}, &on, POLL)
+            .await
+            .unwrap();
+        let wait = crate::event::MergeWait::Gate { pr: 6 };
+        assert_eq!(told.lock().unwrap().first(), Some(&GateStep::Waits(wait)));
     }
 
     #[tokio::test]
@@ -427,7 +461,7 @@ mod tests {
             }
             let spec: Spec = read(&data.join(SPEC)).unwrap();
             let start = |d: &Path| start_with(&[JOB, "--exact"], d, false);
-            let ran = run(&data, &spec, &start, &|_| {}, POLL).await;
+            let ran = run(&data, &spec, &start, &|_| {}, &|_| {}, POLL).await;
             println!("JOB {:?}", ran.map_err(|e| format!("{e:#}")));
             return;
         }

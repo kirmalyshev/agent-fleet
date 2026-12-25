@@ -15,15 +15,17 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::agent_id::agent_place;
+use crate::brief::render;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
+use crate::fleet_config::{FleetConfig, load_in};
 use crate::host::Host;
-use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
-pub(crate) use crate::state::{MADE, borrowed, made, made_parts, pr_of, sha_of, task_of};
-use crate::state::{State, TRUST_REF};
+use crate::state::name_problem;
+use crate::state::{
+    MADE, State, TRUST_REF, find_spawn, made, made_parts, pr_of, sha_of, task_of, task_project,
+};
 
 pub(crate) mod release;
 
-pub(crate) use crate::state::RECORDED_RETIRE_RULE;
 /// When the PR lifecycle recorded a review by `agent`, if it has. `Reviewed` exists only once
 /// that reviewer's spawn result landed, so a post still pending on that proof never answers this.
 /// The recording is durable evidence: a newer READY, a terminal merge or a reopen does not erase it.
@@ -701,12 +703,16 @@ fn relieve(
     (kind, quota): (&str, &str),
     (worker_host, repo, pinned): (&str, &str, bool),
 ) -> Result<Placement, String> {
+    let cannot = crate::spawn::no_start(s, &place.host);
     let over = crate::spawn::host_pressure(cfg, s, &place.host);
-    if !place.fresh || over.is_empty() {
+    if !place.fresh || (over.is_empty() && cannot.is_none()) {
         return Ok(place);
     }
     // A pin is strict, as in `choose_host`: overload refuses, never reroutes.
     if pinned {
+        if let Some(why) = &cannot {
+            return Err(why.clone());
+        }
         return Err(format!(
             "host {} (the review profile's pin) is over its spawn limits: {}",
             place.host,
@@ -732,7 +738,8 @@ fn relieve(
         )
     });
     for h in others {
-        if crate::spawn::host_pressure(cfg, s, h).is_empty()
+        if crate::spawn::no_start(s, h).is_none()
+            && crate::spawn::host_pressure(cfg, s, h).is_empty()
             && crate::spawn::quota_gate(cfg, s, h, quota, now).is_none()
             && !untrusted(s, kind, h, repo)
         {
@@ -741,6 +748,11 @@ fn relieve(
                 fresh: true,
             });
         }
+    }
+    if let Some(why) = cannot {
+        return Err(format!(
+            "{why} No other host that connects {repo} can take the review."
+        ));
     }
     Err(format!(
         "host {} is over its spawn limits ({}) and no other host that connects {repo} is under them",
@@ -751,7 +763,7 @@ fn relieve(
 
 /// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
 pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
-    kind == "claude"
+    crate::program::start::claude_setup(kind)
         && s.hosts
             .get(host)
             .and_then(|x| x.claude_untrusted.as_ref())
@@ -849,7 +861,8 @@ fn pick(
         }
         let on = prof.host.as_deref().unwrap_or(&w.host);
         if let Some(reason) =
-            crate::spawn::quota_gate(cfg, s, on, &crate::spawn::quota_kind(prof), now)
+            crate::spawn::quota_gate(cfg, s, on, &crate::fleet_config::quota_kind(prof), now)
+                .or_else(|| s.profile_held(on, rv, now))
         {
             skipped.push(format!("{rv} skipped: {reason} on {on}"));
             keys.push(format!("{rv} {WAITS}"));
@@ -1042,7 +1055,7 @@ fn want(
         }
         sk
     })?;
-    let quota = crate::spawn::quota_kind(&repo.cfg.profiles[rv]);
+    let quota = crate::fleet_config::quota_kind(&repo.cfg.profiles[rv]);
     let pinned = prof.host.is_some();
     let place = relieve(
         s,
@@ -1475,7 +1488,7 @@ pub async fn serve(
     warned: &mut HashSet<String>,
     open_checks: &mut Checks,
 ) {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     serve_with(host, state, warned, open_checks, (&gh, Utc::now())).await;
 }
 
@@ -1636,7 +1649,7 @@ async fn serve_with(
         {
             continue;
         }
-        crate::spawn::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
+        crate::handoff::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let (agent, lead, why) = (
@@ -1756,6 +1769,30 @@ async fn serve_with(
 
 #[cfg(test)]
 mod tests {
+    /// #1644: a reviewer is not placed where no agent can start.
+    #[test]
+    fn a_review_is_not_placed_where_no_agent_can_start() {
+        let c = FleetConfig::parse(
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nprefix = \"p-\"\n[[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let mut s = State::default();
+        let h: crate::state::Host = serde_json::from_value(serde_json::json!({
+            "agents": 0, "disk_free": 1, "disk_total": 0, "ts": Utc::now(),
+            "mux_down": "no agent can start here: x.",
+        }))
+        .unwrap();
+        s.hosts.insert("h".into(), h);
+        let place = Placement {
+            host: "h".into(),
+            fresh: true,
+        };
+        let e = relieve(&s, &c, place, ("claude", "claude"), ("h", "o/r", false))
+            .err()
+            .unwrap();
+        assert!(e.starts_with("host h: no agent can start here: x."), "{e}");
+    }
+
     #[test]
     fn placement_compares_slugs_case_insensitively() {
         let mut s = State::default();
@@ -3932,7 +3969,7 @@ mod tests {
         let mut by = |kind, id: &str, mut req: SpawnRequested, name: &str| {
             req.agent = format!("agent:h/s/{name}");
             apply(&mut s, kind, id, Known::SpawnRequested(Box::new(req)));
-            made(crate::spawn::find_spawn(&s, &format!("agent:h/s/{name}")).unwrap())
+            made(crate::state::find_spawn(&s, &format!("agent:h/s/{name}")).unwrap())
         };
         assert!(
             by(ActorKind::Host, "host:h", w.request.clone(), "a"),

@@ -11,14 +11,23 @@ use std::sync::Arc;
 use chrono::{DateTime, Datelike, Duration, Utc};
 use serde_json::json;
 
+use crate::agent_id::agent_prefix;
 use crate::event::*;
-use crate::host::{Host, herdr_call};
-use crate::spawn::{
-    Profile, agent_prefix, hand_off, host_handoff_request, load_in, quota_kind, reached_working,
-    replacement_open, task_id,
+use crate::fleet_config::quota_kind;
+use crate::fleet_config::{Profile, load_in};
+use crate::handoff::{hand_off, host_handoff_request};
+use crate::host::Host;
+use crate::hub::{FNV_START, fnv1a};
+use crate::mux::herdr_call;
+use crate::program::Program;
+use crate::program::account::floors;
+use crate::program::screen::{
+    Lines, SWITCH_PICKER_CAUSE, Screen, blocking_screen, chrome_lines, dialog_open, limit_reset,
+    queued_text, reset_at, retry_in, screen_reader,
 };
+use crate::spawn::{reached_working, replacement_open};
 use crate::state::{Agent, Quota, Spawn, State};
-pub(crate) use crate::state::{QUOTA_WAIT, RL_DEFAULT, limited, recorded_reset, retry_in};
+pub(crate) use crate::state::{QUOTA_WAIT, limited, recorded_reset};
 
 /// A stuck agent's cause: `detail` as the screen showed it, `until` when it lifts.
 pub struct Cause {
@@ -50,11 +59,11 @@ fn spent_reset(
         .filter(|w| w.used_pct >= 100.0)
         .filter_map(|w| w.resets_at)
         .filter(|r| *r > now);
-    if program == Some("agy") {
+    if let Some(floors) = program.and_then(floors) {
         return q
             .windows
             .iter()
-            .filter(|w| matches!(w.name.as_str(), "gemini 5h" | "gemini week"))
+            .filter(|w| floors.windows.iter().any(|f| f.window == w.name))
             .filter(|w| w.used_pct >= 100.0)
             .filter_map(|w| w.resets_at)
             .filter(|r| *r > now)
@@ -76,247 +85,6 @@ fn last_n(s: &str, n: usize) -> String {
         .join(" | ")
 }
 
-/// The message waiting in a Devin input box, read off the screen: the box is the
-/// rule-bounded block directly above the model footer (`… Context: …`), the message the
-/// lines from `❭` on. `None` when no box can be located; `Some("")` for an empty box.
-pub fn queued_text(screen: &str) -> Option<String> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let hold = ["Guide Devin while it works", "Ask Devin to build features"];
-    let f = lines
-        .iter()
-        .rposition(|l| l.contains("Context: ") && !l.starts_with(char::is_whitespace))?;
-    if f == 0 || !rule(lines[f - 1]) {
-        return None;
-    }
-    let t = (0..f - 1).rev().find(|&i| rule(lines[i]))?;
-    let body = &lines[t + 1..f - 1];
-    let s = body.iter().position(|l| l.trim_start().starts_with('❭'))?;
-    let first = body[s]
-        .trim_start()
-        .trim_start_matches('❭')
-        .trim()
-        .to_string();
-    if first.starts_with("Press Enter to send queued") {
-        // A busy turn holds its queued messages above the box as `○ ` lines; exactly one
-        // is the text, several are ambiguous and are not re-sent.
-        let mut ring = Vec::new();
-        for l in lines[..t].iter().rev() {
-            if let Some(m) = l.trim_start().strip_prefix("○ ") {
-                ring.push(m.trim().to_string());
-            } else if !l.trim().is_empty() {
-                break;
-            }
-        }
-        return if ring.len() == 1 {
-            Some(ring.swap_remove(0))
-        } else {
-            Some(String::new())
-        };
-    }
-    if !hold.iter().any(|h| first.starts_with(h)) {
-        let mut parts = vec![first];
-        for l in &body[s + 1..] {
-            let l = l.trim();
-            if !l.is_empty() {
-                parts.push(l.to_string());
-            }
-        }
-        return Some(parts.join(" "));
-    }
-    Some(String::new())
-}
-
-/// The program's own alert icons — `✱`/`▲`/`✗`/`✓`, or `[i]`/`[!]`/`[X]`/`[~]` on a
-/// legacy terminal. A notice opens with one of them and then its title.
-const ALERT_ICONS: [&str; 10] = ["[i]", "[!]", "[x]", "[~]", "✱", "▲", "✗", "✓", "⚠", "ℹ"];
-
-/// `line` opens with an alert icon.
-fn alert_icon(line: &str) -> bool {
-    let t = line.trim_start();
-    ALERT_ICONS
-        .iter()
-        .any(|i| t.get(..i.len()).is_some_and(|h| h.eq_ignore_ascii_case(i)))
-}
-
-/// The text past a leading alert icon — `▲ Quota exhausted` yields `Quota exhausted`;
-/// a line with no icon is itself, trimmed.
-fn notice_text(line: &str) -> &str {
-    let t = line.trim_start();
-    for icon in ALERT_ICONS {
-        if t.get(..icon.len())
-            .is_some_and(|h| h.eq_ignore_ascii_case(icon))
-        {
-            return t[icon.len()..].trim_start_matches('\u{fe0f}').trim_start();
-        }
-    }
-    t
-}
-
-/// Which lines of `screen` are the program's own UI, by position — not by first
-/// character. From the input box's top rule down (the box, the `Context:` footer, the
-/// status lines under it) everything is the program's. Above it, a `⏺`/`●`/`•`/`⎿`/`│`/
-/// `└`/`○`/`❯`/`❭`/`›`/`>` line opens an assistant or tool block that runs to the next
-/// blank line or the box; every line inside it is the agent's prose or its tool's
-/// output — a hard-wrapped line resumes at column 0 — and so is every indented line
-/// (a reply paragraph, printed file contents). The exception is a line opening with an
-/// alert icon: the program's notice keeps its shape wherever it sits.
-pub(crate) fn chrome_lines(program: Option<&str>, screen: &str) -> Vec<bool> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let prompt = |l: &str| {
-        let l = l.trim_start();
-        l.starts_with('❭') || l.starts_with('❯') || l.starts_with('›')
-    };
-    // the input box: the last rule directly above a ❭/❯/› prompt line; with its top
-    // scrolled off, the last rule at all still fences the footers below it
-    let top = lines
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|&(i, l)| rule(l) && lines.get(i + 1).is_some_and(|l| prompt(l)))
-        .map(|(i, _)| i)
-        .or_else(|| lines.iter().rposition(|l| rule(l)));
-    let mut out = vec![true; lines.len()];
-    let mut block = false;
-    for (i, l) in lines.iter().enumerate() {
-        if top.is_some_and(|b| i >= b) {
-            break;
-        }
-        let t = l.trim_start();
-        if t.is_empty() {
-            block = false;
-            continue;
-        }
-        if t.starts_with(['⏺', '●', '•', '⎿', '│', '└', '○', '❯', '❭', '›', '>'])
-        {
-            block = true;
-            out[i] = false;
-        } else if program.is_none_or(|p| p == "devin") && alert_icon(t) {
-            // a notice keeps its shape even inside a block
-        } else if block || l.starts_with(char::is_whitespace) {
-            out[i] = false;
-        }
-    }
-    out
-}
-
-/// Devin's footer `Context: N / M tokens (P%)`: the percent inside the parens.
-fn devin_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let rest = &low[low.find("context:")?..];
-    let t = rest.find("tokens")?;
-    if !rest[..t].contains('/') {
-        return None;
-    }
-    let p = rest[t..].find('(')? + t + 1;
-    rest[p..].split('%').next()?.trim().parse().ok()
-}
-
-/// Claude's `Context left until auto-compact: P%`.
-fn claude_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let rest = low.split("context left until auto-compact:").nth(1)?;
-    let rest = rest.trim_start();
-    let digits: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    rest[digits.len()..]
-        .trim_start()
-        .starts_with('%')
-        .then(|| digits.parse().ok())?
-}
-
-/// Codex's `P% context left` — a count DOWN, so small means full.
-fn codex_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let (before, _) = low.split_once("% context left")?;
-    let digits: Vec<char> = before
-        .trim_end()
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.into_iter().rev().collect::<String>().parse().ok()
-}
-
-/// The line's context fullness, in the program's own anchored shape only: Devin's
-/// `Context: N / M tokens (P%)` is full at ≥90%, Claude's `Context left until
-/// auto-compact: P%` and Codex's `P% context left` at ≤10%.
-fn context_full(program: Option<&str>, line: &str) -> bool {
-    let devin = devin_context_pct(line).is_some_and(|p| p >= 90.0);
-    let claude = claude_context_pct(line).is_some_and(|p| p <= 10.0);
-    let codex = codex_context_pct(line).is_some_and(|p| p <= 10.0);
-    match program {
-        Some("devin") => devin,
-        Some("claude") => claude,
-        Some("codex") => codex,
-        _ => devin || claude || codex,
-    }
-}
-
-/// The line is the program's own rate-limit line; `Some(wait)` is the parsed retry
-/// window. Devin's notices are Alert titles — a title leads its line, so a reply that
-/// mentions one mid-sentence is not a notice.
-fn rate_limit_on_screen(program: Option<&str>, line: &str) -> Option<Duration> {
-    let wait = retry_in(line);
-    if program == Some("devin") {
-        let t = notice_text(line).to_lowercase();
-        return (t.starts_with("rate limit") || t.starts_with("retry after") || wait.is_some())
-            .then(|| wait.unwrap_or(RL_DEFAULT));
-    }
-    let low = line.to_lowercase();
-    (low.contains("rate limit") || low.contains("retry after") || wait.is_some())
-        .then(|| wait.unwrap_or(RL_DEFAULT))
-}
-
-/// The line is the program's own out-of-quota banner. For Devin — the one program
-/// whose replies render as bare indented prose — the pattern is an Alert title and
-/// leads its line past the icon.
-fn quota_on_screen(program: Option<&str>, line: &str) -> bool {
-    let low = line.to_lowercase();
-    let title = notice_text(line).to_lowercase();
-    let devin = ["quota exhausted", "usage limit", "usage paused"]
-        .iter()
-        .any(|p| title.starts_with(p));
-    let other = low.contains("usage limit") || low.contains("limit reached");
-    match program {
-        Some("devin") => devin,
-        Some("codex") => low.contains("usage limit"),
-        Some(_) => other,
-        None => devin || low.contains("quota exhausted") || other,
-    }
-}
-
-/// The line is the program's own error banner — for Devin an Alert title leading the
-/// line; its replies can quote one mid-sentence.
-fn error_on_screen(program: Option<&str>, line: &str) -> bool {
-    let low = line.to_lowercase();
-    let generic = low.contains("something went wrong")
-        || low.contains("send a message to continue")
-        || low.contains("api error");
-    let devin = [
-        "something went wrong",
-        "send a message to continue",
-        "api error",
-        "an internal error",
-        "an unexpected error",
-        "connection error",
-        "response truncated",
-    ]
-    .iter()
-    .any(|p| notice_text(line).to_lowercase().starts_with(p));
-    match program {
-        Some("devin") => devin,
-        Some(_) => generic,
-        None => devin || generic,
-    }
-}
-
 /// ONE cause for a stopped agent, read off `screen_tail` — only the program's own UI
 /// lines carry a signal: everything inside an assistant or tool block, a reply
 /// paragraph or a printed file is the agent's prose and never does. `None` means the
@@ -331,6 +99,7 @@ pub fn stuck_cause(
 ) -> Option<Cause> {
     let lines: Vec<&str> = screen_tail.lines().collect();
     let chrome = chrome_lines(program, screen_tail);
+    let says = Lines::of(program);
     let ui = |i: usize| chrome.get(i).copied().unwrap_or(false);
     let t6 = lines.len().saturating_sub(6);
     let t14 = lines.len().saturating_sub(14);
@@ -352,7 +121,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find_map(|(i, l)| ui(i).then(|| rate_limit_on_screen(program, l)).flatten());
+        .find_map(|(i, l)| ui(i).then(|| (says.rate_limit)(l)).flatten());
     if let Some(wait) = rl {
         return Some(Cause {
             kind: StuckCause::RateLimit,
@@ -366,7 +135,7 @@ pub fn stuck_cause(
         .iter()
         .enumerate()
         .skip(t14)
-        .any(|(i, l)| ui(i) && quota_on_screen(program, l))
+        .any(|(i, l)| ui(i) && (says.out_of_quota)(l))
     {
         let until = spent_reset(program, quota, now);
         return Some(Cause {
@@ -380,7 +149,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find(|(i, l)| ui(*i) && context_full(program, l))
+        .find(|(i, l)| ui(*i) && (says.context_full)(l))
         .map(|(_, l)| *l)
     {
         return Some(Cause {
@@ -394,7 +163,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find(|(i, l)| ui(*i) && error_on_screen(program, l))
+        .find(|(i, l)| ui(*i) && (says.error)(l))
         .map(|(_, l)| *l)
     {
         return Some(Cause {
@@ -503,194 +272,63 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
     }
 }
 
-/// What a Devin screen says about the program, when herdr's own status cannot be trusted:
-/// after a rate-limit notice herdr may keep a Devin pane `working` (or call it `done`) while
-/// it sits at its input box. `Blocked` with the reset is the rate-limit notice as the last
-/// thing above an idle box, until the reset; past the reset, or an empty box with no spinner,
-/// is `Idle`; a spinner or the busy box is `Working`. `None`: no box found, or text typed in it.
-/// The third field says the reset is a clock time off the screen, not a countdown from `now`.
-pub(crate) fn devin_screen(
-    screen: &str,
-    now: DateTime<Utc>,
-) -> Option<(AgentState, Option<DateTime<Utc>>, bool)> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let top = (0..lines.len().saturating_sub(1))
-        .rev()
-        .find(|&i| rule(lines[i]) && lines[i + 1].trim_start().starts_with('❭'))?;
-    let input = lines[top + 1].trim_start().trim_start_matches('❭').trim();
-    let spinner = lines[top.saturating_sub(4)..]
-        .iter()
-        .any(|l| l.contains("(esc"));
-    if spinner || input.starts_with("Guide Devin while it works") {
-        return Some((AgentState::Working, None, false));
+/// What a limit notice on a screen says beside the limit already recorded for its agent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Limit {
+    /// Not recorded yet.
+    New,
+    /// The recorded one, before its reset.
+    Stands,
+    /// The recorded one, past its reset: the notice is only left on the screen.
+    Over,
+}
+
+impl Screen {
+    /// The limit this screen of `agent` shows; `None` when it shows none.
+    pub(crate) fn limit(&self, s: &State, agent: &str, now: DateTime<Utc>) -> Option<Limit> {
+        if self.state != AgentState::Blocked {
+            return None;
+        }
+        let Some(recorded) = recorded_limit(s, agent, self.signal) else {
+            return Some(Limit::New);
+        };
+        // The same limit as recorded keeps the recorded reset; only a clock time past it, and
+        // not that reset again a day on, proves a new one.
+        let later = |u| u > recorded + chrono::Duration::minutes(1) && !same_reset(u, recorded);
+        Some(if self.fixed && self.until.is_some_and(later) {
+            Limit::New
+        } else if now >= recorded {
+            Limit::Over
+        } else {
+            Limit::Stands
+        })
     }
-    if !(input.is_empty() || input.starts_with("Ask Devin to build features")) {
-        return None;
-    }
-    // The last block above the box: the program's notice opens it with an alert icon. Newer
-    // Devins draw the working directory (`● ~/…`) between it and the box.
-    let cwd = |l: &str| {
-        l.trim_start()
-            .strip_prefix('●')
-            .is_some_and(|p| p.trim_start().starts_with(['~', '/']))
+}
+
+/// The reset of the `signal` stop `agent`'s current episode recorded, fixed when first seen: a
+/// countdown re-read each pass would move with the clock and never lift.
+pub(crate) fn recorded_limit(s: &State, agent: &str, signal: &str) -> Option<DateTime<Utc>> {
+    let kind = match signal {
+        "rate_limit" => StuckCause::RateLimit,
+        _ => StuckCause::Quota,
     };
-    let block: Vec<&str> = lines[..top]
-        .iter()
-        .rev()
-        .skip_while(|l| l.trim().is_empty())
-        .skip_while(|l| cwd(l))
-        .skip_while(|l| l.trim().is_empty())
-        .take_while(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-    // A warning icon: `✓`/`ℹ` open every tool line and info, and a command may name the phrase.
-    let limited = block.last().is_some_and(|l| {
-        alert_icon(l)
-            && !["✓", "ℹ", "[i]"]
-                .iter()
-                .any(|i| l.trim_start().starts_with(i))
-    }) && block
-        .iter()
-        .any(|l| l.to_lowercase().contains("rate limit"));
-    if !limited {
-        return Some((AgentState::Idle, None, false));
-    }
-    let fixed = block.iter().find_map(|l| reset_at(l, now));
-    let until = fixed
-        .or_else(|| block.iter().find_map(|l| retry_in(l)).map(|w| now + w))
-        .unwrap_or(now + RL_DEFAULT);
-    let state = if now < until {
-        AgentState::Blocked
-    } else {
-        AgentState::Idle
-    };
-    Some((state, Some(until), fixed.is_some()))
+    let worked = s.agents.get(agent).and_then(|a| a.worked);
+    s.episodes
+        .get(agent)
+        .and_then(|e| e.program.as_ref())
+        .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
+        .map(recorded_reset)
 }
 
-/// What an agy screen says: its input box (`>` between two rules) with `esc to cancel` in the
-/// footer under it is `Working`; an empty box is `Idle`. `None`: no box, or text typed in it.
-/// agy's blocked screens are not read (none observed).
-pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let top = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
-        lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
-    })?;
-    if lines[top + 2..].iter().any(|l| l.contains("esc to cancel")) {
-        Some(AgentState::Working)
-    } else if lines[top].trim() == ">" {
-        Some(AgentState::Idle)
-    } else {
-        None
-    }
-}
-
-/// Devin's `(at 15:01 UTC)`: the reset as a clock time, from 20 h before `now` to 4 h after.
-fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let rest = &line[line.find("(at ")? + 4..];
-    let (hm, tail) = rest.split_once(' ')?;
-    if !tail.starts_with("UTC") {
-        return None;
-    }
-    let (h, m) = hm.split_once(':')?;
-    let t = chrono::NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)?;
-    let at = now.date_naive().and_time(t).and_utc();
-    // A reset is minutes to hours ahead; one far behind is an old notice still on screen.
-    Some(if at < now - Duration::hours(20) {
-        at + Duration::days(1)
-    } else if at > now + Duration::hours(4) {
-        at - Duration::days(1)
-    } else {
-        at
-    })
-}
-
-/// What a program's screen says when herdr's status does not follow its notices: the state,
-/// the reset, whether that reset is a clock time off the screen, and the `agent.signal` its
-/// notice stands for (#310, #335).
-#[derive(Debug, PartialEq)]
-pub(crate) struct Screen {
-    pub state: AgentState,
-    pub until: Option<DateTime<Utc>>,
-    pub fixed: bool,
-    pub signal: &'static str,
-}
-
-/// A program's screen classifier, for the programs herdr calls `done`/`working` while their own
-/// notice holds them: Devin at a rate limit, Codex at its usage limit. `tz` is the host's
-/// local offset, the zone a screen's wall-clock times are in.
-pub(crate) type ScreenReader = fn(&str, DateTime<Utc>, chrono::FixedOffset) -> Option<Screen>;
-
-/// The classifier for `kind`, if it has one.
-pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
-    match kind {
-        "devin" => Some(|t, now, _| {
-            devin_screen(t, now).map(|(state, until, fixed)| Screen {
-                state,
-                until,
-                fixed,
-                signal: "rate_limit",
-            })
-        }),
-        "codex" => Some(codex_screen),
-        _ => None,
-    }
-}
-
-/// A Codex screen: its usage-limit notice (`■ You've hit your usage limit. … try again at
-/// 9:26 PM.`) as the last block above an empty input box is `Blocked` on quota until the
-/// local clock time it names; past it, or with anything else above the box, `Idle`; the
-/// working line (`esc to interrupt`) is `Working`. `None`: no box found, or text typed in it.
-pub(crate) fn codex_screen(
-    screen: &str,
-    now: DateTime<Utc>,
-    tz: chrono::FixedOffset,
-) -> Option<Screen> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let boxed = |l: &str| l.starts_with("› ") || l == "›";
-    let top = (0..lines.len()).rev().find(|&i| boxed(lines[i]))?;
-    // Only the footer may follow the box: a prompt line further up is the transcript.
-    if lines[top + 1..]
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .count()
-        > 3
-    {
-        return None;
-    }
-    let input = lines[top].trim_start_matches('›').trim();
-    let screen = |state, until, fixed| Screen {
-        state,
-        until,
-        fixed,
-        signal: "quota",
-    };
-    let above: Vec<&str> = lines[..top]
-        .iter()
-        .rev()
-        .skip_while(|l| l.trim().is_empty())
-        .take_while(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-    if above.iter().any(|l| l.contains("esc to interrupt")) {
-        return Some(screen(AgentState::Working, None, false));
-    }
-    if !(input.is_empty() || input.starts_with("Ask Codex to do anything")) {
-        return None;
-    }
-    // The notice is one wrapped paragraph opened by the program's `■`.
-    let notice = above.iter().rev().copied().collect::<Vec<_>>().join(" ");
-    if !(notice.starts_with('■') && notice.to_lowercase().contains("usage limit")) {
-        return Some(screen(AgentState::Idle, None, false));
-    }
-    let until = try_again_at(&notice, now, tz);
-    let state = if until.is_none_or(|u| now < u) {
-        AgentState::Blocked
-    } else {
-        AgentState::Idle
-    };
-    Some(screen(state, until, until.is_some()))
+/// Whether `screen` shows `agent` at a usage or rate limit that still stands: nothing typed
+/// there is answered.
+pub(crate) fn at_limit(s: &State, agent: &str, screen: &str, now: DateTime<Utc>) -> bool {
+    s.agents
+        .get(agent)
+        .and_then(|a| screen_reader(a.kind.as_deref()?))
+        .and_then(|read| read(screen, now, *chrono::Local::now().offset()))
+        .and_then(|screen| screen.limit(s, agent, now))
+        .is_some_and(|l| l != Limit::Over)
 }
 
 /// `until` re-read off a screen names the recorded reset `r` again: the same minute, or that
@@ -699,67 +337,6 @@ pub(crate) fn codex_screen(
 pub(crate) fn same_reset(until: DateTime<Utc>, r: DateTime<Utc>) -> bool {
     let off = (until - r).num_minutes().rem_euclid(24 * 60);
     off <= 1 || off >= 24 * 60 - 1
-}
-
-/// Codex's `try again at 9:26 PM` (a reset today) or `try again at Dec 4th, 2026 1:15 AM` (on
-/// another day), in local wall-clock time. A bare time is the next one within 6 h before `now`
-/// to 18 h after (a 5 h window resets hours ahead; an older one is a stale notice).
-fn try_again_at(
-    notice: &str,
-    now: DateTime<Utc>,
-    tz: chrono::FixedOffset,
-) -> Option<DateTime<Utc>> {
-    let low = notice.to_lowercase();
-    let rest = &low[low.find("try again at ")? + 13..];
-    let words: Vec<&str> = rest
-        .split_whitespace()
-        .map(|w| w.trim_end_matches(['.', ',']))
-        .collect();
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ];
-    let first = *words.first()?;
-    let month = MONTHS.iter().position(|m| first.starts_with(m));
-    let (date, clock) = match month {
-        Some(m) => {
-            let day: u32 = words
-                .get(1)?
-                .trim_end_matches(char::is_alphabetic)
-                .parse()
-                .ok()?;
-            let year: i32 = words.get(2)?.parse().ok()?;
-            (
-                Some(chrono::NaiveDate::from_ymd_opt(year, m as u32 + 1, day)?),
-                words.get(3..5)?,
-            )
-        }
-        None => (None, words.get(0..2)?),
-    };
-    let (h, m) = clock[0].split_once(':')?;
-    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
-    let h = match (clock[1], h) {
-        ("am", 12) => 0,
-        ("am", h) if h < 12 => h,
-        ("pm", 12) => 12,
-        ("pm", h) if h < 12 => h + 12,
-        _ => return None,
-    };
-    let day = date.unwrap_or_else(|| now.with_timezone(&tz).date_naive());
-    let at = day
-        .and_time(chrono::NaiveTime::from_hms_opt(h, m, 0)?)
-        .and_local_timezone(tz)
-        .single()?
-        .with_timezone(&Utc);
-    if date.is_some() {
-        return Some(at);
-    }
-    Some(if at < now - Duration::hours(6) {
-        at + Duration::days(1)
-    } else if at > now + Duration::hours(18) {
-        at - Duration::days(1)
-    } else {
-        at
-    })
 }
 
 /// The cause for a stopped agent: an intentional hold first, then herdr's `blocked` (a
@@ -1075,7 +652,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 cause.kind,
                 format!(
                     "{}: the {} act failed twice",
-                    crate::host::short(id),
+                    crate::agent_id::short(id),
                     cause.kind.name()
                 ),
             );
@@ -1105,8 +682,9 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             } else {
                 // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved. codex's
                 // model-switch picker (#385) holds the agent until someone answers it: handed off too.
-                let picker = cause.detail == crate::spawn::SWITCH_PICKER_CAUSE;
-                let far = picker || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
+                let picker = cause.detail == SWITCH_PICKER_CAUSE;
+                let broke = cause.detail == NO_CREDIT;
+                let far = picker || broke || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
                 let until = cause
                     .until
                     .map(|u| crate::ui::at(now, u))
@@ -1114,13 +692,22 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 if far && c.handoff.is_some() {
                     Some(Act::Handoff {
                         to: c.handoff?.to_string(),
-                        extra: format!(
-                            "out of {} quota until {until}",
-                            a.kind.as_deref().unwrap_or("its program's")
-                        ),
+                        extra: if broke {
+                            NO_CREDIT.to_string()
+                        } else {
+                            format!(
+                                "out of {} quota until {until}",
+                                a.kind.as_deref().unwrap_or("its program's")
+                            )
+                        },
                     })
                 } else {
-                    let text = if picker {
+                    let text = if broke {
+                        format!(
+                            "{}: {NO_CREDIT} (no on_quota fallback took it)",
+                            crate::agent_id::short(id)
+                        )
+                    } else if picker {
                         // A usage-limit notice above the picker names the reset (#393); the picker alone
                         // shows before the limit.
                         let reset = cause
@@ -1129,11 +716,14 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                             .unwrap_or_default();
                         format!(
                             "{}: {}{reset} (no on_quota fallback)",
-                            crate::host::short(id),
+                            crate::agent_id::short(id),
                             cause.detail
                         )
                     } else {
-                        format!("{} is out of quota until {until}", crate::host::short(id))
+                        format!(
+                            "{} is out of quota until {until}",
+                            crate::agent_id::short(id)
+                        )
                     };
                     tell_or_fail(s, id, cause.kind, text, ep)
                 }
@@ -1148,7 +738,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                     cause.kind,
                     format!(
                         "{} is rate limited until {}; its tells wait and it is told to continue then",
-                        crate::host::short(id),
+                        crate::agent_id::short(id),
                         crate::ui::at(now, u)
                     ),
                     ep,
@@ -1171,7 +761,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                         s,
                         id,
                         cause.kind,
-                        format!("{} {}", crate::host::short(id), cause.detail),
+                        format!("{} {}", crate::agent_id::short(id), cause.detail),
                         ep,
                     )
                 } else {
@@ -1194,7 +784,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             s,
             id,
             cause.kind,
-            format!("{}: {}{}", crate::host::short(id), cause.detail, c.hint),
+            format!("{}: {}{}", crate::agent_id::short(id), cause.detail, c.hint),
             ep,
         ),
     };
@@ -1295,33 +885,6 @@ pub(crate) fn background_shell(screen: &str) -> bool {
                     && w[3] == "running"
             })
     })
-}
-
-/// Whether the bottom of `screen` shows a selection dialog (a permission prompt, an
-/// `AskUserQuestion` menu, a plan approval): an Enter typed there would pick an option on
-/// the agent's behalf. Only the last lines count, so prose higher up cannot trip it.
-pub(crate) fn dialog_open(screen: &str) -> bool {
-    // Only what prose cannot produce counts (#825): the program's footer at the start of a line
-    // (maybe behind a box border), or its cursor on a numbered option (any one: it moves). The
-    // cursor is the last `❯`/`›` line: a past prompt has the program's input line below it.
-    let tail: Vec<&str> = screen
-        .lines()
-        .rev()
-        .take(25)
-        .map(|l| l.trim_start_matches([' ', '│', '┃']))
-        .collect();
-    let footer = tail
-        .iter()
-        .any(|t| t.starts_with("Enter to select") || t.starts_with("Esc to cancel"));
-    let cursor = tail
-        .iter()
-        .find_map(|t| t.strip_prefix(['❯', '›']))
-        .is_some_and(|rest| {
-            let rest = rest.trim_start();
-            let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-            n > 0 && rest[n..].starts_with(['.', ')'])
-        });
-    footer || cursor
 }
 
 /// The agy log scanner's memory: bytes already read per agent, and when a quota signal was last
@@ -1427,10 +990,13 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
     logs.offsets.retain(|id, _| state.agents.contains_key(id));
     logs.reported.retain(|id, _| state.agents.contains_key(id));
     for (id, a) in &state.agents {
-        if a.host != host.cfg.host || a.kind.as_deref() != Some("agy") {
+        let Some(kind) = a.kind.as_deref().filter(|k| *k == "agy") else {
+            continue;
+        };
+        if a.host != host.cfg.host {
             continue;
         }
-        let path = crate::host::agy_log_path(&host.cfg.data_dir, crate::host::short(id));
+        let path = crate::host::log_path(&host.cfg.data_dir, kind, crate::agent_id::short(id));
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -1653,22 +1219,36 @@ fn minute(t: Option<DateTime<Utc>>) -> Option<i64> {
     t.map(|t| t.timestamp() / 60)
 }
 
-/// The quota-account key an agent is read under. Only claude splits accounts today, and only a
-/// spawned agent's profile says which one; anything else is its program's stock account. A
+/// The quota-account key an agent is read under. Only a spawned agent's profile says which one
+/// (`quota_kind`); anything else is its program's stock account. A
 /// fleet.toml that changed under the agent cannot rewrite history, so a missing or mismatched
 /// profile falls back.
 fn agent_quota_kind(host: &Host, s: &State, id: &str, program: &str) -> String {
-    if program != "claude" {
-        return program.to_string();
-    }
     let account = (|| {
         let sp = s.spawn_of(id)?;
         let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
-        let (cfg, _) = crate::spawn::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+        let (cfg, _) =
+            crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
         let prof = cfg.profiles.get(&sp.request.profile)?;
-        (prof.kind == program).then(|| crate::spawn::quota_kind(prof))
+        (prof.kind == program).then(|| crate::fleet_config::quota_kind(prof))
     })();
     account.unwrap_or_else(|| program.to_string())
+}
+
+/// The cause of an agent whose API key has nothing left: no reset is known.
+const NO_CREDIT: &str = "the API key is out of credit";
+
+/// How long after it stopped an agent's account may still be read as out: the balance is asked
+/// for every few minutes, not at the stop.
+const BALANCE_LAG: Duration = Duration::minutes(6);
+
+/// Whether `id`'s last turn was refused for payment. Claude Code names OpenRouter's 402 no kind
+/// of its own (`error: "unknown"`), so its message is what tells.
+fn refused_payment(s: &State, id: &str) -> bool {
+    s.episodes
+        .get(id)
+        .and_then(|e| e.program.as_ref())
+        .is_some_and(|p| p.detail.contains("API Error: 402"))
 }
 
 /// The `on_quota` profile `id` may be handed to, when this host can use it: never a profile
@@ -1685,11 +1265,11 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
         return None;
     }
     let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
-    let (cfg, _) = crate::spawn::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
     let prof = cfg.profiles.get(&sp.request.profile)?;
     let to = prof.on_quota.as_deref()?;
     let target = cfg.profiles.get(to)?;
-    if crate::spawn::quota_kind(target) == crate::spawn::quota_kind(prof)
+    if crate::fleet_config::quota_kind(target) == crate::fleet_config::quota_kind(prof)
         || target
             .host
             .as_ref()
@@ -1697,7 +1277,7 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
         || crate::spawn::quota_block_reason(
             s,
             &host.cfg.host,
-            &crate::spawn::quota_kind(target),
+            &crate::fleet_config::quota_kind(target),
             now,
         )
         .is_some()
@@ -1744,7 +1324,15 @@ pub async fn check(
     // too, and stopped only on a blocking startup screen (#368) or that quota notice.
     let reader = a.kind.as_deref().and_then(screen_reader);
     let done_read = a.state == AgentState::Done && reader.is_some();
-    if !eligible && !done_read {
+    // A claude done at a refused payment, and any agent done while a key here is out, is read
+    // too: `no_credit` below says whether it is this one's.
+    let key_rows = format!("{}:{}", host.cfg.host, crate::fleet_config::KEY_ACCOUNT);
+    let may_be_broke = a.state == AgentState::Done
+        && (refused_payment(s, id)
+            || s.quotas
+                .iter()
+                .any(|(k, q)| k.starts_with(&key_rows) && q.exhausted_at(now)));
+    if !eligible && !done_read && !may_be_broke {
         not_stuck(host, s, eps, id).await;
         return None;
     }
@@ -1762,17 +1350,29 @@ pub async fn check(
         });
     // codex's pre-limit model-switch picker (#385) shows mid-run too, on a worked agent: unlike a
     // startup screen it reads as quota, handed off at once, never answered.
-    let on_screen = crate::spawn::blocking_screen(a.kind.as_deref(), &screen);
-    let picker = on_screen == Some(crate::spawn::SWITCH_PICKER_CAUSE);
+    let on_screen = blocking_screen(a.kind.as_deref(), &screen);
+    let picker = on_screen == Some(SWITCH_PICKER_CAUSE);
     let startup = on_screen.filter(|_| !picker);
-    if !eligible && notice.is_none() && !picker && (a.worked.is_some() || startup.is_none()) {
-        not_stuck(host, s, eps, id).await;
-        return None;
-    }
     let quota_key = a.kind.as_deref().map(|k| agent_quota_kind(host, s, id, k));
     let quota = quota_key
         .as_deref()
         .and_then(|k| s.quotas.get(&format!("{}:{k}", host.cfg.host)));
+    let pays_by_key = quota_key
+        .as_deref()
+        .is_some_and(|k| k.starts_with(crate::fleet_config::KEY_ACCOUNT));
+    // As devin's rule: only an agent that stopped inside the outage stopped for it.
+    let broke = pays_by_key
+        && (refused_payment(s, id)
+            || quota.is_some_and(|q| q.stopped_by_outage(a.since + BALANCE_LAG, now)));
+    if !eligible
+        && notice.is_none()
+        && !picker
+        && !broke
+        && (a.worked.is_some() || startup.is_none())
+    {
+        not_stuck(host, s, eps, id).await;
+        return None;
+    }
     // The screen read is a hint only: it may ride along in the message to the lead, never
     // decide the cause or drive an action.
     let hint = stuck_cause(a.kind.as_deref(), &screen, quota, now);
@@ -1816,16 +1416,24 @@ pub async fn check(
         )
     {
         // codex shows the picker below its usage-limit notice too (#393): its reset rides along.
-        let until = screen.rfind('■').and_then(|i| {
-            let notice = screen[i..].split("\n\n").next().unwrap_or_default();
-            let notice = notice.split_whitespace().collect::<Vec<_>>().join(" ");
-            try_again_at(&notice, a.since, *chrono::Local::now().offset())
-        });
+        let until = limit_reset(&screen, a.since, *chrono::Local::now().offset());
         cause = Cause {
             kind: StuckCause::Quota,
-            detail: crate::spawn::SWITCH_PICKER_CAUSE.into(),
+            detail: SWITCH_PICKER_CAUSE.into(),
             until: until.filter(|u| now < *u),
         };
+    }
+    if broke
+        && matches!(
+            cause.kind,
+            StuckCause::Waiting
+                | StuckCause::Unknown
+                | StuckCause::Error
+                | StuckCause::Account
+                | StuckCause::Quota
+        )
+    {
+        cause = Cause::simple(StuckCause::Quota, NO_CREDIT);
     }
     if let Some((_, d)) = &deaf
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
@@ -1880,17 +1488,19 @@ pub async fn check(
     // agy's quota line and Codex's usage-limit notice (#335) are the program's own final
     // answer for the turn: unlike a screen hint, waiting out the usual stall grace only leaves
     // the issue parked.
+    let program = a.kind.as_deref().and_then(Program::of);
+    let ends_turn = program.and_then(|p| p.ends_turn_with);
     let immediate = cause.kind == StuckCause::Quota
         && (notice.is_some()
             || picker
-            || matches!(a.kind.as_deref(), Some("agy" | "codex"))
+            || ends_turn == Some(StuckCause::Quota)
                 && s.episodes.get(id).and_then(|e| e.program.as_ref()).is_some_and(|p| {
                     matches!(p.cause, crate::state::EpisodeCause::Quota { .. })
                         && a.worked.is_none_or(|w| p.since >= w)
                 }))
         // Devin's rate limit is read off its own notice and lasts minutes: the grace would
         // outlast it.
-        || (cause.kind == StuckCause::RateLimit && a.kind.as_deref() == Some("devin"));
+        || (cause.kind == StuckCause::RateLimit && ends_turn == Some(StuckCause::RateLimit));
     if closed || busy || (blocked.is_none() && !immediate && now - start < stall) {
         return Some((cause, tail));
     }
@@ -1908,7 +1518,7 @@ pub async fn check(
                 s,
                 id,
                 cause.kind,
-                format!("{}: {why}", crate::host::short(id)),
+                format!("{}: {why}", crate::agent_id::short(id)),
             ) {
                 Some(act) => {
                     ep.begin(cause.kind);
@@ -1978,7 +1588,7 @@ fn downgrade(
     if act_ok && in_tree {
         return Some(act);
     }
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     let text = match act {
         Act::Tell { .. } => return Some(act),
         Act::Handoff { to, extra } => format!("{name} would be handed to {to} ({extra})"),
@@ -2004,7 +1614,7 @@ async fn run(
     cause: &Cause,
     act: &Act,
 ) -> bool {
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     match act {
         Act::Continue => {
             // The log is the dedupe across restarts: one `continue` per episode, like a tell.
@@ -2066,7 +1676,7 @@ async fn run(
             let Some((old_spawn, sp)) = s.spawn_entry_of(id) else {
                 return false;
             };
-            match crate::spawn::hand_off(
+            match crate::handoff::hand_off(
                 host,
                 s,
                 old_spawn,
@@ -2167,7 +1777,7 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
         e.actor.id == id
             && matches!(&e.body, Body::Known(Known::MsgSent(m))
                 if m.kind == "READY"
-                    && crate::review::pr_of(&m.reference, &m.text)
+                    && crate::state::pr_of(&m.reference, &m.text)
                         .is_some_and(|(slug, n)| s.pr_merged(&State::verdict_key(&slug, n))))
     })
 }
@@ -2176,7 +1786,7 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
 /// host does not: no `--stuck-act`, or its own handoff failed. `cmd` is the handoff command,
 /// named only when the host proved it builds (#743); without one, `why` says what stands in the way.
 pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> MsgSent {
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     let n = s.compactions.get(id).map_or(0, |c| c.count);
     MsgSent {
         to: crate::doctor::escalate(s, id)
@@ -2262,7 +1872,7 @@ pub fn account_resumes(
             if !fixed || sent {
                 return None;
             }
-            let name = crate::host::short(id);
+            let name = crate::agent_id::short(id);
             Some(if act {
                 MsgSent {
                     to: id.clone(),
@@ -2344,7 +1954,7 @@ pub fn account_notices(s: &State, events: &[Event], host: &str, prefix: &str) ->
             let new: Vec<String> = agents
                 .iter()
                 .filter(|(_, since)| last.is_none_or(|l| l < *since))
-                .map(|(id, _)| crate::host::short(id).to_string())
+                .map(|(id, _)| crate::agent_id::short(id).to_string())
                 .collect();
             if new.is_empty() {
                 return None;
@@ -2385,7 +1995,7 @@ fn never_started(
     let task_done = sp
         .request
         .issue
-        .map(|i| task_id(&sp.request.repo, i))
+        .map(|i| crate::state::task_id(&sp.request.repo, i))
         .and_then(|t| state.tasks.get(&t).map(|t| t.state()))
         .is_some_and(|st| st.is_terminal());
     if state
@@ -2428,7 +2038,8 @@ fn never_started(
             StuckCause::Unknown,
             None,
             format!(
-                "never reached working within {}m",
+                "{} within {}m",
+                crate::stall::NEVER_WORKED,
                 prof.handoff_min.unwrap_or(5)
             ),
         ));
@@ -2491,8 +2102,11 @@ pub(crate) async fn handoffs(
         else {
             continue;
         };
-        let name = crate::host::short(id);
+        let name = crate::agent_id::short(id);
+        let broke = cause == StuckCause::Quota
+            && crate::fleet_config::quota_kind(prof).starts_with(crate::fleet_config::KEY_ACCOUNT);
         let mut text = match cause {
+            _ if broke => format!("{name}: {NO_CREDIT}"),
             StuckCause::Quota => format!(
                 "{name} is out of quota until {}",
                 until
@@ -2503,7 +2117,7 @@ pub(crate) async fn handoffs(
         };
         if cause == StuckCause::Quota {
             // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved.
-            let far = until.is_some_and(|u| u - now > crate::stuck::QUOTA_WAIT);
+            let far = broke || until.is_some_and(|u| u - now > crate::stuck::QUOTA_WAIT);
             if far && let Some(to) = crate::stuck::on_quota(host, state, id, now) {
                 if host.cfg.stuck_act {
                     match hand_off(
@@ -2589,6 +2203,45 @@ pub(crate) async fn handoffs(
                 env = env.re(s);
             }
             host.publish(env).await;
+        }
+    }
+}
+
+/// One `PROFILE-HELD` to the coordinator for each outage of a profile on this host (#1881). The
+/// id is made of the profile and when the outage began, so a probe that fails, a later pass and
+/// a restarted host add nothing to the log.
+pub(crate) async fn tell_held_profiles(host: &Host, state: &State, told: &mut HashSet<String>) {
+    let Some(to) = state.coordinator() else {
+        return;
+    };
+    let mine = format!("{}:", host.cfg.host);
+    for (key, breaker) in &state.breakers {
+        let (Some(profile), Some(opened)) = (key.strip_prefix(&mine), breaker.opened()) else {
+            continue;
+        };
+        let at = u64::try_from(opened.timestamp_millis()).unwrap_or_default();
+        let hash = fnv1a(FNV_START, key.as_bytes());
+        let id = ulid::Ulid::from_parts(at, hash.into()).to_string();
+        if told.contains(&id) {
+            continue;
+        }
+        let mut env = host.presence(Known::MsgSent(MsgSent {
+            to: to.to_string(),
+            kind: TellKind::ProfileHeld.wire().into(),
+            reference: profile.to_string(),
+            text: format!(
+                "profile {profile} on {}: its last agents came up and never started work, so none \
+                 is spawned with it there; one spawn is tried again every {} min. See what one of \
+                 them shows.",
+                host.cfg.host,
+                crate::stall::BREAKER_WAIT.num_minutes()
+            ),
+            closes: Vec::new(),
+            group: None,
+        }));
+        env.id.clone_from(&id);
+        if host.publish(env).await {
+            told.insert(id);
         }
     }
 }
@@ -2683,11 +2336,11 @@ pub(crate) async fn stuck(
     }
     // #458: a domain-lead past `rotate_at_tokens` is asked to hand itself over; idle at twice
     // that, or idle 4 h past it, its host hands it over.
-    let threshold = host
-        .cfg
-        .config_dir
-        .as_deref()
-        .and_then(|d| crate::setup::coordinator_rotate_at_tokens(d).ok().flatten());
+    let threshold = host.cfg.config_dir.as_deref().and_then(|d| {
+        crate::fleet_config::coordinator_rotate_at_tokens(d)
+            .ok()
+            .flatten()
+    });
     if let Some(threshold) = threshold {
         let now = chrono::Utc::now();
         let sizes = crate::rotate::context_sizes(state, &host.cfg.host, &host.cfg.data_dir, now);
@@ -2860,7 +2513,7 @@ fn next_escalation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::spawn::tests::{
         CFG, actor, agy_valid, cfg, checkout, host_actor, msgs, pane_read, req, run, run_act,
@@ -2871,6 +2524,50 @@ mod tests {
     use std::path::Path;
 
     const DEVIN_LOG_LIMIT: &str = "2026-12-19T08:42:03.123456Z  WARN chisel_core::translator: ACP: agent error (Unavailable): Reached free model rate limit. Upgrade to Max for higher limits. Your limit will reset in 19 minutes (at 09:01 UTC).";
+
+    #[tokio::test]
+    async fn the_coordinator_hears_of_a_held_profile_once_per_outage() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.agents
+            .insert("agent:h/s/root".into(), crate::spawn::tests::live_agent());
+        let opened = Utc::now();
+        for (key, since) in [("h:devin", opened), ("other:devin", opened)] {
+            s.breakers
+                .insert(key.into(), crate::stall::Breaker::Open { opened, since });
+        }
+        let mut told = HashSet::new();
+        tell_held_profiles(&host, &s, &mut told).await;
+        // A probe failed, and then the host restarted: still the same outage.
+        s.breakers.insert(
+            "h:devin".into(),
+            crate::stall::Breaker::Open {
+                opened,
+                since: opened + Duration::minutes(40),
+            },
+        );
+        tell_held_profiles(&host, &s, &mut told).await;
+        tell_held_profiles(&host, &s, &mut HashSet::new()).await;
+        let got: Vec<_> = msgs(&host)
+            .into_iter()
+            .filter(|m| m.kind == "PROFILE-HELD")
+            .collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reference, "devin");
+    }
 
     #[test]
     fn a_devin_log_rate_limit_line_names_its_reset() {
@@ -2959,6 +2656,7 @@ profile = "work"
             checkouts: [("o/r".to_string(), checkout)].into_iter().collect(),
             config_dir: Some(machine),
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -3617,16 +3315,16 @@ profile = "work"
     }
 
     /// A Devin screen: `above` the input box, `input` in it.
-    fn devin(above: &str, input: &str) -> String {
+    pub(crate) fn devin(above: &str, input: &str) -> String {
         let r = "─".repeat(60);
         format!(
             "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 164k / 262k tokens (62%)\n"
         )
     }
 
-    const LIMIT: &str = " ✓ Read lines 1-300 in ./scripts/x.ts\n\n ▲ Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 10 minutes (at 15:01 UTC). Send a message to retry\n";
+    pub(crate) const LIMIT: &str = " ✓ Read lines 1-300 in ./scripts/x.ts\n\n ▲ Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 10 minutes (at 15:01 UTC). Send a message to retry\n";
 
-    fn utc(h: u32, m: u32) -> DateTime<Utc> {
+    pub(crate) fn utc(h: u32, m: u32) -> DateTime<Utc> {
         chrono::NaiveDate::from_ymd_opt(2026, 12, 3)
             .unwrap()
             .and_hms_opt(h, m, 0)
@@ -3635,82 +3333,13 @@ profile = "work"
     }
 
     /// A Codex pane as it shows its usage limit (layout from a live pane; text made generic).
-    fn codex(above: &str, input: &str) -> String {
+    pub(crate) fn codex(above: &str, input: &str) -> String {
         format!(
             "› [agent-fleet lead→x-1] TASK 7: do the thing (event 01ABC; ack:\n  agent-fleet read)\n\n\n{above}\n\n\n› {input}\n\n  gpt medium · ~/w/x-1 · x-1 · Ready · Context 22% left · 5h 0% left · Main [default]\n  ← for agents · ? for shortcuts      ⚠ 6 warnings · f2 to view\n"
         )
     }
 
-    const CODEX_LIMIT: &str = "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 9:26 PM.";
-
-    #[test]
-    fn a_codex_usage_limit_screen_is_blocked_on_quota_until_its_local_reset() {
-        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
-        let s = codex(CODEX_LIMIT, "Ask Codex to do anything");
-        // 9:26 PM CET is 20:26 UTC.
-        let reset = Some(utc(20, 26));
-        let at = |now| codex_screen(&s, now, cet).unwrap();
-        assert_eq!(
-            at(utc(17, 15)),
-            Screen {
-                state: AgentState::Blocked,
-                until: reset,
-                fixed: true,
-                signal: "quota"
-            }
-        );
-        assert_eq!(at(utc(20, 27)).state, AgentState::Idle, "past its reset");
-        // An empty box and a wrapped notice read the same.
-        let wrapped = CODEX_LIMIT.replacen(" visit", "\nvisit", 1);
-        assert_eq!(
-            codex_screen(&codex(&wrapped, ""), utc(17, 15), cet)
-                .unwrap()
-                .until,
-            reset
-        );
-        // Early morning, the time names this evening... and just after midnight, last night's.
-        assert_eq!(at(utc(4, 0)).until, reset);
-        assert_eq!(at(utc(23, 30)).state, AgentState::Idle);
-        // Working, idle at the box, and text typed into it.
-        let busy = codex(
-            "• Working (12s • esc to interrupt)",
-            "Ask Codex to do anything",
-        );
-        assert_eq!(
-            codex_screen(&busy, utc(17, 0), cet).unwrap().state,
-            AgentState::Working
-        );
-        let idle = codex("• Done: the PR is open.", "Ask Codex to do anything");
-        assert_eq!(
-            codex_screen(&idle, utc(17, 0), cet).unwrap().state,
-            AgentState::Idle
-        );
-        assert_eq!(
-            codex_screen(&codex(CODEX_LIMIT, "half a reply"), utc(17, 0), cet),
-            None
-        );
-        // A reply that mentions the phrase is not the notice.
-        let prose = codex("• the usage limit is per user", "");
-        assert_eq!(
-            codex_screen(&prose, utc(17, 0), cet).unwrap().state,
-            AgentState::Idle
-        );
-        assert!(screen_reader("codex").is_some() && screen_reader("claude").is_none());
-        // A reset on another day names its date; none at all is still the limit.
-        let dated = CODEX_LIMIT.replace("9:26 PM", "Dec 4th, 2026 1:15 AM");
-        let d = codex_screen(&codex(&dated, ""), utc(22, 0), cet).unwrap();
-        assert_eq!(
-            (d.state, d.until, d.fixed),
-            (
-                AgentState::Blocked,
-                Some(utc(0, 15) + Duration::days(1)),
-                true
-            )
-        );
-        let later = "■ You’ve hit your usage limit. Upgrade to Pro or try again later.";
-        let l = codex_screen(&codex(later, ""), utc(22, 0), cet).unwrap();
-        assert_eq!((l.state, l.until), (AgentState::Blocked, None));
-    }
+    pub(crate) const CODEX_LIMIT: &str = "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 9:26 PM.";
 
     #[test]
     fn a_recorded_limit_lifts_at_its_reset_and_a_day_shift_is_the_same_reset() {
@@ -3734,116 +3363,6 @@ profile = "work"
         assert!(same_reset(r, r) && same_reset(r + Duration::days(1), r));
         assert!(same_reset(r + Duration::minutes(1), r));
         assert!(!same_reset(r + Duration::hours(3), r), "a new limit");
-    }
-
-    #[test]
-    fn a_devin_rate_limit_above_its_working_directory_line_is_blocked() {
-        // Devin 2026-12 draws the working directory between its last block and the box.
-        let s = " \u{25b2} Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 49 minutes (at 15:01 UTC). Send a message to retry\n\n \u{25cf} ~/worktrees/app/dv-1\n────────────────────\n\u{276d} Ask Devin to build features, fix bugs, or work on your code\n────────────────────\nSWE-2.1 Medium \u{b7} bypass";
-        assert_eq!(
-            devin_screen(s, utc(14, 12)),
-            Some((AgentState::Blocked, Some(utc(15, 1)), true))
-        );
-        // The line alone is a pane at its prompt.
-        let idle =
-            " \u{25cf} /work/app/dv-1\n────────────────────\n\u{276d} \n────────────────────";
-        assert_eq!(
-            devin_screen(idle, utc(14, 12)),
-            Some((AgentState::Idle, None, false))
-        );
-    }
-
-    #[test]
-    fn a_devin_rate_limit_screen_is_blocked_until_its_reset_then_idle() {
-        let s = devin(LIMIT, "Ask Devin to build features");
-        let reset = Some(utc(15, 1));
-        assert_eq!(
-            devin_screen(&s, utc(14, 51)),
-            Some((AgentState::Blocked, reset, true))
-        );
-        // Past the reset the same screen is a pane at its prompt.
-        assert_eq!(
-            devin_screen(&s, utc(15, 2)),
-            Some((AgentState::Idle, reset, true))
-        );
-        // A notice left on screen half a day after its reset is old, not tomorrow's.
-        assert_eq!(
-            devin_screen(&s, utc(23, 30)),
-            Some((AgentState::Idle, reset, true))
-        );
-        // An empty box reads the same.
-        assert_eq!(
-            devin_screen(&devin(LIMIT, ""), utc(14, 51)),
-            Some((AgentState::Blocked, reset, true))
-        );
-        // Without the clock time the countdown counts from now.
-        let rel = devin(
-            " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes. Send a message to retry",
-            "",
-        );
-        assert_eq!(
-            devin_screen(&rel, utc(14, 0)),
-            Some((AgentState::Blocked, Some(utc(14, 10)), false))
-        );
-    }
-
-    #[test]
-    fn a_devin_at_its_prompt_is_idle_and_one_with_a_spinner_is_working() {
-        let idle = devin(
-            " ✓ Edited ./a.rs +1\n\nDone: the PR is open.\n",
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&idle, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
-        let busy = devin(
-            " ✓ Edited ./a.rs +1\n\n⠈⠃ Thinking · 2m 45s (esc twice to interrupt)",
-            "Guide Devin while it works",
-        );
-        assert_eq!(
-            devin_screen(&busy, utc(14, 0)),
-            Some((AgentState::Working, None, false))
-        );
-        // A notice above a busy box is history: the turn resumed.
-        let resumed = devin(
-            &format!("{LIMIT}\n⠈⠃ Thinking · 5s (esc twice to interrupt)"),
-            "Guide Devin while it works",
-        );
-        assert_eq!(
-            devin_screen(&resumed, utc(14, 51)),
-            Some((AgentState::Working, None, false))
-        );
-        // A notice further up, the agent's later work below it: not limited.
-        let later = devin(
-            &format!("{LIMIT}\n ✓ Ran agent-fleet read\n"),
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&later, utc(14, 51)),
-            Some((AgentState::Idle, None, false))
-        );
-        // A tool line naming the phrase is no notice.
-        let tool = devin(" ✓ Ran rg 'rate limit' src", "Ask Devin to build features");
-        assert_eq!(
-            devin_screen(&tool, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
-        // Text typed in the box, or no box: nothing to say.
-        assert_eq!(
-            devin_screen(&devin("x", "half a sentence"), utc(14, 0)),
-            None
-        );
-        assert_eq!(devin_screen("plain output\n", utc(14, 0)), None);
-        // Prose quoting the phrase is not a notice.
-        let prose = devin(
-            "The rate limit resets in 3 minutes, I said.",
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&prose, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
     }
 
     #[test]
@@ -4223,17 +3742,6 @@ profile = "work"
             kind(stuck_cause(Some("claude"), "usage limit", None, now)),
             Some(StuckCause::Quota)
         );
-    }
-
-    #[test]
-    fn the_input_box_holds_the_queued_and_the_pasted() {
-        let screen = "○ do the thing\n──────────────\n❭ Press Enter to send queued\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(screen).as_deref(), Some("do the thing"));
-        let two = "○ one\n○ two\n──────────────\n❭ Press Enter to send queued\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(two).as_deref(), Some(""));
-        let empty = "──────────────\n❭ Guide Devin while it works\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(empty).as_deref(), Some(""));
-        assert!(queued_text("no box here").is_none());
     }
 
     fn cause(k: StuckCause, until: Option<DateTime<Utc>>) -> Cause {
@@ -4851,7 +4359,7 @@ profile = "work"
         );
         // a completed task is never reported
         s.tasks.insert(
-            task_id("o/r", 7),
+            crate::state::task_id("o/r", 7),
             crate::state::task_for_test("r", "t", TaskState::Completed, None, Utc::now()),
         );
         assert_eq!(
@@ -5162,7 +4670,29 @@ profile = "work"
         .await;
     }
 
+    #[tokio::test]
+    async fn a_grok_at_its_usage_limit_is_told_to_its_lead_without_the_stall_grace() {
+        // #1693: its screen names no reset, so nothing is moved on a guess.
+        let (handoffs, told) = quota_acts(
+            "grok",
+            AgentState::Blocked,
+            "usage limit reached; no reset time on screen",
+        )
+        .await;
+        assert_eq!((handoffs, told.as_slice()), (0, &["QUOTA".to_string()][..]));
+    }
+
     async fn quota_hands_off(kind: &str, state: AgentState, detail: &str) {
+        let (handoffs, _) = quota_acts(kind, state, detail).await;
+        assert_eq!(
+            handoffs, 1,
+            "a far {kind} quota reset hands off immediately"
+        );
+    }
+
+    /// One stuck pass over a `kind` agent just stopped at `detail`: the handoffs it asks for and
+    /// the kinds it tells.
+    async fn quota_acts(kind: &str, state: AgentState, detail: &str) -> (usize, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         std::fs::write(
@@ -5193,21 +4723,21 @@ profile = "work"
         r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
-        let handoffs = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
+        let written = host.replica.lock().unwrap().all().unwrap();
+        let handoffs = written
             .iter()
             .filter(
                 |e| matches!(&e.body, Body::Known(Known::SpawnRequested(sp)) if sp.profile == "dv"),
             )
             .count();
-        assert_eq!(
-            handoffs, 1,
-            "a far {kind} quota reset hands off immediately"
-        );
+        let told = written
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.kind.clone()),
+                _ => None,
+            })
+            .collect();
+        (handoffs, told)
     }
 
     #[tokio::test]
@@ -5949,6 +5479,83 @@ profile = "work"
             stub.calls()
         );
         assert!(msgs(&host).is_empty(), "no tell inside the grace stretch");
+    }
+
+    /// #1694: an agent on an API key with nothing left moves to `on_quota`, whether Claude Code
+    /// said 402 or the key's balance did; another failure of its account does not.
+    #[tokio::test]
+    async fn an_agent_out_of_credit_is_handed_to_on_quota() {
+        let cfg = "session = \"s\"\nbrief = \"b.md\"\n[profiles.or]\nkind = \"claude\"\non_quota = \"sub\"\nenv_file = { ANTHROPIC_AUTH_TOKEN = \"~/k\" }\nprefix = \"or-\"\n[profiles.sub]\nkind = \"claude\"\n[[rules]]\nprofile = \"or\"\n";
+        for (why, signal_name, detail, balance_out, moved) in [
+            (
+                "Claude Code's 402",
+                Some("error"),
+                Some("API Error: 402 Insufficient credits"),
+                false,
+                true,
+            ),
+            ("an empty balance", None, None, true, true),
+            (
+                "a refused key",
+                Some("account"),
+                Some("API Error: 401 No auth credentials found"),
+                false,
+                false,
+            ),
+            (
+                "another error",
+                Some("error"),
+                Some("API Error: 529"),
+                false,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), cfg).unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("claude".into());
+            if balance_out {
+                s.quotas.insert(
+                    "h:key@~/k".into(),
+                    crate::state::Quota {
+                        windows: Vec::new(),
+                        plan: Some("no credit".into()),
+                        exhausted: true,
+                        read_at: Utc::now(),
+                        ts: Utc::now(),
+                        exhausted_since: Some(Utc::now() - chrono::Duration::hours(1)),
+                    },
+                );
+            }
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.profile = "or".into();
+            r.issue = None;
+            r.worktree = Some(co.to_string_lossy().into_owned());
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            if let Some(name) = signal_name {
+                signal(&mut s, "agent:h/s/a", name, detail);
+            }
+            stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+            let asked: Vec<_> = host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Known(Known::SpawnRequested(r)) => Some(r.profile),
+                    _ => None,
+                })
+                .collect();
+            let want: &[&str] = if moved { &["sub"] } else { &[] };
+            assert_eq!(asked, want, "{why}: {:?}", msgs(&host));
+        }
     }
 
     #[tokio::test]

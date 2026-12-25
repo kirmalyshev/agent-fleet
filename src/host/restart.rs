@@ -6,6 +6,10 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::fleet_config::{Profile, host_profile, no_checkout};
+use crate::lean::{mcp_with, pane_config};
+use crate::program::Program;
+use crate::program::start::{BeforeBrief, before_brief, claude_setup};
 use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
 
 /// The runs not yet answered, so a host that restarts knows which panes were cut off.
@@ -196,7 +200,7 @@ impl Host {
                 }
                 let agent = &ask.request.agent;
                 let busy = r.runs.values().any(|x| x.agent == *agent);
-                let old = Utc::now() - ask.since > crate::spawn::REQUEST_MAX_AGE;
+                let old = Utc::now() - ask.since > crate::state::REQUEST_MAX_AGE;
                 let pane = self.pane_of(agent);
                 let phase = match () {
                     _ if old => Some("older than a request may be; ask again"),
@@ -376,7 +380,7 @@ impl Host {
         }
         let got = self.restart_agent(pane).await?;
         let kind = got["agent"].as_str().unwrap_or_default().to_string();
-        if !matches!(kind.as_str(), "claude" | "codex") {
+        if Program::of(&kind).is_none_or(|p| p.start.resume.is_none()) {
             return refuse(format!("a {kind} session cannot be resumed"));
         }
         let saved = self.sessions.lock().unwrap().get(agent).cloned();
@@ -387,7 +391,7 @@ impl Host {
         let herdr = named.is_some();
         let session = named
             .or_else(|| {
-                let view = self.view().ok().filter(|_| kind == "claude")?;
+                let view = self.view().ok().filter(|_| claude_setup(&kind))?;
                 crate::rotate::running_session(&view.state, &self.cfg.data_dir, agent, Utc::now())
             })
             .or_else(|| saved.filter(|s| s.kind == kind).map(|s| s.id))
@@ -403,7 +407,7 @@ impl Host {
         let spawn = self
             .view()
             .ok()
-            .and_then(|v| crate::spawn::find_spawn(&v.state, agent).cloned());
+            .and_then(|v| crate::state::find_spawn(&v.state, agent).cloned());
         let tree = spawn.as_ref().and_then(|s| s.result()?.worktree.clone());
         for dir in std::iter::once(&cwd).chain(&tree) {
             if !Path::new(dir).is_dir() {
@@ -412,12 +416,12 @@ impl Host {
         }
         let request = spawn.as_ref().map(|s| &s.request);
         let wt = tree.as_ref().unwrap_or(&cwd);
-        let mcp = match crate::spawn::restart_mcp(self, request, wt, args, mcp) {
+        let mcp = match restart_mcp(self, request, wt, args, mcp) {
             Ok(new) => new,
             Err(e) => return refuse(format!("{e:#}")),
         };
-        let settings = crate::spawn::restart_settings(self, agent, args);
-        let Some(args) = crate::restart::resume_args(&kind, &session, args) else {
+        let settings = restart_settings(self, agent, args);
+        let Some(args) = crate::program::start::resume_args(&kind, &session, args) else {
             return refuse(format!("a {kind} session cannot be resumed"));
         };
         Ok(Plan {
@@ -439,7 +443,7 @@ impl Host {
         let Ok(Some(ansi)) = got.map(|v| v["read"]["text"].as_str().map(str::to_string)) else {
             return refuse("its screen cannot be read");
         };
-        match crate::restart::draft(kind, &ansi) {
+        match crate::program::screen::typed(kind, &ansi) {
             Some(false) => {}
             Some(true) => return refuse("its prompt line holds an unsent draft"),
             None => return refuse("its prompt line is not on the screen (a dialog?)"),
@@ -477,13 +481,13 @@ impl Host {
                     // Before `/exit`, so a failed write leaves the agent as it is; claude reads
                     // the file only as it starts.
                     if let Some((file, servers)) = &plan.mcp
-                        && let Err(e) = crate::spawn::write_mcp(file, servers)
+                        && let Err(e) = crate::lean::write_mcp(file, servers)
                     {
                         return refuse(format!("{e:#}"));
                     }
                     // A line that stays the old one is no reason to refuse the restart.
                     if let Some(file) = &plan.settings
-                        && let Err(e) = crate::spawn::refresh_status_line(file)
+                        && let Err(e) = crate::lean::refresh_status_line(file)
                     {
                         eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
                     }
@@ -516,7 +520,7 @@ impl Host {
         pane: &str,
         plan: &Plan,
     ) -> Result<(), Stop> {
-        let quote = crate::rotate::sh_quote;
+        let quote = crate::cmdline::sh_quote;
         let args: Vec<String> = plan.args.iter().map(|a| quote(a)).collect();
         // herdr starts it where the pane's shell is, so that shell goes there first.
         let recover = format!(
@@ -636,7 +640,8 @@ impl Host {
                     } else {
                         let screen = crate::stuck::screen_of(self, pane).await;
                         let ready = screen.is_some_and(|s| {
-                            plan.kind != "claude" || crate::spawn::claude_ready(&s)
+                            before_brief(&plan.kind) != BeforeBrief::InputBox
+                                || crate::program::screen::input_box_shows(&plan.kind, &s)
                         });
                         if resting(&got) && ready {
                             break;
@@ -659,6 +664,79 @@ impl Host {
         }
         Ok(())
     }
+}
+
+/// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
+fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
+    let own = [
+        crate::tmpdir::dir(agent),
+        host.cfg.config_dir.as_ref().map(|d| d.join("lean")),
+    ];
+    let own: Vec<PathBuf> = own
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("fleet-settings.json"))
+        .collect();
+    args.windows(2)
+        .filter(|w| w[0] == "--settings")
+        .map(|w| PathBuf::from(&w[1]))
+        .find(|f| own.contains(f))
+}
+
+/// What a restart gives an agent that runs with `args` so that it has the MCP servers its
+/// profile and its spawn `r` name now, and the ones `asked` for (#1271): its own `mcp.json` and
+/// that file's new servers. `None` with nothing to add. Nothing is written here.
+fn restart_mcp(
+    host: &Host,
+    r: Option<&SpawnRequested>,
+    wt: &str,
+    args: &[String],
+    asked: &[String],
+) -> Result<Option<(PathBuf, serde_json::Map<String, Value>)>> {
+    let own = r.and_then(|r| {
+        let file = crate::tmpdir::dir(&r.agent)?.join("mcp.json");
+        let is = |w: &[String]| w[0] == "--mcp-config" && Path::new(&w[1]) == file;
+        args.windows(2).any(is).then_some((r, file))
+    });
+    let Some((r, file)) = own else {
+        if asked.is_empty() {
+            return Ok(None);
+        }
+        bail!("mcp: it was not started with an mcp.json of the fleet");
+    };
+    let load = || -> Result<(PathBuf, Profile)> {
+        let checkout = host.cfg.checkouts_now()?.remove(&r.repo);
+        let checkout = checkout.ok_or_else(|| no_checkout(&r.repo))?;
+        let (_, prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
+        Ok((checkout, prof))
+    };
+    let (checkout, prof) = match load() {
+        Ok(found) => found,
+        // A restart that asks for no server needs no profile: the agent keeps what it has.
+        Err(e) if asked.is_empty() => {
+            eprintln!(
+                "agent-fleet host: restart of {}: its mcp.json stays: {e:#}",
+                r.name
+            );
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut names = prof.mcp.clone();
+    names.extend(r.mcp.iter().chain(asked).cloned());
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        crate::tmpdir::home()
+    };
+    let config = home
+        .and_then(|h| pane_config(&prof, &h))
+        .ok_or_else(|| anyhow::anyhow!("mcp: no claude config"))?;
+    let servers = mcp_with(&file, &config, wt, &checkout, &names)?;
+    Ok(Some((file, servers)))
 }
 
 #[cfg(test)]
@@ -919,6 +997,7 @@ mod tests {
             checkouts,
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

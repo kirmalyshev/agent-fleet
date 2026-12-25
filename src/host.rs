@@ -1,7 +1,7 @@
 //! `agent-fleet host`: one per machine and herdr session. Presence from herdr, disk health, a local replica of the log,
 //! and doorbell delivery into herdr agents (`host/delivery.rs`).
 
-pub(crate) use crate::agent_id::short;
+use crate::agent_id::short;
 use crate::presence::older;
 use crate::tell::{Delivery, Key, Mail, Move, next_delivery};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,9 +19,9 @@ use tokio::sync::Notify;
 
 use crate::client::{Client, Refused, Sent};
 use crate::event::*;
-pub use crate::mux::Mux;
+use crate::mux::Mux;
 use crate::mux::herdr_subscribe;
-pub(crate) use crate::mux::{HERDR_PROTOCOL, NotTaken, herdr_call, mux_gone, running_agent};
+use crate::mux::{HERDR_PROTOCOL, NotTaken, herdr_call, mux_gone, running_agent};
 use crate::pane::{Local, Pane, PaneMove, PaneStore, PaneWrite};
 use crate::scan;
 use crate::state::State;
@@ -30,11 +30,13 @@ use crate::store::{Standing, Store, UnknownCursor};
 mod delivery;
 mod disk;
 mod failures;
+mod files;
 mod presence;
 mod quota;
 mod restart;
 mod retire;
 mod succession;
+mod tokens;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -57,10 +59,13 @@ pub struct Config {
     /// `owner/repo` → the local checkout a `spawn.requested` is executed against, from the
     /// `--repo` flags; `checkouts_now` adds the repos connected with `agent-fleet repo add`.
     pub checkouts: BTreeMap<String, PathBuf>,
-    /// The machine's config dir (`spawn::machine_dir`): its fleet.toml, brief and `[repos]`.
+    /// The machine's config dir (`crate::fleet_config::machine_dir`): its fleet.toml, brief and `[repos]`.
     pub config_dir: Option<PathBuf>,
     /// Lock directories to report as resources: (name, directory).
     pub locks: Vec<(String, PathBuf)>,
+    /// The heavy queue's data root, when the machine's fleet.toml sets `[heavy]`: its running
+    /// jobs are counted into `host.health` (#1646).
+    pub heavy_root: Option<PathBuf>,
     /// Minutes an agent may idle/block after working before its lead is told it's stalled.
     pub stall_min: u64,
     /// Minutes an agent's BLOCKED/QUESTION may go unanswered while it idles before the lead is re-rung.
@@ -78,7 +83,7 @@ impl Config {
     /// flags, which win on a conflict.
     pub fn checkouts_now(&self) -> Result<BTreeMap<String, PathBuf>> {
         let mut all = match &self.config_dir {
-            Some(d) => crate::setup::registered(d)?,
+            Some(d) => crate::fleet_config::registered(d)?,
             None => BTreeMap::new(),
         };
         all.extend(self.checkouts.clone());
@@ -89,11 +94,11 @@ impl Config {
         Ok(all)
     }
 
-    /// The `ios` check preset is on: a repo this host serves turns it on (`spawn::ios_on`).
+    /// The `ios` check preset is on: a repo this host serves turns it on (`crate::fleet_config::ios_on`).
     /// Re-read at each call, like the checkouts.
     pub fn ios(&self) -> bool {
         self.checkouts_now()
-            .is_ok_and(|c| crate::spawn::ios_on(&c, self.config_dir.as_deref()))
+            .is_ok_and(|c| crate::fleet_config::ios_on(&c, self.config_dir.as_deref()))
     }
 }
 
@@ -149,6 +154,55 @@ pub(crate) type Others = (
 pub(crate) type OpenHeads =
     Arc<dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>> + Send + Sync>;
 
+/// What this host has said about a hub on another build (#1834): releases update by hand, so
+/// the two can differ for days. One line each, not one for every event.
+#[derive(Default)]
+struct Versions {
+    hub_newer: std::sync::atomic::AtomicBool,
+    refused: AtomicU64,
+}
+
+impl Versions {
+    /// An event in this host's log that it cannot read, so only a newer build wrote it.
+    fn hub_is_newer(&self) {
+        if !self.hub_newer.swap(true, Ordering::Relaxed) {
+            let update = match crate::cmdline::homebrew() {
+                Some(_) => "brew upgrade agent-fleet",
+                None => "agent-fleet self-update",
+            };
+            eprintln!(
+                "agent-fleet host: the hub is newer than this build can read: upgrade this host \
+                 ({update}). Events it cannot read are skipped."
+            );
+        }
+    }
+
+    /// Whether the hub's 400 says it cannot read the event; then it is said here, not per event.
+    fn host_is_newer(&self, why: &str) -> bool {
+        if !unreadable(why) {
+            return false;
+        }
+        let n = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            eprintln!(
+                "agent-fleet host: this host is newer than the hub: upgrade the hub. It refuses \
+                 the events it cannot read ({why})"
+            );
+        } else if n.is_power_of_two() {
+            eprintln!("agent-fleet host: the hub has refused {n} events it cannot read");
+        }
+        true
+    }
+}
+
+/// The hub's words (`event::parse_strict`) for an event a newer build wrote.
+fn unreadable(why: &str) -> bool {
+    ["unknown variant", "unknown field", "unknown envelope field"]
+        .iter()
+        .any(|w| why.starts_with(w))
+        || why.contains("is not supported (this hub speaks")
+}
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -182,6 +236,8 @@ pub(crate) struct Host {
     pub(crate) probe: crate::sweep::Prober,
     /// Reads the other instances on this machine, for the idle-tree proof; a test has none.
     pub(crate) others: OthersReader,
+    /// The uploaded files not here yet (`files::Fetch`).
+    fetches: Mutex<HashMap<String, files::Fetch>>,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
@@ -189,7 +245,7 @@ pub(crate) struct Host {
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
-    pub(crate) quiet: Mutex<crate::idle::Quiet>,
+    pub(crate) quiet: Mutex<crate::quiet::Quiet>,
     /// Lists a repository's open PRs for a rule's retire (#1444): `worktree::open_heads`; a
     /// test's says none.
     pub(crate) open_heads: Mutex<OpenHeads>,
@@ -204,8 +260,10 @@ pub(crate) struct Host {
     /// The run mode (serving, draining for a replaced binary, exiting) with the work in flight
     /// behind its one lock, so a mode change and a guard's registration cannot slip apart.
     run: Mutex<crate::run_mode::Run>,
-    /// The `merge::update_lock`s held now (`sync_gate_holds`).
-    gate_holds: tokio::sync::Mutex<BTreeMap<PathBuf, crate::client::Held>>,
+    /// The `run_mode::update_lock`s held now (`sync_gate_holds`).
+    gate_holds: tokio::sync::Mutex<BTreeMap<PathBuf, crate::lock::Held>>,
+    /// The commit the due self-update is for (`update_target`).
+    pub(crate) update_target: Mutex<Option<String>>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
     /// When a `host.health` last went out or a health pass last finished (its report written,
@@ -213,12 +271,16 @@ pub(crate) struct Host {
     /// whole life of the process (#1064, #1245); `health_step` is what it names.
     health_at: Mutex<Option<tokio::time::Instant>>,
     health_step: Mutex<&'static str>,
+    /// Since when the hub's event stream is followed; `None` while it is not. A hub cannot be
+    /// stopped, restored or changed for another without ending it (`disk::Listed`).
+    stream: Mutex<Option<Instant>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
+    versions: Versions,
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
-    pub(crate) rejects: Mutex<crate::spawn::Rejects>,
+    pub(crate) rejects: Mutex<crate::rejects::Rejects>,
     /// Requests whose failure notices this process already sent, so an answer retry does not
     /// ring the requester or lead again.
     pub(crate) reject_rings: Mutex<HashSet<String>>,
@@ -447,12 +509,12 @@ fn vanished_trees(s: &State, host: &str) -> Vec<Vanished> {
             if !here || retired || !s.agents.contains_key(agent) {
                 continue;
             }
-            let spawn = crate::spawn::find_spawn(s, agent);
+            let spawn = crate::state::find_spawn(s, agent);
             out.push(Vanished {
                 agent: agent.clone(),
                 path: w.path.clone(),
                 repo: spawn.map_or_else(
-                    || crate::spawn::slug_of(Path::new(&w.repo)).unwrap_or_default(),
+                    || crate::fleet_config::slug_of(Path::new(&w.repo)).unwrap_or_default(),
                     |sp| sp.request.repo.clone(),
                 ),
                 issue: spawn.and_then(|sp| sp.request.issue),
@@ -480,7 +542,7 @@ fn on_path(name: &str) -> bool {
 /// every booted simulator. `None` when the toolchain cannot answer — a list that may be
 /// incomplete proves no device gone, so the whole stray pass skips rather than guesses.
 async fn live_devices() -> Option<HashSet<String>> {
-    if !cfg!(target_os = "macos") {
+    if !crate::platform::FACTS.apple_devices {
         return Some(HashSet::new());
     }
     async fn out_of(args: &[&str]) -> Option<String> {
@@ -529,11 +591,33 @@ type DeadTrees = (
 /// How one publish ended, beyond the boolean most writers need.
 pub(crate) enum PublishOutcome {
     /// Accepted by the hub or safe in the spool, and appended to the replica.
-    Written,
+    Written { spooled: bool },
     /// The hub gave a verdict: retrying the same fact cannot help.
     Refused(String),
     /// Not written for a reason that may repair itself.
     Unwritten(String),
+}
+
+/// The trees `treelock::keep` locks, each with its agent: the assigned ones, and every one an
+/// owner or a mark names, save a tree an agent made with its own command (#1830), which that
+/// agent removes itself.
+fn locked_trees(
+    assigned: Vec<(String, Option<String>)>,
+    all: &[(String, bool)],
+    owners: &HashMap<String, Vec<String>>,
+) -> Vec<(String, String)> {
+    let mut named: Vec<(String, String)> = Vec::new();
+    for (path, agents) in owners {
+        named.extend(agents.iter().map(|a| (a.clone(), path.clone())));
+    }
+    for (path, _) in all.iter().filter(|(_, linked)| *linked) {
+        named.extend(scan::marked_agent(path).map(|a| (a, path.clone())));
+    }
+    named.retain(|(_, path)| !crate::born::by_command(path));
+    let assigned = assigned
+        .into_iter()
+        .filter_map(|(agent, t)| Some((agent, scan::real(&t?))));
+    assigned.chain(named).collect()
 }
 
 impl Host {
@@ -576,6 +660,7 @@ impl Host {
                     })
                 }
             },
+            fetches: Default::default(),
             wake: Notify::new(),
             restarts,
             parked: Mutex::default(),
@@ -592,10 +677,13 @@ impl Host {
             n: Counters::default(),
             run: Mutex::default(),
             gate_holds: Default::default(),
+            update_target: Mutex::default(),
             rotation_wait_logged: Mutex::default(),
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
+            stream: Mutex::new(None),
             folded: Default::default(),
+            versions: Default::default(),
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
@@ -609,6 +697,11 @@ impl Host {
         let mut run = self.run.lock().unwrap();
         let id = run.guard(what.into())?;
         Some(Busy { run: &self.run, id })
+    }
+
+    /// The commit the due self-update is for, when it names one.
+    pub(crate) fn update_target(&self) -> Option<String> {
+        self.update_target.lock().unwrap().clone()
     }
 
     /// Marks the guarded work `what` as one a restart does not stop.
@@ -635,7 +728,7 @@ impl Host {
         self.sync_gate_holds().await;
     }
 
-    /// Holds each connected checkout's `merge::update_lock` while a due update goes first, and
+    /// Holds each connected checkout's `run_mode::update_lock` while a due update goes first, and
     /// lets all go once it no longer does, its bound included.
     pub(crate) async fn sync_gate_holds(&self) {
         let mut held = self.gate_holds.lock().await;
@@ -644,7 +737,7 @@ impl Host {
             return;
         }
         for checkout in self.cfg.checkouts_now().unwrap_or_default().into_values() {
-            let Ok(lock) = crate::merge::update_lock(&checkout).await else {
+            let Ok(lock) = crate::run_mode::update_lock(&checkout).await else {
                 continue;
             };
             if held.contains_key(&lock) {
@@ -652,7 +745,7 @@ impl Host {
             }
             // A waiting gate's probe is momentary. One not taken now is tried again.
             let wait = Duration::from_secs(1);
-            if let Ok(h) = crate::retire::lock_file(&lock, wait, "a self-update").await {
+            if let Ok(h) = crate::lock::lock_file(&lock, wait, "a self-update").await {
                 held.insert(lock, h);
             }
         }
@@ -693,7 +786,8 @@ impl Host {
     ) -> bool {
         let parked = self.parked.lock().unwrap().clone();
         let mut run = self.run.lock().unwrap();
-        let merging = |w: &String| w.starts_with(crate::merge::MERGE_WORK) && !parked.contains(w);
+        let merging =
+            |w: &String| w.starts_with(crate::run_mode::MERGE_WORK) && !parked.contains(w);
         if run.busy_work().iter().any(merging) {
             return false;
         }
@@ -759,6 +853,9 @@ impl Host {
             // ponytail: reads every verdict each call; the file only grows on a refusal.
             let refused = self.client.verdicts()?.len();
             for v in self.client.apply_verdicts(&replica)? {
+                if v.status == 400 && self.versions.host_is_newer(&v.why) {
+                    continue;
+                }
                 eprintln!(
                     "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
                     v.id, v.status, v.why
@@ -814,6 +911,9 @@ impl Host {
             }
         }
         if let Some(n) = next {
+            if n.state.unknown > 0 {
+                self.versions.hub_is_newer();
+            }
             *cur = Arc::new(n);
         }
         Ok(cur.clone())
@@ -859,7 +959,10 @@ impl Host {
     /// Returns whether the event was written. One that was not stays out of the replica.
     /// `task.assigned` is exclusive: it goes through the sequencer, never the spool.
     pub(crate) async fn publish(&self, e: Envelope<Known>) -> bool {
-        matches!(self.publish_outcome(e).await, PublishOutcome::Written)
+        matches!(
+            self.publish_outcome(e).await,
+            PublishOutcome::Written { .. }
+        )
     }
 
     /// `publish`, with a hub verdict told apart from a failure a retry may repair.
@@ -904,7 +1007,12 @@ impl Host {
                 };
                 self.failed(Counted::Write, ty, what);
                 let text = format!("{err:#}");
-                eprintln!("agent-fleet host: {ty} NOT written: {text}");
+                let newer = err
+                    .downcast_ref::<Refused>()
+                    .is_some_and(|r| self.versions.host_is_newer(&r.message));
+                if !newer {
+                    eprintln!("agent-fleet host: {ty} NOT written: {text}");
+                }
                 return if refused {
                     PublishOutcome::Refused(text)
                 } else {
@@ -924,7 +1032,7 @@ impl Host {
         if let Err(err) = appended {
             eprintln!("agent-fleet host: replica append: {err}");
         }
-        PublishOutcome::Written
+        PublishOutcome::Written { spooled }
     }
 
     /// herdr's `agent.list`, and when it was asked: the last answer if it is under `ttl` old,
@@ -994,7 +1102,7 @@ impl Host {
     /// are in `text`, so the lead can act on the message alone.
     async fn tell_lead(&self, agent: &str, repo: &str, issue: Option<u64>, text: &str) {
         let lead = self.view().ok().and_then(|v| {
-            crate::spawn::find_spawn(&v.state, agent).map(|sp| crate::spawn::lead_now(&v.state, sp))
+            crate::state::find_spawn(&v.state, agent).map(|sp| crate::state::lead_now(&v.state, sp))
         });
         let reference = match issue {
             Some(n) => format!("{repo}#{n}"),
@@ -1011,7 +1119,7 @@ impl Host {
         if !self
             .publish(Envelope::new(
                 self.actor(),
-                crate::spawn::task_project(repo),
+                crate::state::task_project(repo),
                 m,
             ))
             .await
@@ -1069,7 +1177,7 @@ impl Host {
                 repos: Vec::new(),
                 claude_untrusted: None,
                 stats: None,
-                commit: crate::update::COMMIT.map(str::to_string),
+                commit: crate::cmdline::COMMIT.map(str::to_string),
                 behind_since: None,
                 // Free to read, and the hub replaces the whole record: without it `rename`
                 // is refused until the first full report.
@@ -1077,6 +1185,8 @@ impl Host {
                 // This build folds a succession (#1356).
                 succeeds: Some(true),
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: crate::cmdline::homebrew().map(|_| true),
             }))))
             .await;
         if sent {
@@ -1102,9 +1212,12 @@ impl Host {
         // One breakdown at a time; a panicked task is collected as the job's `Err` and the
         // job goes `Idle` — never a flag stuck running (the bug the `Job` replaced).
         let mut dust: Job<()> = Job::default();
+        let mut listed: Option<Listed> = None;
+        let mut files_pruned: Option<Instant> = None;
         loop {
             *self.health_step.lock().unwrap() = "waiting for its tick";
             tick.tick().await;
+            self.files_tick(&mut files_pruned).await;
             *self.health_step.lock().unwrap() = "sampling the disk";
             match rustix::fs::statvfs(&worktree_volume) {
                 Ok(s) => {
@@ -1157,7 +1270,7 @@ impl Host {
             // Unread repositories prove nothing either way: the field stays absent (#489).
             let claude_untrusted = checkouts.as_ref().and_then(|checkouts| {
                 directories::BaseDirs::new().map(|b| {
-                    crate::spawn::claude_untrusted(
+                    crate::lean::claude_untrusted(
                         checkouts,
                         self.cfg.config_dir.as_deref(),
                         b.home_dir(),
@@ -1165,7 +1278,13 @@ impl Host {
                     )
                 })
             });
-            self.publish(self.presence(Known::HostHealth(Box::new(HostHealth {
+            let report = Listing {
+                measured: cached.as_ref().map(|(ts, _)| *ts),
+                stream: *self.stream.lock().unwrap(),
+                at: Instant::now(),
+            };
+            let leaves_out = report.leaves_out(listed);
+            let health = self.presence(Known::HostHealth(Box::new(HostHealth {
                 host: self.cfg.host.clone(),
                 disk_free,
                 disk_total,
@@ -1173,20 +1292,33 @@ impl Host {
                 machine: Some(crate::stats::machine_usage()),
                 disk: Some(DiskReport {
                     sampled_at,
-                    breakdown_at: cached.as_ref().map(|(ts, _)| *ts),
-                    breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
+                    breakdown_at: report.measured,
+                    breakdown: cached
+                        .filter(|_| !leaves_out)
+                        .map(|(_, entries)| entries)
+                        .unwrap_or_default(),
                 }),
                 repos,
                 claude_untrusted,
                 stats: Some(self.stats()),
-                commit: crate::update::COMMIT.map(str::to_string),
+                commit: crate::cmdline::COMMIT.map(str::to_string),
                 behind_since,
                 renames: Some(self.cfg.mux.renames()),
                 // This build folds a succession (#1356).
                 succeeds: Some(true),
                 scanned_at,
-            }))))
-            .await;
+                heavy_running: self
+                    .cfg
+                    .heavy_root
+                    .as_deref()
+                    .and_then(crate::heavy::running_count),
+                homebrew: crate::cmdline::homebrew().map(|_| true),
+            })));
+            let accepted = matches!(
+                self.publish_outcome(health).await,
+                PublishOutcome::Written { spooled: false }
+            );
+            listed = report.sent(listed, accepted);
             // `publish` logs a refusal. The loop runs, so the pass counts: only a hang, never a
             // refused write, ends the host (#1246).
             self.health_written();
@@ -1243,18 +1375,7 @@ impl Host {
         owners: &HashMap<String, Vec<String>>,
     ) {
         let host = self.cfg.host.clone();
-        let mut trees: Vec<(String, String)> = view
-            .state
-            .assigned_worktrees(&host)
-            .into_iter()
-            .filter_map(|(agent, t)| Some((agent, scan::real(&t?))))
-            .collect();
-        for (path, agents) in owners {
-            trees.extend(agents.iter().map(|a| (a.clone(), path.clone())));
-        }
-        for (path, _) in all.iter().filter(|(_, linked)| *linked) {
-            trees.extend(scan::marked_agent(path).map(|a| (a, path.clone())));
-        }
+        let trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
         let (view, repos) = (view.clone(), repos.to_vec());
         let done = tokio::task::spawn_blocking(move || {
             crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
@@ -2631,7 +2752,7 @@ impl Host {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
         };
-        let notify = match crate::setup::lock_notify(dir) {
+        let notify = match crate::fleet_config::lock_notify(dir) {
             Ok(mut n) => n.remove(name).unwrap_or_default(),
             Err(err) => {
                 eprintln!("agent-fleet host: [[locks]] notify: {err:#}");
@@ -2648,7 +2769,7 @@ impl Host {
                 return;
             }
         };
-        let checkouts = match crate::setup::registered(dir) {
+        let checkouts = match crate::fleet_config::registered(dir) {
             Ok(c) => c,
             Err(err) => {
                 eprintln!("agent-fleet host: [[locks]] notify {name}: {err:#}");
@@ -2740,14 +2861,18 @@ impl Host {
         if f.capped {
             return Ok(true);
         }
-        self.client
+        *self.stream.lock().unwrap() = Some(Instant::now());
+        let followed = self
+            .client
             .follow(cursor.as_deref(), |e| {
                 let id = e.id.clone();
                 self.ingest(&[e], Some(&id))?;
                 self.wake.notify_one();
                 Ok(())
             })
-            .await?;
+            .await;
+        *self.stream.lock().unwrap() = None;
+        followed?;
         bail!("hub closed the event stream")
     }
 
@@ -2783,7 +2908,7 @@ impl Host {
     /// herdr's status for some programs does not follow their screen: a Devin pane stays
     /// `working` (or turns `done`) after a rate-limit notice (#310), a Codex pane turns `done` at
     /// its usage-limit notice (#335). Each pass reads every pane whose program has a screen
-    /// classifier (`stuck::screen_reader`) and records what the screen shows: `blocked` while
+    /// classifier (`screen::screen_reader`) and records what the screen shows: `blocked` while
     /// the notice stands before its reset (with the `agent.signal` it stands for, `rate_limit`
     /// or `quota`, naming the reset, once per episode), `idle` at the box, `working` while it
     /// works. A pane with a dialog open is left to herdr.
@@ -2796,43 +2921,23 @@ impl Host {
             .agents()
             .filter_map(|(p, l)| {
                 let kind = s.agents.get(&l.agent)?.kind.clone()?;
-                crate::stuck::screen_reader(&kind)?;
+                crate::program::screen::screen_reader(&kind)?;
                 Some((p.clone(), l.agent.clone(), l.epoch, l.state, kind))
             })
             .collect();
         for (pane, agent, epoch, was, kind) in panes {
-            let Some(reader) = crate::stuck::screen_reader(&kind) else {
+            let Some(reader) = crate::program::screen::screen_reader(&kind) else {
                 continue;
             };
-            let worked = s.agents.get(&agent).and_then(|a| a.worked);
             let read = crate::stuck::screen_of(self, &pane)
                 .await
-                .filter(|t| !crate::stuck::dialog_open(t));
+                .filter(|t| !crate::program::screen::dialog_open(t));
             let screen = read.as_deref().and_then(|t| reader(t, now, tz));
-            // This episode's signalled stop and reset, fixed when first seen: a countdown
-            // re-read each pass would move with the clock and never lift.
-            let episode = |signal: &str| {
-                let kind = match signal {
-                    "rate_limit" => StuckCause::RateLimit,
-                    _ => StuckCause::Quota,
-                };
-                s.episodes
-                    .get(&agent)
-                    .and_then(|e| e.program.as_ref())
-                    .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
-            };
-            let Some(crate::stuck::Screen {
-                mut state,
-                until,
-                fixed,
-                signal,
-            }) = screen
-            else {
+            let Some(screen) = screen else {
                 // Unreadable or unclassified: a block this loop set ends at its own reset.
                 let recorded = ["rate_limit", "quota"]
                     .iter()
-                    .find_map(|g| episode(g))
-                    .map(crate::stuck::recorded_reset);
+                    .find_map(|g| crate::stuck::recorded_limit(s, &agent, g));
                 if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
                     eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
                     self.observe_from(&pane, epoch, Some(was), AgentState::Idle)
@@ -2840,17 +2945,15 @@ impl Host {
                 }
                 continue;
             };
-            if state == AgentState::Blocked {
-                let mine = episode(signal);
-                let recorded = mine.map(crate::stuck::recorded_reset);
-                // The same limit as recorded keeps the recorded reset; only a clock time past
-                // it, and not that reset again a day on, proves a new one.
-                let new = mine.is_none()
-                    || (fixed
-                        && until.zip(recorded).is_some_and(|(u, r)| {
-                            u > r + chrono::Duration::minutes(1) && !crate::stuck::same_reset(u, r)
-                        }));
-                if new {
+            let limit = screen.limit(s, &agent, now);
+            let crate::program::screen::Screen {
+                mut state,
+                until,
+                signal,
+                ..
+            } = screen;
+            match limit {
+                Some(crate::stuck::Limit::New) => {
                     let what = if signal == "quota" {
                         "usage limit"
                     } else {
@@ -2882,9 +2985,9 @@ impl Host {
                         );
                         continue;
                     }
-                } else if recorded.is_some_and(|r| now >= r) {
-                    state = AgentState::Idle;
                 }
+                Some(crate::stuck::Limit::Over) => state = AgentState::Idle,
+                Some(crate::stuck::Limit::Stands) | None => {}
             }
             if state != was {
                 eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
@@ -2914,9 +3017,9 @@ fn gone_blockers(s: &State, host: &str, procs: &scan::Procs) -> Vec<(String, u32
         .collect()
 }
 
-/// The agy log `spawn` gives the program and `stuck::agy_logs` watches. One file per agent name
-/// under the host's data dir, truncated at spawn so its contents belong to that agent's run.
-pub(crate) fn agy_log_path(data_dir: &Path, name: &str) -> PathBuf {
+/// The log `spawn` gives a program that takes one (`Start::log_flag`); `stuck::agy_logs` watches
+/// agy's. One file per agent name in the kind's folder of the host's data dir, truncated at spawn so its contents belong to that agent's run.
+pub(crate) fn log_path(data_dir: &Path, kind: &str, name: &str) -> PathBuf {
     let clean: String = name
         .chars()
         .map(|c| {
@@ -2937,7 +3040,7 @@ pub(crate) fn agy_log_path(data_dir: &Path, name: &str) -> PathBuf {
     } else {
         format!("{clean}-{hash:x}")
     };
-    data_dir.join("agy").join(format!("{file}.log"))
+    data_dir.join(kind).join(format!("{file}.log"))
 }
 
 /// Sets this process's PATH to the login shell's dirs, then its own, then the system dirs. Every
@@ -2960,8 +3063,12 @@ pub(crate) async fn init_path() {
 
 /// Runs until one of its loops stops. They are meant to run forever, so any stop (a panic, a
 /// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
-/// looks healthy and no longer syncs or delivers.
-pub async fn run(cfg: Config, client: Client) -> Result<()> {
+/// looks healthy and no longer syncs or delivers. `above` runs the loops of the modules built on
+/// the host (`host_loops`); it starts with the host's own and ends when one of them stops.
+pub async fn run<F>(cfg: Config, client: Client, above: impl FnOnce(Arc<Host>) -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
     init_path().await;
     let replica = Store::open(&cfg.replica)?;
     eprintln!(
@@ -2987,10 +3094,8 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
-        r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
-        r = tokio::spawn(crate::spawn::spawn_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
-        r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
-        r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
+        r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),
+        r = above(host.clone()) => r,
         why = health_watchdog(START_LIMIT, QUIET_LIMIT, &host.health_at, &host.health_step) => {
             // Not `bail!`: returning drops the runtime, which waits for a thread stuck in a
             // blocking call (a `statvfs` that never returns), so the host would not end (#1246).
@@ -3251,6 +3356,65 @@ impl<T> Job<T> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_tree_an_agent_made_itself_is_not_locked_by_its_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = |name: &str, command: Option<&str>| {
+            let gd = tmp.path().join(format!("{name}.git"));
+            let wt = tmp.path().join(name);
+            std::fs::create_dir_all(&gd).unwrap();
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+            let path = wt.to_string_lossy().into_owned();
+            assert!(crate::born::record(&crate::born::Birth {
+                path: path.clone(),
+                agent: "a".into(),
+                session: None,
+                task: None,
+                at: chrono::Utc::now(),
+                command: command.map(str::to_string),
+            }));
+            path
+        };
+        let spawned = tree("spawned", None);
+        let own = tree("own", Some("git worktree add ../own"));
+        let all = [(spawned.clone(), true), (own.clone(), true)];
+        let owners = std::collections::HashMap::from([(own.clone(), vec!["a".to_string()])]);
+        let locked = super::locked_trees(vec![], &all, &owners);
+        assert_eq!(locked, [("a".to_string(), spawned)]);
+        // Assigned to an agent, it is that agent's tree like any other.
+        let locked = super::locked_trees(vec![("b".into(), Some(own.clone()))], &[], &owners);
+        assert_eq!(locked, [("b".to_string(), crate::scan::real(&own))]);
+    }
+
+    #[test]
+    fn an_event_the_hub_cannot_read_is_told_apart_from_one_it_refuses() {
+        let good = serde_json::json!({
+            "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "v": 1, "ts": "2026-01-01T00:00:00Z",
+            "type": "host.health", "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+            "data": {"host": "h", "disk_free": 1, "disk_total": 2, "agents": 0},
+        });
+        assert!(crate::event::parse_strict(&good).is_ok());
+        let why = |at: &str, key: &str, value: serde_json::Value| {
+            let mut e = good.clone();
+            e.pointer_mut(at).unwrap()[key] = value;
+            match crate::event::parse_strict(&e) {
+                Err(crate::event::Reject::BadRequest(m)) => m,
+                other => panic!("{other:?}"),
+            }
+        };
+        for newer in [
+            why("/data", "a_later_field", 1.into()),
+            why("", "type", "a.later_type".into()),
+            why("", "a_later_key", 1.into()),
+            why("", "v", 2.into()),
+        ] {
+            assert!(super::unreadable(&newer), "{newer}");
+        }
+        let other = why("", "project", "".into());
+        assert!(!super::unreadable(&other), "{other}");
+    }
+
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -4089,6 +4253,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -4249,65 +4414,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    pub(super) const DIALOG: &str = "Bash command\n  rm -rf build\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently\n\nEsc to cancel";
-
-    #[test]
-    fn dialog_open_sees_a_permission_menu_and_not_prose() {
-        assert!(crate::stuck::dialog_open(DIALOG));
-        assert!(crate::stuck::dialog_open("Which?\n❯ 1. A\n  2. B"));
-        assert!(!crate::stuck::dialog_open(
-            "⏺ I will ask: Do you want to proceed? later\n\n────────────\n❯ \n────────────"
-        ));
-        // A turn that ends on its own question, indented as a message's later lines are.
-        assert!(!crate::stuck::dialog_open(
-            "⏺ Done, PR #12 is up.\n\n  Do you want to merge it now, or wait for review?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
-        ));
-        assert!(crate::stuck::dialog_open(
-            "│ Do you want to proceed?\n│ ❯ 1. Yes\n│   2. No\n│ Esc to cancel"
-        ));
-        // An agent's own numbered list, then its question.
-        assert!(!crate::stuck::dialog_open(
-            "⏺ Two ways on:\n\n  1. Merge now.\n  2. Wait for review.\n\n  Do you want to merge it now?\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
-        ));
-        assert!(!crate::stuck::dialog_open("────────────\n❯ \n────────────"));
-        // A past human prompt that starts with a number, the input line below it.
-        assert!(!crate::stuck::dialog_open(
-            "❯ 0.9.5 broke the ring, look\n\n⏺ Looking.\n\n────────────\n❯ \n────────────\n  ? for shortcuts"
-        ));
-        assert!(!crate::stuck::dialog_open(
-            "› 1. Fix the ring\n\n• Fixing.\n\n› Ask Codex to do anything\n\n  gpt medium · Ready"
-        ));
-        // The footer alone, its cursor's option out of the tail.
-        assert!(crate::stuck::dialog_open(&format!(
-            "❯ 1. main{}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel",
-            "\n    preview".repeat(30)
-        )));
-        // Fixtures from rotate.rs (`/exit`), spawn.rs (claude's select, codex's switch picker and
-        // hooks dialog).
-        for screen in [
-            "  Background work is running\n  ❯ 1. Exit and stop tasks\n    2. Move to background and exit\n    3. Stay\n  Enter to confirm · Esc to cancel\n",
-            " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n",
-            "\n  Approaching rate limits\n  Switch to gpt-5.4-mini for lower credit usage?\n\n› 1. Switch to gpt-5.4-mini   Uses fewer credits for upcoming turns\n  2. Keep current model\n\n  Press enter to confirm or esc to go back\n",
-            "  Hooks need review\n\n  1 hook is new or changed.\n\n› 1. Review hooks\n  2. Trust all and continue\n\n  enter confirm · esc skip\n",
-        ] {
-            assert!(crate::stuck::dialog_open(screen), "{screen}");
-        }
-        // A tall question with the cursor moved to option 2 and option 1 out of the tail: the
-        // cursor alone, and the footer alone, each show it.
-        let tall = format!(
-            "  1. main{}\n❯ 2. dev\n  3. Type something.",
-            "\n    preview".repeat(30)
-        );
-        assert!(crate::stuck::dialog_open(&tall));
-        assert!(crate::stuck::dialog_open(&format!(
-            "{tall}\n\nEnter to select · ↑/↓ to navigate · Esc to cancel"
-        )));
-        let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
-        assert!(
-            !crate::stuck::dialog_open(&old),
-            "a dialog scrolled far up is history"
-        );
-    }
+    pub(crate) const DIALOG: &str = "Bash command\n  rm -rf build\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently\n\nEsc to cancel";
 
     #[tokio::test]
     async fn a_screen_verdict_from_a_state_herdr_has_left_is_dropped() {
@@ -4382,6 +4489,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_grok_at_its_usage_limit_stays_blocked_while_herdr_lists_it_done() {
+        // #1693: herdr calls the pane `done`, and every listing says so again.
+        let dir = tempfile::tempdir().unwrap();
+        let limited = "  ┃  You've hit your usage limit\n  ┃\n  ┃  1 (○) View Usage\n  ┃  3 (○) Try Again\n  ┃\n";
+        let (host, fake, _) = fake_host(dir.path(), "done", "grok", (limited, false)).await;
+        caught_up(&host, &fake, ("done", AgentState::Done)).await;
+        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
+        host.program_screens(&host.view().unwrap().state).await;
+        assert_eq!(state(&host), AgentState::Blocked);
+        let v = host.view().unwrap();
+        assert_eq!(
+            v.state.episodes["agent:h/s/a"].cause.kind(),
+            crate::event::StuckCause::Quota
+        );
+        let pane = host.panes.read().agents().next().unwrap().0.clone();
+        let info = json!({ "name": "a", "agent": "grok", "agent_status": "done" });
+        let list = || async {
+            let hub = host.view().unwrap();
+            host.agent_listed(&pane, &info, Some(&hub.state), Instant::now())
+                .await;
+        };
+        list().await;
+        assert_eq!(state(&host), AgentState::Blocked);
+        // The box dismissed: herdr's word stands again.
+        *fake.screen.lock().unwrap() = "  ╭──╮\n  │ ❯│\n  ╰──╯\n".into();
+        list().await;
+        assert_eq!(state(&host), AgentState::Done);
+    }
+
+    #[tokio::test]
     async fn a_codex_herdr_calls_done_is_blocked_on_quota_at_its_usage_limit() {
         // #335: herdr calls a Codex pane at its usage-limit notice `done`. The screen decides.
         let dir = tempfile::tempdir().unwrap();
@@ -4408,7 +4545,7 @@ pub(crate) mod tests {
         let detail = sig.detail.as_str();
         assert!(detail.starts_with("usage limit resets in 12"), "{detail}");
         assert_eq!(
-            crate::stuck::retry_in(detail).map(|d| d.num_minutes() / 10),
+            crate::program::screen::retry_in(detail).map(|d| d.num_minutes() / 10),
             Some(12),
             "the quota cause reads its reset back: {detail}"
         );
@@ -4429,6 +4566,23 @@ pub(crate) mod tests {
             fake.prompts.lock().unwrap().is_empty(),
             "not typed at its limit"
         );
+        // #1605: herdr's `done` again (a catch-up read after a lost watch) replaces the block
+        // until the next screen pass. The notice is still on the screen.
+        fake.set("done").await;
+        assert!(until(|| state(&host) == AgentState::Done).await);
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed at its limit on herdr's word"
+        );
+        // The limit is over: rung without waiting for a screen pass.
+        *fake.screen.lock().unwrap() = "› Ask Codex to do anything\n".into();
+        let rung = || {
+            host.wake.notify_one();
+            !fake.prompts.lock().unwrap().is_empty()
+        };
+        assert!(until(rung).await, "rung at its prompt");
     }
 
     #[tokio::test]
@@ -4442,25 +4596,20 @@ pub(crate) mod tests {
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&screen, false)).await;
         caught_up(&host, &fake, ("working", AgentState::Working)).await;
-        let mut s = host.view().unwrap().state.clone();
-        let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
-        s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
-        s.episodes.insert(
-            "agent:h/s/a".into(),
-            crate::state::signalled(
-                "rate_limit",
-                Some("rate limit resets in 10 minutes"),
-                "devin",
-                ago(11),
-            )
-            .unwrap(),
-        );
-        host.program_screens(&s).await;
+        // In the log, not in a copy of the state: the delivery reads the recorded reset too (#1605).
+        let limit = Known::AgentSignal(AgentSignal {
+            agent: "agent:h/s/a".into(),
+            program: "devin".into(),
+            signal: "rate_limit".into(),
+            detail: Some("rate limit resets in 0 minutes".into()),
+        });
+        assert!(host.publish(host.presence(limit)).await);
+        host.program_screens(&host.view().unwrap().state).await;
         let v = host.view().unwrap();
         assert_eq!(v.state.agents["agent:h/s/a"].state, AgentState::Idle);
         assert_eq!(
             types(&host).iter().filter(|t| *t == "agent.signal").count(),
-            0 // the recorded one stands
+            1 // the recorded one stands
         );
         host.wake.notify_one();
         assert!(
@@ -4912,6 +5061,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -4980,6 +5130,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5039,6 +5190,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5080,6 +5232,8 @@ pub(crate) mod tests {
                     renames: None,
                     succeeds: None,
                     scanned_at: None,
+                    heavy_running: None,
+                    homebrew: None,
                 })),
             )
             .into_event();
@@ -5160,6 +5314,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5176,6 +5331,49 @@ pub(crate) mod tests {
         assert!(capped);
         assert_eq!(host.replica.lock().unwrap().len().unwrap(), 100);
         assert_eq!(std::fs::read_to_string(spool).unwrap().lines().count(), 1);
+    }
+
+    /// #1526: `stream` is set while the hub's events are followed and cleared when that ends.
+    #[tokio::test]
+    async fn the_hosts_stream_ends_with_the_hubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let gone = Arc::new(tokio::sync::Notify::new());
+        let end = gone.clone();
+        let app = axum::Router::new()
+            .route("/events", axum::routing::get(async || "[]"))
+            .route(
+                "/events/stream",
+                axum::routing::get(move || async move { end.notified().await }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+            heavy_root: None,
+        };
+        let client = Client::new(&base, "t".into(), dir.path().join("spool.jsonl"));
+        let replica = Store::open(&cfg.replica).unwrap();
+        let host = Arc::new(Host::new(cfg, client, replica));
+        assert!(host.stream.lock().unwrap().is_none());
+        let h = host.clone();
+        let sync = tokio::spawn(async move { h.sync_once().await });
+        assert!(until(|| host.stream.lock().unwrap().is_some()).await);
+        gone.notify_one();
+        assert!(sync.await.unwrap().is_err());
+        assert!(host.stream.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -5218,6 +5416,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5265,6 +5464,7 @@ pub(crate) mod tests {
             checkouts: Default::default(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

@@ -1,0 +1,181 @@
+//! How an agent program is started, resumed and made the coordinator. Here is what the programs
+//! share, and the questions the fleet asks by `kind`; an unknown kind gets the answer that stands
+//! here.
+
+use std::path::Path;
+
+use anyhow::Result;
+
+use super::Program;
+use crate::event::Level;
+
+/// How the fleet starts one program.
+pub(crate) struct Start {
+    pub setup: Setup,
+    /// The variable that moves its own folder, and that folder's name in the home directory; a
+    /// checkout has one of that name too. `None`: the fleet does not know where its skills are.
+    pub home: Option<(&'static str, &'static str)>,
+    pub before_brief: BeforeBrief,
+    /// The arguments a start in a fresh tree needs beside the profile's own, once whatever else
+    /// it needs is done: mostly the answer to "do you trust this folder?", which would hold the
+    /// brief.
+    pub args: Option<StartArgs>,
+    /// The flag that names its log file, for a program that writes a failure only there: the
+    /// host gives each agent a file it can watch, and a profile may not choose one.
+    pub log_flag: Option<&'static str>,
+    /// The arguments that take up a session again with those it was started with. `None`: it
+    /// cannot be restarted with its conversation kept.
+    pub resume: Option<ResumeArgs>,
+    /// The word before a session's id that resumes it, in a command shown to a person.
+    pub resume_word: &'static str,
+    pub coordinator: Coordinator,
+    /// The provider T3 Code runs it as. `None`: T3 Code does not start it.
+    pub t3code: Option<&'static str>,
+}
+
+pub(crate) type StartArgs = fn(&At<'_>) -> Result<Vec<String>>;
+/// The session's id and the arguments it was started with.
+pub(crate) type ResumeArgs = fn(&str, &[String]) -> Vec<String>;
+
+/// Where a program is started: what `Start::args` may look at.
+pub(crate) struct At<'a> {
+    /// The agent's tree as given, and with every link in it resolved.
+    pub tree: &'a str,
+    pub real: String,
+    /// The home directory; a test's own.
+    pub home: Option<&'a Path>,
+    pub level: Option<Level>,
+    /// The profile's arguments.
+    pub args: &'a [String],
+}
+
+/// Whose settings the fleet can read and replace for one run (`lean.rs`): a format, so another
+/// program with the same one gives the same answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// It starts with the operator's own, whatever they hold.
+    Untouched,
+    /// Claude Code's `settings.json` and `.claude.json`: it starts lean, keeps MCP servers by
+    /// name, says which folders it trusts, and runs the fleet's hooks and status line.
+    Claude,
+    /// Codex's `config.toml`: its browser servers are switched off by `-c`.
+    Codex,
+}
+
+/// What must be seen on the screen before the brief is typed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BeforeBrief {
+    /// Nothing: no startup screen of it is known to take keys as answers.
+    Nothing,
+    /// None of its known blocking screens shows.
+    NoBlockingScreen,
+    /// Its own input box shows, before every key. Stricter: a dialog with a new wording holds the
+    /// brief too (#487).
+    InputBox,
+}
+
+/// How the program is started as the coordinator.
+#[derive(Clone, Copy)]
+pub(crate) enum Coordinator {
+    /// It is not.
+    No,
+    /// By `setup::claude_argv`: the prompt from a file, in a pane or here. It can hand the role
+    /// to a fresh session of itself.
+    PromptFile,
+    /// With these arguments for the prompt and the first message, in the current terminal.
+    Args(fn(String, &str) -> Vec<String>),
+}
+
+/// What happens to an argument of the old session's start (`kept`).
+pub(super) enum Old {
+    Keep,
+    Drop,
+    /// It goes with its value, if one follows.
+    DropWithValue,
+}
+
+/// The arguments of the old start that the new one repeats: no session choice, no opening prompt.
+pub(super) fn kept(args: &[String], old: impl Fn(&str) -> Old) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = args.iter().peekable();
+    while rest.next_if(|a| !a.starts_with('-')).is_some() {}
+    while let Some(a) = rest.next() {
+        let what = match a.as_str() {
+            "--continue" | "--fork-session" => Old::Drop,
+            a => old(a),
+        };
+        match what {
+            Old::Keep => out.push(a.clone()),
+            Old::Drop => {}
+            Old::DropWithValue => {
+                rest.next_if(|v| !v.starts_with('-'));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn setup_of(kind: &str) -> Setup {
+    Program::of(kind).map_or(Setup::Untouched, |p| p.start.setup)
+}
+
+/// Whether the fleet reads and replaces Claude Code's settings for this program.
+pub(crate) fn claude_setup(kind: &str) -> bool {
+    setup_of(kind) == Setup::Claude
+}
+
+pub(crate) fn before_brief(kind: &str) -> BeforeBrief {
+    Program::of(kind).map_or(BeforeBrief::Nothing, |p| p.start.before_brief)
+}
+
+/// The arguments that resume `session` with what `args` started: the old session choice and the
+/// opening prompt go, everything else stays. `None` when `kind` cannot be resumed.
+pub(crate) fn resume_args(kind: &str, session: &str, args: &[String]) -> Option<Vec<String>> {
+    let resume = Program::of(kind)?.start.resume?;
+    // Claude takes its opening after `--`; a hand start may put it first.
+    let args = args.split(|a| a == "--").next().unwrap_or_default();
+    Some(resume(session, args))
+}
+
+/// The command a person types to resume `session`.
+pub(crate) fn resume_command(kind: &str, session: &str) -> String {
+    let word = Program::of(kind).map_or("--resume", |p| p.start.resume_word);
+    format!("{kind} {word} {session}")
+}
+
+/// Whether the program can hand the coordinator's role to a fresh session of itself.
+pub(crate) fn rotates(kind: Option<&str>) -> bool {
+    kind.and_then(Program::of)
+        .is_some_and(|p| matches!(p.start.coordinator, Coordinator::PromptFile))
+}
+
+/// Whether `args` choose the log file the host assigns this program (`Start::log_flag`).
+pub(crate) fn chosen_log(kind: &str, args: &[String]) -> Option<&'static str> {
+    let flag = Program::of(kind)?.start.log_flag?;
+    let sets = |a: &String| {
+        a.strip_prefix(flag)
+            .is_some_and(|r| r.is_empty() || r.starts_with('='))
+    };
+    args.iter().any(sets).then_some(flag)
+}
+
+/// Profile arguments that would undo the lean start: claude's MCP and Chrome switches, a codex
+/// `-c mcp_servers.…` override.
+pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
+    let flag = |a: &str, f: &str| a == f || a.starts_with(&format!("{f}="));
+    let setup = setup_of(kind);
+    args.iter()
+        .find(|a| match setup {
+            Setup::Claude => [
+                "--mcp-config",
+                "--strict-mcp-config",
+                "--chrome",
+                "--no-chrome",
+            ]
+            .iter()
+            .any(|f| flag(a, f)),
+            Setup::Codex => a.contains("mcp_servers"),
+            Setup::Untouched => false,
+        })
+        .map(String::as_str)
+}

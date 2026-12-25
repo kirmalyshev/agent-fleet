@@ -2,8 +2,11 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago} from '../fleet.ts';
 import {Page} from '../Page.tsx';
+import type {Disk} from '../freed.ts';
+import {PlainWords} from '../PlainWords.tsx';
 import {hostRows, hubFacts, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
+import {DiskCard} from './DiskCard.tsx';
 import {Facts} from './Facts.tsx';
 import {Failures} from './Failures.tsx';
 import {Hint} from './marks.tsx';
@@ -73,11 +76,17 @@ const COLUMNS: Column<Row>[] = [
 export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
   const fleet = board as Rest;
   const stats = useAsked<Stats>('/stats?since=86400', token, 30_000);
+  // A hub from before answers 404: no card then.
+  const disk = useAsked<Disk>('/disk', token, 60_000);
+  const rows = hostRows(fleet, stats, filter);
   return (
     <Page title={title} summary="The machines of the fleet: load, memory, disk and when each last reported." filter={filter} onFilter={onFilter}>
       <VStack gap={4}>
         <Facts facts={hubFacts(stats)} />
-        <Sheet rows={hostRows(fleet, stats, filter)} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
+        {/* A sentence with a command in it: a line of its own, not a narrow column's. */}
+        {rows.filter(h => h.cannotStart).map(h => <Dim key={h.key}><PlainWords text={`${h.key}: ${h.cannotStart}`} /></Dim>)}
+        <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
+        {disk && <DiskCard disk={disk} />}
       </VStack>
     </Page>
   );

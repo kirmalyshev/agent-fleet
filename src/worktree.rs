@@ -30,18 +30,20 @@ pub struct Pr {
 }
 
 /// Why `branch` at `tip` may be deleted, or `None` to keep it. `in_main`: the tip is an ancestor
-/// of the default branch; `pushed`: `origin/<branch>` contains it.
+/// of the default branch; `pushed`: `origin/<branch>` contains it; `behind`: its commits are on
+/// no remote and `in_merged_pr` finds them all in a merged PR of the branch.
 pub fn stale(
     branch: &str,
     tip: &str,
     prs: &[Pr],
     in_main: bool,
     pushed: bool,
+    behind: impl FnOnce() -> bool,
 ) -> Option<&'static str> {
     let mine = || prs.iter().filter(|p| p.branch == branch);
     if mine().any(|p| p.state == "OPEN") {
         None
-    } else if mine().any(|p| p.tip == tip) {
+    } else if mine().any(|p| p.tip == tip) || behind() {
         // Before `in main`: a PR merged with a merge commit has its tip in main too, and is done.
         Some("pr")
     } else if in_main {
@@ -51,6 +53,91 @@ pub fn stale(
     } else {
         None
     }
+}
+
+/// Whether every commit up to `tip` is in a merged PR of `branch`: `tip` is that PR's head or
+/// an ancestor of it (#1896; GitHub may add commits to a branch after the last push). Only the
+/// PR's own head commit proves it, fetched from `refs/pull/<n>/head` when the repository lacks
+/// it. `Err`: a head could not be read, which proves nothing. A closed PR, and a PR of another
+/// branch, prove nothing here.
+pub(crate) fn in_merged_pr(
+    tree: &Path,
+    branch: &str,
+    tip: &str,
+    prs: &[Pr],
+) -> Result<bool, String> {
+    let has = |sha: &str| git(tree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some();
+    let mut unread = Ok(false);
+    for p in prs
+        .iter()
+        .filter(|p| p.state == "MERGED" && p.branch == branch)
+    {
+        if p.tip == tip {
+            return Ok(true);
+        }
+        if !p.tip.bytes().all(|b| b.is_ascii_hexdigit()) {
+            unread = Err(format!("PR #{}'s head is no commit id", p.number));
+            continue;
+        }
+        if !has(&p.tip) {
+            fetch_pr_head(tree, p.number);
+            if !has(&p.tip) {
+                unread = Err(format!("PR #{}'s head could not be fetched", p.number));
+                continue;
+            }
+        }
+        // A replace ref must not make up the ancestry.
+        let args = [
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            tip,
+            &p.tip,
+        ];
+        if git(tree, &args).is_some() {
+            return Ok(true);
+        }
+    }
+    unread
+}
+
+/// Fetches PR `number`'s head commit from `origin`, moving no ref. The caller looks for the
+/// commit, so a failure needs no answer here.
+fn fetch_pr_head(tree: &Path, number: u64) {
+    let head = format!("refs/pull/{number}/head");
+    let mut c = crate::git::untrusted(
+        tree,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "origin",
+            &head,
+        ],
+    );
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    let _ = crate::kill::limited_sync(c, GIT_LIMIT);
+}
+
+/// The merged PRs of `slug` whose head branch is `branch`, anyone's.
+pub(crate) fn merged_prs_of(
+    gh: &str,
+    slug: &str,
+    branch: &str,
+    limit: std::time::Duration,
+) -> Result<Vec<Pr>> {
+    let mut c = std::process::Command::new(gh);
+    c.args([
+        "pr", "list", "-R", slug, "--head", branch, "--state", "merged",
+    ])
+    .args(["--json", "headRefName,state,headRefOid,number"]);
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")
 }
 
 /// What a removal is judged on: this fleet's state, and the other instances' on this machine.
@@ -155,7 +242,7 @@ fn blocked(
     } else if !crate::tree::may_retire(tree, chrono::Utc::now(), chrono::Duration::zero()) {
         Some(match tree {
             crate::tree::Tree::Held { owners } => {
-                let names: Vec<&str> = owners.iter().map(|a| crate::host::short(a)).collect();
+                let names: Vec<&str> = owners.iter().map(|a| crate::agent_id::short(a)).collect();
                 format!("{} works in it", names.join(", "))
             }
             crate::tree::Tree::Claimed { .. } | crate::tree::Tree::Booting { .. } => {
@@ -192,20 +279,16 @@ fn marker_of(own: &Ownership, path: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-/// Past `SPAWN_KEPT`, how much older a marker must be before the state's silence about its agent
-/// means anything.
-pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
-
 /// Why the marker of `agent`, which this fleet's state does not know, still keeps the tree at
 /// `path`; `None` once the agent is proven gone: the marker is older than the state remembers a
 /// spawn, and no instance on this machine knows the agent (an up agent is never forgotten).
 fn marker_holds(own: &Ownership, path: &str, agent: &str) -> Option<String> {
-    let name = crate::host::short(agent);
+    let name = crate::agent_id::short(agent);
     let written = crate::scan::worktree_gitdir(path)
         .and_then(|d| std::fs::metadata(d.join(crate::scan::SPAWN_MARK)).ok())
         .and_then(|m| m.modified().ok());
     let age = written.map(|t| chrono::Utc::now() - chrono::DateTime::<chrono::Utc>::from(t));
-    if age.is_none_or(|age| age <= crate::state::SPAWN_KEPT + MARK_MARGIN) {
+    if age.is_none_or(|age| age <= crate::state::SPAWN_KEPT + crate::state::MARK_MARGIN) {
         return Some(format!(
             "marked for {name}, which the fleet state does not know, too recently to be gone"
         ));
@@ -338,7 +421,8 @@ pub fn repos(
     let reported = s.worktrees.values().filter(|w| w.state.host == host);
     for dir in reported.map(|w| PathBuf::from(&w.state.repo)).chain(here) {
         if seen.insert(real(&dir)) {
-            let slug = crate::spawn::slug_of(&dir).unwrap_or_else(|| dir.display().to_string());
+            let slug =
+                crate::fleet_config::slug_of(&dir).unwrap_or_else(|| dir.display().to_string());
             out.push((slug, dir));
         }
     }
@@ -363,9 +447,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn git_within(dir: &Path, args: &[&str], limit: std::time::Duration) -> Option<String> {
-    let mut c = std::process::Command::new("git");
-    c.arg("-C").arg(dir).args(args);
-    let out = crate::kill::limited_sync(c, limit).ok()?;
+    let out = crate::kill::limited_sync(crate::git::command(dir, args), limit).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -381,7 +463,7 @@ const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Your PRs in `slug`: one `gh pr list`, killed (with its process group) past `GH_LIST_LIMIT`.
 /// `AGENT_FLEET_GH` names the binary.
 pub fn prs(slug: &str) -> Result<Vec<Pr>> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     prs_with(&gh, slug, GH_LIST_LIMIT)
 }
 
@@ -421,7 +503,7 @@ const OPEN_HEADS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Every open PR of `slug`, anyone's, drafts included: one `gh pr list`. An Err is no answer.
 pub fn open_heads(slug: &str) -> Result<Vec<OpenHead>> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     open_heads_with(&gh, slug, OPEN_HEADS_WAIT)
 }
 
@@ -516,8 +598,8 @@ pub(crate) async fn idle_tree(
         Err(e) => return Idle::Keep(Keep::unproven(e)),
     };
     if let Some(&pid) = seen.holders.first() {
-        let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .map_or_else(|_| String::new(), |c| format!(" ({})", c.trim()));
+        let name = crate::platform::glance(pid)
+            .map_or_else(String::new, |g| format!(" ({})", g.name.trim()));
         return Idle::Keep(Keep::in_use_by(pid, &name));
     }
     let tip = match crate::sweep::vet(tree, pr_head).await {
@@ -612,7 +694,7 @@ fn unowned(
         let hosts: BTreeSet<&str> = s.hosts.keys().map(String::as_str).chain([host]).collect();
         let marked = marked.as_deref().filter(|a| knows(s, a));
         for host in hosts {
-            let agents = crate::doctor::workers(s)
+            let agents = crate::state::workers(s)
                 .remove(&worktree_key(host, path))
                 .unwrap_or_default();
             let tree = tree_at(s, host, path, &agents, now, &|_| marked.map(str::to_string));
@@ -702,7 +784,7 @@ fn judge(
         None => (crate::tree::Tree::Foreign, Some("agents unknown".into())),
         Some(own) => {
             let s = &own.state;
-            let agents = crate::doctor::workers(s)
+            let agents = crate::state::workers(s)
                 .remove(&worktree_key(host, path))
                 .unwrap_or_default();
             let (marked, unknown) = marker_of(own, path);
@@ -739,7 +821,7 @@ fn knows(s: &State, agent: &str) -> bool {
     s.agents.contains_key(agent)
         || s.agents.away_since(agent).is_some()
         || s.renamed.contains_key(agent)
-        || crate::spawn::find_spawn_entry(s, agent).is_some()
+        || crate::state::find_spawn_entry(s, agent).is_some()
 }
 
 /// Whether the worktree at `path` of the checkout `repo` may be removed, read now: the leftovers
@@ -949,7 +1031,15 @@ async fn scan(
         let remote = format!("refs/remotes/origin/{b}");
         let pushed = git(dir, &["rev-parse", "-q", "--verify", &remote]).is_some()
             && ancestor(dir, tip, &remote);
-        stale(b, tip, &prs, ancestor(dir, tip, &base), pushed)
+        let in_main = ancestor(dir, tip, &base);
+        // Asked of a tip on no remote alone: a tree just made off another branch is not done.
+        let behind = || {
+            !in_main
+                && !pushed
+                && git(dir, &["branch", "-r", "--contains", tip]).is_some_and(|o| o.is_empty())
+                && in_merged_pr(dir, b, tip, &prs) == Ok(true)
+        };
+        stale(b, tip, &prs, in_main, pushed, behind)
     };
     let mut rows = Vec::new();
     for (i, (path, tip, branch)) in crate::scan::parse_worktrees(&list).into_iter().enumerate() {
@@ -1092,7 +1182,7 @@ pub async fn run(
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
     let host = fleet.host();
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::gh::bin();
     let procs = crate::scan::table();
     // Process groups and start times, which every platform reports: what `dev` records.
     let groups = Procs::read();
@@ -1559,27 +1649,49 @@ mod tests {
             pr("open", "MERGED", "t3"),
             pr("moved", "MERGED", "old"),
         ];
-        assert_eq!(stale("merged", "t1", &prs, false, false), Some("pr"));
         assert_eq!(
-            stale("merged", "t1", &prs, true, true),
+            stale("merged", "t1", &prs, false, false, || false),
+            Some("pr")
+        );
+        assert_eq!(
+            stale("merged", "t1", &prs, true, true, || false),
             Some("pr"),
             "merge commit"
         );
-        assert_eq!(stale("closed", "t2", &prs, false, false), Some("pr"));
         assert_eq!(
-            stale("open", "t3", &prs, true, true),
+            stale("closed", "t2", &prs, false, false, || false),
+            Some("pr")
+        );
+        assert_eq!(
+            stale("open", "t3", &prs, true, true, || false),
             None,
             "an open PR is kept"
         );
         assert_eq!(
-            stale("moved", "new", &prs, false, false),
+            stale("moved", "new", &prs, false, false, || false),
             None,
             "commits after the PR"
         );
-        assert_eq!(stale("moved", "new", &prs, false, true), Some("pushed"));
-        assert_eq!(stale("fresh", "t", &prs, true, false), Some("in main"));
         assert_eq!(
-            stale("local", "t", &prs, false, false),
+            stale("moved", "new", &prs, false, true, || false),
+            Some("pushed")
+        );
+        assert_eq!(
+            stale("fresh", "t", &prs, true, false, || false),
+            Some("in main")
+        );
+        assert_eq!(
+            stale("moved", "new", &prs, false, false, || true),
+            Some("pr"),
+            "behind the merged head"
+        );
+        assert_eq!(
+            stale("open", "new", &prs, false, false, || true),
+            None,
+            "an open PR is kept"
+        );
+        assert_eq!(
+            stale("local", "t", &prs, false, false, || false),
             None,
             "local-only commits"
         );
@@ -1866,7 +1978,7 @@ mod tests {
     #[test]
     fn a_live_agents_worktree_is_kept_and_named() {
         let s = state_with("/w/c-1", "/w/c-1/src");
-        let agents = crate::doctor::workers(&s)
+        let agents = crate::state::workers(&s)
             .remove(&worktree_key("h", "/w/c-1"))
             .unwrap();
         assert_eq!(
@@ -1884,7 +1996,7 @@ mod tests {
             "c-1 works in it"
         );
         let s = state_with("/w/c-1", "/elsewhere");
-        assert!(crate::doctor::workers(&s).is_empty());
+        assert!(crate::state::workers(&s).is_empty());
     }
 
     #[test]

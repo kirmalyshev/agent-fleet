@@ -3,6 +3,7 @@
 //! presence loop that feed them.
 
 use super::*;
+use crate::state::MUX_SUBJECT;
 
 /// The workspace label a rename from `old` to `new` gives `label`, when the spawn made it: the
 /// bare name, or the name and its issue (`spawn::label_of`: `name #12`), which keeps its suffix.
@@ -231,7 +232,17 @@ impl Host {
             }
         }
         self.note_session(&agent, pane, info, asked);
-        let state = agent_state(&info["agent_status"]);
+        let mut state = agent_state(&info["agent_status"]);
+        // herdr's word does not follow a notice the screen shows (#310, #335): a pane held
+        // `blocked` stays so while it does, or every listing would undo `program_screens`.
+        if matches!(state, AgentState::Done | AgentState::Idle)
+            && write
+                .running(pane)
+                .is_some_and(|l| l.state == AgentState::Blocked)
+            && self.notice_stands(pane, info["agent"].as_str()).await
+        {
+            state = AgentState::Blocked;
+        }
         // The same agent re-detected keeps its counter, so a delivery in flight still sees it.
         let held = write
             .running(pane)
@@ -306,9 +317,22 @@ impl Host {
         epoch
     }
 
+    /// Whether `pane`'s screen still shows a notice that blocks its `kind` of program.
+    async fn notice_stands(&self, pane: &str, kind: Option<&str>) -> bool {
+        let Some(read) = kind.and_then(crate::program::screen::screen_reader) else {
+            return false;
+        };
+        let tz = *chrono::Local::now().offset();
+        crate::stuck::screen_of(self, pane)
+            .await
+            .filter(|t| !crate::program::screen::dialog_open(t))
+            .and_then(|t| read(&t, chrono::Utc::now(), tz))
+            .is_some_and(|s| s.state == AgentState::Blocked)
+    }
+
     /// Tests relist a pane without opening an inventory.
     #[cfg(test)]
-    async fn agent_listed(
+    pub(super) async fn agent_listed(
         &self,
         pane: &str,
         info: &Value,
@@ -526,10 +550,7 @@ impl Host {
         // After a herdr restart the shell is in a new pane: the program ended all the same.
         self.ended(&agent);
         self.publish_cleared(&agent).await;
-        let resume = match sess.kind.as_str() {
-            "codex" => format!("codex resume {}", sess.id),
-            k => format!("{k} --resume {}", sess.id),
-        };
+        let resume = crate::program::start::resume_command(&sess.kind, &sess.id);
         let name = short(&agent);
         let text = format!(
             "{name} is back at its shell in {pane} after a herdr restart; nothing was started. Resume it with: herdr pane run {pane} '{resume}'"
@@ -591,7 +612,7 @@ impl Host {
             .roles
             .get(agent)
             .and_then(|r| r.lead.clone())
-            .or_else(|| crate::spawn::find_spawn(s, agent).map(crate::spawn::lead_of));
+            .or_else(|| crate::state::find_spawn(s, agent).map(crate::state::lead_of));
         vec![lead.unwrap_or_else(|| COORDINATOR.into())]
     }
 
@@ -647,7 +668,7 @@ impl Host {
         {
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 agent: old,
-                reason: Some(format!("adopted as {}", crate::spawn::short(&new))),
+                reason: Some(format!("adopted as {}", crate::agent_id::short(&new))),
                 session,
             })))
             .await;
@@ -691,7 +712,7 @@ impl Host {
             };
             let report = self.next_report.fetch_add(1, Ordering::Relaxed);
             let mut write = self.panes.write().await;
-            let name = crate::spawn::short(new);
+            let name = crate::agent_id::short(new);
             // Done once the record has the new id and herdr the new name.
             let Some(mut l) = write.running(&pane).filter(|l| {
                 l.agent == *old || (l.agent == *new && l.name.as_deref() != Some(name))
@@ -708,7 +729,7 @@ impl Host {
             failed.remove(&pane);
             {
                 let params = json!({ "target": pane, "name": name });
-                let old_name = crate::spawn::short(old);
+                let old_name = crate::agent_id::short(old);
                 // The pane and then its own workspace (#795).
                 let call = async {
                     herdr_call(&self.cfg.mux, "agent.rename", params).await?;
@@ -877,6 +898,12 @@ impl Host {
                     self.stop_scratch_leaks(v, &l.agent).await;
                 }
                 crate::tmpdir::remove_logged(&d);
+                // A test's host never reads the machine's own folders.
+                if !cfg!(test)
+                    && let Some(home) = crate::tmpdir::home()
+                {
+                    crate::scan::remove_sandbox_leftovers(&crate::scan::grok_home(&home));
+                }
             }
         }
         if let Some((repo, wt, issue)) = target {
@@ -1185,7 +1212,7 @@ impl Host {
         for (pane, epoch, was) in panes {
             let Some(job) = crate::stuck::screen_of(self, &pane)
                 .await
-                .filter(|t| !crate::stuck::dialog_open(t))
+                .filter(|t| !crate::program::screen::dialog_open(t))
                 .map(|t| crate::stuck::background_shell(&t))
             else {
                 continue;
@@ -1217,8 +1244,6 @@ impl Host {
         loop {
             let started = Instant::now();
             if let Err(err) = self.presence_once().await {
-                let what = "The watch on herdr's panes stopped. It is started again.";
-                self.failed(Counted::Herdr, "presence", what);
                 eprintln!("agent-fleet host: presence: {err:#}; again in {wait:?}");
             }
             if started.elapsed() > Duration::from_secs(60) {
@@ -1230,13 +1255,28 @@ impl Host {
     }
 
     async fn presence_once(self: &Arc<Self>) -> Result<()> {
-        let pong = herdr_call(&self.cfg.mux, "ping", json!({})).await?;
+        let pong = herdr_call(&self.cfg.mux, "ping", json!({}))
+            .await
+            .inspect_err(|_| {
+                self.mux_unreached(&self.cfg.mux.unreached(&self.cfg.session));
+            })?;
         if pong["protocol"].as_u64() != Some(HERDR_PROTOCOL) {
+            self.mux_unreached(
+                "herdr speaks a protocol this agent-fleet build does not know. Update one of them.",
+            );
             bail!(
                 "herdr speaks protocol {} but this agent-fleet build knows {HERDR_PROTOCOL}; presence is off",
                 pong["protocol"]
             );
         }
+        self.recovered(Counted::Herdr, MUX_SUBJECT);
+        self.watch_panes().await.inspect_err(|_| {
+            let what = "The watch on herdr's panes stopped. It is started again.";
+            self.failed(Counted::Herdr, "watch", what);
+        })
+    }
+
+    async fn watch_panes(self: &Arc<Self>) -> Result<()> {
         let subs = json!([
             { "type": "pane.agent_detected" }, { "type": "pane.closed" },
             { "type": "pane.exited" }, { "type": "workspace.closed" }
@@ -1245,7 +1285,7 @@ impl Host {
         for (pane, epoch) in self.inventory().await? {
             self.watch_pane(pane, epoch);
         }
-        self.recovered(Counted::Herdr, "presence");
+        self.recovered(Counted::Herdr, "watch");
         // Pushed events wake the loop; the slow re-read below reconciles what none announced
         // (a rename, an agent leaving its pane), as Orca's and tmux's polls always did.
         let mut slow = tokio::time::interval_at(tokio::time::Instant::now() + SLOW, SLOW);
@@ -2376,7 +2416,7 @@ mod tests {
         fake.reads.lock().unwrap().clear();
         let state = host.view().unwrap().state.clone();
         assert!(crate::stuck::screen(&host, &state, c).await.is_some());
-        let cfg = crate::chores::NudgeCfg {
+        let cfg = crate::fleet_config::NudgeCfg {
             kinds: vec!["claude".into()],
             unsent_hints: vec!["UNSENT".into()],
         };

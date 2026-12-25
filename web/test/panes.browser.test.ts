@@ -1,4 +1,4 @@
-// The Talk tab's terminal in a real browser, against a fake hub whose pane socket is played here. Invented content.
+// The Panes tab's terminal in a real browser, against a fake hub whose pane socket is played here. Invented content.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
@@ -9,7 +9,9 @@ import {arrived} from './fakeHub.ts';
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let board = BOARD;
 let panes = [seat];
-const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : undefined));
+/** What a hub of another build sends as the terminal's code; `undefined`: this one's. */
+let otherTerm: string | undefined;
+const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : path === '/board/term.js' ? otherTerm : undefined));
 
 const HISTORY = Array.from({length: 200}, (_, line) => `history line ${line + 1}`).join('\n');
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -22,7 +24,7 @@ const frame = (cols: number, rows: number) => {
   return JSON.stringify({type: 'terminal.frame', width: cols, height: rows, bytes: bytes.toString('base64')});
 };
 
-/** Talk, on the coordinator, with one live pane of 223 × 30, whose size the buttons change as the hub does. A Fit gives it
+/** Panes, on the coordinator, with one live pane of 223 × 30, whose size the buttons change as the hub does. A Fit gives it
  * fewer columns and more rows, where xterm shifts the screen. */
 async function live(page: Page) {
   const pane = {said: [] as unknown[], send: (_: string) => {}, close: () => {}};
@@ -143,18 +145,16 @@ test('the key row sends what typed keys send, is 44 px high, and leaves the focu
     assert.ok(key.y + key.height <= 844, `the key row ends at ${key.y + key.height}`);
   }));
 
-test('a screen without touch has no key row, and keeps the hint', () =>
+test('a screen without touch has no key row, and the limits are behind one button', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     await live(page);
     await shows(page, count => count === 30);
     assert.equal(await page.getByRole('button', {name: 'Esc'}).count(), 0);
-    await page.getByText('Only panes on the hub’s machine.').waitFor();
-    assert.equal(await page.getByText('No mouse.').count(), 0);
+    assert.equal(await page.getByText('Only panes on the hub’s machine').count(), 0);
+    for (const name of ['Keys', 'Jump']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
     await page.getByRole('button', {name: 'Limits'}).click();
     await page.getByText('an Orca pane is only its screen').waitFor();
     await page.getByText('Fitting also changes').waitFor();
-    // The menu is folded here: no room for the words beside the dot.
-    assert.equal(await page.getByText(/^Live · /).count(), 0);
   }));
 
 test('a phone hides the hint, not a refusal or a lost connection', () =>
@@ -181,16 +181,100 @@ test('the light theme colours the terminal for a light screen, and the dark one 
     assert.equal(await back(), 'rgb(22, 22, 26)');
   }));
 
-test('a phone opens Talk on the list, and a row opens that agent without the bar', () =>
+/** One more write at the pane's own size. */
+const writes = (text: string) => JSON.stringify({type: 'terminal.frame', width: 223, height: 30, bytes: Buffer.from(text).toString('base64')});
+
+// A program that prints what its terminal answered a colour query sets that colour (#1850).
+test('a colour the program sets is not taken: the theme keeps both, so text stays readable', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    const colours = () =>
+      page.locator('[data-pane]').evaluate(node => [getComputedStyle(node.querySelector('.xterm-scrollable-element')!).backgroundColor, getComputedStyle(node.querySelector('.xterm-rows')!).color]);
+    for (const theme of ['light', 'dark']) {
+      const other = page.getByRole('button', {name: `Switch to ${theme} mode`});
+      await page.getByRole('button', {name: /^Switch to (light|dark) mode$/}).waitFor();
+      if (await other.count()) await other.click();
+      await shows(page, count => count === 30);
+      const before = await colours();
+      pane.send(writes('\x1b]11;rgb:0000/0000/0000\x07\x1b]10;#000000\x07\x1b]4;7;#000000\x1b\\\x1b[1;1Hset'));
+      await page.locator('[data-pane] .xterm-rows').getByText('set').waitFor();
+      assert.deepEqual(await colours(), before, theme);
+    }
+  }));
+
+test('an emoji takes the two cells the program counts for it', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    // Placed at the third column: right after an emoji of two cells, one space after one of one.
+    pane.send(writes('\x1b[1;1H\x1b[2K🚀\x1b[1;3Hz✅\x1b[1;6Hz'));
+    await page.waitForFunction(() => document.querySelector('[data-pane] .xterm-rows > div')!.textContent!.includes('z'));
+    assert.equal((await rows(page).first().textContent())!.trimEnd(), '🚀z✅z');
+  }));
+
+test('a phone opens Panes on the list, and a row opens that agent without the bar', () =>
   hub.open('#tab=panes&token=good', PHONE, async page => {
     await page.routeWebSocket(/\/board\/pane\?/, () => {});
-    await page.getByRole('heading', {name: 'Talk'}).waitFor();
+    await page.getByRole('heading', {name: 'Panes'}).waitFor();
     await page.getByRole('link', {name: /^Coordinator/}).click();
     await page.getByRole('button', {name: 'Back'}).waitFor();
     assert.equal(await page.getByRole('link', {name: /^Agents/}).count(), 0);
     await page.getByRole('button', {name: 'Back'}).click();
     await page.getByRole('link', {name: /^Agents/}).waitFor();
   }));
+
+const termAsked = () => hub.asked.filter(path => path === '/board/term.js').length;
+
+test('the terminal’s code is asked for when a pane is first shown, and once', () => {
+  hub.asked.length = 0;
+  return hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.getByRole('heading', {name: 'Kanban'}).waitFor();
+    assert.equal(termAsked(), 0);
+    await live(page);
+    await shows(page, count => count === 30);
+    await page.getByRole('button', {name: 'History'}).click();
+    await page.getByText('history line 200').waitFor();
+    assert.equal(termAsked(), 1);
+  });
+});
+
+test('a hub with another build loads the page again, once, and then the pane says so', async () => {
+  hub.asked.length = 0;
+  otherTerm = '/* agent-fleet terminal 0000000000000000 */\n';
+  try {
+    await hub.open('#tab=kanban&token=good', DESK, async page => {
+      let loads = 0;
+      page.on('load', () => loads++);
+      await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => socket.send(frame(223, 30)));
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await page.getByText('The terminal did not load.').waitFor();
+      // Asks go on, without another load.
+      for (const from = termAsked(); termAsked() < from + 2; ) await page.clock.runFor(2000);
+      assert.equal(loads, 1);
+      // The hub has the page's build again.
+      otherTerm = undefined;
+      for (const end = Date.now() + 10_000; !(await rows(page).count()) && Date.now() < end; ) await page.clock.runFor(2000);
+      await shows(page, count => count === 30);
+    });
+  } finally {
+    otherTerm = undefined;
+  }
+});
+
+test('a hub that does not answer for the code is asked again, with no reload', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    let isDown = true;
+    await page.route('**/board/term.js', route => (isDown ? route.fulfill({status: 503}) : route.fallback()));
+    await live(page);
+    let loads = 0;
+    page.on('load', () => loads++);
+    await page.getByText('The terminal did not load.').waitFor();
+    isDown = false;
+    for (const end = Date.now() + 10_000; !(await rows(page).count()) && Date.now() < end; ) await page.clock.runFor(2000);
+    await shows(page, count => count === 30);
+    assert.equal(loads, 0);
+  }, /status of 503/));
 
 const MOD_K = process.platform === 'darwin' ? 'Meta+k' : 'Control+k';
 const LONG_QUESTION = `The export has two formats and the invoices need one of them. ${'The finance team reads both today, and each has a cost. '.repeat(8)}`;
@@ -212,10 +296,12 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
       await run(page);
     });
   const card = (page: Page) => page.locator('[data-talk] [data-card="q9"]');
+  const answer = (page: Page) => page.getByRole('button', {name: 'Answer', exact: true}).click();
 
   test(`on ${where} a long question shows its text and context under the terminal`, () =>
     asking({ask: {...ask, question: LONG_QUESTION, context: 'Context: the month closes on Friday.'}, gone: {why: 'down', at: '2026-01-01T00:00:00Z'}}, () =>
       onAgent(async page => {
+        await answer(page);
         await card(page).getByText('the invoices need one of them').waitFor();
         await card(page).getByText('the month closes on Friday').waitFor();
         const option = (await card(page).getByRole('button', {name: /Yes/}).boundingBox())!;
@@ -226,6 +312,7 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
   test(`on ${where} a command to run has its block with Copy under the terminal`, () =>
     asking({ask: {...ask, question: 'Run `make release`?', context: '$ studio: make release'}}, () =>
       onAgent(async page => {
+        await answer(page);
         await card(page).locator('[data-command]').getByRole('button', {name: 'Copy'}).waitFor();
         await card(page).getByText('make release', {exact: true}).first().waitFor();
         if (where === 'a phone') return;
@@ -234,7 +321,7 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
         await page.keyboard.press('y');
         await card(page).getByRole('button', {name: 'Copied'}).waitFor();
         // The row in the list reads the question as words.
-        assert.equal(await page.locator('[data-talk] [role="navigation"]').getByText('`').count(), 0);
+        assert.equal(await page.locator('[data-talk] [data-ask-line]').count(), 0, 'the card stands for the line');
       }),
     ));
 
@@ -246,9 +333,10 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
           posts.push(route.request().postDataJSON());
           return route.fulfill({json: {}});
         });
-        await card(page).getByText('Answered: Yes.').waitFor();
-        assert.equal(await card(page).getByRole('button', {name: /No/}).count(), 0);
-        await card(page).getByRole('button', {name: 'Change'}).click();
+        const line = page.locator('[data-talk] [data-ask-line="q9"]');
+        await line.getByText('Answered: Yes').waitFor();
+        assert.equal(await card(page).count(), 0);
+        await line.getByRole('button', {name: 'Change'}).click();
         // No answer is taken for half a second after the card moved.
         await page.waitForTimeout(600);
         await card(page).getByRole('button', {name: /No/}).click();
@@ -286,7 +374,7 @@ test('a board chord pressed in the terminal stays on the board, and another one 
 
 test('after a jump by name the list again puts who needs you first', async () => {
   const lead = (name: string) => ({...seat, agent: `agent:studio/acme/${name}`, role: 'domain-lead'});
-  const names = (page: Page) => page.locator('[data-talk] [role="navigation"] li').allInnerTexts().then(texts => texts.map(t => t.split('\n').find(line => /-lead|Coordinator/.test(line))));
+  const names = (page: Page) => page.locator('[data-talk] nav a').allInnerTexts().then(texts => texts.map(t => /[ab]-lead|Coordinator/.exec(t)?.[0]));
   panes = [seat, lead('a-lead'), lead('b-lead')];
   try {
     await hub.open('#tab=kanban&token=good', DESK, async page => {
@@ -295,10 +383,15 @@ test('after a jump by name the list again puts who needs you first', async () =>
       await page.keyboard.press(MOD_K);
       await page.getByPlaceholder(/Go to a tab/).fill('a-lead');
       await page.getByRole('option', {name: /a-lead/}).first().waitFor();
+      // Enter takes the highlighted one, which the menu sets after it has drawn the list.
+      await page.waitForFunction(() => {
+        const at = document.querySelector('dialog[open] [aria-activedescendant]')?.getAttribute('aria-activedescendant');
+        return !!at && document.getElementById(at)?.textContent?.includes('a-lead');
+      });
       await page.keyboard.press('Enter');
-      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+      await page.locator('[data-talk] [data-split$="a-lead"]').waitFor();
       panes = [seat, lead('a-lead'), {...lead('b-lead'), state: 'blocked'}];
-      await page.waitForFunction(() => document.querySelectorAll('[data-talk] [role="navigation"] li')[1]?.textContent?.includes('b-lead'), null, {timeout: 8000});
+      await page.waitForFunction(() => document.querySelectorAll('[data-talk] nav a')[1]?.textContent?.includes('b-lead'), null, {timeout: 8000});
       assert.deepEqual(await names(page), ['Coordinator', 'b-lead', 'a-lead']);
     });
   } finally {
@@ -338,7 +431,7 @@ test('a pane that is only read says so, and offers no history or resize', () =>
     assert.equal(await page.getByText('Fitting also changes').count(), 0);
   }));
 
-test('Talk keeps Start new, and J, K and Enter open a row of its list', async () => {
+test('Panes keeps Start new, and J, K and Enter open a tab', async () => {
   const lead = {...seat, agent: 'agent:studio/acme/a-lead', role: 'domain-lead'};
   panes = [seat, lead];
   board = {...BOARD, given: {coordinator: null, sent: []}} as typeof BOARD;
@@ -349,7 +442,7 @@ test('Talk keeps Start new, and J, K and Enter open a row of its list', async ()
       await page.keyboard.press('j');
       await page.keyboard.press('j');
       await page.keyboard.press('Enter');
-      await page.getByRole('heading', {level: 2, name: 'a-lead'}).waitFor();
+      await page.locator('[data-talk] [data-split$="a-lead"]').waitFor();
     });
     await hub.open('#tab=panes&token=good', PHONE, async page => {
       await page.getByRole('link', {name: /a-lead/}).waitFor();
@@ -361,3 +454,413 @@ test('Talk keeps Start new, and J, K and Enter open a row of its list', async ()
     board = BOARD;
   }
 });
+
+// Playwright has no on-screen keyboard: what iOS tells the page about one is told by hand (#1669).
+const keyboard = (page: Page, height: number, top = 0) =>
+  page.evaluate(
+    ([height, top]) => {
+      const view = window.visualViewport!;
+      Object.defineProperty(view, 'height', {configurable: true, get: () => height});
+      Object.defineProperty(view, 'offsetTop', {configurable: true, get: () => top});
+      view.dispatchEvent(new Event('resize'));
+    },
+    [height, top],
+  );
+/** `at` comes to lie whole inside what is seen, with nothing over it. */
+const inSight = async (page: Page, at: Locator, height: number, top = 0) => {
+  await page.waitForFunction(
+    ([node, top, height]) => {
+      const r = (node as Element).getBoundingClientRect();
+      return r.height > 0 && r.top >= (top as number) && r.bottom <= (top as number) + (height as number) && [r.top + 2, r.bottom - 2].every(y => (node as Element).contains(document.elementFromPoint(r.left + Math.min(r.width / 2, 20), y)));
+    },
+    [await at.elementHandle(), top, height] as const,
+    {timeout: 5000},
+  );
+};
+
+test('with a phone keyboard up the terminal keeps its input line and keys in sight, and the question its note and Send', () =>
+  asking({ask}, () =>
+    hub.open('#tab=kanban&token=good', PHONE, async page => {
+      const pane = await live(page);
+      await shows(page, count => count === 30);
+      const card = page.locator('[data-talk] [data-card="q9"]');
+      const key = page.getByRole('button', {name: 'Esc'});
+      await page.getByRole('button', {name: 'Answer', exact: true}).tap();
+      for (const top of [0, 60]) {
+        await page.locator('[data-pane]').tap();
+        await keyboard(page, 420, top);
+        await inSight(page, page.getByRole('button', {name: 'Back'}), 420, top);
+        await inSight(page, key, 420, top);
+        // xterm lays layers over its rows: the input line is measured against the box that scrolls it.
+        await page.waitForFunction(
+          ([top]) => {
+            const box = document.querySelector('[data-pane]')!.parentElement!.getBoundingClientRect();
+            const last = document.querySelector('[data-pane] .xterm-rows > div:last-child')!.getBoundingClientRect();
+            return box.top >= top && box.bottom <= top + 420 && last.top >= box.top && last.bottom <= box.bottom;
+          },
+          [top] as const,
+          {timeout: 5000},
+        );
+        assert.equal(await card.isVisible(), false);
+        await keyboard(page, 844);
+        await card.waitFor();
+      }
+      const note = card.getByRole('textbox');
+      await note.fill('Keep the old format too.');
+      await note.focus();
+      await keyboard(page, 420, 60);
+      await inSight(page, page.getByRole('button', {name: 'Back'}), 420, 60);
+      await inSight(page, note, 420, 60);
+      await inSight(page, card.getByRole('button', {name: 'Send', exact: true}), 420, 60);
+      await keyboard(page, 844);
+      await inSight(page, page.locator('[data-talk]'), 844);
+      await shows(page, count => count === 30);
+      assert.deepEqual(pane.said, [], 'the pane was sent nothing');
+    }),
+  ));
+
+test('with a phone keyboard up the note that grows as it is typed keeps its Send whole', () =>
+  asking({ask: {...ask, question: LONG_QUESTION}}, () =>
+    hub.open('#tab=kanban&token=good', PHONE, async page => {
+      await live(page);
+      await shows(page, count => count === 30);
+      const card = page.locator('[data-talk] [data-card="q9"]');
+      await page.getByRole('button', {name: 'Answer', exact: true}).tap();
+      const note = card.getByRole('textbox');
+      const send = card.getByRole('button', {name: 'Send', exact: true});
+      await note.focus();
+      await keyboard(page, 420);
+      await inSight(page, note, 420);
+      // Where Safari leaves it: the note's row at the very foot of what scrolls. Chromium leaves room under it.
+      await note.evaluate(node => node.closest('[data-keep-seen]')!.scrollIntoView({block: 'end'}));
+      await page.keyboard.type('ab');
+      await inSight(page, send, 420);
+      await note.fill(Array.from({length: 12}, (_, i) => `line ${i + 1}`).join('\n'));
+      await inSight(page, send, 420);
+    }),
+  ));
+
+for (const [where, view] of [['1440', DESK], ['390', PHONE]] as const) {
+  test(`at ${where} px a question is one line, and Answer opens its card until Escape or the answer`, () =>
+    asking({ask: {...ask, question: LONG_QUESTION}}, () =>
+      hub.open('#tab=kanban&token=good', view, async page => {
+        await live(page);
+        await shows(page, count => count === 30);
+        const line = page.locator('[data-talk] [data-ask-line="q9"]');
+        const card = page.locator('[data-talk] [data-card="q9"]');
+        const terminal = () => page.locator('[data-pane]').locator('..').boundingBox().then(box => box!);
+        await line.waitFor();
+        assert.equal(await card.count(), 0, 'no card unasked');
+        const closed = await terminal();
+        const row = (await line.boundingBox())!;
+        assert.ok(row.height <= 52, `the line is ${row.height} px high`);
+        for (const name of ['Answer', 'Open in Inbox']) {
+          const cut = await line.getByRole(name === 'Answer' ? 'button' : 'link', {name, exact: true}).evaluate(node => [node, ...node.querySelectorAll('*')].some(n => n.scrollWidth > n.clientWidth && getComputedStyle(n).overflowX === 'hidden'));
+          assert.equal(cut, false, `${name} is whole`);
+        }
+        assert.ok(row.y >= closed.y + closed.height, 'under the terminal');
+        if (where === '390') assert.ok(row.y + row.height <= (await page.getByRole('button', {name: 'Esc'}).boundingBox())!.y, 'above the keys');
+        assert.equal(await line.getByRole('link', {name: 'Open in Inbox'}).getAttribute('href'), '#inbox/q9');
+        await line.getByRole('button', {name: 'Answer', exact: true}).click();
+        await card.waitFor();
+        assert.equal(await line.count(), 0);
+        assert.ok((await terminal()).height < closed.height);
+        await page.keyboard.press('Escape');
+        await card.waitFor({state: 'detached'});
+        await line.waitFor();
+        await page.waitForFunction(height => document.querySelector('[data-pane]')!.parentElement!.getBoundingClientRect().height === height, closed.height);
+        // After the answer only what is on its way is left, with its Undo.
+        await page.route('**/board/answer', route => route.fulfill({json: {}}));
+        await line.getByRole('button', {name: 'Answer', exact: true}).click();
+        await page.waitForTimeout(600);
+        await card.getByRole('button', {name: /Yes/}).click();
+        await page.waitForFunction(() => !document.querySelector('[data-talk] [data-card][data-open]'));
+      }),
+    ));
+
+  test(`at ${where} px the menu and the tabs are as the person left them`, () =>
+    hub.open('#tab=kanban&token=good', view, async page => {
+      await live(page);
+      await shows(page, count => count === 30);
+      if (where === '390') return void (await page.getByRole('link', {name: /^Panes/}).waitFor({state: 'detached'}));
+      const menu = () => page.getByRole('link', {name: /^Kanban/}).boundingBox().then(box => box!.width);
+      const open = await menu();
+      assert.ok(open > 150, `opening Panes folded nothing: ${open} px`);
+      await page.getByText(/^Live · /).waitFor();
+      const tab = (await page.getByRole('navigation', {name: 'Agents'}).getByRole('link', {name: /Coordinator/}).boundingBox())!;
+      assert.ok(tab.y + tab.height <= (await page.locator('[data-pane]').boundingBox())!.y, 'the agents are above the terminal');
+      await page.getByRole('button', {name: /Collapse|Expand/}).click();
+      await page.waitForFunction(() => document.querySelector('a[href="#kanban"]')!.getBoundingClientRect().width < 60);
+      await page.evaluate(() => void (location.hash = 'kanban'));
+      await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
+      assert.ok((await menu()) < 60, 'one choice for every tab');
+      await page.reload();
+      await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
+      assert.ok((await menu()) < 60, 'kept over a reload');
+    }));
+}
+
+test('a file picked at a terminal is uploaded and then pasted by its name', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.txt', name: 'n', marker: 'm'}}));
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    await page.locator('[data-talk] input[type=file]').first().setInputFiles({name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.from('words')});
+    await arrived(pane.said, 1);
+    assert.deepEqual(pane.said, [{type: 'file', file: 'f.txt'}]);
+    assert.equal(await page.locator('[data-attached]').count(), 0);
+  }));
+
+test('a picture pasted into the terminal goes as a file, and copied text still goes as text', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.png', name: 'n', marker: 'm'}}));
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    for (const isFile of [true, false]) {
+      await page.locator('[data-pane] textarea').evaluate((area, isFile) => {
+        const data = new DataTransfer();
+        if (isFile) data.items.add(new File(['bytes'], 'n.png', {type: 'text/plain'}));
+        else data.setData('text/plain', 'words');
+        area.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      }, isFile);
+      await arrived(pane.said, isFile ? 1 : 2);
+    }
+    assert.deepEqual(pane.said, [{type: 'file', file: 'f.png'}, {type: 'paste', text: 'words'}]);
+  }));
+
+/** Panes with three agents, each with a socket of its own that keeps what it was sent. */
+async function three(page: Page) {
+  const panes = new Map<string, {said: unknown[]; isOpen: boolean}>();
+  await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
+    const name = new URL(socket.url()).searchParams.get('agent')!.split('/').at(-1)!;
+    const pane = {said: [] as unknown[], isOpen: true};
+    panes.set(name, pane);
+    socket.onMessage(said => void pane.said.push(JSON.parse(String(said))));
+    socket.onClose(() => void (pane.isOpen = false));
+    socket.send(frame(80, 24));
+  });
+  await page.reload();
+  await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+  return panes;
+}
+
+const split = (page: Page, name: string) => page.locator('[data-talk]').getByRole('group', {name});
+const focusedSplit = (page: Page) => page.locator('[data-talk] [data-focused]').getAttribute('aria-label');
+/** The terminal of `name` has the focus and takes typing. */
+const typing = (page: Page, name: string) =>
+  page.waitForFunction(name => {
+    const at = document.activeElement?.closest('[data-split]');
+    return document.activeElement?.tagName === 'TEXTAREA' && at?.getAttribute('aria-label') === name && at.hasAttribute('data-focused') && !at.textContent!.includes('Connecting');
+  }, name);
+
+async function withThree(run: () => Promise<void>) {
+  const lead = (name: string) => ({...seat, agent: `agent:studio/acme/${name}`, role: 'domain-lead'});
+  panes = [seat, lead('a-lead'), lead('b-lead')];
+  try {
+    await run();
+  } finally {
+    panes = [seat];
+  }
+}
+
+test('each split types only into its own pane, and no split resizes one', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      const sockets = await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      await page.keyboard.type('a');
+      await page.keyboard.press('Alt+Shift+D');
+      await typing(page, 'b-lead');
+      await page.keyboard.type('b');
+      // Typed at once: nothing is waited for between the chord and the letter.
+      await page.keyboard.press('Alt+]');
+      await page.keyboard.type('c');
+      await page.keyboard.press('Alt+[');
+      await page.keyboard.type('d');
+      await typing(page, 'b-lead');
+      // A click moves the address with the typing.
+      await split(page, 'a-lead').locator('[data-pane]').click();
+      await typing(page, 'a-lead');
+      await page.keyboard.type('e');
+      // A tab already on the screen takes no second pane.
+      await page.getByRole('navigation', {name: 'Agents'}).getByRole('link', {name: /Coordinator/}).click();
+      await page.waitForFunction(() => document.querySelector('[data-talk] [data-focused]')?.getAttribute('aria-label') === 'Coordinator');
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 3);
+      // The address moves with no click, as Back or a link does: the typing goes with it.
+      await split(page, 'a-lead').locator('[data-pane]').click();
+      await typing(page, 'a-lead');
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await typing(page, 'Coordinator');
+      await page.keyboard.type('f');
+
+      const text = (name: string) => sockets.get(name)!.said;
+      const typed = (letters: string) => [...letters].map(letter => ({type: 'text', text: letter}));
+      await arrived(text('coordinator'), 2);
+      assert.deepEqual(text('coordinator'), typed('cf'));
+      assert.deepEqual(text('a-lead'), typed('ae'));
+      assert.deepEqual(text('b-lead'), typed('bd'));
+
+      // The divider takes the arrows, and tells no pane anything.
+      const width = async () => (await split(page, 'Coordinator').boundingBox())!.height;
+      const before = await width();
+      await page.getByRole('separator', {name: 'Resize the split'}).first().focus();
+      for (let i = 0; i < 5; i++) await page.keyboard.press('ArrowDown');
+      assert.ok((await width()) > before, 'the pane grew');
+      assert.equal([...sockets.values()].flatMap(s => s.said).length, 6);
+
+      // Closing an unfocused one leaves the focus where it is.
+      await split(page, 'b-lead').getByRole('button', {name: 'Close b-lead'}).click();
+      await typing(page, 'Coordinator');
+      await split(page, 'b-lead').waitFor({state: 'detached'});
+      assert.equal(sockets.get('b-lead')!.isOpen, false);
+      await page.keyboard.press('Alt+w');
+      await split(page, 'Coordinator').waitFor({state: 'detached'});
+      await page.locator('[data-talk] [data-split$="a-lead"][data-focused]').waitFor();
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 1);
+      // One pane has no heading of its own: its tab names it.
+      assert.equal(await page.locator('[data-talk] [data-split] h2').count(), 0);
+      // The last pane stays.
+      await page.keyboard.press('Alt+w');
+      await page.waitForTimeout(200);
+      assert.equal(await page.locator('[data-talk] [data-split]').count(), 1);
+    }),
+  ));
+
+test('a split is kept while another tab is shown, and below 900 px there is none', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.getByRole('button', {name: 'Split right'}).click();
+      await typing(page, 'a-lead');
+      const tops = await page.locator('[data-talk] [data-split]').evaluateAll(all => all.map(node => node.getBoundingClientRect().top));
+      assert.equal(tops[0], tops[1], 'side by side');
+      await page.evaluate(() => void (location.hash = 'kanban'));
+      await page.locator('[data-talk]').waitFor({state: 'detached'});
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await split(page, 'a-lead').waitFor();
+      assert.equal(await focusedSplit(page), 'Coordinator');
+      await page.setViewportSize({width: 899, height: 900});
+      await page.waitForFunction(() => document.querySelectorAll('[data-talk] [data-split]').length === 1);
+      for (const name of ['Split right', 'Split down']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
+      await page.setViewportSize({width: 1440, height: 900});
+      await split(page, 'a-lead').waitFor();
+    }),
+  ));
+
+/** A screen with text in its upper rows and the cursor on row `at`, as an agent early in its work draws one. */
+const upper = (cols: number, rows: number, at: number) => {
+  const screen = `\x1b[2J\x1b[${at};1Hinput line on row ${at}`;
+  return JSON.stringify({type: 'terminal.frame', width: cols, height: rows, bytes: Buffer.from(screen).toString('base64')});
+};
+
+test('a pane lower than its terminal keeps the cursor’s row in sight, and follows it', () =>
+  hub.open('#tab=kanban&token=good', {viewport: {width: 1440, height: 500}}, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    const inView = (text: string) =>
+      page.waitForFunction(text => {
+        const host = document.querySelector('[data-pane]')!;
+        const view = host.parentElement!.getBoundingClientRect();
+        const row = [...host.querySelectorAll('.xterm-rows > div')].find(node => node.textContent!.includes(text))?.getBoundingClientRect();
+        return !!row && row.top >= view.top - 1 && row.bottom <= view.bottom + 1;
+      }, text);
+    for (const at of [4, 55, 2]) {
+      pane.send(upper(80, 60, at));
+      await inView(`input line on row ${at}`);
+    }
+    assert.ok(await page.locator('[data-pane]').evaluate(host => host.parentElement!.scrollHeight > host.parentElement!.clientHeight), 'the terminal is taller than its view');
+  }));
+
+test('a split has one frame and one row above each terminal', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+Shift+D');
+      await typing(page, 'a-lead');
+      const seen = await page.locator('[data-talk] [data-split]').evaluateAll(all =>
+        all.map(split => {
+          const terminal = split.querySelector('[data-pane]')!.parentElement!;
+          return {outline: getComputedStyle(terminal).outlineStyle, above: terminal.getBoundingClientRect().top - split.getBoundingClientRect().top};
+        }),
+      );
+      for (const {outline, above} of seen) {
+        assert.equal(outline, 'none');
+        assert.ok(above <= 48, `${above} px above the terminal`);
+      }
+      await split(page, 'a-lead').getByRole('button', {name: 'Fit to this screen'}).hover();
+      await page.getByText('Fitting also changes the pane’s size on the machine.').waitFor();
+    }),
+  ));
+
+test('two and three panes share the room evenly, after a turn and in a window made wider', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      const even = async (count: number, side: 'width' | 'height', when: string) => {
+        let sizes: number[] = [];
+        for (const until = Date.now() + 3000; Date.now() < until; await page.waitForTimeout(50)) {
+          sizes = await page.locator('[data-talk] [data-split]').evaluateAll((all, side) => all.map(node => Math.round(node.getBoundingClientRect()[side as 'width'])), side);
+          if (sizes.length === count && Math.max(...sizes) - Math.min(...sizes) <= 4) return;
+        }
+        assert.fail(`${when}: ${sizes.join(', ')} px`);
+      };
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      await even(2, 'width', 'two side by side');
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'b-lead');
+      await even(3, 'width', 'three side by side');
+      await page.keyboard.press('Alt+w');
+      await page.keyboard.press('Alt+Shift+D');
+      await even(3, 'height', 'three stacked');
+      await page.keyboard.press('Alt+w');
+      await even(2, 'height', 'two stacked');
+      // Turned from stacked: the height the panes had says nothing about the width.
+      await page.keyboard.press('Alt+d');
+      await even(3, 'width', 'three turned from stacked');
+      await page.setViewportSize({width: 1900, height: 900});
+      await even(3, 'width', 'three in a wider window');
+      await page.setViewportSize({width: 1200, height: 900});
+      await even(3, 'width', 'three in a narrower window');
+      // A dragged pane keeps its part of a window that changes.
+      await page.getByRole('separator', {name: 'Resize the split'}).first().focus();
+      for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowRight');
+      const parts = () => page.locator('[data-talk] [data-split]').evaluateAll(all => all.map(node => node.getBoundingClientRect().width / node.parentElement!.getBoundingClientRect().width));
+      const dragged = await parts();
+      assert.ok(dragged[0] > dragged[1] + 0.02, `dragged: ${dragged}`);
+      for (const width of [1900, 1440]) {
+        await page.setViewportSize({width, height: 900});
+        await page.waitForTimeout(300);
+        const now = await parts();
+        assert.ok(Math.abs(now[0] - dragged[0]) < 0.02, `at ${width} px: ${now} and ${dragged}`);
+      }
+    }),
+  ));
+
+test('in a split the attach button is in the one row, and the chips take a row only while there are files', () =>
+  withThree(() =>
+    hub.open('#tab=kanban&token=good', DESK, async page => {
+      await three(page);
+      await page.getByRole('link', {name: /b-lead/}).waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+d');
+      await typing(page, 'a-lead');
+      const pane = split(page, 'a-lead');
+      const above = () => pane.evaluate(node => node.querySelector('[data-pane]')!.parentElement!.getBoundingClientRect().top - node.getBoundingClientRect().top);
+      const before = await above();
+      assert.ok(before <= 48, `${before} px above the terminal`);
+      await pane.getByRole('button', {name: 'Add files'}).waitFor();
+      await pane.locator('input[type=file]').setInputFiles({name: 'n.txt', mimeType: 'text/plain', buffer: Buffer.alloc(11_000_000, 'a')});
+      await page.getByText(/n.txt was not uploaded: a file is at most 10 MB/).first().waitFor();
+      // Its tile went with the toast, and the room it took.
+      assert.equal(await above(), before);
+    }),
+  ));

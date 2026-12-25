@@ -1,0 +1,173 @@
+//! The agent programs the fleet knows, one file each under `program/`: what is true of a program
+//! stands there and nowhere else (#1823). A `Program` has no default, so a new one does not
+//! compile until it answers every question.
+//!
+//! In events, state and fleet.toml a program is its `kind`, a string. An unknown kind is allowed
+//! there and has no `Program`: the caller says what holds for it.
+
+use crate::event::StuckCause;
+
+pub(crate) mod account;
+mod agy;
+mod claude;
+mod codex;
+pub(crate) mod cursor;
+pub(crate) mod devin;
+pub(crate) mod grok;
+mod omp;
+pub(crate) mod screen;
+pub(crate) mod start;
+#[cfg(test)]
+mod template;
+
+pub(crate) use cursor::CURSOR;
+pub(crate) use grok::GROK;
+
+pub(crate) struct Program {
+    /// Its name in fleet.toml, in events, and as herdr calls it.
+    pub kind: &'static str,
+    /// Its process's name, and its executable's on `PATH`. Unlike the kind for cursor alone.
+    pub process: &'static str,
+    pub offered: Offer,
+    /// Whether it takes a prompt typed mid-turn and reads it at the next turn boundary. Any
+    /// other program is never typed into while busy.
+    pub queues_input: bool,
+    /// The hook signal that proves a compaction of its context.
+    pub compaction: Compaction,
+    /// Its own directory in the user's cache dir, which no agent owns, whatever its name.
+    pub cache_dir: Option<&'static str>,
+    /// The limit its own notice ends a turn with, for good or for longer than the stall grace:
+    /// waiting that out would only leave the work parked.
+    pub ends_turn_with: Option<StuckCause>,
+    /// How its screen is read.
+    pub screen: screen::ProgramScreen,
+    /// How it is started, resumed and made the coordinator.
+    pub start: start::Start,
+    /// Where its quota is read, and whose sessions it leaves.
+    pub account: account::Account,
+    /// Which of its command lines are no session.
+    pub commands: Commands,
+    /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.
+    pub sign_in: Option<SignIn>,
+}
+
+/// A run of the program that only says whether it is signed in.
+pub(crate) struct SignIn {
+    pub status: &'static [&'static str],
+    /// Its answer read; `None` when it proves neither.
+    pub says: fn(&str) -> Option<bool>,
+    /// The command a person signs in with.
+    pub login: &'static str,
+}
+
+/// The command lines of a program that start no session: the hook that refuses an agent outside
+/// herdr lets them pass.
+pub(crate) struct Commands {
+    /// First words that only look or set up, beside those of every program (`--version`, `doctor`,
+    /// `auth status`: `kill/hook.rs`).
+    pub admin: &'static [&'static str],
+    /// A run that answers and exits.
+    pub one_shot: OneShot,
+    /// Its npm package: `npx` and the like start the program too.
+    pub package: Option<&'static str>,
+}
+
+/// How a program is told to answer once and exit.
+pub(crate) enum OneShot {
+    /// It cannot, or nobody has looked: each run counts as a session.
+    No,
+    /// Any of these options, wherever it stands.
+    Option(&'static [&'static str]),
+    /// This word, before any other that is not an option.
+    Word(&'static str),
+}
+
+/// Whether `init` looks for the program and writes it a profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offer {
+    No,
+    /// With a place in the example rules and their fallback chain.
+    Rules,
+    /// Outside that chain: its profile is the default only when no other program is there.
+    Alone,
+}
+
+/// Which hook tells that a program compacted its context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compaction {
+    /// The one before it (`compacting`): the program compacts whenever that fires.
+    Before,
+    /// Only the one after it (`compacted`): the program fires the other for every attempt, a
+    /// failed one included, so that one says nothing (#651).
+    After,
+}
+
+impl Compaction {
+    /// The compaction signal of the program of `kind`; an unknown one's is `Before`.
+    pub fn of(kind: &str) -> Self {
+        Program::of(kind).map_or(Compaction::Before, |p| p.compaction)
+    }
+}
+
+/// In the order `init` lists them.
+pub(crate) const PROGRAMS: &[&Program] = &[
+    &claude::CLAUDE,
+    &codex::CODEX,
+    &devin::DEVIN,
+    &agy::AGY,
+    &omp::OMP,
+    &cursor::PROGRAM,
+    &grok::PROGRAM,
+];
+
+/// The process name of every program: anything running one outside a pane is unmanaged.
+pub(crate) const PROCESSES: [&str; PROGRAMS.len()] = {
+    let mut out = [""; PROGRAMS.len()];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = PROGRAMS[i].process;
+        i += 1;
+    }
+    out
+};
+
+/// The kinds `init` looks for.
+pub(crate) fn offered() -> Vec<&'static str> {
+    let offered = PROGRAMS.iter().copied().filter(|p| p.offered != Offer::No);
+    offered.map(|p| p.kind).collect()
+}
+
+impl Program {
+    pub fn of(kind: &str) -> Option<&'static Program> {
+        PROGRAMS.iter().copied().find(|p| p.kind == kind)
+    }
+
+    /// The program a process of this name runs. Cursor's and Grok's processes get their name
+    /// from `kill::name_program` first.
+    pub fn of_process(name: &str) -> Option<&'static Program> {
+        PROGRAMS.iter().copied().find(|p| p.process == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_found_by_its_kind_and_by_its_process() {
+        for p in PROGRAMS {
+            assert_eq!(Program::of(p.kind).unwrap().kind, p.kind);
+            assert_eq!(Program::of_process(p.process).unwrap().kind, p.kind);
+        }
+        assert_eq!(Program::of_process("cursor-agent").unwrap().kind, "cursor");
+        assert!(Program::of_process("cursor").is_none());
+        assert!(Program::of("cursor-agent").is_none());
+        assert!(Program::of("bash").is_none());
+    }
+
+    #[test]
+    fn an_unknown_program_compacts_as_most_do() {
+        assert!(Compaction::of("bash") == Compaction::Before);
+        assert!(Compaction::of("devin") == Compaction::After);
+    }
+}

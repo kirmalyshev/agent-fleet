@@ -1,9 +1,11 @@
 // What the Tasks and Agents tabs list, ported from the board at `/` (`tasksTab`, `gatesPanel`,
 // `agentsTab`, `findingBadges`).
+import {seatOf} from './team.ts';
 import {taskState, TERMINAL, type Board, type Finding} from './board.ts';
-import {findingPlain, matches} from './findings.ts';
+import {findingPlain, matches, shortId} from './findings.ts';
 import {taskRef, type TaskRef} from './fleet.ts';
 import {ownerOrFinisher, taskOwner, type Agent, type KTask} from './kanban.ts';
+import {NO_OWNER, NO_VIEW, type Facet, type SortKey, type TaskView} from './taskView.ts';
 
 const WEEK_MS = 7 * 864e5;
 const GATES = 10;
@@ -85,21 +87,70 @@ export function outsideRows({state: s}: Board, filter: string): OutsideRow[] {
     .sort((a, b) => a.host.localeCompare(b.host) || Date.parse(a.since) - Date.parse(b.since) || a.id.localeCompare(b.id));
 }
 
-export type TaskRow = {id: string; state: string; owner: string; blockers: string[]; since: string; title: string; url?: string | null};
+/** `head` is whom the row names for `owner` (#1718): the lead of its team. */
+export type TaskRow = {id: string; state: string; owner: string; head: string; blockers: string[]; since: string; title: string; url?: string | null};
 
-/**
- * Open tasks first, then ended ones, newest first. Without `showAll`: the open ones and those
- * ended in the last 7 days. `matched` counts what the filter leaves before that cut.
- */
-export function taskRows({state: s}: Board, filter: string, showAll: boolean, now: number): {rows: TaskRow[]; matched: number} {
+/** A task's states in the order the work goes through them, not by letter. */
+const TASK_ORDER = ['submitted', 'working', 'input-required', ...TERMINAL];
+const workRank = (state: string) => (TASK_ORDER.indexOf(state) + 1 || TASK_ORDER.length + 1) - 1;
+
+/** `task:<project>/<name>`; a task named without a project has none. */
+const projectOf = (id: string) => /^task:([^/]+)\//.exec(id)?.[1] ?? '';
+
+const byName = (a: string, b: string) => a.localeCompare(b, undefined, {numeric: true});
+
+const FACET_OF: Record<Facet, (row: TaskRow) => string> = {state: r => r.state, owner: r => r.head || NO_OWNER, project: r => projectOf(r.id)};
+
+/** Ascending, as a column's header sorts. `For` ascending is the shortest first. */
+const COMPARE: Record<SortKey, (a: TaskRow, b: TaskRow) => number> = {
+  id: (a, b) => byName(a.id, b.id),
+  title: (a, b) => byName(a.title, b.title),
+  state: (a, b) => workRank(a.state) - workRank(b.state),
+  // By the name the cell shows; no owner last.
+  owner: (a, b) => Number(!a.head) - Number(!b.head) || byName(shortId(a.head), shortId(b.head)) || byName(a.head, b.head),
+  blockers: (a, b) => a.blockers.length - b.blockers.length,
+  since: (a, b) => Date.parse(b.since) - Date.parse(a.since),
+};
+
+function everyTask(board: Board): TaskRow[] {
+  const {state: s} = board;
   const blockers: Record<string, string[]> = {};
   for (const b of Object.values(s.blockers ?? {})) if (b.task) (blockers[b.task] ??= []).push(b.what);
-  const all = Object.entries(s.tasks as Record<string, KTask>)
-    .filter(([id, t]) => matches(filter, id, t.title ?? '', ownerOrFinisher(t) ?? '', taskState(t) ?? ''))
-    .sort(([ia, a], [ib, b]) => Number(isOver(a)) - Number(isOver(b)) || Date.parse(b.since) - Date.parse(a.since) || ia.localeCompare(ib));
-  const shown = showAll ? all : all.filter(([, t]) => !isOver(t) || now - Date.parse(t.since) < WEEK_MS);
-  const rows = shown.map(([id, t]) => ({id, state: taskState(t) ?? '', owner: ownerOrFinisher(t) ?? '', blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url}));
-  return {rows, matched: all.length};
+  return Object.entries(s.tasks as Record<string, KTask>).map(([id, t]) => {
+    const owner = ownerOrFinisher(t) ?? '';
+    return {id, state: taskState(t) ?? '', owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url};
+  });
+}
+
+/** What each of the Tasks tab's filters can be set to: what the tasks have, and what is already set. */
+export function taskChoices(board: Board, view: TaskView): Record<Facet, string[]> {
+  const rows = everyTask(board);
+  const values = (facet: Facet) => [...new Set([...rows.map(FACET_OF[facet]), ...view[facet]])].filter(Boolean);
+  return {
+    state: values('state').sort((a, b) => workRank(a) - workRank(b) || byName(a, b)),
+    owner: values('owner').sort((a, b) => Number(a === NO_OWNER) - Number(b === NO_OWNER) || byName(shortId(a), shortId(b)) || byName(a, b)),
+    project: values('project').sort(byName),
+  };
+}
+
+/**
+ * Open tasks first, then ended ones, newest first; a view's order goes before that. Without
+ * `showAll`: the open ones and those ended in the last 7 days. `matched` counts what the filters
+ * leave before that cut, `unfiltered` what the cut leaves with no filter.
+ */
+export function taskRows(board: Board, filter: string, showAll: boolean, now: number, view: TaskView = NO_VIEW): {rows: TaskRow[]; matched: number; unfiltered: number} {
+  const isShown = (r: TaskRow) => showAll || !TERMINAL.includes(r.state) || now - Date.parse(r.since) < WEEK_MS;
+  const every = everyTask(board);
+  const all = every
+    .filter(r => matches(filter, r.id, r.title, r.owner, r.head, r.state))
+    // A link kept from before #1718 names the agent itself in `owner`: it still finds that agent's tasks.
+    .filter(r => (Object.keys(FACET_OF) as Facet[]).every(f => !view[f].length || view[f].includes(FACET_OF[f](r)) || (f === 'owner' && view[f].includes(r.owner))))
+    .sort((a, b) => Number(TERMINAL.includes(a.state)) - Number(TERMINAL.includes(b.state)) || Date.parse(b.since) - Date.parse(a.since) || a.id.localeCompare(b.id));
+  const rows = all.filter(isShown);
+  // Sorting keeps the order above among equals.
+  const {sort} = view;
+  if (sort) rows.sort((a, b) => (sort.isDescending ? -1 : 1) * COMPARE[sort.key](a, b));
+  return {rows, matched: all.length, unfiltered: every.filter(isShown).length};
 }
 
 export type GateRow = Gate & {id: string; isLatest: boolean};

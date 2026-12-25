@@ -7,7 +7,7 @@
 //!
 //! tmux knows no agents: a pane's agent is the shallowest `kill::AGENTS` program of its process
 //! tree (its own process first), its state the screen's verdict (`screen_status`), else
-//! `unknown`. Only programs whose screen tells their state (`READABLE`) are started. tmux pushes
+//! `unknown`. Only programs whose screen tells their state (`screen::readable`) are started. tmux pushes
 //! no events, so presence is the shared poller's diffs (`mux::feed`), as on Orca. No agent
 //! session ids, so no resume. A method with no tmux equivalent fails as `unknown_method`.
 
@@ -38,10 +38,6 @@ const LIST_FMT: &str = "#{pane_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_co
 
 /// `pane_current_command` of a pane at its shell.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
-
-/// The agent programs whose state `screen_status` can read off their screen. Any other one
-/// would show `unknown` for good, and the spawn's wait for it to go idle could never end.
-const READABLE: &[&str] = &["claude", "codex", "devin", "agy"];
 
 /// A new session's size: tmux gives a detached one 80x24, too small for an agent's screen.
 const SIZE: (&str, &str) = ("220", "50");
@@ -87,10 +83,16 @@ impl Row {
 /// `kill::AGENTS` process of its tree, `pid` itself first, so an agent's own child program (a
 /// codex under claude) is not taken for the pane's agent.
 fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
+    agent_proc(t, pid).map(|(_, kind)| kind)
+}
+
+/// `agent_in`, with the agent's own pid.
+fn agent_proc(t: &crate::kill::Table, pid: u32) -> Option<(u32, &'static str)> {
     let agent = |p: u32| {
         t.get(&p)
-            .and_then(|proc_| crate::kill::AGENTS.iter().find(|&&a| a == proc_.name))
-            .copied()
+            .and_then(|proc_| crate::program::Program::of_process(&proc_.name))
+            // The kind is what herdr calls it, not the process name.
+            .map(|program| (p, program.kind))
     };
     if let Some(a) = agent(pid) {
         return Some(a);
@@ -117,47 +119,42 @@ fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
     None
 }
 
-/// What the screen proves of a `kind` agent's state, in herdr's words. The program's own
-/// reader (`stuck::screen_reader`, codex's) when it gives a verdict. Else, for claude only:
-/// its interrupt line is `working`, else a dialog or a blocking screen `blocked`, else its
-/// empty input box `idle`. Anything else is `unknown`.
+/// Whether `agent` is still an agent program under `pane`, read from `/proc` alone: what
+/// `agent_in` would find again, for the price of a few small files (#1748). `false` also where
+/// that cannot be told (no `/proc`, a Cursor under another name): the caller then looks again.
+fn still_under(pane: u32, agent: u32) -> bool {
+    let stat = |pid: u32| crate::platform::glance(pid).map(|g| (g.name, g.zombie, g.ppid));
+    let Some((comm, dead, mut parent)) = stat(agent) else {
+        return false;
+    };
+    if dead || !crate::kill::AGENTS.contains(&comm.as_str()) {
+        return false;
+    }
+    let mut at = agent;
+    while at != pane {
+        if parent <= 1 {
+            return false;
+        }
+        at = parent;
+        if at != pane {
+            let Some((.., above)) = stat(at) else {
+                return false;
+            };
+            parent = above;
+        }
+    }
+    true
+}
+
+/// What the screen proves of a `kind` agent's state, in herdr's words (`state_on_screen`).
 fn screen_status(kind: &str, screen: &str) -> &'static str {
     use crate::event::AgentState;
-    if let Some(read) = crate::stuck::screen_reader(kind)
-        && let Some(s) = read(screen, chrono::Utc::now(), *chrono::Local::now().offset())
-    {
-        return match s.state {
-            AgentState::Idle => "idle",
-            AgentState::Working => "working",
-            AgentState::Blocked => "blocked",
-            AgentState::Done => "done",
-            AgentState::Unknown => "unknown",
-        };
-    }
-    if kind == "agy" {
-        return match crate::stuck::agy_screen(screen) {
-            Some(AgentState::Working) => "working",
-            Some(_) => "idle",
-            None => "unknown",
-        };
-    }
-    if kind != "claude" {
-        return "unknown";
-    }
-    let working = screen
-        .lines()
-        .zip(crate::stuck::chrome_lines(Some("claude"), screen))
-        .any(|(l, chrome)| chrome && l.contains("esc to interrupt"));
-    if working {
-        "working"
-    } else if crate::stuck::dialog_open(screen)
-        || crate::spawn::blocking_screen(Some(kind), screen).is_some()
-    {
-        "blocked"
-    } else if crate::spawn::claude_ready(screen) {
-        "idle"
-    } else {
-        "unknown"
+    match crate::program::screen::state_on_screen(kind, screen) {
+        Some(AgentState::Idle) => "idle",
+        Some(AgentState::Working) => "working",
+        Some(AgentState::Blocked) => "blocked",
+        Some(AgentState::Done) => "done",
+        Some(AgentState::Unknown) | None => "unknown",
     }
 }
 
@@ -250,6 +247,9 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
 
 /// tmux, on the fleet's own server.
 pub struct Tmux {
+    /// Test: how much longer a read of the process table takes.
+    #[cfg(test)]
+    pub(crate) slow_table: AtomicU64,
     /// The server's name (`tmux -L`).
     socket: String,
     /// The tmux session: the host's fleet session.
@@ -280,6 +280,8 @@ impl Tmux {
             session: session.to_string(),
             instance: instance.to_string(),
             server: AtomicU32::new(0),
+            #[cfg(test)]
+            slow_table: AtomicU64::new(0),
             feed: OnceLock::new(),
         })
     }
@@ -325,6 +327,12 @@ impl Tmux {
     }
 
     async fn run_in(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        self.run_then(args, &[], stdin).await
+    }
+
+    /// `run_in`, with a second command in the same client: one process less for a typed key
+    /// (#1748). A failed first command leaves the second unrun.
+    async fn run_then(&self, args: &[&str], then: &[&str], stdin: Option<&str>) -> Result<String> {
         use tokio::io::AsyncWriteExt;
         let what = args.first().copied().unwrap_or_default();
         let target = args
@@ -334,6 +342,10 @@ impl Tmux {
             .copied()
             .unwrap_or_default();
         let mut cmd = self.command(args);
+        if !then.is_empty() {
+            // Its own `;` argument is what tmux splits commands at.
+            cmd.arg(";").args(then.iter().map(|a| arg(a)));
+        }
         cmd.stdin(if stdin.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -395,6 +407,11 @@ impl Tmux {
         let t = tokio::task::spawn_blocking(crate::kill::table)
             .await
             .context("ps")??;
+        #[cfg(test)]
+        tokio::time::sleep(Duration::from_millis(
+            self.slow_table.load(Ordering::Relaxed),
+        ))
+        .await;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // A dead pane's pid is stale: it proves no agent.
@@ -461,6 +478,9 @@ impl Tmux {
         );
         self.run_in(&["load-buffer", "-b", &buf, "-"], Some(text))
             .await?;
+        // No `-S`, unlike the pane view: this is a message, not keys. tmux 3.8a spells out its
+        // control characters but newline, tab, CR, BS and BEL, so none of it can end the
+        // bracketed paste early.
         self.run(&["paste-buffer", "-d", "-p", "-b", &buf, "-t", pane])
             .await
             .map(|_| ())
@@ -569,7 +589,7 @@ impl Tmux {
             &["worktree", "remove", "--force", tree][..],
             &["branch", "-D", branch][..],
         ] {
-            if let Err(e) = crate::spawn::git(checkout, args).await {
+            if let Err(e) = crate::git::text(checkout, args).await {
                 eprintln!("agent-fleet host: tmux: undo worktree {tree}: {e:#}");
             }
         }
@@ -592,7 +612,7 @@ impl Tmux {
         let tree = path.to_string_lossy().into_owned();
         std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
         let base = Some(s("base")).filter(|b| !b.is_empty()).unwrap_or("HEAD");
-        crate::spawn::git(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
+        crate::git::text(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
         let tree = crate::scan::real(&tree);
         let mut res = match self.window_in(&tree, s("label")).await {
             Ok(res) => res,
@@ -681,6 +701,45 @@ impl Tmux {
             };
             if tokio::time::Instant::now() >= deadline {
                 return Err(last.context(format!("timeout: not {until:?} after {ms} ms")));
+            }
+            tokio::time::sleep(WAIT_POLL).await;
+        }
+    }
+
+    /// After a prompt: samples `pane`'s screen alone, whose agent was read before the typing,
+    /// and answers the state of `until` it saw. A full read of a pane walks the process table,
+    /// which takes seconds on a busy host: a short turn passes between two of them, and the
+    /// ring that started it is typed again (#1760). A screen that cannot be read is `unknown`.
+    async fn watch_screen(
+        &self,
+        pane: &str,
+        kind: &str,
+        until: &Value,
+        ms: u64,
+    ) -> Result<&'static str> {
+        let until: Vec<&str> = until
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let seen = match self.screen(pane).await {
+                Ok(screen) => screen_status(kind, &screen),
+                Err(_) => "unknown",
+            };
+            if until.contains(&seen) {
+                // The screen alone does not say whose it is: the pane must still hold the
+                // program that was typed to.
+                let (_, now) = self.pane(pane).await?;
+                if now.kind.as_deref() != Some(kind) {
+                    anyhow::bail!("{pane} no longer runs {kind}");
+                }
+                return Ok(seen);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("timeout: not {until:?} after {ms} ms: {pane} is {seen}");
             }
             tokio::time::sleep(WAIT_POLL).await;
         }
@@ -806,10 +865,13 @@ impl Tmux {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if !READABLE.contains(&program.as_str()) {
+                // Any other one would show `unknown` for good, and the spawn's wait for it to go
+                // idle could never end.
+                let readable: Vec<&str> = crate::program::screen::readable().collect();
+                if !readable.contains(&program.as_str()) {
                     return Err(NotTaken(format!(
                         "unsupported_program: tmux cannot tell {program}'s state from its screen (only {}); run it on herdr or Orca",
-                        READABLE.join(", ")
+                        readable.join(", ")
                     ))
                     .into());
                 }
@@ -830,7 +892,7 @@ impl Tmux {
                             .filter_map(Value::as_str)
                             .map(str::to_string),
                     )
-                    .map(|a| crate::rotate::sh_quote(&a))
+                    .map(|a| crate::cmdline::sh_quote(&a))
                     .collect::<Vec<_>>()
                     .join(" ");
                 self.type_text(&r.id, &line).await?;
@@ -857,7 +919,7 @@ impl Tmux {
                 Ok(json!({}))
             }
             "agent.prompt" => {
-                let (r, _) = self.pane(&s("target")).await?;
+                let (r, before) = self.pane(&s("target")).await?;
                 self.type_text(&r.id, &s("text")).await?;
                 // Typed: a failure from here on is not `NotTaken`, or a ring is typed twice.
                 self.run(&["send-keys", "-t", &r.id, "Enter"])
@@ -865,9 +927,16 @@ impl Tmux {
                     .map_err(acted)?;
                 if p["wait"].is_object() {
                     let ms = p["wait"]["timeout_ms"].as_u64().unwrap_or(30_000);
-                    self.wait_state(&r.id, &p["wait"]["until"], ms)
-                        .await
-                        .map_err(acted)?;
+                    let until = &p["wait"]["until"];
+                    match &before.kind {
+                        Some(kind) => {
+                            let saw = self.watch_screen(&r.id, kind, until, ms).await;
+                            // `saw_state`: what this call saw itself, for a turn too short
+                            // for the poller to see (#1760).
+                            return Ok(json!({ "saw_state": saw.map_err(acted)? }));
+                        }
+                        None => self.wait_state(&r.id, until, ms).await.map_err(acted)?,
+                    }
                 }
                 Ok(json!({}))
             }
@@ -910,7 +979,7 @@ impl Tmux {
                     args.push("--force");
                 }
                 args.push(&tree);
-                crate::spawn::git(Path::new(&main), &args)
+                crate::git::text(Path::new(&main), &args)
                     .await
                     .map_err(acted)?;
                 Ok(json!({}))
@@ -942,6 +1011,49 @@ mod tests {
     use crate::mux::NotTaken;
     use serde_json::json;
     use std::time::Duration;
+
+    /// `/proc` answers only for an agent under the pane: not for another program there, not for
+    /// an agent under another pane, not for one that is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_remembered_agent_counts_only_while_it_runs_under_the_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        // A link, not a copy: nothing written here is executed.
+        let claude = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
+        // Each waits on its stdin, which closes with the test.
+        let start = |program: &std::path::Path| {
+            std::process::Command::new(program)
+                .args(["-c", "read -r line"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut agent = start(&claude);
+        let mut plain = start(std::path::Path::new("/bin/bash"));
+        let me = std::process::id();
+        assert!(still_under(me, agent.id()));
+        assert!(
+            still_under(agent.id(), agent.id()),
+            "the pane's own process"
+        );
+        assert!(!still_under(plain.id(), agent.id()), "another pane");
+        assert!(!still_under(me, plain.id()), "no agent program");
+        assert!(!still_under(me, 0), "none remembered");
+        agent.kill().unwrap();
+        // Not reaped: a zombie once the signal has landed.
+        for _ in 0..500 {
+            if !still_under(me, agent.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!still_under(me, agent.id()), "exited and not yet reaped");
+        agent.wait().unwrap();
+        assert!(!still_under(me, agent.id()), "gone");
+        plain.kill().unwrap();
+        plain.wait().unwrap();
+    }
 
     #[test]
     fn a_list_panes_line_is_a_row_and_a_short_one_none() {
@@ -1085,7 +1197,7 @@ mod tests {
         let busy = format!("✻ Thinking… (3s · esc to interrupt)\n{boxed}");
         assert_eq!(screen_status("claude", &busy), "working");
         assert_eq!(screen_status("claude", "$ "), "unknown");
-        // A program with its own classifier gets its verdict (`stuck::codex_screen`).
+        // A program with its own classifier gets its verdict (`Program::screen`).
         assert_eq!(screen_status("codex", "› \n"), "idle");
         assert_eq!(screen_status("agy", "anything"), "unknown");
         let rule = "─".repeat(60);
@@ -1112,6 +1224,8 @@ mod tests {
         assert_eq!(agent_in(&t, 10), Some("claude"), "not its codex child");
         assert_eq!(agent_in(&t, 20), Some("devin"));
         assert_eq!(agent_in(&t, 99), None);
+        let cursor = crate::kill::parse_ps("50 1 zsh\n51 50 cursor-agent\n");
+        assert_eq!(agent_in(&cursor, 50), Some("cursor"));
         let shell = crate::kill::parse_ps("40 1 zsh\n41 40 sleep\n");
         assert_eq!(agent_in(&shell, 40), None);
     }
