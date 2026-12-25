@@ -98,8 +98,14 @@ pub fn cwd(pid: u32) -> Option<String> {
     lsof_cwd(pid)
 }
 
-/// When the terminal on the stdin of `pid` was last read from, which is when something was last
-/// typed into it; `None` when it has none or that cannot be told.
+/// When the terminal on the stdin of `pid` was last read from; `None` when it has none or that
+/// cannot be told.
+///
+/// The time is the start of the latest `read`, not the last input: macOS stamps it before any
+/// input arrives (xnu `devfsspec_read`, #1946). For a shell waiting at its prompt it is not
+/// before the last input, as the shell read again after it; for a program still in its first
+/// read it is. A shell that starts a read again without input looks typed into, which keeps
+/// what a caller would delete.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
     let tty = lsof_stdin(pid)?;
     if !tty.starts_with("/dev/tty") {
@@ -157,6 +163,15 @@ pub fn environ(pid: u32) -> Option<Vec<u8>> {
 
 pub fn program_file(_: u32) -> Option<(String, bool)> {
     None
+}
+
+pub fn program_path(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the call writes at most `buf.len()` bytes into `buf`.
+    let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    buf.truncate(usize::try_from(n).ok().filter(|n| *n > 0)?);
+    Some(std::ffi::OsString::from_vec(buf).into())
 }
 
 pub fn program_files() -> Vec<PathBuf> {

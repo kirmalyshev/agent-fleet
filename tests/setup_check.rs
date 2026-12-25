@@ -44,7 +44,7 @@ fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
         "  ✓ git\n",
         "  ✓ gh, signed in\n",
         "✗ claude is not signed in: run `claude auth login`",
-        "run `agent-fleet init`",
+        "run `agent-fleet setup`",
         "✗ no hub answers at http://127.0.0.1:",
         "✗ no repository is connected",
     ] {

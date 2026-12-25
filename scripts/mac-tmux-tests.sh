@@ -1,0 +1,12 @@
+#!/bin/sh
+# The live tmux tests on a Mac (#1528), as .github/workflows/tmux-mac.yml runs them.
+set -eu
+command -v tmux >/dev/null ||
+  HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install tmux
+tmux -V
+# A missing tmux must fail the tests, not skip them.
+export AGENT_FLEET_REQUIRE_TMUX=1
+# Not every one has tmux in its name: tests/mac_tmux_workflow.rs finds each file that starts a
+# tmux server and wants it named here.
+cargo test --bins -- tmux a_turn_shorter_than_a_read standin::
+exec cargo test --test two_hosts --test dev_env

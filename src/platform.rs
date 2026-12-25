@@ -145,6 +145,11 @@ pub(crate) use os::environ;
 /// read, and on macOS, which reports neither.
 pub(crate) use os::program_file;
 
+/// The path of `pid`'s executable, links resolved; `None` when it cannot be read. Unlike
+/// `program_file` it answers on macOS too, and says nothing about deletion. There it is `None`
+/// once the file is deleted; Linux still tells the path it had.
+pub(crate) use os::program_path;
+
 /// The program file of every process whose file can be read.
 pub(crate) use os::program_files;
 
@@ -180,7 +185,7 @@ pub(crate) mod pty {
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::PathBuf;
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     pub(crate) struct Pty {
         /// What is written here is typed into the terminal.
@@ -217,15 +222,91 @@ pub(crate) mod pty {
                 .unwrap()
         }
 
-        /// Sets when the terminal was last read from.
+        /// Sets when the terminal was last read from, once no program is about to move it:
+        /// macOS stamps it when a `read` starts, before anything is typed (#1946), so a
+        /// program the test just started could put it back to now. Set again until it has
+        /// stayed for half a second.
         pub(crate) fn read_at(&self, at: SystemTime) {
-            let times = FileTimes::new().set_accessed(at);
-            self.side().set_times(times).unwrap();
+            let accessed = || std::fs::metadata(&self.path).unwrap().accessed().unwrap();
+            let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let stays = || {
+                (0..50).all(|_| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    secs(accessed()) == secs(at)
+                })
+            };
+            let set = (0..20).any(|_| {
+                let times = FileTimes::new().set_accessed(at);
+                self.side().set_times(times).unwrap();
+                stays()
+            });
+            assert!(set, "something keeps reading the test's terminal");
         }
 
         pub(crate) fn type_in(&mut self, text: &str) {
             self.master.write_all(text.as_bytes()).unwrap();
         }
+    }
+}
+
+/// A program of a test's own, running at a path the test chose.
+#[cfg(test)]
+pub(crate) mod running {
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+
+    const SLEEP: &str = "AGENT_FLEET_TEST_SLEEP";
+
+    /// What the copy `Running::copy` starts runs.
+    #[test]
+    #[ignore = "only the copy another test starts"]
+    fn sleeper() {
+        if std::env::var_os(SLEEP).is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+
+    pub(crate) struct Running(pub(crate) Child);
+
+    impl Running {
+        /// Copies this test binary to `at` and runs it with `env` besides the usual. By `cp`,
+        /// so no thread here holds the file open for writing when it is run; and not a
+        /// system program, whose copy macOS kills.
+        pub(crate) fn copy(at: &Path, env: &[(&str, &str)]) -> Running {
+            let me = std::env::current_exe().unwrap();
+            let ok = Command::new("cp").args([me.as_path(), at]).status();
+            assert!(ok.unwrap().success());
+            let child = Command::new(at)
+                .args(["--exact", "platform::running::sleeper", "--ignored"])
+                .env(SLEEP, "1")
+                .envs(env.iter().copied())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            Running(child)
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// An updater may remove an old version while a program still runs it.
+    #[test]
+    fn a_programs_path_is_told_also_after_its_file_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap().join("program");
+        let program = Running::copy(&at, &[]);
+        let before = super::program_path(program.0.id());
+        std::fs::remove_file(&at).unwrap();
+        let after = super::program_path(program.0.id());
+        assert_eq!(before.as_deref(), Some(at.as_path()));
+        // macOS cannot name a deleted file, so such a program is told nothing about there.
+        let kept = (!cfg!(target_os = "macos")).then_some(at.as_path());
+        assert_eq!(after.as_deref(), kept);
     }
 }
 
@@ -241,7 +322,9 @@ mod terminal_tests {
     fn a_terminals_input_time_moves_when_something_is_typed_into_it() {
         let mut pty = super::pty::Pty::open();
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "read line; exec sleep 60"])
+            // It reads again after the input, as a shell does at its next prompt: on macOS
+            // that second read is what moves the time (`macos::terminal_input`).
+            .args(["-c", "read line; read more; exec sleep 60"])
             .stdin(pty.side())
             .spawn()
             .unwrap();

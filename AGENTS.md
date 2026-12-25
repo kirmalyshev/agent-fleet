@@ -13,7 +13,8 @@
   `tests/module_pairs.rs` refuses a new pair and says what to do; a pair you undo leaves
   `tests/module_pairs.txt`.
 - What is true of one agent program is a field of `Program` (`src/program.rs`), answered in
-  `src/program/<kind>.rs`; a new program starts as a copy of `src/program/template.rs`. Do not
+  `programs/<kind>.toml` when a file can say it, else in `src/program/<kind>.rs`; a new one in
+  code starts as a copy of `src/program/template.rs`. Do not
   compare a kind with a name elsewhere: `tests/program_names.rs` counts the names and refuses
   more. A provider of API keys is a file in `src/provider/` and a line in `PROVIDERS`.
 - What depends on the operating system is asked of `src/platform.rs` and answered in each file of

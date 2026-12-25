@@ -1,4 +1,4 @@
-//! Devin's CLI.
+//! Devin's CLI. In code, not a file: its screen, its footer and its protobuf quota need parsing.
 
 use std::path::{Path, PathBuf};
 
@@ -60,6 +60,7 @@ pub(super) const DEVIN: Program = Program {
         endpoint: None,
         sessions: Sessions::Devin,
     },
+    version_of: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::No,

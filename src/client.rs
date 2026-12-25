@@ -431,6 +431,17 @@ pub struct Verdict {
     pub why: String,
 }
 
+/// What a hub's address gave ([`Client::hub_says`]).
+pub(crate) enum HubSays {
+    State(Box<State>),
+    /// Nothing answers.
+    Down,
+    /// Something that is not this instance's hub: it refuses the token or is no hub.
+    Foreign,
+    /// A hub that answers with an error, or a state this binary cannot read.
+    Error(String),
+}
+
 /// A non-success answer from the hub. On POST it is a verdict on the event (400, 403, 409, 413,
 /// 415, 422 with an error body) and is not retried; on GET it is any non-2xx status.
 #[derive(Clone, Debug)]
@@ -1090,6 +1101,30 @@ impl Client {
         .map(drop)
     }
 
+    /// [`Client::state`], with what kept it from one told apart, for `setup`.
+    pub(crate) async fn hub_says(&self, limit: Duration) -> HubSays {
+        let why = match self.state_within(limit).await {
+            Ok(s) => return HubSays::State(Box::new(s)),
+            Err(e) => e,
+        };
+        if let Some(e) = why.downcast_ref::<reqwest::Error>()
+            && (e.is_connect() || e.is_timeout())
+        {
+            return HubSays::Down;
+        }
+        match why.downcast_ref::<Refused>() {
+            Some(r) if r.status == StatusCode::UNAUTHORIZED => HubSays::Foreign,
+            // A hub says what is wrong in `error`; another program's 404 says nothing there.
+            Some(r) if r.message.is_empty() => HubSays::Foreign,
+            Some(r) => HubSays::Error(r.to_string()),
+            // A state this binary cannot read, or a page that is no hub's.
+            None => match self.get_within("/state", limit).await {
+                Ok(r) if from_hub(&r) => HubSays::Error(format!("{why:#}")),
+                _ => HubSays::Foreign,
+            },
+        }
+    }
+
     pub async fn state(&self) -> Result<State> {
         self.state_within(Duration::from_secs(10)).await
     }
@@ -1162,6 +1197,11 @@ impl Client {
 
     pub async fn disk(&self) -> Result<crate::freed::Report> {
         Ok(self.get("/disk").await?.json().await?)
+    }
+
+    /// `GET /did` (#2008).
+    pub async fn did(&self) -> Result<crate::did::Report> {
+        Ok(self.get("/did").await?.json().await?)
     }
 
     /// `GET /phones/devices` (#1853).
@@ -1305,6 +1345,45 @@ mod tests {
     use crate::event::*;
     use crate::hub::{Hub, router};
     use axum::response::IntoResponse;
+
+    /// #1899: `setup` calls only a refused token or a page that is no hub's "something else";
+    /// this instance's own hub in trouble is never one to stop.
+    #[tokio::test]
+    async fn a_hub_in_trouble_is_told_apart_from_something_else() {
+        async fn says(status: u16, kind: &'static str, body: &'static str) -> HubSays {
+            let answer = move || async move {
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    [(reqwest::header::CONTENT_TYPE.as_str(), kind)],
+                    body,
+                )
+            };
+            let app = axum::Router::new().fallback(answer);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let dir = tempfile::tempdir().unwrap();
+            let client = Client::new(&url, "t".into(), dir.path().join("spool"));
+            let said = client.hub_says(Duration::from_secs(5)).await;
+            server.abort();
+            said
+        }
+        let json = "application/json";
+        let failed = says(500, json, r#"{"error":"disk full"}"#).await;
+        assert!(matches!(failed, HubSays::Error(w) if w.contains("disk full")));
+        // A state of another build.
+        let other = says(200, json, r#"{"hosts":7}"#).await;
+        assert!(matches!(other, HubSays::Error(_)));
+        let refused = says(401, json, r#"{"error":"no"}"#).await;
+        assert!(matches!(refused, HubSays::Foreign));
+        let page = says(200, "text/html", "<html>").await;
+        assert!(matches!(page, HubSays::Foreign));
+        let lost = says(404, "text/plain", "not found").await;
+        assert!(matches!(lost, HubSays::Foreign));
+        let gone = Client::new("http://127.0.0.1:1", "t".into(), "spool".into());
+        let down = gone.hub_says(Duration::from_secs(5)).await;
+        assert!(matches!(down, HubSays::Down));
+    }
 
     /// One wait for every command that follows a request: found, refused, and out of time with
     /// and without a hub that answers.

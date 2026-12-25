@@ -82,8 +82,19 @@ pub(crate) enum Coordinator {
     /// By `setup::claude_argv`: the prompt from a file, in a pane or here. It can hand the role
     /// to a fresh session of itself.
     PromptFile,
-    /// With these arguments for the prompt and the first message, in the current terminal.
-    Args(fn(String, &str) -> Vec<String>),
+    /// With these arguments, `{prompt}` and `{opening}` in them replaced by the prompt and the
+    /// first message, in the current terminal.
+    Args(&'static [&'static str]),
+}
+
+/// `Coordinator::Args` filled in. A `{opening}` inside the prompt stays as it is.
+pub(crate) fn coordinator_args(args: &[&str], prompt: &str, opening: &str) -> Vec<String> {
+    let fill = |arg: &&str| {
+        let parts = arg.split("{prompt}");
+        let parts: Vec<String> = parts.map(|p| p.replace("{opening}", opening)).collect();
+        parts.join(prompt)
+    };
+    args.iter().map(fill).collect()
 }
 
 /// What happens to an argument of the old session's start (`kept`).

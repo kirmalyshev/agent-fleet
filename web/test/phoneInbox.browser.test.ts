@@ -2,13 +2,14 @@
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type Locator, type Page} from 'playwright';
+import {type Browser, type Locator, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
 import {LEAD, arrived, fakeHub} from './fakeHub.ts';
+import {engine, isWebKit} from './engine.ts';
 
 let browser: Browser;
 before(async () => {
-  browser = await chromium.launch();
+  browser = await engine.launch();
 });
 after(() => browser.close());
 
@@ -26,7 +27,11 @@ async function open(run: (page: Page, hub: Hub) => Promise<void>, {hash = '#inbo
   const hub = await fakeHub(holdMs, FLEET);
   const context = await browser.newContext({viewport: {width: 390, height}, hasTouch: true, isMobile: true});
   const problems: string[] = [];
-  context.on('weberror', error => problems.push(error.error().message));
+  context.on('weberror', error => {
+    // How WebKit reports a request that a reload cut off.
+    if (isWebKit && /due to access control checks\.$/.test(error.error().message)) return;
+    problems.push(error.error().message);
+  });
   context.on('console', said => {
     if (/Content Security Policy/.test(said.text())) problems.push(said.text());
   });
@@ -93,15 +98,14 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByRole('img', {name: /pricing-pages/}).waitFor();
       assert.equal(await screen(page).getByRole('link', {name: /#88/}).getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/88');
       await screen(page).getByText('Blocks work ·', {exact: false}).waitFor();
-      // The recommended option first and filled, each a finger high, all on the screen.
-      const options = await screen(page).getByRole('button', {name: /first|Something/}).all();
-      assert.match((await options[0].getAttribute('aria-label'))!, /^Yearly first, recommended/);
-      assert.equal(await options[0].locator('svg[aria-hidden="true"]').count(), 1);
+      // The recommended option says so, each row is a finger high, all on the screen.
+      await button(page, /^Yearly first\s*, recommended/).waitFor();
+      const options = await screen(page).getByRole('listitem').filter({hasText: /first|Something/}).all();
+      assert.equal(options.length, 3);
       for (const o of options) {
         assert.ok((await box(o)).height >= 44);
         await onScreen(page, o);
       }
-      assert.notEqual(await options[0].evaluate(b => getComputedStyle(b).backgroundColor), await options[1].evaluate(b => getComputedStyle(b).backgroundColor));
       for (const name of ['Back', 'Send']) assert.ok((await box(button(page, name))).height >= 44, name);
       await noOverflow(page);
       const name = await box(screen(page).getByText('pricing-page-and-plan-comparison-lead').first());
@@ -168,19 +172,15 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       assert.equal(hub.posts[0].answer, 'Something else — say what to change — show both side by side');
     }));
 
-  test('an answer of one’s own, and Approve as written', () =>
+  test('an answer of one’s own', () =>
     open(async (page, hub) => {
       await openRow(page, 'third');
       await screen(page).getByRole('textbox').fill('publish on Tuesday');
       await button(page, 'Send').click();
       await said(page, 'third').waitFor();
-      await openRow(page, 'second');
-      await button(page, 'Approve as written…').click();
-      await screen(page).getByText('Approve exactly: “Delete the 2024 import files?”').waitFor();
-      await button(page, 'Confirm approval').click();
-      await said(page, 'second').waitFor();
-      await arrived(hub.posts, 2);
-      assert.deepEqual(hub.posts.map(p => [p.answer, p.approve]), [['publish on Tuesday', false], ['approved', true]]);
+      assert.equal(await button(page, /Approv/).count(), 0);
+      await arrived(hub.posts, 1);
+      assert.deepEqual(hub.posts.map(p => [p.answer, p.approve]), [['publish on Tuesday', false]]);
     }));
 
   test('the keys of a card: a digit chooses the option of that number', () =>

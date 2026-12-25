@@ -62,10 +62,15 @@ impl Drop for Fleet {
 impl Fleet {
     fn start() -> Fleet {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["bin", "t", "hub"] {
+        for sub in ["bin", "sh", "t", "hub"] {
             std::fs::create_dir(dir.path().join(sub)).unwrap();
         }
-        write_script(&dir.path().join("bin/claude"), CLAUDE);
+        // A host knows an agent by its process's name. Linux takes a script's from its file, macOS
+        // from the interpreter as the `#!` line spells it (#1940), so that is named `claude` too.
+        let shell = dir.path().join("sh/claude");
+        std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
+        let script = CLAUDE.replacen("/bin/bash", &shell.to_string_lossy(), 1);
+        write_script(&dir.path().join("bin/claude"), &script);
         let socket = HubSocket::new();
         let url = format!("http://{}", socket.addr);
         let mut fleet = Fleet {
@@ -117,10 +122,15 @@ impl Fleet {
 
     fn env(&self, host: &str) -> Vec<(&'static str, String)> {
         let at = |p: &str| self.path(p).display().to_string();
-        vec![
+        // tmux may be outside these folders: Homebrew's on Apple Silicon is. Its folder is last,
+        // so that it adds tmux and hides nothing.
+        let tmux = std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).find(|d| d.join("tmux").is_file()))
+            .map_or_else(String::new, |d| format!(":{}", d.display()));
+        let mut env = vec![
             (
                 "PATH",
-                format!("{}:/usr/local/bin:/usr/bin:/bin", at("bin")),
+                format!("{}:/usr/local/bin:/usr/bin:/bin{tmux}", at("bin")),
             ),
             ("SHELL", "/bin/bash".into()),
             ("TERM", "xterm".into()),
@@ -129,7 +139,12 @@ impl Fleet {
             ("AGENT_FLEET_CONFIG_DIR", at(&format!("{host}/cfg"))),
             ("TMUX_TMPDIR", at("t")),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
-        ]
+        ];
+        // The hub's token is read by the test: named here, for each system keeps data elsewhere.
+        if host == "hub" {
+            env.push(("AGENT_FLEET_HOME", at("hub/data")));
+        }
+        env
     }
 
     /// Its panes start in the temp dir: a host takes the folder of an agent's pane for its tree.
@@ -185,8 +200,7 @@ impl Fleet {
     }
 
     fn token_file(&self) -> PathBuf {
-        let data = self.path("hub/.local/share/agent-fleet/instances");
-        data.join(self.instance("hub")).join("token")
+        self.path("hub/data/token")
     }
 
     fn token(&self) -> String {

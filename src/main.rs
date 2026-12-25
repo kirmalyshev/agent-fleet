@@ -1,6 +1,8 @@
 mod adopt;
 mod agent_id;
 mod asklog;
+mod batch;
+mod behind;
 mod bench;
 mod born;
 mod brief;
@@ -8,6 +10,7 @@ mod broadcast;
 mod cache;
 mod checkpoint;
 mod chores;
+mod cleanup_watch;
 mod cleared;
 mod cli;
 mod client;
@@ -15,6 +18,7 @@ mod cmdline;
 mod context_snapshot;
 mod dev;
 mod devin;
+mod did;
 mod doctor;
 mod event;
 mod files;
@@ -37,6 +41,7 @@ mod idle_state;
 mod job;
 mod kill;
 mod lean;
+mod leftovers;
 mod lock;
 mod merge;
 mod mux;
@@ -112,6 +117,7 @@ use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
     ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
+    WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;
@@ -190,6 +196,17 @@ async fn main() -> Result<()> {
             ApiCmd::Fold { db, since_ms } => println!("{}", replay::fold(db, *since_ms)?),
             ApiCmd::Replay { db, days, against } => replay::run_replay(db, *days, against)?,
         }
+        return Ok(());
+    }
+    if let Cmd::Worktree {
+        cmd: WorktreeCmd::Claim { path },
+    } = &cli.cmd
+    {
+        let paths = Paths::from_env(&cli.instance)?;
+        let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+        let path = path.to_string_lossy();
+        let said = born::claim(&paths, hub, token, &host_name(&cli), &path).await?;
+        println!("{said}");
         return Ok(());
     }
     if let Cmd::Hook { cmd } = &cli.cmd {
@@ -381,10 +398,31 @@ async fn main() -> Result<()> {
         let paths = Paths::resolve(&cli.instance)?;
         return cli::coordinator::repo_check(&Ctx { cli, paths }, repo).await;
     }
-    // Before the context: `--check` only looks, and makes no data dir.
-    if let Cmd::Setup { .. } = cli.cmd {
+    // Before the context: no data dir is made before `setup` changes something.
+    if let Cmd::Setup {
+        check,
+        remove,
+        repo,
+        checkout,
+        program,
+        session,
+        port,
+    } = &cli.cmd
+    {
+        let answers = cli::onboard::Answers {
+            repo: repo.clone(),
+            checkout: checkout.clone(),
+            program: program.clone(),
+            session: session.clone(),
+            port: *port,
+        };
+        let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
-        return cli::onboard::check(&Ctx { cli, paths }).await;
+        let ctx = Ctx { cli, paths };
+        if check {
+            return cli::onboard::check(&ctx).await;
+        }
+        return cli::onboard::setup_fleet(ctx, remove, answers).await;
     }
     let mut ctx = Ctx {
         paths: Paths::from_env(&cli.instance)?,
@@ -636,10 +674,20 @@ async fn main() -> Result<()> {
                 dev::Cmd::Ls { repo } | dev::Cmd::Clean { repo, .. } => {
                     let clean = matches!(cmd, dev::Cmd::Clean { .. });
                     let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
-                    print!(
-                        "{}",
-                        worktree::run(&ctx, &repos, read.as_ref(), clean).await
-                    );
+                    let mut out = worktree::run(&ctx, &repos, read.as_ref(), clean).await;
+                    if !clean {
+                        // In the repository's own line, as `repo ls` says it (#1891).
+                        let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+                        for (slug, dir) in &repos {
+                            let found = repo_scripts::check_all(dir, machine.as_deref()).await;
+                            if repo_scripts::word(&found) == repo_scripts::NO_CLEANUP {
+                                let line = format!("{slug} {}", dir.display());
+                                let said = format!("{line}  {}\n", repo_scripts::NO_CLEANUP);
+                                out = out.replacen(&format!("{line}\n"), &said, 1);
+                            }
+                        }
+                    }
+                    print!("{out}");
                 }
                 dev::Cmd::Agents => {
                     let Some(repo) = here else {
@@ -845,11 +893,19 @@ async fn main() -> Result<()> {
             log,
             flow,
             disk,
+            did,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *disk {
+            if *did {
+                let v = client.did().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", did::render(&v));
+                }
+            } else if *disk {
                 let v = client.disk().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1022,8 +1078,11 @@ async fn main() -> Result<()> {
                 .map(|d| setup::heavy_limits(&d))
                 .transpose()?
                 .unwrap_or_default();
+            // This machine's agents are looked at now; the others are as their hosts sampled them.
+            let looked = behind::look(&state, &ctx.host_name(), &scan::Procs::read());
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
+            f.extend(doctor::behind_findings(&state, &looked));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
@@ -1058,6 +1117,10 @@ async fn main() -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::program_findings(
+                program::local(),
+                program::refused(),
+            ));
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
@@ -1070,12 +1133,19 @@ async fn main() -> Result<()> {
                 temp_min,
                 &scan::Procs::read(),
             ));
+            let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            let checkouts = machine
+                .as_deref()
+                .map(crate::fleet_config::registered)
+                .transpose()
+                .map(|c| c.into_iter().flat_map(|c| c.into_values()).collect())
+                .map_err(|e| format!("connected repos: {e:#}"));
             f.extend(
                 doctor::scratchpad_findings(
                     &transcripts::scratch_root(),
                     doctor::SCRATCHPAD_MIN,
                     sweep::real_probe,
-                    transcripts::live_owner_here,
+                    transcripts::config_dirs_here(checkouts, machine.as_deref()),
                 )
                 .await,
             );
@@ -1129,6 +1199,7 @@ async fn main() -> Result<()> {
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
             f.extend(extra.into_iter().filter(|x| !seen.contains(&x.subject)));
+            f.extend(doctor::ownerless_findings(&state, &ctx.host_name()));
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).
             doctor::self_check(&state, &ctx.host_name(), &mut f);
@@ -1262,7 +1333,7 @@ async fn main() -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
-        Cmd::Hook { .. } => unreachable!("handled before the context"),
+        Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
