@@ -13,7 +13,7 @@ export function Filter({value, onChange, width = 220}: {value: string; onChange:
   return (
     <div data-filter="" style={{position: 'relative', width}}>
       <TextInput label="Filter" isLabelHidden placeholder="Filter" startIcon={Search} hasClear width="100%" value={value} onChange={onChange} />
-      {/* Where the clear button comes once something is typed. */}
+      {/* Where the clear button comes once something is typed. Ours: the library's field has no slot at its end. */}
       {!isMobile && !value && (
         <span aria-hidden="true" style={{position: 'absolute', insetInlineEnd: 6, top: 0, bottom: 0, display: 'flex', alignItems: 'center', pointerEvents: 'none'}}>
           <Quiet>

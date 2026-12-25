@@ -10,6 +10,7 @@ import {IconButton} from '@astryxdesign/core/IconButton';
 import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
+import {Token} from '@astryxdesign/core/Token';
 import {ChevronLeft, ChevronRight} from 'lucide-react';
 import {AnswerCard} from './AnswerCard.tsx';
 import {folded} from './answers.ts';
@@ -239,7 +240,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                     </HStack>
                     <Text type="supporting" color="secondary" hasTabularNumbers>
                       {item.blocks && !answer && (
-                        <span style={{color: 'var(--color-text-orange)'}}>Blocks work · </span>
+                        <><Token size="sm" color="orange" label="Blocks work" />{' · '}</>
                       )}
                       {`${ago(ask.since, skew)} ago`}
                     </Text>
