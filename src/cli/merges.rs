@@ -410,8 +410,11 @@ async fn merge_batch(ctx: &Ctx, repo: &str, max: usize, dry_run: bool) -> Result
     if let Some(there) = machine_cfg.host.as_ref().filter(|h| **h != ctx.host_name()) {
         bail!("a batch runs on the merge host: run it on {there}");
     }
-    // The connected checkout only: the host that ends a dead batch finds its lock there.
-    let co = || merge::checkout(repo, machine.as_deref(), None);
+    // A checkout the host serves, never the current directory: the host that ends a dead batch
+    // finds its lock there. Asked before any PR is looked at, so a dry run refuses as a run does.
+    let mut served = crate::fleet_config::served(&ctx.paths.dir, machine.as_deref())?;
+    let checkout = crate::retire::checkout_for(repo, served.remove(repo), None)?;
+    let co = || Ok(checkout.clone());
     let caller = ctx.me().await?.id;
     let hub_now = {
         let client = ctx.client().ok();
