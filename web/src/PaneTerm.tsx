@@ -15,6 +15,7 @@ import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
 import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 import {answerMs, described, paneSocket, type Outcome, type Typed} from './paneSocket.ts';
 import {PaneComposer} from './PaneComposer.tsx';
+import {PaneField, emptied} from './PaneField.tsx';
 import {History, ReadBar, type Find} from './ReadBack.tsx';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
 import {attached, forgetFile, upload} from './upload.ts';
@@ -144,6 +145,9 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
   const isDrawn = useRef(true);
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const isTouch = useMediaQuery('(any-pointer: coarse)');
+  // Android's keyboards type through a field of the board's, not xterm's.
+  const isAndroid = isTouch && /Android/.test(navigator.userAgent);
+  const field = useRef<HTMLInputElement>(null);
   const mode: Mode = useTheme().mode === 'light' ? 'light' : 'dark';
   const {code, hasFailed} = useTermCode();
   // Read is for a hub with a composer, which is what a phone types into there.
@@ -206,6 +210,8 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
     prepare(term, code);
     term.open(host.current!);
     answerNothing(term);
+    // A keyboard of its own still types here; the on-screen one stays down.
+    if (isAndroid) term.textarea!.readOnly = true;
     // A view lower than the terminal keeps the cursor's row, the agent's input line, in sight. It moves
     // only when the cursor or a size does, so a scroll by hand stays where it was put.
     let row = -1;
@@ -389,7 +395,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       socket.close();
       term.dispose();
     };
-  }, [code, agent, token, mode]);
+  }, [code, agent, token, mode, isAndroid]);
 
   // A phone's Read comes up with the output; leaving it leaves none of it behind.
   useEffect(() => {
@@ -473,7 +479,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
         {((!isNarrow && !split) || note) && (
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>
             {!isNarrow && !split && !onlyReads && `${isFitted ? HELD : FITS} `}
-            {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : 'Watching. Click the terminal to type.')}
+            {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : `Watching. ${isAndroid ? 'Type in the field below the terminal.' : 'Click the terminal to type.'}`)}
           </Text>
         )}
         {split && (
@@ -533,6 +539,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       )}
       {below}
       {composer && (composerSlot ? createPortal(composer, composerSlot) : composer)}
+      {isAndroid && !isRead && history === null && <PaneField ref={field} send={input => send.current(input)} />}
       {isTouch && !isBack && (
         // No press takes the focus from the terminal, so the on-screen keyboard stays open.
         <HStack gap={1} wrap="wrap" onMouseDown={event => event.preventDefault()}>
@@ -547,7 +554,9 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
                 isIconOnly={!!Icon}
                 isDisabled={link.state !== 'live'}
                 style={{height: 44, minWidth: 44, paddingInline: 6}}
-                onClick={() => send.current(input)}
+                onClick={() => {
+                  if (send.current(input) && field.current) emptied(field.current);
+                }}
               />
             );
           })}
