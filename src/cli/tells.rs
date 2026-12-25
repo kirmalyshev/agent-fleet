@@ -86,6 +86,40 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
     Ok(agent.into())
 }
 
+/// `tell human:board DONE press:<press>`: the answer to a board task that needs no work (#1902).
+async fn answer_board(
+    ctx: &Ctx,
+    state: &State,
+    kind: &str,
+    reference: &str,
+    text: &str,
+) -> Result<()> {
+    let taken = state
+        .given_work
+        .iter()
+        .any(|(id, w)| w.answerable && (id == reference || w.press.as_deref() == Some(reference)));
+    if !taken {
+        bail!(
+            "not sent: the hub lists no board task {reference} that takes an answer (an older hub takes none)"
+        );
+    }
+    let e = Envelope::new(
+        ctx.me().await?,
+        &ctx.cli.project,
+        Known::MsgSent(MsgSent {
+            to: event::BOARD_ACTOR.into(),
+            kind: kind.to_string(),
+            reference: reference.to_string(),
+            text: text.to_string(),
+            closes: Vec::new(),
+            group: None,
+        }),
+    );
+    ctx.write(e).await?;
+    println!("answered {reference} on the board");
+    Ok(())
+}
+
 pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     let Cmd::Read = &ctx.cli.cmd else {
         unreachable!()
@@ -313,6 +347,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
+    }
+    if agent == event::BOARD_ACTOR {
+        return answer_board(ctx, &state, kind, reference, &text.join(" ")).await;
     }
     let mut to = tell_to(&state, agent)?;
     let mut said = text.join(" ");
