@@ -31,8 +31,8 @@ const TEXT_MAX: usize = 4096;
 /// main, and the hub then updates and restarts.
 pub(crate) const HUB_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// `read`, again every `pause` while nothing answers, for at most `bound`. Every other error is
-/// the answer.
+/// `read`, again every `pause` while nothing answers or the answer breaks off, for at most
+/// `bound`. Every other error is the answer: a status, or a body that does not parse.
 pub(crate) async fn when_up<T, F, Fut>(
     bound: std::time::Duration,
     pause: std::time::Duration,
@@ -49,8 +49,7 @@ where
         match read().await {
             Err(e)
                 if start.elapsed() < bound
-                    && e.downcast_ref::<reqwest::Error>()
-                        .is_some_and(|e| e.is_connect() || e.is_timeout()) =>
+                    && e.downcast_ref::<reqwest::Error>().is_some_and(broke_off) =>
             {
                 if !told {
                     say(format!("batch: waiting for the hub ({e:#})"));
@@ -61,6 +60,12 @@ where
             answer => return answer,
         }
     }
+}
+
+/// No hub, or one that stopped in the middle: the connection refused or closed, or the body
+/// cut off.
+fn broke_off(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
 }
 
 /// A change under one of these is judged by the base's copy, so the PRs stacked on it would be
@@ -1111,6 +1116,46 @@ esac
         assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 4);
         let gone = when_up(second / 50, pause, &quiet, || read(u32::MAX)).await;
         assert!(gone.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_stops_in_the_middle_of_an_answer_is_waited_for() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 4\r\n\r\n";
+            // Closed without a word, cut off in the body, then whole.
+            for answer in [None, Some("ab"), Some("abcd")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                if let Some(body) = answer {
+                    let _ = stream.write_all(format!("{head}{body}").as_bytes());
+                }
+            }
+        });
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let (bound, pause) = (
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(1),
+        );
+        let quiet = |_| {};
+        let body = when_up(bound, pause, &quiet, || async {
+            Ok(http.get(&url).send().await?.bytes().await?)
+        });
+        assert_eq!(&body.await.unwrap()[..], b"abcd");
+
+        // A body that does not parse is an answer: it is not asked for again.
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let bad = when_up(bound, pause, &quiet, || async {
+            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::from_str::<Value>("{")?)
+        });
+        assert!(bad.await.is_err());
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
