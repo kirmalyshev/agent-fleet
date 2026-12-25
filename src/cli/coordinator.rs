@@ -51,6 +51,14 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             } else {
                 println!("profiles: {}", found.join(", "));
             }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let missing = setup::missing(&path, crate::fleet_config::mux_kind(&dir).ok());
+            if !missing.is_empty() {
+                println!("\nMissing on this machine:");
+                for (_, line) in missing {
+                    println!("  {line}");
+                }
+            }
             println!(
                 "\nNext:\n  1. Read the comments in fleet.toml and brief.md and adjust them.\n  \
                  2. Start the hub: agent-fleet hub\n  \

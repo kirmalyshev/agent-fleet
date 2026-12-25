@@ -68,6 +68,7 @@ fn answers(addr: &str) -> bool {
 /// Writes an executable script from a child process: a write descriptor held here would be
 /// inherited by a child another test thread forks, and running the script then fails with
 /// "Text file busy".
+#[allow(dead_code)] // Not every test binary writes one.
 pub fn write_script(path: &std::path::Path, body: &str) {
     let ok = std::process::Command::new("sh")
         .args([

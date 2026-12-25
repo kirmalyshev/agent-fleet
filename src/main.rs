@@ -11,6 +11,7 @@ mod cleared;
 mod cli;
 mod client;
 mod cmdline;
+mod context_snapshot;
 mod dev;
 mod devin;
 mod doctor;
@@ -530,12 +531,7 @@ async fn main() -> Result<()> {
                     &session,
                     match (&config_dir, kind) {
                         (Some(d), crate::fleet_config::MuxKind::T3Code) => {
-                            crate::fleet_config::t3code_config(d)?.map(|c| mux::T3Settings {
-                                url: c.url,
-                                token_file: c.token_file,
-                                project: c.project,
-                                data_dir: ctx.paths.dir.clone(),
-                            })
+                            mux::t3_settings(d, &ctx.paths.dir)?
                         }
                         _ => None,
                     },
@@ -692,6 +688,7 @@ async fn main() -> Result<()> {
             "{}",
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
+        Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
         Cmd::SelfUpdate { host: only } => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.
@@ -953,7 +950,24 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Doctor { json, apply } => {
-            let state = ctx.state().await?;
+            // Asked before the hub: it says what this machine lacks with no hub up (#1882).
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mux = match crate::fleet_config::machine_dir(&ctx.cli.instance) {
+                Some(d) => crate::fleet_config::mux_kind(&d).ok(),
+                None => Some(Default::default()),
+            };
+            let missing = doctor::missing_findings(setup::missing(&path, mux));
+            let state = match ctx.state().await {
+                Ok(s) => s,
+                Err(e) => {
+                    if *json {
+                        println!("{}", serde_json::to_string_pretty(&missing)?);
+                    } else if !missing.is_empty() {
+                        print!("{}", ui::doctor(&missing));
+                    }
+                    return Err(e);
+                }
+            };
             // The `worktree.procs` records are already vetted at publish: a pid a live
             // agent still owns was never recorded as killable (#449).
             let mut state = state;
@@ -962,7 +976,8 @@ async fn main() -> Result<()> {
                 .map(|d| setup::heavy_limits(&d))
                 .transpose()?
                 .unwrap_or_default();
-            let mut f = doctor::findings_with(&state, now, heavy);
+            let mut f = missing;
+            f.extend(doctor::findings_with(&state, now, heavy));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
@@ -996,7 +1011,6 @@ async fn main() -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
-            let path = std::env::var_os("PATH").unwrap_or_default();
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));

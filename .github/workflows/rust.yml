@@ -87,6 +87,32 @@ jobs:
         # `tests/two_hosts.rs` starts six real agents and takes 34 s: on main only (#1643).
         AGENT_FLEET_SKIP_TWO_HOSTS: ${{ github.event_name == 'pull_request' && '1' || '' }}
       run: scripts/ci-test.sh
+    # The same live tests on a newer tmux than the distribution's: from 3.7 it changes what a
+    # paste brings, and 3.8a refuses keys past a read-only client (#1867). Built once, then
+    # cached: about 10 s to build, plus the headers.
+    - name: Cache the newer tmux
+      id: new-tmux
+      timeout-minutes: 3
+      continue-on-error: true
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/new-tmux
+        key: new-tmux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-new-tmux.sh') }}
+    - name: Build the newer tmux
+      if: steps.new-tmux.outputs.cache-hit != 'true'
+      timeout-minutes: 8
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libevent-dev libncurses-dev bison
+        scripts/ci-new-tmux.sh "$HOME/new-tmux"
+    - name: The live tmux tests on the newer tmux
+      timeout-minutes: 8
+      env:
+        AGENT_FLEET_REQUIRE_TMUX: "1"
+      run: |
+        export PATH="$HOME/new-tmux:$PATH"
+        tmux -V
+        cargo test --bins -- tmux
     # The next run links them anew: saved, they are only restore time (about 300 MB).
     - name: Keep the linked binaries out of the cache
       if: github.event_name == 'push'
@@ -146,6 +172,33 @@ jobs:
     - name: Host install refuses off Linux
       timeout-minutes: 3
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
+    # The formula on a Mac (#1834), from the binary the tests built. Only on a PR that changes it,
+    # so that Homebrew never holds up main's builds. This runner is Intel, which no release is
+    # built for, hence MAC_TARGET. Its dependencies are cut out of this copy: `brew test` wants
+    # each installed, and Intel may have no bottles. No `brew style` or `brew audit` either: on
+    # Intel, Homebrew builds their lint tools from source.
+    - name: The Homebrew formula installs
+      if: github.event_name == 'pull_request'
+      timeout-minutes: 8
+      env:
+        BASE: origin/${{ github.base_ref }}
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        MAC_TARGET: x86_64-apple-darwin
+      run: |
+        if git diff --quiet "$BASE"... -- packaging scripts/homebrew-formula.sh; then exit 0; fi
+        d="$RUNNER_TEMP/release"
+        mkdir -p "$d"
+        cp target/debug/agent-fleet "$d/agent-fleet-$MAC_TARGET"
+        cp target/debug/agent-fleet "$d/agent-fleet-x86_64-unknown-linux-gnu"
+        (cd "$d" && shasum -a 256 agent-fleet-* >SHA256SUMS)
+        version=$(target/debug/agent-fleet --version | awk '{print $2}')
+        brew tap-new --no-git local/fleet
+        scripts/homebrew-formula.sh "$version" "$d/SHA256SUMS" "file://$d" |
+          sed '/^  depends_on "/d' >"$(brew --repository local/fleet)/Formula/agent-fleet.rb"
+        brew trust --formula local/fleet/agent-fleet
+        brew install local/fleet/agent-fleet
+        brew test local/fleet/agent-fleet
+        brew uninstall agent-fleet
 
   # The web tests on three machines (#1563). `web/test/shards.ts` says which files each takes. They
   # need no Rust: they run the committed page. The one that needs the hub is in `host-install`.

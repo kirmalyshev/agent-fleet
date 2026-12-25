@@ -113,6 +113,11 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
         linux.contains("        RUST_TEST_THREADS: \"32\"\n"),
         "the tests mostly wait: one a core takes three times as long"
     );
+    // The distribution's tmux is older than the one that changed pastes (#1867).
+    assert!(
+        linux.contains("    - name: The live tmux tests on the newer tmux\n"),
+        "the live tmux tests run on a newer tmux too"
+    );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
 }

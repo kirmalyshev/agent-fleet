@@ -4447,6 +4447,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_grok_at_its_usage_limit_stays_blocked_while_herdr_lists_it_done() {
+        // #1693: herdr calls the pane `done`, and every listing says so again.
+        let dir = tempfile::tempdir().unwrap();
+        let limited = "  ┃  You've hit your usage limit\n  ┃\n  ┃  1 (○) View Usage\n  ┃  3 (○) Try Again\n  ┃\n";
+        let (host, fake, _) = fake_host(dir.path(), "done", "grok", (limited, false)).await;
+        caught_up(&host, &fake, ("done", AgentState::Done)).await;
+        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
+        host.program_screens(&host.view().unwrap().state).await;
+        assert_eq!(state(&host), AgentState::Blocked);
+        let v = host.view().unwrap();
+        assert_eq!(
+            v.state.episodes["agent:h/s/a"].cause.kind(),
+            crate::event::StuckCause::Quota
+        );
+        let pane = host.panes.read().agents().next().unwrap().0.clone();
+        let info = json!({ "name": "a", "agent": "grok", "agent_status": "done" });
+        let list = || async {
+            let hub = host.view().unwrap();
+            host.agent_listed(&pane, &info, Some(&hub.state), Instant::now())
+                .await;
+        };
+        list().await;
+        assert_eq!(state(&host), AgentState::Blocked);
+        // The box dismissed: herdr's word stands again.
+        *fake.screen.lock().unwrap() = "  ╭──╮\n  │ ❯│\n  ╰──╯\n".into();
+        list().await;
+        assert_eq!(state(&host), AgentState::Done);
+    }
+
+    #[tokio::test]
     async fn a_codex_herdr_calls_done_is_blocked_on_quota_at_its_usage_limit() {
         // #335: herdr calls a Codex pane at its usage-limit notice `done`. The screen decides.
         let dir = tempfile::tempdir().unwrap();

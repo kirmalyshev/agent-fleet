@@ -1,5 +1,6 @@
-//! tmux behind `mux/view.rs`, on the fleet's own server only. Output is a read-only control
-//! mode client (`tmux -C attach -r`, which also leaves the window's size alone): its first
+//! tmux behind `mux/view.rs`, on the fleet's own server only. Output is a control mode client
+//! nothing is written to (`tmux -C attach -f ignore-size`: it leaves the window's size alone;
+//! `-r` on a tmux without `-f`, see `Can`): its first
 //! commands give the screen as it is, in order with the `%output` that follows. A pane is used
 //! only while its window carries the fleet's mark and it carries the agent's name, and it is
 //! the same pane of the same server as at the start: a restarted server hands out `%0` again.
@@ -119,6 +120,46 @@ async fn row(tmux: &Tmux, pane: &str, name: &str) -> Result<Row, String> {
     Ok(row)
 }
 
+/// What the view does differently by the server's tmux, asked of the server itself: it may be
+/// older than the `tmux` installed now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Can {
+    /// `paste-buffer -S`: from tmux 3.7 a paste without it arrives with its control characters
+    /// spelled out (`^?` for Backspace), and an older tmux refuses the flag.
+    verbatim_paste: bool,
+    /// `attach-session -f` (tmux 3.2), to leave the window's size alone without `-r`: tmux 3.8a
+    /// refuses `send-keys` from a command whose client it takes to be a read-only one, which
+    /// stopped all typing into the session while the view was open.
+    client_flags: bool,
+}
+
+impl Can {
+    /// From `list-commands`: `name (alias) [-flags] [-f flags] …`, a command a line.
+    fn parse(commands: &str) -> Can {
+        let usage = |name: &str| {
+            commands
+                .lines()
+                .find(|l| l.split(' ').next() == Some(name))
+                .unwrap_or_default()
+        };
+        // The first `[-…]` holds the flags that take no value.
+        let paste = usage("paste-buffer")
+            .split(' ')
+            .find_map(|w| w.strip_prefix("[-"));
+        Can {
+            verbatim_paste: paste.is_some_and(|flags| flags.contains('S')),
+            client_flags: usage("attach-session").contains("[-f flags]"),
+        }
+    }
+
+    async fn ask(tmux: &Tmux) -> Result<Can, String> {
+        match tmux.run(&["list-commands"]).await {
+            Ok(commands) => Ok(Can::parse(&commands)),
+            Err(_) => Err("tmux could not be asked what it can do".into()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct View {
     tmux: Arc<Tmux>,
@@ -126,6 +167,8 @@ pub(crate) struct View {
     name: String,
     server: u32,
     pid: u32,
+    /// What `server` can.
+    can: Can,
     /// The agent found in the pane, 0 before the first one: asked about first.
     agent: Arc<AtomicU32>,
 }
@@ -144,12 +187,14 @@ impl View {
         }
         let tmux = Arc::new(Tmux::new(instance, session).map_err(|e| e.to_string())?);
         let row = row(&tmux, pane, name).await?;
+        let can = Can::ask(&tmux).await?;
         Ok(View {
             tmux,
             pane: pane.into(),
             name: name.into(),
             server: row.server,
             pid: row.pid,
+            can,
             agent: Arc::default(),
         })
     }
@@ -201,7 +246,13 @@ impl View {
 
     pub(crate) async fn stream(&self) -> Option<Stream> {
         let target = self.tmux.target();
-        let args = [
+        // Nothing is ever written to this client: it only listens.
+        let attach: &[&str] = if self.can.client_flags {
+            &["-f", "ignore-size"]
+        } else {
+            &["-r"]
+        };
+        let mut args = vec![
             "observe",
             "tmux",
             "-L",
@@ -211,7 +262,9 @@ impl View {
             "-u",
             "-C",
             "attach-session",
-            "-r",
+        ];
+        args.extend(attach);
+        args.extend([
             "-t",
             &target,
             ";",
@@ -227,7 +280,7 @@ impl View {
             "-N",
             "-t",
             &self.pane,
-        ];
+        ]);
         let held = Held::start(Self::shell(), WATCHED, &args).await?;
         Some(Stream {
             _stdin: held.stdin,
@@ -275,6 +328,10 @@ impl View {
         let mut paste = vec!["paste-buffer", "-d", "-r", "-b", &buf, "-t", &self.pane];
         if bracketed {
             paste.push("-p");
+        }
+        // Keys are control characters: none is to be spelled out.
+        if self.can.verbatim_paste {
+            paste.push("-S");
         }
         if self.tmux.run_then(&load, &paste, Some(text)).await.is_err() {
             // What was typed must not stay in the server.
@@ -469,6 +526,21 @@ fn frame(cols: u16, rows: u16, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_tmux_can_is_read_from_its_list_of_commands() {
+        let newer = "attach-session (attach) [-dErx] [-c working-directory] [-f flags] [-t target-session]\n\
+                     paste-buffer (pasteb) [-dprS] [-s separator] [-b buffer-name] [-t target-pane]";
+        let can = |verbatim_paste, client_flags| Can {
+            verbatim_paste,
+            client_flags,
+        };
+        assert_eq!(Can::parse(newer), can(true, true));
+        let older = newer.replace("[-dprS]", "[-dpr]");
+        assert_eq!(Can::parse(&older), can(false, true));
+        let oldest = older.replace(" [-f flags]", "");
+        assert_eq!(Can::parse(&oldest), can(false, false));
+    }
 
     #[test]
     fn output_is_unescaped_and_base64_pads() {

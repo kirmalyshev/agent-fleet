@@ -1144,6 +1144,15 @@ the sentence, and `doctor` lists it as a `host` finding; nothing is told and no 
   screen too, worked or not (#381): that notice on it is the quota cause, with its reset, even
   before the signal lands; a `done` agent without it is not stuck. Each program's reader is one entry of the
   host's per-kind screen classifier.
+- A Grok pane's screen is read for its usage limit only, which herdr calls `done` (Grok Build
+  2.0.25): the box in the input box's place (`You've hit your usage limit` on a line of its own,
+  numbered `View Usage` and `Try Again` under it, no input box below), or the refused turn's `┃`
+  line naming the limit as the last thing above the input box. Either is `blocked` with a
+  `quota` `agent.signal` and no reset, so it stands 30 min and is read again. It acts without the
+  stall grace; with no reset the lead is told `QUOTA` and nothing is handed off. Any other screen
+  leaves herdr's status.
+- A listing does not undo such a block: where herdr says `done` or `idle` of a pane held
+  `blocked` and its program's reader still sees the notice, the `agent.seen` says `blocked`.
 
 If any of the host agent's loops stops (a panic, a poisoned lock), the process exits, so a
 supervisor restarts it rather than leaving a host that looks healthy and no longer delivers.
@@ -1632,6 +1641,14 @@ A `BLOCKED` or `QUESTION` an agent sends is tracked (`State.waiting`) until its 
 any tell written after it, or the agent works again. Past `--waiting-min` (default 10) with the agent not working, the
 host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` = the ask), and
 `doctor` lists the agent as `unanswered` once that ring is out, until the lead answers. A `msg.read` ack is not an answer.
+
+A task may wait on others (`task add --after`, `dep add`). When every one of them has ended, the
+owner's host tells the owner `UNBLOCKED <task>: what it waited for has ended: <task> completed`
+(or `failed`, `canceled`; `completed` is `task done`, which says nothing of a merge). Only an owner
+that is up and in the fleet tree is told, one that is down when it comes up again. The event id is
+built from the waiting assignment and the events that ended the others, so the log takes each news
+once, also from a restarted host. Its lead gets no `IDLE` ring for it until `stale_min` after the
+last of them ended. A free-text blocker (`block`) is not covered.
 
 ## Idle agents
 
@@ -2235,6 +2252,12 @@ also drops the session's live context size (the last request's input,
 `cache_read_input_tokens`; `used_percentage` is not a share of `context_window_size`, and
 `total_input_tokens` is the session's cumulative input, so neither is read, #458) into `claude-context/<agent>.json` in the instance's data
 dir, keyed by the pane's agent id so a rotation under the same name replaces its own snapshot.
+The snapshot keeps `used_percentage` too, when the program says it.
+
+At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
+no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it
+stands, then go on (#1883). It reads the snapshot of the session whose transcript the hook names,
+if written in the last 10 min.
 
 `agent-fleet coordinator` prints the machine's coordinator prompt with its connected repositories
 and the paths of their project rules. With `claude` or `omp` it starts that program in the current
@@ -3532,6 +3555,18 @@ without reaching `working`) is a tell to the lead, never a handoff. An agent
 that worked, is `working` or `done`, or whose task closed is never handed off; a replacement
 request that failed does not block a retry.
 
+**A profile whose agents never start (#1881).** `state.breakers` holds one state per
+`host:profile`, folded from those notices and from agents reaching `working`: `closed` (the
+never-starts in a row), `open` (since when), `probing` (which agent). Only the first notice of a
+never-start counts, and only one that says `never reached working`: a quota or credit stop does
+not, nor an adopted agent, nor an agent asked for before the profile's last start of work. The
+third in a row opens it. While it holds, `spawn` treats the profile there as out of quota: it
+takes the next profile of the rule or the `fallback`, else refuses and says why; a reviewer
+profile is skipped the same way. 30 min after it opened one `spawn.requested` passes as the probe.
+A probe that never starts opens it for another 30 min; one with no verdict lets the next spawn try
+after 30 min. Any agent of the profile there reaching `working` closes it. Nothing running is
+stopped or retired. The host tells the coordinator `PROFILE-HELD` once per outage.
+
 ### Browser tools
 
 A spawned agent inherits every MCP server of the operator's agent config, browser ones
@@ -3952,6 +3987,17 @@ because the pulled commits do not change the binary, or failed with the cause.
 `/usr/sbin`. At start the host appends each of `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`,
 `/sbin` that its `PATH` lacks, so every hook it spawns (`ready`, `retire`, the merge gate) finds
 `lsof` (#353). Existing entries keep their order.
+
+## Reading a screen
+
+`agent-fleet peek <agent>` prints the visible screen of an agent of the machine it runs on (#1884).
+It asks the hub (or, unreachable, the replica) for the agent's host and pane, then the machine's
+multiplexer for `agent.read`: under herdr, the socket of the agent's session, so it works from
+another session and from no pane at all. Escape sequences and every control character but the line
+break and the tab are removed before printing. It types, focuses and resizes nothing. The screen
+goes to the caller's standard output only: no event, hub database or log gets it, because a screen
+can hold secrets. An agent of another machine is refused, naming that machine, and so is a pane
+that is gone. Under T3 Code a pane is a thread, and `peek` prints its transcript.
 
 ## The operator's screen
 
