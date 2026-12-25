@@ -733,6 +733,214 @@
           ],
           "type": "object"
         },
+        "BatchMember": {
+          "additionalProperties": false,
+          "description": "A PR of a batch merge and the approved head it is merged at.",
+          "properties": {
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sha": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pr",
+            "sha"
+          ],
+          "type": "object"
+        },
+        "BatchStep": {
+          "description": "One step of a batch merge (#2006). `started` opens it and its event id is the batch's; every\nlater step has `re` = that id. Which step may follow which: `batch::Batch::apply`.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "`members` in merge order.",
+              "properties": {
+                "members": {
+                  "items": {
+                    "$ref": "#/$defs/BatchMember"
+                  },
+                  "type": "array"
+                },
+                "repo": {
+                  "description": "`owner/repo`.",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "started",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "repo",
+                "members"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "pr": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "step": {
+                  "const": "left_out",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "pr",
+                "why"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Check number `round` of the stack `prs`, the front of the queued ones, whose tree is\n`tree`.",
+              "properties": {
+                "prs": {
+                  "items": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "round": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "step": {
+                  "const": "checking",
+                  "type": "string"
+                },
+                "tree": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "round",
+                "prs",
+                "tree"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "ok": {
+                  "type": "boolean"
+                },
+                "round": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "step": {
+                  "const": "checked",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "round",
+                "ok"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pr": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "step": {
+                  "const": "merged",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "pr"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The PR that breaks the check, with the failing step's output.",
+              "properties": {
+                "pr": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "report": {
+                  "type": "string"
+                },
+                "step": {
+                  "const": "broke",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "pr",
+                "report"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "step": {
+                  "const": "stopped",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "why"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "step": {
+                  "const": "done",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Behind": {
           "additionalProperties": false,
           "description": "The version an agent's program runs and the newer one installed for it.",
@@ -1363,6 +1571,16 @@
               "description": "The host follows `agent.renamed` of rule `succeed` (#1356). Absent from an older host,\nwhose replica would keep two ids.",
               "type": [
                 "boolean",
+                "null"
+              ]
+            },
+            "with_cleanup": {
+              "description": "The connected repositories whose default branch has cleanup scripts of its own, so the\nboard offers none (#1902). None: this report did not look, and the last answer stands.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
                 "null"
               ]
             }
@@ -5066,6 +5284,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/BatchStep"
+            },
+            "type": {
+              "const": "merge.batch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/ReviewVerdict"
             },
             "type": {
@@ -5960,6 +6194,186 @@
             "since"
           ],
           "type": "object"
+        },
+        "Batch": {
+          "description": "One batch, from its `started` to `done` or `stopped`.",
+          "properties": {
+            "by": {
+              "description": "Who runs it (the `started` event's actor id).",
+              "type": "string"
+            },
+            "flakes": {
+              "description": "The stacks that were red once and green on the same tree.",
+              "items": {
+                "items": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "last": {
+              "description": "The `ts` of the last step the table took: a batch whose command died falls silent.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "members": {
+              "description": "In merge order.",
+              "items": {
+                "$ref": "#/$defs/Member"
+              },
+              "type": "array"
+            },
+            "phase": {
+              "$ref": "#/$defs/BatchPhase"
+            },
+            "project": {
+              "type": "string"
+            },
+            "proven": {
+              "default": 0,
+              "description": "How many of the queued PRs, from the front, a green check covers.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "red": {
+              "description": "The shortest stack of queued PRs that was red twice.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "repo": {
+              "type": "string"
+            },
+            "round": {
+              "default": 0,
+              "description": "The number of the newest check.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "by",
+            "project",
+            "since",
+            "last",
+            "members",
+            "phase"
+          ],
+          "type": "object"
+        },
+        "BatchPhase": {
+          "oneOf": [
+            {
+              "description": "Between checks: stacking, merging what is proven, or blaming.",
+              "properties": {
+                "state": {
+                  "const": "open",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The check of the stack `prs`, whose tree is `tree`, runs; `again` is its second run.",
+              "properties": {
+                "again": {
+                  "type": "boolean"
+                },
+                "prs": {
+                  "items": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "state": {
+                  "const": "checking",
+                  "type": "string"
+                },
+                "tree": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "prs",
+                "tree",
+                "again"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Red once: only the check of the same tree comes next.",
+              "properties": {
+                "prs": {
+                  "items": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "state": {
+                  "const": "red",
+                  "type": "string"
+                },
+                "tree": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "prs",
+                "tree"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "state": {
+                  "const": "done",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "state": {
+                  "const": "stopped",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "why"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Behind": {
           "additionalProperties": false,
@@ -7116,6 +7530,13 @@
             "ts": {
               "format": "date-time",
               "type": "string"
+            },
+            "with_cleanup": {
+              "description": "The repositories that have cleanup scripts of their own, as last looked (#1902).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -8079,6 +8500,95 @@
               "required": [
                 "state",
                 "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "Member": {
+          "properties": {
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sha": {
+              "description": "The approved head.",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/MemberState"
+            }
+          },
+          "required": [
+            "pr",
+            "sha",
+            "state"
+          ],
+          "type": "object"
+        },
+        "MemberState": {
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "queued",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "commit": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "const": "merged",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The check is red with it on top of the green stack under it.",
+              "properties": {
+                "report": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "broke",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "report"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "state": {
+                  "const": "left_out",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "why"
               ],
               "type": "object"
             }
@@ -12572,6 +13082,13 @@
             "$ref": "#/$defs/Ask"
           },
           "description": "Open asks by the id of their `ask.raised`.",
+          "type": "object"
+        },
+        "batches": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Batch"
+          },
+          "description": "Batch merges by the id of their `started`: the open ones and each repository's last\nended ones.",
           "type": "object"
         },
         "blockers": {
