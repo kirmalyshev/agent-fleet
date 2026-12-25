@@ -10,6 +10,11 @@ const out = `${work}/out`;
 mkdirSync(out, {recursive: true});
 const hubs = (cmd, which) => execFileSync(`${import.meta.dirname}/hubs.sh`, [cmd, which, work], {encoding: 'utf8'}).trim();
 
+// A slow runner's "Pixel Launcher isn't responding" covers the app: no such dialogs, and one
+// already up is closed.
+execFileSync('adb', ['shell', 'settings', 'put', 'global', 'hide_error_dialogs', '1']);
+execFileSync('adb', ['shell', 'am', 'broadcast', '-a', 'android.intent.action.CLOSE_SYSTEM_DIALOGS']);
+
 const driver = await remote({
   hostname: '127.0.0.1',
   port: 4723,
