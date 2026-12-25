@@ -23,7 +23,9 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
-pub use given::{BOARD_TASK, GivenWork, Outcome};
+#[cfg(test)]
+pub use given::MAX_ANSWER;
+pub use given::{BOARD_TASK, GivenPhase, GivenWork, Outcome};
 pub use giveups::Giveup;
 pub use jobs::Job;
 #[cfg(test)]
@@ -32,6 +34,8 @@ pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 #[cfg(test)]
 pub use load::area;
 // For the time lost waiting (#2045).
+#[cfg(test)]
+pub use load::TreeAreas;
 pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 #[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
@@ -2601,16 +2605,19 @@ impl State {
                     }
                     self.escalated.extend(queued);
                 }
-                self.mail.entry(e.id.clone()).or_insert_with(|| {
-                    Mail::sent(Msg {
-                        from: e.actor.id.clone(),
-                        to: d.to.clone(),
-                        kind: d.kind.clone(),
-                        reference: d.reference.clone(),
-                        text: d.text.clone(),
-                        since: ts,
-                    })
-                });
+                // A tell to the board answers a task there (#1902); nobody is rung for it.
+                if d.to != crate::event::BOARD_ACTOR {
+                    self.mail.entry(e.id.clone()).or_insert_with(|| {
+                        Mail::sent(Msg {
+                            from: e.actor.id.clone(),
+                            to: d.to.clone(),
+                            kind: d.kind.clone(),
+                            reference: d.reference.clone(),
+                            text: d.text.clone(),
+                            since: ts,
+                        })
+                    });
+                }
             }
             Known::MsgDelivered(d) => {
                 if let Some(re) = &e.re {

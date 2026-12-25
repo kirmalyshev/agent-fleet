@@ -218,8 +218,9 @@ impl State {
             return true;
         };
         if let Some(m) = v.as_object_mut() {
-            // Where an id was up is history, not a record that still addresses it (#1533).
-            for field in ["renamed", "up_in"].iter().chain(except) {
+            // Where an id was up is history, not a record that still addresses it (#1533); so
+            // is what the lead load keeps, which decides nothing about a name (#2055).
+            for field in ["renamed", "up_in", "lead_load"].iter().chain(except) {
                 m.remove(*field);
             }
         }
@@ -1206,6 +1207,82 @@ mod tests {
                 "agent": agent, "host": "h", "state": "idle", "pane": pane } })),
         )
         .into_event()
+    }
+
+    /// The lead load must never refuse or half-do a rename (#2055): what it holds of the agent
+    /// moves with it, and what it still holds of an earlier one under the new name is history.
+    #[test]
+    fn a_rename_of_an_agent_the_lead_load_holds_moves_its_role_task_and_waits() {
+        let (old, new, lead) = ("agent:h/s/old-1", "agent:h/s/new-1", "agent:h/s/lead");
+        let mut s = State::default();
+        for (a, pane) in [(old, "w1:p1"), (lead, "w2:p1")] {
+            s.apply(&up_in(a, pane));
+        }
+        s.follows_renames("h");
+        let role = Known::AgentRole(AgentRole {
+            agent: old.into(),
+            level: Some(Level::Implementer),
+            lead: Some(lead.into()),
+            domain: None,
+        });
+        s.apply(&from(lead, role).into_event());
+        let assign =
+            known(serde_json::json!({ "type": "task.assigned", "data": { "agent": old } }));
+        s.apply(&from(lead, assign).task("task:p/7").into_event());
+        let ready = known(serde_json::json!({ "type": "msg.sent", "data": {
+            "to": lead, "kind": "READY", "ref": "r", "text": "t" } }));
+        s.apply(&from(old, ready).into_event());
+        let tree = crate::state::TreeAreas {
+            lead: lead.into(),
+            repo: "o/r".into(),
+            areas: ["src/sweep".to_string()].into(),
+            at: Utc::now(),
+        };
+        s.lead_load.trees.insert("h:/w/old-1".into(), tree);
+        assert_eq!(s.lead_load.waits.len(), 1);
+        assert!(s.lead_load.active.contains_key(lead));
+        // An earlier agent of the new name led someone: only the load remembers.
+        s.lead_load.active.insert(new.into(), Utc::now());
+
+        let e = rename_by(lead, old, new, "w1:p1");
+        assert_eq!(s.refuses_rename(&e), None);
+        s.apply(&e);
+        assert_eq!(s.renamed_to(old).map(String::as_str), Some(new));
+        assert_eq!(s.roles[new].lead.as_deref(), Some(lead));
+        assert_eq!(s.tasks["task:p/7"].owner(), Some(new));
+        let w = &s.lead_load.waits[0];
+        assert_eq!((w.who.as_str(), w.lead.as_str()), (new, lead));
+
+        // A rename of the lead moves its waits, trees and activity.
+        let led = "agent:h/s/lead-2";
+        s.apply(&rename_by(lead, lead, led, "w2:p1"));
+        assert_eq!(s.lead_load.waits[0].lead, led);
+        assert_eq!(s.lead_load.trees["h:/w/old-1"].lead, led);
+        assert!(s.lead_load.active.contains_key(led) && !s.lead_load.active.contains_key(lead));
+    }
+
+    #[test]
+    fn a_rename_of_another_rule_moves_the_lead_load_after_the_fold() {
+        let (old, new, lead) = ("agent:h/s/w1:p1", "agent:h/s/named", "agent:h/s/lead");
+        let mut s = State::default();
+        for (a, pane) in [(old, "w1:p1"), (lead, "w2:p1")] {
+            s.apply(&up_in(a, pane));
+        }
+        let role = Known::AgentRole(AgentRole {
+            agent: old.into(),
+            level: Some(Level::Implementer),
+            lead: Some(lead.into()),
+            domain: None,
+        });
+        s.apply(&from(lead, role).into_event());
+        let ready = known(serde_json::json!({ "type": "msg.sent", "data": {
+            "to": lead, "kind": "READY", "ref": "r", "text": "t" } }));
+        s.apply(&from(old, ready).into_event());
+        let renamed = known(serde_json::json!({ "type": "agent.renamed", "data": {
+            "agent": new, "pane": "w1:p1", "from": old, "rule": "session" } }));
+        s.apply(&from(lead, renamed).into_event());
+        assert_eq!(s.roles[new].lead.as_deref(), Some(lead));
+        assert_eq!(s.lead_load.waits[0].who, new);
     }
 
     #[test]
