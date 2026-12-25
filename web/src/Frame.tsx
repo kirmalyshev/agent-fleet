@@ -17,6 +17,7 @@ import {
   Bell,
   Bot,
   Boxes,
+  ChartColumn,
   CircleAlert,
   Ellipsis,
   FolderGit2,
@@ -47,6 +48,7 @@ import {DoorbellsTab} from './tabs/Doorbells.tsx';
 import {FlowTab} from './tabs/Flow.tsx';
 import {HostsTab} from './tabs/Hosts.tsx';
 import {ResourcesTab} from './tabs/Resources.tsx';
+import {StatsTab} from './tabs/Stats.tsx';
 import {TreeTab} from './tabs/Tree.tsx';
 import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
@@ -77,6 +79,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   tasks: {label: 'Tasks', icon: ListChecks},
   resources: {label: 'Resources', icon: Boxes},
   findings: {label: 'Findings', icon: CircleAlert},
+  stats: {label: 'Stats', icon: ChartColumn},
   flow: {label: 'Flow', icon: Activity},
   doorbells: {label: 'Doorbells', icon: Bell},
   hosts: {label: 'Hosts', icon: Server},
@@ -92,6 +95,7 @@ const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'm
   tasks: {View: Tasks},
   findings: {View: Findings, width: 1000},
   resources: {View: ResourcesTab},
+  stats: {View: StatsTab},
   flow: {View: FlowTab},
   doorbells: {View: DoorbellsTab},
   hosts: {View: HostsTab},

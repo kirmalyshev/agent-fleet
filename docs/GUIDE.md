@@ -548,19 +548,21 @@ roots; each reports the count and bytes freed.
 
 ### What the fleet did
 
-The Flow tab of the board starts with the card **What the fleet did**, with the same filter by
+The Stats tab of the board starts with the card **What the fleet did**, with the same filter by
 time. It names the leads, leaves out the hours a lead stood while its team worked, and gives the
 hours with no reason in the log as one line.
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
-the questions to you and to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
+the questions you answered and those taken back before an answer, each on the day it closed, and
+how many are open now; the questions to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
 names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
 
 ### What the cleanups freed
 
-The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
+The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
+for both. `agent-fleet stats --disk` prints
 the total, the days and the averages in a terminal.
 
 Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one

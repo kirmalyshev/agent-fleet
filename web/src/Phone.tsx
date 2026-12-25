@@ -21,7 +21,7 @@ const BAR: {id: Tab; label: string; icon: LucideIcon}[] = [
 
 const GROUPS: {title: string; tabs: Tab[]}[] = [
   {title: 'Work', tabs: ['goals', 'kanban', 'tasks', 'tree', 'worktrees']},
-  {title: 'Health', tabs: ['findings', 'hosts', 'resources', 'flow', 'doorbells']},
+  {title: 'Health', tabs: ['findings', 'hosts', 'resources', 'stats', 'flow', 'doorbells']},
 ];
 
 /** Below the content, never over it, so it covers no terminal's input line. */
