@@ -75,8 +75,13 @@ the network in clear text. Bind it to a non-loopback address only on a network y
 **Phones.** With `[phones]` in its machine's `fleet.toml` the hub opens a second port, for paired
 phones only, encrypted (Noise) and silent to anyone without the hub's public key. A paired phone
 has the board and its panes, so it is as good as a shell on that machine. It holds a key of its
-own, never a token; `agent-fleet devices remove` cuts it off. See
-[Phones](docs/PROTOCOL.md#phones).
+own, never a token; `agent-fleet devices remove` ends its connections and refuses its key.
+
+**After a phone was in other hands, removing it is not enough.** Whoever held it could type into
+your agents' panes, and so could have read the shared token or left something running. Also
+replace the token (delete the hub's `token` file, restart the hub, give the new one to every
+machine that used the old) and each `host:` or `agent:` token of a machine it reached, and look at
+what ran there. See [Phones](docs/PROTOCOL.md#phones).
 
 **Opening the board.** `agent-fleet ui` hands the signed-in address, token included, to `$BROWSER`
 (or the system's opener) on its command line, so on a server shared with other users the address is
