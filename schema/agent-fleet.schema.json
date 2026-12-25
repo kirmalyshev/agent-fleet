@@ -452,6 +452,18 @@
             "agent": {
               "type": "string"
             },
+            "behind": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Behind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "installed one, when that cannot be told, and from older writers; no writer sets it yet\n(wire rule, step 1).",
+              "title": "1968: the program runs an older version than the one installed. Absent when it runs the"
+            },
             "context_session": {
               "title": "458: the program's own session id (claude's `session_id`) the context size is of.",
               "type": [
@@ -718,6 +730,23 @@
           },
           "required": [
             "reason"
+          ],
+          "type": "object"
+        },
+        "Behind": {
+          "additionalProperties": false,
+          "description": "The version an agent's program runs and the newer one installed for it.",
+          "properties": {
+            "installed": {
+              "type": "string"
+            },
+            "running": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "running",
+            "installed"
           ],
           "type": "object"
         },
@@ -5897,6 +5926,23 @@
           ],
           "type": "object"
         },
+        "Behind": {
+          "additionalProperties": false,
+          "description": "The version an agent's program runs and the newer one installed for it.",
+          "properties": {
+            "installed": {
+              "type": "string"
+            },
+            "running": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "running",
+            "installed"
+          ],
+          "type": "object"
+        },
         "Blocker": {
           "properties": {
             "by": {
@@ -6583,6 +6629,13 @@
             "finished_at": {
               "description": "Since when the work reads `Done` (#1971); none again once it goes on.",
               "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "press": {
+              "description": "The `ref` of the `TASK` itself: a `GO` may name the work by it.",
               "type": [
                 "string",
                 "null"
@@ -11849,6 +11902,16 @@
         },
         "Usage": {
           "properties": {
+            "behind": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Behind"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "cpu_pct": {
               "format": "uint32",
               "minimum": 0,

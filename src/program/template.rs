@@ -74,6 +74,7 @@ pub(super) const PROGRAM: Program = Program {
         // a reader beside `transcripts.rs`.
         sessions: Sessions::Unknown,
     },
+    version_of: None,
     commands: Commands {
         // Its first words that start no session, such as `status`: the hook then lets an agent run
         // them.
@@ -106,13 +107,14 @@ fn the_template_answers_as_an_unknown_program_does() {
         screen,
         start,
         account,
+        version_of,
         commands,
         sign_in,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input);
     assert!(compaction == Compaction::of(none));
-    assert!(cache_dir.is_none() && ends_turn_with.is_none());
+    assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
 
     let ProgramScreen {
         blocking,
