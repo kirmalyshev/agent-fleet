@@ -2552,6 +2552,27 @@ pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u
         && !procs.0.values().any(|c| c.ppid == pid && !c.zombie)
 }
 
+/// What a shell may read from its terminal by itself, as it draws its prompt.
+const PROMPT_SLACK: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Whether nothing was typed into a terminal after `since`; `input` is when it was last read
+/// (`platform::terminal_input`), `since` the end of the agent.
+pub fn untyped_since(
+    input: Option<std::time::SystemTime>,
+    since: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    input.is_none_or(|at| chrono::DateTime::<chrono::Utc>::from(at) <= since + PROMPT_SLACK)
+}
+
+/// Whether the window labelled `label` is the one the fleet opened on a tree at `tree`: named
+/// for one of its owners (`<name>`, `<name> #<issue>`) or for its directory, as a tree an
+/// agent added with `herdr worktree create` is. It needs no spawn record, which is pruned a day
+/// after the spawn (#1830).
+pub fn owner_window(label: &str, owners: &HashSet<&str>, tree: &Path) -> bool {
+    let name = label.split(" #").next().unwrap_or(label);
+    owners.contains(name) || tree.file_name().is_some_and(|dir| dir == name)
+}
+
 /// Whether a dead tree's commits outlive its removal (#438): `ahead` counts HEAD commits on
 /// no remote ref — none, or HEAD is the tip of one of `prs` merged or closed for `branch`.
 /// An open PR, a detached HEAD, or a PR head the tree has moved past is no proof. A HEAD behind
@@ -3066,6 +3087,32 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shell_is_untyped_until_its_terminal_is_read_after_the_agent_ended() {
+        let ended = chrono::DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let at = |secs: i64| {
+            Some(std::time::SystemTime::from(
+                ended + chrono::Duration::seconds(secs),
+            ))
+        };
+        assert!(untyped_since(at(-3600), ended));
+        assert!(untyped_since(at(5), ended), "the prompt's own query");
+        assert!(!untyped_since(at(300), ended), "a person typed");
+        assert!(untyped_since(None, ended), "no terminal to type into");
+    }
+
+    #[test]
+    fn a_window_named_for_an_owner_or_its_tree_needs_no_spawn_record() {
+        let owners = HashSet::from(["s-1"]);
+        let tree = Path::new("/trees/w-2");
+        for label in ["s-1", "s-1 #7", "w-2"] {
+            assert!(owner_window(label, &owners, tree), "{label}");
+        }
+        for label in ["ssh keys", "s-11", "repo", ""] {
+            assert!(!owner_window(label, &owners, tree), "{label}");
+        }
+    }
+
     #[test]
     fn a_kept_code_is_the_stable_reason_as_a_short_slug() {
         assert_eq!(kept_code(&Keep::in_use_by(42, "")), "in_use_by_pid");
