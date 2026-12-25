@@ -55,6 +55,111 @@ fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
     })
 }
 
+/// The name of the one agent that writes a repository's scripts: a second call finds it.
+fn sample_name(repo: &str) -> String {
+    let short = repo.rsplit('/').next().unwrap_or(repo);
+    format!("scripts-{}", crate::brief::title_slug(short, 24))
+}
+
+/// `repo sample [owner/repo]` (#1902): the spawn that has one of the person's agents write or
+/// improve the repository's scripts, after saying what it starts. `None`: nothing to start.
+pub(crate) async fn sample_agent(
+    ctx: &Ctx,
+    repo: Option<String>,
+    profile: Option<String>,
+    yes: bool,
+) -> Result<Option<Cmd>> {
+    let repo = match repo {
+        Some(r) => r,
+        None => {
+            let cwd = std::env::current_dir()?;
+            scan::repo_of(&cwd.to_string_lossy())
+                .await
+                .and_then(|top| crate::fleet_config::slug_of(std::path::Path::new(&top)))
+                .context("not in a checkout with an origin remote: name the repository")?
+        }
+    };
+    let name = sample_name(&repo);
+    let (cfg, _) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
+    let (state, note) = caps_state(ctx).await?;
+    if let Some(n) = note {
+        eprintln!("agent-fleet: {n}");
+    }
+    let suffix = format!("/{name}");
+    let now = Utc::now();
+    let open = state
+        .agents
+        .keys()
+        .find(|a| a.ends_with(&suffix))
+        .or_else(|| {
+            state
+                .spawns
+                .values()
+                .find(|s| s.request.agent.ends_with(&suffix) && state.spawn_pending(s, now))
+                .map(|s| &s.request.agent)
+        });
+    if let Some(agent) = open {
+        println!("{agent} is already on {repo}'s scripts");
+        return Ok(None);
+    }
+    let title = "fleet scripts";
+    let issue = crate::brief::Issue {
+        repo: repo.clone(),
+        title: title.into(),
+        labels: Vec::new(),
+    };
+    let overrides = spawn::Overrides {
+        profile: profile.as_deref(),
+        host: None,
+        level: None,
+    };
+    let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
+    println!(
+        "Starting an agent on {repo}: {} (profile {}) on {}. It opens a draft pull request with \
+         the scripts and never merges it.",
+        cfg.profiles[&d.profile].kind, d.profile, d.host
+    );
+    if !yes {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            bail!("not a terminal to ask in: pass --yes to start it");
+        }
+        print!("Start it? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut said = String::new();
+        std::io::stdin().read_line(&mut said)?;
+        if !matches!(said.trim(), "y" | "Y" | "yes") {
+            return Ok(None);
+        }
+    }
+    // One file for a repository, written anew each time.
+    let brief = ctx.paths.dir.join(format!("{name}.md"));
+    std::fs::create_dir_all(&ctx.paths.dir)?;
+    std::fs::write(
+        &brief,
+        format!("Repository: {repo}\n\n{}", crate::repo_scripts::BRIEF),
+    )
+    .with_context(|| format!("write {}", brief.display()))?;
+    let brief = brief.to_string_lossy().into_owned();
+    // `--no-queue`: a queued retry would run this command again, not the spawn.
+    let args = [
+        "agent-fleet",
+        "spawn",
+        &repo,
+        "--title",
+        title,
+        "--name",
+        &name,
+        "--brief",
+        &brief,
+        "--profile",
+        &d.profile,
+        "--no-queue",
+    ];
+    use clap::Parser;
+    Ok(Some(Cli::try_parse_from(args)?.cmd))
+}
+
 /// The `spawn.requested` of a spawn; `queued` is the entry it retries, its `re`.
 fn spawn_request(
     me: Actor,
@@ -965,5 +1070,22 @@ mod tests {
             !spawn_fallback_may_assign(None, "task:p/1"),
             "an unreadable hub state is not proof the task is open"
         );
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+
+    #[test]
+    fn a_repository_has_one_scripts_agent_name_a_spawn_takes() {
+        for repo in [
+            "o/demo",
+            "o/A.Very_long repository-name that goes on and on",
+        ] {
+            let name = sample_name(repo);
+            assert_eq!(crate::state::name_problem(&name), None, "{name}");
+        }
+        assert_eq!(sample_name("o/demo"), "scripts-demo");
     }
 }
