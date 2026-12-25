@@ -6,6 +6,7 @@ import {type Browser, type Locator, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
 import {LEAD, arrived, fakeHub} from './fakeHub.ts';
 import {engine, isWebKit} from './engine.ts';
+import {still} from './still.ts';
 
 let browser: Browser;
 before(async () => {
@@ -61,7 +62,7 @@ const openRow = async (page: Page, id: string) => {
   await settle(page);
 };
 const button = (page: Page, name: RegExp | string) => screen(page).getByRole('button', {name});
-const box = async (l: Locator) => (await l.boundingBox())!;
+const box = async (l: Locator) => (await still(l.page()), (await l.boundingBox())!);
 const onScreen = async (page: Page, l: Locator) => {
   const b = await box(l);
   assert.ok(b.y >= 0 && b.y + b.height <= page.viewportSize()!.height, `at ${b.y}, ${b.height} high`);
