@@ -2,7 +2,7 @@
 //! what it wrote: only files this run created, the services it started with them.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -139,8 +139,8 @@ pub fn facts(hub_answers: bool) -> Result<Facts, String> {
         port_taken: TcpListener::bind(("127.0.0.1", local::PORT)).is_err(),
         herdr: on_path(&path, "herdr").is_some(),
         tmux: on_path(&path, "tmux").is_some(),
-        fleet_toml: fs::read_to_string(config.join("fleet.toml")).ok(),
-        hub_file: fs::read_to_string(data.join("hub")).ok(),
+        fleet_toml: text(&config.join("fleet.toml"))?,
+        hub_file: text(&data.join("hub"))?,
         os,
         home,
         config,
@@ -150,6 +150,16 @@ pub fn facts(hub_answers: bool) -> Result<Facts, String> {
         installed,
         carried,
     })
+}
+
+/// A file's text, `None` only when there is no file. One that cannot be read is not absent: it
+/// stops the start, so that nothing is taken over or written over.
+fn text(file: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
 }
 
 /// The hub's token, to open its board signed in.
@@ -329,8 +339,8 @@ fn write_and_start(
         let file = facts.config.join("fleet.toml");
         let say = |e: std::io::Error| format!("{}: {e}", file.display());
         // Only reached when there was none before `init`: a top-level key goes above its tables.
-        let text = fs::read_to_string(&file).unwrap_or_default();
-        fs::write(&file, format!("mux = \"tmux\"\n{text}")).map_err(say)?;
+        let written = text(&file)?.unwrap_or_default();
+        fs::write(&file, format!("mux = \"tmux\"\n{written}")).map_err(say)?;
     }
     for service in [&plan.hub, &plan.host] {
         create(&service.file, 0o644, made)?
@@ -338,4 +348,23 @@ fn write_and_start(
             .map_err(|e| format!("{}: {e}", service.file.display()))?;
     }
     manager.start([&plan.hub, &plan.host])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_taken_for_none() {
+        let dir = std::env::temp_dir().join(format!("agent-fleet-desktop-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fleet.toml");
+        assert_eq!(text(&file), Ok(None));
+        fs::write(&file, b"mux = \"tmux\"\n# \xff\n").unwrap();
+        assert!(text(&file).unwrap_err().contains("fleet.toml"));
+        // A folder in its place is not "no file" either.
+        assert!(text(&dir).is_err());
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 }

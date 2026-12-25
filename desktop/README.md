@@ -31,6 +31,9 @@ systemctl --user disable --now agent-fleet-hub agent-fleet-host
 rm ~/.config/systemd/user/agent-fleet-{hub,host}.service
 ```
 
+The agents go on: stopping the host leaves its tmux server and what runs in it. To end them too:
+`tmux -L agent-fleet-default kill-server`.
+
 On macOS, for `hub` and `host` each: `launchctl bootout gui/$(id -u)/agent-fleet.hub`, then delete
 `~/Library/LaunchAgents/agent-fleet.hub.plist`.
 

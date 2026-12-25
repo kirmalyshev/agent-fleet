@@ -216,9 +216,17 @@ fn unit(binary: &Path, args: &[String], path: &str) -> String {
         .map(|w| quoted(&w).replace('$', "$$"))
         .collect();
     let what = args.first().map_or("", String::as_str);
+    // The host starts the tmux server when there is none, so that server is in the unit's control
+    // group. By default systemd ends the whole group when the unit stops, fails or restarts, and
+    // every agent in tmux with it.
+    let kill = if what == "host" {
+        "KillMode=process\n"
+    } else {
+        ""
+    };
     format!(
         "[Unit]\nDescription=agent-fleet {what}\n\n[Service]\nExecStart={}\nEnvironment={}\n\
-         Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
+         Restart=on-failure\nRestartSec=2\n{kill}\n[Install]\nWantedBy=default.target\n",
         command.join(" "),
         quoted(&format!("PATH={path}")),
     )
@@ -377,6 +385,16 @@ mod tests {
                 .contains(r#"Environment="PATH=/h/a b%%/.local/bin:/usr/bin:/bin""#)
         );
         assert!(words(&Plan::Start(s)).iter().any(|l| l.contains("Install")));
+    }
+
+    #[test]
+    fn restarting_the_host_unit_leaves_the_agents_in_tmux() {
+        let mut f = fresh(Os::Linux);
+        f.herdr = false;
+        let s = start(&f);
+        // The host starts the tmux server: under systemd's default it would end with the unit.
+        assert!(s.host.text.contains("\nKillMode=process\n"));
+        assert!(!s.hub.text.contains("KillMode"));
     }
 
     #[test]
