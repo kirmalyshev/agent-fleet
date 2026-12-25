@@ -72,7 +72,8 @@ export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), kee
 /** One card's unsent state. `note` is the option waiting for its note. */
 export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
-export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean};
+/** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
+export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};
 
 /** A pane composer's place among the drafts; an ask's id never starts so. */
 export const paneField = (agent: string) => `pane:${agent}`;

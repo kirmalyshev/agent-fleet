@@ -298,7 +298,11 @@ enum Input {
     Key {
         key: Arrow,
     },
-    History,
+    /// The recent output; `lines` asks for less than all of it, for a phone's Read.
+    History {
+        #[serde(default)]
+        lines: Option<u32>,
+    },
     /// Hold the pane at this size, which its own terminal shows too; only on a press.
     Fit {
         cols: u16,
@@ -604,18 +608,27 @@ fn message(hub: &Shared, text: &str, files: &[String]) -> Result<String, String>
     Ok(out)
 }
 
-/// Pastes the message, then types Enter. The occupant is asked again between the two: an agent
-/// that left after the paste must not leave an Enter to a shell.
+/// Whether the fold has the agent wait at a prompt.
+fn is_blocked(hub: &Shared, seat: &Seat) -> bool {
+    seat_of(hub, &seat.agent)
+        .2
+        .is_some_and(|s| s.state == AgentState::Blocked)
+}
+
+/// Pastes the message, then types Enter. Both are asked again between the two: an agent that left
+/// after the paste must not leave an Enter to a shell, and a prompt that came up must not take it.
 async fn compose(
     hub: &Shared,
     seat: &Seat,
     target: &View,
     text: &str,
     files: &[String],
+    anyway: bool,
 ) -> Result<(), String> {
     still_there(hub, seat, target).await?;
     target.paste(&message(hub, text, files)?).await?;
     let entered = match still_there(hub, seat, target).await {
+        Ok(()) if !anyway && is_blocked(hub, seat) => Err("the agent waits at a prompt".into()),
         Ok(()) => target.text("\r").await,
         Err(why) => Err(why),
     };
@@ -625,8 +638,8 @@ async fn compose(
 /// One message from the browser, typed into the pane; `Some` is what to answer.
 async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<String> {
     let typed = match input {
-        Input::History => {
-            return Some(match target.history().await {
+        Input::History { lines } => {
+            return Some(match target.history(lines).await {
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),
                 Err(why) => refused(&why),
             });
@@ -637,11 +650,10 @@ async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<
             anyway,
         } => {
             // The page's state is seconds old: the hub asks its own, now.
-            let now = seat_of(hub, &seat.agent).2;
-            if !anyway && now.is_some_and(|s| s.state == AgentState::Blocked) {
+            if !anyway && is_blocked(hub, seat) {
                 return Some(at_prompt());
             }
-            let sent = compose(hub, seat, target, &text, &files).await;
+            let sent = compose(hub, seat, target, &text, &files, anyway).await;
             return sent.err().map(|why| refused(&why));
         }
         // Sizes are the pane's processes' owner's, not typing.
@@ -658,7 +670,7 @@ async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<
             },
             Input::Key { key } => target.key(key.name()).await,
             Input::Send { .. }
-            | Input::History
+            | Input::History { .. }
             | Input::Fit { .. }
             | Input::Release
             | Input::Probe => Ok(()),

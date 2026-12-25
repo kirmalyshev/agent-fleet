@@ -18,7 +18,7 @@ const LONG = `${'wide '.repeat(40)}end`;
 
 const frame = (words: string) => JSON.stringify({type: 'terminal.frame', width: 120, height: 30, bytes: Buffer.from(`\x1b[1;1H\x1b[2K${words}`).toString('base64')});
 
-type Said = {type: string; n?: number; text?: string; files?: string[]; anyway?: boolean; key?: string};
+type Said = {type: string; n?: number; text?: string; files?: string[]; anyway?: boolean; key?: string; lines?: number};
 type Answer = 'typed' | 'refused' | 'blocked' | 'silent';
 
 /** The panes, with each socket played here. `answer` is what the hub does with a composed message. */
@@ -300,6 +300,141 @@ test1440('each agent has its own draft, and a split has one composer, of the foc
     await emptied(page);
     assert.equal(sockets.get('coordinator')!.filter(m => m.type === 'send').length, 1);
     assert.equal(sockets.get('a-lead')!.filter(m => m.type === 'send').length, 0);
+  } finally {
+    panes = [seat];
+  }
+});
+
+/** What the pane was typed, in order. */
+const typedOf = (said: Said[]) => said.filter(m => m.type === 'text' || m.type === 'key').map(m => m.text ?? m.key).join('');
+const reading = (page: Page) => page.getByText('Reading back');
+const live = (page: Page) => reading(page).waitFor({state: 'detached'});
+
+test1440('a touch of the wheel opens nothing; a real scroll does, but not while keys are being typed', async page => {
+  const pane = await open(page);
+  await page.locator('[data-pane]').click();
+  await page.mouse.wheel(0, -1);
+  await page.mouse.wheel(0, -20);
+  await page.waitForTimeout(300);
+  assert.equal(pane.asked(), 0);
+  // Summed, as a finger's drag is.
+  await page.clock.runFor(1000);
+  await page.mouse.wheel(0, -35);
+  await page.mouse.wheel(0, -35);
+  await reading(page).waitFor();
+  await page.getByRole('button', {name: 'Jump to live'}).click();
+  await page.keyboard.type('g');
+  await page.mouse.wheel(0, -200);
+  await page.waitForTimeout(300);
+  assert.equal(pane.asked(), 1, 'a scroll while typing is an accident');
+});
+
+for (const [how, read] of [
+  ['the wheel', async (page: Page) => void (await page.mouse.wheel(0, -200))],
+  ['History', (page: Page) => page.getByRole('button', {name: 'History'}).click()],
+  ['Alt+U', (page: Page) => page.keyboard.press('Alt+u')],
+] as const) {
+  test1440(`typing after ${how} goes back to live and into the pane, never to the board`, async page => {
+    const pane = await open(page);
+    await page.locator('[data-pane]').click();
+    await read(page);
+    await reading(page).waitFor();
+    await page.getByText('history line 200').waitFor();
+    await page.keyboard.type('git');
+    await live(page);
+    await arrived(pane.said, 4);
+    assert.equal(typedOf(pane.said), 'git');
+    assert.equal(await page.evaluate(() => location.hash), '#panes/coordinator');
+  });
+}
+
+test1440('typing after a click in what is read back, or after Find, goes to the pane too', async page => {
+  const pane = await open(page);
+  await page.locator('[data-pane]').click();
+  await page.keyboard.press('Alt+u');
+  await page.getByText('history line 200').waitFor();
+  await page.locator('[data-read] .xterm-screen').click();
+  await page.keyboard.type('g');
+  await live(page);
+  await page.keyboard.press('Alt+u');
+  await page.getByText('history line 200').waitFor();
+  await page.keyboard.press('Control+f');
+  await page.getByRole('textbox', {name: 'Find'}).press('Escape');
+  await page.keyboard.type('i');
+  await live(page);
+  await page.keyboard.type('t');
+  await page.waitForTimeout(200);
+  assert.equal(typedOf(pane.said), 'git');
+  assert.equal(await page.evaluate(() => location.hash), '#panes/coordinator');
+});
+
+const hide = (page: Page, state: 'hidden' | 'visible') =>
+  page.evaluate(state => {
+    Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => state});
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, state);
+
+test390('a phone’s Read asks for a short history, none while the page is hidden, and one on return', async page => {
+  const pane = await open(page);
+  await page.getByText('history line 200').waitFor();
+  assert.equal(pane.said.find(m => m.type === 'history')!.lines, 200);
+  await page.clock.runFor(3000);
+  await hide(page, 'hidden');
+  const from = pane.asked();
+  for (let i = 0; i < 3; i++) {
+    pane.send(frame(`tick ${i}`));
+    await page.waitForTimeout(100);
+    await page.clock.runFor(2500);
+  }
+  assert.equal(pane.asked(), from);
+  await hide(page, 'visible');
+  await page.clock.runFor(100);
+  await page.waitForTimeout(200);
+  assert.equal(pane.asked(), from + 1);
+  // The whole of it is the exact screen's, dragged back.
+  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.clock.runFor(3000);
+  await page.keyboard.press('Alt+u');
+  await reading(page).waitFor();
+  assert.equal(pane.said.filter(m => m.type === 'history').at(-1)!.lines, undefined);
+});
+
+test390('leaving Read with its next one on the way opens no read-back', async page => {
+  const pane = await open(page);
+  await page.getByText('history line 200').waitFor();
+  pane.send(frame('tick'));
+  await page.waitForTimeout(100);
+  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.clock.runFor(3000);
+  await page.waitForTimeout(200);
+  assert.equal(await reading(page).count(), 0);
+});
+
+for (const [who, first] of [['the page saw', 'blocked'], ['only the hub knew of', 'idle']] as const) {
+  test1440(`the note of a prompt ${who} goes when the agent works again, and the draft stays`, async page => {
+    panes = [{...seat, state: first}];
+    try {
+      const pane = await open(page);
+      pane.answer = 'blocked';
+      await field(page).fill('later');
+      await field(page).press('Enter');
+      await page.getByText('The agent waits at a prompt, so your message is not sent.').waitFor();
+      panes = [{...seat, state: 'working'}];
+      await page.clock.runFor(8000);
+      await page.locator('[data-at-prompt]').waitFor({state: 'detached'});
+      assert.equal(await field(page).inputValue(), 'later');
+    } finally {
+      panes = [seat];
+    }
+  });
+}
+
+test1440('at a prompt with nothing written there is no message to speak of', async page => {
+  panes = [{...seat, state: 'blocked'}];
+  try {
+    await open(page);
+    await page.getByText('The agent waits at a prompt.', {exact: true}).waitFor();
+    assert.equal(await page.getByRole('button', {name: 'Send text anyway'}).count(), 0);
   } finally {
     panes = [seat];
   }

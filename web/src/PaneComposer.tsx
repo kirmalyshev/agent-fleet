@@ -1,6 +1,6 @@
 // The composer of one pane (#1465): a message written beside the terminal and sent whole, as one
 // paste and then Enter. The draft stays until the hub says it was typed.
-import {useRef} from 'react';
+import {useEffect, useRef} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
@@ -30,23 +30,31 @@ type Props = {
   isLive: boolean;
   /** As the page last read it, some seconds old: the hub asks its own at the send. */
   isBlocked: boolean;
+  /** When that was asked for. */
+  stateAt: number;
   /** `false`: the pane is not live, and nothing was sent. */
   send: (input: Input, settle?: (outcome: Outcome) => void) => boolean;
 };
 
-export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, send}: Props) {
+export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, stateAt, send}: Props) {
   const field = paneField(agent);
   const card = useKept().cards[field] ?? {};
   const isSending = card.send?.at === 'sending';
   const failed = card.send?.at === 'failed' ? card.send : null;
   const atPrompt = isBlocked || !!failed?.isBlocked;
+  const hasMessage = !!card.draft?.trim() || !!card.files?.length;
+  // The agent went on: a state read since the refusal says so, and the draft stays.
+  const isLifted = !!failed?.isBlocked && !isBlocked && stateAt > (failed.since ?? 0);
+  useEffect(() => {
+    if (isLifted) setCard(field, {send: undefined});
+  }, [isLifted, field]);
   /** Where ↑ has got to in what was sent. */
   const at = useRef<number | null>(null);
 
   const settle = (text: string, files: string[]) => (outcome: Outcome) => {
     if (outcome.how !== 'typed') {
       const why = outcome.how === 'refused' ? outcome.why : UNCONFIRMED;
-      return setCard(field, {send: {at: 'failed', why, isBlocked: outcome.how === 'refused' && outcome.isBlocked}});
+      return setCard(field, {send: {at: 'failed', why, isBlocked: outcome.how === 'refused' && outcome.isBlocked, since: Date.now()}});
     }
     const now = cardOf(field);
     if (text) setCard(field, {sent: remembered(now.sent, text)});
@@ -61,7 +69,7 @@ export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, send}:
     const text = draft.trim();
     const done = files.flatMap(file => (file.phase === 'done' && file.file ? [file.file] : []));
     if (now?.at === 'sending' || isUploading(files) || (!text && !done.length)) return;
-    if (isBlocked && !anyway) return setCard(field, {send: {at: 'failed', why: 'the agent waits at a prompt', isBlocked: true}});
+    if (isBlocked && !anyway) return setCard(field, {send: {at: 'failed', why: 'the agent waits at a prompt', isBlocked: true, since: Date.now()}});
     at.current = null;
     setCard(field, {send: {at: 'sending'}});
     if (!send({type: 'send', text, files: done, ...(anyway && {anyway})}, settle(text, done))) setCard(field, {send: {at: 'failed', why: 'the pane is not connected'}});
@@ -76,9 +84,9 @@ export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, send}:
       )}
       {atPrompt && (
         <HStack gap={1} vAlign="center" wrap="wrap" role="status" data-at-prompt="">
-          <Text type="supporting">The agent waits at a prompt, so your message is not sent.</Text>
+          <Text type="supporting">{hasMessage ? 'The agent waits at a prompt, so your message is not sent.' : 'The agent waits at a prompt.'}</Text>
           {!isTouch && MENU_KEYS.map(([name, input]) => <Button key={name} size="sm" label={name} isDisabled={!isLive} onClick={() => void send(input)} />)}
-          <Button size="sm" variant="ghost" label="Send text anyway" isDisabled={!isLive || isSending} onClick={() => deliver(true)} />
+          {hasMessage && <Button size="sm" variant="ghost" label="Send text anyway" isDisabled={!isLive || isSending} onClick={() => deliver(true)} />}
         </HStack>
       )}
       <Composer

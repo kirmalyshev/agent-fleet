@@ -27,6 +27,8 @@ struct Mux {
     stuck: Duration,
     /// The agent in the pane: none, or one herdr may name.
     agent: Option<Option<String>>,
+    /// A permission prompt comes up as the next paste lands.
+    prompts: Option<Shared>,
     calls: Vec<(String, Value)>,
 }
 
@@ -102,6 +104,11 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                         None => json!({ "error": { "code": "agent_not_found" } }),
                     },
                     _ => {
+                        if method == "pane.send_input"
+                            && let Some(hub) = mux.prompts.take()
+                        {
+                            blocked(&hub);
+                        }
                         mux.calls.push((method.clone(), req["params"].clone()));
                         json!({ "result": { "read": { "text": "older\nlines" } } })
                     }
@@ -149,6 +156,7 @@ esac
         slow: Duration::ZERO,
         stuck: Duration::ZERO,
         agent: Some(None),
+        prompts: None,
         calls: Vec::new(),
     }));
     serve_mux(&sock, mux.clone());
@@ -625,14 +633,7 @@ async fn a_refused_paste_is_not_followed_by_enter() {
 async fn a_blocked_pane_takes_a_message_only_when_the_person_says_so() {
     let rig = rig().await;
     let mut socket = rig.pane(LEAD).await;
-    let body = Known::AgentUp(AgentUp {
-        agent: LEAD.into(),
-        host: "h".into(),
-        kind: Some("claude".into()),
-        state: AgentState::Blocked,
-        pane: Some("w1:p2".into()),
-    });
-    post(&rig.hub, "host:h", ActorKind::Host, body);
+    blocked(&rig.hub);
     say(&mut socket, json!({"type": "send", "text": "x", "n": 1})).await;
     let said = next(&mut socket).await;
     assert_eq!(
@@ -650,6 +651,61 @@ async fn a_blocked_pane_takes_a_message_only_when_the_person_says_so() {
     .await;
     assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 3}));
     assert_eq!(rig.calls().len(), 3);
+}
+
+/// The lead's pane now waits at a prompt.
+fn blocked(hub: &Shared) {
+    let body = Known::AgentUp(AgentUp {
+        agent: LEAD.into(),
+        host: "h".into(),
+        kind: Some("claude".into()),
+        state: AgentState::Blocked,
+        pane: Some("w1:p2".into()),
+    });
+    post(hub, "host:h", ActorKind::Host, body);
+}
+
+/// A prompt that came up during the paste would take the Enter.
+#[tokio::test]
+async fn a_prompt_that_comes_up_during_the_paste_gets_no_enter() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    rig.mux.lock().unwrap().prompts = Some(rig.hub.clone());
+    say(&mut socket, json!({"type": "send", "text": "x", "n": 1})).await;
+    let said = next(&mut socket).await;
+    assert_eq!(said["type"], "refused", "{said}");
+    assert_eq!(
+        said["reason"],
+        "it was pasted into the pane, but Enter was not typed: the agent waits at a prompt"
+    );
+    // Not the refusal that offers to send it again, which would paste it twice.
+    assert_eq!(said["blocked"], Value::Null);
+    assert_eq!(rig.calls().len(), 1);
+    // With the person's word it is entered.
+    rig.mux.lock().unwrap().prompts = Some(rig.hub.clone());
+    say(
+        &mut socket,
+        json!({"type": "send", "text": "x", "anyway": true, "n": 2}),
+    )
+    .await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 2}));
+    assert_eq!(rig.calls().len(), 3);
+}
+
+/// A phone's Read asks for less than the whole history.
+#[tokio::test]
+async fn history_is_as_long_as_asked_up_to_its_limit() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    for (ask, lines) in [
+        (json!({"type": "history"}), 2000),
+        (json!({"type": "history", "lines": 200}), 200),
+        (json!({"type": "history", "lines": 900_000}), 2000),
+    ] {
+        say(&mut socket, ask).await;
+        assert_eq!(next(&mut socket).await["type"], "history");
+        assert_eq!(rig.calls().last().unwrap().1["lines"], lines);
+    }
 }
 
 mod orca;

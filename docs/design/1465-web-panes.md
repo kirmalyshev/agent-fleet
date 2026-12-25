@@ -283,6 +283,7 @@ visible delay; whether a program takes Enter right after a paste.
   field shows at once, and the list is unchanged.
 - The send-or-newline rule is written anew, so nothing is taken from Orca and there is still no
   Orca licence file.
+- A phone's Read is the last 200 lines, not the whole history: it is sent again as output comes.
 - Read-back keeps the line breaks the multiplexer gives: a line it wrapped at the pane's width
   stays broken there on a narrower screen.
 

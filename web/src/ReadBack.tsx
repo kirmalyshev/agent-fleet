@@ -8,6 +8,7 @@ import {HStack, StackItem} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import type {TermCode} from './loadTerm.ts';
+import {typed, type Input} from './panes.ts';
 import {LightColours} from './termColors.ts';
 
 export type Find = (query: string, step: -1 | 1) => void;
@@ -21,14 +22,24 @@ type Props = {
   isLight: boolean;
   prepare: (term: InstanceType<TermCode['Terminal']>, code: TermCode) => void;
   find: RefObject<Find | null>;
+  /** A key typed into what is read back is the pane's. */
+  onType: (input: Input) => void;
+  quiet: (term: InstanceType<TermCode['Terminal']>) => void;
+  keys: (term: {hasSelection: () => boolean}) => (event: KeyboardEvent) => boolean;
 };
 
-export function History({code, text, cols, fontSize, look, isLight, prepare, find}: Props) {
+export function History({code, text, cols, fontSize, look, isLight, prepare, find, onType, keys, quiet}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const term = useRef<InstanceType<TermCode['Terminal']> | null>(null);
+  const typing = useRef(onType);
+  typing.current = onType;
   useEffect(() => {
-    const made = new code.Terminal({...look, cols, rows: 24, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
+    const made = new code.Terminal({...look, cols, rows: 24, fontSize, scrollback: 5000, convertEol: true});
     prepare(made, code);
+    // What is written to it asks no answers of this terminal, so all it says was typed.
+    quiet(made);
+    made.attachCustomKeyEventHandler(keys(made));
+    made.onData(data => typing.current(typed(data)));
     const search = new code.SearchAddon();
     made.loadAddon(search);
     made.open(host.current!);
@@ -44,7 +55,7 @@ export function History({code, text, cols, fontSize, look, isLight, prepare, fin
       find.current = null;
       made.dispose();
     };
-  }, [code, look, cols, fontSize, prepare, find]);
+  }, [code, look, cols, fontSize, prepare, find, keys, quiet]);
   useEffect(() => {
     const made = term.current!;
     made.resize(cols, 24);
@@ -73,7 +84,8 @@ export function ReadBar({find, isFinding, setFinding, onLive}: BarProps) {
   }, [isFinding]);
   const look = (step: -1 | 1) => query && find.current?.(query, step);
   return (
-    <HStack gap={1} vAlign="center" wrap="wrap" data-read-bar="">
+    // A press of its buttons leaves the focus on the terminal.
+    <HStack gap={1} vAlign="center" wrap="wrap" data-read-bar="" onMouseDown={event => (event.target as HTMLElement).closest('input') || event.preventDefault()}>
       <Text weight="semibold">Reading back</Text>
       {isFinding ? (
         <>

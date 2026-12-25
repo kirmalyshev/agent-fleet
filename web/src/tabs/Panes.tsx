@@ -30,7 +30,7 @@ import {fill, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
 import {load, save, TALK_SEEN} from '../storage.ts';
 import {added, beside, MOST, shows, without} from '../splits.ts';
 import {nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen, type TalkState} from '../talk.ts';
-import {useAsked} from '../useAsked.ts';
+import {readAt, useAsked} from '../useAsked.ts';
 import {AskCard, markMoved, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
 
 /** Kept while the page lives: a phone draws its list and an agent's screen apart. */
@@ -137,7 +137,7 @@ function AgentRow({row, isSelected}: {row: Row; isSelected: boolean}) {
 }
 
 /** One agent's terminal, or why there is none. */
-function Shown({slot, token, split, about, below, isPhone, composerSlot}: {slot: Slot; token: string} & Pick<ComponentProps<typeof PaneTerm>, 'split' | 'about' | 'below' | 'isPhone' | 'composerSlot'>) {
+function Shown({slot, token, split, about, below, isPhone, stateAt, composerSlot}: {slot: Slot; token: string} & Pick<ComponentProps<typeof PaneTerm>, 'split' | 'about' | 'below' | 'isPhone' | 'stateAt' | 'composerSlot'>) {
   const {seat, isGone, replaced} = slot;
   const why = isGone ? 'It is down or no longer a lead.' : seat.reason;
   return (
@@ -161,7 +161,7 @@ function Shown({slot, token, split, about, below, isPhone, composerSlot}: {slot:
         </>
       ) : (
         <div style={{flex: 1, minHeight: 0}}>
-          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} split={split} about={about} below={below} isPhone={isPhone} isBlocked={seat.state === 'blocked'} composerSlot={composerSlot} />
+          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} split={split} about={about} below={below} isPhone={isPhone} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
         </div>
       )}
     </VStack>
@@ -181,9 +181,13 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   useKeptInSight(question, room);
   const answer = useAsked<{panes: Seat[]}>('/board/panes', token, 3000);
   const [slots, setSlots] = useState(keptSlots);
+  // When the states in the slots were asked for.
+  const [stateAt, setStateAt] = useState(0);
   useEffect(() => {
-    if (answer) setSlots((keptSlots = fill(keptSlots, answer.panes)));
-  }, [answer]);
+    if (!answer) return;
+    setSlots((keptSlots = fill(keptSlots, answer.panes)));
+    setStateAt(readAt('/board/panes', token));
+  }, [answer, token]);
 
   const mine = useAnswers();
   const kept = useKept();
@@ -494,7 +498,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
                 }}>
                 {isPhone && header(r)}
                 <div style={{flex: 1, minHeight: 0, paddingInline: isSplit ? 'var(--spacing-1)' : 'var(--spacing-2)', ...(isHidden && {display: 'none'})}}>
-                  <Shown slot={r.slot} token={token} split={isSplit ? {name: named(r), tools: tools(r), isFocused} : undefined} about={isPhone || isSplit ? undefined : about(r)} below={isSplit ? undefined : line} isPhone={isPhone} composerSlot={!isPhone && isFocused ? composerSlot : undefined} />
+                  <Shown slot={r.slot} token={token} split={isSplit ? {name: named(r), tools: tools(r), isFocused} : undefined} about={isPhone || isSplit ? undefined : about(r)} below={isSplit ? undefined : line} isPhone={isPhone} stateAt={stateAt} composerSlot={!isPhone && isFocused ? composerSlot : undefined} />
                 </div>
               </div>
             </Fragment>

@@ -22,6 +22,19 @@ import {attached, forgetFile, upload} from './upload.ts';
 const RETRY_MS = 2000;
 /** A phone's Read view asks for the output no more often than this. */
 const READ_MS = 2000;
+/** A phone's Read is sent whole again as output comes, so it is short: about 20 kB a time. */
+const READ_LINES = 200;
+/** How far a finger or a wheel goes up at the top before it reads back. */
+const SCROLL_PX = 60;
+/** A wheel quiet this long ends its gesture, and one that starts this soon after a key is no scroll. */
+const GESTURE_MS = 300;
+const TYPING_MS = 1000;
+/** The keys a terminal leaves to the browser: its paste, and copying a selection. */
+const browsers = (term: {hasSelection: () => boolean}) => (event: KeyboardEvent) => {
+  const key = event.key.toLowerCase();
+  if (event.ctrlKey && key === 'v') return false;
+  return !(event.ctrlKey && key === 'c' && term.hasSelection());
+};
 /** Read-back text on a narrow screen: wrapped to its width, at this size. */
 const WRAPPED_FONT = 13;
 /** While the pane waits at a prompt, a phone's key row has its menu's keys too. */
@@ -99,11 +112,13 @@ type Props = {
   /** The phone's layout: Read and Screen, and Enter in the composer is a new line. */
   isPhone?: boolean;
   isBlocked?: boolean;
+  /** When that was asked for. */
+  stateAt?: number;
   /** Where the composer goes on a computer: under all the panes and their question. */
   composerSlot?: HTMLElement | null;
 };
 
-export function PaneTerm({agent, token, split, about, below, isPhone = false, isBlocked = false, composerSlot}: Props) {
+export function PaneTerm({agent, token, split, about, below, isPhone = false, isBlocked = false, stateAt = 0, composerSlot}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input, name?: string, settle?: (outcome: Outcome) => void) => boolean>(() => false);
   // Typed here and not confirmed by the hub: it may not have reached the pane.
@@ -142,6 +157,8 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
   /** Asks for the output: at once, or for a phone's Read as soon as its turn comes. */
   const refresh = useRef<() => void>(() => {});
   const jump = useRef<() => void>(() => {});
+  const cancel = useRef<() => void>(() => {});
+  const into = useRef<(input: Input) => void>(() => {});
 
   const show = (next: Attached[]) => {
     waiting.current = next;
@@ -215,13 +232,24 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
     let askedAt = 0;
     let saidComposes = false;
     let turn: ReturnType<typeof setTimeout> | undefined;
+    // For each history asked and not answered, whether it was for a phone's Read.
+    let asks: boolean[] = [];
     const ask = () => {
       turn = undefined;
+      // Nobody sees it, and it is asked again on the way back.
+      if (document.visibilityState === 'hidden') return;
       askedAt = Date.now();
-      socket.send({type: 'history'});
+      const {isRead} = reading.current;
+      if (socket.send({type: 'history', ...(isRead && {lines: READ_LINES})})) asks.push(isRead);
+    };
+    // A view left takes its next turn with it.
+    cancel.current = () => {
+      clearTimeout(turn);
+      turn = undefined;
     };
     refresh.current = () => void (turn ??= setTimeout(ask, Math.max(0, askedAt + READ_MS - Date.now())));
     jump.current = () => {
+      cancel.current();
       setHistory(null);
       setNew(false);
       setFinding(false);
@@ -236,6 +264,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
         if (next.state === 'live') return;
         isNew = true;
         if (next.state === 'connecting') saidComposes = false;
+        asks = [];
         // The hub releases a held size with its socket.
         setFitted(false);
       },
@@ -262,6 +291,8 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
           setComposes(true);
         }
         else if (message.type === 'history') {
+          // Read was left while this was on its way: it is not a read-back somebody opened.
+          if (asks.shift() && !reading.current.isRead) return;
           const view = box.current!;
           // Read further up, the view stays as it is and says there is more.
           if (reading.current.isRead && view.querySelector('[data-read]') && view.scrollHeight - view.scrollTop - view.clientHeight > 8) return setNew(true);
@@ -278,17 +309,23 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       if (isSent) setRefused(null);
       return isSent;
     };
-    const seen = () => (document.visibilityState === 'hidden' ? socket.hide() : socket.wake());
+    const seen = () => {
+      if (document.visibilityState === 'hidden') return socket.hide();
+      socket.wake();
+      if (reading.current.isRead) refresh.current();
+    };
     document.addEventListener('visibilitychange', seen);
     window.addEventListener('pageshow', seen);
     window.addEventListener('online', seen);
-    term.onData(data => send.current(typed(data)));
-    term.attachCustomKeyEventHandler(event => {
-      const key = event.key.toLowerCase();
-      // Left to the browser: its paste, and copying a selection.
-      if (event.ctrlKey && key === 'v') return false;
-      return !(event.ctrlKey && key === 'c' && term.hasSelection());
-    });
+    let typedAt = 0;
+    // What is typed or pasted here or into what is read back: the live screen comes back for it.
+    into.current = input => {
+      typedAt = Date.now();
+      if (reading.current.isBack) jump.current();
+      send.current(input);
+    };
+    term.onData(data => into.current(typed(data)));
+    term.attachCustomKeyEventHandler(browsers(term));
     const paste = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
@@ -296,23 +333,42 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       const copied = [...(event.clipboardData?.files ?? [])];
       if (copied.length) return addNow.current(copied);
       const text = event.clipboardData?.getData('text/plain');
-      if (text) send.current(pasted(text));
+      if (text) into.current(pasted(text));
     };
     const element = host.current!;
-    element.addEventListener('paste', paste, true);
     // Scrolling up at the top of the live screen reads back.
     const view = box.current!;
-    const up = (event: Event) => {
+    view.addEventListener('paste', paste, true);
+    const atTop = () => {
       const {isRead, isBack, onlyReads} = reading.current;
-      if (isRead || isBack || onlyReads || view.scrollTop > 0) return;
+      return !isRead && !isBack && !onlyReads && view.scrollTop <= 0;
+    };
+    const up = (event: Event) => {
+      if (!atTop()) return;
       event.preventDefault();
       event.stopPropagation();
       refresh.current();
     };
     let from = 0;
-    const wheel = (event: WheelEvent) => event.deltaY < 0 && !event.ctrlKey && up(event);
+    // A wheel asks for as much of a scroll as a finger, in one gesture and not amid typing: a
+    // touchpad brushed while writing opens nothing.
+    let turned = 0;
+    let turnedAt = 0;
+    let isAccident = false;
+    const wheel = (event: WheelEvent) => {
+      if (event.ctrlKey) return;
+      const now = Date.now();
+      if (now - turnedAt > GESTURE_MS) {
+        turned = 0;
+        isAccident = now - typedAt < TYPING_MS;
+      }
+      turnedAt = now;
+      // In pixels, or in lines of about that height.
+      turned = atTop() && event.deltaY < 0 ? turned - event.deltaY * (event.deltaMode ? 20 : 1) : 0;
+      if (!isAccident && turned >= SCROLL_PX) up(event);
+    };
     const touch = (event: TouchEvent) => void (from = event.touches[0].clientY);
-    const drag = (event: TouchEvent) => event.touches.length === 1 && event.touches[0].clientY - from > 60 && up(event);
+    const drag = (event: TouchEvent) => event.touches.length === 1 && event.touches[0].clientY - from > SCROLL_PX && up(event);
     element.addEventListener('wheel', wheel, {capture: true, passive: false});
     element.addEventListener('touchstart', touch, {capture: true, passive: true});
     element.addEventListener('touchmove', drag, {capture: true, passive: false});
@@ -323,7 +379,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       window.removeEventListener('pageshow', seen);
       window.removeEventListener('online', seen);
       watch.disconnect();
-      element.removeEventListener('paste', paste, true);
+      view.removeEventListener('paste', paste, true);
       element.removeEventListener('wheel', wheel, true);
       element.removeEventListener('touchstart', touch, true);
       element.removeEventListener('touchmove', drag, true);
@@ -368,7 +424,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
   // Narrow, what is read back wraps to the screen; else it keeps the pane's columns.
   const wrapped = isNarrow && box.current ? {cols: Math.max(20, Math.floor((box.current.clientWidth - 8) / (WRAPPED_FONT * 0.61))), fontSize: WRAPPED_FONT} : size;
   const composer = composes && isMine && (
-    <PaneComposer agent={agent} isPhone={isPhone} isTouch={isTouch} isLive={link.state === 'live'} isBlocked={isBlocked} send={(input, settle) => send.current(input, undefined, settle)} />
+    <PaneComposer agent={agent} isPhone={isPhone} isTouch={isTouch} isLive={link.state === 'live'} isBlocked={isBlocked} stateAt={stateAt} send={(input, settle) => send.current(input, undefined, settle)} />
   );
   return (
     <VStack gap={1} height="100%" ref={view} data-pane-view="" {...(!onlyReads && {'data-can-read': ''})}>
@@ -387,6 +443,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
                 aria-pressed={isRead === (one === 'read')}
                 label={one === 'read' ? 'Read' : 'Screen'}
                 onClick={() => {
+                  cancel.current();
                   setChosen(one);
                   setHistory(null);
                   setNew(false);
@@ -395,7 +452,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
             ))}
           </HStack>
         ) : (
-          !isBack && <Button size="sm" variant="ghost" label="History" {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => refresh.current()} />
+          !isBack && <Button size="sm" variant="ghost" label="History" onMouseDown={event => event.preventDefault()} {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => refresh.current()} />
         )}
         {/* In a split it is offered in the focused pane, its warning in the tooltip; a held size keeps its release. */}
         {!onlyReads && (!split || split.isFocused || isFitted) && (
@@ -435,15 +492,27 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
           <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
         </HStack>
       )}
-      {isBack && <ReadBar find={find} isFinding={isFinding} setFinding={setFinding} onLive={() => jump.current()} />}
+      {isBack && (
+        <ReadBar
+          find={find}
+          isFinding={isFinding}
+          setFinding={next => {
+            setFinding(next);
+            if (!next) document.querySelector<HTMLElement>(`[data-pane="${agent}"] textarea`)?.focus();
+          }}
+          onLive={() => jump.current()}
+        />
+      )}
       {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={remove} />}
       <div
         ref={box}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused && !split ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
-        <div ref={host} data-pane={agent} style={{display: isShowingHistory ? 'none' : 'block'}} />
-        {code && history !== null && <History code={code} text={history} {...wrapped} look={LOOKS[mode]} isLight={mode === 'light'} prepare={prepare} find={find} />}
+        {/* Out of sight and not gone while the output is read: it keeps the focus, so a key typed
+            then is the pane's and never one of the board's. */}
+        <div ref={host} data-pane={agent} style={isShowingHistory ? {height: 0, overflow: 'hidden'} : undefined} />
+        {code && history !== null && <History code={code} text={history} {...wrapped} look={LOOKS[mode]} isLight={mode === 'light'} prepare={prepare} find={find} onType={input => into.current(input)} keys={browsers} quiet={answerNothing} />}
       </div>
       {hasNew && isShowingHistory && (
         <HStack hAlign="center">

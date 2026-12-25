@@ -1027,9 +1027,11 @@ it was typed; a refused or unconfirmed one stays with the reason and is never se
 prompt's keys (`1` `2` `3`, the arrows, Enter, Esc) and **Send text anyway**.
 
 **Reading back:** scroll up at the top of the live screen, press **History** or Alt+U for the last
-2000 lines, with **Find** and **Jump to live**. New output is announced and the view stays. A narrow
-screen wraps the lines to its width. On a phone the pane opens as **Read**, that output brought up
-to date about every 2 s; **Screen** is the exact terminal. An Orca pane has no read-back.
+2000 lines, with **Find** and **Jump to live**. New output is announced and the view stays; a key
+that types goes back to live and into the pane. A narrow screen wraps the lines to its width. On a
+phone the pane opens as **Read**, the last 200 lines brought up to date about every 2 s while the
+page is in sight; **Screen** is the exact terminal, and dragging up there reads back all 2000. An
+Orca pane has no read-back.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
