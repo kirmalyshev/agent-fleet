@@ -11,20 +11,27 @@ const board = (ticks: string, coordinator: string | null = null) => {
   } as unknown as Board;
 };
 
-test('each open step says how, a done one does not', () => {
-  const [machine, repository, co, agent] = firstSteps(board('x---'));
-  assert.deepEqual([machine.done, machine.command], [true, undefined]);
-  assert.equal(repository.command?.command, 'agent-fleet setup');
-  assert.equal(co.command?.command, 'agent-fleet setup');
-  assert.equal(agent.command, undefined);
+test('only the first open step says how', () => {
+  const [machine, repository, co, agent] = firstSteps(board('----'), true);
+  assert.equal(machine.command?.command, 'agent-fleet setup');
+  assert.equal(machine.hint, "In the repository's checkout:");
+  assert.deepEqual([repository, co, agent].map(s => [s.hint, s.command]), Array(3).fill([undefined, undefined]));
+  const third = firstSteps(board('xx--'), true)[2];
+  assert.deepEqual([third.hint, third.command?.command], [undefined, 'agent-fleet setup']);
 });
 
-test('the first agent is offered with the connected repository, beside the coordinator', () => {
-  const agent = firstSteps(board('xxx-', 'agent:h/main/coordinator'))[3];
-  assert.equal(agent.command?.command, 'agent-fleet spawn o/r#ISSUE --as agent:h/main/me');
+test('the first agent: the field above on an empty Inbox, Start new beside questions', () => {
+  const agent = (hasField: boolean) => firstSteps(board('xxx-', 'agent:h/main/coordinator'), hasField)[3];
+  assert.equal(agent(true).command?.command, 'agent-fleet spawn o/r#ISSUE --as agent:h/main/me');
+  assert.match(agent(true).hint!, /^Write what you want in the field above/);
+  assert.match(agent(false).hint!, /^Press Start new/);
+});
+
+test('a coordinator that was up and is not is brought back by setup', () => {
+  assert.equal(firstSteps(board('xxx-'), true)[3].command?.command, 'agent-fleet setup');
 });
 
 test('gone once all are done, and never shown by a hub that sends none', () => {
-  assert.deepEqual(firstSteps(board('xxxx')), []);
-  assert.deepEqual(firstSteps({state: {hosts: {}}} as unknown as Board), []);
+  assert.deepEqual(firstSteps(board('xxxx'), true), []);
+  assert.deepEqual(firstSteps({state: {hosts: {}}} as unknown as Board, true), []);
 });

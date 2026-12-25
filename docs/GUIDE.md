@@ -1229,7 +1229,7 @@ it leaves the list. One not delivered in 10 minutes says so. With
 no coordinator up the prompt says so and keeps your text.
 
 A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
-the coordinator is up, the first agent has been started. Each open step shows the command for it.
+the coordinator is up, the first agent has been started. The first open step shows the command for it.
 A step stays ticked once the log has it, and the list is gone for good when all four are.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and

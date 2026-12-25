@@ -2,6 +2,7 @@
 // `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
 import {useLayoutEffect, useRef, type ReactNode} from 'react';
 import {FirstSteps} from './FirstSteps.tsx';
+import {firstSteps} from './firstSteps.ts';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -140,9 +141,9 @@ export function PhoneList({board, skew, askedAt}: Props) {
       <Heading level={1}>Inbox</Heading>
       {/* Nothing above the field but the title: with a keyboard up, Send has to stay over it. */}
       {board.given && (
-        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
+        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
       )}
-      <FirstSteps board={board} />
+      <FirstSteps board={board} hasField={isEmpty} />
       {/* What was just chosen, with its Undo, and what did not go through. */}
       {all.map(item => {
         const answer = mine[item.id];

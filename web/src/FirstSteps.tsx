@@ -10,8 +10,8 @@ import type {Board} from './board.ts';
 import {CommandBlock} from './CommandBlock.tsx';
 import {firstSteps} from './firstSteps.ts';
 
-export function FirstSteps({board}: {board: Board}) {
-  const steps = firstSteps(board);
+export function FirstSteps({board, hasField}: {board: Board; hasField: boolean}) {
+  const steps = firstSteps(board, hasField);
   if (!steps.length) return null;
   return (
     <Card padding={4} data-first-steps="">
