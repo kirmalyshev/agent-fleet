@@ -47,9 +47,6 @@ jobs:
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
-    - name: TEMPORARY size probe
-      timeout-minutes: 2
-      run: du -sk target
 
   # What a Mac compiles, checked without one (#1751). Not required; a red one stops the merge queue.
   # On main too, only so that its cache is saved there: without one the job is the slowest (95 s
@@ -354,9 +351,6 @@ jobs:
     - name: Install and launch the host as root
       timeout-minutes: 5
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
-    - name: TEMPORARY size probe
-      timeout-minutes: 2
-      run: du -sk target
     # One command from a clean HOME to a fleet (#1899): a real herdr, pinned, and stand-ins for the
     # agent program and `gh`.
     - name: "`agent-fleet setup` on a clean machine"
