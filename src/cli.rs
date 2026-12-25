@@ -1015,8 +1015,8 @@ pub(crate) enum RepoCmd {
         /// `owner/repo` [default: every connected one, and the checkout you stand in].
         repo: Option<String>,
     },
-    /// Have one of your agents write a repository's scripts, or improve them: it opens a draft
-    /// pull request. `--print` and `--write` give you their starting points instead.
+    /// Have one of your agents analyse how a repository cleans up and propose changes to its own
+    /// tools: it builds only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
     #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
         /// `owner/repo` [default: the checkout you stand in].
