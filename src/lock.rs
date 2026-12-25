@@ -141,6 +141,20 @@ mod tests {
         );
     }
 
+    /// A child that another thread forks shares the open file until it execs, and with it the
+    /// lock; a second handle on that file stands for the child, so no timing is involved. The
+    /// spool's replay lock is such a lock: a flush after one that ended must find it free.
+    #[test]
+    fn a_dropped_lock_is_free_though_a_forked_child_still_has_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let held = try_lock(&path).unwrap().unwrap();
+        let childs = held.0.try_clone().unwrap();
+        drop(held);
+        assert!(try_lock(&path).unwrap().is_some());
+        drop(childs);
+    }
+
     #[test]
     fn a_lock_file_that_cannot_be_written_still_excludes() {
         use std::os::unix::fs::PermissionsExt as _;
