@@ -360,7 +360,11 @@ A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it 
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
-`agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
+`agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
+there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
+the agent opens a draft pull request it never merges. A second call names the agent that is at it.
+
+With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
 and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
 

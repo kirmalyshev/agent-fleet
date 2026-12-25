@@ -55,6 +55,110 @@ fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
     })
 }
 
+/// The name of the agent that writes a repository's scripts.
+fn sample_name(repo: &str) -> String {
+    let words = repo.replace('/', " ");
+    format!("scripts-{}", crate::brief::title_slug(&words, 24))
+}
+
+/// The agent already at `repo`'s scripts, up or being started: there is one at a time. By the
+/// repository of its spawn, so two names cut to the same words are not taken for one.
+fn sample_open(state: &State, repo: &str, name: &str, now: DateTime<Utc>) -> Option<String> {
+    let suffix = format!("/{name}");
+    state
+        .spawns
+        .values()
+        .filter(|s| s.request.repo == repo && s.request.agent.ends_with(&suffix))
+        .find(|s| state.agents.contains_key(&s.request.agent) || state.spawn_pending(s, now))
+        .map(|s| s.request.agent.clone())
+}
+
+/// `repo sample [owner/repo]` (#1902): the spawn that has one of the person's agents write or
+/// improve the repository's scripts, after saying what it starts. `None`: nothing to start.
+pub(crate) async fn sample_agent(
+    ctx: &Ctx,
+    repo: Option<String>,
+    profile: Option<String>,
+    yes: bool,
+) -> Result<Option<Cmd>> {
+    let repo = match repo {
+        Some(r) => r,
+        None => {
+            let cwd = std::env::current_dir()?;
+            scan::repo_of(&cwd.to_string_lossy())
+                .await
+                .and_then(|top| crate::fleet_config::slug_of(std::path::Path::new(&top)))
+                .context("not in a checkout with an origin remote: name the repository")?
+        }
+    };
+    let name = sample_name(&repo);
+    let (cfg, _) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
+    let (state, note) = caps_state(ctx).await?;
+    if let Some(n) = note {
+        eprintln!("agent-fleet: {n}");
+    }
+    if let Some(agent) = sample_open(&state, &repo, &name, Utc::now()) {
+        println!("{agent} is already on {repo}'s scripts");
+        return Ok(None);
+    }
+    let title = "fleet scripts";
+    let issue = crate::brief::Issue {
+        repo: repo.clone(),
+        title: title.into(),
+        labels: Vec::new(),
+    };
+    let overrides = spawn::Overrides {
+        profile: profile.as_deref(),
+        host: None,
+        level: None,
+    };
+    let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
+    println!(
+        "Starting an agent on {repo}: {} (profile {}) on {}. It opens a draft pull request with \
+         the scripts and never merges it.",
+        cfg.profiles[&d.profile].kind, d.profile, d.host
+    );
+    if !yes {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            bail!("not a terminal to ask in: pass --yes to start it");
+        }
+        print!("Start it? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut said = String::new();
+        std::io::stdin().read_line(&mut said)?;
+        if !matches!(said.trim(), "y" | "Y" | "yes") {
+            return Ok(None);
+        }
+    }
+    // One file for a repository, written anew each time.
+    let brief = ctx.paths.dir.join(format!("{name}.md"));
+    std::fs::create_dir_all(&ctx.paths.dir)?;
+    std::fs::write(
+        &brief,
+        format!("Repository: {repo}\n\n{}", crate::repo_scripts::BRIEF),
+    )
+    .with_context(|| format!("write {}", brief.display()))?;
+    let brief = brief.to_string_lossy().into_owned();
+    // `--no-queue`: a queued retry would run this command again, not the spawn.
+    let args = [
+        "agent-fleet",
+        "spawn",
+        &repo,
+        "--title",
+        title,
+        "--name",
+        &name,
+        "--brief",
+        &brief,
+        "--profile",
+        &d.profile,
+        "--no-queue",
+    ];
+    use clap::Parser;
+    Ok(Some(Cli::try_parse_from(args)?.cmd))
+}
+
 /// The `spawn.requested` of a spawn; `queued` is the entry it retries, its `re`.
 fn spawn_request(
     me: Actor,
@@ -965,5 +1069,44 @@ mod tests {
             !spawn_fallback_may_assign(None, "task:p/1"),
             "an unreadable hub state is not proof the task is open"
         );
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+    use crate::event::{Actor, ActorKind, Envelope};
+
+    #[test]
+    fn a_repository_has_one_scripts_agent_name_a_spawn_takes() {
+        for repo in [
+            "o/demo",
+            "o/A.Very_long repository-name that goes on and on",
+        ] {
+            let name = sample_name(repo);
+            assert_eq!(crate::state::name_problem(&name), None, "{name}");
+        }
+        assert_ne!(sample_name("o1/app"), sample_name("o2/app"));
+    }
+
+    #[test]
+    fn a_pending_spawn_of_that_repository_is_the_open_one() {
+        let name = sample_name("o/demo");
+        let agent = format!("agent:h/s/{name}");
+        let request: SpawnRequested = serde_json::from_value(json!({
+            "host": "h", "repo": "o/demo", "issue": null,
+            "agent": agent, "name": name, "session": "s", "branch": name, "profile": "p",
+            "brief": "b", "why": "",
+        }))
+        .unwrap();
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/root".into(),
+        };
+        let e = Envelope::new(actor, "demo", Known::SpawnRequested(Box::new(request))).into_event();
+        let state = State::fold(std::slice::from_ref(&e));
+        let now = Utc::now();
+        assert_eq!(sample_open(&state, "o/demo", &name, now), Some(agent));
+        assert_eq!(sample_open(&state, "o/other", &name, now), None);
     }
 }
