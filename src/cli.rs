@@ -191,12 +191,34 @@ pub(crate) enum Cmd {
     /// program on PATH and one default rule. Never overwrites an existing file. Lists the
     /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
     Init,
-    /// Look at this machine and its fleet: each thing in one line, with a check mark or what
-    /// fixes it. Changes nothing; exits 1 while something is to fix.
+    /// From the installed program to a working board: writes the settings, starts the hub and
+    /// the host in panes, connects a repository, starts the coordinator and opens the board.
+    /// Does only what is not done yet, so run it again after a restart. Never installs or signs
+    /// in. Without a terminal it asks nothing.
     Setup {
-        /// Only look. Required: `setup` does no step by itself yet.
-        #[arg(long, required = true)]
+        /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
+        #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
         check: bool,
+        /// Take away what `setup` started: its panes, and the herdr server if it started that.
+        /// Settings, log, token and worktrees stay. Refused while the fleet runs agents.
+        #[arg(long, conflicts_with_all = ["repo", "checkout", "program", "port", "session"])]
+        remove: bool,
+        /// The repository to connect, `owner/repo` [default: the checkout you stand in].
+        #[arg(long)]
+        repo: Option<String>,
+        /// Its checkout [default: the folder you stand in].
+        #[arg(long)]
+        checkout: Option<PathBuf>,
+        /// The agent program that runs the coordinator.
+        #[arg(long)]
+        program: Option<String>,
+        /// The herdr or tmux session [default: the one you are in, else `default`, or `fleet`
+        /// with tmux].
+        #[arg(long)]
+        session: Option<String>,
+        /// The hub's port on this machine, when the usual one (7710) is taken.
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository

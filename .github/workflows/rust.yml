@@ -352,6 +352,19 @@ jobs:
     - name: Install and launch the host as root
       timeout-minutes: 5
       run: scripts/host-install-e2e.sh target/debug/agent-fleet
+    # One command from a clean HOME to a fleet (#1899): a real herdr, pinned, and stand-ins for the
+    # agent program and `gh`.
+    - name: "`agent-fleet setup` on a clean machine"
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 8
+      run: |
+        mkdir -p "$RUNNER_TEMP/herdr"
+        curl -fsSL -o "$RUNNER_TEMP/herdr/herdr" \
+          https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-linux-x86_64
+        echo "14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d  $RUNNER_TEMP/herdr/herdr" |
+          sha256sum -c -
+        chmod +x "$RUNNER_TEMP/herdr/herdr"
+        PATH="$RUNNER_TEMP/herdr:$PATH" scripts/setup-e2e.sh target/debug/agent-fleet
     # Whatever became of the step above, so that each failure is named.
     - name: "Web test: the Panes tab on tmux, against this hub"
       if: ${{ !cancelled() && steps.build.outcome == 'success' }}
