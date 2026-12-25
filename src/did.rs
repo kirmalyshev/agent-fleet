@@ -1,6 +1,6 @@
 //! What the fleet did (#2008), read off the log: PRs merged, PRs sent back before the merge, the
 //! time from the first `READY` to the merge, and the questions that went to a lead or to the
-//! operator. Pure, like the reducer: no I/O, no clock. A `Tally` only grows, so a reader adds
+//! operator, and the time lost waiting (`waiting`). Pure, like the reducer: no I/O, no clock. A `Tally` only grows, so a reader adds
 //! what the log got since it last looked. One fact counts once, and a renamed lead is one lead.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,19 +12,31 @@ use crate::agent_id::short;
 use crate::event::{ActorKind, Body, COORDINATOR, Event, Known, Level, PrPhase};
 use crate::stats::Dist;
 
+mod waiting;
+pub use waiting::{On, Wait};
+
 /// The event types a `Tally` reads: a reader of the log asks for these and no others.
-pub const TYPES: [&str; 7] = [
+pub const TYPES: [&str; 16] = [
+    "agent.down",
     "agent.renamed",
     "agent.role",
+    "agent.state",
+    "agent.up",
+    "ask.answered",
     "ask.raised",
+    "ask.withdrawn",
     "merge.done",
     "msg.sent",
     "pr.state",
     "review.posted",
+    "task.assigned",
+    "task.renamed",
+    "task.state",
+    "task.unassigned",
 ];
 
 /// `agent.renamed` of this rule gives a successor the name its predecessor had: the name stays
-/// the same lead, so nothing moves.
+/// the same lead, so no question moves.
 const SUCCEED: &str = crate::state::SUCCEED;
 
 #[derive(Debug, Default, Clone)]
@@ -63,6 +75,7 @@ pub struct Tally {
     leads: BTreeSet<String>,
     /// Who holds the root coordinator's role: what the role name `coordinator` means.
     root: Option<String>,
+    waiting: waiting::Waiting,
 }
 
 impl Tally {
@@ -76,6 +89,13 @@ impl Tally {
         let person = e.actor.kind != ActorKind::Host;
         match k {
             Known::MsgSent(m) if person => {
+                self.waiting.replied(&e.actor.id, &m.to, e.ts);
+                if e.actor.kind == ActorKind::Agent
+                    && let Some((repo, n)) = crate::state::pr::pr_of(&m.reference, &m.text)
+                {
+                    let lead = self.leads.contains(&e.actor.id);
+                    self.waiting.named(&repo, n, e, &m.kind, lead);
+                }
                 let is = |kind: &str| m.kind.eq_ignore_ascii_case(kind);
                 if is("ASK") || is("QUESTION") {
                     // The card the hub makes of a question is counted as `ask.raised`.
@@ -104,31 +124,83 @@ impl Tally {
             Known::ReviewPosted(r) => self.pr(&r.repo, r.pr).saw(e.ts),
             // No commit: `merge` found the PR closed.
             Known::MergeDone(d) if d.commit.is_some() => {
+                self.waiting.merged(&d.repo, d.pr, e.ts);
                 let pr = self.pr(&d.repo, d.pr);
                 pr.done(e.ts);
                 pr.saw(e.ts);
             }
             // Merged on GitHub itself: nothing says it was reviewed.
-            Known::PrState(s) if s.state == PrPhase::Merged => self.pr(&s.repo, s.pr).done(e.ts),
-            Known::AskRaised(a) if e.actor.kind == ActorKind::Agent => self.asked.push(Asked {
-                day: e.ts.date_naive(),
-                lead: a.addressee.clone(),
-            }),
+            Known::PrState(s) => {
+                self.waiting
+                    .pr_state(&s.repo, s.pr, s.state, s.checks, e.ts);
+                if s.state == PrPhase::Merged {
+                    self.pr(&s.repo, s.pr).done(e.ts);
+                }
+            }
+            Known::AskRaised(a) if e.actor.kind == ActorKind::Agent => {
+                let operator = a.addressee.is_none();
+                self.waiting.asked(&e.id, &e.actor.id, operator, e.ts);
+                self.asked.push(Asked {
+                    day: e.ts.date_naive(),
+                    lead: a.addressee.clone(),
+                });
+            }
+            Known::AskAnswered(_) | Known::AskWithdrawn(_) => {
+                if let Some(re) = &e.re {
+                    self.waiting.closed(re, e.ts);
+                }
+            }
+            Known::AgentUp(a) => self.waiting.state(&a.agent, Some(a.state), e.ts),
+            Known::AgentState(a) => self.waiting.state(&a.agent, Some(a.state), e.ts),
+            Known::AgentDown(a) => self.waiting.state(&a.agent, None, e.ts),
+            Known::TaskAssigned(a) => {
+                if let Some(task) = &e.task {
+                    self.waiting.task(task, Some(&a.agent), e.ts);
+                }
+            }
+            Known::TaskUnassigned(_) => {
+                if let Some(task) = &e.task {
+                    self.waiting.task(task, None, e.ts);
+                }
+            }
+            Known::TaskState(t) if t.state.is_terminal() => {
+                if let Some(task) = &e.task {
+                    self.waiting.task(task, None, e.ts);
+                }
+            }
+            Known::TaskRenamed(t) => {
+                if let (Some(task), Some(to)) = (&e.task, &t.to) {
+                    self.waiting.renamed_task(task, to);
+                }
+            }
             Known::AgentRole(r) => {
                 match r.level {
                     Some(Level::Implementer) | None => {}
                     Some(level) => {
                         self.leads.insert(r.agent.clone());
+                        self.waiting.leads(&r.agent, e.ts);
                         if level == Level::RootCoordinator {
                             self.root = Some(r.agent.clone());
                         }
                     }
                 }
-                self.leads.extend(r.lead.clone());
+                if let Some(lead) = &r.lead {
+                    self.leads.insert(lead.clone());
+                    self.waiting.leads(lead, e.ts);
+                }
             }
-            Known::AgentRenamed(r) if r.rule != SUCCEED => {
+            Known::AgentRenamed(r) => {
+                if r.rule == SUCCEED {
+                    // The predecessor's seat moves aside, then the successor takes the name.
+                    if let Some(prev) = &r.prev {
+                        self.waiting.rename(&r.agent, prev, e.ts);
+                    }
+                }
                 if let Some(from) = &r.from {
-                    self.rename(from, &r.agent);
+                    self.waiting.rename(from, &r.agent, e.ts);
+                    if r.rule != SUCCEED {
+                        self.rename(from, &r.agent);
+                    }
                 }
             }
             _ => {}
@@ -145,9 +217,11 @@ impl Tally {
             _ => to,
         };
         if to == COORDINATOR || self.leads.contains(to) {
+            let to = to.to_string();
+            self.waiting.told(&e.actor.id, &to, e.ts);
             self.asked.push(Asked {
                 day: e.ts.date_naive(),
-                lead: Some(to.to_string()),
+                lead: Some(to),
             });
         }
     }
@@ -189,6 +263,7 @@ impl Tally {
         for a in &self.asked {
             *asked.entry((a.day, a.lead.as_deref())).or_default() += 1;
         }
+        let waits = self.waiting.report(now);
         let first = |to_lead: bool| {
             self.asked
                 .iter()
@@ -203,6 +278,7 @@ impl Tally {
                 reviews: prs.iter().filter_map(|p| p.reviewed).min(),
                 asked_operator: first(false),
                 asked_leads: first(true),
+                waiting: waits.iter().map(|w| w.day).min(),
             },
             prs,
             questions: asked
@@ -213,6 +289,7 @@ impl Tally {
                     n,
                 })
                 .collect(),
+            waits,
         }
     }
 }
@@ -227,6 +304,9 @@ pub struct Report {
     pub prs: Vec<Done>,
     /// By day and whom they were for.
     pub questions: Vec<Questions>,
+    /// By day and whom the agents waited for. Absent from a hub from before.
+    #[serde(default)]
+    pub waits: Vec<Wait>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +315,8 @@ pub struct Since {
     pub reviews: Option<NaiveDate>,
     pub asked_operator: Option<NaiveDate>,
     pub asked_leads: Option<NaiveDate>,
+    #[serde(default)]
+    pub waiting: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -331,6 +413,24 @@ pub fn render(r: &Report) -> String {
             asked(w, &|l| l == Some(lead)).to_string()
         });
     }
+    // The last row is apart: a lead with nothing else to wait for waits for its team's work.
+    for (label, on, lead) in [
+        ("hours waiting for you", On::Operator, None),
+        ("hours waiting for CI", On::Ci, None),
+        ("hours waiting for a lead", On::Lead, None),
+        ("hours waiting, not known", On::Unknown, Some(false)),
+        ("hours a lead stood, team", On::Unknown, Some(true)),
+    ] {
+        row(label, &|w| {
+            let seconds: u64 = r
+                .waits
+                .iter()
+                .filter(|x| x.on == on && lead.is_none_or(|l| x.lead == l) && w(x.day))
+                .map(|x| x.seconds)
+                .sum();
+            (seconds / 3600).to_string()
+        });
+    }
     let since = |label: &str, day: Option<NaiveDate>| {
         day.map_or_else(String::new, |d| format!("  {label} {d}\n"))
     };
@@ -339,6 +439,7 @@ pub fn render(r: &Report) -> String {
     out.push_str(&since("reviews", r.since.reviews));
     out.push_str(&since("questions to you", r.since.asked_operator));
     out.push_str(&since("questions to a lead", r.since.asked_leads));
+    out.push_str(&since("waiting", r.since.waiting));
     out
 }
 
@@ -484,5 +585,94 @@ mod tests {
             text.contains("questions to you                     0         1         1\n"),
             "{text}"
         );
+    }
+
+    /// One agent with a task stands still for a day: each hour counts once, for the first of the
+    /// operator, CI and a lead that it waits for, and nothing counts while it works, has no task
+    /// or is down.
+    #[test]
+    fn time_lost_waiting_counts_once_and_only_with_a_task() {
+        let at = |h: u32, actor: &str, kind: &str, data: serde_json::Value| {
+            let v = serde_json::json!({
+                "id": format!("01J{h:023}"), "v": 1, "ts": format!("2026-03-02T{h:02}:00:00Z"),
+                "actor": {"kind": kind, "id": actor}, "project": "p", "task": "task:p/1",
+                "re": format!("01J{:023}", 5), "type": data["type"], "data": data["data"],
+            });
+            serde_json::from_value::<Event>(v).unwrap()
+        };
+        let state = |h, state: &str| {
+            let d = serde_json::json!({"type": "agent.state",
+                "data": {"agent": WORKER, "state": state}});
+            at(h, "host:h", "host", d)
+        };
+        let pr = |h, checks: &str| {
+            let d = serde_json::json!({"type": "pr.state",
+                "data": {"repo": "o/r", "pr": 1, "state": "open", "checks": checks}});
+            at(h, "host:h", "host", d)
+        };
+        let said = |h, from: &str, to: &str, kind: &str| {
+            let d = serde_json::json!({"type": "msg.sent",
+                "data": {"to": to, "kind": kind, "ref": "o/r#1", "text": "x"}});
+            at(h, from, "agent", d)
+        };
+        let events = vec![
+            // Still for an hour before it has a task: not counted.
+            state(0, "idle"),
+            at(
+                1,
+                LEAD,
+                "agent",
+                serde_json::json!({"type": "task.assigned",
+                "data": {"agent": WORKER}}),
+            ),
+            // 1-2 nobody known, then CI from 2.
+            said(2, WORKER, LEAD, "REPORT"),
+            pr(2, "pending"),
+            // 5-7 the operator, over CI.
+            at(
+                5,
+                WORKER,
+                "agent",
+                serde_json::json!({"type": "ask.raised",
+                "data": {"question": "?", "options": []}}),
+            ),
+            at(
+                7,
+                "human:o",
+                "human",
+                serde_json::json!({"type": "ask.withdrawn",
+                "data": {"reason": "answered"}}),
+            ),
+            pr(8, "pass"),
+            // 8-9 nobody, READY at 9: the lead until it works again at 12.
+            said(9, WORKER, LEAD, "READY"),
+            state(12, "working"),
+            state(13, "done"),
+            // 13-14 the lead still, CHANGES at 14: nobody, down at 15.
+            said(14, LEAD, WORKER, "CHANGES"),
+            at(
+                15,
+                "host:h",
+                "host",
+                serde_json::json!({"type": "agent.down",
+                "data": {"agent": WORKER}}),
+            ),
+        ];
+        let mut t = Tally::default();
+        t.add(&role(30, LEAD, "implementation-lead"));
+        events.iter().for_each(|e| t.add(e));
+        let r = t.report("2026-03-03T00:00:00Z".parse().unwrap());
+        let hours = |on| {
+            r.waits
+                .iter()
+                .filter(|w| w.on == on)
+                .map(|w| w.seconds as f64 / 3600.0)
+                .sum::<f64>()
+        };
+        assert_eq!(
+            [On::Operator, On::Ci, On::Lead, On::Unknown].map(hours),
+            [2.0, 4.0, 4.0, 3.0]
+        );
+        assert!(render(&r).contains("hours waiting for CI"));
     }
 }
