@@ -2118,6 +2118,7 @@ mod tests {
                     homebrew: false,
                     ts: now - chrono::Duration::minutes(ago),
                     started: None,
+                    programs: None,
                 },
             );
         }

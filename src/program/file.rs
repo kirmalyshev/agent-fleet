@@ -286,15 +286,17 @@ pub(super) struct Registry {
     pub refused: Vec<(PathBuf, String)>,
 }
 
+/// This machine's own folder of programs.
+pub(super) fn folder() -> Option<PathBuf> {
+    crate::tmpdir::config_dir().map(|d| d.join("programs"))
+}
+
 /// Read once: a host takes a changed folder when it restarts.
 pub(super) fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         // A test never reads this machine's programs.
-        let dir = (!cfg!(test))
-            .then(crate::tmpdir::config_dir)
-            .flatten()
-            .map(|d| d.join("programs"));
+        let dir = (!cfg!(test)).then(folder).flatten();
         build(dir.as_deref())
     })
 }

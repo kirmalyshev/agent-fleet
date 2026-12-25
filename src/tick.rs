@@ -1857,6 +1857,7 @@ mod tests {
                 homebrew: false,
                 ts: at(),
                 started: None,
+                programs: None,
             },
         );
         s

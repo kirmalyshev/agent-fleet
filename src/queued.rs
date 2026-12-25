@@ -846,6 +846,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             },
         );
         let mut failed = queued("box", "agent:box/s/l", 1, now);
@@ -926,6 +927,7 @@ mod tests {
                 homebrew: false,
                 ts: now - Duration::minutes(5),
                 started: None,
+                programs: None,
             },
         );
         assert!(

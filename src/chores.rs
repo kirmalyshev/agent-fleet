@@ -2231,6 +2231,7 @@ mod tests {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: None,
+                programs: None,
             })),
         ))
         .await

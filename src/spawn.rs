@@ -529,6 +529,9 @@ async fn run_spawn(
     // The profile and its launch config always come from the HOST's checkout — a handoff's
     // worktree is the agent's own tree and is never read for config.
     let (cfg, mut prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
+    if let Some(why) = crate::program::unknown(&prof.kind) {
+        bail!("profile {:?} on host {}: {why}", r.profile, host.cfg.host);
+    }
     log_arg(host, &r.name, &mut prof)?;
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
@@ -3081,6 +3084,7 @@ pub(crate) mod tests {
             homebrew: false,
             ts: Utc::now(),
             started: None,
+            programs: None,
         }
     }
 
@@ -5899,6 +5903,21 @@ profile = "devin"
         let e = r.error.unwrap_or_default();
         assert!(!r.ok);
         assert!(e.contains("is Grok Build"), "{e}");
+        assert!(
+            !calls.iter().any(|(m, _)| m == "worktree.create"),
+            "{calls:?}"
+        );
+    }
+
+    /// #2007: a host that does not know a profile's program says so before it makes a tree.
+    #[tokio::test]
+    async fn a_kind_the_host_does_not_know_is_refused_before_a_tree() {
+        let (calls, r) = program_spawn("no-such-program", &[]).await;
+        let e = r.error.unwrap_or_default();
+        assert!(!r.ok);
+        for said in ["profile \"", "on host h:", "no-such-program.toml in "] {
+            assert!(e.contains(said), "{said}: {e}");
+        }
         assert!(
             !calls.iter().any(|(m, _)| m == "worktree.create"),
             "{calls:?}"
