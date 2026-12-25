@@ -80,7 +80,7 @@ pub(crate) const WAIT: Duration = Duration::from_secs(600);
 /// the worktree up to `/`, and `cargo_home`'s. A value already in the environment is kept.
 pub fn cargo_debuginfo_line(
     wt: &std::path::Path,
-    macos: bool,
+    unpacked: bool,
     cargo_home: Option<&std::path::Path>,
 ) -> Option<String> {
     let sets = |p: &std::path::Path| {
@@ -92,7 +92,7 @@ pub fn cargo_debuginfo_line(
         .chain(cargo_home.map(std::path::Path::to_path_buf))
         .flat_map(|d| [d.join("config.toml"), d.join("config")]);
     let set_by_config = sets(&wt.join("Cargo.toml")) || configs.into_iter().any(|p| sets(&p));
-    (macos && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
+    (unpacked && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
         ["DEV", "TEST"]
             .iter()
             .map(|p| {
@@ -1022,7 +1022,7 @@ async fn run_spawn(
     // Best effort as TMPDIR: a pane that refuses it costs disk, not the spawn.
     if let Some(line) = cargo_debuginfo_line(
         std::path::Path::new(&wt),
-        cfg!(target_os = "macos"),
+        crate::platform::FACTS.unpacked_debuginfo,
         std::env::var_os("CARGO_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| crate::tmpdir::home().map(|h| h.join(".cargo")))
@@ -3039,8 +3039,7 @@ pub(crate) mod tests {
                 cores: 8,
                 memory_used: 1_000_000_000,
                 memory_total: 32_000_000_000,
-                swap_used: 0,
-                swap_total: 0,
+                ..Default::default()
             }),
             disk: None,
             repos: vec!["o/r".into()],

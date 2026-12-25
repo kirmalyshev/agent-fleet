@@ -23,6 +23,8 @@ struct Mux {
     cols: u64,
     /// How long the pane's size takes to read: a slow machine's start.
     slow: Duration,
+    /// How long the check of the pane's occupant takes: a slow pane call.
+    stuck: Duration,
     /// The agent in the pane: none, or one herdr may name.
     agent: Option<Option<String>>,
     calls: Vec<(String, Value)>,
@@ -77,9 +79,15 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
             };
             let req: Value = serde_json::from_str(&line).unwrap();
             let method = req["method"].as_str().unwrap().to_string();
-            if method == "pane.process_info" {
-                let slow = mux.lock().unwrap().slow;
-                tokio::time::sleep(slow).await;
+            if method == "pane.process_info" || method == "agent.get" {
+                let wait = {
+                    let mux = mux.lock().unwrap();
+                    match method.as_str() {
+                        "agent.get" => mux.stuck,
+                        _ => mux.slow,
+                    }
+                };
+                tokio::time::sleep(wait).await;
             }
             let reply = {
                 let mut mux = mux.lock().unwrap();
@@ -139,6 +147,7 @@ esac
     let mux = Arc::new(Mutex::new(Mux {
         cols: 80,
         slow: Duration::ZERO,
+        stuck: Duration::ZERO,
         agent: Some(None),
         calls: Vec::new(),
     }));
@@ -219,6 +228,7 @@ impl Rig {
 
     async fn pane(&self, agent: &str) -> Socket {
         let mut socket = self.open(agent, Some("shared"), None).await.unwrap();
+        assert_eq!(next(&mut socket).await, json!({"type": "answers"}));
         assert_eq!(next(&mut socket).await["type"], "terminal.frame");
         socket
     }
@@ -504,6 +514,64 @@ fn ppid(pid: &str) -> String {
         .output()
         .unwrap();
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// #1855: what the page asks to know whether the socket still carries, and what may be lost.
+#[tokio::test]
+async fn numbered_input_is_confirmed_once_written_and_a_refused_one_is_named() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+    assert_eq!(rig.calls().len(), 1, "written, then confirmed");
+    say(&mut socket, json!({"type": "key", "key": "up", "n": 2})).await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 2}));
+    // A shell now: the refusal names it, and nothing confirms it.
+    rig.mux.lock().unwrap().agent = None;
+    say(&mut socket, json!({"type": "paste", "text": "b", "n": 3})).await;
+    let said = next(&mut socket).await;
+    assert_eq!(
+        (said["type"].as_str(), said["n"].as_u64()),
+        (Some("refused"), Some(3))
+    );
+    say(&mut socket, json!({"type": "probe", "n": 4})).await;
+    assert_eq!(next(&mut socket).await, json!({"type": "probed", "n": 4}));
+}
+
+/// The page's three signs of a return can fire at once, and it waits for the last one's answer.
+#[tokio::test]
+async fn of_probes_sent_at_once_the_newest_is_answered() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    for n in 1..=3 {
+        let probe = json!({"type": "probe", "n": n}).to_string();
+        socket.feed(Ws::Text(probe.into())).await.unwrap();
+    }
+    socket.flush().await.unwrap();
+    while next(&mut socket).await != json!({"type": "probed", "n": 3}) {}
+}
+
+/// An older page numbers nothing and is told of nothing new after the hello it ignores.
+#[tokio::test]
+async fn unnumbered_input_is_not_confirmed() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    say(&mut socket, json!({"type": "text", "text": "a"})).await;
+    say(&mut socket, json!({"type": "history"})).await;
+    assert_eq!(next(&mut socket).await["type"], "history");
+}
+
+#[tokio::test]
+async fn a_probe_does_not_wait_for_a_slow_pane_call() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    // The size check stalls too; what matters is that the write is still on its way.
+    rig.mux.lock().unwrap().stuck = Duration::from_secs(3);
+    say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
+    say(&mut socket, json!({"type": "probe", "n": 2})).await;
+    assert_eq!(next(&mut socket).await, json!({"type": "probed", "n": 2}));
+    assert!(rig.calls().is_empty(), "the pane call is still running");
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
 }
 
 mod orca;

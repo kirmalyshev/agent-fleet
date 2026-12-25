@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {createServer} from 'node:net';
-import type {AddressInfo} from 'node:net';
+import {connect, createServer} from 'node:net';
+import type {AddressInfo, Socket} from 'node:net';
 import {hostname, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -40,7 +40,10 @@ async function until(what: string, done: () => boolean | Promise<boolean>) {
   assert.fail(`never: ${what}`);
 }
 
-test('on tmux the coordinator’s pane is shown, typed into, read back and fitted, and a split resizes nothing', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, async () => {
+type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string};
+
+/** A hub of its own on a tmux server of its own, with a coordinator and a lead that write down what they read. */
+async function withPane(run: (it: Pane) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'panes-tmux-'));
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -50,7 +53,6 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
   writeFileSync(join(dir, 'agent.sh'), AGENT);
   writeFileSync(join(dir, 'token'), 'good\n', {mode: 0o600});
   let hub: ReturnType<typeof spawn> | undefined;
-  const browser = await chromium.launch();
   try {
     tmux('new-session', '-d', '-s', 's', '-x', '100', '-y', '30', 'sleep 600');
     const pane = tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=s:', `${dir}/claude ${dir}/agent.sh ${got} ${dir}/go`);
@@ -66,7 +68,6 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     // What tmux itself answers, with no browser there.
     await until('tmux answered', () => read().includes('$y'));
     const answers = read();
-    const size = (of = pane) => tmux('display-message', '-p', '-t', of, '#{window_width}x#{window_height}');
     await until('tmux answered the lead', () => leadRead().includes('$y'));
     const leadAnswers = leadRead();
 
@@ -88,68 +89,8 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     await post(2, 'host', `host:${host}`, 'agent.up', {agent: lead, host, kind: 'claude', state: 'idle', pane: leadPane});
     await post(3, 'agent', lead, 'agent.role', {agent: lead, level: 'domain-lead'});
 
-    const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
-    const problems: string[] = [];
-    page.on('pageerror', error => problems.push(error.message));
-    await page.goto(`${base}/#tab=panes&token=good`);
-    const screen = page.locator('[data-pane] .xterm-rows');
-    await screen.getByText('ready').waitFor();
-
-    await page.locator('[data-pane]').click();
-    // Asked again while the browser watches: tmux answers, and only tmux.
-    writeFileSync(join(dir, 'go'), '');
-    await screen.getByText('asked').waitFor();
-    await new Promise(next => setTimeout(next, 1000));
-    // Attached, tmux also answers the colour query, with its own black.
-    const said = () => read().replaceAll('\x1b]11;rgb:0000/0000/0000\x07', '');
-    assert.equal(said(), answers + answers);
-    await page.keyboard.type('hello');
-    await page.keyboard.press('Enter');
-    await screen.getByText('hello').waitFor();
-    // A click on the screen, with the program asking for mouse reports, types nothing.
-    await page.locator('[data-pane]').click({position: {x: 40, y: 40}});
-    await page.keyboard.press('Escape');
-    await page.keyboard.press('Control+c');
-    await page.keyboard.press('ArrowUp');
-    await until('the keys arrived', () => read().endsWith('\x1b[A'));
-    // Nothing else: the browser answered no query and reported no mouse or focus.
-    assert.equal(said().slice(answers.length * 2), 'hello\r\x1b\x03\x1b[A');
-
-    await page.getByRole('button', {name: 'History'}).click();
-    await page.getByRole('button', {name: 'Back to live'}).waitFor();
-    await page.getByText('ready').last().waitFor();
-    await page.getByRole('button', {name: 'Back to live'}).click();
-
-    assert.equal(size(), '100x30', 'watching resized nothing');
-    // Two panes at once: each takes its own typing, and neither window changes size.
-    const before = read();
-    await page.locator('[data-pane]').click();
-    await page.keyboard.press('Alt+d');
-    // By name: until the split is drawn, the pane just left is still the focused one.
-    await page.locator('[data-split$="/lead"][data-focused] .xterm-rows').getByText('ready').waitFor();
-    await page.waitForFunction(() => document.activeElement?.closest('[data-split]')?.getAttribute('data-split')?.endsWith('/lead'));
-    await page.keyboard.type('two');
-    await until('the lead was typed into', () => leadRead().endsWith('two'));
-    await page.keyboard.press('Alt+[');
-    await page.keyboard.type('one');
-    await until('the coordinator was typed into', () => read().endsWith('one'));
-    assert.equal(read(), `${before}one`);
-    assert.equal(leadRead(), `${leadAnswers}two`);
-    await new Promise(next => setTimeout(next, 500));
-    assert.deepEqual([size(), size(leadPane)], ['100x30', '100x30'], 'a split resized nothing');
-    await page.keyboard.press('Alt+]');
-    await page.keyboard.press('Alt+w');
-    await page.locator('[data-split]').nth(1).waitFor({state: 'detached'});
-    await page.getByRole('button', {name: 'Fit to this screen'}).click();
-    await until('fitted', () => size() !== '100x30');
-    await page.getByRole('button', {name: 'Release size'}).click();
-    await until('given back', () => size() === '100x30');
-    assert.deepEqual(problems, []);
-    // Leaving the page leaves no client on the server.
-    await page.close();
-    await until('no client is left', () => tmux('list-clients') === '');
+    await run({port, base, dir, got, pane, leadPane, leadGot, read, leadRead, answers, leadAnswers});
   } finally {
-    await browser.close();
     hub?.kill();
     try {
       tmux('kill-server');
@@ -159,4 +100,143 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     rmSync(join(process.env.TMUX_TMPDIR ?? '/tmp', `tmux-${process.getuid!()}`, socket), {force: true});
     rmSync(dir, {recursive: true, force: true});
   }
-});
+}
+
+test('on tmux the coordinator’s pane is shown, typed into, read back and fitted, and a split resizes nothing', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(async ({base, dir, pane, leadPane, read, leadRead, answers, leadAnswers}) => {
+    const browser = await chromium.launch();
+    try {
+      const size = (of = pane) => tmux('display-message', '-p', '-t', of, '#{window_width}x#{window_height}');
+      const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
+      const problems: string[] = [];
+      page.on('pageerror', error => problems.push(error.message));
+      await page.goto(`${base}/#tab=panes&token=good`);
+      const screen = page.locator('[data-pane] .xterm-rows');
+      await screen.getByText('ready').waitFor();
+
+      await page.locator('[data-pane]').click();
+      // Asked again while the browser watches: tmux answers, and only tmux.
+      writeFileSync(join(dir, 'go'), '');
+      await screen.getByText('asked').waitFor();
+      await new Promise(next => setTimeout(next, 1000));
+      // Attached, tmux also answers the colour query, with its own black.
+      const said = () => read().replaceAll('\x1b]11;rgb:0000/0000/0000\x07', '');
+      assert.equal(said(), answers + answers);
+      await page.keyboard.type('hello');
+      await page.keyboard.press('Enter');
+      await screen.getByText('hello').waitFor();
+      // A click on the screen, with the program asking for mouse reports, types nothing.
+      await page.locator('[data-pane]').click({position: {x: 40, y: 40}});
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Control+c');
+      await page.keyboard.press('ArrowUp');
+      await until('the keys arrived', () => read().endsWith('\x1b[A'));
+      // Nothing else: the browser answered no query and reported no mouse or focus.
+      assert.equal(said().slice(answers.length * 2), 'hello\r\x1b\x03\x1b[A');
+
+      await page.getByRole('button', {name: 'History'}).click();
+      await page.getByRole('button', {name: 'Back to live'}).waitFor();
+      await page.getByText('ready').last().waitFor();
+      await page.getByRole('button', {name: 'Back to live'}).click();
+
+      assert.equal(size(), '100x30', 'watching resized nothing');
+      // Two panes at once: each takes its own typing, and neither window changes size.
+      const before = read();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Alt+d');
+      // By name: until the split is drawn, the pane just left is still the focused one.
+      await page.locator('[data-split$="/lead"][data-focused] .xterm-rows').getByText('ready').waitFor();
+      await page.waitForFunction(() => document.activeElement?.closest('[data-split]')?.getAttribute('data-split')?.endsWith('/lead'));
+      await page.keyboard.type('two');
+      await until('the lead was typed into', () => leadRead().endsWith('two'));
+      await page.keyboard.press('Alt+[');
+      await page.keyboard.type('one');
+      await until('the coordinator was typed into', () => read().endsWith('one'));
+      assert.equal(read(), `${before}one`);
+      assert.equal(leadRead(), `${leadAnswers}two`);
+      await new Promise(next => setTimeout(next, 500));
+      assert.deepEqual([size(), size(leadPane)], ['100x30', '100x30'], 'a split resized nothing');
+      await page.keyboard.press('Alt+]');
+      await page.keyboard.press('Alt+w');
+      await page.locator('[data-split]').nth(1).waitFor({state: 'detached'});
+      await page.getByRole('button', {name: 'Fit to this screen'}).click();
+      await until('fitted', () => size() !== '100x30');
+      await page.getByRole('button', {name: 'Release size'}).click();
+      await until('given back', () => size() === '100x30');
+      assert.deepEqual(problems, []);
+      // Leaving the page leaves no client on the server.
+      await page.close();
+      await until('no client is left', () => tmux('list-clients') === '');
+    } finally {
+      await browser.close();
+    }
+  }));
+
+/**
+ * A proxy between page and hub whose `silence()` is a network that went away under an open pane: no
+ * byte passes either way on the WebSockets open now, and none of them is closed. New ones pass.
+ */
+async function silentProxy(to: number) {
+  const open: {isSilent: boolean; isSocket: boolean; ends: Socket[]}[] = [];
+  const server = createServer(from => {
+    const hub = connect(to, '127.0.0.1');
+    const pair = {isSilent: false, isSocket: false, ends: [from, hub]};
+    open.push(pair);
+    from.on('data', bytes => {
+      pair.isSocket ||= /upgrade: websocket/i.test(bytes.toString('latin1'));
+      if (!pair.isSilent) hub.write(bytes);
+    });
+    hub.on('data', bytes => void (pair.isSilent || from.write(bytes)));
+    for (const [end, other] of [[from, hub], [hub, from]] as const) {
+      end.on('error', () => {});
+      end.on('close', () => void (pair.isSilent || other.destroy()));
+    }
+  });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  return {
+    base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    silence: () => open.filter(pair => pair.isSocket).forEach(pair => void (pair.isSilent = true)),
+    close: () => {
+      open.forEach(pair => pair.ends.forEach(end => end.destroy()));
+      server.close();
+    },
+  };
+}
+
+test('what is typed into a pane over a network gone silent is said to be unsent, and is not sent again', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(async ({port, read, answers}) => {
+    const proxy = await silentProxy(port);
+    const browser = await chromium.launch();
+    try {
+      const page = await (await browser.newContext({viewport: {width: 1440, height: 900}})).newPage();
+      await page.goto(`${proxy.base}/#tab=panes&token=good`);
+      const screen = page.locator('[data-pane] .xterm-rows');
+      await screen.getByText('ready').waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.type('before');
+      await until('it was typed', () => read().endsWith('before'));
+
+      proxy.silence();
+      await page.keyboard.type('lost words');
+      await page.keyboard.press('Enter');
+      const said = page.getByText('Not confirmed as sent');
+      const wasSaid = await said.waitFor({timeout: 10_000}).then(() => true, () => false);
+      assert.ok(
+        wasSaid,
+        `10 s after the network went silent the page says ${JSON.stringify(await page.getByText(/Typing goes to|Watching|Connect|Reconnect/).allTextContents())}, ` +
+          `its History button is ${(await page.getByRole('button', {name: 'History'}).isEnabled()) ? 'enabled' : 'disabled'}, ` +
+          `the pane read ${JSON.stringify(read().slice(answers.length))}, and nothing says that "lost words" did not arrive`,
+      );
+      assert.match((await said.textContent())!, /lost words\[Enter\]/);
+      // A new socket, a whole new screen, and it takes typing: what was lost is not among it.
+      await page.getByText('Typing goes to this pane').waitFor();
+      await screen.getByText('before').waitFor();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.type('after');
+      await until('it was typed', () => read().endsWith('after'));
+      assert.equal(read().slice(answers.length), 'beforeafter');
+    } finally {
+      await browser.close();
+      proxy.close();
+    }
+  }));

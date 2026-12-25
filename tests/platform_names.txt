@@ -1,0 +1,11 @@
+# How often each module asks for the platform or reads /proc. A count only goes down (#1823).
+cli/remote_board 1
+hostseal 4
+kill 4
+kill/hidden 4
+merge 4
+mux/orca 1
+scan/open_files 20
+standin 6
+tui 1
+worktree 1

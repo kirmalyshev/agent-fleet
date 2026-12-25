@@ -699,10 +699,8 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
 /// stray worktrees), with its size, owner by positive proof or unknown, and whether the owner is
 /// up. Report only.
 pub fn temp_findings(s: &State, host: &str, min: u64, procs: &crate::scan::Procs) -> Vec<Finding> {
-    let mut roots = vec![std::path::PathBuf::from("/tmp")];
-    if cfg!(target_os = "macos") {
-        roots.push(std::path::PathBuf::from("/private/tmp"));
-    }
+    let tmp = crate::platform::FACTS.tmp;
+    let roots: Vec<_> = tmp.iter().map(std::path::PathBuf::from).collect();
     let own = crate::tmpdir::cache_base();
     let cands =
         crate::tempscan::candidates(&roots, &crate::transcripts::scratch_root(), own.as_deref());
@@ -6136,8 +6134,7 @@ mod tests {
                     cores: 8,
                     memory_used: 1_000_000_000,
                     memory_total: 32_000_000_000,
-                    swap_used: 0,
-                    swap_total: 0,
+                    ..Default::default()
                 }),
                 disk: Some(crate::event::DiskReport {
                     sampled_at: now,

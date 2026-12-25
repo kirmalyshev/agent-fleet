@@ -9,8 +9,10 @@ mod setup;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,7 +31,7 @@ struct App {
     link: Mutex<Link<Child>>,
     /// The hub the window may show.
     hub: Mutex<Option<Url>>,
-    /// The window's first address: the connect screen, to go back to.
+    /// The app's own page: the connect screen, to go back to.
     home: Mutex<Option<Url>>,
     /// Why the window is back on the connect screen.
     said: Mutex<Option<String>>,
@@ -51,6 +53,11 @@ struct Screen {
 fn file(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     Ok(dir.join("connection.json"))
+}
+
+/// Where the app notes the agent-fleet it installed.
+fn record(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(file(app)?.with_file_name("installed.json"))
 }
 
 fn load(app: &AppHandle) -> Saved {
@@ -134,11 +141,16 @@ fn open_tunnel(destination: &str, port: u16) -> Result<Child, String> {
     // Taken by another program, the port would answer in the tunnel's place.
     TcpListener::bind(("127.0.0.1", port))
         .map_err(|_| format!("Port {port} is in use on this computer."))?;
-    let mut ssh = Command::new("ssh")
+    let mut command = setup::command("ssh");
+    command
         .args(connection::ssh_args(destination, port))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A window's program gets a console window for each console program unless told not to.
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut ssh = command
         .spawn()
         .map_err(|e| format!("ssh did not start: {e}"))?;
     // Read for as long as ssh runs: a full pipe would stop it.
@@ -220,6 +232,11 @@ fn connect(
     ssh: String,
 ) -> Result<(), String> {
     let wanted = connection::parse(&address, &ssh)?;
+    // Only the app's own page can call this, so what the window shows now is that page. Read
+    // here and not at the first load: a webview may show `about:blank` before it.
+    let window = app.get_webview_window("main").ok_or("no window")?;
+    let shown = window.url().map_err(|e| e.to_string())?;
+    state.home.lock().unwrap().get_or_insert(shown);
     let (attempt, old) = state.link.lock().unwrap().start();
     end(old);
     let tunnel = match &wanted.ssh {
@@ -241,7 +258,6 @@ fn connect(
         eprintln!("agent-fleet: the connection was not saved: {e}");
     }
     *state.hub.lock().unwrap() = Some(wanted.page.clone());
-    let window = app.get_webview_window("main").ok_or("no window")?;
     window.navigate(wanted.page).map_err(|e| e.to_string())?;
     if tunneled {
         watch(app.clone(), attempt);
@@ -274,6 +290,16 @@ fn start_local(app: AppHandle, state: State<'_, Arc<App>>) -> Result<(), String>
     if let local::Plan::Start(start) = &plan {
         let hub = local_hub()?;
         setup::start(&facts, start, || answers(&hub).is_ok())?;
+        // Noted when it came with the app, so that an update of the app reaches it.
+        if (start.copy_from.is_some()
+            || facts
+                .carried
+                .as_ref()
+                .is_some_and(|c| setup::same(c, &start.binary)))
+            && let Err(e) = record(&app).and_then(|r| setup::remember(&r, &start.binary))
+        {
+            eprintln!("agent-fleet: the installed agent-fleet was not noted: {e}");
+        }
     }
     let token = setup::token(&facts.data).map(|t| format!("/#token={t}"));
     let address = format!("127.0.0.1:{}{}", local::PORT, token.unwrap_or_default());
@@ -286,13 +312,13 @@ fn open_outside(url: &Url) {
         return;
     }
     let mut cmd = if cfg!(target_os = "macos") {
-        Command::new("open")
+        setup::command("open")
     } else if cfg!(windows) {
-        let mut c = Command::new("rundll32");
+        let mut c = setup::command("rundll32");
         c.arg("url.dll,FileProtocolHandler");
         c
     } else {
-        Command::new("xdg-open")
+        setup::command("xdg-open")
     };
     match cmd.arg(url.as_str()).spawn() {
         // Waited for, so that it leaves no zombie.
@@ -333,16 +359,17 @@ fn main() {
         .setup(|app| {
             let state = app.state::<Arc<App>>().inner().clone();
             let may = state.clone();
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("agent-fleet")
                 .inner_size(1280.0, 800.0)
                 // The board takes dropped files itself.
                 .disable_drag_drop_handler()
                 .on_navigation(move |url| {
-                    // The window's first navigation is to the app's own page.
-                    let mut home = may.home.lock().unwrap();
-                    let home = home.get_or_insert_with(|| url.clone());
-                    let stays = connection::stays(url, home, may.hub.lock().unwrap().as_ref());
+                    // With nothing connected yet there is nothing to guard: only the app's
+                    // own page has been shown.
+                    let stays = may.home.lock().unwrap().as_ref().is_none_or(|home| {
+                        connection::stays(url, home, may.hub.lock().unwrap().as_ref())
+                    });
                     if !stays {
                         open_outside(url);
                     }
@@ -353,7 +380,14 @@ fn main() {
                     NewWindowResponse::Deny
                 })
                 .build()?;
-            *state.home.lock().unwrap() = Some(window.url()?);
+            // The app's own copy of agent-fleet follows the app. Off the window's way.
+            if let Ok(record) = record(app.handle()) {
+                std::thread::spawn(move || {
+                    if let Err(e) = setup::upgrade(&record) {
+                        eprintln!("agent-fleet: its agent-fleet was not updated: {e}");
+                    }
+                });
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

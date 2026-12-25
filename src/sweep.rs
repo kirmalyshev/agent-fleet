@@ -21,9 +21,10 @@ pub(crate) use keep::{Class, Keep};
 mod keep;
 mod scratchpad;
 mod tmp;
+pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
-pub use tmp::{in_memory, memory_full, sweep_tmp, tmp_roots};
+pub use tmp::{memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.

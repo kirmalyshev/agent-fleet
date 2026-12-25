@@ -243,7 +243,7 @@ pub(crate) async fn can_survive() -> bool {
     static CAN: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     *CAN.get_or_init(|| async {
         // launchd stops the service's process group; a job has its own.
-        if cfg!(target_os = "macos") {
+        if !crate::platform::FACTS.service_stops_all {
             return true;
         }
         // Linux stops the service's whole cgroup, so the job needs a scope of its own.
@@ -275,7 +275,7 @@ fn start_with(lead: &[&str], dir: &Path, survives: bool) -> Result<Child> {
     // The file at this binary's path, a self-update's new one too. Not `/proc/<pid>/exe`: a
     // host makes itself undumpable, so no child of it may follow that link.
     let exe = crate::cmdline::this_exe().context("the agent-fleet binary")?;
-    let mut cmd = if survives && cfg!(target_os = "linux") {
+    let mut cmd = if survives && crate::platform::FACTS.service_stops_all {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "--quiet", "--collect", "--"]);
         c.arg(&exe);

@@ -6,6 +6,8 @@
   ([desktop/README.md](desktop/README.md)).
 - Who owns which rule, and words with several meanings: [docs/CONTEXTS.md](docs/CONTEXTS.md).
   A rule of a context lives in one place there; the others ask it.
+- Adding a program, a provider, a platform, an event type, a host pass or a number:
+  [docs/EXTENDING.md](docs/EXTENDING.md) has the steps.
 - Two modules of `src/` do not use each other both ways: what both need goes below both.
   `tests/module_pairs.rs` refuses a new pair and says what to do; a pair you undo leaves
   `tests/module_pairs.txt`.
@@ -13,6 +15,9 @@
   `src/program/<kind>.rs`; a new program starts as a copy of `src/program/template.rs`. Do not
   compare a kind with a name elsewhere: `tests/program_names.rs` counts the names and refuses
   more. A provider of API keys is a file in `src/provider/` and a line in `PROVIDERS`.
+- What depends on the operating system is asked of `src/platform.rs` and answered in each file of
+  `src/platform/`. No new `cfg(target_os)` or `/proc` elsewhere: the same test counts them. A
+  change there compiles for the Mac too: `scripts/clippy-mac.sh`.
 - A new event type = a variant in `src/event.rs` (`Known`, `type_name`, `writers`) + a case in
   `State::apply` (`src/state.rs`) + a row in `docs/PROTOCOL.md` + `agent-fleet api schema >
   schema/agent-fleet.schema.json`. The schema test fails until the last step is done.

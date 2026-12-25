@@ -123,15 +123,7 @@ fn agent_proc(t: &crate::kill::Table, pid: u32) -> Option<(u32, &'static str)> {
 /// `agent_in` would find again, for the price of a few small files (#1748). `false` also where
 /// that cannot be told (no `/proc`, a Cursor under another name): the caller then looks again.
 fn still_under(pane: u32, agent: u32) -> bool {
-    // `pid (comm) state ppid …`; a comm may hold spaces and parentheses.
-    let stat = |pid: u32| {
-        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let (head, tail) = s.rsplit_once(')')?;
-        let comm = head.split_once('(')?.1.to_string();
-        let mut f = tail.split_whitespace();
-        let dead = f.next()? == "Z";
-        Some((comm, dead, f.next()?.parse::<u32>().ok()?))
-    };
+    let stat = |pid: u32| crate::platform::glance(pid).map(|g| (g.name, g.zombie, g.ppid));
     let Some((comm, dead, mut parent)) = stat(agent) else {
         return false;
     };

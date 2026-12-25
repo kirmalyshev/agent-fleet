@@ -1,6 +1,7 @@
 //! What is true of one agent program stands in `src/program/` (#1823). The product code that names
 //! a program elsewhere, as it was on 24 Dec 2026, stands in `program_names.txt` with a count per
-//! module, and no count may grow.
+//! module, and no count may grow. The same for the code that depends on the platform, which stands
+//! in `src/platform/`, with the counts in `platform_names.txt`.
 
 mod source;
 
@@ -35,14 +36,26 @@ fn named(files: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
         .collect()
 }
 
-#[test]
-fn no_module_names_a_program_more_often() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = BTreeMap::new();
-    sources(&root.join("src"), "", &mut files);
-    let now = named(&files);
-    let list = std::fs::read_to_string(root.join("tests/program_names.txt")).unwrap();
-    let known: BTreeMap<String, usize> = list
+/// How often each module asks which platform it is on or reads `/proc`, `src/platform/` left out.
+fn on_platform(files: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
+    products(files, |s| s.contains("/proc"))
+        .into_iter()
+        .filter(|(path, _)| *path != "platform" && !path.starts_with("platform/"))
+        .map(|(path, code)| {
+            let n = code.matches("target_os").count() + code.matches("/proc").count();
+            (path.clone(), n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+/// Fails when a count of `now` is over that of `tests/<list>`, or under it.
+fn only_shrinks(now: &BTreeMap<String, usize>, list: &str, instead: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(list);
+    let known: BTreeMap<String, usize> = std::fs::read_to_string(path)
+        .unwrap()
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| {
@@ -56,14 +69,42 @@ fn no_module_names_a_program_more_often() {
         .collect();
     assert!(
         grown.is_empty(),
-        "these modules name an agent program more often than tests/program_names.txt says: \
-         {grown:?}. Instead: put what is true of the program in a field of `Program` \
-         (src/program.rs), and ask it with `Program::of(kind)`"
+        "over the counts of tests/{list}: {grown:?}. Instead: {instead}"
     );
     let want: String = now.iter().map(|(p, n)| format!("{p} {n}\n")).collect();
     assert!(
-        now == known,
-        "fewer names than tests/program_names.txt says. Below its comment, write:\n{want}"
+        *now == known,
+        "under the counts of tests/{list}. Below its comment, write:\n{want}"
+    );
+}
+
+fn crate_files() -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    sources(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        "",
+        &mut files,
+    );
+    files
+}
+
+#[test]
+fn no_module_names_a_program_more_often() {
+    only_shrinks(
+        &named(&crate_files()),
+        "program_names.txt",
+        "put what is true of the program in a field of `Program` (src/program.rs), and ask it \
+         with `Program::of(kind)`",
+    );
+}
+
+#[test]
+fn no_module_asks_for_the_platform_more_often() {
+    only_shrinks(
+        &on_platform(&crate_files()),
+        "platform_names.txt",
+        "ask src/platform.rs; a question it does not answer yet gets an answer in each file of \
+         src/platform/",
     );
 }
 
