@@ -1636,9 +1636,17 @@ async fn at_empty_prompt(mux: &Mux, pane: &str) -> bool {
     })
 }
 
+/// Whether nothing was ever typed into the pane of the shell `pid`: the proof that holds for a
+/// themed prompt, which `at_empty_prompt` cannot read. No terminal to ask is no proof.
+fn never_typed(procs: &crate::scan::Procs, pid: u32) -> bool {
+    let input = crate::platform::terminal_input(pid);
+    let started = procs.0.get(&pid).and_then(|p| p.started);
+    input.is_some() && started.is_some_and(|at| crate::sweep::untyped_since(input, at))
+}
+
 /// The bare panes that hold every process of `left`: each a pane no agent runs in, in the
 /// workspace of a pane this retire closes, its shell idle (`sweep::idle_shell`, the sweep's
-/// proof) and at an empty prompt. `None` when one process is anything else.
+/// proof) and at an empty prompt or never typed into. `None` when one process is anything else.
 async fn bare_holders(
     mux: &Mux,
     procs: &crate::scan::Procs,
@@ -1672,7 +1680,9 @@ async fn bare_holders(
     let mut out = Vec::new();
     for &pid in left {
         let pane = shells.get(&pid)?;
-        if !crate::sweep::idle_shell(procs, pid, &pids) || !at_empty_prompt(mux, pane).await {
+        if !crate::sweep::idle_shell(procs, pid, &pids)
+            || !(never_typed(procs, pid) || at_empty_prompt(mux, pane).await)
+        {
             return None;
         }
         out.push(pane.clone());

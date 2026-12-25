@@ -1093,25 +1093,7 @@ impl Host {
         // `unseen` counts only same-uid processes the probe could not read — other
         // uids' hardened daemons never land in it, as the orphan `judge` ignores.
         self.mux_trees(&mut cx.wtl, repo).await;
-        // The label an owner's spawn wrote on this worktree at `worktree.create`.
-        let wants: HashSet<String> = cx
-            .state
-            .spawns
-            .values()
-            .filter(|s| {
-                claim.os.contains(&s.request.agent)
-                    && (s
-                        .request
-                        .worktree
-                        .as_deref()
-                        .is_some_and(|w| scan::real(w) == t)
-                        || s.result()
-                            .and_then(|r| r.worktree.as_deref())
-                            .is_some_and(|w| scan::real(w) == t)
-                        || branch.as_deref().is_some_and(|b| s.lost_tree(b)))
-            })
-            .map(|s| crate::state::label_of(&s.request))
-            .collect();
+        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::agent_id::short(o)).collect();
         // herdr's `worktree.list` may label a tree with its repo's name, so the label of the
         // window it is open in counts too.
         let owned_ws = cx.wtl[repo]
@@ -1122,13 +1104,17 @@ impl Host {
                 [w["label"].as_str(), cx.windows.get(ws).map(String::as_str)]
                     .into_iter()
                     .flatten()
-                    .any(|l| wants.contains(l))
+                    .any(|l| crate::sweep::owner_window(l, &shorts, tree))
                     .then_some(ws)
             });
-        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::agent_id::short(o)).collect();
         // An idle shell counts only in a pane tied to a dead owner — the pane-name
         // memory, or the worktree's label on the workspace it sits in. A shell in any
-        // other pane is a stranger's: the tree stays.
+        // other pane is a stranger's: the tree stays. So does one a person typed into
+        // after the owner ended.
+        let ended = match &claim.tree {
+            crate::tree::Tree::Dead { since } => Some(*since),
+            _ => None,
+        };
         let tied: HashMap<u32, &str> = cx
             .shells
             .iter()
@@ -1137,6 +1123,11 @@ impl Host {
                     .get(&p.pane)
                     .is_some_and(|n| shorts.contains(n.as_str()))
                     || owned_ws.is_some_and(|ws| !p.workspace.is_empty() && ws == p.workspace)
+            })
+            .filter(|(pid, _)| {
+                ended.is_none_or(|since| {
+                    crate::sweep::untyped_since(crate::platform::terminal_input(**pid), since)
+                })
             })
             .map(|(pid, p)| (*pid, p.pane.as_str()))
             .collect();

@@ -98,6 +98,24 @@ pub fn cwd(pid: u32) -> Option<String> {
     lsof_cwd(pid)
 }
 
+/// When the terminal of `pid` was last read from, which is when something was last typed into
+/// it; `None` when it has no terminal or that cannot be told.
+pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "tty=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    // `??` for no terminal: no such file.
+    let tty = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tty.is_empty() {
+        return None;
+    }
+    std::fs::metadata(Path::new("/dev").join(tty))
+        .ok()?
+        .accessed()
+        .ok()
+}
+
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
 /// `argc` argv strings, then the environment to the blob's end.
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
