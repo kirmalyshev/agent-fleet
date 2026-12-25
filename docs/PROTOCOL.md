@@ -1958,7 +1958,7 @@ the host re-reads it each minute.
   scratchpad stays. A file or directory named `keep` at the top of a scratchpad holds it and its
   trees from every pass of the disk sweep. Nothing may hold a file or cwd in it, and every git repository in it must hold no
   unique work: a clone or linked worktree with a clean tree (ignored files only `target/`,
-  `node_modules/`, `.venv/`), no stash or rebase, every commit (reflogs included) on
+  `node_modules/`, `.venv/`, at any depth), no stash or rebase, every commit (reflogs included) on
   a remote ref or kept by a PR (the proof of the orphan sweep, below), or a detached scratch merge (only merge
   commits of its own); a clone's worktrees inside the same scratchpad, and no clone outside
   borrowing its objects. A clone's submodules go with it (#1516) only in the standard layout:
