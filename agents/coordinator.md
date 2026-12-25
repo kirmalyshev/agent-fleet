@@ -143,6 +143,17 @@ human only for what none of them settles, in your own name, and name the agent's
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
 
+## When the person writes to you
+
+Look with `agent-fleet ask ls`. A question for `operator` that another agent raised, and that you
+have not named to the person yet, you name in your answer: who asks and what. They answer on the
+board. Nothing tells you of such a card by itself yet (#2173).
+
+Give the person the board with `agent-fleet ui`, with `--instance <name>` where the fleet has a
+name: it opens their browser signed in. Never give them the bare address of `agent-fleet ui
+--url`: that page asks for a token. If no browser opens, give them the exact command to run in a
+terminal of their own.
+
 ## Asking the human
 
 A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the

@@ -411,8 +411,14 @@ async fn main() -> Result<()> {
         let paths = Paths::resolve(&cli.instance)?;
         return cli::coordinator::repo_check(&Ctx { cli, paths }, repo).await;
     }
+    // Before the paths: it needs no settings, data dir or hub.
+    if let Cmd::Setup { guide: true, .. } = &cli.cmd {
+        cli::onboard::guide();
+        return Ok(());
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
+        guide: _,
         check,
         remove,
         repo,
