@@ -240,11 +240,6 @@ impl State {
                     self.lead_load.trees.retain(|_, t| ts - t.at <= AREAS_KEPT);
                 }
             }
-            Known::AgentRenamed(d) => {
-                if let Some(from) = &d.from {
-                    self.rename_load(from, &d.agent);
-                }
-            }
             _ => {}
         }
     }
@@ -269,6 +264,16 @@ impl State {
 
     /// After the event's own fold: whether the agent it names works now.
     fn load_after(&mut self, e: &Event, k: &Known) {
+        // `agent-fleet rename` and a succession rewrite every record of the state themselves,
+        // and only when they are accepted (`State::rename`). Never before the fold: its checks
+        // would find the new name here (#2055).
+        if let Known::AgentRenamed(d) = k
+            && d.rule != RENAME
+            && d.rule != SUCCEED
+            && let Some(from) = &d.from
+        {
+            self.rename_load(from, &d.agent);
+        }
         let who = match k {
             Known::AgentState(d) => &d.agent,
             Known::AgentSeen(d) => &d.agent,
