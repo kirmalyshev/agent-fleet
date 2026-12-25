@@ -301,7 +301,7 @@ fn ask_text(path: &str, lead: bool) -> String {
         ),
         true => format!(
             "the worktree {path} has no owner, and the agent its name points to did not take it. \
-             Look inside: if nothing in it is needed, `git worktree remove` it. Leave unsaved or \
+             Look inside: if nothing in it is needed, remove the tree with git. Leave unsaved or \
              unpushed work; the operator gets a card for what stays."
         ),
     }
