@@ -1,0 +1,104 @@
+[
+  {
+    "name": "01-board-loads",
+    "ok": true
+  },
+  {
+    "name": "01a-control-hub-alone",
+    "ok": true,
+    "note": "read \"git status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\rgit status\\r\""
+  },
+  {
+    "name": "01b-control-text-box",
+    "ok": true,
+    "note": "110 of 110 characters: \"git status git status git status git status git status git status git status git status git status git status \""
+  },
+  {
+    "name": "02-live-update",
+    "ok": true
+  },
+  {
+    "name": "02b-add-russian-keyboard",
+    "ok": true,
+    "note": "added"
+  },
+  {
+    "name": "03-pane-opens-with-keyboard",
+    "ok": true
+  },
+  {
+    "name": "04-latin-and-enter",
+    "ok": false,
+    "note": "the program read \"gi status\\r\", not \"git status\\r\""
+  },
+  {
+    "name": "05-no-autocorrect",
+    "ok": true,
+    "note": "read \"teh x\\r\""
+  },
+  {
+    "name": "06-backspace",
+    "ok": true,
+    "note": "read \"lss\\r\""
+  },
+  {
+    "name": "06b-dashes-and-quotes",
+    "ok": true,
+    "note": "read \"--\\\"\\\"\\r\""
+  },
+  {
+    "name": "06c-enter-after-a-pause",
+    "ok": true,
+    "note": "read \"ab\\r\""
+  },
+  {
+    "name": "06e-a-long-line",
+    "ok": false,
+    "note": "the program read \"the quick brown ox jmpsover the azy dog\\r\", not \"the quick brown fox jumps over the lazy dog\\r\""
+  },
+  {
+    "name": "07-cyrillic",
+    "ok": false,
+    "note": "not there: //*[contains(@package,\"inputmethod\")]//*[@text=\"п\" or @content-desc=\"п\" or @text=\"П\" or @content-desc=\"П\"]"
+  },
+  {
+    "name": "07b-ten-lines",
+    "ok": false,
+    "note": "4 of 10 lines differ: [\"git tatus\\r\",\"gt status\\r\",\"gt status\\r\",\"git taus\\r\"]"
+  },
+  {
+    "name": "07c-ten-lines-paced",
+    "ok": false,
+    "note": "9 of 10 lines differ: [\"it status\\r\",\"git sttus\\r\",\"git statu\\r\",\"git statu\\r\",\"git staus\\r\",\"gitstatus\\r\",\"gi statu\\r\",\"git satus\\r\",\"it status\\r\"]"
+  },
+  {
+    "name": "08-key-row",
+    "ok": true,
+    "note": "read \"\\u001b\\u0003\\u001b[A\\u001b[B\\u001b[D\\u001b[C\""
+  },
+  {
+    "name": "09-after-background",
+    "ok": true,
+    "note": "read \"back\\r\""
+  },
+  {
+    "name": "10-pane-after-gateway",
+    "ok": true,
+    "note": "read \"again\\r\""
+  },
+  {
+    "name": "11-board-after-gateway",
+    "ok": true,
+    "note": "said unreachable, then showed a new question with no reload"
+  },
+  {
+    "name": "12-start-with-no-gateway",
+    "ok": true,
+    "note": "said hub not reachable, then loaded by itself"
+  },
+  {
+    "name": "13-silent-link",
+    "ok": true,
+    "note": "read \"silent\\r\""
+  }
+]
