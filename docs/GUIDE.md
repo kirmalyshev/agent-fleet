@@ -242,6 +242,27 @@ The phone app is not released yet (#1853); this is the hub's side of it.
 4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
+   **If somebody else had the phone, that is not enough.** They could type into your agents' panes,
+   so they could have read every token on the hub's machine, paired a phone of their own, copied
+   the hub's phone key, and started agents on any machine with a host. Do this in order: what they
+   left running can read every secret you make, so it goes first. The hub's data directory is
+   `~/.local/share/agent-fleet` on Linux and `~/Library/Application Support/agent-fleet` on a Mac
+   (its `instances/<name>` for `--instance <name>`).
+
+   1. Stop the hub.
+   2. On the hub's machine and on every machine with a host, look at what ran since the phone was
+      lost, and stop what you did not start: agents, other processes, services, cron jobs. If you
+      cannot tell what was left on a machine, the new secrets are not safe there either.
+   3. In the hub's data directory delete `token`, `phone-key` and `phones.json`. The hub makes a
+      new token and key when it starts, and no phone is paired any more.
+   4. If there is a `hub-tokens` file there, remove **every** line of it: the hub accepts each
+      token that has a line, so minting a new one does not end the old. Then, for each scope you
+      use, `agent-fleet mint-token <scope> --out <new file>` (`--out` refuses a file that exists;
+      for a named instance add `--instance <name>`).
+   5. Start the hub. Give each new token to the machines that used the old one, as you did the
+      first time, then restart `agent-fleet host` on every machine, the hub's own included: a host
+      reads its token only when it starts. Pair your own phones again with `agent-fleet pair`.
+
 The connection is encrypted end to end and the port answers nobody who does not have the hub's
 key. The board's own port stays as it was. A phone has the board and its panes, not the event log,
 the state or the numbers. [PROTOCOL.md](PROTOCOL.md#phones) has the wire and every refusal.
@@ -1839,6 +1860,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks. The root gets the same text once a day as `DIGEST` |
+| `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody |
 | `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |

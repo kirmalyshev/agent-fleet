@@ -874,7 +874,7 @@ fn login_shell(p: &Proc) -> bool {
 
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`), and what detaches to
+/// program (`kill::agents`), a session multiplexer's server (`MUXES`), and what detaches to
 /// init by design (`detached_by_design`: an ssh ControlMaster, a live Chrome's crashpad
 /// handler). Anything under one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
@@ -884,7 +884,7 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
         .filter(|(_, p)| {
             p.name == "herdr"
                 || p.name == "agent-fleet"
-                || crate::kill::AGENTS.contains(&p.name.as_str())
+                || crate::kill::agents().contains(&p.name.as_str())
                 || mux_named(p)
         })
         .map(|(&pid, _)| pid)
@@ -2025,9 +2025,9 @@ pub(crate) mod tests {
 
     #[test]
     fn an_agent_program_is_never_a_leftover() {
-        // Every `kill::AGENTS` program is in the fleet floor: a retiring agent's leftovers
+        // Every `kill::agents` program is in the fleet floor: a retiring agent's leftovers
         // never include one, and a loose `omp` reads as an unmanaged agent, not a leftover.
-        for program in &crate::kill::AGENTS {
+        for program in crate::kill::agents() {
             let s = format!(
                 "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
                  \x20   9      1      9   1024   1:00.00 Sat Nov 15 20:01:00 2025 S /usr/bin/{program}"

@@ -105,7 +105,8 @@ pub const MSG_EXPIRE: chrono::Duration = chrono::Duration::hours(24);
 /// Whether an agent of this program takes a prompt typed mid-turn (`Program::queues_input`). An
 /// unknown program is never typed into while busy.
 pub fn queues_input(kind: Option<&str>) -> bool {
-    kind.and_then(Program::of).is_some_and(|p| p.queues_input)
+    kind.and_then(Program::in_code)
+        .is_some_and(|p| p.queues_input)
 }
 
 impl Msg {

@@ -40,6 +40,7 @@ mod idle;
 mod idle_state;
 mod job;
 mod kill;
+mod lead_advice;
 mod lean;
 mod leftovers;
 mod lock;
@@ -858,6 +859,9 @@ async fn main() -> Result<()> {
             waited?;
         }
         Cmd::Sweep { .. } => return cli::teardown::sweep(&ctx, now).await,
+        Cmd::Leads { repo, work } => {
+            return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
+        }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
             println!(
@@ -1118,6 +1122,10 @@ async fn main() -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::program_findings(
+                program::local(),
+                program::refused(),
+            ));
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }

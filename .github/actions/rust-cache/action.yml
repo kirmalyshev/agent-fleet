@@ -10,6 +10,10 @@ description: The registry and target/, saved by every run of main and restored b
 # is built again beside the old results, and all of it is saved (1.5 GB grew to 3.6 in a day,
 # and the Mac's cache no longer fit beside it). A pull request saves nothing, so it may.
 # GitHub removes old entries: at 10 GB the least recently read, and any unread for 7 days.
+inputs:
+  of:
+    description: Restore the cache of this job, and save none.
+    default: ""
 runs:
   using: composite
   steps:
@@ -19,7 +23,7 @@ runs:
   # below lasts until the step's limit. The first cargo command then tries again.
   - shell: bash
     run: (rustup toolchain install || true; touch "$RUNNER_TEMP/rustup.done") >"$RUNNER_TEMP/rustup.log" 2>&1 &
-  - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.of == ''
     uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
       path: |
@@ -28,10 +32,10 @@ runs:
         ~/.cargo/git/db
         target
       # With the commit, each run of main saves: the crate's results are of the newest main.
-      key: rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+      key: rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
       restore-keys: |
-        rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
-  - if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+  - if: github.event_name != 'push' || github.ref != 'refs/heads/main' || inputs.of != ''
     uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
       path: |
@@ -39,10 +43,10 @@ runs:
         ~/.cargo/registry/cache
         ~/.cargo/git/db
         target
-      key: rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+      key: rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
       restore-keys: |
-        rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
-        rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+        rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+        rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
   # What was restored is what the last run of main saved, so growth shows here. On main it is
   # dropped: this run builds clean and saves that. The limit is of target/ unpacked: 1.5 times
   # the largest clean one, that of `test` (3084 MB, 25 Dec 2026).
