@@ -521,6 +521,9 @@ After=agent-fleet-hub.service
 ExecStart=%h/.cargo/bin/agent-fleet host --herdr-socket %h/.config/herdr/herdr.sock --session default
 Restart=on-failure
 RestartSec=2
+# With tmux the host starts the tmux server: without this, a stop or restart of the unit ends
+# that server and every agent in it.
+KillMode=process
 
 [Install]
 WantedBy=default.target

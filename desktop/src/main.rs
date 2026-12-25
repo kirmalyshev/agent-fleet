@@ -4,6 +4,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod connection;
+mod local;
+mod setup;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -42,6 +44,8 @@ struct Screen {
     error: Option<String>,
     /// Connect at once: the app has just started and knows where to.
     auto: bool,
+    /// Whether this system can run a fleet of its own.
+    can_run: bool,
 }
 
 fn file(app: &AppHandle) -> Result<PathBuf, String> {
@@ -75,6 +79,7 @@ fn screen(app: AppHandle, state: State<'_, Arc<App>>) -> Screen {
         address: saved.address,
         ssh: saved.ssh,
         error,
+        can_run: cfg!(any(target_os = "linux", target_os = "macos")),
     }
 }
 
@@ -244,6 +249,37 @@ fn connect(
     Ok(())
 }
 
+/// This computer's own hub.
+fn local_hub() -> Result<Wanted, String> {
+    connection::parse(&format!("127.0.0.1:{}", local::PORT), "")
+}
+
+fn local_plan() -> Result<(local::Facts, local::Plan), String> {
+    let facts = setup::facts(answers(&local_hub()?).is_ok())?;
+    let plan = local::plan(&facts)?;
+    Ok((facts, plan))
+}
+
+/// What one yes would do, for the person to read.
+#[tauri::command(async)]
+fn plan_local() -> Result<Vec<String>, String> {
+    local_plan().map(|(_, plan)| local::words(&plan))
+}
+
+/// Starts this computer's fleet, or finds it running, and shows its board.
+#[tauri::command(async)]
+fn start_local(app: AppHandle, state: State<'_, Arc<App>>) -> Result<(), String> {
+    // Read again: the computer may have changed since the person was asked.
+    let (facts, plan) = local_plan()?;
+    if let local::Plan::Start(start) = &plan {
+        let hub = local_hub()?;
+        setup::start(&facts, start, || answers(&hub).is_ok())?;
+    }
+    let token = setup::token(&facts.data).map(|t| format!("/#token={t}"));
+    let address = format!("127.0.0.1:{}{}", local::PORT, token.unwrap_or_default());
+    connect(app, state, address, String::new())
+}
+
 /// Hands a link to the system's browser. Web addresses only.
 fn open_outside(url: &Url) {
     if !matches!(url.scheme(), "http" | "https") {
@@ -282,7 +318,12 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 fn main() {
     let app = tauri::Builder::default()
         .manage(Arc::new(App::default()))
-        .invoke_handler(tauri::generate_handler![screen, connect])
+        .invoke_handler(tauri::generate_handler![
+            screen,
+            connect,
+            plan_local,
+            start_local
+        ])
         .menu(menu)
         .on_menu_event(|app, event| {
             if event.id() == "change" {
