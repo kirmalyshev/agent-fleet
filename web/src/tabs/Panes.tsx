@@ -10,11 +10,10 @@ import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {ResizeHandle, useResizable} from '@astryxdesign/core/Resizable';
-import {Spinner} from '@astryxdesign/core/Spinner';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Tab, TabList} from '@astryxdesign/core/TabList';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {ChevronLeft, Circle, CircleCheck, Columns2, Info, MessageCircleQuestion, Minus, Rows2, X} from 'lucide-react';
+import {ChevronLeft, CircleCheck, Columns2, Info, MessageCircleQuestion, Rows2, X} from 'lucide-react';
 import {folded} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {offerTalk, openPanel} from '../BoardKeys.tsx';
@@ -29,7 +28,8 @@ import {TitleStart} from '../StartNew.tsx';
 import {fill, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
 import {load, save, TALK_SEEN} from '../storage.ts';
 import {added, beside, MOST, shows, without} from '../splits.ts';
-import {nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen, type TalkState} from '../talk.ts';
+import {nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen} from '../talk.ts';
+import {StateMark} from '../StateMark.tsx';
 import {readAt, useAsked} from '../useAsked.ts';
 import {AskCard, markMoved, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
 
@@ -63,24 +63,9 @@ const readSeen = (): Record<string, Seen> => {
   }
 };
 
-const MARKS: Record<Exclude<TalkState, 'working'>, {icon: typeof Circle; hue: string}> = {
-  asking: {icon: MessageCircleQuestion, hue: 'orange'},
-  done: {icon: CircleCheck, hue: 'green'},
-  read: {icon: CircleCheck, hue: 'gray'},
-  idle: {icon: Circle, hue: 'gray'},
-  none: {icon: Minus, hue: 'gray'},
-};
-
 /** The mark says the state by its shape, and the word says it to whoever cannot see the shape. */
 function TalkMark({row}: {row: Row}) {
-  const word = row.ask ? 'needs you' : row.word;
-  if (row.state === 'working') return <Spinner size="sm" aria-label={word} />;
-  const {icon: Shape, hue} = MARKS[row.state];
-  return (
-    <span role="img" aria-label={word} title={word} style={{display: 'inline-flex', color: `var(--color-icon-${hue})`}}>
-      <Shape size={16} />
-    </span>
-  );
+  return <StateMark state={row.state} label={row.ask ? 'needs you' : row.word} />;
 }
 
 const Unread = () => <StatusDot variant="neutral" label="Unread" style={{backgroundColor: 'var(--color-icon-blue)'}} />;

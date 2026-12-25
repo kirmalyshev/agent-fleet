@@ -74,9 +74,8 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       assert.equal(await page.locator('a[href="#agents"]').count(), 3 + 1 + 1 + 1, 'three working, "2 more", the stuck one, the bar');
       await page.getByRole('link', {name: '2 more'}).waitFor();
       await page.getByText('silent: nothing for 50 minutes').waitFor();
-      // Amber is working, orange needs you, red is stuck: and each is said in a word.
-      const hue = (name: string) => page.getByRole('img', {name}).first().evaluate(dot => getComputedStyle(dot).backgroundColor);
-      assert.equal(new Set([await hue('working'), await hue('needs you'), await hue('stuck')]).size, 3);
+      // Working, needs you and stuck each have their shape (#1465), and each is said in a word.
+      for (const [shape, word] of [['working', 'working'], ['asking', 'needs you'], ['stuck', 'stuck']]) assert.equal(await page.locator(`[data-mark="${shape}"]`).first().getAttribute('aria-label'), word);
       assert.equal(await page.locator('[data-card]').count(), 0);
       await page.getByRole('button', {name: 'Start new'}).click();
       assert.equal(await page.locator('[data-give-task] kbd').count(), 0, 'no Ctrl key on Send');

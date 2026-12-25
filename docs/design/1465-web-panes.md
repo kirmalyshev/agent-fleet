@@ -1,8 +1,9 @@
 # Design: talking with agents in the web UI, in Orca's language (#1465, step 1)
 
 Status: **approved by the operator on 2026-12-23, with one change: in the light theme the
-terminal is light.** Built in the order below, one PR per step. Steps 1 (#1546), 2 (splits) and 3
-(composer and read-back) are built; the rest is not.
+terminal is light.** Built in the order below, one PR per step. Steps 1 (#1546), 2 (splits), 3
+(composer and read-back) and 4 (the same parts in the Inbox) are built; pictures and files came
+with #1713.
 
 How it was looked at: Orca's source at commit `446c7c3f` (MIT) and the pictures its repository
 publishes. **Orca itself was not run yet**: computer-use access to the app was not approved. So
@@ -134,6 +135,7 @@ Built, in Panes:
 | Alt+J | Next agent that waits for you |
 | Alt+Backquote | Back to the previous agent |
 | Alt+T | Focus the terminal |
+| Alt+O | Open pane, from a question's card in the Inbox |
 | Alt+I | Focus composer |
 | Alt+U | Read back (history) / return to live |
 | Mod+F | Find, while reading back |
@@ -146,12 +148,6 @@ Built, in Panes:
 The board's other keys work on Panes while the focus is not in a field or the terminal: `?`, `C`
 (Start new), `G` then a letter, `J` `K` and Enter over the rows, and on a question's card `1`…`9`,
 Enter, Mod+Enter and `Y`. `Ctrl+Shift+.` leaves the terminal.
-
-Not built; each step adds its own rows to `keys.ts`:
-
-| Keys | Does | Step |
-|---|---|---|
-| Alt+O | Open pane, from the Inbox | 4 |
 
 The measure of done, by keyboard: Alt+1, type the task, Enter; Alt+J to the lead that waits;
 press its option's number, or type and Enter; Alt+Backquote back.
@@ -286,6 +282,16 @@ visible delay; whether a program takes Enter right after a paste.
 - A phone's Read is the last 200 lines, not the whole history: it is sent again as output comes.
 - Read-back keeps the line breaks the multiplexer gives: a line it wrapped at the pane's width
   stays broken there on a narrower screen.
+
+**Step 4 as built** differs from the text above:
+
+- **Open pane** goes to the agent the card names, the lead when there is one and else the asker,
+  where that agent has a seat with a terminal. It is a link on the row of the name and age, or
+  under a Kanban question's, which are inside the button that opens it.
+- The state mark is `StateMark`. Stuck is a red triangle and down a grey struck circle. Task
+  states, and the status list under a sent task, keep their dots.
+- The title counts the open questions as the menu does, and the icon gets an orange dot. There are
+  no notifications.
 
 ## Decided
 

@@ -18,6 +18,12 @@ export type Slot = {key: string; seat: Seat; isGone: boolean; replaced: string |
 /** The coordinator by its place, so a new holder takes it over; a lead by its own id: two can own one domain. */
 const keyOf = (seat: Seat) => (seat.role === 'root-coordinator' ? 'coordinator' : seat.agent);
 
+/** Where Panes shows `agent`, or `null`: it has no seat there, or a seat with no terminal. */
+export function paneAddress(roster: Seat[], agent: string): string | null {
+  const seat = roster.find(s => s.agent === agent && !s.reason);
+  return seat ? `#panes/${encodeURIComponent(keyOf(seat))}` : null;
+}
+
 /** The roster over what was shown: a seat that left stays, marked, and a new occupant is named. */
 export function fill(before: Slot[], roster: Seat[]): Slot[] {
   const next = new Map(roster.map(seat => [keyOf(seat), seat]));

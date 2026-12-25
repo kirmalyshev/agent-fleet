@@ -20,7 +20,7 @@ export function fakeHub(answers: (path: string) => unknown) {
     // The terminal's code, unless a test gives another.
     if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
     // A tab asks for it beside `/board`; a test that does not care gets an empty list.
-    const body = answers(pathname) ?? (pathname === '/kept' ? [] : undefined);
+    const body = answers(pathname) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });
