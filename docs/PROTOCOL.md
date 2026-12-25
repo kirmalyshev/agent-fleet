@@ -690,8 +690,9 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 
 `given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` for 10 minutes (the work's `finished_at`, set by the fold and cleared when the work goes on).
 
-**The work of a board task.** The `TASK`'s event id names it. A `msg.sent` of kind `GO` whose
-`ref` is that id, from the root coordinator or an agent already linked to it, links its recipient
+**The work of a board task.** The `TASK`'s event id names it, and so does the `press:` ref it
+carries (#1971). A `msg.sent` of kind `GO` whose
+`ref` is either, from the root coordinator or an agent already linked to it, links its recipient
 (never the root). What a linked agent started after the `TASK` spawns is linked without a tell, as
 is a handoff's replacement of a linked one, new only if that one was (a successor that takes the name goes on under it); an agent that was already running passes the work on by
 `GO` only. Once a linked agent's work is finished, a new spawn under its id counts no more here. An agent's tasks are those assigned to it once linked, and for a new one those it holds
