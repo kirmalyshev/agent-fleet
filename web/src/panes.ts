@@ -83,6 +83,20 @@ export const PHONE_KEYS: [name: string, input: Input][] = [
 /** A terminal sends a pasted line break as Enter's byte; the pane brackets the whole when asked to. */
 export const pasted = (text: string): Input => ({type: 'paste', text: text.replace(/\r\n|\n/g, '\r')});
 
+/** Stands in Android's field, so that a Backspace in an empty one still changes it. */
+export const FIELD_MARK = '\u200b';
+
+/** What to type after the field went from `before` to `after`: a DEL for each character gone from its end, then the new ones. */
+export function edited(before: string, after: string): string {
+  // The cursor was put before the mark: what was typed there is new, and nothing is gone.
+  if (before === FIELD_MARK && after.includes(FIELD_MARK)) return after.replaceAll(FIELD_MARK, '');
+  const was = [...before];
+  const is = [...after];
+  let same = 0;
+  while (same < was.length && same < is.length && was[same] === is[same]) same++;
+  return '\x7f'.repeat(was.length - same) + is.slice(same).join('').replaceAll(FIELD_MARK, '');
+}
+
 /** The token beside the subprotocol, in hex: a WebSocket takes no header, and no URL holds it. */
 export const protocols = (token: string) => [
   'agent-fleet.pane',
