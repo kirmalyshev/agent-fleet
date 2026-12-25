@@ -864,3 +864,50 @@ test('in a split the attach button is in the one row, and the chips take a row o
       assert.equal(await above(), before);
     }),
   ));
+
+const ANDROID = {...PHONE, userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36'};
+
+test('on an Android touch screen an ordinary field types into the pane, and xterm has no keyboard', () =>
+  hub.open('#tab=kanban&token=good', ANDROID, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    assert.equal(await page.locator('.xterm-helper-textarea').getAttribute('readonly'), '');
+    const field = page.getByRole('textbox', {name: 'Type into the pane'});
+    // Empty until it is in use, so that its words show.
+    assert.equal(await field.inputValue(), '');
+    await field.tap();
+    await field.pressSequentially('lss');
+    await field.press('Backspace');
+    await field.press('Enter');
+    // Emptied: a Backspace now is one DEL, and after a key of the row too.
+    await field.press('Backspace');
+    await page.getByRole('button', {name: 'Up', exact: true}).tap();
+    assert.equal(await field.evaluate(node => node === document.activeElement), true, 'a key of the row leaves the focus');
+    const sent = [...['l', 's', 's', '\x7f', '\r', '\x7f'].map(text => ({type: 'text', text})), {type: 'key', key: 'up'}];
+    await arrived(pane.said, sent.length);
+    assert.deepEqual(pane.said, sent);
+  }));
+
+test('a touch screen that is not Android has no field', () =>
+  hub.open('#tab=kanban&token=good', PHONE, async page => {
+    await live(page);
+    await shows(page, count => count === 30);
+    assert.equal(await page.locator('[data-pane-field]').count(), 0);
+    assert.equal(await page.locator('.xterm-helper-textarea').getAttribute('readonly'), null);
+  }));
+
+test('an Enter while a word is still composed is sent, once', () =>
+  hub.open('#tab=kanban&token=good', ANDROID, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    const field = page.getByRole('textbox', {name: 'Type into the pane'});
+    await field.tap();
+    const session = await page.context().newCDPSession(page);
+    await session.send('Input.imeSetComposition', {text: 'status', selectionStart: 6, selectionEnd: 6});
+    await arrived(pane.said, 1);
+    await field.press('Enter');
+    // What follows shows that the word did not come a second time.
+    await field.pressSequentially('x');
+    await arrived(pane.said, 3);
+    assert.deepEqual(pane.said, ['status', '\r', 'x'].map(text => ({type: 'text', text})));
+  }));

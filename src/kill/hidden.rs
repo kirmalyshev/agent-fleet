@@ -102,8 +102,41 @@ pub fn own_hidden_host(
                 })
         });
     host && hides(pid)
-        && seen(|| std::fs::read_to_string("/proc/locks").ok())
+        && seen(table(pid))
             .is_some_and(|locks| holds_own_replica(pid, &locks, registered, grounds, others))
+}
+
+/// The lock table, one read a call.
+fn table(_pid: u32) -> impl FnMut() -> Option<String> {
+    move || {
+        let body = std::fs::read_to_string("/proc/locks").ok();
+        #[cfg(test)]
+        why_read(_pid, body.as_deref());
+        body
+    }
+}
+
+/// #1636: what one read showed of `pid`, for a test that fails: the captured output is shown
+/// then only. The logs are public: pids, inodes and counts, no path.
+#[cfg(test)]
+fn why_read(pid: u32, body: Option<&str>) {
+    let Some(body) = body else {
+        return eprintln!("why {pid}: the table did not read");
+    };
+    let inodes: Vec<u64> = body
+        .lines()
+        .filter_map(parse)
+        .flatten()
+        .filter(|h| h.pid == i64::from(pid))
+        .map(|h| h.file.inode)
+        .collect();
+    eprintln!(
+        "why {pid}: a read of {} lines has its locks on {inodes:?}",
+        body.lines().count()
+    );
+    for line in body.lines().filter(|l| parse(l).is_none()) {
+        eprintln!("why {pid}: parse gives up on {line:?}");
+    }
 }
 
 /// Whether `pid` is this user's and its environment is closed to this user.
@@ -133,6 +166,11 @@ fn holds_own_replica(
         .filter(|l| l.pid == i64::from(pid))
         .map(|l| l.file)
         .collect();
+    #[cfg(test)]
+    eprintln!(
+        "why {pid}: two reads agree on inodes {:?}",
+        mine.iter().map(|f| f.inode).collect::<Vec<_>>()
+    );
     if mine.is_empty() {
         return false;
     }
@@ -144,6 +182,8 @@ fn holds_own_replica(
                 Err(_) => return false,
             };
             // By inode alone: some file systems show another device number in the lock table.
+            #[cfg(test)]
+            eprintln!("why {pid}: a registered database has inode {}", file.inode);
             if locks
                 .any
                 .iter()
@@ -161,6 +201,19 @@ fn holds_own_replica(
             };
             // Where the opened file is, not where the search saw it.
             let at = std::fs::read_link(format!("/proc/self/fd/{}", fd_number(&fd)));
+            #[cfg(test)]
+            eprintln!(
+                "why {pid}: replica inode {}: links {links}, held {}, unnamed holder {}, \
+                 still there {}, registered {}, another's {}",
+                file.inode,
+                mine.contains(&file),
+                locks.any.iter().any(|l| l.file == file && l.pid <= 0),
+                at.as_ref().is_ok_and(|at| at == path),
+                registered.iter().any(|(_, d)| path.starts_with(d)),
+                others
+                    .iter()
+                    .any(|o| path.starts_with(o) && Path::new(o).starts_with(ground))
+            );
             links == 1
                 && mine.contains(&file)
                 && !locks.any.iter().any(|l| l.file == file && l.pid <= 0)
@@ -276,7 +329,13 @@ mod tests {
             if std::env::var_os(SHOWS).is_none() {
                 crate::hostseal::adopt();
             }
-            println!("\nREADY");
+            let pid = std::process::id().to_string();
+            let table = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+            let own = table
+                .lines()
+                .filter(|l| l.split_whitespace().nth(4) == Some(pid.as_str()))
+                .count();
+            println!("\nlocks at ready: {own}\nREADY");
             let _ = std::io::stdin().read_line(&mut String::new());
             drop(open);
         }
@@ -285,6 +344,8 @@ mod tests {
         struct Host(
             Child,
             #[allow(dead_code)] BufReader<std::process::ChildStdout>,
+            /// What it printed up to `READY`.
+            Vec<String>,
         );
 
         impl Host {
@@ -299,13 +360,33 @@ mod tests {
                 }
                 let mut child = c.spawn().unwrap();
                 let mut out = BufReader::new(child.stdout.take().unwrap());
-                assert!(
-                    out.by_ref()
-                        .lines()
-                        .map_while(Result::ok)
-                        .any(|l| l == "READY")
-                );
-                Self(child, out)
+                let mut said = Vec::new();
+                for line in out.by_ref().lines().map_while(Result::ok) {
+                    said.push(line);
+                    if said.last().is_some_and(|l| l == "READY") {
+                        break;
+                    }
+                }
+                assert!(said.last().is_some_and(|l| l == "READY"));
+                Self(child, out, said)
+            }
+
+            /// #1636: for a refusal that should not be: is it there, what did it say, does it
+            /// hold its lock now and a moment later.
+            fn why(&self) -> String {
+                let pid = self.0.id();
+                let state = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    .ok()
+                    .and_then(|s| {
+                        s.lines()
+                            .find_map(|l| l.strip_prefix("State:"))
+                            .map(|l| l.trim().to_string())
+                    });
+                eprintln!("why {pid}: now, then 100 ms later");
+                why_read(pid, table(pid)().as_deref());
+                std::thread::sleep(Duration::from_millis(100));
+                why_read(pid, table(pid)().as_deref());
+                format!("child {pid} {state:?}, said {:?}", self.2)
             }
 
             fn judged(
@@ -359,7 +440,11 @@ mod tests {
             let (_tmp, b) = dirs();
             let host = Host::on(&[&b.join("mine/data/replica.db")], false);
             assert!(hides(host.0.id()));
-            assert!(host.mine(&[&b.join("live")], &b.join("mine")));
+            assert!(
+                host.mine(&[&b.join("live")], &b.join("mine")),
+                "{}",
+                host.why()
+            );
         }
 
         #[test]
@@ -370,7 +455,11 @@ mod tests {
             // Its tree inside the caller's: the deeper record wins.
             let run = "agent-fleet host";
             assert!(!host.judged(run, &[], &b, &[&b.join("other")]));
-            assert!(host.judged(run, &[], &b.join("other"), &[&b]), "around it");
+            assert!(
+                host.judged(run, &[], &b.join("other"), &[&b]),
+                "around it: {}",
+                host.why()
+            );
         }
 
         #[test]
@@ -397,7 +486,11 @@ mod tests {
                 let live = b.join("live").join(name);
                 let host = Host::on(&[&b.join("mine/data/replica.db"), &live], false);
                 assert!(!host.mine(&[&b.join("live")], &b.join("mine")), "{name}");
-                assert!(host.mine(&[], &b.join("mine")), "{name}: else accepted");
+                assert!(
+                    host.mine(&[], &b.join("mine")),
+                    "{name}: else accepted: {}",
+                    host.why()
+                );
             }
         }
 
@@ -407,7 +500,11 @@ mod tests {
             let (_tmp, b) = dirs();
             let host = Host::on(&[&b.join("mine/data/replica.db")], false);
             let (live, mine) = (b.join("live"), b.join("mine"));
-            assert!(host.mine(&[&live], &mine), "no database yet");
+            assert!(
+                host.mine(&[&live], &mine),
+                "no database yet: {}",
+                host.why()
+            );
             std::fs::create_dir(live.join("hub.db")).unwrap();
             assert!(!host.mine(&[&live], &mine), "no file");
             std::fs::remove_dir(live.join("hub.db")).unwrap();
