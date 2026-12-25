@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::account::{Account, Endpoint, Gate, Quota, QuotaFile, Sessions, ts};
 use super::screen::{Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows};
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
-use super::{Compaction, Offer, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const CODEX: Program = Program {
@@ -53,6 +53,11 @@ pub(super) const CODEX: Program = Program {
         account_per_home: false,
         endpoint: Some(endpoint),
         sessions: Sessions::Unknown,
+    },
+    commands: Commands {
+        admin: &[],
+        one_shot: OneShot::Word("exec"),
+        package: Some("@openai/codex"),
     },
 };
 
