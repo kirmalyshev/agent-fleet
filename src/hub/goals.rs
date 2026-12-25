@@ -372,7 +372,7 @@ pub(super) fn board(state: &State, now: DateTime<Utc>) -> Option<GoalsBoard> {
             });
         }
     }
-    fresh.sort_by(|a, b| b.at.cmp(&a.at));
+    fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
     Some(GoalsBoard {
         by_lead: by_lead(state, &rows, now),
         leads: leads(state, now),
@@ -486,7 +486,7 @@ fn by_lead(state: &State, rows: &[Row], now: DateTime<Utc>) -> Vec<ByLead> {
         }
     }
     leads.sort_by_key(|(rank, _)| *rank);
-    let nobody = (!nobody.is_empty()).then(|| ByLead {
+    let nobody = (!nobody.is_empty()).then_some(ByLead {
         lead: None,
         goals: nobody,
         no_goal_since: None,
