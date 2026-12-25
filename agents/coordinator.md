@@ -49,8 +49,8 @@ decision from them.
   `no agent can start here` beside a host whose multiplexer is not running. `spawn` itself
   refuses or queues a host over its limits, and refuses one where no agent can start.
 - Say which task. For work that came as a `TASK` from the board, send every agent you start or
-  give it to `agent-fleet tell <agent> GO <id> "<the work>"`, where `<id>` is the event id
-  `agent-fleet read` showed with that `TASK`: the board then shows the agent under the task. A
+  give it to `agent-fleet tell <agent> GO <id> "<the work>"`, where `<id>` is the event id or the
+  `press:` ref `agent-fleet read` showed with that `TASK`: the board then shows the agent under the task. A
   lead you start for it needs nothing more. A lead that was already running passes the same
   `GO <id>` on to each agent it starts for this work, so say that in your `GO` to it.
 - Answer the person in your reply: what you started and where, in one or two plain sentences.

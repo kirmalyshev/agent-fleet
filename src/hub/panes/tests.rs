@@ -352,6 +352,7 @@ async fn a_paired_phone_has_the_board_and_its_panes_until_it_is_removed() {
         "/stats",
         "/flow",
         "/disk",
+        "/did",
         "/kept",
         "/phones/devices",
     ] {

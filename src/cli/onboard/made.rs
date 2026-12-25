@@ -1,0 +1,289 @@
+//! What `setup` made on this machine, in `setup.json` of the data dir, and `setup --remove`, which
+//! takes away only that (#1899). A pane is closed only when the process in it is proven to be the
+//! one `setup` started, or its shell is the one `setup` got and runs nothing: by pid and start
+//! time, never by a command line alone.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::fleet_config::MuxKind;
+use crate::mux::{Mux, herdr_call};
+use crate::platform;
+
+/// A process as `setup` saw it start: a pid alone is handed out again.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Proven {
+    pub pid: u32,
+    pub started: DateTime<Utc>,
+}
+
+impl Proven {
+    pub(crate) fn of(pid: u32) -> Option<Self> {
+        let started = platform::started_exact(pid)?;
+        Some(Self { pid, started })
+    }
+
+    /// Whether this very process still runs.
+    pub(crate) fn alive(self) -> bool {
+        Self::of(self.pid) == Some(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
+    Hub,
+    Host,
+    Coordinator,
+}
+
+impl Role {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Role::Hub => "hub",
+            Role::Host => "host",
+            Role::Coordinator => "coordinator",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct MadePane {
+    pub role: Role,
+    pub pane: String,
+    pub workspace: String,
+    /// The pane's shell.
+    #[serde(default)]
+    pub shell: Option<Proven>,
+    /// What `setup` started in it.
+    #[serde(default)]
+    pub program: Option<Proven>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Made {
+    #[serde(default)]
+    pub panes: Vec<MadePane>,
+    /// The herdr server, when `setup` started it.
+    #[serde(default)]
+    pub server: Option<Proven>,
+    /// The session the panes are in.
+    #[serde(default)]
+    pub session: String,
+    /// The multiplexer they are in: fleet.toml may say another by the time they are taken away.
+    #[serde(default)]
+    pub mux: Option<MuxKind>,
+}
+
+fn file(data_dir: &Path) -> PathBuf {
+    data_dir.join("setup.json")
+}
+
+impl Made {
+    pub(crate) fn load(data_dir: &Path) -> Result<Self> {
+        let p = file(data_dir);
+        match std::fs::read(&p) {
+            Ok(b) => serde_json::from_slice(&b).with_context(|| p.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+        }
+    }
+
+    pub(crate) fn save(&self, data_dir: &Path) -> Result<()> {
+        let p = file(data_dir);
+        if self.panes.is_empty() && self.server.is_none() {
+            return match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(e).with_context(|| format!("delete {}", p.display()))
+                }
+                _ => Ok(()),
+            };
+        }
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &p).with_context(|| format!("replace {}", p.display()))
+    }
+
+    pub(crate) fn pane(&self, role: Role) -> Option<&MadePane> {
+        self.panes.iter().find(|p| p.role == role)
+    }
+
+    pub(crate) fn put(&mut self, pane: MadePane) {
+        self.panes.retain(|p| p.role != pane.role);
+        self.panes.push(pane);
+    }
+}
+
+/// What a recorded pane holds now.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Stands {
+    /// What `setup` started runs in it.
+    Running,
+    /// `setup`'s shell, with nothing in it.
+    Idle,
+    /// Anything else: not proven to be `setup`'s any more.
+    Changed,
+    /// No such pane.
+    Gone,
+}
+
+/// A pane as read now: its shell, and every process under it.
+#[derive(Debug, Default)]
+pub(crate) struct Now {
+    pub shell: Option<Proven>,
+    pub under: Vec<Proven>,
+    /// The shell waits at its prompt: no command has the pane, whatever its startup file left
+    /// running behind it.
+    pub at_prompt: bool,
+}
+
+/// Whether `setup` may type its command into `made`'s pane again. Typing closes nothing, so
+/// after a restart, when the multiplexer brings its panes back with new shells, the pane that
+/// still has `setup`'s label (`labelled`) is taken once more instead of a second one being made.
+pub(crate) fn reusable(made: &MadePane, now: Option<&Now>, labelled: bool) -> bool {
+    now.is_some_and(|n| {
+        n.at_prompt && (labelled || (made.shell.is_some() && made.shell == n.shell))
+    })
+}
+
+pub(crate) fn stands(made: &MadePane, now: Option<&Now>) -> Stands {
+    let Some(now) = now else {
+        return Stands::Gone;
+    };
+    if made.program.is_some_and(|p| now.under.contains(&p)) {
+        Stands::Running
+    } else if made.shell.is_some() && made.shell == now.shell && now.under.is_empty() {
+        Stands::Idle
+    } else {
+        Stands::Changed
+    }
+}
+
+/// `pane`'s shell and what runs under it; `None` when there is no such pane. A multiplexer that
+/// cannot be asked is an error: nothing is proven then.
+pub(crate) async fn read(mux: &Mux, pane: &str) -> Result<Option<Now>> {
+    let got = match herdr_call(mux, "pane.process_info", json!({ "pane_id": pane })).await {
+        Ok(got) => got,
+        Err(e) if format!("{e:#}").contains("pane_not_found") => return Ok(None),
+        Err(e) => return Err(e).context("read the pane"),
+    };
+    let Some(shell) = got["process_info"]["shell_pid"].as_u64() else {
+        return Ok(Some(Now::default()));
+    };
+    let shell = shell as u32;
+    let table = crate::scan::Procs::read();
+    // With no table nothing would seem to run in the pane: that proves nothing.
+    if !table.0.contains_key(&std::process::id()) {
+        anyhow::bail!("cannot read the process table");
+    }
+    let under: Vec<Proven> = table
+        .0
+        .keys()
+        .filter(|pid| **pid != shell && table.under_any(**pid, &[shell].into()))
+        .filter_map(|pid| Proven::of(*pid))
+        .collect();
+    // herdr says which process group has the terminal; tmux does not, and then only an empty
+    // shell counts.
+    let at_prompt = match got["process_info"]["foreground_process_group_id"].as_u64() {
+        Some(front) => front == u64::from(shell),
+        None => under.is_empty(),
+    };
+    Ok(Some(Now {
+        shell: Proven::of(shell),
+        under,
+        at_prompt,
+    }))
+}
+
+/// Closes `made`'s pane, and waits for what ran in it to end.
+pub(crate) async fn close(mux: &Mux, made: &MadePane) -> Result<()> {
+    herdr_call(mux, "pane.close", json!({ "pane_id": made.pane })).await?;
+    for _ in 0..50 {
+        if !made.program.is_some_and(Proven::alive) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("the {} still runs after its pane closed", made.role.name())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(pid: u32, at: i64) -> Proven {
+        Proven {
+            pid,
+            started: DateTime::from_timestamp(at, 0).unwrap(),
+        }
+    }
+
+    fn made() -> MadePane {
+        MadePane {
+            role: Role::Hub,
+            pane: "w1:p1".into(),
+            workspace: "w1".into(),
+            shell: Some(p(10, 1)),
+            program: Some(p(11, 2)),
+        }
+    }
+
+    #[test]
+    fn a_pane_is_proven_by_pid_and_start_time() {
+        let now = |shell, under: &[Proven]| Now {
+            shell: Some(shell),
+            under: under.to_vec(),
+            at_prompt: under.is_empty(),
+        };
+        let at = |n: Now| stands(&made(), Some(&n));
+        assert_eq!(at(now(p(10, 1), &[p(11, 2)])), Stands::Running);
+        assert_eq!(at(now(p(10, 1), &[])), Stands::Idle);
+        // The same pid, started again: another process.
+        assert_eq!(at(now(p(10, 1), &[p(11, 9)])), Stands::Changed);
+        // Something else runs in the shell that was setup's.
+        assert_eq!(at(now(p(10, 1), &[p(12, 3)])), Stands::Changed);
+        // Another shell under the same pane id: a multiplexer that started again.
+        assert_eq!(at(now(p(10, 7), &[])), Stands::Changed);
+        assert_eq!(stands(&made(), None), Stands::Gone);
+    }
+
+    #[test]
+    fn a_restored_pane_is_typed_into_again_but_never_closed() {
+        let restored = Now {
+            shell: Some(p(20, 9)),
+            under: Vec::new(),
+            at_prompt: true,
+        };
+        assert!(reusable(&made(), Some(&restored), true));
+        assert!(!reusable(&made(), Some(&restored), false));
+        assert_eq!(stands(&made(), Some(&restored)), Stands::Changed);
+        let busy = Now {
+            at_prompt: false,
+            ..restored
+        };
+        assert!(!reusable(&made(), Some(&busy), true));
+    }
+
+    #[test]
+    fn the_record_reads_back_and_goes_when_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let mut m = Made::load(d.path()).unwrap();
+        m.put(made());
+        m.put(made());
+        m.mux = Some(MuxKind::Tmux);
+        m.save(d.path()).unwrap();
+        let read = Made::load(d.path()).unwrap();
+        assert_eq!((read.panes.len(), read.mux), (1, Some(MuxKind::Tmux)));
+        // A field a later build adds, or an older one never wrote.
+        std::fs::write(file(d.path()), r#"{"panes":[],"later":1}"#).unwrap();
+        assert!(Made::load(d.path()).unwrap().server.is_none());
+        Made::default().save(d.path()).unwrap();
+        assert!(!file(d.path()).exists());
+    }
+}

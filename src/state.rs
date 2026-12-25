@@ -23,7 +23,7 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
-pub use given::{BOARD_TASK, GivenWork};
+pub use given::{BOARD_TASK, GivenWork, Outcome};
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -31,7 +31,9 @@ pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 pub use restarts::Restart;
 
 mod asks;
+mod batches;
 mod episodes;
+mod first_steps;
 mod gates;
 mod given;
 mod jobs;
@@ -197,6 +199,10 @@ pub struct State {
     /// Merge requests by their `merge.requested` id, kept for 24 h.
     #[serde(default)]
     pub merges: BTreeMap<String, Merge>,
+    /// Batch merges by the id of their `started`: the open ones and each repository's last
+    /// ended ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub batches: BTreeMap<String, crate::batch::Batch>,
     /// The canonical lifecycle of each `<owner/repo>#<pr>`, from READY evidence through
     /// independent review, verdict and merge. Terminal `Ended` refuses late events of the
     /// merged or closed attempt.
@@ -337,6 +343,9 @@ pub struct State {
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
+    /// The *First steps* of an empty board (#1899).
+    #[serde(default)]
+    pub first_steps: first_steps::FirstSteps,
 }
 
 /// The earliest end among the ended tells in `State::mail` and how many tells the map held when
@@ -408,6 +417,9 @@ pub struct Host {
     /// Its last `host.health` said its binary was installed with Homebrew (#1834).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub homebrew: bool,
+    /// The repositories that have cleanup scripts of their own, as last looked (#1902).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with_cleanup: Vec<String>,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -870,6 +882,8 @@ pub struct Usage {
     pub procs: Option<u32>,
     pub cwd: Option<String>,
     pub ts: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<crate::event::Behind>,
 }
 
 /// Whether a retire owns the tree this spawn claims: by its worktree path — inside the
@@ -1417,6 +1431,7 @@ impl State {
             stuck: cloned_entries(&self.stuck, |id, _| up.contains(id)),
             signals: cloned_entries(&self.signals, |id, _| up.contains(id)),
             unknown: self.unknown,
+            first_steps: self.first_steps,
             ..State::default()
         }
     }
@@ -1713,6 +1728,7 @@ impl State {
         ) {
             self.forget_held(e.ts);
         }
+        self.note_first_steps(e);
     }
 
     fn fold_renamed(&mut self, e: &Event) {
@@ -1925,6 +1941,7 @@ impl State {
                         procs: d.procs,
                         cwd: d.cwd.clone(),
                         ts,
+                        behind: d.behind.clone(),
                     },
                 };
                 let took = self.agents.apply(&d.agent, usage);
@@ -2314,6 +2331,11 @@ impl State {
                         scanned_at: d.scanned_at,
                         heavy_running: d.heavy_running,
                         homebrew: d.homebrew == Some(true),
+                        with_cleanup: d
+                            .with_cleanup
+                            .clone()
+                            .or_else(|| before.map(|h| h.with_cleanup.clone()))
+                            .unwrap_or_default(),
                         ts,
                         started: d
                             .stats
@@ -2982,6 +3004,7 @@ impl State {
             // `merge.done` ends the PR lifecycle in `apply_pr_lifecycle`; no flat slots remain
             // for a late verdict or READY to resurrect.
             Known::MergeDone(_) => {}
+            Known::MergeBatch(_) => self.fold_batches(e, k),
             // The canonical lifecycle owns the verdict slot and its ordering. `refused` is
             // judged here because the writer rules read roles, implementer and reviewer spawns.
             Known::ReviewVerdict(_) => {}
@@ -3059,6 +3082,7 @@ impl State {
         self.apply_pr_lifecycle(e, k, agent_down_counted);
         self.apply_leads(e, k, agent_down_counted, retire_was);
         self.follow_given(e, k);
+        self.mark_finished(k, e.ts);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -3272,6 +3296,37 @@ mod tests {
         );
         e.re = Some(re.into());
         e.into_event()
+    }
+
+    #[test]
+    fn a_usage_sample_reads_with_and_without_what_it_is_behind() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        let up = Known::AgentUp(AgentUp {
+            agent: a.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: None,
+        });
+        s.apply(&ev(ActorKind::Host, up).into_event());
+        let mut sample = |v: serde_json::Value| {
+            let u: AgentUsage = serde_json::from_value(v).unwrap();
+            s.apply(&ev(ActorKind::Host, Known::AgentUsage(u)).into_event());
+            let behind = s.agents[a].usage.as_ref().unwrap().behind.clone();
+            let ps = crate::ui::ps(&s, Utc::now(), &Default::default());
+            let said = crate::doctor::behind_findings(&s, &Default::default());
+            (behind, ps.contains("BEHIND"), said.len())
+        };
+        let behind = serde_json::json!({ "running": "1.0.0", "installed": "2.0.0" });
+        let (got, shown, said) = sample(serde_json::json!({ "agent": a, "behind": behind }));
+        assert_eq!(got.unwrap().installed, "2.0.0");
+        assert!(shown && said == 1);
+        // An older writer's sample, and one of an agent that was restarted since.
+        assert_eq!(
+            sample(serde_json::json!({ "agent": a, "cwd": "/w" })),
+            (None, false, 0)
+        );
     }
 
     /// #458: `agent.usage` `context_tokens` folds into `State.context`, an old-shape usage still
@@ -6545,6 +6600,7 @@ mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                     stats: uptime_s.map(|u| HostStats {
                         uptime_s: u,
                         ..HostStats::default()
@@ -6756,6 +6812,7 @@ mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                     stats: None,
                 })),
             );
@@ -7059,6 +7116,7 @@ mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                     stats: None,
                 })),
             );
@@ -7112,6 +7170,7 @@ mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                     stats: None,
                 })),
             );
@@ -7170,12 +7229,14 @@ mod tests {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: None,
+                with_cleanup: None,
                 stats: None,
             })),
         )
         .into_event();
         let now = trigger.ts;
         let host = |commit: &str| Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -7269,6 +7330,7 @@ mod tests {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: None,
+                with_cleanup: None,
                 stats: None,
             })),
         )
@@ -7346,6 +7408,7 @@ mod tests {
             scanned_at: None,
             heavy_running: None,
             homebrew: None,
+            with_cleanup: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());
@@ -7997,6 +8060,7 @@ mod tests {
         }
         let files = [
             include_str!("state/asks.rs"),
+            include_str!("state/batches.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
             include_str!("state/jobs.rs"),

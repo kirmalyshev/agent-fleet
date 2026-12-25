@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
+use crate::event::Behind;
 use crate::event::{AgentState, Level};
 use crate::state::{Agent, Hold, State, Worktree};
 use crate::state::{workers, worktree_of};
@@ -99,6 +100,16 @@ pub const BEHIND: Duration = Duration::minutes(15);
 /// merged change from being rolled out (#1468).
 const HELD_BY_MERGE: Duration = Duration::minutes(10);
 
+/// Why the newest update `host` answered failed: it says what clears it.
+fn last_failure<'s>(s: &'s State, host: &str) -> Option<&'s str> {
+    let newest = s
+        .updates
+        .values()
+        .filter_map(|u| Some((u.since, u.results.get(host)?)))
+        .max_by_key(|(since, _)| *since)?;
+    newest.1.error()
+}
+
 /// `update waits for a merge since …`, in place of `name`'s other `build` line, once it has been
 /// behind for `HELD_BY_MERGE`. The caller saw a merge on it.
 pub fn waits_for_merge(out: &mut Vec<Finding>, s: &State, name: &str, now: DateTime<Utc>) {
@@ -130,8 +141,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -160,6 +171,23 @@ pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
         .into_iter()
         .map(|s| finding("shipped", s.path.display().to_string(), s.detail(instance)))
         .collect()
+}
+
+/// The programs of this machine's own folder: where each comes from, and why a file there is no
+/// program. A refused file protects no process of its program from being stopped.
+pub fn program_findings(
+    local: &[(&str, std::path::PathBuf)],
+    refused: &[(std::path::PathBuf, String)],
+) -> Vec<Finding> {
+    let local = local.iter().map(|(kind, file)| {
+        let detail = format!("a program of this machine, from {}", file.display());
+        finding("program", *kind, detail)
+    });
+    let refused = refused.iter().map(|(file, why)| {
+        let detail = format!("refused, so the fleet does not know its program: {why}");
+        finding("program-refused", file.display().to_string(), detail)
+    });
+    local.chain(refused).collect()
 }
 
 /// This machine's Grok Build is of another major version than the fleet's guard was proven on.
@@ -729,13 +757,14 @@ pub const SCRATCHPAD_MIN: u64 = 100 * 1024 * 1024;
 
 /// `scratchpad` (#1179): each Claude scratchpad (`<root>/s/<id>/scratchpad`, `root` being
 /// `transcripts::scratch_root`) of at least `min` bytes, with its size and its owner: the
-/// processes holding it open (`probe`), else "owner gone". Only a listing: the disk sweep
-/// decides what goes, with its own proofs (`sweep::sweep_scratchpads`).
+/// processes holding it open (`probe`), else by the live sessions of `configs`
+/// (`transcripts::live_owners`, the sweep's own proof). Only a listing: the disk sweep decides
+/// what goes (`sweep::sweep_scratchpads`).
 pub async fn scratchpad_findings(
     root: &std::path::Path,
     min: u64,
     probe: crate::sweep::Prober,
-    owner: fn(&str) -> Result<bool, String>,
+    configs: Result<Vec<std::path::PathBuf>, String>,
 ) -> Vec<Finding> {
     let mut pads: Vec<_> = std::fs::read_dir(root.join("s"))
         .into_iter()
@@ -745,25 +774,35 @@ pub async fn scratchpad_findings(
         .filter(|p| p.is_dir())
         .collect();
     pads.sort();
+    let id = |pad: &std::path::Path| {
+        pad.parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let big: Vec<_> = pads
+        .into_iter()
+        .filter_map(|pad| {
+            let (b, exact) = crate::tmpdir::size_known(&pad);
+            (b >= min).then_some((pad, b, exact))
+        })
+        .collect();
+    if big.is_empty() {
+        return Vec::new();
+    }
+    // Asked once for all of them: it reads every live session's transcript.
+    let ids: Vec<String> = big.iter().map(|p| id(&p.0)).collect();
+    let owned = configs.and_then(|c| crate::transcripts::live_owners(&c, &ids));
     let mut out = Vec::new();
-    for pad in pads {
-        let (b, exact) = crate::tmpdir::size_known(&pad);
-        if b < min {
-            continue;
-        }
+    for (pad, b, exact) in big {
         let owner = match probe(&pad).await {
-            Ok(p) if p.holders.is_empty() => {
-                let id = pad
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                match owner(&id) {
-                    Ok(false) => "owner gone".to_string(),
-                    Ok(true) => "owner up, its Claude session is live".to_string(),
-                    Err(e) => format!("owner unproven: {e}"),
+            Ok(p) if p.holders.is_empty() => match &owned {
+                Ok(l) if l.contains(&id(&pad)) => {
+                    "owner up, its Claude session is live".to_string()
                 }
-            }
+                Ok(_) => "owner gone".to_string(),
+                Err(e) => format!("owner unproven: {e}"),
+            },
             Ok(p) => format!(
                 "owner up, held by pid {}",
                 p.holders
@@ -902,6 +941,29 @@ pub fn idle_findings(dir: &std::path::Path) -> Option<Finding> {
         dir.join("fleet.toml").display().to_string(),
         format!("{e:#}; no agent is retired for an ended task until this is fixed"),
     ))
+}
+
+/// #1968: the agents whose program runs an older version than the one installed. `looked` is
+/// what this machine shows now (`behind::look`); an agent not in it is as its host sampled it.
+pub fn behind_findings(s: &State, looked: &BTreeMap<String, Option<Behind>>) -> Vec<Finding> {
+    s.agents
+        .iter()
+        .filter_map(|(id, a)| {
+            let b = match looked.get(id) {
+                Some(b) => b.as_ref(),
+                None => a.usage.as_ref()?.behind.as_ref(),
+            }?;
+            let kind = a.kind.as_deref().unwrap_or("its program");
+            Some(finding(
+                "behind",
+                id.clone(),
+                format!(
+                    "runs {kind} {}, {} is installed: `agent-fleet restart {id}`",
+                    b.running, b.installed
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
@@ -1195,10 +1257,9 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
         .collect()
 }
 
-/// `ownerless` (#1830): each linked worktree on `host` that no agent is in, no spawn record names
-/// and no mark gives an owner, with its size and what holds it. A name that fits one agent is
-/// only the likely maker, not a proof (#1210).
-pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
+/// The linked worktrees on `host` that no agent is in, no spawn record names and no mark gives
+/// an owner (#1830), by their key in the state.
+pub(crate) fn ownerless<'a>(s: &'a State, host: &str) -> Vec<(&'a String, &'a Worktree)> {
     let workers = workers(s);
     s.worktrees
         .iter()
@@ -1215,24 +1276,40 @@ pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
                 // Gone from disk: nothing to own or free.
                 && std::path::Path::new(path).join(".git").exists()
         })
+        .collect()
+}
+
+/// What holds the tree at `path` on `host`: unsaved work and running processes.
+pub(crate) fn holds(s: &State, host: &str, path: &str) -> String {
+    let key = crate::state::worktree_key(host, path);
+    let mut held = Vec::new();
+    if let Some(w) = s.worktrees.get(&key) {
+        if w.state.unpushed > 0 {
+            held.push(format!("{} unpushed commits", w.state.unpushed));
+        }
+        if w.state.dirty > 0 {
+            held.push(format!("{} uncommitted files", w.state.dirty));
+        }
+    }
+    if let Some(p) = s.worktree_procs.get(&key).filter(|p| p.procs.procs > 0) {
+        held.push(format!("running {}", p.procs.names.join(", ")));
+    }
+    match held.is_empty() {
+        true => "nothing unsaved, no process".to_string(),
+        false => held.join(", "),
+    }
+}
+
+/// `ownerless`: each of `ownerless`, with its size and what holds it. A name that fits one agent
+/// is only the likely maker, not a proof (#1210).
+pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
+    ownerless(s, host)
+        .into_iter()
         .map(|(k, w)| {
             let path = std::path::Path::new(&w.state.path);
             let (bytes, exact) = crate::tmpdir::size_known(path);
             let at_least = if exact { "" } else { "at least " };
-            let mut held = Vec::new();
-            if w.state.unpushed > 0 {
-                held.push(format!("{} unpushed commits", w.state.unpushed));
-            }
-            if w.state.dirty > 0 {
-                held.push(format!("{} uncommitted files", w.state.dirty));
-            }
-            if let Some(p) = s.worktree_procs.get(k).filter(|p| p.procs.procs > 0) {
-                held.push(format!("running {}", p.procs.names.join(", ")));
-            }
-            let held = match held.is_empty() {
-                true => "nothing unsaved, no process".to_string(),
-                false => held.join(", "),
-            };
+            let held = holds(s, host, &w.state.path);
             let maker = path
                 .file_name()
                 .and_then(|n| crate::cache::tree_owner(s, n.to_str()?))
@@ -1496,7 +1573,7 @@ pub fn deaf(
     Some((
         start,
         format!(
-            "{} {} from {} unread for {}m",
+            "{} {} from {} delivered, not acknowledged for {}m",
             m.kind,
             m.reference,
             crate::agent_id::short(&m.from),
@@ -2502,13 +2579,16 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ),
             _ if h.homebrew => continue,
             Some(since) => format!(
-                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build)",
+                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build){}",
                 ago(now, since),
                 if differ {
                     format!("; {}", others())
                 } else {
                     String::new()
-                }
+                },
+                last_failure(s, name)
+                    .map(|why| format!("; its last update failed: {why}"))
+                    .unwrap_or_default()
             ),
             // No commit: nothing tells what it runs, so nothing would ever call it behind.
             None if differ && h.commit.is_none() => {
@@ -3008,6 +3088,7 @@ mod tests {
                 procs: Some(3),
                 cwd: Some(cwd.into()),
                 ts: since,
+                behind: None,
             }),
         }
     }
@@ -3288,6 +3369,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             })
         };
         // First seen elsewhere: the tree is not its home.
@@ -3303,6 +3385,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             }),
         ));
         assert_eq!(
@@ -3322,6 +3405,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             }),
         ));
         assert_eq!(
@@ -3616,6 +3700,7 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -3673,6 +3758,7 @@ mod tests {
         use crate::state::HostUpdate;
         let now = Utc::now();
         let host = |ago_min: i64| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -3750,6 +3836,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |commit: &str| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -3812,6 +3899,7 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -3891,6 +3979,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |reported_ago: Duration| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -3951,6 +4040,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |started_min_ago: i64| crate::state::Host {
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -4566,6 +4656,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, commit: Option<&str>, since: Option<i64>| {
             let h = crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -4596,6 +4687,37 @@ mod tests {
             f[0].detail,
             "runs 1111111, behind origin/main for 2h00m; linux 2222222 (agent-fleet self-update; a macOS host takes only a published build)"
         );
+        // Why it did not take the last one; an answer since then that is no failure ends that.
+        let answered = |s: &mut State, id: &str, ago: i64, result| {
+            let u = crate::state::Update {
+                by: "host:mac".into(),
+                since: now - Duration::minutes(ago),
+                host: Some("mac".into()),
+                target: None,
+                results: [("mac".to_string(), result)].into(),
+            };
+            s.updates.insert(id.into(), u);
+        };
+        let failed = crate::state::HostUpdate::Failed {
+            commit: Some("1111111aaaa".into()),
+            error: Some("the clone is on a branch: check main out".into()),
+        };
+        answered(&mut s, "old", 30, failed);
+        let behind = |s: &State| {
+            let f = findings(s, now);
+            let build = f.into_iter().find(|f| f.kind == "build").unwrap();
+            build.detail
+        };
+        assert!(
+            behind(&s)
+                .ends_with("; its last update failed: the clone is on a branch: check main out"),
+            "{}",
+            behind(&s)
+        );
+        let current = crate::state::HostUpdate::Current { commit: None };
+        answered(&mut s, "new", 1, current);
+        assert!(!behind(&s).contains("failed"), "{}", behind(&s));
+        s.updates.clear();
         // A host that does not say what it runs can never be called behind.
         host(&mut s, "mac", None, None);
         let f = findings(&s, now);
@@ -4612,6 +4734,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, commit: Option<&str>, age: i64| {
             let h = crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -4695,6 +4818,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, behind_min: Option<i64>| {
             let h = crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -6292,6 +6416,7 @@ mod tests {
         s.hosts.insert(
             "h".into(),
             crate::state::Host {
+                with_cleanup: Vec::new(),
                 disk_free: 1_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -6485,6 +6610,7 @@ mod tests {
                     procs: None,
                     cwd: Some(cwd),
                     ts: Utc::now(),
+                    behind: None,
                 }),
                 session: String::new(),
                 life: String::new(),
@@ -6664,8 +6790,24 @@ profile = "devin"
         let small = d.path().join("s/def/scratchpad");
         std::fs::create_dir_all(&small).unwrap();
         std::fs::write(small.join("x"), "x").unwrap();
+        // One live session, this process: its transcript says `said`.
+        let config = d.path().join("claude");
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        std::fs::create_dir_all(config.join("projects/p")).unwrap();
+        let me = std::process::id();
+        std::fs::write(
+            config.join(format!("sessions/{me}.json")),
+            format!(r#"{{"pid":{me},"sessionId":"live"}}"#),
+        )
+        .unwrap();
+        let said = |text: &str| {
+            std::fs::write(config.join("projects/p/live.jsonl"), text).unwrap();
+        };
+        let configs = || Ok(vec![config.clone()]);
         let idle: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
-        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(false)).await;
+        // It only quotes the id: its own recorded scratchpad is another one (#1956).
+        said(r#"{"scratchpadDirectory":"/tmp/claude-1/s/xyz/scratchpad","out":"s/abc"}"#);
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, configs()).await;
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(f[0].detail.contains("3 MB") && f[0].detail.contains("owner gone"));
         let busy: crate::sweep::Prober = |_| {
@@ -6676,10 +6818,13 @@ profile = "devin"
                 })
             })
         };
-        let f = scratchpad_findings(d.path(), 1 << 20, busy, |_| Ok(false)).await;
+        let f = scratchpad_findings(d.path(), 1 << 20, busy, configs()).await;
         assert!(f[0].detail.contains("owner up, held by pid 42"), "{f:?}");
-        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(true)).await;
+        said(r#"{"scratchpadDirectory":"/tmp/claude-1/s/abc/scratchpad"}"#);
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, configs()).await;
         assert!(f[0].detail.contains("session is live"), "{f:?}");
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, Err("no repos".into())).await;
+        assert!(f[0].detail.contains("owner unproven: no repos"), "{f:?}");
     }
 
     #[test]

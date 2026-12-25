@@ -61,84 +61,9 @@ fn scratch_root_from(env: Option<std::ffi::OsString>) -> PathBuf {
     PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }))
 }
 
-/// Whether a live Claude session of `config` (its `sessions/<pid>.json` names a running pid and
-/// a session id) owns the scratch dir `<scratch>/s/<id>`: that session's transcript
-/// (`projects/*/<session id>.jsonl`) names the id. Claude keeps no process-visible link to its
-/// scratchpad, so the transcript is the only one. `Err` when a live session's transcript could
-/// not be read: its ownership is unproven (#1179).
-pub fn live_owner(config: &Path, id: &str) -> Result<bool, String> {
-    use std::io::Read;
-    let live: Vec<String> = std::fs::read_dir(config.join("sessions"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let v: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
-            let pid = i32::try_from(v.get("pid")?.as_u64()?).ok()?;
-            // SAFETY: signal 0 only probes the pid.
-            // lint-allow(proof): a probe of pid 0 sends nothing, it only asks if the pid exists.
-            let up = unsafe { libc::kill(pid, 0) } == 0
-                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-            up.then(|| v.get("sessionId")?.as_str().map(str::to_string))?
-        })
-        .collect();
-    let projects: Vec<PathBuf> = std::fs::read_dir(config.join("projects"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    let needle = id.as_bytes();
-    for sid in live {
-        let Some(file) = projects
-            .iter()
-            .map(|p| p.join(format!("{sid}.jsonl")))
-            .find(|f| f.is_file())
-        else {
-            // A session that has said nothing yet has no transcript and no scratchpad of use.
-            continue;
-        };
-        let mut f = std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let (mut buf, mut carry) = (vec![0u8; 1 << 20], Vec::<u8>::new());
-        loop {
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| format!("{}: {e}", file.display()))?;
-            if n == 0 {
-                break;
-            }
-            carry.extend_from_slice(&buf[..n]);
-            if carry.windows(needle.len()).any(|w| w == needle) {
-                return Ok(true);
-            }
-            let keep = carry.len().min(needle.len());
-            carry.drain(..carry.len() - keep);
-        }
-    }
-    Ok(false)
-}
-
-/// `live_owner` over the config dirs this user's Claude sessions may use: `CLAUDE_CONFIG_DIR`
-/// and `~/.claude`.
-pub fn live_owner_here(id: &str) -> Result<bool, String> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
-    if let Some(h) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(h).join(".claude"));
-    }
-    for d in dirs {
-        if live_owner(&d, id)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Which of the scratch dirs `ids` a live session of `configs` owns (#1402). A session's
+/// Which of the scratch dirs `ids` a live session of `configs` (its `sessions/<pid>.json` names
+/// a running pid and a session id) owns (#1402). Claude keeps no process-visible link to its
+/// scratchpad, so the transcript (`projects/*/<session id>.jsonl`) is the only one. A session's
 /// transcript records its own `scratchpadDirectory`; one that records none owns whatever id it
 /// mentions. `Err` when a session or its transcript could not be read or found: nothing is
 /// proven ended.
@@ -846,14 +771,13 @@ profile = "sonnet"
             )
             .unwrap();
         }
-        assert_eq!(live_owner(d.path(), "777"), Ok(true));
-        assert_eq!(live_owner(d.path(), "888"), Ok(false));
-        std::fs::remove_file(d.path().join("projects/p/live.jsonl")).unwrap();
-        assert_eq!(
-            live_owner(d.path(), "777"),
-            Ok(false),
-            "a dead session owns nothing"
-        );
+        let ids = ["777".to_string(), "888".to_string()];
+        let configs = [d.path().to_path_buf()];
+        let owned = live_owners(&configs, &ids).unwrap();
+        assert_eq!(owned, HashSet::from(["777".to_string()]));
+        std::fs::write(d.path().join("projects/p/live.jsonl"), "quiet").unwrap();
+        let owned = live_owners(&configs, &ids).unwrap();
+        assert!(owned.is_empty(), "a dead session owns nothing");
     }
 
     /// #1402: macOS leaves a `.DS_Store` among the project dirs; it is not one, and reading
@@ -881,6 +805,5 @@ profile = "sonnet"
         let configs = [d.path().to_path_buf()];
         let owned = live_owners(&configs, &ids).unwrap();
         assert_eq!(owned, HashSet::from(["777".to_string()]));
-        assert_eq!(live_owner(d.path(), "777"), Ok(true));
     }
 }

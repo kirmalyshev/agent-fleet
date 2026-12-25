@@ -735,6 +735,7 @@ mod tests {
             procs: None,
             cwd: None,
             ts: t(2),
+            behind: None,
         };
         let moves = || {
             let mut all = Vec::new();
@@ -843,6 +844,7 @@ mod tests {
             procs: None,
             cwd: Some("/w".into()),
             ts: t(1),
+            behind: None,
         };
         let a = after(
             a.as_ref(),

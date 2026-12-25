@@ -105,7 +105,8 @@ pub const MSG_EXPIRE: chrono::Duration = chrono::Duration::hours(24);
 /// Whether an agent of this program takes a prompt typed mid-turn (`Program::queues_input`). An
 /// unknown program is never typed into while busy.
 pub fn queues_input(kind: Option<&str>) -> bool {
-    kind.and_then(Program::of).is_some_and(|p| p.queues_input)
+    kind.and_then(Program::in_code)
+        .is_some_and(|p| p.queues_input)
 }
 
 impl Msg {
@@ -162,13 +163,19 @@ impl Msg {
 
 impl Msg {
     /// A host's observation about an agent (`HELD`, `IDLE`, `SLOW`, ...): what the
-    /// board already shows, nothing its recipient must act on this minute. It never rings and is
-    /// never digested: it waits unread for the recipient's next `agent-fleet read`, at its next
-    /// turn, and past `MSG_EXPIRE` it drops unrung like any quiet tell. Ringing each one woke a
+    /// board already shows. It is never typed to a working recipient and never digested: it waits
+    /// unread for the recipient's next `agent-fleet read`, and past `MSG_EXPIRE` it drops unrung
+    /// like any quiet tell. Some also ring a recipient at rest (`rings_at_rest`). Ringing each one woke a
     /// lead with its whole context for a status line, about 35 times a day per lead (#1162). A host's `STILL-WAITING`, `SPAWN-FAILED`, `DEADLETTER`,
     /// `DECISION`, `HUNG`, `STALLED`, `QUOTA`, `ACCOUNT`, `ORPHAN` and the root's `WAKE`/`TICK` are calls to act and still ring.
     pub fn silent(&self) -> bool {
         self.from.starts_with("host:") && SILENT_HOST_KINDS.contains(&self.kind.as_str())
+    }
+
+    /// A status line its recipient is rung for, once, when it is idle or done: an agent at rest
+    /// has no next turn to read it at (#1930).
+    pub fn rings_at_rest(&self) -> bool {
+        self.silent() && ["IDLE", "SLOW", UNREAD].contains(&self.kind.as_str())
     }
 }
 

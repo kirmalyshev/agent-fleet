@@ -1,6 +1,6 @@
-//! `agent-fleet setup --check` (#1899): what is on this machine and in its fleet, each in one line
-//! with a check mark or what fixes it. It only reads: nothing is written, installed, started or
-//! signed in.
+//! `agent-fleet setup` (#1899). Here is `--check`: what is on this machine and in its fleet, each
+//! in one line with a check mark or what fixes it. It only reads: nothing is written, installed,
+//! started or signed in. The steps are in `onboard/steps.rs`.
 
 use std::fmt::Write as _;
 use std::io::IsTerminal;
@@ -12,9 +12,14 @@ use anyhow::Result;
 use chrono::Utc;
 
 use super::ctx::Ctx;
-use crate::client::DEFAULT_INSTANCE;
+use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::program::Program;
 use crate::{doctor, fleet_config, kill, platform, setup, ui};
+
+mod made;
+mod steps;
+
+pub(crate) use steps::Answers;
 
 /// How long a program may take to say whether it is signed in, and a hub to answer.
 const ASK_LIMIT: Duration = Duration::from_secs(10);
@@ -50,6 +55,20 @@ fn fix(text: impl Into<String>) -> Line {
     }
 }
 
+impl Line {
+    fn render(&self, colour: bool) -> String {
+        let (sign, code) = match self.mark {
+            Mark::Good => ("✓", "32"),
+            Mark::Fix => ("✗", "31"),
+            Mark::Note => ("!", "33"),
+        };
+        match colour {
+            true => format!("  \x1b[{code}m{sign}\x1b[0m {}\n", self.text),
+            false => format!("  {sign} {}\n", self.text),
+        }
+    }
+}
+
 fn note(text: impl Into<String>) -> Line {
     Line {
         mark: Mark::Note,
@@ -69,17 +88,7 @@ impl Report {
         let mut out = String::new();
         for (title, lines) in &self.0 {
             let _ = writeln!(out, "{title}");
-            for l in lines {
-                let (sign, code) = match l.mark {
-                    Mark::Good => ("✓", "32"),
-                    Mark::Fix => ("✗", "31"),
-                    Mark::Note => ("!", "33"),
-                };
-                let _ = match colour {
-                    true => writeln!(out, "  \x1b[{code}m{sign}\x1b[0m {}", l.text),
-                    false => writeln!(out, "  {sign} {}", l.text),
-                };
-            }
+            lines.iter().for_each(|l| out.push_str(&l.render(colour)));
             out.push('\n');
         }
         let _ = match self.to_fix() {
@@ -114,23 +123,32 @@ fn programs(needed: &[&str], missing: &[setup::Missing], agents: &[Found]) -> Ve
     }
     // One signed out is to fix only when no other one may do the work.
     let usable = agents.iter().any(|a| a.signed_in != Some(false));
+    let mut unchecked = Vec::new();
     for a in agents {
         let login = Program::of(a.kind).and_then(|p| p.sign_in.as_ref());
-        out.push(match a.signed_in {
-            Some(true) => good(format!("{}, signed in", a.kind)),
-            None => note(format!(
-                "{}: whether it is signed in is not checked",
-                a.kind
-            )),
+        match a.signed_in {
+            Some(true) => out.push(good(format!("{}, signed in", a.kind))),
+            None => unchecked.push(a.kind),
             Some(false) => {
                 let text = format!(
                     "{} is not signed in: run `{}`",
                     a.kind,
                     login.map_or(a.kind, |s| s.login)
                 );
-                if usable { note(text) } else { fix(text) }
+                out.push(if usable { note(text) } else { fix(text) });
             }
-        });
+        }
+    }
+    if !unchecked.is_empty() {
+        let also = if unchecked.len() < agents.len() {
+            "also installed"
+        } else {
+            "installed"
+        };
+        out.push(note(format!(
+            "{also}, sign-in not checked: {}",
+            unchecked.join(", ")
+        )));
     }
     out
 }
@@ -138,12 +156,14 @@ fn programs(needed: &[&str], missing: &[setup::Missing], agents: &[Found]) -> Ve
 /// What the hub's address gave.
 #[derive(Debug, PartialEq)]
 enum Hub {
-    /// It answers to this token; with its state's lines.
+    /// It answers to this token.
     Up,
     /// Nothing answers there.
     Down,
-    /// Something answers, and not to this token.
-    Other,
+    /// Something answers that is not this instance's hub.
+    Foreign,
+    /// The hub answers with an error, or a state this binary cannot read.
+    Error(String),
 }
 
 /// What a check learned of the fleet on this machine.
@@ -171,9 +191,10 @@ fn fleet(f: &Fleet) -> Vec<Line> {
     let url = &f.url;
     out.push(match (&f.hub, &f.hub_service) {
         (Hub::Up, _) => good(format!("the hub answers at {url}")),
-        (Hub::Other, _) => fix(format!(
-            "something else answers at {url}, not to this instance's token: stop it, or start the \
-             hub on another port with `agent-fleet hub --listen 127.0.0.1:<port>`"
+        (Hub::Error(why), _) => fix(format!("the hub at {url} answers with an error: {why}")),
+        (Hub::Foreign, _) => fix(format!(
+            "something else answers at {url}, not this instance's hub: run \
+             `agent-fleet setup --port <another port>`"
         )),
         (Hub::Down, Some(start)) => fix(format!(
             "the hub is installed as a service and does not answer at {url}: run `{start}`"
@@ -182,9 +203,7 @@ fn fleet(f: &Fleet) -> Vec<Line> {
             "the hub at {url} does not answer: it runs on another machine, start it there or \
              open the way to it"
         )),
-        (Hub::Down, None) => fix(format!(
-            "no hub answers at {url}: run `agent-fleet hub` in a pane that stays"
-        )),
+        (Hub::Down, None) => fix(format!("no hub answers at {url}: run `agent-fleet setup`")),
     });
     let up = f.hub == Hub::Up;
     let host = &f.host;
@@ -193,7 +212,7 @@ fn fleet(f: &Fleet) -> Vec<Line> {
         .is_some_and(|ago| ago < crate::state::HOST_DOWN_AFTER);
     let run_host = match &f.host_service {
         Some(start) => format!("run `{start}`"),
-        None => "run `agent-fleet host` in a pane that stays".into(),
+        None => "run `agent-fleet setup`".into(),
     };
     out.push(match (up, f.reported) {
         (false, _) => note("the host: not known while the hub does not answer"),
@@ -206,7 +225,7 @@ fn fleet(f: &Fleet) -> Vec<Line> {
     });
     if f.repos.is_empty() {
         out.push(fix(
-            "no repository is connected: run `agent-fleet repo add <owner/repo>` in its checkout",
+            "no repository is connected: run `agent-fleet setup` in its checkout",
         ));
     }
     for (slug, dir) in &f.repos {
@@ -226,10 +245,7 @@ fn fleet(f: &Fleet) -> Vec<Line> {
     out.push(match (up, &f.coordinator) {
         (false, _) => note("the coordinator: not known while the hub does not answer"),
         (true, Some(id)) => good(format!("the coordinator is up ({id})")),
-        (true, None) => fix(
-            "no coordinator is up: run `agent-fleet coordinator claude --pane <a pane at a shell \
-             prompt>`",
-        ),
+        (true, None) => fix("no coordinator is up: run `agent-fleet setup`"),
     });
     out
 }
@@ -312,7 +328,7 @@ fn settings(dir: &Path) -> Vec<Line> {
         .collect();
     if !gone.is_empty() {
         return vec![fix(format!(
-            "no {} in {}: run `agent-fleet init`",
+            "no {} in {}: run `agent-fleet setup`",
             gone.join(", "),
             dir.display()
         ))];
@@ -338,18 +354,17 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
     };
     let mut state = None;
     let hub = match client {
-        Some(c) => match c.state_within(ASK_LIMIT).await {
-            Ok(s) => {
-                state = Some(s);
+        Some(c) => match c.hub_says(ASK_LIMIT).await {
+            HubSays::State(s) => {
+                state = Some(*s);
                 Hub::Up
             }
-            Err(e) => match e.downcast_ref::<reqwest::Error>() {
-                Some(e) if e.is_connect() || e.is_timeout() => Hub::Down,
-                _ => Hub::Other,
-            },
+            HubSays::Down => Hub::Down,
+            HubSays::Foreign => Hub::Foreign,
+            HubSays::Error(why) => Hub::Error(why),
         },
         // No token here: this instance's hub never ran, so whatever listens is not it.
-        None if listens(&url) => Hub::Other,
+        None if listens(&url) => Hub::Foreign,
         None => Hub::Down,
     };
     let now = Utc::now();
@@ -378,21 +393,43 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
     })
 }
 
-/// `setup --check`. Ends the process with 1 while something is to fix.
-pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
+/// What the check and the steps both start from.
+fn machine(ctx: &Ctx) -> Result<(PathBuf, std::ffi::OsString, Vec<Found>)> {
     let dir = fleet_config::machine_dir(&ctx.cli.instance);
     let dir =
         dir.ok_or_else(|| anyhow::anyhow!("no user config dir; set AGENT_FLEET_CONFIG_DIR"))?;
     let path = std::env::var_os("PATH").unwrap_or_default();
-    // A fleet.toml that cannot be read is said under Settings; the default one is looked for.
-    let mux = fleet_config::mux_kind(&dir).unwrap_or_default();
-    let agents: Vec<Found> = setup::kinds_on_path()
+    let agents = setup::kinds_on_path()
         .into_iter()
         .map(|kind| Found {
             kind,
             signed_in: signed_in(&path, kind),
         })
         .collect();
+    Ok((dir, path, agents))
+}
+
+/// `agent-fleet setup`, and with `--remove`.
+pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Result<()> {
+    if remove {
+        let dir = fleet_config::machine_dir(&ctx.cli.instance);
+        let dir = dir.ok_or_else(|| anyhow::anyhow!("no user config dir"))?;
+        return steps::remove(ctx, &dir).await;
+    }
+    let (dir, path, agents) = machine(&ctx)?;
+    // A file that cannot be read is the steps' first line, not a guess at herdr here.
+    let mux = fleet_config::registered(&dir)
+        .ok()
+        .and_then(|_| fleet_config::mux_kind(&dir).ok());
+    let missing = setup::missing(&path, mux);
+    steps::run(ctx, &dir, answers, agents, missing).await
+}
+
+/// `setup --check`. Ends the process with 1 while something is to fix.
+pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
+    let (dir, path, agents) = machine(ctx)?;
+    // A fleet.toml that cannot be read is said under Settings; the default one is looked for.
+    let mux = fleet_config::mux_kind(&dir).unwrap_or_default();
     let looked = look_at_fleet(ctx, &dir).await?;
     let mut report = Report(vec![
         (
@@ -510,6 +547,9 @@ mod tests {
             marks(&other),
             [Mark::Good, Mark::Good, Mark::Note, Mark::Note]
         );
+        let many = [found("codex", None), found("agy", None)];
+        let lines = programs(&needed, &[], &many);
+        assert_eq!(lines[2].text, "installed, sign-in not checked: codex, agy");
         let none = programs(&needed, &[("gh", "gone".into())], &[]);
         assert_eq!(marks(&none), [Mark::Good, Mark::Fix, Mark::Fix]);
     }

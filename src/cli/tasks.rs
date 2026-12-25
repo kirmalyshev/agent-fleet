@@ -1873,6 +1873,7 @@ mod tests {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: None,
+                with_cleanup: None,
             })),
         ))
         .await
@@ -1998,6 +1999,7 @@ mod tests {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: None,
+                with_cleanup: None,
             })),
         );
         report.ts = Utc::now() - chrono::Duration::minutes(30);
