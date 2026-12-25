@@ -17,6 +17,12 @@ jobs:
     if: ${{ !contains(github.event.head_commit.message, '[ios only]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        keyboard: [stock, no-suggestions]
+    env:
+      AF_KEYBOARD: ${{ matrix.keyboard }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -49,7 +55,7 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: android
+        name: android-${{ matrix.keyboard }}
         path: ${{ runner.temp }}/work/out
 
   ios:

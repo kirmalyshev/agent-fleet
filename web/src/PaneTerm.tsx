@@ -68,6 +68,45 @@ type Props = {
   below?: ReactNode;
 };
 
+/** THROWAWAY (#1853): kept in the field so that a Backspace in an empty one still changes it. */
+const FIELD_MARK = '\u200b';
+
+/**
+ * THROWAWAY (#1853): an ordinary text field that types into the pane. What changed in it is sent:
+ * a Backspace for each character gone from its end, then the new ones.
+ */
+function FieldInput({send}: {send: (input: Input) => boolean}) {
+  const held = useRef(FIELD_MARK);
+  return (
+    <input
+      aria-label="Pane input"
+      defaultValue={FIELD_MARK}
+      autoCapitalize="off"
+      autoCorrect="off"
+      autoComplete="off"
+      spellCheck={false}
+      onInput={event => {
+        const field = event.currentTarget;
+        const before = [...held.current];
+        const after = [...field.value];
+        let same = 0;
+        while (same < before.length && same < after.length && before[same] === after[same]) same++;
+        const text = after.slice(same).join('').replaceAll(FIELD_MARK, '');
+        const sent = '\x7f'.repeat(before.length - same) + text;
+        if (sent) send(typed(sent));
+        if (!field.value) field.value = FIELD_MARK;
+        held.current = field.value;
+      }}
+      onKeyDown={event => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        send(typed('\r'));
+        event.currentTarget.value = held.current = FIELD_MARK;
+      }}
+    />
+  );
+}
+
 export function PaneTerm({agent, token, split, about, below}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input) => boolean>(() => false);
@@ -129,6 +168,8 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
     const colours = mode === 'light' ? new LightColours() : null;
     term.open(host.current!);
     answerNothing(term);
+    // THROWAWAY (#1853): on touch the field below is the only way in.
+    if (matchMedia('(any-pointer: coarse)').matches) term.textarea!.readOnly = true;
     let socket: WebSocket;
     let retry: ReturnType<typeof setTimeout>;
     let isOver = false;
@@ -283,6 +324,7 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
         {history !== null && <History text={history} {...size} mode={mode} />}
       </div>
       {below}
+      {isTouch && history === null && <FieldInput send={input => send.current(input)} />}
       {isTouch && history === null && (
         // No press takes the focus from the terminal, so the on-screen keyboard stays open.
         <HStack gap={1} wrap="wrap" onMouseDown={event => event.preventDefault()}>

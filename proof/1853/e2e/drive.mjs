@@ -97,9 +97,7 @@ const bar = label => tap(isIos ? containing(label) : containing(label));
 /** The keyboard up over the pane, without moving from the page it is on. */
 async function focusTerminal() {
   if (await driver.$(keyboardRoot).isExisting()) return;
-  // The terminal is what fills the middle of the screen.
-  const {width, height} = await driver.getWindowSize();
-  await driver.action('pointer', {parameters: {pointerType: 'touch'}}).move({x: Math.round(width / 2), y: Math.round(height * 0.3)}).down().up().perform();
+  await tap(isIos ? '//XCUIElementTypeTextField' : '(//android.widget.EditText[not(@hint="Terminal input") and not(@text="Terminal input")])[last()]');
   await driver.$(keyboardRoot).waitForExist({timeout: 15000, timeoutMsg: 'the keyboard did not open'});
   await sleep(2000);
 }
@@ -232,36 +230,42 @@ await step('06e-a-long-line', async () => {
   await keys(line);
   return got(from, line);
 });
-// In the no-suggestions mode Gboard shows no globe key: a swipe along Space changes language.
-async function otherLanguage() {
+// The globe key where Gboard shows one; in the no-suggestions mode the system's keyboard picker.
+async function otherLanguage(name) {
   if (isIos) return press('next');
-  const space = await driver.$(`${keyboardRoot}//*[@content-desc="Space" or @content-desc="Пробел"]`);
-  await driver.execute('mobile: swipeGesture', {elementId: space.elementId, direction: 'left', percent: 0.9, speed: 1500});
+  try {
+    await press('next');
+  } catch {
+    await tap('//*[@content-desc="Switch input method"]');
+    await sleep(2000);
+    await shot(`07-picker-${name}`);
+    await tap(containing(name));
+  }
   await sleep(1500);
-  await shot('07-after-swipe');
+  await shot(`07-switched-${name}`);
 }
 await step('07-cyrillic', async () => {
-  await otherLanguage();
+  await otherLanguage('Русский');
   await sleep(1000);
   const from = typed().length;
   try {
     await keys('привет мир\r');
     return await got(from, 'привет мир\r');
   } finally {
-    await otherLanguage().catch(() => {});
+    await otherLanguage('English').catch(() => {});
     await sleep(1000);
   }
 });
 // The same line ten times: how often a character is lost.
-await step('07b-ten-lines', async () => {
+await step('07b-twenty-lines-220-characters', async () => {
   const wrong = [];
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 20; i++) {
     const from = typed().length;
     await keys('git status\r');
     await got(from, 'git status\r').catch(() => wrong.push(typed().slice(from)));
   }
-  if (wrong.length) throw new Error(`${wrong.length} of 10 lines differ: ${JSON.stringify(wrong)}`);
-  return '10 of 10 exact';
+  if (wrong.length) throw new Error(`${wrong.length} of 20 lines differ: ${JSON.stringify(wrong)}`);
+  return '20 of 20 exact';
 });
 await step('07c-ten-lines-paced', async () => {
   const wrong = [];
