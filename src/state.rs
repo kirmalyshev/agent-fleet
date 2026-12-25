@@ -413,6 +413,10 @@ pub struct Host {
     /// The commit its binary was built from, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// The agent programs it knows, as its last `host.health` said; absent from a host that does
+    /// not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs: Option<Vec<crate::event::HostProgram>>,
     /// Since when that commit has been behind `origin/main`, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
@@ -2355,6 +2359,7 @@ impl State {
                             .clone()
                             .or_else(|| before.map(|h| h.with_cleanup.clone()))
                             .unwrap_or_default(),
+                        programs: d.programs.clone(),
                         ts,
                         started: d
                             .stats
@@ -6627,6 +6632,7 @@ mod tests {
                         uptime_s: u,
                         ..HostStats::default()
                     }),
+                    programs: None,
                 })),
             )
             .into_event()
@@ -6836,6 +6842,7 @@ mod tests {
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
+                    programs: None,
                 })),
             );
             e.ts += chrono::Duration::seconds(plus);
@@ -7140,6 +7147,7 @@ mod tests {
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
+                    programs: None,
                 })),
             );
             e.ts += chrono::Duration::seconds(plus);
@@ -7194,6 +7202,7 @@ mod tests {
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
+                    programs: None,
                 })),
             );
             e.ts += chrono::Duration::seconds(plus);
@@ -7253,6 +7262,7 @@ mod tests {
                 homebrew: None,
                 with_cleanup: None,
                 stats: None,
+                programs: None,
             })),
         )
         .into_event();
@@ -7277,6 +7287,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: None,
+            programs: None,
         };
         let res = |h: &str, ok: bool, commit: Option<&str>| {
             let r = if ok {
@@ -7355,6 +7366,7 @@ mod tests {
                 homebrew: None,
                 with_cleanup: None,
                 stats: None,
+                programs: None,
             })),
         )
         .into_event();
@@ -7432,6 +7444,7 @@ mod tests {
             heavy_running: None,
             homebrew: None,
             with_cleanup: None,
+            programs: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());
@@ -7496,6 +7509,33 @@ mod tests {
         assert!(!s.delivered.contains_key(a), "a new life delivered nothing");
         assert!(!s.told.contains_key(a) && !s.first_cwd.contains_key(a));
         assert!(!s.reports.contains_key(a));
+    }
+
+    /// #2007, the wire rule: a report with no program list reads as ever, and one with it too.
+    #[test]
+    fn old_and_new_shape_host_reports_both_fold() {
+        let programs = serde_json::json!([{ "kind": "claude", "source": "built-in" }]);
+        for listed in [None, Some(programs)] {
+            let mut data = serde_json::json!({
+                "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0
+            });
+            if let Some(programs) = &listed {
+                data["programs"] = programs.clone();
+            }
+            let e = crate::event::parse_strict(&serde_json::json!({
+                "id": ulid::Ulid::new().to_string(),
+                "v": 1,
+                "ts": "2026-01-01T00:00:00Z", "project": "p",
+                "actor": { "kind": "host", "id": "host:h" },
+                "type": "host.health",
+                "data": data,
+            }))
+            .unwrap()
+            .into_event();
+            let s = State::fold([&e]);
+            let got = s.hosts["h"].programs.as_ref().map(Vec::len);
+            assert_eq!(got, listed.map(|_| 1));
+        }
     }
 
     /// An older host's sample names no session, a newer one does, and a later one may carry more:

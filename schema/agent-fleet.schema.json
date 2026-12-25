@@ -1512,6 +1512,16 @@
               ],
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
+            "programs": {
+              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host; no writer sends it yet (wire phase 1).",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "The host follows `agent-fleet rename` (#711): it renames the herdr pane and its own\nrecord of it. Absent from an older host, whose agents the hub does not rename.",
               "type": [
@@ -1567,6 +1577,23 @@
             "disk_free",
             "disk_total",
             "agents"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -7418,6 +7445,16 @@
                 "null"
               ]
             },
+            "programs": {
+              "description": "The agent programs it knows, as its last `host.health` said; absent from a host that does\nnot say.",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
               "type": "boolean"
@@ -7470,6 +7507,23 @@
             "disk_total",
             "agents",
             "ts"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
