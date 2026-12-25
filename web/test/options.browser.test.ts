@@ -227,6 +227,19 @@ suite('the options of a question', {concurrency: availableParallelism()}, () => 
       }));
   }
 
+  // The heights the buttons had before their words were centred.
+  for (const [width, one, two] of [[1440, 32, 50], [390, 44, 58]] as const) {
+    test(`a button is no higher than its lines need at ${width} px`, () =>
+      open(width, ['Merge', width < 768 ? 'Keep every month of the old import files, their logs, the co' : 'Keep every month of the old import files, their logs, the copies of the copies and the reports that go with them, for good'], async (_, __, card) => {
+        const short = (await box(card.getByRole('button', {name: /^Merge/}))).height;
+        assert.ok(short <= one, `one line: ${short}`);
+        if (!isPhone(width)) assert.ok(short <= (await box(send(card))).height, `${short}, higher than Send`);
+        const long = card.getByRole('button', {name: /^Keep/});
+        const high = (await box(long)).height;
+        assert.ok(high > one && high <= two, `two lines: ${high}`);
+      }));
+  }
+
   test('the key cap of a one-line button is drawn whole', () =>
     open(1440, ['Hold', 'Pay'], async (_, __, card) => {
       const over = await card.locator('[data-choices] kbd').first().evaluate(kbd => {

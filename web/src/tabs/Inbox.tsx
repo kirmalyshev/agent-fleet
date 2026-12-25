@@ -280,11 +280,12 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
 }
 
 /**
- * A label's box from its capitals' top to its baseline, so that the button centres what is seen: some
- * fonts put their letters high in the line. The equal padding holds what goes below the baseline,
- * which the button would cut off.
+ * A label's box from its capitals' middle outwards, so that the button centres what is seen: some
+ * fonts put their letters high in the line. The trimmed box and its padding are as high as the lines
+ * were, and the padding holds what goes below the baseline, which the button would cut off. A
+ * browser that cannot trim keeps the plain lines.
  */
-const CAPS_MIDDLE = {textBox: 'trim-both cap alphabetic', paddingBlock: '0.35em'} as CSSProperties;
+const CAPS_MIDDLE = CSS.supports('text-box', 'trim-both cap alphabetic') ? ({textBox: 'trim-both cap alphabetic', paddingBlock: 'calc((1lh - 1cap) / 2)'} as CSSProperties) : undefined;
 
 type Choice = {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean; isFinger?: boolean};
 
@@ -319,7 +320,7 @@ function OptionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) 
         variant={isFinger && i === recommended ? 'primary' : 'secondary'}
         label={[shown(label), marks, detail && shown(detail)].filter(Boolean).join(', ')}
         aria-keyshortcuts={isFinger || i > 8 ? undefined : String(i + 1)}
-        style={{height: 'auto', minHeight: 'var(--size-element-sm)', minWidth: 'var(--size-element-sm)', maxWidth: '100%', paddingBlock: 'var(--spacing-2)', borderRadius: 16, whiteSpace: 'normal', textAlign: 'start'}}
+        style={{height: 'auto', minHeight: 'var(--size-element-sm)', minWidth: 'var(--size-element-sm)', maxWidth: '100%', paddingBlock: detail ? 'var(--spacing-2)' : 'var(--spacing-1)', borderRadius: 16, whiteSpace: 'normal', textAlign: 'start'}}
         onClick={() => onChoose(option)}>
         {/* By the baseline: the number stands on the first line of a long label. */}
         <HStack gap={1.5} style={{alignItems: 'baseline'}}>
