@@ -46,8 +46,11 @@ const AgentName = ({agent, to, isGone, isStrong}: {agent: string; to: string | n
   return to ? <Link href={to}>{name}</Link> : name;
 };
 
+/** The tag of a lead that is gone; how long, where the hub knows. */
+const gone = (lead: Lead, now: number) => (lead.goneSince ? `Gone for ${brief(lead.goneSince, now)}` : 'Gone');
 const isProposed = (row: GoalRow) => row.waits?.ask === 'accept';
 const markedAs = (row: GoalRow) => (isProposed(row) ? ('proposed' as const) : row.mark);
+const asksToAccept = (row: GoalRow) => isProposed(row) && !row.notAGoal;
 const Proposed = () => <Token size="sm" label="Proposed" />;
 const Nobody = ({isQuiet}: {isQuiet: boolean}) => (isQuiet ? <Dim>Nobody yet</Dim> : <Tagged label="Nobody yet" />);
 
@@ -56,14 +59,15 @@ function note({behind, notLooked}: GoalRow): string | null {
   if (behind) return `works to version ${behind.works}, version ${behind.current} is current`;
   return notLooked ? `${plural(notLooked.tasks, 'task')} not looked at since version ${notLooked.since}` : null;
 }
-const waitsSays = ({waits, notAGoal}: GoalRow) => (notAGoal ? '' : waits?.ask === 'accept' ? 'Accept it?' : !waits?.n ? '' : waits.ask === 'close' ? 'Close it?' : waits.ask === 'change' ? 'Change it?' : String(waits.n));
+/** What waits for the person, in orange; "Accept it?" of a proposed goal stands apart. */
+const waitsSays = ({waits, notAGoal}: GoalRow) => (notAGoal || !waits?.n ? '' : waits.ask === 'close' ? 'Close it?' : waits.ask === 'change' ? 'Change it?' : String(waits.n));
 
 function LeadCell({lead, noteLine, paneOf, now, isQuiet}: {lead?: Lead; noteLine: string | null; paneOf: Paneof; now: number; isQuiet: boolean}) {
   if (!lead) return <Nobody isQuiet={isQuiet} />;
   return (
     <VStack gap={0.5}>
-      <AgentName agent={lead.agent} to={lead.goneSince ? null : paneOf(lead.agent)} isGone={!!lead.goneSince} />
-      {lead.goneSince ? <Tagged label={`Gone for ${brief(lead.goneSince, now)}`} /> : noteLine && <Yellow>{noteLine}</Yellow>}
+      <AgentName agent={lead.agent} to={lead.gone ? null : paneOf(lead.agent)} isGone={!!lead.gone} />
+      {lead.gone ? <Tagged label={gone(lead, now)} /> : noteLine && <Yellow>{noteLine}</Yellow>}
     </VStack>
   );
 }
@@ -91,7 +95,7 @@ function GoalLink({row, skew}: {row: GoalRow; skew: number}) {
 }
 
 const numbers = <T,>(row: (item: T) => GoalRow | undefined, now: number): Column<T & {key: string}>[] => [
-  {key: 'waits', header: 'Waits for you', width: 120, isFixed: true, end: true, cell: item => <Text weight="semibold">{row(item) && <span style={{color: isProposed(row(item)!) ? undefined : 'var(--color-text-orange)'}}>{waitsSays(row(item)!)}</span>}</Text>},
+  {key: 'waits', header: 'Waits for you', width: 120, isFixed: true, end: true, cell: item => <Text weight="semibold">{row(item) && <><span style={{color: 'var(--color-text-orange)'}}>{waitsSays(row(item)!)}</span>{asksToAccept(row(item)!) && ` ${waitsSays(row(item)!) ? '· ' : ''}Accept it?`}</>}</Text>},
   {key: 'done', header: 'Tasks done', width: 104, isFixed: true, end: true, cell: item => {
     const r = row(item);
     return r && (r.tasks.all ? <Text hasTabularNumbers>{`${r.tasks.done} of ${r.tasks.all}`}</Text> : <Text color="secondary">No task yet</Text>);
@@ -124,14 +128,15 @@ function PhoneGoal({row, lead, now, skew, isLeadNamed = true}: {row: GoalRow; le
       description={
         <VStack gap={0.5}>
           {isProposed(row) && <HStack><Proposed /></HStack>}
-          {isLeadNamed && lead && <Text type="code" color={lead.goneSince ? 'secondary' : 'primary'} wordBreak="break-word">{short(lead.agent)}</Text>}
+          {isLeadNamed && lead && <Text type="code" color={lead.gone ? 'secondary' : 'primary'} wordBreak="break-word">{short(lead.agent)}</Text>}
           {isLeadNamed && !lead && <Nobody isQuiet={isProposed(row)} />}
-          {lead?.goneSince ? <Tagged label={`Gone for ${brief(lead.goneSince, now)}`} /> : line && <Yellow>{line}</Yellow>}
+          {lead?.gone ? <Tagged label={gone(lead, now)} /> : line && <Yellow>{line}</Yellow>}
           <Dim>
             {!!waitsSays(row) && (
-              <span style={{color: isProposed(row) ? 'var(--color-text-primary)' : 'var(--color-text-orange)', fontWeight: 600}}>{row.waits!.ask ? waitsSays(row) : `${row.waits!.n} wait${row.waits!.n === 1 ? 's' : ''} for you`}</span>
+              <span style={{color: 'var(--color-text-orange)', fontWeight: 600}}>{row.waits!.ask && !isProposed(row) ? waitsSays(row) : `${row.waits!.n} wait${row.waits!.n === 1 ? 's' : ''} for you`}</span>
             )}
-            {[waitsSays(row) ? '' : null, row.tasks.all ? `${row.tasks.done} of ${row.tasks.all} done` : 'No task yet', row.tasks.blocked ? `${row.tasks.blocked} blocked` : null].filter(s => s !== null).join(' · ')}
+            {asksToAccept(row) && <span style={{color: 'var(--color-text-primary)', fontWeight: 600}}>{`${waitsSays(row) ? ' · ' : ''}Accept it?`}</span>}
+            {[waitsSays(row) || asksToAccept(row) ? '' : null, row.tasks.all ? `${row.tasks.done} of ${row.tasks.all} done` : 'No task yet', row.tasks.blocked ? `${row.tasks.blocked} blocked` : null].filter(s => s !== null).join(' · ')}
           </Dim>
           {!!row.stillDays && <Tagged label={`Has not moved for ${row.stillDays} days`} />}
         </VStack>
@@ -151,6 +156,8 @@ function ByProject({goals, filter, paneOf, now, skew}: ListProps) {
   const {isMobile} = useAppShellMobile();
   const leadOf = new Map(goals.byLead.flatMap(g => g.goals.map(id => [id, g.lead] as const)));
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)));
+  // Every goal ended: leads with none still stand in "By lead".
+  if (!goals.rows.length) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
   if (!shown.length) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
   return (
     <>
@@ -207,7 +214,7 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
   const noGoal = (since: string) => <Tagged label={`No goal, started ${ago(since, now)}`} />;
   // A proposed goal nobody answers for is no goal that waits for somebody: it stands in a group of
   // its own, below those, as nothing is wrong with it.
-  const isAlone = (g: (typeof groups)[number]) => !g.lead || !!g.lead.goneSince;
+  const isAlone = (g: (typeof groups)[number]) => !g.lead || !!g.lead.gone;
   const part = (g: (typeof groups)[number], rows: GoalRow[]) => (rows.length ? [{...g, rows}] : []);
   const unanswered = groups.filter(isAlone).flatMap(g => part(g, g.rows.filter(r => !isProposed(r))));
   const below = [...groups.filter(isAlone).flatMap(g => part(g, g.rows.filter(isProposed))), ...groups.filter(g => !isAlone(g) || !g.rows.length)];
@@ -228,16 +235,16 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
           </Card>
         )}
         {below.map(g => {
-          const pane = g.lead && !g.lead.goneSince ? paneOf(g.lead.agent) : null;
+          const pane = g.lead && !g.lead.gone ? paneOf(g.lead.agent) : null;
           return (
             <Card key={`${g.at}:${g.rows[0]?.id}`} padding={0}>
               <List hasDividers density="spacious">
                 <ListItem
                   align="first-line"
-                  startContent={g.lead && !g.lead.goneSince ? mark(g.lead) : undefined}
+                  startContent={g.lead && !g.lead.gone ? mark(g.lead) : undefined}
                   href={pane ?? undefined}
                   label={g.lead ? <Text type="code" weight="semibold" wordBreak="break-word">{short(g.lead.agent)}</Text> : <Nobody isQuiet={g.rows.every(isProposed)} />}
-                  description={g.lead?.goneSince ? <Tagged label={`Gone for ${brief(g.lead.goneSince, now)}`} /> : g.noGoalSince ? noGoal(g.noGoalSince) : undefined}
+                  description={g.lead?.gone ? <Tagged label={gone(g.lead, now)} /> : g.noGoalSince ? noGoal(g.noGoalSince) : undefined}
                   endContent={pane ? <HStack gap={1} vAlign="center"><Text type="supporting" color="secondary">Open pane</Text><Icon icon={ChevronRight} color="secondary" size="sm" /></HStack> : undefined}
                 />
                 {g.rows.map(r => <PhoneGoal key={r.id} row={r} lead={g.lead} now={now} skew={skew} isLeadNamed={false} />)}
@@ -263,10 +270,10 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
         {key: 'lead', header: 'Lead', width: 254, isFixed: true, cell: ({lead, isFirst, row}) =>
           isFirst && (!lead ? <Nobody isQuiet={!!row && isProposed(row)} /> : (
             <HStack gap={2} vAlign="start">
-              {!lead.goneSince && <span style={{paddingTop: 'var(--spacing-0-5)'}}>{mark(lead)}</span>}
+              {!lead.gone && <span style={{paddingTop: 'var(--spacing-0-5)'}}>{mark(lead)}</span>}
               <VStack gap={0.5}>
-                <AgentName agent={lead.agent} to={lead.goneSince ? null : paneOf(lead.agent)} isGone={!!lead.goneSince} isStrong />
-                {lead.goneSince && <Tagged label={`Gone for ${brief(lead.goneSince, now)}`} />}
+                <AgentName agent={lead.agent} to={lead.gone ? null : paneOf(lead.agent)} isGone={!!lead.gone} isStrong />
+                {lead.gone && <Tagged label={gone(lead, now)} />}
               </VStack>
             </HStack>
           ))},
@@ -274,7 +281,7 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
           row ? (
             <VStack gap={0.5}>
               <GoalLink row={row} skew={skew} />
-              {!row.lead?.goneSince && note(row) && <div style={{paddingInlineStart: 'var(--spacing-6)'}}><Yellow>{note(row)!}</Yellow></div>}
+              {!row.lead?.gone && note(row) && <div style={{paddingInlineStart: 'var(--spacing-6)'}}><Yellow>{note(row)!}</Yellow></div>}
             </VStack>
           ) : noGoalSince && noGoal(noGoalSince)},
         ...numbers<LeadRow>(r => r.row, now),
@@ -402,7 +409,7 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
 function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: number}) {
   const {isMobile} = useAppShellMobile();
   const {lead, behind, said, words} = goal;
-  const pane = lead && !lead.goneSince ? paneOf(lead.agent) : null;
+  const pane = lead && !lead.gone ? paneOf(lead.agent) : null;
   if (goal.phase !== 'open' && goal.phase !== 'closing' && !lead) return null;
   const acts = pane && <HStack><Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Open pane" href={pane} /></HStack>;
   return (
@@ -411,13 +418,13 @@ function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: num
         <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
           <Words>
             {lead ? (
-              <><Text type="code" weight="semibold" color={lead.goneSince ? 'secondary' : undefined}>{short(lead.agent)}</Text>{lead.goneSince ? '' : ' answers for this goal'}</>
+              <><Text type="code" weight="semibold" color={lead.gone ? 'secondary' : undefined}>{short(lead.agent)}</Text>{lead.gone ? '' : ' answers for this goal'}</>
             ) : 'Nobody answers for this goal yet'}
           </Words>
           {!isMobile && acts}
         </HStack>
-        {lead?.goneSince && <Tagged label={`Gone for ${brief(lead.goneSince, now)}: nobody answers for this goal`} />}
-        {behind && !lead?.goneSince && (
+        {lead?.gone && <Tagged label={`${gone(lead, now)}: nobody answers for this goal`} />}
+        {behind && lead && !lead.gone && (
           <div style={{borderInlineStart: '3px solid var(--color-text-yellow)', paddingInlineStart: 'var(--spacing-3)'}}>
             {behind.works !== words.version && (
               <Text display="block" weight="semibold">
@@ -516,10 +523,9 @@ function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lea
 }
 
 /** In the version line's place on a proposed goal: who proposed it, and what can be said to it. */
-function ProposedLine({goal, row, token, now, skew}: {goal: GoalPage; row?: GoalRow; token: string; now: number; skew: number}) {
+function ProposedLine({goal, row, token, now, skew, onReword}: {goal: GoalPage; row?: GoalRow; token: string; now: number; skew: number; onReword: () => void}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? ('md' as const) : ('sm' as const);
-  const [isReword, setReword] = useState(false);
   const not = useNotAGoal(goal.id, row);
   if (not.away) return <NotAGoalLine id={goal.id} {...not} skew={skew} />;
   // Written already, and this page's own copy of the goal is a moment older.
@@ -532,12 +538,11 @@ function ProposedLine({goal, row, token, now, skew}: {goal: GoalPage; row?: Goal
         <Text display="block">{`by ${by === 'coordinator' ? 'the coordinator' : by}, ${ago(goal.words.at, now)}`}</Text>
         <HStack gap={2} wrap="wrap">
           <Accept key={goal.words.version} goal={goal} token={token} />
-          <Button size={size} variant="secondary" label="Reword" onClick={() => setReword(true)} />
+          <Button size={size} variant="secondary" label="Reword" onClick={onReword} />
           <Button size={size} variant="secondary" label="Not a goal" onClick={() => sayNotAGoal(goal.id, goal.words.text)} />
         </HStack>
       </HStack>
       {not.mine?.phase === 'failed' && <Banner status="error" title={`Not saved: ${not.mine.error}`} endContent={<Button size={size} variant="primary" label="Try again" onClick={() => sayNotAGoal(goal.id, goal.words.text)} />} />}
-      {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}
     </VStack>
   );
 }
@@ -550,6 +555,8 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
   const paneOf = usePanes(token, goal !== null);
   const top = useRef<HTMLDivElement>(null);
   const isDrawn = goal !== null;
+  // By the goal alone: accepted or ended elsewhere, the window and what is typed in it stay.
+  const [isReword, setReword] = useState(false);
   useEffect(() => {
     opened = id;
     // Gone to another tab: coming to Goals later is no way back, and takes no focus.
@@ -577,7 +584,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
   return (
     <VStack gap={6}>
       <VStack gap={3}>
-        <Crumb project={goal.project} end={<ChangeGoal goal={goal} token={token} />} />
+        <Crumb project={goal.project} end={<ChangeGoal goal={goal} token={token} onReword={() => setReword(true)} />} />
         <VStack gap={2}>
           <div ref={top} tabIndex={-1} style={{outline: 'none'}}>
             <Heading level={isMobile ? 2 : 1} accessibilityLevel={1} wordBreak="break-word">{head}</Heading>
@@ -588,7 +595,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
               <b>Reached when: </b>{words.known}
             </Text>
           )}
-          {goal.phase === 'proposed' ? <ProposedLine goal={goal} row={board.goals!.rows.find(r => r.id === id)} token={token} now={now} skew={skew} /> : (
+          {goal.phase === 'proposed' ? <ProposedLine goal={goal} row={board.goals!.rows.find(r => r.id === id)} token={token} now={now} skew={skew} onReword={() => setReword(true)} /> : (
             <HStack gap={3} vAlign="center" wrap="wrap">
               {isEnded && <Token size="sm" color={goal.phase === 'reached' ? 'green' : 'default'} label={goal.phase === 'reached' ? 'Reached' : 'Dropped'} />}
               <Text display="block">
@@ -603,6 +610,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
       <WaitsForYou goal={goal} board={board} token={token} now={now} />
       <LeadCard goal={goal} paneOf={paneOf} now={now} />
       <Facts goal={goal} now={now} />
+      {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}
       <Tasks tasks={goal.tasks} lead={goal.lead} board={board} paneOf={paneOf} now={now} />
     </VStack>
   );

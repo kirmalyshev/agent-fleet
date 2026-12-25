@@ -161,3 +161,44 @@ test('the Goals file is asked for when a goal can be shown, and a failure says s
   }, /500/);
 });
 
+// What the hub sends when every goal has ended, and for unlooked tasks under a goal with no lead.
+test('leads with no goal and no open goal: By project says so, and no filter is blamed', () => {
+  board = {...board, goals: {...withGoals().goals!, rows: [], projects: [], byLead: [{lead: {agent: agent('stock-lead')}, goals: [], noGoalSince: new Date().toISOString()}]}};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('heading', {name: 'No open goal'}).waitFor();
+    await tab.getByRole('radio', {name: 'By lead'}).click();
+    await tab.getByText('stock-lead').waitFor();
+  });
+});
+
+test('a goal with no lead is not said to be unconfirmed', () => {
+  page = {...goalPage(), lead: undefined, behind: {notLooked: 2}, said: undefined};
+  return open(`#goals/${CHECKOUT}`, {...COMPUTER, storageState: {cookies: [], origins: []}}, async tab => {
+    await tab.getByLabel('Token').fill('good');
+    await tab.keyboard.press('Enter');
+    await tab.getByText('Nobody answers for this goal yet').waitFor();
+    assert.equal(await tab.getByText('Has not confirmed', {exact: false}).count(), 0);
+  });
+});
+
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  test(`at ${width} px: a lead gone with no date, and a proposed goal that also asks`, () => {
+    const goals = withGoals().goals!;
+    const change = (r: (typeof goals.rows)[number]) =>
+      r.id === 'goal:no-downtime' ? {...r, lead: {agent: r.lead!.agent, gone: true as const}} : r.id === 'goal:gift-to-another' ? {...r, waits: {n: 1, ask: 'accept' as const}} : r;
+    board = {...board, goals: {...goals, rows: goals.rows.map(change), byLead: goals.byLead.map(g => (g.lead?.gone ? {...g, lead: {agent: g.lead.agent, gone: true as const}} : g))}};
+    page = {...goalPage(), lead: {agent: agent('release-lead'), gone: true}};
+    return open('#tab=goals&token=good', options, async tab => {
+      await tab.getByText('Gone', {exact: true}).first().waitFor();
+      assert.equal(await tab.getByText('Gone for', {exact: false}).count(), 0);
+      await tab.getByText('Accept it?', {exact: false}).first().waitFor();
+      const asking = tab.locator('tr, li').filter({hasText: 'A gift can be sent'}).first();
+      assert.match((await asking.textContent())!, width === 390 ? /1 wait for you · Accept it\?|1 waits for you · Accept it\?/ : /1 · Accept it\?/);
+      await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+      await tab.getByText('Gone: nobody answers for this goal').waitFor();
+      await fits(tab);
+    });
+  });
+}
+

@@ -36,7 +36,7 @@ export function goalsBoard(): GoalsBoard {
     row('gift-to-another', 'storefront', GIFT, 0, 3, 5, {mark: 'none', waits: {n: 0, ask: 'accept'}}),
     row('firm-invoices', 'storefront', 'A firm gets its invoice without asking for it.', 0, 2, 5, {mark: 'none', lead: lead('prices-lead'), waits: {n: 0, ask: 'accept'}}),
     row('returns', 'storefront', 'Returns work without writing to support.', 0, 0, 35, {mark: 'none'}),
-    row('no-downtime', 'storefront', 'The site is never down for a release.', 4, 7, H, {lead: {...lead('release-lead'), goneSince: ago(6 * H)}}),
+    row('no-downtime', 'storefront', 'The site is never down for a release.', 4, 7, H, {lead: {...lead('release-lead'), gone: true, goneSince: ago(6 * H)}}),
     row('buy-without-seeing', 'storefront', 'Someone who cannot see can buy without help.', 3, 8, 6 * D, {mark: 'stuck', lead: lead('accessibility-lead'), tasks: {done: 3, all: 8, blocked: 1}, stillDays: 6}),
     row('old-shop-off', 'storefront', 'The old shop can be switched off.', 38, 64, 25, {lead: lead('old-shop-move-lead'), tasks: {done: 38, all: 64, blocked: 2}}),
     row('support-view', 'storefront', 'Support sees what the customer sees.', 5, 6, 3 * H, {lead: lead('support-tools-lead')}),
@@ -57,7 +57,7 @@ export function goalsBoard(): GoalsBoard {
     ],
     byLead: [
       {goals: [GIFT_ID, 'goal:returns']},
-      {lead: {...lead('release-lead'), goneSince: ago(6 * H)}, goals: ['goal:no-downtime']},
+      {lead: {...lead('release-lead'), gone: true, goneSince: ago(6 * H)}, goals: ['goal:no-downtime']},
       ...['store-app-lead', 'checkout-lead', 'page-speed-lead', 'search-lead', 'accessibility-lead'].map(group),
       {lead: lead('stock-lead'), goals: [], noGoalSince: ago(3 * H)},
       ...['support-tools-lead', 'prices-lead', 'old-shop-move-lead'].map(group),

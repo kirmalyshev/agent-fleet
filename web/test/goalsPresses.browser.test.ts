@@ -9,13 +9,15 @@ import {fakeHub, overflow} from './harness.ts';
 
 let board: Board = withGoals();
 let page = goalPage();
+let gift = proposedPage();
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
-  if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? proposedPage() : page;
+  if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? gift : page;
 });
 beforeEach(() => {
   board = withGoals();
   page = goalPage();
+  gift = proposedPage();
 });
 
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -46,6 +48,8 @@ for (const options of [PHONE, COMPUTER]) {
     at(goal, options, async (tab, sent, answer) => {
       await tab.getByRole('button', {name: 'Change', exact: true}).click();
       await tab.getByRole('menuitem', {name: 'Reword'}).click();
+      assert.equal(await tab.getByRole('button', {name: 'Save'}).isDisabled(), true);
+      await tab.getByLabel('How we will know it').fill('In under a minute.');
       await tab.getByLabel('Why (you can leave it empty)').fill('Faster');
       answer(500, {error: 'the log is locked'});
       await tab.getByRole('button', {name: 'Save'}).click();
@@ -56,7 +60,7 @@ for (const options of [PHONE, COMPUTER]) {
       await tab.getByRole('dialog').waitFor({state: 'detached'});
       assert.equal(sent.length, 2);
       assert.equal(sent[0].press, sent[1].press);
-      assert.deepEqual(without(sent[1]), {do: 'reword', goal: CHECKOUT, on: 3, text: WORDS, known: page.words.known, why: 'Faster'});
+      assert.deepEqual(without(sent[1]), {do: 'reword', goal: CHECKOUT, on: 3, text: WORDS, known: 'In under a minute.', why: 'Faster'});
     }, /500/));
 
 }
@@ -192,6 +196,7 @@ test('a phone’s menu rows are a finger high, and a failed window keeps Save in
     await tab.waitForTimeout(600);
     for (const row of await tab.getByRole('menuitem').all()) assert.ok((await row.boundingBox())!.height >= 44, String((await row.boundingBox())!.height));
     await tab.getByRole('menuitem', {name: 'Reword'}).click();
+    await tab.getByLabel('How we will know it').fill('In under a minute.');
     answer(500, {error: 'the log is locked'});
     const save = tab.getByRole('button', {name: 'Save'});
     await save.click();
@@ -212,4 +217,48 @@ test('rewording a proposed goal accepts it with the same press', () =>
     assert.equal(sent[0].accept, true);
     assert.equal(sent[0].do, 'reword');
   }));
+
+test('words that come while the window is open are shown, and the press stands on the ones it opened with', () =>
+  at(goal, COMPUTER, async (tab, sent, answer) => {
+    await tab.getByRole('button', {name: 'Change', exact: true}).click();
+    await tab.getByRole('menuitem', {name: 'Reword'}).click();
+    await tab.getByLabel('What should be true in the end').fill('My own words.');
+    const theirs = {version: 4, text: 'The lead’s words.', known: page.words.known};
+    page = {...page, words: {...page.words, ...theirs, by: 'agent:studio/acme/checkout-lead'}};
+    await tab.clock.runFor(4000);
+    await tab.getByText('New words came while you wrote: version 4').waitFor();
+    await tab.getByText('“The lead’s words.”', {exact: false}).waitFor();
+    assert.equal(await tab.getByLabel('What should be true in the end').inputValue(), 'My own words.');
+    answer(409, {error: 'the words changed', now: new Date().toISOString(), newest: theirs});
+    await tab.getByRole('button', {name: 'Save'}).click();
+    await tab.getByText('Not saved: the words changed').waitFor();
+    assert.equal(sent[0].on, 3);
+    // The refusal showed them: the next press stands on them.
+    answer(200, {now: new Date().toISOString()});
+    await tab.getByRole('button', {name: 'Save'}).click();
+    await tab.getByRole('dialog').waitFor({state: 'detached'});
+    assert.equal(sent[1].on, 4);
+    assert.equal(sent[1].text, 'My own words.');
+  }, /409/));
+
+test('the window stays when the goal is accepted or ends elsewhere', () => {
+  return at(`goals/${GIFT_ID}`, COMPUTER, async tab => {
+    await tab.getByRole('button', {name: 'Reword'}).click();
+    await tab.getByLabel('What should be true in the end').fill('Typed, not sent.');
+    gift = {...proposedPage(), phase: 'open'};
+    await tab.clock.runFor(4000);
+    await tab.getByRole('button', {name: 'Save', exact: true}).waitFor();
+    gift = {...proposedPage(), phase: 'dropped'};
+    await tab.clock.runFor(4000);
+    assert.equal(await tab.getByLabel('What should be true in the end').inputValue(), 'Typed, not sent.');
+  });
+});
+
+test('the lead’s words about a close show when no task is left', () => {
+  page = {...page, closing: {...closing(), left: []}};
+  return at(goal, COMPUTER, async tab => {
+    await tab.getByText('It is nicer to have', {exact: false}).waitFor();
+    assert.equal(await tab.getByText('You can open it again later.').count(), 0);
+  });
+});
 

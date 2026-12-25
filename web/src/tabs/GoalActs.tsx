@@ -61,8 +61,8 @@ export function Failed({press, again = true}: {press: Press; again?: boolean}) {
   );
 }
 
-/** A window over the page. It closes by itself once the hub took the press. */
-/** The middle scrolls on a short screen; the title and `foot` stay. */
+/** A window over the page, closed by itself once the hub took the press. Its middle scrolls on a
+ *  short screen; the title and `foot` stay. */
 function Window({title, onClose, children, foot}: {title: string; onClose: () => void; children: ReactNode; foot: ReactNode}) {
   const {isMobile} = useAppShellMobile();
   return (
@@ -87,17 +87,25 @@ const Note = ({children}: {children: string}) => <Text type="supporting" color="
 
 type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
 
+/** It stands on the words it was opened with: what somebody else writes meanwhile is shown here,
+ *  and only a refusal that showed the newest words moves it on to them. */
 export function Reword({goal, token, onClose}: WindowProps) {
-  const [text, setText] = useState(goal.words.text);
-  const [known, setKnown] = useState(goal.words.known ?? '');
+  const [opened] = useState(goal.words);
+  const [text, setText] = useState(opened.text);
+  const [known, setKnown] = useState(opened.known ?? '');
   const [why, setWhy] = useState('');
   const press = usePress(token);
   // Who writes a proposed goal's words wants the goal: one press does both.
   const isProposed = goal.phase === 'proposed';
-  // Refused for older words: the next press stands on the ones the hub gave back.
-  const on = (press.state.at === 'failed' && press.state.newest?.version) || goal.words.version;
+  const refused = press.state.at === 'failed' ? press.state.newest : undefined;
+  const [base, setBase] = useState<{version: number; text: string; known?: string}>(opened);
+  if (refused && refused.version > base.version) setBase(refused);
+  const newer = goal.words.version > base.version ? goal.words : undefined;
+  const isSame = text.trim() === base.text && known.trim() === (base.known ?? '');
+  const on = base.version;
   return (
-    <Window title="Reword the goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label={isProposed ? 'Save and accept' : 'Save'} isOff={!text.trim()} onPress={() => void press.send({do: 'reword', goal: goal.id, on, text: text.trim(), known: known.trim(), why: why.trim() || undefined, accept: isProposed || undefined}, onClose)} /></>}>
+    <Window title="Reword the goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label={isProposed ? 'Save and accept' : 'Save'} isOff={!text.trim() || (isSame && !isProposed)} onPress={() => void press.send({do: 'reword', goal: goal.id, on, text: text.trim(), known: known.trim(), why: why.trim() || undefined, accept: isProposed || undefined}, onClose)} /></>}>
+      {newer && <Banner status="warning" title={`New words came while you wrote: version ${newer.version}`} description={`“${newer.text}”${newer.known ? ` Reached when: ${newer.known}` : ''}`} />}
       <TextArea label="What should be true in the end" value={text} onChange={setText} rows={3} maxLength={MAX_CHARS.text} />
       <TextArea label="How we will know it" value={known} onChange={setKnown} rows={3} maxLength={MAX_CHARS.known} />
       <TextArea label="Why (you can leave it empty)" value={why} onChange={setWhy} rows={1} maxLength={MAX_CHARS.why} />
@@ -112,15 +120,15 @@ function End({goal, outcome, token, onClose}: WindowProps & {outcome: 'reached' 
   return (
     <Window title={outcome === 'reached' ? 'Close this goal as reached?' : 'Give this goal up?'} onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label={outcome === 'reached' ? 'Yes, close it' : 'Give it up'} onPress={() => void press.send({do: 'close', goal: goal.id, outcome}, onClose)} /></>}>
       <Words>{goal.words.text}</Words>
-      <Note>{`${open ? `${plural(open, 'open task')} ${open === 1 ? 'stays open and becomes' : 'stay open and become'} work with no goal. Nothing is cancelled. ` : ''}You can open it again later.`}</Note>
+      {open > 0 && <Note>{`${plural(open, 'open task')} ${open === 1 ? 'stays open and becomes' : 'stay open and become'} work with no goal. Nothing is cancelled.`}</Note>}
     </Window>
   );
 }
 
 /** "Change" on a goal's page. An ended goal has none. */
-export function ChangeGoal({goal, token}: {goal: GoalPage; token: string}) {
+export function ChangeGoal({goal, token, onReword}: {goal: GoalPage; token: string; onReword: () => void}) {
   const {isMobile} = useAppShellMobile();
-  const [open, setOpen] = useState<'reword' | 'reached' | 'dropped' | null>(null);
+  const [open, setOpen] = useState<'reached' | 'dropped' | null>(null);
   // A proposed goal has its own buttons, in the version line's place.
   if (goal.phase !== 'open' && goal.phase !== 'closing') return null;
   const props = {goal, token, onClose: () => setOpen(null)};
@@ -130,13 +138,12 @@ export function ChangeGoal({goal, token}: {goal: GoalPage; token: string}) {
         button={{label: 'Change', variant: 'secondary', size: isMobile ? 'md' : 'sm'}}
         alignment="end"
         items={[
-          {label: 'Reword', onClick: () => setOpen('reword')},
+          {label: 'Reword', onClick: onReword},
           {label: 'Close it myself', onClick: () => setOpen('reached')},
           {label: 'Give it up', onClick: () => setOpen('dropped')},
         ]}
       />
-      {open === 'reword' && <Reword {...props} />}
-      {(open === 'reached' || open === 'dropped') && <End {...props} outcome={open} />}
+      {open && <End {...props} outcome={open} />}
     </>
   );
 }
@@ -252,10 +259,10 @@ export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing
                 {t.url && t.ref && <ExtLink type="supporting" href={t.url} style={isMobile ? TALL : undefined}>{t.ref}</ExtLink>}
               </HStack>
             ))}
-            {closing.why && <Dim>{`The lead: “${closing.why}”`}</Dim>}
             <Words>{`If you close the goal, ${left.length === 1 ? 'this task stays open and becomes' : 'these tasks stay open and become'} work with no goal. Nothing is cancelled.`}</Words>
           </VStack>
         )}
+        {closing.why && <Dim>{`The lead: “${closing.why}”`}</Dim>}
         <Failed press={press} />
         {isNo ? (
           <VStack gap={2}>
@@ -271,7 +278,6 @@ export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing
             <Button label="Not yet…" variant="secondary" isDisabled={press.isOff} onClick={() => setNo(true)} />
           </HStack>
         )}
-        {!isNo && <Dim>You can open it again later.</Dim>}
       </VStack>
     </Card>
   );
