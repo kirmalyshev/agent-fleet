@@ -129,7 +129,7 @@ test('a link opens filtered and ordered, and a text filter typed elsewhere joins
 });
 
 test('nothing matching says so and can be cleared; a phone sorts by the title under Task, without scrolling sideways', async () => {
-  await open('#tab=tasks&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+  await open('#tab=tasks&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
     await tab.getByRole('table').waitFor();
     assert.ok((await header(tab, 'Task').boundingBox())!.height >= 44);
     await header(tab, 'Task').getByText('Task', {exact: true}).tap();

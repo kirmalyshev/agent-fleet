@@ -37,14 +37,14 @@ function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columns
         {columns.map((d, i) => (
           <button key={d.day} type="button" tabIndex={i === Math.min(stop, columns.length - 1) ? 0 : -1}
             aria-label={`${name(d.day)}: ${said(d)}`} onKeyDown={event => move(event, i)}
-            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 2, borderRadius: 'var(--radius-data-key)'}}
+            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 2}}
             {...point(`${name(d.day, false)}: ${said(d)}`, [
               ...d.parts.map(p => [p.name, size(p.bytes)] as [string, string]),
               ...(d.bytes ? [['Cleanups', String(d.cleanups)] as [string, string]] : []),
             ])}>
             {/* The first group stands on the baseline. */}
             {d.parts.toReversed().map(p => (
-              <span key={p.group} style={{display: 'block', minHeight: 2, height: `${(100 * p.bytes) / top}%`, borderRadius: 'var(--radius-data-key)', background: colorOf(groups, p.group), opacity: dim(p.group)}} />
+              <span key={p.group} style={{display: 'block', minHeight: 2, height: `${(100 * p.bytes) / top}%`, background: colorOf(groups, p.group), opacity: dim(p.group)}} />
             ))}
           </button>
         ))}
@@ -127,7 +127,7 @@ export function DiskCard({told}: {told: Told}) {
                     style={{...BARE, display: 'grid', gridTemplateColumns: '10px minmax(0, 1.4fr) minmax(0, 1fr) 72px 34px', gap: 8, alignItems: 'center', textAlign: 'left', padding: '1px 4px', borderRadius: 6, background: tip?.group === i ? RAIL : 'none', opacity: dim(i)}}>
                     <Swatch color={colorOf(groups, i)} />
                     <Text>{group.name}</Text>
-                    <span aria-hidden="true" style={{display: 'flex', height: 6, borderRadius: 'var(--radius-data-key)', background: RAIL, overflow: 'hidden'}}>
+                    <span aria-hidden="true" style={{display: 'flex', height: 6, background: RAIL}}>
                       <span style={{height: '100%', width: `${Math.max((100 * group.bytes) / total, 0.6)}%`, background: colorOf(groups, i)}} />
                     </span>
                     <span style={{textAlign: 'right'}}><Text type="supporting" color="secondary" hasTabularNumbers>{size(group.bytes)}</Text></span>
