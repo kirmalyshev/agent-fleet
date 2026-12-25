@@ -403,7 +403,10 @@ impl merge::stack::Hub for BatchHub<'_> {
     }
 }
 
-async fn merge_batch(ctx: &Ctx, repo: &str, max: usize, dry_run: bool) -> Result<()> {
+async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: bool) -> Result<()> {
+    if let Some(n) = (1..only.len()).find(|&i| only[..i].contains(&only[i])) {
+        bail!("--only names #{} twice", only[n]);
+    }
     let gh = crate::gh::bin();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), repo)?;
@@ -443,7 +446,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, max: usize, dry_run: bool) -> Result
     };
     let say = |l: String| eprintln!("{l}");
     let state = brake_state(ctx).await?;
-    let members = merge::stack::gather(&setup, &state, max, &say).await?;
+    let members = merge::stack::gather(&setup, &state, only, max, &say).await?;
     let listed: Vec<String> = members
         .iter()
         .map(|m| format!("#{} {}", m.pr, m.sha))
@@ -479,6 +482,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         sha,
         batch,
         max,
+        only,
         dry_run,
         allow_pin_rewind,
         skip_review,
@@ -490,7 +494,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         let (repo, None) = spawn::parse_target(target)? else {
             bail!("--batch takes <owner/repo>, not one PR: {target}");
         };
-        return merge_batch(ctx, &repo, *max, *dry_run).await;
+        return merge_batch(ctx, &repo, only, *max, *dry_run).await;
     }
     let (repo, Some(pr)) = spawn::parse_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");

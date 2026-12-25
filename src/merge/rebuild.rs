@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use super::{Ask, GATE_LOCK, GATE_MAX, GateTree, git, grouped, reap_scratch, short};
 
 /// The base branch's script: `--list` prints the built paths, without arguments it builds them.
-const SCRIPT: &str = ".agent-fleet/rebuild.sh";
+pub(super) const SCRIPT: &str = ".agent-fleet/rebuild.sh";
 
 pub(super) const AS_FLEET: [&str; 4] = [
     "-c",
@@ -136,6 +136,20 @@ fn sh(script: &str, cwd: &Path, args: &[&str]) -> tokio::process::Command {
     cmd.args(["-c", script, SCRIPT]).args(args).current_dir(cwd);
     super::scrub_git_env(&mut cmd);
     cmd
+}
+
+/// The paths `script` says it builds, asked in `co`.
+pub(super) async fn listed(script: &str, co: &Path) -> anyhow::Result<Vec<String>> {
+    let mut cmd = sh(script, co, &["--list"]);
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await??;
+    anyhow::ensure!(out.status.success(), "{SCRIPT} --list failed");
+    let said = String::from_utf8_lossy(&out.stdout);
+    Ok(said
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
 }
 
 /// Builds in a scratch worktree of `commit`, like a gate: under the gate's lock, in its own
