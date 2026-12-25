@@ -76,7 +76,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 34"),
+            .any(|line| line == "    timeout-minutes: 44"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -85,8 +85,9 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the Intel times without a cache measured in #1519; together they fit the job's 34.
-    for (name, limit) in [("Clippy", 10), ("Run tests", 22)] {
+    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 25 Dec); together
+    // they fit the job's 44.
+    for (name, limit) in [("Clippy", 10), ("Run tests", 32)] {
         assert!(
             step(macos, name)
                 .lines()
@@ -535,10 +536,11 @@ fn publish_step(ours: &str, main: &str, create: i32) -> (i32, String) {
 }
 
 #[test]
-fn publish_skips_a_commit_its_token_may_not_tag_and_fails_on_any_other_refusal() {
+fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() {
     assert_eq!(publish_step("a", "a", 0), (0, "create\n".into()));
-    // main has other workflow files: nothing is asked of GitHub.
-    assert_eq!(publish_step("a", "b", 0), (0, String::new()));
+    // main has other workflow files: GitHub may still take the commit, and may refuse it.
+    assert_eq!(publish_step("a", "b", 0), (0, "create\n".into()));
+    assert_eq!(publish_step("a", "b", 1), (0, "create\n".into()));
     // Refused though the files match: a real failure.
     assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
 }

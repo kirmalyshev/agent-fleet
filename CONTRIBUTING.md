@@ -354,7 +354,7 @@ programs and their sums as a third argument, and install the result from a local
 checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
 (`test`), both required of a PR; on macOS it runs
 the tests (and, for a version tag, clippy) on the Intel macOS runner image, without debug info, with the whole job bounded at
-34 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
+44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
 beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
@@ -391,5 +391,5 @@ CI must be green before a PR merges.
 On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
 by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
-A commit whose run was dropped or not green has no build, nor has one whose workflow files differ
-from `main`'s by the time it publishes (the job's token may not tag it); a later one holds its changes.
+A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
+because its workflow files differ from `main`'s; a later one holds its changes.
