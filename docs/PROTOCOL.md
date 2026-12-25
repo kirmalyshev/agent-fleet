@@ -2480,6 +2480,11 @@ refuses, killing nothing, when any pid is:
   applies to it: killable when
   the ownership rules make it the caller's (rooted in a
   worktree the caller owns or leads), and the `killed` line says so (#840).
+  A hub started by hand from a session's scratchpad is that session's throwaway (#2033): the
+  caller's agent process names its session (`sessions/<pid>.json`), the session's transcript
+  records its `scratchpadDirectory`, and the hub's `--db` and `--token-file` both lie there, in
+  no registered instance's data dir, while no agent's `AGENT_FLEET_HUB` names its port. A
+  refusal says which of these failed.
   A host hides its environment on Linux, so its database proves it instead (#1589): one that
   hides, run as `agent-fleet host` with no registered instance's name, is a scratch host of the
   caller's when `/proc/locks` shows it holding the lock on a `replica.db` in the caller's own
@@ -3934,7 +3939,8 @@ a step it does not list changes nothing.
 Every step but `stopped` is taken only from the writer of the `started`.
 
 `agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
-the repository's connected checkout.
+a checkout the host serves (`[repos]`, or its `--repo` flag, which the host notes in its data
+dir).
 
 - **A READY verdict means the PR may merge now:** a batch takes every one it finds. Whoever
   holds a PR back (the wire rule, a workflow) gives the verdict when it may go.
