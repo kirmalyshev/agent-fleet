@@ -266,7 +266,10 @@ async fn candidate(
                 .any(|m| m.pr == n && m.sha == sha && matches!(m.state, MemberState::Broke { .. }))
     });
     if blamed {
-        bail!("it broke a batch at this head: it needs a new one");
+        bail!(
+            "it broke a batch at this head: it needs a new one (if the host was at fault, `agent-fleet merge {}#{n} {sha}` still takes it)",
+            s.repo
+        );
     }
     let a = s.ask(n, &sha, state);
     let admitted = admit(&a, &view, say).await?;

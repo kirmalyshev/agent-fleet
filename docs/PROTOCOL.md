@@ -3908,7 +3908,9 @@ the repository's connected checkout.
   voids the proof.
 - **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
   parts merging at once; that PR's implementer is told `CHANGES` with the end of the gate's
-  output (4 KiB). No verdict is written. A gate that did not fail a step (a timeout, a fetch, a
+  output (4 KiB). No verdict is written. A batch leaves a blamed PR out until its head moves;
+  a plain `merge` of it still runs, which is the way on when the gate failed for the host's
+  reasons (a host that fails every check gets each PR blamed in turn). A gate that did not fail a step (a timeout, a fetch, a
   script that does not know stacks) stops the batch and blames nobody.
 - **A dead runner:** it holds a lock on `agent-fleet-batch.lock` in the checkout's git common dir
   while it lives. Its host ends an open batch of its own runners whose lock is free
