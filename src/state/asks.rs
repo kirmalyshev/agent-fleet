@@ -990,7 +990,7 @@ impl State {
                         .as_deref()
                         .is_some_and(|c| c.starts_with("root-idle@"))
                 {
-                    self.carded_for = self.coordinator_work_ids();
+                    self.carded_for = self.coordinator_work_ids(ts);
                 }
             }
             Known::AskAnswered(d) => {

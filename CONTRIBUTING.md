@@ -72,6 +72,8 @@ for PR states.
 ## Code map
 
 One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated JSON Schema.
+The desktop app is apart, in `desktop/` ([its README](desktop/README.md)): a Tauri window on the
+board, built and tested by `.github/workflows/desktop.yml`, not by the commands above.
 
 | File | What |
 |---|---|
@@ -305,7 +307,7 @@ run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did. One of the three builds the page from `web/` and fails if the committed file differs.
 The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
-download two tries of 90 s each.
+download two tries of 90 s each. A second try waits until what the first started has ended.
 On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same
 script, two tries of 150 s, not cached; without WebKit those tests are skipped), and `test` runs
 `tests/two_hosts.rs`.
