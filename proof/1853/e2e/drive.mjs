@@ -151,21 +151,37 @@ await step('06c-enter-after-a-pause', async () => {
 // Gboard keeps its own list of languages; the Russian layout is added as a person would.
 if (!isIos)
   await step('06d-add-russian-keyboard', async () => {
+    try {
     await tap(`${keyboardRoot}//*[@content-desc="Settings"]`);
     await tap(containing('Languages'));
     await tap(containing('Add keyboard'));
-    await driver.$('android=new UiScrollable(new UiSelector().scrollable(true)).scrollIntoView(new UiSelector().textContains("Russian"))').click();
+    await tap(containing('Search language'));
+    execFileSync('adb', ['shell', 'input', 'text', 'Russian']);
+    await sleep(2000);
+    await shot('06d-search');
+    await tap(containing('Русский'));
     await sleep(1000);
+    await shot('06d-layout');
     await tap(containing('Done'));
     await onApp('activateApp');
     await sleep(2000);
-    for (let i = 0; i < 3 && !(await driver.$(keyboardRoot).isExisting()); i++) {
-      await driver.back();
-      await sleep(1000);
-    }
     await openPane();
     return 'added';
+    } catch (e) {
+      // Out of the settings, so the next steps have the app.
+      await onApp('terminateApp').catch(() => {});
+      await onApp('activateApp');
+      await see('Inbox', 30000).catch(() => {});
+      await openPane().catch(() => {});
+      throw e;
+    }
   });
+await step('06e-a-long-line', async () => {
+  const line = 'the quick brown fox jumps over the lazy dog\r';
+  const from = typed().length;
+  await keys(line);
+  return got(from, line);
+});
 await step('07-cyrillic', async () => {
   await press('next');
   await sleep(1000);

@@ -18,5 +18,8 @@ if [ "$system" = ios ]; then
 else
   main=$(find src-tauri/gen/android -name MainActivity.kt)
   cp MainActivity.kt "$main"
+  WRY_RUSTWEBVIEW_CLASS_EXTENSION=$(cat RustWebView.extension.kt)
+  export WRY_RUSTWEBVIEW_CLASS_EXTENSION
   tauri android build --target x86_64 --debug --apk --ci
+  grep -rq onCreateInputConnection src-tauri/gen/android/app/src/main/java
 fi
