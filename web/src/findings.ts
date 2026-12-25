@@ -38,6 +38,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   "orphan-pr": ["the repository's lead", "An open pull request no agent works on; its lead takes it over or closes it."],
   // Worktrees and disk
   forgotten: ["the repository's lead", "A worktree no agent holds. A clean one goes with `dev clean` or the host's sweep; one with unsaved work waits for its lead."],
+  ownerless: ["the repository's lead", "A worktree nothing says who made, with its size and what holds it; reported only."],
   unpushed: ["the branch's agent or lead", "Commits on no remote; reported until they are pushed."],
   tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
   temp: ["the host's sweep", "A large folder in a temp root, with its owner if proven; reported only."],

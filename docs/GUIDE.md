@@ -316,7 +316,7 @@ keys are explained in [docs/fleet.example.toml](fleet.example.toml).
 ```sh
 agent-fleet dev ls                        # every connected repo; --repo owner/repo for one
 agent-fleet dev clean                     # retires the finished worktrees and deletes their branches
-agent-fleet dev prune                     # free the slots of deleted worktrees
+agent-fleet dev prune                     # free the slots of deleted worktrees (the host's sweep does it too)
 ```
 
 ![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](images/cleanup.gif)

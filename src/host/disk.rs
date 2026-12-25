@@ -1042,6 +1042,19 @@ impl Host {
                 }
                 Err(e) => pads.keep("scratchpads", 0, Keep::problem(format!("unproven: {e}"))),
             }
+            // A tree removed by whatever road leaves its dev slot claimed; one with a service
+            // still up is kept and named.
+            match crate::dev::prune_gone() {
+                Ok(claims) => {
+                    for (root, gone) in claims {
+                        match gone {
+                            crate::dev::Gone::Freed(line) => eprintln!("agent-fleet host: {line}"),
+                            crate::dev::Gone::Kept(line) => pads.keep(root, 0, Keep::plain(line)),
+                        }
+                    }
+                }
+                Err(e) => eprintln!("agent-fleet host: dev slots not pruned: {e:#}"),
+            }
             let mut trees = Vec::new();
             let mut made = Vec::new();
             for repo in &job.repos {
