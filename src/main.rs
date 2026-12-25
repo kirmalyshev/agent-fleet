@@ -41,6 +41,7 @@ mod idle_state;
 mod job;
 mod kill;
 mod lead_advice;
+mod lead_watch;
 mod lean;
 mod leftovers;
 mod lock;
@@ -99,6 +100,7 @@ mod treelock;
 mod tui;
 mod ui;
 mod update;
+mod version;
 mod wakes;
 mod watch;
 mod worktree;
@@ -236,6 +238,13 @@ async fn main() -> Result<()> {
                     read?;
                 }
                 if let Some(msg) = kill::hook(&input) {
+                    eprintln!("{msg}");
+                    std::process::exit(2);
+                }
+                let queue = paths
+                    .as_ref()
+                    .map(|p| crate::heavy::data_root(&p.dir, &cli.instance));
+                if let Some(msg) = kill::heavy_guard(&input, queue.as_deref()) {
                     eprintln!("{msg}");
                     std::process::exit(2);
                 }
@@ -863,12 +872,12 @@ async fn main() -> Result<()> {
         }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
-            println!(
-                "{}",
-                crate::slow::digest(&state, chrono::Utc::now(), &|_| {
-                    crate::fleet_config::SlowConfig::default()
-                })
-            );
+            let digest = crate::slow::digest(&state, chrono::Utc::now(), &|_| {
+                crate::fleet_config::SlowConfig::default()
+            });
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            let leads = crate::slow::lead_lines(&state, dir.as_deref());
+            println!("{}", crate::slow::with_leads(digest, &leads));
         }
         Cmd::Stats {
             wakes: Some(db),
@@ -1164,6 +1173,11 @@ async fn main() -> Result<()> {
                 && let Ok(c) = crate::fleet_config::registered(&d)
                 && time.allows("connected repos")
             {
+                f.extend(doctor::unknown_kind_findings(
+                    &ctx.host_name(),
+                    &c,
+                    Some(&d),
+                ));
                 f.extend(doctor::stale_fleet_toml_findings(&c));
                 for repo in c.keys() {
                     if let Ok((rc, _)) = crate::fleet_config::find_for(&ctx.cli.instance, repo) {

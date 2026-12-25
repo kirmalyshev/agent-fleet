@@ -249,6 +249,52 @@ pub fn long_scripts(checkout: &Path) -> String {
         .collect()
 }
 
+/// The line by which a new script says where its owner accepted it (#2027).
+const ACCEPTED: &str = "# agent-fleet:accepted ";
+
+/// The warnings of `repo check`: each `.agent-fleet/*.sh` of `checkout` that the default branch
+/// lacks and that carries neither `ACCEPTED` nor the sample's line. None while `origin/HEAD` is
+/// not known.
+pub fn new_scripts(checkout: &Path) -> String {
+    let git = |args: &[&str]| {
+        crate::git::command(checkout, args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !git(&["rev-parse", "--verify", "-q", "origin/HEAD"]) {
+        return String::new();
+    }
+    let mut new: Vec<String> = std::fs::read_dir(checkout.join(".agent-fleet"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".sh"))
+        .filter(|name| {
+            !git(&[
+                "cat-file",
+                "-e",
+                &format!("origin/HEAD:.agent-fleet/{name}"),
+            ])
+        })
+        .filter(|name| {
+            std::fs::read_to_string(checkout.join(".agent-fleet").join(name)).is_ok_and(|text| {
+                !text.contains("agent-fleet:sample")
+                    && !text.lines().any(|l| l.starts_with(ACCEPTED))
+            })
+        })
+        .collect();
+    new.sort();
+    new.iter()
+        .map(|name| {
+            format!(
+                "  warning: .agent-fleet/{name} is a new file nobody accepted: the owner says \
+                 yes to exactly this file, then it carries `{ACCEPTED}<where>`\n"
+            )
+        })
+        .collect()
+}
+
 /// The repositories `repo check` looks at: the connected ones, and `here`, the slug and top of
 /// the checkout one stands in, when the file does not name it. With `one`, that one alone.
 pub fn to_check(
@@ -497,6 +543,21 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), at("scripts/out.sh")).unwrap();
         std::fs::write(at("dev"), "exec sh scripts/out.sh\n").unwrap();
         assert_eq!(long_scripts(d.path()), "");
+    }
+
+    #[test]
+    fn a_new_script_nobody_accepted_is_warned_of() {
+        let d = repo();
+        let at = |rel: &str| d.path().join(".agent-fleet").join(rel);
+        std::fs::create_dir(d.path().join(".agent-fleet")).unwrap();
+        std::fs::write(at("old.sh"), "x\n").unwrap();
+        commit(d.path());
+        std::fs::write(at("new.sh"), "x\n").unwrap();
+        std::fs::write(at("yes.sh"), "# agent-fleet:accepted ask 1\n").unwrap();
+        std::fs::write(at("sample.sh"), Script::Left.sample()).unwrap();
+        let said = new_scripts(d.path());
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains(".agent-fleet/new.sh"), "{said}");
     }
 
     #[test]

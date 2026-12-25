@@ -86,7 +86,40 @@ pub enum BatchPhase {
     },
 }
 
+/// What the runner of a batch does next.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Next {
+    /// Merge the first queued PR: a green check covers it.
+    Merge(u64),
+    /// Check the stack of the first so many queued PRs.
+    Check(usize),
+    /// Say that this PR breaks the check.
+    Blame(u64),
+    Done,
+}
+
 impl Batch {
+    /// The search for the PR that breaks a red stack: a green part merges at once, so what is
+    /// left of a red stack is halved until one PR is left of it. `None` when the batch ended or
+    /// a check runs.
+    pub fn next(&self) -> Option<Next> {
+        let queued = self.queued();
+        match &self.phase {
+            BatchPhase::Open => {}
+            BatchPhase::Red { prs, .. } => return Some(Next::Check(prs.len())),
+            _ => return None,
+        }
+        let Some(&first) = queued.first() else {
+            return Some(Next::Done);
+        };
+        Some(match self.red {
+            _ if self.proven > 0 => Next::Merge(first),
+            Some(1) => Next::Blame(first),
+            Some(red) => Next::Check(red / 2),
+            None => Next::Check(queued.len()),
+        })
+    }
+
     /// `None` for a list that is empty or names a PR twice.
     pub fn new(
         repo: &str,
@@ -423,6 +456,42 @@ mod tests {
             why: "silent".into(),
         };
         assert!(b.apply(other, &why, Utc::now()), "anyone may stop it");
+    }
+
+    /// Runs `next` to the end with the PRs of `broken` red, and returns how many checks it
+    /// took and which PRs were blamed.
+    fn run(prs: &[u64], broken: &[u64]) -> (u32, Vec<u64>) {
+        let mut b = batch(prs);
+        let mut blamed = Vec::new();
+        loop {
+            match b.next().unwrap() {
+                Next::Merge(pr) => assert!(take(&mut b, merged(pr))),
+                Next::Blame(pr) => {
+                    blamed.push(pr);
+                    assert!(take(&mut b, broke(pr)));
+                }
+                Next::Check(n) => {
+                    let stack = b.queued()[..n].to_vec();
+                    let ok = !stack.iter().any(|pr| broken.contains(pr));
+                    let round = b.round + 1;
+                    assert!(take(&mut b, check(round, &stack)), "{stack:?} {b:?}");
+                    assert!(take(&mut b, BatchStep::Checked { round, ok }));
+                }
+                Next::Done => return (b.round, blamed),
+            }
+        }
+    }
+
+    /// A green batch costs one check; a broken one of four costs these, every red one twice.
+    #[test]
+    fn the_search_blames_the_broken_prs_and_no_other() {
+        let four = [1, 2, 3, 4];
+        assert_eq!(run(&four, &[]), (1, vec![]));
+        for (broken, checks) in [(1, 7), (2, 6), (3, 6), (4, 4)] {
+            assert_eq!(run(&four, &[broken]), (checks, vec![broken]), "{broken}");
+        }
+        assert_eq!(run(&four, &[2, 4]).1, [2, 4]);
+        assert_eq!(run(&four, &four).1, four);
     }
 
     #[test]

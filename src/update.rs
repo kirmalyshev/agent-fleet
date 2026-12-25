@@ -359,14 +359,28 @@ pub fn sweep(dir: &Path, older_than: Duration) {
     }
 }
 
-/// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*` is the root glob: this is
-/// one crate, and a manifest in a subdirectory is not its own.
+/// What is compiled in from outside `src/`, a folder with its `/`. A test finds each
+/// `include_str!` and `include_bytes!` that leaves `src/` and fails on one that is not here.
+/// `programs/` holds the programs that are a file (#2018).
+const COMPILED_IN: [&str; 5] = [
+    "agents/coordinator.md",
+    "docs/brief.example.md",
+    "docs/fleet.example.toml",
+    "docs/shipped/",
+    "programs/",
+];
+
+/// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*`
+/// is the root glob: this is one crate, and a manifest in a subdirectory is not its own.
 fn affects_binary(path: &str) -> bool {
     path == "build.rs"
         || path == "rust-toolchain.toml"
         || path == "src"
         || path.starts_with("src/")
         || (path.starts_with("Cargo.") && !path.contains('/'))
+        || COMPILED_IN
+            .iter()
+            .any(|c| path == *c || (c.ends_with('/') && path.starts_with(c)))
 }
 
 /// Whether `from..to` changes anything the binary is built from.
@@ -404,7 +418,7 @@ async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
 
 /// Pulls `clone` (which must be on `main` with no uncommitted changes), and unless `running` is
 /// already its head, builds it and renames the build over `exe`. A pull whose commits touch none
-/// of `src/`, root `Cargo.*`, `rust-toolchain.toml` or `build.rs` fast-forwards the clone but does not build. The old
+/// of what `affects_binary` names fast-forwards the clone but does not build. The old
 /// binary stays as `<exe>.prev`: to roll back, rename it over `exe` and restart.
 /// `takes` says how far the clone moves, and builds: to the head of `origin/main`, or no further
 /// than the newest published commit (`newest_published`) or release (`newest_release`). A clean
@@ -467,10 +481,15 @@ async fn update_waiting(
         },
         Takes::Release { .. } => true,
     };
+    // The version the build is told, when it is a release's.
+    let mut release = None;
     if picks {
         target = match takes {
             Takes::Release { built } => match newest_release(clone, running, built).await? {
-                Some(release) => release,
+                Some((version, commit)) => {
+                    release = Some(version);
+                    commit
+                }
                 // Nothing to take, and nothing to go back to.
                 None => match running {
                     Some(running) => return Ok(Outcome::Current(running.to_string())),
@@ -526,7 +545,14 @@ async fn update_waiting(
     let cargo = Some(dir.join("cargo"))
         .filter(|c| c.exists())
         .unwrap_or_else(|| PathBuf::from("cargo"));
-    let built = build(&cargo, clone, &root, own.then_some(head.as_str())).await;
+    let built = build(
+        &cargo,
+        clone,
+        &root,
+        own.then_some(head.as_str()),
+        release.as_deref(),
+    )
+    .await;
     let new = root.join("bin/agent-fleet");
     let built = match built {
         Ok(()) => reports(&new, &head).await,
@@ -548,9 +574,19 @@ async fn update_waiting(
 }
 
 /// `cargo install` into `root`: of the clone as it stands, or, with `own`, of that commit in a
-/// tree of the update's own under `root`.
-async fn build(cargo: &Path, clone: &Path, root: &Path, own: Option<&str>) -> Result<()> {
+/// tree of the update's own under `root`. `release` is the version it is to carry.
+async fn build(
+    cargo: &Path,
+    clone: &Path,
+    root: &Path,
+    own: Option<&str>,
+    release: Option<&str>,
+) -> Result<()> {
     let mut build = tokio::process::Command::new(cargo);
+    match release {
+        Some(version) => build.env("AGENT_FLEET_RELEASE", version),
+        None => build.env_remove("AGENT_FLEET_RELEASE"),
+    };
     let src = match own {
         Some(commit) => {
             let src = own_tree(clone, root, commit).await?;
@@ -1155,7 +1191,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
                 let says = binary_says(&exe)
                     .await
                     .map_err(|e| Refusal::Retry(format!("{e:#}")))?;
-                crate::follow::version_follows(env!("CARGO_PKG_VERSION"), COMMIT, &says)
+                crate::follow::version_follows(crate::cmdline::VERSION, COMMIT, &says)
             }
         },
         move || {
@@ -1388,20 +1424,17 @@ async fn newest_published(clone: &Path, running: Option<&str>) -> Result<Option<
     })
 }
 
-/// The commit of the release with the highest version among those of `origin/main` that come
-/// after `running`. A release is a tag named by a version, `0.1.2` or `v0.1.2`.
+/// The version and commit of the release with the highest version among those of `origin/main`
+/// that come after `running`. A release is a tag named by a version, `0.1.2` or `v0.1.2`.
 async fn newest_release(
     clone: &Path,
     running: Option<&str>,
     built: bool,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, String)>> {
     let mut releases: Vec<_> = remote_tags(clone, "refs/tags/*")
         .await?
         .into_iter()
-        .filter_map(|(name, commit)| {
-            let version = name.strip_prefix('v').unwrap_or(&name);
-            Some((crate::follow::triple(version)?, commit))
-        })
+        .filter_map(|(name, commit)| Some((crate::version::triple(&name)?, commit)))
         .collect();
     releases.sort_by(|a, b| b.cmp(a));
     if built {
@@ -1410,13 +1443,13 @@ async fn newest_release(
     }
     let main = main_commits(clone).await?;
     let main: HashSet<&str> = main.lines().collect();
-    for (_, commit) in releases {
+    for ((a, b, c), commit) in releases {
         if !main.contains(commit.as_str()) || running == Some(commit.as_str()) {
             continue;
         }
         match running {
             Some(running) if !ancestor(clone, running, &commit).await? => {}
-            _ => return Ok(Some(commit)),
+            _ => return Ok(Some((format!("{a}.{b}.{c}"), commit))),
         }
     }
     Ok(None)
@@ -1431,7 +1464,7 @@ async fn behind(clone: &Path, running: Option<&str>, takes: Takes) -> Result<Opt
     fetch_main(clone).await?;
     let target = match takes {
         Takes::Release { built } => match newest_release(clone, Some(running), built).await? {
-            Some(release) => release,
+            Some((_, commit)) => commit,
             None => return Ok(None),
         },
         _ => git_in(clone, &["rev-parse", "origin/main"], GIT).await?,
@@ -1788,6 +1821,11 @@ pub async fn path_check(commit: &str) -> Option<String> {
     shadowed(&hits, commit)
 }
 
+/// The reader of this crate's own source, shared with the tests under `tests/`.
+#[cfg(test)]
+#[path = "../tests/source/mod.rs"]
+mod source;
+
 #[cfg(test)]
 mod tests {
 
@@ -2013,6 +2051,9 @@ chmod +x "$root/bin/agent-fleet"
             "Cargo.config",
             "build.rs",
             "rust-toolchain.toml",
+            "docs/fleet.example.toml",
+            "docs/shipped/brief.md.history",
+            "programs/omp.toml",
         ] {
             assert!(affects_binary(path), "{path}");
         }
@@ -2026,6 +2067,51 @@ chmod +x "$root/bin/agent-fleet"
         ] {
             assert!(!affects_binary(path), "{path}");
         }
+    }
+
+    /// The repository path `from`'s `include` of `path` names; `from` is a module of `src/`.
+    fn included(from: &str, path: &str) -> String {
+        let mut at: Vec<&str> = vec!["src"];
+        at.extend(from.split('/'));
+        at.pop();
+        for part in path.split('/') {
+            match part {
+                ".." => assert!(at.pop().is_some(), "{from}: {path} leaves the repository"),
+                "." => {}
+                part => at.push(part),
+            }
+        }
+        at.join("/")
+    }
+
+    #[test]
+    fn every_file_compiled_in_counts_as_a_binary_change() {
+        let mut files = BTreeMap::new();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        super::source::sources(&src, "", &mut files);
+        let mut outside = 0;
+        // Only what can be a path stays: a bracket in a string would end a test item too early.
+        let path = |s: &str| {
+            !s.contains(['{', '}', '(', ')', '[', ']', ';', ' ']) && !s.contains("include_")
+        };
+        for (module, code) in super::source::products(&files, path) {
+            for include in ["include_str!(", "include_bytes!("] {
+                for (at, _) in code.match_indices(include) {
+                    let arg = code[at + include.len()..].trim_start();
+                    let path = arg.strip_prefix('"').and_then(|a| a.split_once('"'));
+                    let (path, _) = path.unwrap_or_else(|| {
+                        panic!("{module}: write the path of {include}…) as one string")
+                    });
+                    let file = included(module, path);
+                    assert!(
+                        affects_binary(&file),
+                        "{module} compiles in {file}: add it to `COMPILED_IN` (src/update.rs)"
+                    );
+                    outside += usize::from(!file.starts_with("src/"));
+                }
+            }
+        }
+        assert!(outside >= 5, "the search found only {outside}");
     }
 
     #[tokio::test]
@@ -2436,7 +2522,8 @@ chmod +x "$root/bin/agent-fleet"
     /// A fake `cargo` that notes what it was asked to build, and how.
     fn noting() -> String {
         format!(
-            "echo \"$AGENT_FLEET_CLONE $*\" > \"$(dirname \"$0\")/asked\"\n{}",
+            "echo \"$AGENT_FLEET_CLONE $*\" > \"$(dirname \"$0\")/asked\"\n\
+             echo \"$AGENT_FLEET_RELEASE\" > \"$(dirname \"$0\")/release\"\n{}",
             builds(r#""$(git -C "$src" rev-parse HEAD)""#)
         )
     }
@@ -2578,7 +2665,7 @@ chmod +x "$root/bin/agent-fleet"
         fetch_main(&clone).await.unwrap();
         for (only_built, want) in [(true, &built), (false, &pushed)] {
             let got = newest_release(&clone, Some(&a), only_built).await.unwrap();
-            assert_eq!(got.as_ref(), Some(want), "{only_built}");
+            assert_eq!(got.map(|(_, c)| c).as_ref(), Some(want), "{only_built}");
         }
     }
 
@@ -2666,7 +2753,7 @@ chmod +x "$root/bin/agent-fleet"
         let (_t, clone, exe, [a, b, c]) = pulled_past(true);
         sh(
             &clone,
-            &["push", "-q", "origin", &format!("{b}:refs/tags/0.1.2")],
+            &["push", "-q", "origin", &format!("{b}:refs/tags/v0.1.2")],
         );
         assert_eq!(
             update_waiting(&clone, &exe, Some(&a), LOCK_WAIT, RELEASE)
@@ -2675,6 +2762,8 @@ chmod +x "$root/bin/agent-fleet"
             Outcome::Replaced(b)
         );
         assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), c, "the clone stays");
+        let told = std::fs::read_to_string(exe.with_file_name("release")).unwrap();
+        assert_eq!(told, "0.1.2\n");
     }
 
     #[test]
@@ -3932,6 +4021,7 @@ chmod +x "$root/bin/agent-fleet"
                     homebrew: false,
                     ts,
                     started: None,
+                    programs: None,
                 },
             );
         }
