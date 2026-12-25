@@ -40,6 +40,9 @@ pub(crate) enum StateReader {
     /// It outranks herdr's status too, which does not follow the program's limit notice: Devin
     /// at a rate limit, Codex at its usage limit.
     Notice(ScreenReader),
+    /// As `Notice`, and it answers only while its notice shows: it tells no other state, so a
+    /// multiplexer with none of its own cannot run this program.
+    LimitOnly(ScreenReader),
 }
 
 /// What a program's screen says when herdr's status does not follow its notices: the state,
@@ -140,7 +143,7 @@ pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'stat
 /// The classifier for `kind` that outranks herdr's status, if it has one.
 pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
     match Program::of(kind)?.screen.state {
-        StateReader::Notice(read) => Some(read),
+        StateReader::Notice(read) | StateReader::LimitOnly(read) => Some(read),
         StateReader::Plain(_) | StateReader::Unread => None,
     }
 }
@@ -150,7 +153,7 @@ pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
     match Program::of(kind)?.screen.state {
         StateReader::Unread => None,
         StateReader::Plain(read) => read(screen),
-        StateReader::Notice(read) => {
+        StateReader::Notice(read) | StateReader::LimitOnly(read) => {
             read(screen, Utc::now(), *chrono::Local::now().offset()).map(|s| s.state)
         }
     }
@@ -158,7 +161,12 @@ pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
 
 /// The programs whose state the screen tells.
 pub(crate) fn readable() -> impl Iterator<Item = &'static str> {
-    let read = |p: &&Program| !matches!(p.screen.state, StateReader::Unread);
+    let read = |p: &&Program| {
+        !matches!(
+            p.screen.state,
+            StateReader::Unread | StateReader::LimitOnly(_)
+        )
+    };
     super::PROGRAMS.iter().copied().filter(read).map(|p| p.kind)
 }
 
