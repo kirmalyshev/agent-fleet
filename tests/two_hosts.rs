@@ -122,10 +122,15 @@ impl Fleet {
 
     fn env(&self, host: &str) -> Vec<(&'static str, String)> {
         let at = |p: &str| self.path(p).display().to_string();
+        // tmux may be outside these folders: Homebrew's on Apple Silicon is. Its folder is last,
+        // so that it adds tmux and hides nothing.
+        let tmux = std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).find(|d| d.join("tmux").is_file()))
+            .map_or_else(String::new, |d| format!(":{}", d.display()));
         let mut env = vec![
             (
                 "PATH",
-                format!("{}:/usr/local/bin:/usr/bin:/bin", at("bin")),
+                format!("{}:/usr/local/bin:/usr/bin:/bin{tmux}", at("bin")),
             ),
             ("SHELL", "/bin/bash".into()),
             ("TERM", "xterm".into()),
