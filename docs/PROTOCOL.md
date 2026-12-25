@@ -3795,10 +3795,13 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    removed at the start and built again (#1805).
 
    **A label's checks** (#1563): while a PR has `label`, it merges only when the newest run of
-   `check` at the approved head (`commits/<sha>/check-runs`) concluded `success`; with
-   `if_run = true`, only when that head has a run of the check. Missing, skipped, running,
-   cancelled or failed refuses and says to add the label again; labels or runs that cannot be read
-   refuse too. Read when the merge is admitted and again right before `gh pr merge`, so a batch
+   `check` at the head that merges (`commits/<sha>/check-runs`; not an older head a READY was
+   carried from) concluded `success`; with
+   `if_run = true`, only when that head has a run of the check. Anything else refuses: a
+   missing, skipped or cancelled run says to add the label again, a queued or running one to wait
+   for it (adding the label again would cancel it), a failed one that it failed. A head the merge
+   rebuilt and pushed has its runs still to come, so it refuses the same way; in a batch that
+   stops the batch. Labels or runs that cannot be read refuse too. Read when the merge is admitted and again right before `gh pr merge`, so a batch
    applies it to each PR's own head. For a label that starts a job the required checks do not
    hold: `label_checks = [{ label = "mac", check = "build-macos" }, { label = "mac", check =
    "bundle-macos", if_run = true }]`. Set it, like any new key, only once every machine that

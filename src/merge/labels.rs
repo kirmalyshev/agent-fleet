@@ -1,5 +1,5 @@
-//! `[merge] label_checks` (#1563): a label a PR carries asks for a check run of the approved
-//! head that the required checks do not hold, as `mac` asks for `build-macos`. Read when the
+//! `[merge] label_checks` (#1563): a label a PR carries asks for a check run of the head that
+//! merges that the required checks do not hold, as `mac` asks for `build-macos`. Read when the
 //! merge is admitted and again right before it, so a label put on meanwhile counts.
 
 use anyhow::{Context, Result, bail};
@@ -20,9 +20,10 @@ struct Run {
     conclusion: Option<String>,
 }
 
-/// Refuses unless every check the PR's labels ask for passed at `sha`. What cannot be read
-/// refuses too.
-pub(super) async fn hold(a: &Ask<'_>, sha: &str, rules: &[LabelCheck]) -> Result<()> {
+/// Refuses unless every check the PR's labels ask for passed at `sha`, the head that merges:
+/// not an older one a verdict was carried from. What cannot be read refuses too. `pushed`: the
+/// merge made that head itself just now.
+pub(super) async fn hold(a: &Ask<'_>, sha: &str, pushed: bool, rules: &[LabelCheck]) -> Result<()> {
     if rules.is_empty() {
         return Ok(());
     }
@@ -58,17 +59,25 @@ pub(super) async fn hold(a: &Ask<'_>, sha: &str, rules: &[LabelCheck]) -> Result
             .with_context(unreadable)?;
         let runs: Runs = serde_json::from_str(&out).with_context(unreadable)?;
         // Run again, a check has one run for each: only the newest says how it stands.
-        let is = match runs.check_runs.into_iter().max_by_key(|r| r.id) {
+        let newest = runs.check_runs.into_iter().max_by_key(|r| r.id);
+        // Adding the label again cancels a run that is under way, so only an ended one asks it.
+        let again = "take the label off, add it again, and retry when the run is green";
+        let (is, then) = match newest {
             None if rule.if_run => continue,
-            None => "missing".to_string(),
-            Some(r) if r.status != "completed" => r.status,
+            None if pushed => ("not there yet".to_string(), "wait for it, then retry"),
+            None => ("missing".to_string(), again),
+            Some(r) if r.status != "completed" => (r.status, "wait for it, then retry"),
             Some(r) => match r.conclusion.as_deref() {
                 Some("success") => continue,
-                c => c.unwrap_or("without a conclusion").to_string(),
+                Some(c @ ("skipped" | "cancelled")) => (c.to_string(), again),
+                c => (
+                    format!("failed ({})", c.unwrap_or("no conclusion")),
+                    "read its log, fix it and push",
+                ),
             },
         };
         bail!(
-            "#{n}: the label `{}` asks for a successful `{}` at {}, and it is {is}: once it can pass, take the label off, add it again, and retry when the run is green",
+            "#{n}: the label `{}` asks for a successful `{}` at {}, and it is {is}: {then}",
             rule.label,
             rule.check,
             short(sha)
@@ -101,7 +110,7 @@ label_checks = [{ label = "mac", check = "build-macos" }, { label = "mac", check
     const GREEN: &str = r#"{"id":2,"status":"completed","conclusion":"success"}"#;
 
     #[tokio::test]
-    async fn a_label_asks_for_its_checks_at_the_approved_head() {
+    async fn a_label_asks_for_its_checks_at_the_head() {
         let ended = |c: &str| format!(r#"{{"id":2,"status":"completed","conclusion":"{c}"}}"#);
         let (skipped, failed, cancelled) = (ended("skipped"), ended("failure"), ended("cancelled"));
         let running = r#"{"id":3,"status":"in_progress","conclusion":null},{"id":2,"status":"completed","conclusion":"success"}"#;
@@ -116,11 +125,23 @@ label_checks = [{ label = "mac", check = "build-macos" }, { label = "mac", check
                 Some(GREEN),
                 Some("`build-macos` at 012345678, and it is missing"),
             ),
-            (Some(&skipped[..]), Some(GREEN), Some("it is skipped")),
+            (
+                Some(&skipped[..]),
+                Some(GREEN),
+                Some("it is skipped: take the label off"),
+            ),
             (Some(GREEN), Some(&skipped), Some("it is skipped")),
-            (Some(running), Some(GREEN), Some("it is in_progress")),
+            (
+                Some(running),
+                Some(GREEN),
+                Some("it is in_progress: wait for it, then retry"),
+            ),
             (Some(GREEN), Some(running), Some("it is in_progress")),
-            (Some(&failed), Some(GREEN), Some("it is failure")),
+            (
+                Some(&failed),
+                Some(GREEN),
+                Some("it is failed (failure): read its log"),
+            ),
             (
                 Some(GREEN),
                 Some(&cancelled),

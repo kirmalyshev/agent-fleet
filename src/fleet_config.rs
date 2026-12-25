@@ -251,7 +251,7 @@ pub struct MergeConfig {
     pub repos: BTreeMap<String, MergeConfig>,
 }
 
-/// A PR with `label` merges only when the approved head's newest run of `check` succeeded.
+/// A PR with `label` merges only when the newest run, at the head that merges, of `check` succeeded.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LabelCheck {
