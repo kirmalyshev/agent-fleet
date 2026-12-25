@@ -4,7 +4,7 @@
 
 mod source;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use source::{products, sources};
@@ -12,17 +12,22 @@ use source::{products, sources};
 /// The files of `src/program/` that are no one program's.
 const SHARED: [&str; 4] = ["account", "screen", "start", "template"];
 
-/// Whether `s` names a program: a file of its own in `src/program/`, or Cursor's executable.
-fn is_program(root: &Path, s: &str) -> bool {
-    let named = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let own = || root.join("src/program").join(format!("{s}.rs")).is_file();
-    s == "cursor-agent" || named && !SHARED.contains(&s) && own()
+/// The names of the programs: the files of `src/program/`, and Cursor's executable. They are listed
+/// and not looked up one by one, since a Mac finds `account.rs` under `ACCOUNT.rs` too.
+fn programs() -> BTreeSet<String> {
+    let mut files = BTreeMap::new();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/program");
+    sources(&dir, "", &mut files);
+    let mut names: BTreeSet<String> = files.into_keys().collect();
+    names.retain(|n| !SHARED.contains(&n.as_str()));
+    names.insert("cursor-agent".into());
+    names
 }
 
 /// How often each module names a program as a string of its own, `src/program/` left out.
 fn named(files: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    products(files, |s| is_program(root, s))
+    let programs = programs();
+    products(files, |s| programs.contains(s))
         .into_iter()
         .filter(|(path, _)| *path != "program" && !path.starts_with("program/"))
         .map(|(path, code)| (path.clone(), code.matches('"').count() / 2))
@@ -75,6 +80,8 @@ fn a_name_is_counted_in_product_code_alone() {
     for none in [
         "// \"claude\"",
         "const S: &str = \"claude is up\";",
+        "const S: &str = \"ACCOUNT\";",
+        "const S: &str = \"Claude\";",
         "const S: &str = \"\\\"claude\\\"\";",
         "#[cfg(test)]\nmod tests { const S: &str = \"claude\"; }",
     ] {
