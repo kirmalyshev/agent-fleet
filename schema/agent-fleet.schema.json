@@ -6588,6 +6588,13 @@
                 "null"
               ]
             },
+            "press": {
+              "description": "The `ref` of the `TASK` itself: a `GO` may name the work by it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "since": {
               "format": "date-time",
               "type": "string"
