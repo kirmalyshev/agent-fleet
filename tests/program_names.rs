@@ -10,7 +10,7 @@ use std::path::Path;
 use source::{products, sources};
 
 /// The files of `src/program/` that are no one program's.
-const SHARED: [&str; 3] = ["screen", "start", "template"];
+const SHARED: [&str; 4] = ["account", "screen", "start", "template"];
 
 /// Whether `s` names a program: a file of its own in `src/program/`, or Cursor's executable.
 fn is_program(root: &Path, s: &str) -> bool {

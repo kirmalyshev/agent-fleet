@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 
+use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
 use super::{Compaction, Offer, Program};
@@ -36,6 +37,14 @@ pub(super) const PROGRAM: Program = Program {
         resume_word: "--resume",
         coordinator: Coordinator::Args(coordinator),
         t3code: None,
+    },
+    account: Account {
+        quota: Quota::Unread,
+        gate: Gate::Spent,
+        shared_rate_limit: false,
+        account_per_home: false,
+        endpoint: None,
+        sessions: Sessions::Unknown,
     },
 };
 

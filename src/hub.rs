@@ -4862,9 +4862,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                // 560 000 until the Tasks tab got the library's multi-select filters (#1749). The
-                // terminal code is a file of its own since (#1767).
-                assert!(body.len() < 600_000, "{} bytes on the wire", body.len());
+                // 600 000 until the terminal code became a file of its own (#1767): the page is
+                // about 497 000 since, and the lower limit keeps that.
+                assert!(body.len() < 520_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),

@@ -7,11 +7,12 @@
 
 use crate::event::StuckCause;
 
+pub(crate) mod account;
 mod agy;
 mod claude;
 mod codex;
 pub(crate) mod cursor;
-mod devin;
+pub(crate) mod devin;
 pub(crate) mod grok;
 mod omp;
 pub(crate) mod screen;
@@ -42,6 +43,8 @@ pub(crate) struct Program {
     pub screen: screen::ProgramScreen,
     /// How it is started, resumed and made the coordinator.
     pub start: start::Start,
+    /// Where its quota is read, and whose sessions it leaves.
+    pub account: account::Account,
 }
 
 /// Whether `init` looks for the program and writes it a profile.
