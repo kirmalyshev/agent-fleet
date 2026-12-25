@@ -1809,6 +1809,47 @@ async fn bare_holders(
     Some(out)
 }
 
+/// Before a give-up by path (#1830): closes the herdr panes whose idle shells are all that runs
+/// in `wt`, on the sweep's proof (`sweep::idle_shell`, and nothing typed for `AWAY_KEPT`).
+/// Anything else in the tree closes nothing.
+pub async fn close_idle_shells(mux: Option<&Mux>, wt: &str) -> std::result::Result<(), String> {
+    let left = crate::scan::wait_free(Path::new(wt), Duration::ZERO).await;
+    if left.is_empty() {
+        return Ok(());
+    }
+    let busy = |pid: u32| format!("{wt} has a process in it that is no idle shell (pid {pid})");
+    let mux = mux.ok_or_else(|| format!("{wt} has processes in it: run this in a herdr pane"))?;
+    let procs = table_or_why(crate::scan::table_wait().await)?;
+    let rows = pane_rows(mux)
+        .await
+        .ok_or_else(|| "herdr did not list its panes".to_string())?;
+    let mut shells = std::collections::HashMap::new();
+    for r in rows.iter().filter(|r| r["agent"].is_null()) {
+        let Some(pane) = r["pane_id"].as_str() else {
+            continue;
+        };
+        if let Some(pid) = shell_of(mux, pane).await {
+            shells.insert(pid, pane.to_string());
+        }
+    }
+    let pids: BTreeSet<u32> = shells.keys().copied().collect();
+    let untouched = chrono::Utc::now() - crate::presence::AWAY_KEPT;
+    let mut panes = Vec::new();
+    for pid in left {
+        let pane = shells.get(&pid).ok_or_else(|| busy(pid))?;
+        let typed = crate::platform::terminal_input(pid);
+        if !crate::sweep::idle_shell(&procs, pid, &pids)
+            || !crate::sweep::untyped_since(typed, untouched)
+        {
+            return Err(busy(pid));
+        }
+        panes.push(pane.clone());
+    }
+    close_bare(&panes, Some(mux), wt)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// What `run_hook`'s `git worktree remove` would refuse on, as far as it can be read while the
 /// agent is still up.
 fn removal_refuses(wt: &str, reviewer: bool) -> Option<String> {
@@ -3260,6 +3301,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         machine: h.machine.clone(),
                         data_dir: h.data_dir,
                         rule: h.rule,
+                        given_up: false,
                         prs: &gh_prs,
                     };
                     try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names).await?
@@ -3614,6 +3656,9 @@ pub struct PathArgs<'a> {
     /// A rule asked (`retire.requested.rule`), not a person: an up pane closes only over a
     /// tree left behind proven clean and pushed (#903).
     pub rule: bool,
+    /// The host's record gives the tree up (`leftovers::may_give_up`): it stands in for the
+    /// proof that the fleet made it (#1830).
+    pub given_up: bool,
     /// The repo's PRs `attributed`'s record proof checks the head branch on: `gh pr list`
     /// in the binary (empty when it cannot answer), a stub in tests (#903).
     pub prs: &'a (dyn Fn(&str) -> Vec<crate::worktree::Pr> + Sync),
@@ -4323,6 +4368,7 @@ async fn try_path(
         .values()
         .any(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt));
     if !spawned
+        && !h.given_up
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
         && att.record.is_none()
         && !att.clean_in_main
@@ -5907,6 +5953,7 @@ mod tests {
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         };
         let d = run_unrecorded(&u, &path, Some(&sock)).await;
@@ -7989,6 +8036,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;
@@ -8105,6 +8153,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
+                given_up: false,
                 prs: &|_| vec![],
             },
             Some(sock),
@@ -8191,6 +8240,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
+                given_up: false,
                 prs: &|_| vec![],
             },
             Some(&sock),
@@ -8294,6 +8344,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
+                given_up: false,
                 prs: &|_| {
                     vec![crate::worktree::Pr {
                         branch: "feat".into(),
@@ -8537,6 +8588,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule,
+                given_up: false,
                 prs: &|_| vec![],
             }
         }
@@ -9011,6 +9063,69 @@ profile = "p"
         assert!(d.text.contains("dv is up"), "{}", d.text);
     }
 
+    /// #1830: a give-up stands in for the proof that the fleet made the tree.
+    #[tokio::test]
+    async fn a_retire_by_worktree_path_removes_a_given_up_tree() {
+        let f = fx();
+        let s = crate::state::State::default();
+        for given_up in [false, true] {
+            let done = run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+                rule: false,
+                given_up,
+                prs: &|_| vec![],
+            })
+            .await;
+            assert_eq!(done.ok, given_up, "{}", done.text);
+            assert_eq!(f.wt.exists(), !given_up, "{}", done.text);
+        }
+    }
+
+    /// #1830: before a give-up, only a pane whose idle shell nobody typed into for a day is
+    /// closed, and nothing while anything else runs in the tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_give_up_closes_only_an_untouched_idle_shells_pane() {
+        use std::os::unix::process::CommandExt;
+        let day = Duration::from_secs(24 * 3600);
+        for (idle_for, beside, closes) in [
+            (day * 2, false, true),
+            (Duration::ZERO, false, false),
+            (day * 2, true, false),
+        ] {
+            let f = fx();
+            let pty = crate::platform::pty::Pty::open();
+            // A login shell that reads the terminal; its stderr is none, so it reads no rc.
+            let shell = std::process::Command::new("bash")
+                .arg0("-bash")
+                .args(["--noprofile", "--norc"])
+                .current_dir(&f.wt)
+                .stdin(pty.side())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            pty.read_at(std::time::SystemTime::now() - idle_for);
+            let other = beside.then(|| standing_in(&f.wt));
+            let bare = Shell::new(std::sync::Mutex::new(Some(shell)));
+            let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), 1, bare.clone(), "");
+            let got = close_idle_shells(Some(&sock), f.wt()).await;
+            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p2");
+            assert_eq!((got.is_ok(), closed), (closes, closes), "{got:?}");
+            if let Some(c) = bare.lock().unwrap().take() {
+                end(c);
+            }
+            if let Some(c) = other {
+                end(c);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_retire_by_worktree_path_refuses_a_tree_the_fleet_never_made() {
         let f = fx();
@@ -9023,6 +9138,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;
@@ -9084,6 +9200,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;
@@ -9154,6 +9271,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
+                given_up: false,
                 prs: &|_| vec![],
             })
             .await;
@@ -9236,6 +9354,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;
@@ -9260,6 +9379,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;
@@ -9291,6 +9411,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;
@@ -9305,6 +9426,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;
@@ -9351,6 +9473,7 @@ profile = "p"
                     machine: None,
                     data_dir: f.co.parent().unwrap(),
                     rule: false,
+                    given_up: false,
                     prs: &|_| vec![],
                 })
                 .await
@@ -9472,6 +9595,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
+                given_up: false,
                 prs: &|_| vec![],
             })
             .await;
@@ -9524,6 +9648,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;
@@ -9542,6 +9667,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
+            given_up: false,
             prs: &|_| vec![],
         })
         .await;

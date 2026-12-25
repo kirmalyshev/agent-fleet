@@ -592,6 +592,11 @@ pub(crate) enum Cmd {
         /// fleet PR ended on.
         #[arg(long)]
         worktree: Option<String>,
+        /// With --worktree: carry out a give-up of a tree with no owner, on the host's record
+        /// that you were asked about it, that you are the root coordinator, or that the operator
+        /// gave it up. It must be clean and pushed; an idle shell's pane in it is closed.
+        #[arg(long, requires = "worktree", conflicts_with = "decide")]
+        give_up: bool,
         /// What to do with real uncommitted changes: delete, keep, or stash.
         #[arg(long)]
         decide: Option<retire::Decide>,
