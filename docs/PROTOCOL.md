@@ -3034,7 +3034,7 @@ it), an optional `retire` script (same path rules; the
 scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: the repository's own `.agent-fleet/retire.sh`,
 #1897, only as committed on `origin/HEAD`, unmodified, executable and inside the checkout; one
-that does not qualify or cannot start refuses the retire. A repository inside the tree or a
+that does not qualify or cannot start refuses the retire. A closed pane and a failed spawn run the key only. A repository inside the tree or a
 submodule with unpushed work refuses before any script; a script found by its place also gets
 no locked tree and no commit on no branch. With no script at all, `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,

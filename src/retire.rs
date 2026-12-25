@@ -980,8 +980,14 @@ pub async fn run_hook(
             if let Some(why) = script_refuses(checkout, Some(script)) {
                 return Err(Keep::problem(format!("{why}; nothing removed")).into());
             }
-            // Again after `assess`: written since, it would go with the script's removal.
-            if let Some(why) = work_refuses(Path::new(wt), reviewer) {
+            // Again after `assess`: written since, it would go with the script's removal. A
+            // script found by its place also gets no locked tree, whichever path came here.
+            let refused = if script == REPO_RETIRE {
+                removal_refuses(wt, reviewer)
+            } else {
+                work_refuses(Path::new(wt), reviewer)
+            };
+            if let Some(why) = refused {
                 return Err(Keep::work(format!("{why}; nothing removed")).into());
             }
             let path = checkout.join(script);
@@ -7137,6 +7143,16 @@ profile = "p"
         let got = guarded(&by_place(&f), f.wt(), None, WAIT).await;
         let got = format!("{got:?}");
         assert!(got.contains("differs from origin/HEAD"), "{got}");
+        assert!(f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retire_script_found_by_its_place_is_given_no_locked_tree() {
+        let f = fx();
+        with_repo_retire(&f, REMOVES);
+        sh(&f.co, &["worktree", "lock", f.wt()]);
+        let got = format!("{:?}", guarded(&by_place(&f), f.wt(), None, WAIT).await);
+        assert!(got.contains("locked worktree"), "{got}");
         assert!(f.wt.exists());
     }
 

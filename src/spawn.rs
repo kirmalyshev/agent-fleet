@@ -11764,6 +11764,26 @@ profile = "devin"
             .to_string();
         assert!(e.contains("dirty"), "{e}");
     }
+    /// #1897: nobody asked for a retire, so a `retire.sh` found by its place starts none.
+    #[tokio::test]
+    async fn a_closed_pane_keeps_the_tree_of_a_repository_with_its_own_retire_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let script = co.join(crate::retire::REPO_RETIRE);
+        crate::write_script(&script, "#!/bin/sh\nrm -rf \"$1\"\n");
+        assert_eq!(
+            crate::retire::script_of(None, &co),
+            Some(crate::retire::REPO_RETIRE),
+            "a retire would find it"
+        );
+        let kept = dir.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        retire_in(&host, "o/r", kept.to_str().unwrap(), "agent:h/s/a")
+            .await
+            .unwrap();
+        assert!(kept.exists());
+    }
     #[tokio::test]
     async fn a_failed_spawn_runs_retire_on_its_new_worktree_before_removing_it() {
         let dir = tempfile::tempdir().unwrap();

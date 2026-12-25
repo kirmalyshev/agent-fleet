@@ -86,6 +86,14 @@ pub(crate) fn repo_script(root: &Path, rel: &str) -> Result<bool, String> {
     if !committed {
         return Err(format!("{rel} is not committed on origin/HEAD"));
     }
+    // A checkout on an older branch, or not pulled since the script was merged.
+    let behind = |what: &str| {
+        let at = root.display();
+        format!("{rel} {what}: bring {at} to its default branch (`git pull`)")
+    };
+    if !on_disk {
+        return Err(behind("is on origin/HEAD and not in the checkout"));
+    }
     let file = std::fs::canonicalize(root).and_then(|r| {
         let f = std::fs::canonicalize(r.join(rel))?;
         Ok((f.starts_with(&r), std::fs::metadata(f)?))
@@ -101,7 +109,7 @@ pub(crate) fn repo_script(root: &Path, rel: &str) -> Result<bool, String> {
         .output()
         .is_ok_and(|o| o.status.success() && o.stdout.is_empty());
     if !clean || !ok(&["diff", "--quiet", "origin/HEAD", "--", rel]) {
-        return Err(format!("{rel} differs from origin/HEAD"));
+        return Err(behind("differs from origin/HEAD"));
     }
     Ok(true)
 }
@@ -300,10 +308,8 @@ mod repo_script_tests {
         std::fs::write(root.join("s.sh"), "#!/bin/sh\nexit 1\n").unwrap();
         assert!(ask().unwrap_err().contains("differs"));
         std::fs::remove_file(root.join("s.sh")).unwrap();
-        assert!(
-            ask().is_err(),
-            "committed, so its absence is no `Ok(false)`"
-        );
+        let why = ask().expect_err("committed, so its absence is no `Ok(false)`");
+        assert!(why.contains("git pull"), "{why}");
         // Written anew, it has no executable bit.
         std::fs::write(root.join("s.sh"), "#!/bin/sh\n").unwrap();
         commit();

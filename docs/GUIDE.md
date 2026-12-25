@@ -351,12 +351,13 @@ A connected repository can hand the fleet its own scripts by their place, with n
 | File | Used when | Runs |
 |---|---|---|
 | `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
-| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree |
+| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane or a failed spawn |
 | `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
 
 Only the executable copy committed on the default branch (`origin/HEAD`), unmodified and inside
-the checkout, runs. A `retire.sh` that does not qualify, or cannot start, refuses the retire:
-the tree is never removed without it. The scripts get the host process's `PATH`.
+the checkout, runs, read from the main checkout: keep it on its default branch. A `retire.sh`
+that does not qualify, or cannot start, refuses the retire: a retire never removes the tree
+without it. The scripts get the host process's `PATH`.
 
 Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
 decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
