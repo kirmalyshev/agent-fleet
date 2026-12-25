@@ -1117,6 +1117,10 @@ async fn main() -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::program_findings(
+                program::local(),
+                program::refused(),
+            ));
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }

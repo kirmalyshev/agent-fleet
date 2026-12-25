@@ -1,4 +1,5 @@
-//! OpenAI's Codex CLI.
+//! OpenAI's Codex CLI. In code, not a file: its config is TOML built per run, and its notices
+//! carry clock times.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
