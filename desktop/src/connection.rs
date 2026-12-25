@@ -115,15 +115,17 @@ pub fn is_board(answer: &str) -> bool {
         && answer.contains("<title>agent-fleet board</title>")
 }
 
-/// The app's own connect screen.
-pub fn is_own_page(url: &Url) -> bool {
-    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
+/// Scheme, host and port alike. Not `Url::origin`: it calls no two `tauri://` addresses alike.
+fn same_place(a: &Url, b: &Url) -> bool {
+    (a.scheme(), a.host_str(), a.port_or_known_default())
+        == (b.scheme(), b.host_str(), b.port_or_known_default())
 }
 
-/// May the window itself go to `url`? Only to the connect screen and the hub it is connected to:
-/// that page types into terminals, and no other page may take its place.
-pub fn stays(url: &Url, hub: Option<&Url>) -> bool {
-    is_own_page(url) || hub.is_some_and(|h| h.origin() == url.origin())
+/// May the window itself go to `url`? Only to the app's own page (`home`, the window's first
+/// address) and the hub it is connected to: that page types into terminals, and no other page
+/// may take its place.
+pub fn stays(url: &Url, home: &Url, hub: Option<&Url>) -> bool {
+    same_place(url, home) || hub.is_some_and(|h| same_place(url, h))
 }
 
 /// The window's connection: nothing, one attempt under way, or open. Every start is a new
@@ -260,13 +262,29 @@ mod tests {
     }
 
     #[test]
-    fn the_window_stays_on_the_connect_screen_and_the_connected_hub() {
+    fn the_window_stays_on_its_first_address_and_the_connected_hub() {
         let hub = url("http://127.0.0.1:7710/");
-        assert!(stays(&url("tauri://localhost/index.html"), None));
-        assert!(stays(&url("http://127.0.0.1:7710/#tab=panes"), Some(&hub)));
-        assert!(!stays(&url("http://127.0.0.1:7711/"), Some(&hub)));
-        assert!(!stays(&url("https://github.com/o/r/pull/1"), Some(&hub)));
-        assert!(!stays(&url("http://127.0.0.1:7710/"), None));
+        for home in ["tauri://localhost", "http://tauri.localhost/"] {
+            let home = url(home);
+            assert!(stays(&home.join("/index.html").unwrap(), &home, None));
+            assert!(stays(
+                &url("http://127.0.0.1:7710/#tab=panes"),
+                &home,
+                Some(&hub)
+            ));
+            assert!(!stays(&url("http://127.0.0.1:7711/"), &home, Some(&hub)));
+            assert!(!stays(
+                &url("https://github.com/o/r/pull/1"),
+                &home,
+                Some(&hub)
+            ));
+            assert!(!stays(&url("http://127.0.0.1:7710/"), &home, None));
+        }
+        // On Linux and macOS the name is loopback: another program's port under the app's name.
+        let home = url("tauri://localhost");
+        for other in ["http://tauri.localhost/", "http://tauri.localhost:8000/"] {
+            assert!(!stays(&url(other), &home, Some(&hub)), "{other}");
+        }
     }
 
     #[test]

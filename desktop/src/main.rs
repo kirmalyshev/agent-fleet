@@ -27,7 +27,7 @@ struct App {
     link: Mutex<Link<Child>>,
     /// The hub the window may show.
     hub: Mutex<Option<Url>>,
-    /// The connect screen's own address, to go back to it.
+    /// The window's first address: the connect screen, to go back to.
     home: Mutex<Option<Url>>,
     /// Why the window is back on the connect screen.
     said: Mutex<Option<String>>,
@@ -298,7 +298,10 @@ fn main() {
                 // The board takes dropped files itself.
                 .disable_drag_drop_handler()
                 .on_navigation(move |url| {
-                    let stays = connection::stays(url, may.hub.lock().unwrap().as_ref());
+                    // The window's first navigation is to the app's own page.
+                    let mut home = may.home.lock().unwrap();
+                    let home = home.get_or_insert_with(|| url.clone());
+                    let stays = connection::stays(url, home, may.hub.lock().unwrap().as_ref());
                     if !stays {
                         open_outside(url);
                     }
