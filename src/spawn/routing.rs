@@ -543,6 +543,19 @@ pub fn decide(
     })
 }
 
+/// Why no host would ever take a request for `session` on `host`: its host runs another one, and
+/// skips the request without a word (#1902). None for a host that has not said which it runs.
+pub fn session_refused(state: &State, host: &str, session: &str) -> Option<String> {
+    let runs = &state.hosts.get(host)?.session;
+    (!runs.is_empty() && runs != session).then(|| {
+        format!(
+            "the agent-fleet host on {host} runs herdr session `{runs}`, not `{session}`, so it \
+             would never start this agent; set `session = \"{runs}\"` in fleet.toml, or run this \
+             in that session"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,6 +784,7 @@ profile = "devin"
     #[test]
     fn machine_pressure_refuses_or_reroutes_a_spawn_host() {
         let host = |load5, cores, disk_free| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free,
             disk_total: 100_000_000_000,

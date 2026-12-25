@@ -837,6 +837,12 @@ impl Hub {
         if text.is_empty() {
             return Err(Reject::BadRequest("the task is empty".into()));
         }
+        // One ask a repository: a second browser may still show the question (#1902).
+        if let Some(repo) = self.asks_again(text, now) {
+            return Err(Reject::Conflict(format!(
+                "cleanup scripts for {repo} are asked for already"
+            )));
+        }
         let root = self.state.coordinator().map(str::to_string);
         self.check_files(text, &root.iter().map(String::as_str).collect::<Vec<_>>())?;
         // The event's `project` is the coordinator's session, as on a host's own events.
@@ -870,23 +876,9 @@ impl Hub {
     /// newest ones sent from the board (the fold keeps an ended tell for a day).
     fn given(&self, now: chrono::DateTime<chrono::Utc>) -> Value {
         use crate::tell::MailState as S;
-        let mail: BTreeMap<&String, _> = self
-            .state
-            .mail
-            .iter()
-            .filter(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.kind == BOARD_TASK)
-            .collect();
+        let mail = self.board_tasks();
         // Listed while its tell is kept, and after that while its work is unfinished.
-        let mut ids: Vec<(chrono::DateTime<chrono::Utc>, &String)> =
-            mail.iter().map(|(id, m)| (m.msg.since, *id)).collect();
-        ids.extend(
-            self.state
-                .given_work
-                .iter()
-                .filter(|(id, _)| !mail.contains_key(id))
-                .map(|(id, w)| (w.since, id)),
-        );
-        ids.sort_by(|a, b| b.cmp(a));
+        let ids = self.task_ids(&mail);
         // Of every task: one cleared from the list still counts as asked.
         let repos = self.cleanup_repos(&ids, now);
         let dismissed = self.dismissed();
@@ -927,6 +919,80 @@ impl Hub {
         json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos })
     }
 
+    /// The kept tells of tasks given on the board, by id.
+    fn board_tasks(&self) -> BTreeMap<&String, &crate::tell::Mail> {
+        self.state
+            .mail
+            .iter()
+            .filter(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.kind == BOARD_TASK)
+            .collect()
+    }
+
+    /// Every board task, kept or followed, newest first.
+    fn task_ids<'a>(
+        &'a self,
+        mail: &BTreeMap<&'a String, &crate::tell::Mail>,
+    ) -> Vec<(chrono::DateTime<chrono::Utc>, &'a String)> {
+        let mut ids: Vec<(chrono::DateTime<chrono::Utc>, &String)> =
+            mail.iter().map(|(id, m)| (m.msg.since, *id)).collect();
+        ids.extend(
+            self.state
+                .given_work
+                .iter()
+                .filter(|(id, _)| !mail.contains_key(id))
+                .map(|(id, w)| (w.since, id)),
+        );
+        ids.sort_by(|a, b| b.cmp(a));
+        ids
+    }
+
+    /// The repository whose cleanup scripts `text` asks for while they are asked for already:
+    /// by a task not yet acted on, or by an agent that is at them.
+    fn asks_again(&self, text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+        let mut repos = self.state.hosts.values().flat_map(|h| &h.repos);
+        let repo = repos.find(|r| crate::repo_scripts::asks_for_scripts(text, r))?;
+        let mail = self.board_tasks();
+        let ids = self.task_ids(&mail);
+        let is_open = crate::repo_scripts::sample_open(&self.state, repo, now).is_some()
+            || self.waiting_task(repo, &ids).is_some();
+        is_open.then(|| repo.clone())
+    }
+
+    /// The press of the newest task that asks for `repo`'s scripts and still waits.
+    fn waiting_task<'a>(
+        &'a self,
+        repo: &str,
+        ids: &[(chrono::DateTime<chrono::Utc>, &'a String)],
+    ) -> Option<&'a str> {
+        ids.iter().find_map(|&(since, id)| {
+            let mail = self.state.mail.get(id);
+            let work = self.state.given_work.get(id);
+            let text = mail
+                .map(|m| m.msg.text.as_str())
+                .or_else(|| work.map(|w| w.text.as_str()))?;
+            if !crate::repo_scripts::asks_for_scripts(text, repo) {
+                return None;
+            }
+            let is_dead = mail
+                .is_some_and(|m| matches!(m.state(), crate::tell::MailState::DeadLettered { .. }));
+            let has_ended = work.is_some_and(|w| {
+                use crate::state::Outcome;
+                matches!(self.state.outcome_of(w), Outcome::Done | Outcome::Failed)
+            });
+            // An agent started for the repository since: the task has been acted on,
+            // and what became of it is that agent's to say.
+            let was_started = self.state.spawns.values().any(|s| {
+                s.since >= since
+                    && s.request.repo == repo
+                    && s.request
+                        .agent
+                        .ends_with(&format!("/{}", crate::repo_scripts::sample_name(repo)))
+            });
+            let press = mail.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF));
+            (!is_dead && !has_ended && !was_started).then(|| press.unwrap_or(id))
+        })
+    }
+
     /// Each repository a host serves, for the board's offer to have its cleanup scripts written
     /// (#1902): the agent on them, else the press of the board's task that still waits for one.
     /// `ids` is every board task, newest first: the one asked for is found however many came
@@ -946,34 +1012,7 @@ impl Hub {
             .into_iter()
             .map(|(repo, hosts)| {
                 let agent = crate::repo_scripts::sample_open(&self.state, repo, now);
-                let waits = ids.iter().find_map(|&(since, id)| {
-                    let mail = self.state.mail.get(id);
-                    let work = self.state.given_work.get(id);
-                    let text = mail
-                        .map(|m| m.msg.text.as_str())
-                        .or_else(|| work.map(|w| w.text.as_str()))?;
-                    if !crate::repo_scripts::asks_for_scripts(text, repo) {
-                        return None;
-                    }
-                    let is_dead = mail.is_some_and(|m| {
-                        matches!(m.state(), crate::tell::MailState::DeadLettered { .. })
-                    });
-                    let has_ended = work.is_some_and(|w| {
-                        use crate::state::Outcome;
-                        matches!(self.state.outcome_of(w), Outcome::Done | Outcome::Failed)
-                    });
-                    // An agent started for the repository since: the task has been acted on,
-                    // and what became of it is that agent's to say.
-                    let was_started = self.state.spawns.values().any(|s| {
-                        s.since >= since
-                            && s.request.repo == *repo
-                            && s.request
-                                .agent
-                                .ends_with(&format!("/{}", crate::repo_scripts::sample_name(repo)))
-                    });
-                    let press = mail.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF));
-                    (!is_dead && !has_ended && !was_started).then(|| press.unwrap_or(id))
-                });
+                let waits = self.waiting_task(repo, ids);
                 let has = (self.state.hosts.values()).any(|h| h.with_cleanup.contains(repo));
                 json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits, "has": has })
             })
@@ -5864,6 +5903,7 @@ console.log("ok");
         h.state.hosts.insert(
             "h".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
@@ -7571,6 +7611,11 @@ console.log("ok");
         let t0 = chrono::Utc::now();
         let row = |h: &Hub| h.given(chrono::Utc::now())["repos"][0].clone();
         assert_eq!(row(&h)["hosts"], json!(["h"]));
+        // The host's session is the project of its report (#1902).
+        let refused = |s| crate::spawn::session_refused(&h.state, "h", s);
+        assert_eq!(refused("p"), None);
+        assert!(refused("s").unwrap().contains("runs herdr session `p`"));
+        assert_eq!(crate::spawn::session_refused(&h.state, "other", "s"), None);
         assert_eq!(row(&h)["has"], false);
         assert_eq!(
             (&row(&h)["agent"], &row(&h)["waits"]),
@@ -7578,6 +7623,9 @@ console.log("ok");
         );
         let text = "Set up cleanup for o/shop on h: start one agent";
         h.give(text, "p1", t0).unwrap();
+        // A second browser's press while the first is open.
+        let again = h.give(text, "q1", t0 + secs(1));
+        assert!(matches!(again, Err(Reject::Conflict(_))), "{again:?}");
         for n in 2..6 {
             h.give("other work", &format!("p{n}"), t0 + secs(n))
                 .unwrap();
@@ -7596,6 +7644,8 @@ console.log("ok");
         presence(&mut h, &worker, Some(AgentState::Working));
         assert_eq!(row(&h)["agent"], json!(worker));
         assert_eq!(row(&h)["waits"], Value::Null);
+        let again = h.give(text, "q2", chrono::Utc::now());
+        assert!(matches!(again, Err(Reject::Conflict(_))), "{again:?}");
 
         // A host that looked says so; a later report that did not look keeps the answer.
         for (found, has) in [
@@ -7622,6 +7672,8 @@ console.log("ok");
             (&after["agent"], &after["waits"]),
             (&Value::Null, &Value::Null)
         );
+        // With that agent gone, the ask can be made again.
+        h.give(text, "q3", gone).unwrap();
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.
