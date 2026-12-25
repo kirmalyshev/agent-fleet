@@ -1955,7 +1955,7 @@ the host re-reads it each minute.
   trees from every pass of the disk sweep. Nothing may hold a file or cwd in it, and every git repository in it must hold no
   unique work: a clone or linked worktree with a clean tree (ignored files only `target/`,
   `node_modules/`, `.venv/`), no stash or rebase, every commit (reflogs included) on
-  a remote ref or the head of a merged or closed PR, or a detached scratch merge (only merge
+  a remote ref or kept by a PR (the proof of the orphan sweep, below), or a detached scratch merge (only merge
   commits of its own); a clone's worktrees inside the same scratchpad, and no clone outside
   borrowing its objects. A clone's submodules go with it (#1516) only in the standard layout:
   every gitlink, nested ones too, checked out with a `.git` file into the clone's `modules/`,
@@ -1992,7 +1992,7 @@ the host re-reads it each minute.
   `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
   unnamed tree is never touched), its HEAD has no
   commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
-  branch (an open PR keeps it), and every process rooted in it is the shell of a pane
+  branch, or is behind the head of a merged one (below; an open PR keeps it), and every process rooted in it is the shell of a pane
   no agent runs in, childless — a login shell (argv[0] `-<shell>`) or one with no argument,
   as the mux starts it on Linux — and any other process keeps it. A spawn whose
   `worktree.create` got no reply recorded no path, and the mux can finish the tree after that
@@ -2047,7 +2047,13 @@ the host re-reads it each minute.
   open, no rebase or bisect is stopped in it, `git status --porcelain` is empty (an untracked
   file keeps it), its submodules are pushed, and HEAD is on a remote ref or is the head of a
   merged or closed PR (`gh api repos/<slug>/commits/<sha>/pulls`, 20 s at most; a
-  squash-merged PR's head is on no branch once the branch is deleted; a lookup that fails
+  squash-merged PR's head is on no branch once the branch is deleted), or is behind the head of a
+  merged PR of the tree's branch (#1896: GitHub may add "Merge main" commits after the last push).
+  For the last, `gh pr list --head <branch> --state merged` names the PRs; a head the repository
+  lacks is fetched from `origin`'s `refs/pull/<n>/head` without moving a ref, and `git merge-base
+  --is-ancestor` decides. A tip beside the head, a closed PR, a PR of another branch that holds
+  the tip and a detached HEAD prove nothing by this; `dev ls`/`clean` and retire ask the same
+  rule. A lookup or fetch that fails
   keeps the tree as `unpushed; PR lookup failed: <why>`). Right before the removal the proof
   is read again: HEAD unchanged, `status --porcelain --ignore-submodules=none
   --untracked-files=normal` empty, and every repository `--force` would delete with the tree:
@@ -4053,7 +4059,8 @@ simulators a worktree holds, and how its stack stops. If its main checkout has a
 **Cleaning worktrees.** `agent-fleet dev ls|clean [--repo owner/repo]` reads the
 worktrees and local branches of the machine's `[repos]`, of the main checkouts the host reports
 in `worktree.state`, and of the checkout it runs in. A branch is finished when its tip is the head
-of one of your merged or closed PRs (`pr`), is in the default branch (`in main`), or is in
+of one of your merged or closed PRs, or is on no remote and behind the head of a merged one of
+that branch (`pr`; #1896), is in the default branch (`in main`), or is in
 `origin/<branch>` (`pushed`); an open PR keeps it. Only `pr` retires a worktree, through the
 repository hook as above, and the outcome line reports an open PR on its branch as `x` does. A
 worktree is kept when it is the main checkout, is locked (the reason first), is the caller's,

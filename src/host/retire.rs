@@ -1152,6 +1152,23 @@ impl Host {
                 crate::sweep::unseen_after(&cx.procs, &probe.unseen, b)
             })
         };
+        let in_pr = match branch.as_deref() {
+            Some(b) if ahead > 0 => {
+                let (t, b, tip, prs) = (
+                    tree.to_path_buf(),
+                    b.to_string(),
+                    tip.clone(),
+                    list.to_vec(),
+                );
+                // A head it may have to fetch: off the executor.
+                tokio::task::spawn_blocking(move || {
+                    crate::worktree::in_merged_pr(&t, &b, &tip, &prs) == Ok(true)
+                })
+                .await
+                .unwrap_or(false)
+            }
+            _ => false,
+        };
         if let Err(why) = crate::sweep::dead_tree(
             &crate::sweep::Dead {
                 tree: &claim.tree,
@@ -1160,6 +1177,7 @@ impl Host {
                 tip: &tip,
                 prs: list,
                 ahead,
+                in_pr,
                 holders: &probe.holders,
                 shell_panes: &shell_panes,
                 unseen,
@@ -1243,9 +1261,9 @@ impl Host {
             Default::default()
         };
         let slug = crate::fleet_config::slug_of(Path::new(repo));
-        let merged = |sha: &str| {
+        let merged = |tree: &Path, sha: &str| {
             slug.as_deref()
-                .is_some_and(|r| crate::retire::merged_head(r, sha))
+                .is_some_and(|r| crate::retire::merged_head(tree, r, sha))
         };
         let reviewer = cx
             .state

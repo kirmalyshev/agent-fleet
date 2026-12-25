@@ -1124,9 +1124,9 @@ pub struct Plan<'a> {
     pub extra: &'a [PathBuf],
     /// `Extras::kept`: named in the answer beside the extra trees that stayed.
     pub unproven: &'a [String],
-    /// Whether a commit is the head of a merged PR: commits on no remote keep an extra tree
-    /// unless its HEAD is one.
-    pub merged: &'a (dyn Fn(&str) -> bool + Sync),
+    /// Whether the HEAD of a tree is in a merged PR (`merged_head`): commits on no remote keep
+    /// an extra tree unless it is.
+    pub merged: &'a MergedHead<'a>,
     /// The tree is a reviewer's (`state::made`): it changes nothing, so a submodule whose HEAD
     /// its remote advertises (a PR head under `refs/pull/`) holds no work.
     pub reviewer: bool,
@@ -1145,8 +1145,11 @@ pub struct Plan<'a> {
     pub agent: Option<&'a str>,
 }
 
+/// `merged_head` as a retire asks it: of a tree and its HEAD.
+pub type MergedHead<'m> = dyn Fn(&Path, &str) -> bool + Sync + 'm;
+
 /// No PR is known merged: unpushed commits keep an extra tree.
-pub fn none_merged(_: &str) -> bool {
+pub fn none_merged(_: &Path, _: &str) -> bool {
     false
 }
 
@@ -1260,7 +1263,7 @@ pub async fn sweep(
     s: &crate::state::State,
     clones: &[PathBuf],
     agent: &str,
-    merged: &(dyn Fn(&str) -> bool + Sync),
+    merged: &MergedHead<'_>,
 ) -> (bool, String) {
     let Some(first) = clones.first() else {
         return (false, "no clone of the repository here".into());
@@ -1334,7 +1337,7 @@ pub(crate) fn repo_name(tree: &Path) -> Option<String> {
 }
 
 /// Take one extra tree: Ok(what it freed, its repository, the patch a stash wrote), Err(why it stays). A process inside, commits on no
-/// remote (unless HEAD is a merged PR's head), dirt written since `assess` without a decision, or
+/// remote (unless HEAD is in a merged PR), dirt written since `assess` without a decision, or
 /// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
@@ -1353,7 +1356,7 @@ async fn take_extra(
     let ahead = git(x, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
         .ok_or("git could not count its unpushed commits")?;
     let ahead = ahead.trim();
-    if ahead != "0" && !(plan.merged)(head.trim()) {
+    if ahead != "0" && !(plan.merged)(x, head.trim()) {
         let s = if ahead == "1" { "" } else { "s" };
         return Err(format!(
             "{ahead} commit{s} {}",
@@ -2319,11 +2322,14 @@ fn leaks_in(
     out
 }
 
-/// Whether `sha` is the head of one of your merged PRs in `repo` (`gh pr list`); false when gh
-/// cannot answer.
-pub fn merged_head(repo: &str, sha: &str) -> bool {
-    crate::worktree::prs(repo)
-        .is_ok_and(|prs| prs.iter().any(|p| p.state == "MERGED" && p.tip == sha))
+/// Whether `sha`, the HEAD of `tree`, is the head of one of your merged PRs in `repo`
+/// (`gh pr list`), or behind the head of one of its branch's (`worktree::in_merged_pr`); false
+/// when gh cannot answer.
+pub fn merged_head(tree: &Path, repo: &str, sha: &str) -> bool {
+    crate::worktree::prs(repo).is_ok_and(|prs| {
+        prs.iter().any(|p| p.state == "MERGED" && p.tip == sha)
+            || crate::worktree::in_merged_pr(tree, &branch_of(tree), sha, &prs) == Ok(true)
+    })
 }
 
 /// The retiring agent's attributed leftovers beyond the tree — its detached jobs (#449):
@@ -2867,7 +2873,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                                 .filter(|t| !t.is_empty())
                         })
                     });
-                let merged = |sha: &str| merged_head(&sp.request.repo, sha);
+                let merged = |t: &Path, sha: &str| merged_head(t, &sp.request.repo, sha);
                 let why = match tree.as_deref() {
                     Some(t) => live_work(Path::new(t), &merged),
                     None => Some("no recorded tree it leaves can be read".to_string()),
@@ -3038,7 +3044,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         });
         let mut d = match block {
             Some(crate::state::RetireBlock::NotFleetMade(tree)) => {
-                let merged = |sha: &str| merged_head(&sp.request.repo, sha);
+                let merged = |t: &Path, sha: &str| merged_head(t, &sp.request.repo, sha);
                 close_then_leave(&Leave {
                     state: h.state,
                     host: h.host,
@@ -3115,7 +3121,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         &wt,
         &sp.request.agent,
     );
-    let merged = |sha: &str| merged_head(&repo, sha);
+    let merged = |t: &Path, sha: &str| merged_head(t, &repo, sha);
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
         crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
@@ -3634,20 +3640,20 @@ async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Resul
 /// (#903).
 struct LeftTree<'a> {
     tree: &'a str,
-    merged: &'a (dyn Fn(&str) -> bool + Sync),
+    merged: &'a MergedHead<'a>,
 }
 
 /// Why `tree` still holds work a rule-driven retire may not leave behind: git cannot prove it
-/// clean, commits sit on no remote and no merged PR's head is it, or changes are uncommitted.
+/// clean, commits sit on no remote and no merged PR holds its HEAD, or changes are uncommitted.
 /// `None` — clean and pushed — lets the pane close (#903).
-fn live_work(tree: &Path, merged: &(dyn Fn(&str) -> bool + Sync)) -> Option<String> {
+fn live_work(tree: &Path, merged: &MergedHead<'_>) -> Option<String> {
     if !tree.join(".git").exists() {
         return Some("it is no git worktree".into());
     }
     let head = git(tree, &["rev-parse", "HEAD"]);
     let ahead = git(tree, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
     match (&head, &ahead) {
-        (Some(h), Some(n)) if n.trim() != "0" && !merged(h.trim()) => {
+        (Some(h), Some(n)) if n.trim() != "0" && !merged(tree, h.trim()) => {
             let n = n.trim();
             return Some(format!(
                 "{n} commit{} {}",
@@ -3893,9 +3899,9 @@ async fn try_path(
             match up {
                 Some((u, sock)) => {
                     let repo: Option<&Path> = $repo;
-                    let merged = |sha: &str| {
+                    let merged = |t: &Path, sha: &str| {
                         repo.and_then(crate::fleet_config::slug_of)
-                            .is_some_and(|s| merged_head(&s, sha))
+                            .is_some_and(|s| merged_head(t, &s, sha))
                     };
                     return close_then_leave(&Leave {
                         state: h.state,
@@ -4099,7 +4105,7 @@ async fn try_path(
         .map(|agent| extras(h.state, &clones(h.state, h.host, &repo), &wt, agent))
         .unwrap_or_default();
     let slug = crate::fleet_config::slug_of(&repo);
-    let merged = |sha: &str| slug.as_deref().is_some_and(|r| merged_head(r, sha));
+    let merged = |t: &Path, sha: &str| slug.as_deref().is_some_and(|r| merged_head(t, r, sha));
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
     // The spawn whose record names the tree, else the one its marker names: it is the
     // reviewer's answer and the profile `[retire] transcripts` is read from.
@@ -6982,7 +6988,7 @@ profile = "p"
             unpushed.clone(),
             merged.clone(),
         ];
-        let is_merged = |sha: &str| sha == merged_head;
+        let is_merged = |_: &Path, sha: &str| sha == merged_head;
         let mut plan = no_hook(&f);
         plan.extra = &trees;
         plan.merged = &is_merged;
@@ -7087,7 +7093,7 @@ profile = "p"
         assert_eq!(submodules_pushed(&x, false), None);
         let x_head = git(&x, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
         let trees = [x.clone()];
-        let is_merged = |sha: &str| sha == x_head;
+        let is_merged = |_: &Path, sha: &str| sha == x_head;
         let mut plan = no_hook(&f);
         plan.extra = &trees;
         plan.merged = &is_merged;

@@ -50,7 +50,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # dead_tree_after = "6h"         # a dead agent's own worktree retires once it is down this long
 # detached_tree_globs = []       # dir names of detached check trees the orphan sweep may take
 #                                # outside the scratch and temp roots, e.g. ["merge-gate.*",
-#                                # "*-check.*"]; only clean, pushed (or a closed PR's head),
+#                                # "*-check.*"]; only clean, pushed (or in a closed PR),
 #                                # 6 h idle trees nothing has open
 # every = "3h"                   # how often the regular disk sweep runs (<n>d or <n>h, >= 1h);
 #                                # every removal is proved, so more often only costs walks and
