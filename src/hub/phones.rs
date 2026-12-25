@@ -1,7 +1,8 @@
 //! The phones' port (#1853): a listener of its own that speaks only Noise XK
-//! (docs/PROTOCOL.md, "Phones"). Inside a connection that passed goes HTTP, served by the router
-//! given to `serve`, which has no route of the hub's. Who may pass is `store`'s to say.
+//! (docs/PROTOCOL.md, "Phones"). Inside a connection that passed goes HTTP, served by the
+//! phones' own router (`routes`). Who may pass is `store`'s to say.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,13 +10,19 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use axum::Router;
+use axum::extract::connect_info::Connected;
+use axum::serve::IncomingStream;
 use snow::{Builder, StatelessTransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
+mod routes;
 mod store;
 
+use super::{Scope, Shared};
+use crate::fleet_config::PhonesConfig;
+pub(super) use routes::{Door, operator_routes};
 use store::{Moment, Phones, PublicKey};
 
 const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
@@ -34,7 +41,7 @@ const BIND_RETRY: Duration = Duration::from_secs(5);
 struct Limits {
     /// For the whole handshake.
     handshake: Duration,
-    /// Connections that have not passed yet; a new one beyond them is dropped.
+    /// Connections that have not passed yet; a new one beyond them ends the oldest.
     pending: usize,
     /// Connections that passed and are still open.
     open: usize,
@@ -54,10 +61,11 @@ impl Default for Limits {
     }
 }
 
-/// Listens for phones at `addr`, keeping their keys in `dir`, until the process ends. Nothing
-/// here takes the hub down: a key or device file that does not read leaves the port closed, and
-/// an address that will not bind is tried again.
-pub fn start(addr: SocketAddr, dir: &Path) {
+/// Listens for phones as `config` says, keeping their keys in `dir`, until the process ends.
+/// Nothing here takes the hub down: a key or device file that does not read leaves the port
+/// closed, and an address that will not bind is tried again. `operator` is what a paired phone
+/// may do.
+pub fn start(hub: &Shared, config: PhonesConfig, dir: &Path, operator: Scope) {
     let phones = match Phones::open(dir) {
         Ok(phones) => phones,
         Err(e) => {
@@ -65,6 +73,16 @@ pub fn start(addr: SocketAddr, dir: &Path) {
             return;
         }
     };
+    let address = config.address.unwrap_or_else(|| config.listen.to_string());
+    hub.lock().unwrap().phones = Some(Door {
+        phones: phones.clone(),
+        address,
+    });
+    let app = routes::phone_router(hub.clone(), operator);
+    listen(config.listen, phones, app, BIND_RETRY);
+}
+
+fn listen(addr: SocketAddr, phones: Arc<Phones>, app: Router, retry: Duration) {
     tokio::spawn(async move {
         let mut said = false;
         let listener = loop {
@@ -73,41 +91,72 @@ pub fn start(addr: SocketAddr, dir: &Path) {
                 Err(e) => {
                     if !std::mem::replace(&mut said, true) {
                         eprintln!(
-                            "agent-fleet hub: phones: bind {addr}: {e}; retrying every {BIND_RETRY:?}"
+                            "agent-fleet hub: phones: bind {addr}: {e}; retrying every {retry:?}"
                         );
                     }
-                    tokio::time::sleep(BIND_RETRY).await;
+                    tokio::time::sleep(retry).await;
                 }
             }
         };
         eprintln!("agent-fleet hub: listening for phones on {addr}");
-        // No route yet: the board's own for a phone come with pairing (#1853, the next PR).
-        if let Err(e) = serve(listener, phones, Router::new(), Limits::default()).await {
+        if let Err(e) = serve(listener, phones, app, Limits::default()).await {
             eprintln!("agent-fleet hub: phones: {e:#}");
         }
     });
 }
 
+/// The paired phone at the other end of a connection.
+#[derive(Clone)]
+pub struct Peer {
+    phones: Arc<Phones>,
+    key: PublicKey,
+}
+
+impl Peer {
+    /// Whether it is paired still.
+    pub fn still_paired(&self) -> bool {
+        self.phones.is_paired(&self.key)
+    }
+}
+
+impl PartialEq for Peer {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+/// Not its key: a log line does not name a phone.
+impl std::fmt::Debug for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Peer")
+    }
+}
+
 /// The connections that passed, as `axum::serve` takes them.
 struct Passed {
-    streams: mpsc::Receiver<DuplexStream>,
-    addr: SocketAddr,
+    streams: mpsc::Receiver<(DuplexStream, Peer)>,
 }
 
 impl axum::serve::Listener for Passed {
     type Io = DuplexStream;
-    type Addr = SocketAddr;
+    type Addr = Peer;
 
-    async fn accept(&mut self) -> (DuplexStream, SocketAddr) {
+    async fn accept(&mut self) -> (DuplexStream, Peer) {
         match self.streams.recv().await {
-            Some(stream) => (stream, self.addr),
+            Some(passed) => passed,
             // The accept loop is gone: there is no next one.
             None => std::future::pending().await,
         }
     }
 
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        Ok(self.addr)
+    fn local_addr(&self) -> std::io::Result<Peer> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl Connected<IncomingStream<'_, Passed>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, Passed>) -> Self {
+        stream.remote_addr().clone()
     }
 }
 
@@ -118,12 +167,10 @@ async fn serve(
     limits: Limits,
 ) -> Result<()> {
     let (pass, streams) = mpsc::channel(16);
-    let passed = Passed {
-        streams,
-        addr: listener.local_addr()?,
-    };
+    let passed = Passed { streams };
     let accept = async move {
-        let pending = Arc::new(Semaphore::new(limits.pending));
+        // The unfinished handshakes, oldest first; dropping one's end ends it.
+        let mut unfinished = VecDeque::<oneshot::Sender<()>>::new();
         let open = Arc::new(Semaphore::new(limits.open));
         // Dropped with this future, and every connection with it.
         let mut connections = tokio::task::JoinSet::new();
@@ -138,24 +185,37 @@ async fn serve(
                     continue;
                 }
             };
-            let Ok(unproven) = pending.clone().try_acquire_owned() else {
-                continue;
-            };
+            // Full: the oldest goes. A phone needs a moment, so who only holds connections
+            // open keeps none out.
+            unfinished.retain(|u| !u.is_closed());
+            if unfinished.len() >= limits.pending {
+                unfinished.pop_front();
+            }
+            let (held, evicted) = oneshot::channel::<()>();
+            unfinished.push_back(held);
             let (phones, open, pass) = (phones.clone(), open.clone(), pass.clone());
             connections.spawn(async move {
                 let mut wire = wire;
                 let _ = wire.set_nodelay(true);
                 // A refusal is silent, here and in the log.
                 let done = tokio::time::timeout(limits.handshake, handshake(&mut wire, &phones));
-                let Ok(Ok((noise, key))) = done.await else {
+                // `evicted` is dropped once the handshake is over, which frees its place.
+                let done = tokio::select! {
+                    done = done => done,
+                    _ = evicted => return,
+                };
+                let Ok(Ok((noise, key))) = done else {
                     return;
                 };
-                drop(unproven);
                 let Ok(_open) = open.try_acquire_owned() else {
                     return;
                 };
                 let (near, far) = tokio::io::duplex(64 * 1024);
-                if pass.send(far).await.is_err() {
+                let peer = Peer {
+                    phones: phones.clone(),
+                    key,
+                };
+                if pass.send((far, peer)).await.is_err() {
                     return;
                 }
                 let _ = carry(wire, near, noise, &phones, key, limits.idle).await;
@@ -164,7 +224,7 @@ async fn serve(
     };
     tokio::select! {
         () = accept => Ok(()),
-        done = axum::serve(passed, app) => Ok(done?),
+        done = axum::serve(passed, app.into_make_service_with_connect_info::<Peer>()) => Ok(done?),
     }
 }
 
@@ -194,7 +254,7 @@ async fn receive<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> Result<Vec<u8>>
 /// empty transport message at the end says it did.
 async fn handshake(
     wire: &mut TcpStream,
-    phones: &Phones,
+    phones: &Arc<Phones>,
 ) -> Result<(StatelessTransportState, PublicKey)> {
     let mut noise = Builder::new(PATTERN.parse()?)
         .prologue(PROLOGUE)?
@@ -212,7 +272,10 @@ async fn handshake(
         bail!("no phone key");
     };
     let noise = noise.into_stateless_transport_mode()?;
-    if !phones.admit(key, &clear[..n], Moment::now()) {
+    // Off the async threads: admitting can write to disk.
+    let (store, payload) = (phones.clone(), clear[..n].to_vec());
+    let admit = move || store.admit(key, &payload, Moment::now());
+    if !tokio::task::spawn_blocking(admit).await? {
         bail!("refused");
     }
     let n = noise.write_message(0, &[], &mut out)?;
@@ -275,6 +338,35 @@ async fn carry(
         () = quiet => Ok(()),
     }
 }
+
+/// A phone paired in `dir`, for the hub's own tests of what it may do.
+#[cfg(test)]
+pub(super) fn test_peer(dir: &Path) -> (Peer, Arc<Phones>) {
+    let phones = Phones::open(dir).unwrap();
+    let now = Moment::now();
+    let store::Offered::Code(code) = phones.offer(now).unwrap() else {
+        panic!("paused");
+    };
+    let key = [7; 32];
+    assert!(phones.admit(key, &[&code[..], b"pocket"].concat(), now));
+    let peer = Peer {
+        phones: phones.clone(),
+        key,
+    };
+    (peer, phones)
+}
+
+/// What a listening hub holds, for the hub's own tests of the operator's routes.
+#[cfg(test)]
+pub(super) fn test_door(phones: Arc<Phones>) -> Door {
+    Door {
+        phones,
+        address: "hub.example:7443".into(),
+    }
+}
+
+#[cfg(test)]
+pub(super) use routes::phone_router;
 
 #[cfg(test)]
 mod tests;

@@ -325,6 +325,65 @@ async fn only_the_boards_own_page_with_the_shared_token_opens_a_lead() {
 }
 
 #[tokio::test]
+async fn a_paired_phone_has_the_board_and_its_panes_until_it_is_removed() {
+    let rig = rig().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (peer, phones) = crate::hub::phones::test_peer(dir.path());
+    let app = crate::hub::phones::phone_router(rig.hub.clone(), Scope::Shared(Default::default()))
+        .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let status = async |path: &str| {
+        let url = format!("http://{addr}{path}");
+        client.get(url).send().await.unwrap().status().as_u16()
+    };
+    // No token is sent with any of these.
+    for path in ["/", "/board", "/board/panes"] {
+        assert_eq!(status(path).await, 200, "{path}");
+    }
+    for path in [
+        "/state",
+        "/events",
+        "/events/stream",
+        "/schema",
+        "/stats",
+        "/flow",
+        "/disk",
+        "/kept",
+        "/phones/devices",
+    ] {
+        assert_eq!(status(path).await, 404, "{path}");
+    }
+    for path in ["/events", "/phones/pair", "/phones/remove"] {
+        let url = format!("http://{addr}{path}");
+        let sent = client.post(url).send().await.unwrap();
+        assert_eq!(sent.status(), 404, "{path}");
+    }
+
+    let url = format!("ws://{addr}/board/pane?agent={LEAD}");
+    let mut req = url.into_client_request().unwrap();
+    let own = format!("http://{addr}");
+    req.headers_mut().insert("origin", own.parse().unwrap());
+    req.headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    hello(&mut socket).await;
+    assert_eq!(next(&mut socket).await["type"], "terminal.frame");
+    say(&mut socket, json!({"type": "text", "text": "ls"})).await;
+    until("the phone's text is typed", || rig.calls().len() == 1).await;
+
+    assert!(phones.remove("pocket").unwrap());
+    say(&mut socket, json!({"type": "text", "text": "rm"})).await;
+    let answer = next(&mut socket).await;
+    assert_eq!(answer["reason"], "this device was removed", "{answer}");
+    assert_eq!(rig.calls().len(), 1);
+    assert_eq!(status("/board").await, 401);
+}
+
+#[tokio::test]
 async fn input_reaches_the_agents_pane_in_the_order_typed_and_is_not_logged() {
     let rig = rig().await;
     let mut socket = rig.pane(LEAD).await;

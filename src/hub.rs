@@ -56,6 +56,8 @@ pub struct Hub {
     images: Option<PathBuf>,
     /// Where the board's uploaded files are kept (#1713); `None`: nowhere.
     files: Option<PathBuf>,
+    /// The phones this hub listens for (#1853); `None`: none.
+    phones: Option<phones::Door>,
     /// The hosts that said they bring those files to their agents, and when.
     fetchers: std::collections::HashMap<String, Instant>,
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
@@ -342,6 +344,7 @@ impl Hub {
             outcomes: BTreeMap::new(),
             images: None,
             files: None,
+            phones: None,
             fetchers: Default::default(),
             images_version: 0,
             events,
@@ -1806,7 +1809,7 @@ pub async fn serve(
     open_asks: bool,
     host: String,
     instance: String,
-    phones: Option<SocketAddr>,
+    phones: Option<crate::fleet_config::PhonesConfig>,
 ) -> Result<()> {
     if let Some(a) = listen.iter().find(|a| a.ip().is_unspecified()) {
         bail!("refusing to listen on {a}: bind a specific address (default 127.0.0.1)");
@@ -1891,10 +1894,12 @@ pub async fn serve(
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
-    if let Some(a) = phones
+    if let Some(config) = phones
         && hub_file.is_some()
     {
-        phones::start(a, db.parent().unwrap_or(Path::new(".")));
+        let dir = db.parent().unwrap_or(Path::new("."));
+        let operator = Scope::Shared(tokens.own.clone());
+        phones::start(&shared, config, dir, operator);
     }
     let app = router_shared(shared.clone(), tokens);
     match exe {
@@ -2064,6 +2069,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         )
         .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
+        .merge(phones::operator_routes())
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
@@ -7639,6 +7645,107 @@ console.log("ok");
         assert_eq!(hub_file_addr(&[tail, lo]).unwrap(), lo);
         assert_eq!(hub_file_addr(&[tail]).unwrap(), tail);
         assert!(hub_file_addr(&[]).is_err());
+    }
+
+    /// A code is the right to type into this machine's terminals: the operator's three take the
+    /// shared token only.
+    #[tokio::test]
+    async fn pairing_and_the_device_list_take_the_shared_token_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("tokens");
+        std::fs::write(&table, "host:h scoped\n").unwrap();
+        let tokens = Tokens::load("shared".into(), &table).unwrap();
+        let hub = Arc::new(Mutex::new(Hub::new(Store::memory().unwrap()).unwrap()));
+        let app = router_shared(hub.clone(), tokens);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/phones", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let ask = async |path: &str, token: Option<&str>| {
+            let url = format!("{base}/{path}");
+            let req = match path {
+                "devices" => client.get(url),
+                _ => client.post(url).json(&json!({ "name": "pocket" })),
+            };
+            let req = match token {
+                Some(t) => req.bearer_auth(t),
+                None => req,
+            };
+            let res = req.send().await.unwrap();
+            let status = res.status().as_u16();
+            (status, res.json::<Value>().await.unwrap_or_default())
+        };
+        // A hub that listens for no phones says so.
+        for path in ["pair", "devices", "remove"] {
+            assert_eq!(ask(path, Some("shared")).await.0, 409, "{path}");
+        }
+        let (_peer, phones) = phones::test_peer(dir.path());
+        hub.lock().unwrap().phones = Some(phones::test_door(phones));
+        for path in ["pair", "devices", "remove"] {
+            assert_eq!(ask(path, None).await.0, 401, "{path}");
+            assert_eq!(ask(path, Some("scoped")).await.0, 403, "{path}");
+        }
+        let (status, made) = ask("pair", Some("shared")).await;
+        assert_eq!(status, 200, "{made}");
+        let link = made["link"].as_str().unwrap();
+        assert!(
+            link.starts_with("agentfleet://pair?v=1&a=hub.example:7443&k="),
+            "{link}"
+        );
+        let (_, listed) = ask("devices", Some("shared")).await;
+        assert_eq!(listed["devices"][0]["name"], "pocket", "{listed}");
+        assert!(listed["devices"][0].get("key").is_none(), "{listed}");
+        assert_eq!(ask("remove", Some("shared")).await.1["removed"], true);
+        assert_eq!(ask("remove", Some("shared")).await.1["removed"], false);
+    }
+
+    /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes
+    /// its key before anything else is served.
+    async fn phones_opened(own_db: bool, listen_for_phones: bool) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let free = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        };
+        let board = free();
+        let phones = listen_for_phones.then(|| crate::fleet_config::PhonesConfig {
+            listen: free(),
+            address: None,
+        });
+        let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        let task = tokio::spawn(async move {
+            serve(
+                &[board],
+                &db,
+                own_db.then_some(hub_file.as_path()),
+                Tokens::new("t".into()),
+                false,
+                "h".into(),
+                "i".into(),
+                phones,
+            )
+            .await
+        });
+        let page = format!("http://{board}/");
+        for _ in 0..500 {
+            if reqwest::get(&page).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reqwest::get(&page).await.is_ok(), "the hub serves");
+        let opened = dir.path().join("phone-key").exists();
+        task.abort();
+        opened
+    }
+
+    #[tokio::test]
+    async fn only_the_instances_own_hub_with_a_phones_section_listens_for_phones() {
+        assert!(phones_opened(true, true).await);
+        assert!(!phones_opened(false, true).await);
+        assert!(!phones_opened(true, false).await);
     }
 
     #[tokio::test]
