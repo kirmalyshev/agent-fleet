@@ -71,8 +71,8 @@ async function got(from, want) {
 
 // Keys of the on-screen keyboard. A letter is tapped wherever it is, whatever case the keyboard shows.
 const NAMED = isIos
-  ? {' ': ['space', 'пробел'], '\r': ['Return', 'return', 'ввод'], '\b': ['delete', 'удалить'], next: ['Next keyboard']}
-  : {' ': ['Space', 'Пробел'], '\r': ['Enter', 'Return', 'Done', 'Go', 'Ввод'], '\b': ['Delete', 'Удалить'], next: ['Switch to next language', 'Language switch', 'Next language']};
+  ? {' ': ['space', 'пробел'], '\r': ['Return', 'return', 'ввод'], '\b': ['delete', 'удалить'], next: ['Next keyboard'], symbols: ['more', 'numbers', '123']}
+  : {' ': ['Space', 'Пробел'], '\r': ['Enter', 'Return', 'Done', 'Go', 'Ввод'], '\b': ['Delete', 'Удалить'], next: ['Switch to next language', 'Language switch', 'Next language'], symbols: ['Symbol keyboard']};
 const keyboardRoot = isIos ? '//XCUIElementTypeKeyboard' : '//*[contains(@package,"inputmethod")]';
 async function press(ch) {
   const names = NAMED[ch] ?? [ch, ch.toUpperCase()];
@@ -93,6 +93,7 @@ async function focusTerminal() {
   const {width, height} = await driver.getWindowSize();
   await driver.action('pointer', {parameters: {pointerType: 'touch'}}).move({x: Math.round(width / 2), y: Math.round(height * 0.3)}).down().up().perform();
   await driver.$(keyboardRoot).waitForExist({timeout: 15000, timeoutMsg: 'the keyboard did not open'});
+  await sleep(2000);
 }
 async function openPane() {
   await bar('Panes');
@@ -126,6 +127,14 @@ await step('06-backspace', async () => {
   const from = typed().length;
   await keys('lss\b\r');
   return got(from, 'lss\x7f\r');
+});
+// Smart dashes and quotes would change a command; the pair is typed on the symbols page.
+await step('06b-dashes-and-quotes', async () => {
+  const from = typed().length;
+  await press('symbols');
+  await keys('--""');
+  await press('\r');
+  return got(from, '--""\r');
 });
 await step('07-cyrillic', async () => {
   await press('next');

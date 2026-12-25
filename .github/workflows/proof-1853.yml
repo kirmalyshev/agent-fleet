@@ -61,9 +61,17 @@ jobs:
     - uses: actions/setup-node@v4
       with:
         node-version: 24
-    - name: tmux, host name
+    # Not Homebrew's 3.8: from 3.7 on, the hub's paste turns control bytes into caret text.
+    - name: tmux 3.6a, host name
       run: |
-        command -v tmux || brew install tmux
+        command -v pkg-config >/dev/null || brew install pkg-config
+        brew list libevent >/dev/null 2>&1 || brew install libevent
+        cd "$RUNNER_TEMP"
+        curl -sfLO https://github.com/tmux/tmux/releases/download/3.6a/tmux-3.6a.tar.gz
+        echo "b6d8d9c76585db8ef5fa00d4931902fa4b8cbe8166f528f44fc403961a3f3759  tmux-3.6a.tar.gz" | shasum -a 256 -c
+        tar xzf tmux-3.6a.tar.gz && cd tmux-3.6a
+        ./configure --prefix="$RUNNER_TEMP/tmux" --disable-utf8proc && make -j4 >/dev/null && make install >/dev/null
+        echo "$RUNNER_TEMP/tmux/bin" >>"$GITHUB_PATH"
         sudo hostname studio
     - name: Build
       run: |
@@ -75,6 +83,9 @@ jobs:
         udid=$(xcrun simctl create proof "iPhone 16")
         xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid"
         xcrun simctl spawn "$udid" defaults write -g AppleKeyboards -array 'en_US@sw=QWERTY;hw=Automatic' 'ru_RU@sw=Russian;hw=Automatic'
+        xcrun simctl spawn "$udid" defaults write -g AppleKeyboardsExpanded -int 1
+        xcrun simctl spawn "$udid" defaults write -g AppleLanguages -array en-US ru-RU
+        xcrun simctl spawn "$udid" defaults read -g AppleKeyboards
         xcrun simctl spawn "$udid" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true
         xcrun simctl shutdown "$udid" && xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid"
         echo "UDID=$udid" >>"$GITHUB_ENV"
