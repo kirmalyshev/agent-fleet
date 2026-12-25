@@ -10,6 +10,9 @@ import {RefreshCw} from 'lucide-react';
 import {useAnswers, useKept} from './inboxStore.ts';
 import {uploads} from './upload.ts';
 
+const READY = 'A new version is ready.';
+const OLD = `${READY.slice(0, -1)}, but this browser still gets the old page. Close this tab and open the board again.`;
+
 /** The name this tab last pressed Refresh for. */
 const ASKED = 'agent-fleet-page-refresh';
 
@@ -25,6 +28,13 @@ const session = {
       return sessionStorage.getItem(ASKED);
     } catch {
       return null;
+    }
+  },
+  forget: () => {
+    try {
+      sessionStorage.removeItem(ASKED);
+    } catch {
+      // As below: nothing was kept.
     }
   },
   set: (name: string) => {
@@ -60,19 +70,23 @@ export function useNewVersion(served: string | null): NewVersion {
   const isAnswering = Object.values(useAnswers()).some(a => a.phase === 'saving' || a.phase === 'withdrawing');
   const isSending = Object.values(useKept().cards).some(card => card.send?.at === 'sending');
   const own = mine();
+  // This page is the served one: an earlier press is done with, also for that name later.
+  useEffect(() => {
+    if (own && served === own) session.forget();
+  }, [own, served]);
   const state = !own || !served || served === own ? null : session.get() === served ? 'old' : 'ready';
   // What a refresh now would lose.
   const underWay = uploading ? 'a file is still uploading' : isAnswering ? 'an answer is still on its way' : isSending ? 'a message is still on its way' : null;
   const text =
     state === 'old'
-      ? 'A new version is ready, but this browser still gets the old page. Close this tab and open the board again.'
+      ? OLD
       : underWay
         ? `A new version is ready. Refresh waits: ${underWay}.`
         : isUnreachable
           ? 'A new version is ready. The hub is unreachable, so try again.'
           : state && !keepsDrafts()
             ? 'A new version is ready. This browser keeps no drafts: a refresh loses what you typed.'
-            : 'A new version is ready.';
+            : READY;
   const refresh = () => {
     setUnreachable(false);
     // Past whatever copy the browser holds, and only with a hub there: a reload without one
@@ -136,11 +150,14 @@ export function VersionInMenu({version, isFolded}: {version: NewVersion; isFolde
   );
 }
 
-/** Said once, politely: it stays mounted over every tab, and its words change only with the news. */
-export function VersionSaid({version: {state, text}}: {version: NewVersion}) {
+/**
+ * Said once, politely: it stays mounted over every tab, and its words are of `state` alone. What
+ * Refresh waits for comes and goes with every press, and would be read out each time.
+ */
+export function VersionSaid({version: {state}}: {version: NewVersion}) {
   return (
     <div role="status" style={{position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap'}}>
-      {state ? text : ''}
+      {state === 'old' ? OLD : state ? READY : ''}
     </div>
   );
 }

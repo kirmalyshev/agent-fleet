@@ -389,12 +389,9 @@ export function Frame({
                 token={token}
                 skew={live.skew}
                 askedAt={live.askedAt}
-                banner={
-                  <>
-                    {calm && <VersionLine version={calm} isTouch />}
-                    {live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
-                  </>
-                }
+                // No version line here: it would push the question down under its reader. It
+                // stands on the list they go back to.
+                banner={live.error && <StaleBanner loadedAt={live.loadedAt} error={live.error} />}
               />
           )
         }

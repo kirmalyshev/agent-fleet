@@ -107,3 +107,45 @@ test('the filter and the tab are there after a Refresh', () =>
     await page.getByRole('heading', {level: 1, name: 'Agents'}).waitFor();
     assert.equal(await page.getByRole('textbox', {name: 'Filter'}).inputValue(), 'cart');
   }));
+
+test('the news is said once, whatever Refresh waits for', () =>
+  opened(1440, async (page, hub) => {
+    const said = page.locator('[role="status"]').filter({hasText: 'A new version is ready'});
+    hub.page('two');
+    await said.waitFor({state: 'attached', timeout: 15_000});
+    const words = await said.textContent();
+    await startTyping(page);
+    await page.locator('input[type=file]').last().setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
+    await page.keyboard.press('Escape');
+    await line(page).getByText('a file is still uploading').waitFor();
+    assert.equal(await said.textContent(), words);
+  }));
+
+test("a phone's question screen has no line, and the list behind it does", () =>
+  opened(390, async (page, hub) => {
+    await page.goto(`${hub.url}#inbox/first`);
+    const question = page.getByRole('heading', {name: 'Which plan should the pricing page show first?'});
+    await question.waitFor();
+    const before = await question.boundingBox();
+    hub.page('two');
+    await nextAnswer(page);
+    await nextAnswer(page);
+    assert.equal(await line(page).count(), 0);
+    assert.deepEqual(await question.boundingBox(), before);
+    await page.goto(`${hub.url}#inbox`);
+    await refresh(page).waitFor();
+  }));
+
+test('a page that was the served one forgets an earlier Refresh', () =>
+  opened(1440, async (page, hub) => {
+    hub.page('two');
+    await Promise.all([page.waitForEvent('load'), refresh(page).click({timeout: 15_000})]);
+    await nextAnswer(page);
+    // Rolled back, loaded anew by hand, and updated again.
+    hub.page('one');
+    await page.reload();
+    await nextAnswer(page);
+    assert.equal(await line(page).count(), 0);
+    hub.page('two', 'one');
+    await refresh(page).waitFor({timeout: 15_000});
+  }));
