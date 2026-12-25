@@ -39,6 +39,7 @@ pub(crate) fn due(
     host: &str,
     session: &str,
     repos: &BTreeMap<String, Repo>,
+    unproven: &dyn Fn(Option<&str>) -> bool,
 ) -> Vec<Due> {
     let now = Utc::now();
     let mut out = Vec::new();
@@ -65,11 +66,9 @@ pub(crate) fn due(
             continue;
         }
         // A working or blocked agent is mid-turn: closing its pane would cut it off.
-        if !s
-            .agents
-            .get(worker)
-            .is_some_and(|a| matches!(a.state, AgentState::Idle | AgentState::Done))
-        {
+        if !s.agents.get(worker).is_some_and(|a| {
+            matches!(a.state, AgentState::Idle | AgentState::Done) && !unproven(a.kind.as_deref())
+        }) {
             continue;
         }
         let Some(sp) = find_spawn(s, worker).filter(|sp| !sp.request.in_place && !sp.adopted)
@@ -152,7 +151,8 @@ pub(crate) async fn run(
     repos: &BTreeMap<String, Repo>,
     warned: &mut std::collections::HashSet<String>,
 ) {
-    for d in due(state, &host.cfg.host, &host.cfg.session, repos) {
+    let unproven = |kind: Option<&str>| host.cfg.mux.state_from_a_file(kind);
+    for d in due(state, &host.cfg.host, &host.cfg.session, repos, &unproven) {
         let what = format!("{}#{} ({})", d.repo, d.pr, crate::agent_id::short(&d.agent));
         let why = match refusal(&d.tree, &d.sha).await {
             Some(why) => why,

@@ -40,6 +40,7 @@ mod idle;
 mod idle_state;
 mod job;
 mod kill;
+mod lead_advice;
 mod lean;
 mod leftovers;
 mod lock;
@@ -857,6 +858,9 @@ async fn main() -> Result<()> {
             waited?;
         }
         Cmd::Sweep { .. } => return cli::teardown::sweep(&ctx, now).await,
+        Cmd::Leads { repo, work } => {
+            return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
+        }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
             println!(
@@ -1152,6 +1156,11 @@ async fn main() -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance)
                 && let Ok(c) = crate::fleet_config::registered(&d)
             {
+                f.extend(doctor::unknown_kind_findings(
+                    &ctx.host_name(),
+                    &c,
+                    Some(&d),
+                ));
                 f.extend(doctor::stale_fleet_toml_findings(&c));
                 for repo in c.keys() {
                     if let Ok((rc, _)) = crate::fleet_config::find_for(&ctx.cli.instance, repo) {

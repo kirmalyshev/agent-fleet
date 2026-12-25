@@ -676,6 +676,10 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
             g.sent[0].agents![0] = started('export', 'cart-lead', null, 'completed');
           });
           await soon(page, page.locator('[data-given]').getByText(/^Done ·/).waitFor());
+          // #1902: the coordinator's words on a task that needed no work, as plain text.
+          hub.given(g => void Object.assign(g.sent[0], {outcome: 'answered', answer: 'Already `there`.'}));
+          await soon(page, page.locator('[data-given]').getByText('Already `there`.').waitFor());
+          assert.equal(await page.locator('[data-given]').getByText(/^Answered ·/).count(), 1);
           assert.equal(await rows.nth(1).getByRole('link').count(), 0, 'one that is not up is not on the Tree');
           await rows.nth(0).getByRole('link', {name: 'cart-lead'}).click();
           await page.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();

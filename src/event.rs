@@ -918,6 +918,18 @@ pub struct HostHealth {
     /// board offers none (#1902). None: this report did not look, and the last answer stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with_cleanup: Option<Vec<String>>,
+    /// The agent programs the host knows, and where each comes from (#2007). Absent from an
+    /// older host; no writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs: Option<Vec<HostProgram>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostProgram {
+    pub kind: String,
+    /// `built-in`, `shipped` or `local`.
+    pub source: String,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;
@@ -3082,7 +3094,8 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         )));
     }
     let recipients: Vec<&String> = match &e.body {
-        Known::MsgSent(m) if m.to == COORDINATOR => vec![],
+        // The board is told only the answer to a task; `State::refuses_board_answer` says which.
+        Known::MsgSent(m) if m.to == COORDINATOR || m.to == BOARD_ACTOR => vec![],
         Known::MsgSent(m) => vec![&m.to],
         Known::Handoff(h) => vec![&h.to],
         Known::TaskAssigned(a) => vec![&a.agent],

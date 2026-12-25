@@ -9,7 +9,9 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
 use super::account::{Account, Endpoint, Gate, Quota, QuotaFile, Sessions, ts};
-use super::screen::{Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows};
+use super::screen::{
+    Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows,
+};
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, Program};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
@@ -23,7 +25,7 @@ pub(super) const CODEX: Program = Program {
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
     screen: ProgramScreen {
-        blocking: Some(blocking),
+        blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Notice(codex_screen),
         input_box: prompt_glyph_shows,
         typed: Some(typed),

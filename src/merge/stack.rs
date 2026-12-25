@@ -226,10 +226,13 @@ pub(crate) async fn gather(
     let Some(base) = ready.first().map(|c| c.base.clone()) else {
         return Ok(ready);
     };
-    let reds = crate::red_main::read(s.gh, s.repo, &base)
+    let ci = crate::red_main::read(s.gh, s.repo, &base, &Default::default())
         .await
-        .with_context(|| format!("cannot tell whether {base} is red"))?
-        .red;
+        .with_context(|| format!("cannot tell whether {base} is red"))?;
+    for note in &ci.unread {
+        say(format!("CI of {base}: {note}"));
+    }
+    let reds = ci.red;
     if !reds.is_empty() {
         for c in &mut ready {
             let args = [

@@ -17,6 +17,7 @@ export function taskSays({state, outcome}: Pick<Given, 'state' | 'outcome'>): Sa
   if (outcome === 'done') return {word: 'Done', hue: 'green'};
   if (outcome === 'failed') return {word: 'Failed', hue: 'red'};
   if (outcome === 'working') return {word: 'Working', hue: 'yellow'};
+  if (outcome === 'answered') return {word: 'Answered', hue: 'green'};
   return SENT[state];
 }
 

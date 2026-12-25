@@ -300,11 +300,11 @@ fn a_reducer_pr_is_refused_on_a_changed_fold_unless_the_body_names_it() {
     assert!(ok);
     let db = t.path().join("events.db");
     let db = db.to_str().unwrap();
-    let run = |exit: &'static str, body: &'static str| {
-        let says = if exit == "1" {
-            "replay: 3 places differ in 1 shapes"
+    let run = |says: &str, body: &str| {
+        let exit = if says.ends_with("no difference") {
+            "0"
         } else {
-            "replay: no difference"
+            "1"
         };
         gate_with(
             t.path(),
@@ -319,12 +319,58 @@ fn a_reducer_pr_is_refused_on_a_changed_fold_unless_the_body_names_it() {
             ],
         )
     };
-    assert!(run("0", "").0, "an unchanged fold passes");
-    let (ok, err) = run("1", "no marker");
-    assert!(!ok && err.contains("replay: expected"), "{err}");
+    let differs = |paths: &[&str]| {
+        let mut says = format!("replay: {n} places differ in {n} shapes", n = paths.len());
+        for p in paths {
+            says.push_str(&format!("\n  1 x {p}"));
+        }
+        says
+    };
     assert!(
-        run("1", "text\nreplay: expected\n").0,
-        "a named change passes"
+        run("replay: no difference", "").0,
+        "an unchanged fold passes"
+    );
+
+    let two = differs(&["/lead_load/*/waits", "/hosts/*/session"]);
+    let all = "text\r\nreplay: expected /lead_load /hosts/*/session\r\n";
+    assert!(run(&two, all).0, "all covered");
+    let split = "replay: expected /lead_load/\nreplay: expected /hosts (a new field)";
+    assert!(run(&two, split).0, "lines add up");
+
+    // #2036: one named path lets no other difference through.
+    let renamed = differs(&["/lead_load/*", "/renamed/*", "/roles/*"]);
+    let (ok, err) = run(&renamed, "replay: expected /lead_load");
+    assert!(
+        !ok && err.contains("the fold of the event log changed"),
+        "{err}"
+    );
+    assert!(
+        err.contains("1 x /renamed/*") && err.contains("1 x /roles/*"),
+        "{err}"
+    );
+    assert!(!err.contains("1 x /lead_load"), "{err}");
+
+    for body in [
+        "no marker",
+        "replay: expected",
+        "replay: expected lead_load",
+        "replay: expected /",
+    ] {
+        let (ok, err) = run(&two, body);
+        assert!(!ok, "{body} covers nothing");
+        assert!(err.contains("replay: expected /path"), "{err}");
+    }
+    let longer = differs(&["/lead_loads"]);
+    assert!(!run(&longer, "replay: expected /lead_load").0);
+    // `*` is the replay's own mask: it matches that character, not any name.
+    let named = differs(&["/hosts/laptop/session"]);
+    assert!(!run(&named, "replay: expected /hosts/*/session").0);
+    assert!(!run(&named, "replay: expected /h*").0);
+
+    let cut = "replay: 2 places differ in 2 shapes\n  1 x /lead_load";
+    assert!(
+        !run(cut, "replay: expected /lead_load").0,
+        "a list cut short"
     );
 }
 
@@ -409,4 +455,76 @@ fn the_gate_tests_a_stack_as_it_is_and_says_its_tree() {
         &[("AGENT_FLEET_MERGE_STACK", stale.as_str())],
     );
     assert!(!ok && err.contains("the head of #7 is not"), "{err}");
+}
+
+/// #2055 in a batch: every difference is named by the lines of the stacked PRs that touch the
+/// reducer, taken together, and a PR that does not touch it adds none.
+#[test]
+fn a_stack_names_its_replay_paths_with_the_lines_of_its_reducer_prs() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    std::fs::create_dir_all(work.join("src/state")).unwrap();
+    let base = git(&work, &["rev-parse", "main"]);
+    let mut heads = Vec::new();
+    for (n, file) in [(7, "src/state/a.rs"), (8, "src/state/b.rs"), (9, "c.txt")] {
+        git(&work, &["checkout", "-q", "-B", "s", "main"]);
+        std::fs::create_dir_all(work.join("src/state")).unwrap();
+        let head = commit(&work, file, "x");
+        let to = format!("s:refs/pull/{n}/head");
+        git(&work, &["push", "-q", "-f", "origin", &to]);
+        heads.push((n, head));
+    }
+    git(&work, &["checkout", "-q", "main"]);
+    let mut tip = base.clone();
+    for (_, head) in &heads {
+        let tree = git(&work, &["merge-tree", "--write-tree", &tip, head]);
+        tip = git(&work, &["commit-tree", &tree, "-p", &tip, "-m", "batch"]);
+    }
+    script(
+        &t.path().join("bin/gh"),
+        "#!/bin/sh\ncat \"$BODIES/$3\" 2>/dev/null\n",
+    );
+    let stack: Vec<String> = heads.iter().map(|(n, h)| format!("{n}:{h}")).collect();
+    let stack = stack.join(" ");
+    let db = t.path().join("events.db");
+    let run = |bodies: [&str; 3]| {
+        for (n, body) in [7, 8, 9].iter().zip(bodies) {
+            std::fs::write(t.path().join(n.to_string()), body).unwrap();
+        }
+        gate_with(
+            t.path(),
+            &work,
+            &tip,
+            &base,
+            &[
+                ("AGENT_FLEET_MERGE_STACK", stack.as_str()),
+                ("AGENT_FLEET_REPLAY_DB", db.to_str().unwrap()),
+                ("FAKE_REPLAY_EXIT", "1"),
+                (
+                    "FAKE_REPLAY_SAYS",
+                    "replay: 2 places differ in 2 shapes\n  1 x /a\n  1 x /b",
+                ),
+                ("BODIES", t.path().to_str().unwrap()),
+            ],
+        )
+    };
+    let (ok, err) = run(["replay: expected /a", "replay: expected /b", ""]);
+    assert!(ok, "{err}");
+    let (ok, err) = run(["replay: expected /a /b", "", ""]);
+    assert!(ok, "one PR needs no line of its own: {err}");
+    let (ok, err) = run(["replay: expected /a", "", "replay: expected /b"]);
+    assert!(!ok && err.contains("1 x /b"), "{err}");
+}
+
+/// An executable script, written by a child shell: a descriptor held here would make the exec
+/// fail with "Text file busy" when another test thread forks meanwhile.
+fn script(path: &Path, body: &str) {
+    let ok = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg(body)
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
 }

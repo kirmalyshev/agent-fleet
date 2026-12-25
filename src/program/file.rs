@@ -12,12 +12,18 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use super::account::{Account, Gate, Quota, Sessions};
-use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
+use super::screen::{
+    Blocking, BlockingLines, Phrases, ProgramScreen, StatePhrases, StateReader, USUAL,
+    prompt_glyph_shows,
+};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program};
 
 /// The programs shipped as files: `(kind, text)`.
-const SHIPPED: [(&str, &str); 1] = [("omp", include_str!("../../programs/omp.toml"))];
+const SHIPPED: [(&str, &str); 2] = [
+    ("omp", include_str!("../../programs/omp.toml")),
+    ("opencode", include_str!("../../programs/opencode.toml")),
+];
 
 /// No file may name one of these as its process: the kill guard takes every process of a
 /// program's name for an agent, which no agent may then stop.
@@ -114,6 +120,81 @@ struct File {
     /// none for a program of this machine alone.
     offered: Option<Offered>,
     coordinator: Option<Coordinate>,
+    #[serde(default)]
+    screen: ScreenFile,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenFile {
+    state: Option<StateFile>,
+    #[serde(default)]
+    blocking: Vec<BlockingFile>,
+}
+
+/// `working` and `idle` are what tmux waits for, so a state table without them says too little.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateFile {
+    working: Vec<Vec<String>>,
+    idle: Vec<Vec<String>>,
+    #[serde(default)]
+    asking: Vec<Vec<String>>,
+    #[serde(default)]
+    limited: Vec<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockingFile {
+    cause: String,
+    lines: Vec<String>,
+}
+
+/// `words` in lower case, as the screen is compared. An empty one would match any line.
+fn words(what: &str, words: &[String]) -> Result<&'static [&'static str]> {
+    ensure!(
+        !words.is_empty() && words.iter().all(|w| !w.trim().is_empty()),
+        "{what}: empty, or with an empty phrase in it"
+    );
+    let words: Vec<&'static str> = words.iter().map(|w| leak(&w.to_lowercase())).collect();
+    Ok(Box::leak(words.into()))
+}
+
+fn phrases(what: &str, sets: &[Vec<String>]) -> Result<Phrases> {
+    let sets = sets.iter().map(|s| words(what, s));
+    Ok(Box::leak(sets.collect::<Result<Vec<_>>>()?.into()))
+}
+
+fn screen(file: &ScreenFile) -> Result<ProgramScreen> {
+    let state = match &file.state {
+        None => StateReader::Unread,
+        Some(s) => {
+            ensure!(
+                !s.working.is_empty() && !s.idle.is_empty(),
+                "screen.state: working and idle each need a phrase set"
+            );
+            StateReader::Words(Box::leak(Box::new(StatePhrases {
+                asking: phrases("screen.state.asking", &s.asking)?,
+                limited: phrases("screen.state.limited", &s.limited)?,
+                working: phrases("screen.state.working", &s.working)?,
+                idle: phrases("screen.state.idle", &s.idle)?,
+            })))
+        }
+    };
+    let mut blocking = Vec::new();
+    for b in &file.blocking {
+        ensure!(!b.cause.trim().is_empty(), "screen.blocking: no cause");
+        blocking.push(BlockingLines {
+            cause: leak(&b.cause),
+            lines: words("screen.blocking.lines", &b.lines)?,
+        });
+    }
+    Ok(ProgramScreen {
+        blocking: (!blocking.is_empty()).then(|| Blocking::Lines(Box::leak(blocking.into()))),
+        state,
+        ..CAREFUL.screen
+    })
 }
 
 #[derive(Deserialize)]
@@ -173,6 +254,11 @@ fn parse(kind: &str, text: &str, shipped: bool) -> Result<Program> {
             Coordinator::Args(Box::leak(args.into()))
         }
     };
+    let screen = screen(&file.screen)?;
+    let before_brief = match screen.blocking {
+        Some(_) => BeforeBrief::NoBlockingScreen,
+        None => CAREFUL.start.before_brief,
+    };
     Ok(Program {
         kind: leak(kind),
         process: leak(process),
@@ -182,8 +268,10 @@ fn parse(kind: &str, text: &str, shipped: bool) -> Result<Program> {
         },
         start: Start {
             coordinator,
+            before_brief,
             ..CAREFUL.start
         },
+        screen,
         ..CAREFUL
     })
 }
@@ -198,15 +286,17 @@ pub(super) struct Registry {
     pub refused: Vec<(PathBuf, String)>,
 }
 
+/// This machine's own folder of programs.
+pub(super) fn folder() -> Option<PathBuf> {
+    crate::tmpdir::config_dir().map(|d| d.join("programs"))
+}
+
 /// Read once: a host takes a changed folder when it restarts.
 pub(super) fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         // A test never reads this machine's programs.
-        let dir = (!cfg!(test))
-            .then(crate::tmpdir::config_dir)
-            .flatten()
-            .map(|d| d.join("programs"));
+        let dir = (!cfg!(test)).then(folder).flatten();
         build(dir.as_deref())
     })
 }
@@ -224,6 +314,7 @@ fn build(dir: Option<&Path>) -> Registry {
     let mut all = super::IN_CODE.to_vec();
     // After agy: `init` takes the first of the programs that stand alone.
     all.insert(4, shipped("omp"));
+    all.push(shipped("opencode"));
     let mut r = Registry {
         all,
         processes: Vec::new(),
@@ -287,6 +378,7 @@ fn load(known: &[&Program], path: &Path) -> Result<Program> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::AgentState;
 
     /// What `src/program/omp.rs` answered before it was a file, question by question. A question
     /// added to `Program` does not compile here until it is answered.
@@ -388,7 +480,9 @@ mod tests {
         let kinds: Vec<&str> = build(None).all.iter().map(|p| p.kind).collect();
         assert_eq!(
             kinds,
-            ["claude", "codex", "devin", "agy", "omp", "cursor", "grok"]
+            [
+                "claude", "codex", "devin", "agy", "omp", "cursor", "grok", "opencode"
+            ]
         );
     }
 
@@ -413,6 +507,14 @@ mod tests {
             put(file, text);
         }
         put("notes.md", "not a program");
+        put(
+            "any.toml",
+            "[screen.state]\nworking = [[\"\"]]\nidle = [[\"a\"]]\n",
+        );
+        put(
+            "half.toml",
+            "[screen.state]\nworking = []\nidle = [[\"a\"]]\n",
+        );
         let r = build(Some(d.path()));
         let local: Vec<&str> = r.local.iter().map(|(k, _)| *k).collect();
         assert_eq!(local, ["other", "pi"]);
@@ -425,7 +527,9 @@ mod tests {
                 .1
                 .clone()
         };
-        assert_eq!(r.refused.len(), 10, "{:?}", r.refused);
+        assert!(why("any.toml").contains("empty"));
+        assert!(why("half.toml").contains("each need"));
+        assert_eq!(r.refused.len(), 12, "{:?}", r.refused);
         assert!(why("typo.toml").contains("proces"));
         assert!(why("claude.toml").contains("not an agent program's to take"));
         assert!(why("second.toml").contains("already"));
@@ -438,10 +542,41 @@ mod tests {
     }
 
     #[test]
+    fn a_files_words_are_read_off_its_screen_and_marked_as_a_files() {
+        use crate::program::screen::{blocking_screen, state_on_screen, word_of_a_file};
+        let read = |screen: &str| state_on_screen("opencode", screen);
+        assert_eq!(read("> \n  Ctrl+P commands"), Some(AgentState::Idle));
+        assert_eq!(
+            read("working… esc interrupt\n  ctrl+p commands"),
+            Some(AgentState::Working)
+        );
+        assert_eq!(
+            read("  Allow once   Allow always   Reject   ⇆ select  enter confirm\nesc interrupt"),
+            Some(AgentState::Blocked)
+        );
+        assert_eq!(
+            read("usage limit reached. It will reset in 2 hours [retrying in 2h attempt #1]"),
+            Some(AgentState::Blocked)
+        );
+        assert_eq!(
+            read("↑↓ select  enter submit  esc dismiss"),
+            Some(AgentState::Blocked)
+        );
+        assert_eq!(read("$ ls"), None);
+        let signed_out = "  Connect a provider      esc\n  Search";
+        assert!(blocking_screen(Some("opencode"), signed_out).is_some());
+        assert!(blocking_screen(Some("opencode"), "Connect a provider").is_none());
+        assert!(word_of_a_file(Some("opencode")));
+        for kind in ["claude", "codex", "omp", "no-such-program"] {
+            assert!(!word_of_a_file(Some(kind)), "{kind}");
+        }
+    }
+
+    #[test]
     fn a_machine_with_no_folder_has_the_shipped_programs_alone() {
         let d = tempfile::tempdir().unwrap();
         let r = build(Some(&d.path().join("programs")));
-        assert_eq!(r.all.len(), 7);
+        assert_eq!(r.all.len(), 8);
         assert!(r.local.is_empty() && r.refused.is_empty());
     }
 }

@@ -13,8 +13,9 @@
 # gate removes one older than 7 days.
 # With AGENT_FLEET_REPLAY_DB=<event log> set and a PR that touches the reducer or the event types
 # (#1052), it also folds that log with the base tip's build and with the merge result's
-# (`agent-fleet api replay`) and refuses on a difference unless the PR body has a line
-# `replay: expected`. Only state paths and counts print; the log stays on this host.
+# (`agent-fleet api replay`) and refuses on a difference in any path the PR body does not name in
+# a line `replay: expected /path ...` (#2055; a path covers what is below it). Only state paths
+# and counts print; the log stays on this host.
 # With AGENT_FLEET_MERGE_STACK="<pr>:<head> ..." (`agent-fleet merge --batch`, #2006), $1 is not a
 # PR head but the tip of the batch's stack on the base tip, one commit per PR in that order: the
 # gate fetches and checks every head, tests the tip as it is and prints `passed tree <tree>`.
@@ -212,12 +213,33 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     else
         echo "$out" | grep -Eq '^replay: [0-9]+ places differ' ||
             fail "the replay did not run to the end (exit $rc)"
-        for p in $(touching); do
-            gh pr view "$p" --repo "${pr%#*}" --json body --jq .body |
-                grep -Eq '^replay: expected' ||
-                fail "the fold of the event log changed (paths above); name it with a 'replay: expected' line in the body of PR #$p if intended"
-        done
-        step "replay: the difference is named as expected"
+        # The paths of the `replay: expected` lines of the PR's body, or of the bodies of the
+        # stacked PRs that touch the reducer, taken together; a lone `/` names nothing.
+        named=$(for p in $(touching); do
+            gh pr view "$p" --repo "${pr%#*}" --json body --jq .body
+            echo
+        done | tr -d '\r' |
+            sed -n 's/^replay: expected[[:space:]]//p' | tr -s '[:space:]' '\n' |
+            sed -n 's|/*$||; /^\//p')
+        # The shapes under none of them, compared as text: `*` is a character here.
+        unnamed=$(echo "$out" | NAMED="$named" awk '
+            BEGIN { paths = split(ENVIRON["NAMED"], named, "\n") }
+            /^replay: [0-9]+ places differ in [0-9]+ shapes$/ { want = $6; next }
+            want && /^  [0-9]+ x / {
+                seen++
+                path = $0
+                sub(/^  [0-9]+ x /, "", path)
+                for (i = 1; i <= paths; i++)
+                    if (named[i] != "" && (path == named[i] || index(path, named[i] "/") == 1))
+                        next
+                print
+            }
+            END { if (!want || seen != want) print "  (the list of shapes did not read whole)" }')
+        if [ -n "$unnamed" ]; then
+            printf 'differs, and the PR body does not name it:\n%s\n' "$unnamed" >&2
+            fail "the fold of the event log changed in paths not named (above); if intended, name each in a line of the PR body (of one of the stacked PRs that touch the reducer): replay: expected /path /other/*/path"
+        fi
+        step "replay: every difference is named as expected"
     fi
 fi
 [ -z "$stack" ] || step "passed tree $(git rev-parse 'HEAD^{tree}')"

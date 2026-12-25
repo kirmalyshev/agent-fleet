@@ -104,7 +104,7 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
         {isAsking && (
           <VStack gap={2} aria-live="polite">
             <Text display="block" wordBreak="break-word">
-              The coordinator starts one of your agents. It reads this repository and, where something is missing, opens a draft pull request with the scripts. Nothing is merged.
+              The coordinator starts one of your agents. It reads this repository, reports what it has and lacks, and proposes changes to its own tools. It builds only what you accept, in a draft pull request. Nothing is merged.
             </Text>
             {isFailed && <Banner status="error" title={`Not sent: ${mine.error}`} />}
             {!isUp && <Text type="supporting" color="secondary">No coordinator is up</Text>}
