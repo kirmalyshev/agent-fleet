@@ -192,12 +192,13 @@ async fn start_over<R: Runtime>(
 #[tauri::command]
 async fn launch_cookies<R: Runtime>(window: WebviewWindow<R>) -> Result<usize, Trouble> {
     count_launch_cookies(&window)
+        .await
         .map_err(|_| Trouble::new("other", "the web view's cookies could not be read"))
 }
 
-fn count_launch_cookies<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<usize> {
-    // Android gives cookies only for an address. iOS gives all, and its filter by address
-    // matches no IP.
+#[cfg(not(target_os = "ios"))]
+async fn count_launch_cookies<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<usize> {
+    // Android gives cookies only for an address.
     #[cfg(target_os = "android")]
     let cookies = window.cookies_for_url(Url::parse("http://127.0.0.1/").expect("an address"))?;
     #[cfg(not(target_os = "android"))]
@@ -208,13 +209,59 @@ fn count_launch_cookies<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<
         .count())
 }
 
+/// Not Tauri's call: on iOS it runs the main run loop inside the event loop's own handler until
+/// the cookies come, and an event handled there panics the app. This waits off the main thread.
+#[cfg(target_os = "ios")]
+async fn count_launch_cookies<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<usize> {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use std::ffi::{CStr, c_char};
+
+    let (found, finding) = tokio::sync::oneshot::channel();
+    window.with_webview(move |webview| {
+        let found = Mutex::new(Some(found));
+        let done = RcBlock::new(move |all: *mut AnyObject| {
+            // SAFETY: `all` is the NSArray of NSHTTPCookie the store hands its block.
+            let ours = unsafe {
+                let count: usize = msg_send![all, count];
+                (0..count)
+                    .filter(|&i| {
+                        let cookie: *mut AnyObject = msg_send![all, objectAtIndex: i];
+                        let name: *mut AnyObject = msg_send![cookie, name];
+                        let text: *const c_char = msg_send![name, UTF8String];
+                        CStr::from_ptr(text)
+                            .to_bytes()
+                            .starts_with(LAUNCH_COOKIE.as_bytes())
+                    })
+                    .count()
+            };
+            if let Some(found) = lock(&found).take() {
+                let _ = found.send(ours);
+            }
+        });
+        // SAFETY: `inner` is the live WKWebView, and this runs on the main thread.
+        unsafe {
+            let view = webview.inner().cast::<AnyObject>();
+            let setup: *mut AnyObject = msg_send![view, configuration];
+            let data: *mut AnyObject = msg_send![setup, websiteDataStore];
+            let store: *mut AnyObject = msg_send![data, httpCookieStore];
+            let _: () = msg_send![store, getAllCookies: &*done];
+        }
+    })?;
+    match tokio::time::timeout(Duration::from_secs(2), finding).await {
+        Ok(Ok(ours)) => Ok(ours),
+        _ => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+    }
+}
+
 /// Clears the web view's data, and does not call it done while a launch cookie is left.
 async fn clear<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), Trouble> {
     let failed = || Trouble::new("other", "the web view was not cleared");
     clear_web_data(window).map_err(|_| failed())?;
     for _ in 0..20 {
         tokio::time::sleep(CLEARING / 4).await;
-        if count_launch_cookies(window).map_err(|_| failed())? == 0 {
+        if count_launch_cookies(window).await.map_err(|_| failed())? == 0 {
             // Storage has no such sign: give it the whole time.
             tokio::time::sleep(CLEARING).await;
             return Ok(());
