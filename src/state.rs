@@ -3059,6 +3059,7 @@ impl State {
         self.apply_pr_lifecycle(e, k, agent_down_counted);
         self.apply_leads(e, k, agent_down_counted, retire_was);
         self.follow_given(e, k);
+        self.mark_finished(e.ts);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);

@@ -615,6 +615,24 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
   }
 
   for (const width of [390, 1280]) {
+    test(`#1971: a sent task is cleared at once and stays gone, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.given(g => void g.sent.push({id: 't1', press: 'p1', text: 'Fix the cart', since: new Date().toISOString(), state: 'read', outcome: 'unlinked', agents: []}));
+          const clear = page.getByRole('button', {name: 'Clear from the list: Fix the cart'});
+          await soon(page, clear.waitFor());
+          const box = (await clear.boundingBox())!;
+          if (width < 600) assert.ok(box.height >= 44 && box.width >= 44, `a finger's button: ${box.width}x${box.height}`);
+          assert.ok(box.x + box.width <= width);
+          await clear.click();
+          await page.locator('[data-given]').waitFor({state: 'detached'});
+          await page.reload();
+          await page.locator('[data-card], a[href^="#inbox/"]').first().waitFor();
+          assert.equal(await page.locator('[data-given]').count(), 0);
+        },
+        {width},
+      ));
+
     test(`#1535: under a sent task its agents stand as a tree, each with its machine and state, at ${width} px`, () =>
       open(
         async (page, hub) => {

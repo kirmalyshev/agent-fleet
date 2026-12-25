@@ -142,6 +142,12 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       if (isReplyLost) return request.socket.destroy();
       return json(200, {id: given.sent[0].id, duplicate: false});
     }
+    if (path === '/board/dismiss') {
+      if (!given.sent.some(g => g.id === body.id)) return json(400, {error: `no sent task ${body.id}`});
+      given.sent.splice(0, given.sent.length, ...given.sent.filter(g => g.id !== body.id));
+      version += 1;
+      return json(200, {});
+    }
     const item = find(body.ask);
     if (path === '/board/undo') {
       if (item.pending?.held !== body.held) return json(409, {error: 'Already sent.', answer: item.answer?.answer});
