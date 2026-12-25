@@ -350,6 +350,9 @@ builds clean. After each push `prune-caches` leaves the newest 2 Rust caches of 
 host takes only a commit that it passed on. A PR that wants it before the merge (code only macOS
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check.
+The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
+by hand and on a `v*` tag, on Apple Silicon. A failure there opens or updates one issue; a day
+with no runner is only said.
 A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
 finds what a Mac would not compile, not what it would do differently.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
