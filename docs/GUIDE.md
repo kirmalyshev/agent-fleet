@@ -1240,6 +1240,9 @@ in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>`
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
+A command written into the question or the context by other means is found by rules and set as
+code; it gets the same block where its end is certain: in backticks or quotes after "run" or a
+colon, or running to the end of its line with no other words.
 A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at

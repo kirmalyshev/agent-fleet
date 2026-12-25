@@ -1,3 +1,4 @@
+import {formatted} from './command.ts';
 // The Inbox's logic. No DOM here.
 
 export type Ask = {
@@ -376,21 +377,8 @@ export function layout(question: string): {body: string[][]; asks: string | null
 
 /** A command the operator is to run (#1641), and the machine it is for when the line names one. */
 export type Command = {machine?: string; command: string};
-// The line `agent-fleet ask --run` writes, `$ <machine>: <command>`, or `$ <command>` by hand (`src/state/asks.rs`).
-const COMMAND = /^\$ (?:([^\s]+): )?(.*)$/s;
-
-/** The asker's context as its words and, apart from them, the commands its `$ ` lines hold. */
-export function splitCommands(text: string): {words: string; commands: Command[]} {
-  const words: string[] = [];
-  const commands: Command[] = [];
-  for (const line of text.split('\n')) {
-    const found = COMMAND.exec(line.replace(/[ \r]+$/, ''));
-    const command = found?.[2].replace(/^ +/, '');
-    if (command) commands.push({machine: found![1], command});
-    else words.push(line);
-  }
-  return {words: words.join('\n'), commands};
-}
+/** The asker's context as its words and, apart from them, the commands to copy (#1641, #1992). */
+export const splitCommands = (text: string): {words: string; commands: Command[]} => formatted(text);
 
 // What a reader does not see, or what reorders the text: every control, format and
 // default-ignorable character, and every space but the plain one.

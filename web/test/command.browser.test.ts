@@ -118,6 +118,21 @@ suite('a command on a card', () => {
       {question: 'May you run `agent-fleet kill`?', context: 'It reads `https://example.com/x` once.\n$ laptop: ls'},
     ));
 
+  test('a command written into the words of an older card gets its block, the words stay (#1992)', () => {
+    const SSH = `ssh -t deploy@example.invalid 'cd /srv/shop && ./bin/migrate --apply'`;
+    return open(
+      async page => {
+        assert.equal(await block(page, 0).locator('[data-command-text]').innerText(), SSH);
+        await card(page).getByText('Open the Terminal on the Mac and paste:').waitFor();
+        await copy(page, 0).click();
+        assert.equal(await clipboard(page), SSH);
+        assert.equal(await card(page).locator('[data-command]').count(), 1);
+        assert.ok((await card(page).locator('code').allInnerTexts()).includes('git push --force'));
+      },
+      {question: 'May git push --force stay blocked?', context: `Open the Terminal on the Mac and paste: ${SSH}`},
+    );
+  });
+
   for (const width of [1440, 390]) {
     test(`a long command is whole and inside its block at ${width} px`, () =>
       open(

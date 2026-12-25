@@ -22,6 +22,7 @@ import {Composer, SentFiles} from '../Attach.tsx';
 import {isUploading, plain} from '../attach.ts';
 import {folded, pressId, type Answer} from '../answers.ts';
 import {age, type Board} from '../board.ts';
+import {formatted} from '../command.ts';
 import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {GiveTask} from '../GiveTask.tsx';
@@ -146,9 +147,13 @@ function Paragraphs({of}: {of: string[][]}) {
   );
 }
 
-export function Context({text, hasKey}: {text: string; hasKey?: boolean}) {
-  const {words, commands} = splitCommands(text);
+/** A card's context, and under it the commands to copy: the question's too, which keeps its words. */
+export function Context({text, question, hasKey}: {text?: string | null; question: string; hasKey?: boolean}) {
+  const {words, commands: own} = splitCommands(text ?? '');
   const facts = paragraphs(words);
+  const asked = splitCommands(question).commands.filter(a => !own.some(c => c.command === a.command));
+  const commands = [...asked, ...own];
+  if (!facts.length && !commands.length) return null;
   return (
     <VStack gap={3}>
       {facts.length > 0 && (
@@ -165,7 +170,7 @@ export function Context({text, hasKey}: {text: string; hasKey?: boolean}) {
 
 /** A long question as text to read (#1415), with what it asks set apart. */
 export function QuestionBody({text}: {text: string}) {
-  const {body, asks} = layout(text);
+  const {body, asks} = layout(formatted(text, true).words);
   return (
     <VStack gap={3} style={{maxWidth: '70ch'}}>
       <Paragraphs of={body} />
@@ -347,7 +352,7 @@ function OptionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) 
             </Text>
             {detail && (
               <Text type="supporting" color="inherit" display="block" wordBreak="break-word">
-                {shown(detail)}
+                <PlainWords text={shown(detail)} />
               </Text>
             )}
           </VStack>
@@ -410,7 +415,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
     <VStack gap={2} onKeyDown={sendFromField(() => actions.sendNote(item))} data-keep-seen="">
       <VStack gap={0}>
         <Text weight="semibold">What should change?</Text>
-        <Text type="supporting" color="secondary" wordBreak="break-word">{deurl(optParts(note).label)}</Text>
+        <Text type="supporting" color="secondary" wordBreak="break-word"><PlainWords text={deurl(optParts(note).label)} /></Text>
       </VStack>
       <Composer
         field={item.id}
@@ -632,7 +637,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           {late && <Text wordBreak="break-word">{late}</Text>}
           {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
-          {ask.context && <Context text={ask.context} hasKey />}
+          <Context text={ask.context} question={ask.question} hasKey />
           {shots.length > 0 && (
             <VStack gap={3}>
               {shots.map(name => (
