@@ -13,6 +13,9 @@ Linux needs WebKitGTK to build: on Ubuntu, `libwebkit2gtk-4.1-dev libayatana-app
 librsvg2-dev libxdo-dev`. It is a workspace of its own, so the fleet's `cargo` commands never
 build it.
 
+Signing the `.dmg` and adding the installers to a release is done on a Mac:
+[scripts/sign/README.md](../scripts/sign/README.md).
+
 ## Run the fleet on this computer
 
 macOS and Linux. The app shows what it will do, and one yes does it: it uses the `agent-fleet`

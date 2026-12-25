@@ -289,14 +289,16 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 A version tag makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
 and the attestation on the GitHub release of that tag. Only a maintainer pushes a tag.
 
-1. Raise `version` in `Cargo.toml` (and `Cargo.lock`) in a PR. A Homebrew install follows only a
-   higher version.
+1. Raise `version` in `Cargo.toml` and `desktop/Cargo.toml` (and both `Cargo.lock`) in a PR. A
+   Homebrew install follows only a higher version.
 2. List the wire changes of which `main` holds only the first phase (`AGENTS.md`, the wire rule;
    such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a release
    does not carry half of one unnoticed. Machines on a release update by hand: a writer may only
    ship in a release after the one with its reader.
 3. Tag a commit of `main` `v<version>` and push the tag. CI refuses a tag that differs from
    `Cargo.toml` or is not on `main`.
+4. The desktop app's installers are signed and added to that release on a Mac:
+   [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
 
 ## CI
 
