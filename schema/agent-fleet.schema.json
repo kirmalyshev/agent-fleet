@@ -570,6 +570,19 @@
           ],
           "type": "object"
         },
+        "AnswerMarked": {
+          "additionalProperties": false,
+          "description": "Whether the answer `re` names is a decision, or only a question or a comment (#2130).",
+          "properties": {
+            "decision": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "decision"
+          ],
+          "type": "object"
+        },
         "AnswerUndone": {
           "additionalProperties": false,
           "description": "The operator took back the held answer `held` of the ask named by `re` before it was sent\n(#1269): the ask is open again, or has the answer it had before.",
@@ -1061,6 +1074,62 @@
           "required": [
             "secs"
           ],
+          "type": "object"
+        },
+        "DecisionNoted": {
+          "additionalProperties": false,
+          "description": "What the person said in a chat, written down by an agent; no question had to be asked. It is\nnever an approval.",
+          "properties": {
+            "changes": {
+              "description": "The earlier decision, a note or an answer, that no longer holds.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "corrects": {
+              "description": "The writer's own earlier note that this one puts right.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "goal": {
+              "description": "None: the whole project of the event.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "question": {
+              "description": "What it answers, if somebody asked it in the chat.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "said": {
+              "description": "`chat`, or the id of the Start new text.",
+              "type": "string"
+            },
+            "words": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "words",
+            "said"
+          ],
+          "type": "object"
+        },
+        "DecisionRestored": {
+          "additionalProperties": false,
+          "description": "The person takes back the strike `re` names.",
+          "type": "object"
+        },
+        "DecisionStruck": {
+          "additionalProperties": false,
+          "description": "The person strikes out the note `re` names. It is not deleted.",
           "type": "object"
         },
         "DeclaredLead": {
@@ -6629,6 +6698,70 @@
             },
             "type": {
               "const": "task.looked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AnswerMarked"
+            },
+            "type": {
+              "const": "answer.marked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DecisionNoted"
+            },
+            "type": {
+              "const": "decision.noted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DecisionStruck"
+            },
+            "type": {
+              "const": "decision.struck",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DecisionRestored"
+            },
+            "type": {
+              "const": "decision.restored",
               "type": "string"
             }
           },

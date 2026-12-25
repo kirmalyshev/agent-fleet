@@ -194,6 +194,10 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
 |  | `task.goal` | goal? — the task hangs on that goal, or with none on no goal. By the task's owner, the agent that made it, a lead above either, the coordinator or the person | task | agent, human |
 |  | `task.looked` | goal, version, outcome (`kept` `changed` `dropped`) — what the goal's lead says of the task after a change to the words; `dropped` takes it off the goal and cancels nothing | task | agent |
+| decisions | `answer.marked` | decision (bool) — the answer is a decision, or only a question or a comment. By the asker, a lead above it, the coordinator or the person; once the person has said, only they change it ([Decisions](#decisions)) | re = the `ask.answered`, or the `ask.withdrawn` with `answer` | agent, human |
+|  | `decision.noted` | words, question?, goal? (none: the whole project of the event), said (`chat`, or the Start new text), corrects? (the writer's own earlier note), changes? (the earlier decision that no longer holds) — what the person said, written down by the coordinator, or a lead for its own goals and projects. `words` and `question` at most 500 characters, `said` 100. Never an approval |  | agent |
+|  | `decision.struck` | (no fields) — the person strikes the note out; it is not deleted | re = the note | human |
+|  | `decision.restored` | (no fields) — the person takes the strike back | re = the `decision.struck` | human |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -517,6 +521,8 @@ one and the fold changes nothing for it (`over_goal_limit`):
 |---|---|
 | `text`, `known`, `why`, a wait's `what`, `left`, the `words` of a no | 500 |
 | `goal.said` `text` | 300 |
+| `decision.noted` `words` and `question` | 500 |
+| `decision.noted` `said` | 100 |
 | the slug of `goal`, `project`, a wait's `on` and `pr` | 100 |
 | `reached` | 10 lines of 200 |
 
@@ -531,6 +537,31 @@ the lead in a tell.
 A goal that ends leaves its open tasks as work with no goal; a reopening brings them back. A goal
 moves (`moved`) when a task is put under it, taken, finished or blocked, a question of its task is
 asked or answered, a PR of a worker on it opens, merges or closes, and when it is made or reopened.
+
+## Decisions
+
+A decision is an answered question, or what the person said in a chat. Nothing writes the four
+events yet. `State` keeps none of them, as it would grow for ever: `decisions::Book` reads them off
+the log, given each event after `State` folded it, and refuses what the tables below do not list.
+No goal is stored on an answer: it has that of its task when it is looked at.
+
+A note (`decision.noted`) and an answer told in chat (`ask.withdrawn` with `answer`) stand:
+
+| From | Event | Who | To |
+|---|---|---|---|
+| stands | `decision.noted` that names it in `corrects` | its writer | corrected: only the new words are shown |
+| stands | `decision.struck` | the person | struck |
+| struck | `decision.restored` that names this strike | the person | stands |
+
+An answer is a decision until `answer.marked` says it is a comment, and back. Once the person has
+marked it, only they do. An answer the operator changes is corrected by the newer one.
+
+A decision **holds** when it stands, is a decision, and no standing one names it in `changes`. Only
+one that holds can be changed, corrected or struck out, `changes` names one of the same project,
+and a strike is taken back only while what the note changes still holds. So one decision of a line
+of changes holds at most. A note that corrects another takes its place: it changes what that one
+changed. The same words for the same goal or project write nothing while the writer's note stands,
+and struck words are refused from every agent.
 
 ## Rules the hub enforces
 

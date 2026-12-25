@@ -44,6 +44,7 @@ pub use restarts::Restart;
 mod asks;
 mod batches;
 mod ci;
+mod decisions;
 pub use ci::CI_TELL;
 mod episodes;
 mod first_steps;
@@ -2875,6 +2876,11 @@ impl State {
             | Known::GoalReopened(_)
             | Known::TaskGoalSet(_)
             | Known::TaskLooked(_) => self.fold_goals(e, k),
+            // Decisions would grow the state for ever: `decisions::Book` reads them off the log.
+            Known::AnswerMarked(_)
+            | Known::DecisionNoted(_)
+            | Known::DecisionStruck(_)
+            | Known::DecisionRestored(_) => {}
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its

@@ -675,6 +675,10 @@ mod tests {
             "goal.reopened",
             "task.goal",
             "task.looked",
+            "answer.marked",
+            "decision.noted",
+            "decision.struck",
+            "decision.restored",
         ];
         let source = include_str!("../event.rs");
         let body = &source[source.find("pub fn type_name(&self)").unwrap()..];

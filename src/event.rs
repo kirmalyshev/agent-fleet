@@ -445,6 +445,14 @@ pub enum Known {
     TaskGoalSet(TaskGoalSet),
     #[serde(rename = "task.looked")]
     TaskLooked(TaskLooked),
+    #[serde(rename = "answer.marked")]
+    AnswerMarked(AnswerMarked),
+    #[serde(rename = "decision.noted")]
+    DecisionNoted(DecisionNoted),
+    #[serde(rename = "decision.struck")]
+    DecisionStruck(DecisionStruck),
+    #[serde(rename = "decision.restored")]
+    DecisionRestored(DecisionRestored),
 }
 
 // The limits of the texts of goal events, in characters. What they say stays in the state: a lead
@@ -491,6 +499,9 @@ pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
             .or_else(|| words("left", &d.left)),
         Known::GoalReturned(d) => words("words", &d.words),
         Known::GoalClosed(d) => words("why", &d.why),
+        Known::DecisionNoted(d) => long("words", &d.words, MAX_GOAL_WORDS)
+            .or_else(|| words("question", &d.question))
+            .or_else(|| long("said", &d.said, MAX_GOAL_NAME)),
         _ => None,
     }
 }
@@ -704,6 +715,45 @@ pub struct TaskLooked {
     pub version: u32,
     pub outcome: LookOutcome,
 }
+
+/// Whether the answer `re` names is a decision, or only a question or a comment (#2130).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerMarked {
+    pub decision: bool,
+}
+
+/// What the person said in a chat, written down by an agent; no question had to be asked. It is
+/// never an approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionNoted {
+    pub words: String,
+    /// What it answers, if somebody asked it in the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// None: the whole project of the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// `chat`, or the id of the Start new text.
+    pub said: String,
+    /// The writer's own earlier note that this one puts right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<String>,
+    /// The earlier decision, a note or an answer, that no longer holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<String>,
+}
+
+/// The person strikes out the note `re` names. It is not deleted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionStruck {}
+
+/// The person takes back the strike `re` names.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRestored {}
 
 /// A release gate run began (#1167). Its event id names the run: every `gate.lane` and the
 /// `gate.finished` of that run carry it as `re`.
@@ -3056,6 +3106,10 @@ impl Known {
             Self::GoalReopened(_) => "goal.reopened",
             Self::TaskGoalSet(_) => "task.goal",
             Self::TaskLooked(_) => "task.looked",
+            Self::AnswerMarked(_) => "answer.marked",
+            Self::DecisionNoted(_) => "decision.noted",
+            Self::DecisionStruck(_) => "decision.struck",
+            Self::DecisionRestored(_) => "decision.restored",
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
             Self::AgentSeen(_) => "agent.seen",
@@ -3249,6 +3303,10 @@ impl Known {
             | Self::TaskLooked(_) => &[Agent],
             Self::GoalChangeAccepted(_) | Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
             Self::GoalWaitEnded(_) => &[Agent, Human, Hub],
+            // A note is an agent's, striking it out the person's: no page shows one as pressed.
+            Self::DecisionNoted(_) => &[Agent],
+            Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
+            Self::AnswerMarked(_) => &[Agent, Human],
             _ => &[Agent, Host],
         }
     }
@@ -3273,6 +3331,7 @@ impl Known {
             Self::GoalReopened(d) => &d.goal,
             Self::TaskGoalSet(d) => return d.goal.as_deref(),
             Self::TaskLooked(d) => &d.goal,
+            Self::DecisionNoted(d) => return d.goal.as_deref(),
             _ => return None,
         })
     }
@@ -3335,6 +3394,9 @@ impl Known {
                 | Self::GoalWaitEnded(_)
                 | Self::GoalReturned(_)
                 | Self::GoalReopened(_)
+                | Self::AnswerMarked(_)
+                | Self::DecisionStruck(_)
+                | Self::DecisionRestored(_)
         )
     }
 }
