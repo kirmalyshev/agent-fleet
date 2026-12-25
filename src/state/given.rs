@@ -493,6 +493,8 @@ mod tests {
             "retire.result",
             "restart.requested",
             "restart.result",
+            "giveup.requested",
+            "giveup.result",
             "trees.requested",
             "trees.result",
             "merge.requested",
