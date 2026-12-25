@@ -34,8 +34,9 @@ export type GoalsBoard = {
 };
 
 export type GoalName = {id: string; text: string};
-/** `goneSince`: from the agent's presence. */
-export type Lead = {agent: string; goneSince?: string};
+/** From the agent's presence. `gone` decides: the name grey, the tag, nobody answers. `goneSince`
+ *  only adds how long, and a lead can be gone with no known date. */
+export type Lead = {agent: string; gone?: true; goneSince?: string};
 /** The state mark beside a goal. */
 export type GoalMark = 'asking' | 'working' | 'stuck' | 'idle' | 'none';
 
@@ -52,7 +53,9 @@ export type GoalRow = {
   behind?: {works: number; current: number};
   /** "4 tasks not looked at since version 2". The line shows only where `behind` is not. */
   notLooked?: {tasks: number; since: number};
-  /** `ask`: the cell says "Accept it?", "Close it?" or "Change it?" in place of the number.
+  /** `ask`: the cell says "Close it?" or "Change it?" in place of the number, "Accept it?" beside
+   *  it. A proposed goal adds nothing itself, but an operator's question of one of its tasks
+   *  counts as anywhere: `{n: 1, ask: 'accept'}`; with none, `n` is 0.
    *  `accept` is a proposed goal and only that: it draws with a mark and a tag of its own, and
    *  it is in neither `counts.waits` nor `inbox`, as nothing stands still. */
   waits?: {n: number; ask?: 'accept' | 'close' | 'change'};
@@ -118,9 +121,9 @@ export type GoalPage = {
   /** The waits on the operator: "Look at PR #221". `agentGone`: from the pull request's implementer. */
   forYou: {id: string; what: string; pr?: Pull; since: string; agentGone?: boolean}[];
   lead?: Lead;
-  /** The yellow lines of the lead's card; absent when there is nothing to say. No `works`: the
-   *  lead has confirmed none. `toldAt` is the time of the tell to it, from the log; absent when
-   *  none is found. */
+  /** The yellow lines of the lead's card; absent when there is nothing to say. `works` is the
+   *  version the lead has confirmed, the current one too; absent only when it has confirmed none.
+   *  `toldAt` is the time of the tell to it, from the log; absent when none is found. */
   behind?: {works?: number; newIn?: {was: string; now: string}[]; toldAt?: string; notLooked: number};
   said?: {text: string; at: string};
   counts: {done: number; all: number; working: number; blocked: number; todo: number; moved: string; stillDays?: number};
