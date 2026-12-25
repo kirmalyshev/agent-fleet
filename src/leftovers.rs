@@ -98,6 +98,8 @@ pub struct Tree {
     pub maker: Option<String>,
     /// Who answers for the likely maker's task: asked when the maker does not.
     pub lead: Option<String>,
+    /// Somebody is using it: it goes on no card.
+    pub busy: bool,
 }
 
 /// The host's latest card.
@@ -207,7 +209,9 @@ pub fn plan(
     let wanted: Vec<String> = ledger
         .trees
         .iter()
-        .filter(|(_, s)| matches!(s, Stage::Card { .. }))
+        .filter(|(p, s)| {
+            matches!(s, Stage::Card { .. }) && trees.iter().any(|t| t.path == **p && !t.busy)
+        })
         .map(|(p, _)| p.clone())
         .take(LISTED)
         .collect();
@@ -426,6 +430,22 @@ fn settled(path: &str, known: bool, now: SystemTime) -> bool {
             .is_some_and(|age| age >= SETTLE)
 }
 
+/// How long after its state last changed a tree still counts as in use.
+const QUIET_FOR: Duration = Duration::hours(1);
+
+/// Whether somebody is using the tree: something that is no shell runs in it, or what git says
+/// of it changed lately. Nobody is asked to give such a tree up (#1830).
+fn busy(s: &State, w: &Worktree, now: DateTime<Utc>) -> bool {
+    let key = crate::state::worktree_key(&w.state.host, &w.state.path);
+    let runs = s.worktree_procs.get(&key).is_some_and(|p| {
+        p.procs
+            .names
+            .iter()
+            .any(|n| !crate::sweep::SHELLS.contains(&n.trim_start_matches('-')))
+    });
+    runs || now - w.since < QUIET_FOR
+}
+
 /// The ownerless trees of `host` somebody may be asked about: not the merge gate's own, which
 /// only the fleet uses and the gate makes again (#1970). This narrows the question only.
 fn asked_about<'a>(s: &'a State, host: &str) -> Vec<&'a Worktree> {
@@ -514,6 +534,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 path: w.state.path.clone(),
                 maker,
                 lead,
+                busy: busy(s, w, now),
             }
         })
         .collect();
@@ -569,6 +590,7 @@ mod tests {
             path: path.into(),
             maker: maker.map(Into::into),
             lead: lead.map(Into::into),
+            busy: false,
         }
     }
 
@@ -797,6 +819,58 @@ mod tests {
         };
         assert_eq!(lead_of_maker(OWN).as_deref(), Some(OWN));
         assert_eq!(lead_of_maker(ROOT).as_deref(), Some(DOMAIN));
+    }
+
+    #[test]
+    fn a_tree_in_use_is_on_no_card() {
+        let now = Utc::now();
+        let mut used = tree("/w/a", None, None);
+        used.busy = true;
+        let (steps, l) = plan(std::slice::from_ref(&used), Ledger::default(), None, now);
+        assert!(steps.is_empty(), "{steps:?}");
+        // Quiet again: carded. In use again: the open card goes at once.
+        let quiet = [tree("/w/a", None, None)];
+        let (steps, l) = plan(&quiet, l, None, now);
+        assert_eq!(steps, [raise(&["/w/a"])]);
+        let open = card("c1", &["/w/a"], None);
+        let (steps, _) = plan(std::slice::from_ref(&used), l, Some(&open), now);
+        assert_eq!(steps, [Step::Withdraw("c1".into())]);
+    }
+
+    #[test]
+    fn a_shell_alone_does_not_make_a_quiet_tree_busy() {
+        let now = Utc::now();
+        let body = serde_json::json!({
+            "host": "h", "path": "/w/a", "repo": "/src/r", "head": "a", "unpushed": 0,
+            "dirty": 0, "files": [], "last_commit": "2026-01-01T00:00:00Z",
+        });
+        let mut s = State::default();
+        let state = Known::WorktreeState(serde_json::from_value(body).unwrap());
+        s.apply(&event("t", 0, ActorKind::Host, state, None));
+        let w = s.worktrees.values().next().unwrap().clone();
+        let later = w.since + QUIET_FOR;
+        assert!(busy(&s, &w, w.since), "changed just now");
+        assert!(!busy(&s, &w, later));
+        assert!(later < now);
+        let procs = |names: &[&str]| crate::state::Procs {
+            procs: crate::event::WorktreeProcs {
+                host: "h".into(),
+                path: "/w/a".into(),
+                procs: 1,
+                rss_kb: 1,
+                cpu_pct: 0,
+                names: names.iter().map(|n| n.to_string()).collect(),
+                pids: vec![],
+                orphaned: false,
+                read_at: None,
+            },
+            ts: now,
+        };
+        let key = crate::state::worktree_key("h", "/w/a");
+        s.worktree_procs.insert(key.clone(), procs(&["-zsh", "sh"]));
+        assert!(!busy(&s, &w, later), "shells only");
+        s.worktree_procs.insert(key, procs(&["sh", "sleep"]));
+        assert!(busy(&s, &w, later));
     }
 
     #[test]

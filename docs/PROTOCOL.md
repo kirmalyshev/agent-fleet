@@ -1532,7 +1532,8 @@ most once an hour. The host remembers where each tree stands in `ownerless.json`
 directory. The likely maker is the agent whose own name the directory has, else the one
 whose name claims it, under its name now. The lead asked is the maker's own, else an up domain
 lead of the repository, else whoever the maker's tells escalate to. A tree carded because nobody
-was there to ask is asked about once somebody is.
+was there to ask is asked about once somebody is. A tree in use goes on no card: one with something other than a shell
+running in it, or whose `worktree.state` changed in the last hour.
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
