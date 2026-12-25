@@ -189,12 +189,18 @@ where
 {
     let started = std::time::Instant::now();
     loop {
-        let s = state().await?;
-        if let Some(r) = s.giveups.get(id).and_then(|g| g.result.clone()) {
-            return Ok(Some(r));
-        }
-        if started.elapsed() >= max {
-            return Ok(None);
+        // A hub hiccup is retried until the deadline: the request is already written.
+        match state().await {
+            Ok(s) => {
+                if let Some(r) = s.giveups.get(id).and_then(|g| g.result.clone()) {
+                    return Ok(Some(r));
+                }
+                if started.elapsed() >= max {
+                    return Ok(None);
+                }
+            }
+            Err(e) if started.elapsed() >= max => return Err(e),
+            Err(_) => {}
         }
         tokio::time::sleep(poll).await;
     }
@@ -525,6 +531,17 @@ mod tests {
         let mut e = Envelope::new(host, "p", Known::GiveupResult(result.clone())).into_event();
         e.re = Some(id.clone());
         s.apply(&e);
-        assert_eq!(answer(s).await, Some(result));
+        assert_eq!(answer(s.clone()).await, Some(result.clone()));
+        let reads = std::cell::Cell::new(0);
+        let state = || {
+            reads.set(reads.get() + 1);
+            std::future::ready(match reads.get() {
+                1 => Err(anyhow::anyhow!("no hub")),
+                _ => Ok(s.clone()),
+            })
+        };
+        let long = std::time::Duration::from_secs(60);
+        let got = wait_giveup(state, &id, none, long).await.unwrap();
+        assert_eq!(got, Some(result));
     }
 }
