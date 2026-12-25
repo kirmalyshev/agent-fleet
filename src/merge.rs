@@ -1138,6 +1138,18 @@ impl GateTree {
     }
 }
 
+/// The worktrees `scripts/merge-gate.sh` keeps warm beside the checkout, from merge to merge.
+const GATE_TREES: [&str; 2] = ["merge-gate.result", "merge-gate.replay"];
+
+/// Whether `path` is a warm tree of the gate of the checkout `repo`: that exact path, not any
+/// tree with such a name.
+pub(crate) fn is_gate_tree(repo: &str, path: &str) -> bool {
+    let repo = PathBuf::from(crate::scan::real(repo));
+    let path = PathBuf::from(crate::scan::real(path));
+    repo.parent()
+        .is_some_and(|beside| GATE_TREES.iter().any(|name| path == beside.join(name)))
+}
+
 /// Every `merge-gate.base.*` worktree still registered once the repository lock is held is a
 /// crashed gate's, never a live one's. Remove it before making this run's own.
 async fn reap_scratch(checkout: &Path) -> Result<()> {

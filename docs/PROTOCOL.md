@@ -182,7 +182,8 @@ the ack. `approve`
 is a separate, explicit act, never implied by picking an option, and `approves` holds the exact
 question text it applies to. The answer to a host's escalation goes to `coordinator` (whoever
 holds the role when it is delivered), its text naming the host and its question: a host has no
-inbox (#1758). With nobody in the role it waits, and it is never handed on. Every ask from an
+inbox (#1758). For a cleanup offer answered "Have an agent write the cleanup" the text ends with
+the `repo sample` command to run (#1891). With nobody in the role it waits, and it is never handed on. Every ask from an
 agent with a declared role is in the Inbox and
 answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
 tells its lead (`msg.sent`, kind `FYI`, `ref` = the ask). An implementer's ask takes one answer:
@@ -1509,7 +1510,8 @@ how many worktrees may hold any of a set of resources at once.
 | `build` | each host that sent `host.health` in the last 10 min whose `behind_since` is 15 min old or more (it left a commit binary-affecting `origin/main` commits have passed; its self-update did not take), with how long, and the other hosts' commits when they differ. A host that reports no commit is one too when the others report one. That hosts differ is no finding by itself: a macOS host follows only published commits, and reports `behind_since` only once there is a newer published one to take, or after 2 hours with none. A host whose `behind_since` is 10 min old or more while a `merge.requested` for it is unanswered says `update waits for a merge since <time>` instead; so does `doctor` run on that host while a gate runs in one of its connected checkouts. A gate run by `agent-fleet merge` writes no event, so `doctor` elsewhere and the board do not see it |
 
 **Worktrees nobody owns** (#1830). Once a minute the host takes its `ownerless` trees at least
-15 minutes old. It tells the likely maker, while up, to run `agent-fleet worktree claim` (a tell
+15 minutes old, but not the two warm trees of `scripts/merge-gate.sh` beside a checkout
+(`merge-gate.result`, `merge-gate.replay`; #1970). It tells the likely maker, while up, to run `agent-fleet worktree claim` (a tell
 of type `OWNERLESS`, `ref` the path), and after 30 minutes the maker's lead, or the root
 coordinator, to look inside and remove what nothing needs. A tree neither answered for, or with
 no likely maker, goes on the host's one card: an `ask.raised` with cause `ownerless@<host>`
@@ -2130,7 +2132,7 @@ the host re-reads it each minute.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g.
   `[".agent-fleet/clean.sh"]`. With no key, a committed `.agent-fleet/clean.sh` is that argv
-  (#1897), proven the same way. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in
+  (#1897), proven the same way. Once a day (#1891), and on a disk-pressure sweep at most once per 30-minute interval, the host runs it in
   the repo's main checkout on its own task (never inside the reaping job) — argv as committed,
   never a shell, 15-minute process-group limit, capped output. argv[0] must be a path inside
   the checkout that is tracked, unmodified, not ignored and identical to the default branch's
@@ -2141,7 +2143,17 @@ the host re-reads it each minute.
   freed. A skipped, failing or hanging command is a kept `clean owner/repo` line there and
   one deduplicated BLOCKED tell, never retried inside a sweep; its dedupe key names the
   repo and failure class, not the changing delta or output tail. In the machine's fleet.toml
-  the key parses but is never run.
+  the key parses but is never run. The script reads `AGENT_FLEET_CLEAN`: `daily` or `pressure`.
+- A sweep or a daily clean whose result was not recorded was cut by what stopped the host: the
+  host that starts again gives its claim in `sweep-last.json` back and runs it again, at most
+  three times in a row, then waits the interval (#1896).
+- `[sweep] left` (the same committed file; else `.agent-fleet/left.sh`; #1891): run after the
+  daily `clean`, proven and bounded the same way. It only lists, one thing a stdout line.
+  The host judges each daily run for three reasons (`fails`, `leftovers`, `missing`), each with
+  its own state in `sweep-last.json`: absent, `suspect` (one bad day), `asked{good}`. The second
+  bad day in a row raises `ask.raised` with `cause` `cleanup:<reason>:<owner/repo>@<host>`,
+  `not_urgent`, at most one open a repository; the seventh good day withdraws it. A run that was
+  skipped, or a failed `left`, moves nothing.
 - `[retire] transcripts` (the machine's fleet.toml; `script` shares the table): with `"delete"`
   a due disk sweep also takes dead claude transcript folders — every `projects` dir of the
   default config dir and each claude profile's, and the per-uid scratch root itself; the

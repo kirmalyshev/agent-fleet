@@ -379,6 +379,8 @@ keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and t
 with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
+### A repository's own scripts
+
 A connected repository can hand the fleet its own scripts by their place, with no
 `fleet.toml`:
 
@@ -386,9 +388,8 @@ A connected repository can hand the fleet its own scripts by their place, with n
 |---|---|---|
 | `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
 | `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane |
-| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
-
-A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it yet.
+| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, once a day and when the disk is short |
+| `.agent-fleet/left.sh` | no `[sweep] left` is committed | in the main checkout, after the daily `clean` |
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
@@ -430,11 +431,30 @@ stop the processes it started, drop its databases and containers, and remove the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
 skipped). A committed `fleet.toml` replaces the machine's whole file for spawns there, so prefer
-the script's place. On a
-disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
+the script's place. Once a day,
+and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
+with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
+short —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
 command is one deduplicated BLOCKED tell, not retried inside the sweep.
+
+A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
+or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
+there.
+
+`left.sh`, or `[sweep] left`, only lists: one line for each thing that belongs to no existing
+worktree, as `<bytes or -> <name>`. It deletes nothing, runs under the limits of `clean`, and one
+that fails proves nothing.
+
+The daily run is a day apart for each repository; a host's first one waits between 5 and 65
+minutes, by host and repository, and none starts while an agent is being started on that host.
+It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
+(`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
+keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
+on the Inbox, "Have an agent write the cleanup" or "No"; on a yes the coordinator starts that
+agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
+it stays so, and seven good days take an open card back and let a later break be asked again.
 
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
@@ -468,7 +488,8 @@ there after its removal is named, with nothing counted for it.
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. `agent-fleet doctor` names them all as `ownerless`.
+give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
+`scripts/merge-gate.sh` beside a checkout are asked about by nobody.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or

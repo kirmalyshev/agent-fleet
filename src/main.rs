@@ -8,6 +8,7 @@ mod broadcast;
 mod cache;
 mod checkpoint;
 mod chores;
+mod cleanup_watch;
 mod cleared;
 mod cli;
 mod client;
@@ -670,10 +671,20 @@ async fn main() -> Result<()> {
                 dev::Cmd::Ls { repo } | dev::Cmd::Clean { repo, .. } => {
                     let clean = matches!(cmd, dev::Cmd::Clean { .. });
                     let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
-                    print!(
-                        "{}",
-                        worktree::run(&ctx, &repos, read.as_ref(), clean).await
-                    );
+                    let mut out = worktree::run(&ctx, &repos, read.as_ref(), clean).await;
+                    if !clean {
+                        // In the repository's own line, as `repo ls` says it (#1891).
+                        let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+                        for (slug, dir) in &repos {
+                            let found = repo_scripts::check_all(dir, machine.as_deref()).await;
+                            if repo_scripts::word(&found) == repo_scripts::NO_CLEANUP {
+                                let line = format!("{slug} {}", dir.display());
+                                let said = format!("{line}  {}\n", repo_scripts::NO_CLEANUP);
+                                out = out.replacen(&format!("{line}\n"), &said, 1);
+                            }
+                        }
+                    }
+                    print!("{out}");
                 }
                 dev::Cmd::Agents => {
                     let Some(repo) = here else {
