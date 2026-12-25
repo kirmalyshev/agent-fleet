@@ -2162,7 +2162,9 @@ the host re-reads it each minute.
   behind up to `origin/HEAD` (#2011), for a repository with a `.agent-fleet` there: a fetch and
   `git merge --ff-only`, with no hook of the checkout, only on the default branch, with nothing
   uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, and no
-  process whose cwd is in it (unread cwds hold it too). A pull is logged with both commits. A
+  process whose cwd is in it (unread cwds hold it too). The fetch asks for nothing and gets 60 s.
+  A checked-out submodule whose pin moves is updated with the pull; one whose new commit cannot
+  be had, or that the pull would remove, holds the checkout. A pull is logged with both commits. A
   checkout held behind is told to the repository's lead, else the coordinator, once a head
   (`checkouts-held.json` in the data dir).
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep

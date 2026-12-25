@@ -550,6 +550,19 @@ impl Sweeps {
     }
 }
 
+/// Why the checkout at `root` is not to be touched: a process of `procs` works in it. Unread
+/// cwds (`None`) prove nothing runs there, so they hold it too.
+fn busy_in(procs: Option<&scan::Procs>, root: &str) -> Option<String> {
+    let Some(procs) = procs else {
+        return Some("what runs in it cannot be read".to_string());
+    };
+    procs.0.iter().find_map(|(&pid, p)| {
+        let cwd = scan::real(p.cwd.as_deref()?);
+        (pid != std::process::id() && scan::inside(&cwd, root))
+            .then(|| format!("process {pid} ({}) works in it", p.name))
+    })
+}
+
 impl Host {
     async fn tell(&self, to: String, kind: &str, text: String) -> bool {
         self.tell_ref(to, kind, "disk-sweep", text).await
@@ -1508,18 +1521,8 @@ impl Host {
     /// behind is told to the repository's lead once a head.
     async fn catch_up(&self, repo: &str, dir: &Path) {
         let root = scan::real(&dir.to_string_lossy());
-        // Unread cwds prove nothing runs there, so they hold it too.
         let procs = scan::table_wait().await;
-        let busy = || {
-            let Some(procs) = &procs else {
-                return Some("what runs in it cannot be read".to_string());
-            };
-            procs.0.iter().find_map(|(&pid, p)| {
-                let cwd = scan::real(p.cwd.as_deref()?);
-                (pid != std::process::id() && scan::inside(&cwd, &root))
-                    .then(|| format!("process {pid} ({}) works in it", p.name))
-            })
-        };
+        let busy = || busy_in(procs.as_ref(), &root);
         let (head, why) = match crate::git::catch_up(dir, busy).await {
             crate::git::CaughtUp::Not => return,
             crate::git::CaughtUp::Moved { from, to } => {
@@ -1722,6 +1725,118 @@ impl Host {
 mod tests {
     use super::*;
     use crate::host::tests::{fake_host_cfg, host_on_fake, repo_tree};
+
+    /// An origin whose second commit brings `clean.sh`, and its clone from before that.
+    fn behind_checkout(root: &Path) -> (PathBuf, PathBuf) {
+        let (origin, co) = (root.join("origin"), root.join("co"));
+        std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
+        git_in(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join(".agent-fleet/a"), "a").unwrap();
+        push_one(&origin);
+        git_in(root, &["clone", "-q", "origin", "co"]);
+        crate::write_script(&origin.join(".agent-fleet/clean.sh"), "#!/bin/sh\n");
+        push_one(&origin);
+        (origin, co)
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{args:?}");
+    }
+
+    fn push_one(origin: &Path) {
+        git_in(origin, &["add", "-A"]);
+        git_in(origin, &["commit", "-qm", "c"]);
+    }
+
+    /// #2011: the pull comes before the script, which then runs.
+    #[tokio::test]
+    async fn a_checkout_behind_is_pulled_and_its_clean_script_runs() {
+        use crate::cleanup_watch::Clean;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+        let (_origin, co) = behind_checkout(&root);
+        let done = host
+            .run_repo_cleans(
+                vec![("o/r".to_string(), co.clone())],
+                "daily",
+                HashSet::new(),
+                BTreeSet::from(["o/r".to_string()]),
+                BTreeSet::new(),
+            )
+            .await;
+        assert_eq!(done.seen[0].clean, Clean::Ok, "{:?}", done.report);
+        assert!(co.join(".agent-fleet/clean.sh").exists());
+    }
+
+    /// #2011: a process working in the checkout holds it, and the coordinator is told, with no
+    /// lead, once per head.
+    #[tokio::test]
+    async fn a_held_checkout_is_told_once_a_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+        let (origin, co) = behind_checkout(&root);
+        let mut inside = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(&co)
+            .spawn()
+            .unwrap();
+        let told = || -> Vec<(String, String)> {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            all.iter()
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(Known::MsgSent(m)) => {
+                        Some((m.to.clone(), m.text.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        host.catch_up("o/r", &co).await;
+        host.catch_up("o/r", &co).await;
+        let first = told();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].0, crate::event::COORDINATOR);
+        assert!(first[0].1.contains("works in it"), "{}", first[0].1);
+        assert!(!co.join(".agent-fleet/clean.sh").exists(), "not pulled");
+        // With a lead of the repository up, a new head is told to it.
+        const LEAD: &str = "agent:h/s/r-lead";
+        let up = Known::AgentUp(crate::event::AgentUp {
+            agent: LEAD.into(),
+            host: "h".into(),
+            kind: None,
+            state: crate::event::AgentState::Working,
+            pane: None,
+        });
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: LEAD.into(),
+            level: Some(crate::event::Level::DomainLead),
+            lead: None,
+            domain: Some("o/r".into()),
+        });
+        for body in [up, role] {
+            let event = host.presence(body).into_event();
+            host.replica.lock().unwrap().append(&event).unwrap();
+        }
+        std::fs::write(origin.join("new"), "n").unwrap();
+        push_one(&origin);
+        host.catch_up("o/r", &co).await;
+        let second = told();
+        assert_eq!(second.len(), 2, "{second:?}");
+        assert!(second.iter().any(|(to, _)| to == LEAD), "{second:?}");
+        inside.kill().unwrap();
+        inside.wait().unwrap();
+        let unread = busy_in(None, "/w").unwrap();
+        assert!(unread.contains("cannot be read"), "{unread}");
+    }
 
     #[test]
     fn a_told_key_is_remembered_across_a_host_restart() {
