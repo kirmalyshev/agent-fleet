@@ -2139,7 +2139,12 @@ impl Page {
     }
 }
 
-static PAGE: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD));
+/// Which page this binary serves (#1963): the built page's own hash, so an update that leaves
+/// the page as it is names the same one. It is written into the page and sent with `/board`.
+static PAGE_NAME: LazyLock<String> =
+    LazyLock::new(|| format!("{:016x}", fnv1a(FNV_START, BOARD.as_bytes())));
+static PAGE: LazyLock<Page> =
+    LazyLock::new(|| Page::new(BOARD.replacen("__BOARD_PAGE__", &PAGE_NAME, 1).leak()));
 static TERM: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD_TERM));
 
 /// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
@@ -2323,6 +2328,7 @@ async fn get_board(
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    name_page(h);
     h.insert(
         header::ETAG,
         HeaderValue::from_str(&etag).expect("the hub builds ASCII etags"),
@@ -2338,6 +2344,13 @@ async fn get_board(
 
 /// On a `/board` answer: the seconds this hub keeps a `wait`.
 const BOARD_WAIT: header::HeaderName = header::HeaderName::from_static("board-wait");
+const BOARD_PAGE: header::HeaderName = header::HeaderName::from_static("board-page");
+
+/// Tells an open board which page the hub serves now (`PAGE_NAME`).
+fn name_page(h: &mut HeaderMap) {
+    let name = HeaderValue::from_str(&PAGE_NAME).expect("a hex name");
+    h.insert(BOARD_PAGE, name);
+}
 
 fn content_etag(body: &[u8]) -> String {
     format!("W/\"{:016x}\"", fnv1a(FNV_START, body))
@@ -2409,6 +2422,7 @@ fn not_modified(etag: &str, holds: bool) -> Response {
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    name_page(h);
     if holds {
         h.insert(BOARD_WAIT, HeaderValue::from(wait::HOLD.as_secs()));
     }
@@ -4700,10 +4714,10 @@ mod tests {
                     &mut plain,
                 )
                 .unwrap();
-                assert_eq!(plain, super::BOARD);
+                assert_eq!(plain, super::PAGE.plain);
             } else {
                 assert!(!headers.contains_key(header::CONTENT_ENCODING));
-                assert_eq!(body, super::BOARD.as_bytes());
+                assert_eq!(body, super::PAGE.plain.as_bytes());
             }
             let again = get()
                 .header(header::IF_NONE_MATCH, &etag)
@@ -4765,6 +4779,35 @@ mod tests {
         assert_eq!(again.status(), 304);
     }
 
+    /// #1963: the page says which it is, and every `/board` answer which the hub serves.
+    #[tokio::test]
+    async fn the_page_carries_the_name_the_board_answers_with() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let page = http.get(format!("{base}/")).send().await.unwrap();
+        let page = page.text().await.unwrap();
+        let get = || http.get(format!("{base}/board")).bearer_auth("tok");
+        let board = get().send().await.unwrap();
+        let name = board.headers()["board-page"].to_str().unwrap().to_string();
+        assert_eq!(name.len(), 16);
+        let meta = format!("<meta name=\"board-page\" content=\"{name}\"");
+        assert!(page.contains(&meta), "the page names itself");
+        assert!(!page.contains("__BOARD_PAGE__"));
+        // The built file holds the place for it, once.
+        assert_eq!(super::BOARD.matches("__BOARD_PAGE__").count(), 1);
+        let tag = board.headers()[header::ETAG].clone();
+        let same = get()
+            .header(header::IF_NONE_MATCH, tag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same.status(), 304);
+        assert_eq!(same.headers()["board-page"], name.as_str());
+    }
+
     #[tokio::test]
     async fn the_board_page_is_open_and_its_data_is_not() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4774,10 +4817,10 @@ mod tests {
         let http = reqwest::Client::new();
         let page = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(page.status(), 200);
-        assert_eq!(page.text().await.unwrap(), super::BOARD);
+        assert_eq!(page.text().await.unwrap(), super::PAGE.plain);
         for before in ["/?old", "/?new"] {
             let old = http.get(format!("{base}{before}")).send().await.unwrap();
-            assert_eq!(old.text().await.unwrap(), super::BOARD, "{before}");
+            assert_eq!(old.text().await.unwrap(), super::PAGE.plain, "{before}");
         }
         let next = http.get(format!("{base}/?next")).send().await.unwrap();
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
