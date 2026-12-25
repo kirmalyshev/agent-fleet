@@ -237,8 +237,19 @@ The phone app is not released yet (#1853); this is the hub's side of it.
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
    **If somebody else had the phone, that is not enough.** They could type into your agents' panes,
-   so also replace the shared token (delete the hub's `token` file, restart the hub, copy the new
-   one to every machine that used the old) and look at what ran on the machine meanwhile.
+   so they could have read every token on the hub's machine, paired a phone of their own and copied
+   the hub's phone key. In the hub's data directory (`~/.local/share/agent-fleet` on Linux, its
+   `instances/<name>` for `--instance <name>`):
+
+   1. Stop the hub.
+   2. Delete `token`, `phone-key` and `phones.json`. The hub makes a new token and key when it
+      starts, and no phone is paired any more.
+   3. If there is a `hub-tokens` file, remove **every** line of it: the hub accepts each token
+      that has a line, so minting a new one does not end the old. Then, for each scope you use,
+      `agent-fleet mint-token <scope> --out <new file>` (`--out` refuses a file that exists).
+   4. Start the hub. Give each new token to the machines that used the old one, as you did the
+      first time, and pair your own phones again with `agent-fleet pair`.
+   5. Look at what ran on the machine meanwhile, and stop what you did not start.
 
 The connection is encrypted end to end and the port answers nobody who does not have the hub's
 key. The board's own port stays as it was. A phone has the board and its panes, not the event log,

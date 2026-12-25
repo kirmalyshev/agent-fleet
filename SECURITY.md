@@ -78,10 +78,10 @@ has the board and its panes, so it is as good as a shell on that machine. It hol
 own, never a token; `agent-fleet devices remove` ends its connections and refuses its key.
 
 **After a phone was in other hands, removing it is not enough.** Whoever held it could type into
-your agents' panes, and so could have read the shared token or left something running. Also
-replace the token (delete the hub's `token` file, restart the hub, give the new one to every
-machine that used the old) and each `host:` or `agent:` token of a machine it reached, and look at
-what ran there. See [Phones](docs/PROTOCOL.md#phones).
+your agents' panes on the hub's machine, and so could have read every token there (the shared one,
+and all the scoped ones in `hub-tokens`), paired a phone of their own, copied or changed the
+phones' files, or left something running. Replace all of it, in the order [the guide](docs/GUIDE.md#a-phone)
+gives, and look at what ran.
 
 **Opening the board.** `agent-fleet ui` hands the signed-in address, token included, to `$BROWSER`
 (or the system's opener) on its command line, so on a server shared with other users the address is

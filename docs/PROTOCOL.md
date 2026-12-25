@@ -4225,7 +4225,7 @@ token can ask the hub itself. `agent-fleet devices` lists the paired phones, and
 last. The hub keeps only its BLAKE2s hash, in memory, so a restart ends it. It is compared in
 constant time and taken under the same lock that stores the device. The name is cut to 64
 characters, without control, direction or invisible characters, each space a plain one and none at
-its ends, and numbered when another device has it, so it can be typed as `devices` lists it. A
+its ends, no `-` at its start, and numbered when another device has it, so it can be typed as `devices` lists it. A
 pairing whose file cannot be written is refused; one written but not yet safe against a power loss
 stands. `devices remove` takes effect at once; when it cannot be written safely it says so, and
 running it again writes it.
