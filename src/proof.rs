@@ -5,6 +5,7 @@
 //! attempt, and a same-attempt event older than the state's latest write are refused. A keep
 //! is the exception to the last: an agent's write is never stale against the host's clock.
 
+pub use crate::platform::BootStart;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -41,16 +42,6 @@ pub struct Service {
     pub started: DateTime<Utc>,
     /// First reported.
     pub since: DateTime<Utc>,
-}
-
-/// A process attempt's identity that a wall-clock step cannot move: the boot it ran in and
-/// its start in clock ticks since that boot. A Linux `started` is `btime + ticks`, and a
-/// step (chrony, VM pause) moves `btime`, so `started` alone can name the same process twice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BootStart {
-    pub boot_id: String,
-    pub ticks: u64,
 }
 
 /// Whether the attempt `(a, ab)` is the one `(b, bb)` names: the boot identity when both

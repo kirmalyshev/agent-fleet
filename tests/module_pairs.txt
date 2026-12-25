@@ -17,7 +17,6 @@ merge red_main
 merge update
 orphanpr watch
 presence state
-proof scan
 queued state
 retire sweep
 retire worktree

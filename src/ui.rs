@@ -864,11 +864,7 @@ pub fn stats(v: &serde_json::Value) -> anyhow::Result<String> {
 /// set, as for any Unix tool that opens a page, else `open` on macOS and `xdg-open` elsewhere.
 /// Err: the opener that could not be run.
 pub fn open_in_browser(url: &str) -> Result<(), String> {
-    let default = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
+    let default = crate::platform::FACTS.opener;
     let browser = std::env::var("BROWSER").unwrap_or_default();
     let mut words = browser.split_whitespace();
     let opener = words.next().unwrap_or(default).to_string();

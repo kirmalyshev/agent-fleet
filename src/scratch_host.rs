@@ -18,12 +18,9 @@ fn roots() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .chain(crate::tmpdir::cache_base())
         .chain(users_home().map(|h| {
-            let cache = if cfg!(target_os = "macos") {
-                "Library/Caches"
-            } else {
-                ".cache"
-            };
-            h.join(cache).join("agent-fleet").join("tmp")
+            h.join(crate::platform::FACTS.caches)
+                .join("agent-fleet")
+                .join("tmp")
         }))
         .collect()
 }

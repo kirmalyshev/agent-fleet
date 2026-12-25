@@ -542,7 +542,7 @@ fn on_path(name: &str) -> bool {
 /// every booted simulator. `None` when the toolchain cannot answer — a list that may be
 /// incomplete proves no device gone, so the whole stray pass skips rather than guesses.
 async fn live_devices() -> Option<HashSet<String>> {
-    if !cfg!(target_os = "macos") {
+    if !crate::platform::FACTS.apple_devices {
         return Some(HashSet::new());
     }
     async fn out_of(args: &[&str]) -> Option<String> {

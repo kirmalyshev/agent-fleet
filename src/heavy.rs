@@ -296,10 +296,8 @@ fn seat(p: &Path) -> Option<(u32, Option<i64>, Option<String>)> {
 /// `pid`'s start as `<boot id> <ticks since boot>`, which a stepped clock leaves alone; `None`
 /// off Linux.
 fn boot_identity(pid: u32) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, _, _, ticks, _, _) = crate::scan::parse_stat(&stat)?;
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    Some(format!("{} {ticks}", boot_id.trim()))
+    let start = crate::platform::boot_start(pid)?;
+    Some(format!("{} {}", start.boot_id, start.ticks))
 }
 
 /// A pid that is gone, or whose process start moved on (a reused pid), is a dead mark. The

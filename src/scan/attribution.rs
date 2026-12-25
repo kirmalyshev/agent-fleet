@@ -75,99 +75,22 @@ pub fn marks_of_env(blob: &[u8]) -> Marks {
 /// `pid`'s markers, or `None` when its environment cannot be read (another uid, a hardened
 /// or non-dumpable process, or it is gone): unknown, never "no marker".
 pub fn env_mark(pid: u32) -> Option<Marks> {
-    env_blob(pid).map(|b| marks_of_env(&b))
+    crate::platform::environ(pid).map(|b| marks_of_env(&b))
 }
 
 /// `key`'s value in `pid`'s environment, `None` when it is unset or the environment cannot
 /// be read: unknown, never "empty".
 pub fn env_value(pid: u32, key: &str) -> Option<String> {
     let want = format!("{key}=");
-    env_blob(pid)?
+    crate::platform::environ(pid)?
         .split(|&b| b == 0)
         .filter_map(|e| std::str::from_utf8(e).ok())
         .find_map(|e| e.strip_prefix(want.as_str()).map(str::to_string))
 }
 
-/// `pid`'s program file and whether the kernel says it is deleted; `None` when it cannot be
-/// read, and on macOS, which reports neither.
-pub fn exe_of(pid: u32) -> Option<(String, bool)> {
-    #[cfg(target_os = "linux")]
-    {
-        let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        let p = p.to_str()?;
-        Some(match p.strip_suffix(" (deleted)") {
-            Some(p) => (p.to_string(), true),
-            None => (p.to_string(), false),
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
 /// `pid`'s [`FleetEnv`](super::FleetEnv), `None` when its environment cannot be read.
 pub fn fleet_env(pid: u32) -> Option<super::FleetEnv> {
-    env_blob(pid).map(|b| super::fleet_env_of(&b))
-}
-
-#[cfg(target_os = "linux")]
-fn env_blob(pid: u32) -> Option<Vec<u8>> {
-    std::fs::read(format!("/proc/{pid}/environ")).ok()
-}
-
-/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
-/// `argc` argv strings, then the environment to the blob's end.
-#[cfg(target_os = "macos")]
-fn env_blob(pid: u32) -> Option<Vec<u8>> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
-    let mut size = 0usize;
-    // SAFETY: sysctl with a null oldp only sizes the buffer; the second call fills it.
-    let r = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if r != 0 || size == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; size];
-    let r = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if r != 0 {
-        return None;
-    }
-    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?).max(0) as usize;
-    let mut rest = &buf[4..];
-    let e = rest.iter().position(|&b| b == 0)? + 1;
-    rest = &rest[e..];
-    while rest.first() == Some(&0) {
-        rest = &rest[1..];
-    }
-    for _ in 0..argc {
-        let e = rest.iter().position(|&b| b == 0)? + 1;
-        rest = &rest[e..];
-    }
-    Some(rest.to_vec())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn env_blob(_pid: u32) -> Option<Vec<u8>> {
-    None
+    crate::platform::environ(pid).map(|b| super::fleet_env_of(&b))
 }
 
 /// Who a marker names: the `AGENT_FLEET_JOB` id itself, else the pane — resolved by time
@@ -872,8 +795,9 @@ mod tests {
     }
 
     use super::*;
+    use crate::platform::procfs::parse_stat;
     use crate::scan::tests::{proc, reparented};
-    use crate::scan::{ORPHAN_MIN, descendants, parse_stat};
+    use crate::scan::{ORPHAN_MIN, descendants};
 
     /// `(session, pane, agent, since, until)` — a `PaneSpawns` row with borrowed strings.
     type SpawnFixture<'a> = Vec<(
