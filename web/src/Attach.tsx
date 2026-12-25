@@ -1,5 +1,4 @@
-// The one part every field that writes to an agent has (#1713): ChatGPT's composer, of the UI
-// library's parts. One box with the files on top, the text, then `+` and the send button; paste,
+// The one part every field that writes to an agent has (#1713): the UI library's chat composer. One box with the files on top, the text, then `+` and the send button; paste,
 // and a drop anywhere on the page. The terminal, which has no text box, takes the menu and the tiles.
 import {useEffect, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject} from 'react';
 import {ChatComposer, ChatSendButton} from '@astryxdesign/core/Chat';
@@ -21,7 +20,10 @@ import {openStartNew} from './opener.ts';
 import {TOKEN, load} from './storage.ts';
 import {pictureOf} from './upload.ts';
 
-/** A bare field: the composer's box around it is what is seen. It grows with the text. */
+/**
+ * A bare field: the composer's box around it is what is seen. It grows with the text. Our own
+ * textarea, as the library's input is contentEditable and changes typing, paste and history.
+ */
 export const FIELD: CSSProperties & {fieldSizing: 'content'} = {
   fieldSizing: 'content',
   width: '100%',
@@ -37,15 +39,6 @@ export const FIELD: CSSProperties & {fieldSizing: 'content'} = {
   fontSize: 16,
   lineHeight: 1.5,
 };
-
-/**
- * The focus ring round the box is one thin line that darkens: the box's own edge is the theme's
- * (`chat-composer`). What is in the box keeps the board's ring.
- */
-const QUIET_RING = {'--focus-outline-width': '1px', '--focus-outline-color': 'var(--color-text-secondary)', '--focus-outline-offset': '0px'} as CSSProperties;
-const Ringed = ({children}: {children: ReactNode}) => (
-  <div style={{display: 'contents', '--focus-outline-width': '2px', '--focus-outline-color': 'var(--color-accent)', '--focus-outline-offset': '2px'} as CSSProperties}>{children}</div>
-);
 
 /** `+` and its menu, which opens the system's file window. */
 export function PlusMenu({add, isDisabled}: {add: (files: File[]) => void; isDisabled?: boolean}) {
@@ -72,16 +65,24 @@ export function PlusMenu({add, isDisabled}: {add: (files: File[]) => void; isDis
   );
 }
 
-/** The x in a tile's upper corner: a small solid dark circle, seen on any picture and theme. */
+/**
+ * The x in a tile's upper corner, a 44 px box to a finger. Our own: no theme key makes a
+ * thumbnail's x that large.
+ */
 function CornerRemove({name, onRemove}: {name: string; onRemove: () => void}) {
+  const size = matchMedia('(pointer: coarse)').matches ? 44 : 28;
   return (
     <IconButton
       label={`Remove ${name}`}
       size="sm"
       variant="ghost"
-      icon={<Icon icon={X} size="xsm" color="inherit" />}
+      icon={
+        <span style={{position: 'absolute', top: 0, insetInlineEnd: 0, display: 'grid', placeItems: 'center', width: 20, height: 20, background: 'var(--color-background-inverted)', color: 'var(--color-background-card)', boxShadow: '0 0 0 1px var(--color-background-card)'}}>
+          <Icon icon={X} size="xsm" color="inherit" />
+        </span>
+      }
       onClick={onRemove}
-      style={{position: 'absolute', top: 4, insetInlineEnd: 4, width: 20, height: 20, minWidth: 0, minHeight: 0, padding: 0, background: '#000', color: '#fff', boxShadow: '0 0 0 1px #fff'}}
+      style={{position: 'absolute', top: 0, insetInlineEnd: 0, width: size, height: size, minWidth: 0, minHeight: 0, padding: 0, background: 'transparent'}}
     />
   );
 }
@@ -90,14 +91,17 @@ const KINDS: Record<string, string> = {md: 'Markdown', markdown: 'Markdown', jso
 /** What a text file is, by its given name. */
 const kindOf = (name: string) => KINDS[name.slice(name.lastIndexOf('.') + 1).toLowerCase()] ?? 'Text';
 
-/** A file that is not a picture: its icon, name and kind, and the x where it can still be taken out. */
+/**
+ * A file that is not a picture: its icon, name and kind, and the x where it can still be taken out.
+ * Our own card: the library's file tag has no kind and no tile.
+ */
 function FileTile({name, isLoading, onRemove}: {name: string; isLoading?: boolean; onRemove?: () => void}) {
   return (
     <div style={{position: 'relative'}}>
       <Card padding={2} maxWidth={260} height={64} style={{border: '1px solid var(--color-border)', boxSizing: 'border-box'}}>
-        <HStack gap={2} vAlign="center" style={{height: '100%', ...(onRemove && {paddingInlineEnd: 24})}}>
-          <div style={{display: 'grid', placeItems: 'center', flexShrink: 0, width: 40, height: 40, borderRadius: 'var(--radius-inner)', background: '#3f48d6', color: '#fff'}}>
-            {isLoading ? <Spinner size="sm" shade="onMedia" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} color="inherit" />}
+        <HStack gap={2} vAlign="center" style={{height: '100%', ...(onRemove && {paddingInlineEnd: 36})}}>
+          <div style={{display: 'grid', placeItems: 'center', flexShrink: 0, width: 40, height: 40, borderRadius: 'var(--radius-inner)', background: 'var(--color-background-blue)', color: 'var(--color-icon-blue)'}}>
+            {isLoading ? <Spinner size="sm" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} color="inherit" />}
           </div>
           <VStack gap={0} style={{minWidth: 0}}>
             <Text weight="semibold" maxLines={1} hasTruncateTooltip="below">
@@ -263,7 +267,7 @@ export function PageDrop() {
   }, [isOver]);
   if (!isOver) return null;
   return (
-    <div ref={layer} popover="manual" data-drop-overlay="" style={{position: 'fixed', inset: 0, width: '100%', height: '100%', margin: 0, padding: 0, border: 0, background: 'rgba(0, 0, 0, 0.8)', pointerEvents: 'none'}}>
+    <div ref={layer} popover="manual" data-drop-overlay="" style={{position: 'fixed', inset: 0, width: '100%', height: '100%', margin: 0, padding: 0, border: 0, background: 'var(--color-overlay)', pointerEvents: 'none'}}>
       <Overlay
         isOpen
         align="center"
@@ -305,7 +309,8 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
   return (
     <div
       ref={box}
-      style={{minWidth: 0, width: '100%', ...QUIET_RING}}
+      // Room for the box's focus ring, which a phone's screen would else clip.
+      style={{minWidth: 0, width: '100%', boxSizing: 'border-box', padding: 4}}
       onPaste={event => {
         // Pasted text stays text.
         const some = [...event.clipboardData.files];
@@ -321,24 +326,14 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
         input={
           <VStack gap={2} style={{minWidth: 0}}>
             {shown.length > 0 && (
-              <Ringed>
-                <Tiles files={shown} onRemove={file => detachFile(field, file.key)} />
-              </Ringed>
+              <Tiles files={shown} onRemove={file => detachFile(field, file.key)} />
             )}
             <textarea value={draft} style={FIELD} {...text} />
           </VStack>
         }
-        footerActions={
-          <Ringed>
-            <PlusMenu add={add} />
-          </Ringed>
-        }
+        footerActions={<PlusMenu add={add} />}
         // The library names its button itself; its own name is taken by the note's.
-        sendButton={
-          <Ringed>
-            {!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} />}
-          </Ringed>
-        }
+        sendButton={<>{!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} />}</>}
       />
     </div>
   );

@@ -12,7 +12,7 @@ import {APPEARANCE, load, save} from './storage.ts';
 import {fleetTheme} from './theme/fleet.js';
 
 /**
- * Toasts at the top centre, as ChatGPT has them, where they cover no composer. The library has no
+ * Toasts at the top centre, where they cover no composer. The library has no
  * centre place: the region starts half a toast's width left of the middle and ends as far right. Its
  * type says numbers; the value goes into a style as it is.
  */
