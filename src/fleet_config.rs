@@ -150,6 +150,11 @@ pub struct FleetConfig {
     /// starts it when it is missing, and by `doctor` (`fleet_config::leads`). Ignored in a checkout's.
     #[serde(default)]
     pub leads: BTreeMap<String, LeadDecl>,
+    /// `[lead_limits."owner/repo"]`: when a lead of the repository is overloaded (#2009). Read
+    /// by `agent-fleet leads` from the machine's own fleet.toml; ignored in a checkout's.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub lead_limits: BTreeMap<String, LeadLimits>,
     /// `[merge]`: `agent-fleet merge`'s gate and host. `merge` reads it from the PR's base
     /// branch through `gh`, never from this copy, so a PR cannot change its own gate; the machine's
     /// own copy is the fallback for a repository with no fleet.toml on its base (#1051).
@@ -678,6 +683,32 @@ pub struct LeadDecl {
     pub host: String,
     /// The brief file it is given, `~/…` allowed.
     pub brief: String,
+}
+
+/// One `[lead_limits."owner/repo"]` entry (#2009): when `agent-fleet leads` calls a lead of that
+/// repository overloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LeadLimits {
+    /// At least this many reports up.
+    pub reports: usize,
+    /// And more agent-hours waited in 4 hours than this,
+    pub waited_hours: f64,
+    /// or three waiting, the oldest longer than this.
+    pub oldest_min: i64,
+    /// Either for this long, not for a moment.
+    pub hold_min: i64,
+}
+
+impl Default for LeadLimits {
+    fn default() -> Self {
+        Self {
+            reports: 10,
+            waited_hours: 3.0,
+            oldest_min: 30,
+            hold_min: 30,
+        }
+    }
 }
 
 pub(crate) fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {

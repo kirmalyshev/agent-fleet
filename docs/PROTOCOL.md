@@ -1542,8 +1542,9 @@ was there to ask is asked about once somebody is. A tree in use goes on no card:
 running in it, or whose `worktree.state` changed in the last hour. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up`,
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
-still have no owner, be clean and pushed, and run nothing but idle shells untouched for a day,
-whose panes it closes.
+still have no owner, be clean and pushed, and run nothing but idle shells untouched for a day.
+It closes the panes of those in panes. One outside every pane (a tab of another terminal app) is
+left running and named in the output; a repository's own `retire` script may still refuse for it.
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
@@ -2353,6 +2354,12 @@ Rollout of the machine fleet.toml keys `[coordinator] mcp`, `connectors` and `ru
 `CoordinatorConfig` refuses unknown keys, so a host rolled back to a binary without them fails to
 read a fleet.toml that sets them. Set them only once the new binary runs on every host that
 reads that file; absent, they change nothing.
+
+`[lead_limits."owner/repo"]` in the machine's fleet.toml (#2009) sets when `agent-fleet leads`
+calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0), `oldest_min`
+(30), `hold_min` (30). Rollout of the key `lead_limits`: a binary from before refuses a
+fleet.toml with the table, so set it only once every `agent-fleet` on the machine knows it, and
+remove it before a rollback.
 
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
