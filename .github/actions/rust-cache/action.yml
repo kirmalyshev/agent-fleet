@@ -6,6 +6,9 @@ description: The registry and target/, saved by every run of main and restored b
 # the first build, so a change of Cargo.toml rebuilt most dependencies. It also drops the crate's
 # own incremental results, which save compile time here.
 # A pull request only restores; what it could save is not visible to main anyway.
+# Main restores only a cache of the same Cargo.toml and Cargo.lock: over another one everything
+# is built again beside the old results, and all of it is saved (1.5 GB grew to 3.6 in a day,
+# and the Mac's cache no longer fit beside it). A pull request saves nothing, so it may.
 # GitHub removes old entries: at 10 GB the least recently read, and any unread for 7 days.
 runs:
   using: composite
@@ -25,10 +28,9 @@ runs:
         ~/.cargo/git/db
         target
       # With the commit, each run of main saves: the crate's results are of the newest main.
-      key: rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+      key: rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
       restore-keys: |
-        rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
-        rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+        rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
   - if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
@@ -37,10 +39,24 @@ runs:
         ~/.cargo/registry/cache
         ~/.cargo/git/db
         target
-      key: rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+      key: rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
       restore-keys: |
-        rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
-        rust-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+        rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+        rust2-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+  # What was restored is what the last run of main saved, so growth shows here. On main it is
+  # dropped: this run builds clean and saves that. The limit is of target/ unpacked.
+  - shell: bash
+    env:
+      LIMIT_MB: "12000"
+      MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    run: |
+      kb=$(du -sk target 2>/dev/null | cut -f1) || true
+      mb=$((${kb:-0} / 1024))
+      echo "target/ restored: $mb MB (limit $LIMIT_MB)"
+      if [ "$mb" -gt "$LIMIT_MB" ]; then
+        echo "::warning title=Rust cache over its limit::target/ restored at $mb MB, over $LIMIT_MB MB"
+        if [ "$MAIN" = true ]; then rm -rf target; fi
+      fi
   # Also after a failed restore: cargo must not start a second download over this one.
   - if: always()
     shell: bash
