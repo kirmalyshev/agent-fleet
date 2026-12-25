@@ -80,6 +80,18 @@ await step('01-pairs-and-shows-the-board', async () => {
   await onScreen('home');
   await pair('a');
 });
+if (isIos)
+  await step('01b-the-board-is-clear-of-the-status-bar', async () => {
+    await driver.switchContext('NATIVE_APP');
+    try {
+      const screen = await driver.getWindowRect();
+      const view = await (await driver.$('-ios class chain:**/XCUIElementTypeWebView')).getLocation();
+      const size = await (await driver.$('-ios class chain:**/XCUIElementTypeWebView')).getSize();
+      assert.ok(view.y >= 40 && view.y + size.height <= screen.height - 20, `the web view is at ${view.y}, ${size.height} high, of ${screen.height}`);
+    } finally {
+      await inWeb();
+    }
+  });
 await step('02-the-hubs-page-may-call-nothing', async () => {
   for (const command of ['hubs', 'open', 'forget', 'start_over', 'plugin:barcode-scanner|scan', 'plugin:event|listen']) {
     const got = await awaited(`return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, {id: 'x'}).then(() => 'allowed', e => 'refused: ' + e);`);

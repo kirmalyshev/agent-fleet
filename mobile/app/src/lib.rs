@@ -243,6 +243,42 @@ fn clear_web_data<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The board does not inset itself from the status bar and the home indicator, so the web view
+/// is laid out between them. (`MainActivity.kt` does the same on Android.)
+#[cfg(target_os = "ios")]
+fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    macro_rules! pin {
+        ($view:ident, $guide:ident, $anchor:ident) => {{
+            let mine: *mut AnyObject = msg_send![$view, $anchor];
+            let theirs: *mut AnyObject = msg_send![$guide, $anchor];
+            let held: *mut AnyObject = msg_send![mine, constraintEqualToAnchor: theirs];
+            let _: () = msg_send![held, setActive: true];
+        }};
+    }
+    window.with_webview(|webview| {
+        // SAFETY: `inner` is the live WKWebView, and this runs on the main thread; every message
+        // is one of UIView, UILayoutGuide, NSLayoutAnchor or NSLayoutConstraint.
+        unsafe {
+            let view = webview.inner().cast::<AnyObject>();
+            let parent: *mut AnyObject = msg_send![view, superview];
+            if parent.is_null() {
+                return;
+            }
+            let color: *mut AnyObject = msg_send![class!(UIColor), systemBackgroundColor];
+            let _: () = msg_send![parent, setBackgroundColor: color];
+            let _: () = msg_send![view, setTranslatesAutoresizingMaskIntoConstraints: false];
+            let guide: *mut AnyObject = msg_send![parent, safeAreaLayoutGuide];
+            pin!(view, guide, topAnchor);
+            pin!(view, guide, bottomAnchor);
+            pin!(view, guide, leadingAnchor);
+            pin!(view, guide, trailingAnchor);
+        }
+    })
+}
+
 /// Leaves the board for the app's page. `then` is the part after `#`.
 fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str) {
     let Some(window) = app.get_webview_window(WINDOW) else {
@@ -315,6 +351,8 @@ pub fn run() {
                     .initialization_script(HUB_PAGE)
                     .on_navigation(move |url| navigation(&handle, url))
                     .build()?;
+            #[cfg(target_os = "ios")]
+            keep_inside_safe_area(&window)?;
             // Where a web view asks nothing about its first page.
             if let Ok(url) = window.url()
                 && nav::is_app_page(&url)
