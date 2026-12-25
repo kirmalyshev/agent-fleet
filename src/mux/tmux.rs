@@ -478,6 +478,9 @@ impl Tmux {
         );
         self.run_in(&["load-buffer", "-b", &buf, "-"], Some(text))
             .await?;
+        // No `-S`, unlike the pane view: this is a message, not keys. tmux 3.8a spells out its
+        // control characters but newline, tab, CR, BS and BEL, so none of it can end the
+        // bracketed paste early.
         self.run(&["paste-buffer", "-d", "-p", "-b", &buf, "-t", pane])
             .await
             .map(|_| ())

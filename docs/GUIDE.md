@@ -1050,7 +1050,7 @@ over a pane another page or client holds.
 On herdr the hub reads the pane with `herdr terminal session observe`, types through herdr's
 socket, and fits with `herdr terminal session control`. On tmux it talks only to the fleet's own
 server (`agent-fleet-<instance>`), never your default one, and only to a pane in a window the fleet
-made that still carries the agent's name. It reads with a read-only control mode client, types
+made that still carries the agent's name. It reads with a control mode client it never writes to, types
 through a paste buffer, and fits with `resize-window`. Nothing is typed while the pane is in
 tmux's copy mode or its window has `synchronize-panes` on.
 
