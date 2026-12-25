@@ -128,7 +128,7 @@ fn below(procs: &Procs, pid: u32, pids: &HashSet<u32>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
@@ -136,7 +136,7 @@ mod tests {
     use crate::platform::running::Running;
 
     /// A native install: `versions/<v>` for each of `versions`, and `bin/claude` linking to `now`.
-    fn install(root: &Path, versions: &[&str], now: &str) -> (PathBuf, String) {
+    pub(crate) fn install(root: &Path, versions: &[&str], now: &str) -> (PathBuf, String) {
         let dir = root.join("claude/versions");
         let bin = root.join("bin");
         std::fs::create_dir_all(&dir).unwrap();
