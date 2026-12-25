@@ -3549,6 +3549,18 @@ without reaching `working`) is a tell to the lead, never a handoff. An agent
 that worked, is `working` or `done`, or whose task closed is never handed off; a replacement
 request that failed does not block a retry.
 
+**A profile whose agents never start (#1881).** `state.breakers` holds one state per
+`host:profile`, folded from those notices and from agents reaching `working`: `closed` (the
+never-starts in a row), `open` (since when), `probing` (which agent). Only the first notice of a
+never-start counts, and only one that says `never reached working`: a quota or credit stop does
+not, nor an adopted agent, nor an agent asked for before the profile's last start of work. The
+third in a row opens it. While it holds, `spawn` treats the profile there as out of quota: it
+takes the next profile of the rule or the `fallback`, else refuses and says why; a reviewer
+profile is skipped the same way. 30 min after it opened one `spawn.requested` passes as the probe.
+A probe that never starts opens it for another 30 min; one with no verdict lets the next spawn try
+after 30 min. Any agent of the profile there reaching `working` closes it. Nothing running is
+stopped or retired. The host tells the coordinator `PROFILE-HELD` once per outage.
+
 ### Browser tools
 
 A spawned agent inherits every MCP server of the operator's agent config, browser ones

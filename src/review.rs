@@ -862,6 +862,7 @@ fn pick(
         let on = prof.host.as_deref().unwrap_or(&w.host);
         if let Some(reason) =
             crate::spawn::quota_gate(cfg, s, on, &crate::fleet_config::quota_kind(prof), now)
+                .or_else(|| s.profile_held(on, rv, now))
         {
             skipped.push(format!("{rv} skipped: {reason} on {on}"));
             keys.push(format!("{rv} {WAITS}"));
