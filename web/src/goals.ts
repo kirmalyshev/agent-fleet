@@ -1,4 +1,6 @@
 // Goals (#2130): what the hub sends the page, and what the page sends back. No DOM here.
+// Counts, waits, marks and "not looked at" mean what `src/state/goals/marks.rs` means by them.
+// An optional field or block that is absent draws as nothing: the hub fills them one by one.
 // The hub counts and decides: states of tasks, waits, "does not move", "gone", order, who may
 // change the words, which decision holds. The page draws it and works none of it out again.
 // Times are RFC 3339 on the hub's clock.
@@ -39,9 +41,10 @@ export type GoalRow = {
   mark: GoalMark;
   /** Absent: nobody yet. */
   lead?: Lead;
-  /** "works to version 2, version 3 is current": the confirmed and the current. */
+  /** "works to version 2, version 3 is current": the confirmed and the current. A lead that
+   *  changed its own words is confirmed at the new one, so it has none. */
   behind?: {works: number; current: number};
-  /** "4 tasks not looked at since version 2". Sent only where `behind` is not. */
+  /** "4 tasks not looked at since version 2". The line shows only where `behind` is not. */
   notLooked?: {tasks: number; since: number};
   /** `ask`: the cell says "Close it?" or "Change it?" in place of the number. */
   waits?: {n: number; ask?: 'close' | 'change'};
@@ -60,12 +63,13 @@ export type GoalProject = {
 
 export type InboxWait = {goal: GoalName} & (
   | {kind: 'close' | 'change'; by: string}
-  | {kind: 'pull'; pr: Pull; what: string; since: string}
+  /** A wait on the operator (`goal.wait_added`), with or without a pull request. */
+  | {kind: 'wait'; what: string; pr?: Pull; since: string}
 );
 
 export type Pull = {number: number; url: string; /** "checks pass, ready to merge once you choose" */ says?: string};
 
-// ---- Asked when a page is opened, and again when a new board arrives while it is shown. ----
+// ---- Asked when a page is opened, and again every few seconds while it is shown. ----
 
 /** GET. Every `id` and `project` goes as a query value. */
 export const GOAL_PATHS = {
@@ -88,22 +92,26 @@ export type GoalPage = {
   id: string;
   project: string;
   phase: 'proposed' | 'open' | 'closing' | 'reached' | 'dropped';
+  /** Every `by` of this file is `you` or an agent id. */
   words: Words & {by: string; at: string; /** "you said yes" */ accepted?: boolean; /** "not accepted by you yet", with Accept. */ canAccept?: boolean};
   /** Whether "History" shows. */
   versions: number;
   waits: number;
   /** Open questions, by the id of their Inbox card, and what each holds up. */
   asks: {id: string; holds?: {title: string; url?: string; ref?: string; pr?: Pull}}[];
+  /** `left` is the goal's open tasks as the hub counts them; `why`, the text the lead wrote in
+   *  the proposal's `left`. */
   closing?: {proposal: string; by: string; version: number; at: string; reached: string[]; left: {title: string; url?: string; ref?: string}[]; why?: string};
   change?: {proposal: string; by: string; at: string; why: string; on: number; diff: Compare};
-  /** "Look at PR #221". */
-  pulls: {pr: Pull; what: string; since: string; agentGone: boolean}[];
+  /** The waits on the operator: "Look at PR #221". */
+  forYou: {id: string; what: string; pr?: Pull; since: string; agentGone?: boolean}[];
   lead?: Lead;
-  /** The yellow lines of the lead's card; absent when there is nothing to say. */
+  /** The yellow lines of the lead's card; absent when there is nothing to say. No `works`: the
+   *  lead has confirmed none. `toldAt` is the time of the tell to it; absent when none is found. */
   behind?: {works?: number; newIn?: {was: string; now: string}[]; toldAt?: string; notLooked: number};
   said?: {text: string; at: string};
   counts: {done: number; all: number; working: number; blocked: number; todo: number; moved: string; stillDays?: number};
-  others: {id: string; what: string; on: string; since: string; followed: boolean}[];
+  others: {id: string; what: string; on: string; since: string; followed?: boolean}[];
   /** Grouped and ordered by the hub. */
   tasks: GoalTask[];
   /** The newest three, and how many there are. */
@@ -187,6 +195,14 @@ export type Reached = {goals: (GoalName & {outcome: 'reached' | 'dropped'; at: s
 export type GivenGoal = GoalName & {project: string; isNew: boolean; version: number; known?: string};
 
 // ---- A press: POST /board/goals, one body, taken once by its `press`. ----
+// reword: a missing `known` stays as it is, an empty one takes it away. `text` and `known` are
+// at most `MAX_WORDS` characters each, counted in the field.
+
+/** `MAX_GOAL_WORDS` of `src/event.rs`. */
+export const MAX_WORDS = 500;
+
+/** 200. `said` 'coordinator': "The coordinator was asked", after a give without a lead. */
+export type GoalDone = {now: string; duplicate?: boolean; said?: 'coordinator'};
 
 export type GoalPress = {press: string} & (
   | {do: 'accept'; goal: string; version: number}
@@ -210,5 +226,5 @@ export type GoalPress = {press: string} & (
   | {do: 'given'; given: string; to: {goal: string} | {new: string} | 'none'}
 );
 
-/** 409: `error` says why; `newest` are the words as they are now, where the press stood on older ones. */
+/** 409: `error` says why (a moved "New goal" with tasks or changed words names what is under it); `newest` are the words as they are now, where the press stood on older ones. */
 export type GoalRefusal = {error: string; now: string; newest?: Words};

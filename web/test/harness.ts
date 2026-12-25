@@ -9,18 +9,18 @@ import {chromium, type Browser, type BrowserContextOptions, type Page} from 'pla
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
 /** `answers` gives the body for a path such as `/board`; `undefined` is a 404. */
-export function fakeHub(answers: (path: string) => unknown) {
+export function fakeHub(answers: (path: string, query: URLSearchParams) => unknown) {
   const page = read('../../src/board-next.html');
   const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![1];
   const asked: string[] = [];
   const server = createServer((request, reply) => {
-    const {pathname} = new URL(request.url!, 'http://hub');
+    const {pathname, searchParams} = new URL(request.url!, 'http://hub');
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
     asked.push(pathname);
     // The terminal's code, unless a test gives another.
     if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
     // A tab asks for it beside `/board`; a test that does not care gets an empty list.
-    const body = answers(pathname) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : undefined);
+    const body = answers(pathname, searchParams) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });

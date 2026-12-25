@@ -35,9 +35,9 @@ export const Plain = ({children}: {children: ReactNode}) => <Text type="supporti
 export const Dim = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" wordBreak="break-word">{children}</Text>;
 
 /** `empty` is the tab's own two lines; a filter that matches nothing has its own. */
-export function Sheet<T extends {key: string}>({rows, columns, filter, empty}: {rows: T[]; columns: Column<T>[]; filter: string; empty?: [string, string]}) {
+export function Sheet<T extends {key: string}>({rows, columns, filter, empty, isWhole}: {rows: T[]; columns: Column<T>[]; filter: string; empty?: [string, string]; isWhole?: boolean}) {
   const isNarrow = useMediaQuery('(max-width: 640px)');
-  const drawn = useGrowing(rows.length);
+  const drawn = useGrowing(rows.length, undefined, isWhole);
   if (!rows.length) {
     const [title, description] = filter.trim() ? ['Nothing matches the filter', 'Clear the filter to see everything.'] : (empty ?? ['Nothing here', '']);
     return <EmptyState headingLevel={2} isCompact title={title} description={description} />;

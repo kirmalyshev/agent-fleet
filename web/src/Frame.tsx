@@ -30,6 +30,7 @@ import {
   Ship,
   SquareTerminal,
   Sun,
+  Target,
   type LucideIcon,
 } from 'lucide-react';
 import {TABS, type Address, type Tab} from './address.ts';
@@ -42,6 +43,7 @@ import {useTaskTruth} from './GiveTask.tsx';
 import {HasStart, StartButton, StartNew} from './StartNew.tsx';
 import {DoorbellsTab} from './tabs/Doorbells.tsx';
 import {FlowTab} from './tabs/Flow.tsx';
+import {GoalsTab} from './tabs/Goals.tsx';
 import {HostsTab} from './tabs/Hosts.tsx';
 import {ResourcesTab} from './tabs/Resources.tsx';
 import {TreeTab} from './tabs/Tree.tsx';
@@ -65,6 +67,7 @@ import {VersionInMenu, VersionLine, VersionSaid, useNewVersion, useOnceCalm, typ
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
+  goals: {label: 'Goals', icon: Target},
   panes: {label: 'Panes', icon: SquareTerminal},
   kanban: {label: 'Kanban', icon: KanbanSquare},
   tree: {label: 'Tree', icon: ListTree},
@@ -82,6 +85,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 
 /** Each tab but Inbox, Panes, Kanban and More, which take other props, with the width of its column. */
 const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
+  goals: {View: GoalsTab, width: 1100},
   tree: {View: TreeTab},
   agents: {View: Agents},
   worktrees: {View: WorktreesTab},
@@ -171,7 +175,7 @@ function View({
   if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
   if (tab === 'kanban') return <KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
   const {View: TabView} = TAB_VIEWS[tab];
-  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} />;
+  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} />;
 }
 
 /** The column each tab's content is held to. */
@@ -352,7 +356,7 @@ export function Frame({
             </>
           }>
           <SideNavSection title="Views" isHeaderHidden>
-            {TABS.filter(id => id !== 'more').map(id => {
+            {TABS.filter(id => id !== 'more' && (id !== 'goals' || live.data?.goals)).map(id => {
               const count = counts[id];
               return (
                 <Hinted key={id} label={VIEWS[id].label} of={keyFor('go', id)}>

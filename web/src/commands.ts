@@ -16,7 +16,7 @@ const MOST = 50;
 
 export function commands(board: Board | null, views: Views, nextMode: 'light' | 'dark', talk: {key: string; name: string; detail?: string}[] = []): Command[] {
   const tabs = (Object.keys(views) as Tab[])
-    .filter(tab => tab !== 'more')
+    .filter(tab => tab !== 'more' && (tab !== 'goals' || !!board?.goals))
     .map((tab): Command => ({id: `tab:${tab}`, label: views[tab].label, group: 'Go to', go: {kind: 'tab', tab}, key: keyFor('go', tab)}));
   const actions: Command[] = [
     {id: 'do:theme', label: `Switch to ${nextMode} mode`, group: 'Actions', go: {kind: 'theme'}},

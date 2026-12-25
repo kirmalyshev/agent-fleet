@@ -20,7 +20,7 @@ const BAR: {id: Tab; label: string; icon: LucideIcon}[] = [
 ];
 
 const GROUPS: {title: string; tabs: Tab[]}[] = [
-  {title: 'Work', tabs: ['kanban', 'tasks', 'tree', 'worktrees']},
+  {title: 'Work', tabs: ['goals', 'kanban', 'tasks', 'tree', 'worktrees']},
   {title: 'Health', tabs: ['findings', 'hosts', 'resources', 'flow', 'doorbells']},
 ];
 
@@ -79,7 +79,7 @@ export function More({
           </Heading>
           <Card padding={0}>
             <List hasDividers density="spacious">
-              {group.tabs.map(id => (
+              {group.tabs.filter(id => id !== 'goals' || counts.goals !== undefined).map(id => (
                 <ListItem
                   key={id}
                   href={`#${tabAddress(id)}`}
