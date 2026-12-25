@@ -1893,9 +1893,13 @@ async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Ke
         "--ignored=matching",
     ];
     for l in ask(dir, &status).await?.lines() {
+        // A directory of one of these names, at any depth. A path git quotes ends in a quote
+        // and stays.
         let regenerable = l
             .strip_prefix("!! ")
-            .is_some_and(|p| ["target/", "node_modules/", ".venv/"].contains(&p));
+            .and_then(|p| p.strip_suffix('/'))
+            .and_then(|p| p.rsplit('/').next())
+            .is_some_and(|d| ["target", "node_modules", ".venv"].contains(&d));
         if !regenerable {
             return Err(if l.starts_with("!! ") {
                 Keep::work("has ignored files")
@@ -3251,6 +3255,35 @@ mod tests {
             sh(&tree, &["commit", "-q", "--allow-empty", "-m", "local"]);
         }
         (repo, tree)
+    }
+
+    #[tokio::test]
+    async fn build_output_at_any_depth_is_regenerable_and_nothing_else_ignored_is() {
+        let d = tmp("nested");
+        let (repo, tree) = repo_with_tree(&d, "wt", true);
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            "target\nnode_modules\n.venv\n.env\nmytarget/\n",
+        )
+        .unwrap();
+        let put = |file: &str| {
+            let f = tree.join(file);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        };
+        let judged = || only_build_output_ignored(&tree, Phrase::Dirty);
+        put("src/backend/node_modules/m");
+        put("a/b/target/t");
+        put("tools/.venv/v");
+        assert!(judged().await.is_ok());
+        // A file of that name, another name ending in it, and notes beside the build output.
+        for other in ["sub/target", "mytarget/x", "src/backend/.env"] {
+            put(other);
+            let why = judged().await.expect_err(other);
+            assert_eq!(why.to_string(), "has ignored files", "{other}");
+            std::fs::remove_file(tree.join(other)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A detached tree of a repo whose `main` (on `origin/main`) has the initialized submodules
