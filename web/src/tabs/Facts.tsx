@@ -6,6 +6,9 @@ import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import type {Fact} from '../rest.ts';
 
+/** 44 px to tap, the words at the start, under their label. */
+const TARGET = {display: 'inline-flex', alignItems: 'center', minHeight: 44, minWidth: 44} as const;
+
 export function Facts({facts}: {facts: Fact[]}) {
   const {isMobile} = useAppShellMobile();
   if (!facts.length) return null;
@@ -13,12 +16,13 @@ export function Facts({facts}: {facts: Fact[]}) {
     <MetadataList orientation="horizontal">
       {facts.map(fact => (
         <MetadataListItem key={fact.label} label={fact.label}>
-          {fact.standsOut ? (
-            <Token size="sm" color={fact.standsOut} label={fact.value} href={fact.href} style={fact.href && isMobile ? {height: 44, minWidth: 44, justifyContent: 'center', alignItems: 'center'} : undefined} />
-          ) : fact.href ? (
-            <Link href={fact.href} hasUnderline style={isMobile ? {display: 'inline-flex', alignItems: 'center', justifyContent: 'center', minHeight: 44, minWidth: 44} : undefined}>
+          {fact.href ? (
+            // A number that opens a list is a link, in the colour it stands out with.
+            <Link href={fact.href} hasUnderline style={{...(fact.standsOut && {color: `var(--color-text-${fact.standsOut})`}), ...(isMobile && TARGET)}}>
               {fact.value}
             </Link>
+          ) : fact.standsOut ? (
+            <Token size="sm" color={fact.standsOut} label={fact.value} />
           ) : (
             <Text hasTabularNumbers>{fact.value}</Text>
           )}

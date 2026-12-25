@@ -45,9 +45,17 @@ for (const options of [PHONE, DESK]) {
       for (const [kind, title, count] of [['review', 'PRs waiting for review', 2], ['merge', 'PRs waiting for merge', 1]] as const) {
         const link = number(tab, kind);
         assert.equal(await link.textContent(), `${count}`);
+        assert.equal(await link.evaluate(a => getComputedStyle(a).textDecorationLine), 'underline');
         if (width === 390) {
           const box = (await link.boundingBox())!;
           assert.ok(box.height >= 44 && box.width >= 44, `${box.width} x ${box.height}`);
+          // The number stands under its label, not in the middle of its target.
+          const offset = await link.evaluate(a => {
+            const range = document.createRange();
+            range.selectNodeContents(a);
+            return range.getBoundingClientRect().left - a.closest('dd')!.parentElement!.querySelector('dt')!.getBoundingClientRect().left;
+          });
+          assert.ok(Math.abs(offset) <= 1, `${offset} px from its label`);
         }
         await link.focus();
         await tab.keyboard.press('Enter');
@@ -122,3 +130,15 @@ test('the title does not move when the answer arrives', () =>
     await rows(tab).first().waitFor();
     assert.deepEqual(await title.boundingBox(), before);
   }));
+
+for (const options of [PHONE, DESK]) {
+  test(`at ${options.viewport.width} px the table's number opens the PR on GitHub`, () =>
+    open('#tab=flow&token=good', options, async tab => {
+      const link = tab.getByRole('table').getByRole('link', {name: /#41/});
+      assert.equal(await link.getAttribute('href'), `https://github.com/${SHOP}/pull/41`);
+      assert.equal(await link.getAttribute('target'), '_blank');
+      if (options === PHONE) assert.ok((await link.boundingBox())!.height >= 44);
+      await widen(tab);
+      await fits(tab);
+    }));
+}

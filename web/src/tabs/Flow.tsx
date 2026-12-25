@@ -1,9 +1,11 @@
 import {useEffect, useRef} from 'react';
 import {matches} from '../findings.ts';
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age} from '../board.ts';
+import {ExtLink} from '../ExtLink.tsx';
 import type {Did} from '../did.ts';
 import {Page} from '../Page.tsx';
 import {flowFacts, LISTS, type Flow, type ListKind} from '../rest.ts';
@@ -12,12 +14,19 @@ import {DidCard} from './DidCard.tsx';
 import {Facts} from './Facts.tsx';
 import type {TabProps} from './tab.ts';
 import {WaitingList} from './WaitingList.tsx';
-import {Dim, Plain, Sheet, Words, type Column} from './Sheet.tsx';
+import {Dim, Plain, Sheet, type Column} from './Sheet.tsx';
 
 type Row = Flow[string]['waiting'][number] & {key: string};
 
-const COLUMNS: Column<Row>[] = [
-  {key: 'pr', header: 'PR', width: 80, phoneWidth: 72, cell: w => <Words>{`#${w.pr}`}</Words>},
+const columns = (project: string, isMobile: boolean): Column<Row>[] => [
+  {
+    key: 'pr', header: 'PR', width: 90, phoneWidth: 90,
+    cell: w => (
+      <ExtLink href={`https://github.com/${project}/pull/${w.pr}`} hasUnderline style={isMobile ? {display: 'inline-flex', alignItems: 'center', minHeight: 44, minWidth: 44} : undefined}>
+        {`#${w.pr}`}
+      </ExtLink>
+    ),
+  },
   {key: 'state', header: 'State', width: 120, cell: w => <Plain>{w.state}</Plain>},
   {key: 'waiting', header: 'Waiting', width: 90, phoneWidth: 90, isFirstOnPhone: true, end: true, cell: w => <Plain>{age(w.age_s * 1000)}</Plain>},
   {key: 'why', header: 'Why no reviewer', width: 260, phoneWidth: 180, isFirstOnPhone: true, cell: w => <Dim>{w.why ?? ''}</Dim>},
@@ -36,6 +45,7 @@ export function FlowTab(props: TabProps) {
 }
 
 function Overview({title, filter, onFilter, token}: TabProps) {
+  const {isMobile} = useAppShellMobile();
   const flow = useAsked<Flow>('/flow', token, 300_000);
   // A hub from before has no `/did`: then there is no card.
   const did = useAsked<Did>('/did', token, 300_000);
@@ -55,7 +65,7 @@ function Overview({title, filter, onFilter, token}: TabProps) {
             <VStack key={name} gap={3}>
               <Heading level={2}>{name}</Heading>
               <Facts facts={flowFacts(name, f)} />
-              <Sheet rows={f.waiting.map(w => ({...w, key: `${w.pr}`}))} columns={COLUMNS} filter="" empty={['No PR waits for a review', 'A READY PR is listed here until its review posts, oldest first.']} />
+              <Sheet rows={f.waiting.map(w => ({...w, key: `${w.pr}`}))} columns={columns(name, isMobile)} filter="" empty={['No PR waits for a review', 'A READY PR is listed here until its review posts, oldest first.']} />
             </VStack>
           ))
         )}
