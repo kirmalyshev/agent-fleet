@@ -85,6 +85,7 @@ async fn stand(manner: Manner) -> Stand {
             address,
             hub_key,
             private: *private,
+            name: None,
         },
         dialled,
         task,
@@ -299,4 +300,25 @@ async fn a_dropped_forwarder_ends_its_port_and_each_has_its_own_secret() {
     let read = tokio::time::timeout(Duration::from_secs(5), wire.read_to_end(&mut rest));
     let _ = read.await.expect("an open connection ends with it");
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_forwarder_knows_whether_the_port_is_still_its_own() {
+    let stand = stand(Manner::Echo).await;
+    let f = forwarder(&stand).await;
+    assert!(f.alive().await);
+    // Its listener gone, and another in its place on the same port.
+    f.task.abort();
+    let taken = async {
+        loop {
+            if let Ok(other) = TcpListener::bind(("127.0.0.1", f.port)).await {
+                return other;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let _other = tokio::time::timeout(Duration::from_secs(5), taken)
+        .await
+        .expect("the port is free");
+    assert!(!f.alive().await);
 }

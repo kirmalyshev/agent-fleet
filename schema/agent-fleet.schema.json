@@ -1512,6 +1512,16 @@
               ],
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
+            "programs": {
+              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host; no writer sends it yet (wire phase 1).",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "The host follows `agent-fleet rename` (#711): it renames the herdr pane and its own\nrecord of it. Absent from an older host, whose agents the hub does not rename.",
               "type": [
@@ -1567,6 +1577,23 @@
             "disk_free",
             "disk_total",
             "agents"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -7030,6 +7057,46 @@
           ],
           "type": "string"
         },
+        "GivenPhase": {
+          "description": "Where a task from the board stands, but for what its agents' tasks say (#1902).\n\n| from \\ move | link an agent | answer |\n|---|---|---|\n| `Open` | `Open` | `Answered` |\n| `Answered` | refused | refused |",
+          "oneOf": [
+            {
+              "description": "What came of it is what its agents' tasks say.",
+              "properties": {
+                "kind": {
+                  "const": "open",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The coordinator found nothing to do, and said so.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "answered",
+                  "type": "string"
+                },
+                "words": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "words",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "GivenWork": {
           "description": "One task given on the board.",
           "properties": {
@@ -7047,6 +7114,9 @@
                 "string",
                 "null"
               ]
+            },
+            "phase": {
+              "$ref": "#/$defs/GivenPhase"
             },
             "press": {
               "description": "The `ref` of the `TASK` itself: a `GO` may name the work by it.",
@@ -7375,6 +7445,16 @@
                 "null"
               ]
             },
+            "programs": {
+              "description": "The agent programs it knows, as its last `host.health` said; absent from a host that does\nnot say.",
+              "items": {
+                "$ref": "#/$defs/HostProgram"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
               "type": "boolean"
@@ -7393,6 +7473,10 @@
                 "string",
                 "null"
               ]
+            },
+            "session": {
+              "description": "The herdr session the host runs agents in: the project of its report. It runs no other\nsession's requests (#1902).",
+              "type": "string"
             },
             "started": {
               "description": "When the host process started: that report's time less its `uptime_s`.",
@@ -7423,6 +7507,23 @@
             "disk_total",
             "agents",
             "ts"
+          ],
+          "type": "object"
+        },
+        "HostProgram": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },

@@ -4002,6 +4002,7 @@ chmod +x "$root/bin/agent-fleet"
             s.hosts.insert(
                 h.to_string(),
                 crate::state::Host {
+                    session: String::new(),
                     with_cleanup: Vec::new(),
                     disk_free: 50_000_000_000,
                     disk_total: 100_000_000_000,
@@ -4020,6 +4021,7 @@ chmod +x "$root/bin/agent-fleet"
                     homebrew: false,
                     ts,
                     started: None,
+                    programs: None,
                 },
             );
         }

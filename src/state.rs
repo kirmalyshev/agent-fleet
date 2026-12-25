@@ -23,7 +23,9 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
-pub use given::{BOARD_TASK, GivenWork, Outcome};
+#[cfg(test)]
+pub use given::MAX_ANSWER;
+pub use given::{BOARD_TASK, GivenPhase, GivenWork, Outcome};
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -31,6 +33,8 @@ pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 #[cfg(test)]
 pub use load::area;
 // For the time lost waiting (#2045).
+#[cfg(test)]
+pub use load::TreeAreas;
 pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 #[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
@@ -409,6 +413,10 @@ pub struct Host {
     /// The commit its binary was built from, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// The agent programs it knows, as its last `host.health` said; absent from a host that does
+    /// not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs: Option<Vec<crate::event::HostProgram>>,
     /// Since when that commit has been behind `origin/main`, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
@@ -430,6 +438,10 @@ pub struct Host {
     /// The repositories that have cleanup scripts of their own, as last looked (#1902).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with_cleanup: Vec<String>,
+    /// The herdr session the host runs agents in: the project of its report. It runs no other
+    /// session's requests (#1902).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2341,11 +2353,13 @@ impl State {
                         scanned_at: d.scanned_at,
                         heavy_running: d.heavy_running,
                         homebrew: d.homebrew == Some(true),
+                        session: e.project.clone(),
                         with_cleanup: d
                             .with_cleanup
                             .clone()
                             .or_else(|| before.map(|h| h.with_cleanup.clone()))
                             .unwrap_or_default(),
+                        programs: d.programs.clone(),
                         ts,
                         started: d
                             .stats
@@ -2590,16 +2604,19 @@ impl State {
                     }
                     self.escalated.extend(queued);
                 }
-                self.mail.entry(e.id.clone()).or_insert_with(|| {
-                    Mail::sent(Msg {
-                        from: e.actor.id.clone(),
-                        to: d.to.clone(),
-                        kind: d.kind.clone(),
-                        reference: d.reference.clone(),
-                        text: d.text.clone(),
-                        since: ts,
-                    })
-                });
+                // A tell to the board answers a task there (#1902); nobody is rung for it.
+                if d.to != crate::event::BOARD_ACTOR {
+                    self.mail.entry(e.id.clone()).or_insert_with(|| {
+                        Mail::sent(Msg {
+                            from: e.actor.id.clone(),
+                            to: d.to.clone(),
+                            kind: d.kind.clone(),
+                            reference: d.reference.clone(),
+                            text: d.text.clone(),
+                            since: ts,
+                        })
+                    });
+                }
             }
             Known::MsgDelivered(d) => {
                 if let Some(re) = &e.re {
@@ -6615,6 +6632,7 @@ mod tests {
                         uptime_s: u,
                         ..HostStats::default()
                     }),
+                    programs: None,
                 })),
             )
             .into_event()
@@ -6824,6 +6842,7 @@ mod tests {
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
+                    programs: None,
                 })),
             );
             e.ts += chrono::Duration::seconds(plus);
@@ -7128,6 +7147,7 @@ mod tests {
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
+                    programs: None,
                 })),
             );
             e.ts += chrono::Duration::seconds(plus);
@@ -7182,6 +7202,7 @@ mod tests {
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
+                    programs: None,
                 })),
             );
             e.ts += chrono::Duration::seconds(plus);
@@ -7241,11 +7262,13 @@ mod tests {
                 homebrew: None,
                 with_cleanup: None,
                 stats: None,
+                programs: None,
             })),
         )
         .into_event();
         let now = trigger.ts;
         let host = |commit: &str| Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -7264,6 +7287,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: None,
+            programs: None,
         };
         let res = |h: &str, ok: bool, commit: Option<&str>| {
             let r = if ok {
@@ -7342,6 +7366,7 @@ mod tests {
                 homebrew: None,
                 with_cleanup: None,
                 stats: None,
+                programs: None,
             })),
         )
         .into_event();
@@ -7419,6 +7444,7 @@ mod tests {
             heavy_running: None,
             homebrew: None,
             with_cleanup: None,
+            programs: None,
         }));
         let mut s = State::default();
         s.apply(&by("host:h1", health).into_event());
@@ -7483,6 +7509,33 @@ mod tests {
         assert!(!s.delivered.contains_key(a), "a new life delivered nothing");
         assert!(!s.told.contains_key(a) && !s.first_cwd.contains_key(a));
         assert!(!s.reports.contains_key(a));
+    }
+
+    /// #2007, the wire rule: a report with no program list reads as ever, and one with it too.
+    #[test]
+    fn old_and_new_shape_host_reports_both_fold() {
+        let programs = serde_json::json!([{ "kind": "claude", "source": "built-in" }]);
+        for listed in [None, Some(programs)] {
+            let mut data = serde_json::json!({
+                "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0
+            });
+            if let Some(programs) = &listed {
+                data["programs"] = programs.clone();
+            }
+            let e = crate::event::parse_strict(&serde_json::json!({
+                "id": ulid::Ulid::new().to_string(),
+                "v": 1,
+                "ts": "2026-01-01T00:00:00Z", "project": "p",
+                "actor": { "kind": "host", "id": "host:h" },
+                "type": "host.health",
+                "data": data,
+            }))
+            .unwrap()
+            .into_event();
+            let s = State::fold([&e]);
+            let got = s.hosts["h"].programs.as_ref().map(Vec::len);
+            assert_eq!(got, listed.map(|_| 1));
+        }
     }
 
     /// An older host's sample names no session, a newer one does, and a later one may carry more:

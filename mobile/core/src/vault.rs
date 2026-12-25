@@ -80,9 +80,12 @@ fn clear(entry: &Entry) -> Result<(), VaultError> {
 
 #[cfg(target_os = "android")]
 fn delete_store() -> Result<(), VaultError> {
-    android_native_keyring_store::Store::delete(&android_store())
-        .map(drop)
-        .map_err(redacted)
+    match android_native_keyring_store::Store::delete(&android_store()) {
+        Ok(true) => Ok(()),
+        // Nothing was deleted, so the store that does not open is still there.
+        Ok(false) => Err(VaultError::Damaged),
+        Err(e) => Err(redacted(e)),
+    }
 }
 
 /// Only Android's store can be too broken to open.

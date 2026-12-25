@@ -1,30 +1,45 @@
-Give this repository the scripts agent-fleet calls, or improve the ones it has.
+Find out how this repository already cleans up after a worktree, then propose what agent-fleet
+needs from it. Its owner decides what changes: bring nothing into their repository unasked.
 
-The scripts live in `.agent-fleet/`: `ready.sh`, `retire.sh`, `clean.sh`, `left.sh`.
-Delete the `agent-fleet:sample` line of a script you fill in, else the fleet ignores the script.
-`agent-fleet repo sample --print <ready|retire|clean|left>` prints the starting point of each,
-with what the fleet passes and what the script must refuse. `agent-fleet repo check` says which
-are usable.
+Two steps, never in one go. First look for an open pull request about the fleet's cleanup: if
+there is one, report it and stop.
 
-First look for an open pull request that adds or changes `.agent-fleet/`. If there is one,
-improve that one, or report it and stop: never open a second.
+**Step 1: analyse, read-only. No branch, no file in the repository, no pull request.** Report:
 
-1. Read how the repository starts, stops and cleans itself: README, Makefile, package
-   scripts, compose files, CI, and the scripts already in `.agent-fleet/`.
-2. Missing scripts: write only those that have something to do here. A repository with no
-   database, container or slot needs no `retire.sh`, and the pull request says so. Call the
-   repository's own command where it has one; never copy its logic. Where it has services or
-   databases and no such command, propose a small `dev` with `up`, `down`, `db drop`, `clean`
-   and `ls`, only the parts it needs, with a slot (ports, database name) of each worktree's
-   own.
-3. Scripts that are there: check them and improve what brings the most. Is anything left
-   behind after a retire? Does a new worktree start ready to work, and how long does that
-   take? Does it refuse unsaved or unpushed work? Does it work with several agents at once?
-   Measure before and after. Nothing worth changing is a good answer: then open no pull
-   request and report it in one line.
-4. Prove each script on a throwaway worktree with throwaway data of its own: a clean tree goes
-   with all it had, a tree with uncommitted or unpushed work stays, and another tree's services
-   and data are untouched.
-5. Open one DRAFT pull request with a table: script, what it does, what it saves (seconds, GB,
-   leftovers), what was not proven. Never merge it, never mark it ready, and never add a
-   `.agent-fleet/fleet.toml` (it replaces the person's own).
+- What exists: how a worktree is made, started, stopped, cleaned and listed here, with the file
+  and the command for each (`dev`, Makefile, package scripts, compose files, CI,
+  `.agent-fleet/`, a fleet.toml).
+- What is particular here: shared databases, containers, ports, volumes, generated files,
+  caches, secrets, submodules, processes that outlive a run, rules in README, AGENTS.md and CI.
+- What you tried: the existing commands, run on a throwaway worktree with throwaway data, and
+  what they left behind.
+- What is missing, measured in seconds or GB. "Nothing is missing" is a good result.
+
+**Step 2: propose, then wait.** Number the proposals. For each: the existing file or command it
+improves, the repository's own pattern it follows, about how many lines, what it gains and what
+happens without it. In order of preference: use an existing command as it is; improve it; add a
+subcommand to the existing tool, in its language and style, with its kind of tests. A new file is
+the last resort, a proposal of its own that names that one file. A repository with no tooling
+works with the fleet's defaults: propose no `dev` unless its owner asks for one.
+
+The yes is the repository owner's, not yours and not your lead's: send the report and the
+proposals to your lead, ask them to put it to the owner, and wait. Build nothing without a reply
+that accepts it. No reply is no.
+
+**After the yes:** build only what was accepted, in one DRAFT pull request. Never merge it and
+never mark it ready.
+
+- The fleet reaches the repository's own commands by configuration: `ready` and `retire` (the
+  path of a script in the repository) and `[sweep] clean` and `left` (a command line, read from a
+  `.agent-fleet/fleet.toml` committed on the default branch). Where a key cannot reach a command
+  without a new file, say so instead of working round it. Never add a `.agent-fleet/fleet.toml`
+  (it replaces the person's own).
+- A script found by its place is `.agent-fleet/ready.sh`, `retire.sh`, `clean.sh` or `left.sh`;
+  `agent-fleet repo sample --print <ready|retire|clean|left>` says what the fleet passes each and
+  what it must still refuse. It only calls the repository's tools, in under 30 lines.
+- A new script file the owner accepted carries a line `# agent-fleet:accepted <where they said
+  yes>`; `agent-fleet repo check` reports a new one without it.
+- Keep every refusal the existing scripts make. The fleet's own checks do not cover every path:
+  a script still refuses a tree some other process works in.
+- Prove each change on a throwaway worktree: a clean tree goes with all it had, a tree with
+  uncommitted or unpushed work stays, and another tree's services and data are untouched.

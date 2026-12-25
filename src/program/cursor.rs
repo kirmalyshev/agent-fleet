@@ -4,7 +4,7 @@
 use anyhow::Result;
 
 use super::account::{Account, Gate, Quota, Sessions};
-use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
+use super::screen::{Blocking, ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program};
 
@@ -21,7 +21,7 @@ pub(super) const PROGRAM: Program = Program {
     cache_dir: Some("cursor"),
     ends_turn_with: None,
     screen: ProgramScreen {
-        blocking: Some(blocking),
+        blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Unread,
         input_box: prompt_glyph_shows,
         typed: None,

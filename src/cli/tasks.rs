@@ -1874,6 +1874,7 @@ mod tests {
                 heavy_running: None,
                 homebrew: None,
                 with_cleanup: None,
+                programs: None,
             })),
         ))
         .await
@@ -2000,6 +2001,7 @@ mod tests {
                 heavy_running: None,
                 homebrew: None,
                 with_cleanup: None,
+                programs: None,
             })),
         );
         report.ts = Utc::now() - chrono::Duration::minutes(30);

@@ -133,14 +133,18 @@ pub fn about(repo: &str, host: &str) -> String {
 
 const RAN: &str = "The fleet ran the repository's own cleanup.";
 
+/// The host writes this into the card and the hub compares the answer with it, so it stays
+/// until the hub and every host accept `ANALYSE`.
 pub const WRITE: &str = "Have an agent write the cleanup";
+/// The label a later binary writes (#2027); its yes counts already.
+const ANALYSE: &str = "Have an agent analyse the cleanup";
 
 /// What the coordinator is told to do when this card is answered with a yes: it reads the
 /// question and not the card's context, so the command has to be in what it is sent.
 pub fn order(cause: &str, answer: &str) -> Option<String> {
     let (_, about) = cause.strip_prefix("cleanup:")?.split_once(':')?;
     let (repo, _) = about.split_once('@')?;
-    (answer == WRITE).then(|| {
+    (answer == WRITE || answer == ANALYSE).then(|| {
         format!(
             "Run `agent-fleet repo sample {repo} --yes`; if it refuses, tell the operator why. \
              Do not start another agent for this."
@@ -181,10 +185,10 @@ pub fn card(reason: Reason, seen: &Seen, host: &str) -> Card {
     }
     context.push(format!(
         "On \"{WRITE}\": `agent-fleet repo sample {repo} --yes` starts one of your agents, which \
-         opens a draft pull request with the scripts and never merges it."
+         analyses read-only and proposes; it builds only what you accept, in a draft pull request."
     ));
     Card {
-        question: format!("{repo} on {host}: {what}. Have an agent write it?"),
+        question: format!("{repo} on {host}: {what}. Have an agent analyse it?"),
         why: why.into(),
         context: context.join("\n"),
     }
@@ -287,6 +291,7 @@ mod tests {
         let said = order(&cause, WRITE).unwrap();
         assert!(said.starts_with("Run `agent-fleet repo sample o/r --yes`"));
         assert_eq!(order(&cause, "No"), None);
+        assert_eq!(order(&cause, ANALYSE).unwrap(), said);
         assert_eq!(order("sweep:full", WRITE), None);
     }
 }

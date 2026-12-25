@@ -4,7 +4,7 @@
 use super::account::{Account, Gate, Quota, Sessions};
 use chrono::{DateTime, Utc};
 
-use super::screen::{ProgramScreen, Screen, StateReader, USUAL, prompt_glyph_shows};
+use super::screen::{Blocking, ProgramScreen, Screen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program};
 use crate::event::{AgentState, StuckCause};
@@ -22,7 +22,7 @@ pub(super) const PROGRAM: Program = Program {
     cache_dir: Some("grok"),
     ends_turn_with: Some(StuckCause::Quota),
     screen: ProgramScreen {
-        blocking: Some(blocking),
+        blocking: Some(Blocking::Code(blocking)),
         state: StateReader::LimitOnly(limit),
         input_box: prompt_glyph_shows,
         typed: None,
