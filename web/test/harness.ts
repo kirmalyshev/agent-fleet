@@ -5,7 +5,7 @@ import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before} from 'node:test';
 import type {Browser, BrowserContextOptions, Page} from 'playwright';
-import {engine} from './engine.ts';
+import {engine, isWebKit} from './engine.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -51,7 +51,11 @@ export function fakeHub(answers: (path: string, query: URLSearchParams) => unkno
       const tab = await context.newPage();
       // Time runs as it does, and a test moves it on to what it would wait for.
       await tab.clock.install();
-      tab.on('pageerror', error => problems.push(error.message));
+      tab.on('pageerror', error => {
+        // How WebKit reports a request that a reload cut off.
+        if (isWebKit && /due to access control checks\.$/.test(error.message)) return;
+        problems.push(error.message);
+      });
       tab.on('console', said => {
         if (said.type() === 'error' || /Content Security Policy/.test(said.text())) problems.push(said.text());
       });

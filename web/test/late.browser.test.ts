@@ -145,12 +145,15 @@ test('what the page’s stores hold is what a late part shows: there is one of e
     '#tab=inbox&token=good',
     DESK,
     async page => {
-      // The hub holds the press and its board does not say so: only the page's own store knows.
-      await page.route('**/board/answer', route => route.fulfill({json: {held: 'h1', until: new Date(Date.now() + 600_000).toISOString()}}));
-      await page.locator('[data-card="q9"]').getByRole('button', {name: /^Yearly first/}).click();
-      await page.locator('[data-card="q9"]').getByRole('button', {name: 'Undo'}).waitFor();
+      // A draft is kept by the page's store alone: no hub knows of it.
+      await page.locator('[data-card="q9"]').getByRole('textbox').first().fill('one store, one draft');
       await page.evaluate(() => void (location.hash = 'panes/coordinator'));
-      await page.locator('[data-talk] [data-card="q9"]').getByRole('button', {name: 'Undo'}).waitFor();
+      // The card beside the pane is folded or open, by what the room there allows.
+      const beside = page.locator('[data-talk] [data-card="q9"]');
+      const fold = page.locator('[data-talk]').getByRole('button', {name: 'Answer', exact: true});
+      await beside.or(fold).first().waitFor();
+      if (!(await beside.count())) await fold.click();
+      await until(page, async () => (await beside.getByRole('textbox').first().inputValue()) === 'one store, one draft');
     },
     // The pane's socket has no hub behind it here.
     /status of 404|WebSocket/,
