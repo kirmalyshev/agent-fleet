@@ -5051,6 +5051,10 @@ prefix = \"s-\"
         f.put("checks_err", "no checks reported on the 'main' branch");
         let (r, _) = f.run(H, None).await;
         assert!(r.is_ok(), "{r:?}");
+        // One that only adds to the machine's file leaves its gate standing.
+        let f = fx(3, Some("ready = \"./dev ready\"\n"));
+        let (r, _) = f.run(H, None).await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("MERGE GATE FAILED"));
         // A repository file without a gate wins: the machine's failing gate never runs.
         let f = fx(3, Some("[merge]\nup_to_date = false\n"));
         let (r, said) = f.run(H, None).await;

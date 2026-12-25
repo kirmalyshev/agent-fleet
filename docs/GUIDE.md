@@ -293,7 +293,8 @@ agent-fleet repo rm owner/repo
 that is not a git checkout and a checkout whose `origin` is another repository. The host re-reads
 the list at each spawn and scan, so no restart is needed. It lists the repository's own terminal-driving
 skills (`.claude/skills`, `.codex/skills`) the same way. A repository with its own
-`.agent-fleet/fleet.toml` uses that file instead of the machine's rules. `repo add` also writes the
+`.agent-fleet/fleet.toml` uses that file instead of the machine's rules, unless it holds only
+`ready`, `retire`, `[sweep]` and `[heavy]`: those add to the machine's file. `repo add` also writes the
 machine's `coordinator.md` if the config dir has none. `repo rm` also ends the repository's
 open tasks `canceled` — the record is out of that machine's sight — unless another live host
 still serves it; run it as the coordinator so its identity may end every one of them.
@@ -450,8 +451,8 @@ without it. The scripts get the host process's `PATH`.
 Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
 decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
 work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
-found by its place it also refuses a locked worktree, commits on no branch, and a tree an agent
-or a shell stands in (a login shell, or one started with no arguments). The script has to see to
+found by its place it also refuses a locked worktree and commits on no branch. Before either it
+refuses a tree an agent or a shell stands in (a login shell, or one started with no arguments). The script has to see to
 the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
 stop the processes it started, drop its databases and containers, and remove the worktree.
 
@@ -463,8 +464,9 @@ it since the agent ended. A typing time that cannot be told keeps it.
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
-skipped). A committed `fleet.toml` replaces the machine's whole file for spawns there, so prefer
-the script's place. Once a day,
+skipped). A committed `fleet.toml` with other keys than `ready`, `retire`, `[sweep]` and
+`[heavy]` replaces the machine's whole file for spawns there; a host on an older build takes any
+committed one that way, so until every host is current prefer the script's place. Once a day,
 and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
 with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
 short —

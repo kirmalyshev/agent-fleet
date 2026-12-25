@@ -4083,6 +4083,32 @@ mod tests {
     }
 
     #[test]
+    fn a_base_file_that_only_adds_to_the_machines_still_has_its_reviewers() {
+        let d = tempfile::tempdir().unwrap();
+        let co = d.path().join("co");
+        let machine = d.path().join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), TOML).unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "ready = \"./dev ready\"\n",
+        )
+        .unwrap();
+        sh(&co, &["add", "."]);
+        sh(&co, &["commit", "-q", "-m", "keys"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        sh(&co, &["fetch", "-q", "origin"]);
+        let (repo, note) = load(&co, Some(&machine)).unwrap();
+        assert_eq!(note, None);
+        assert!(!repo.cfg.profiles["devin"].review.is_empty());
+        assert_eq!(repo.cfg.ready.as_deref(), Some("./dev ready"));
+    }
+
+    #[test]
     fn a_base_branch_review_profile_the_working_tree_lacks_is_dropped_and_said() {
         let d = tempfile::tempdir().unwrap();
         let co = d.path().join("co");

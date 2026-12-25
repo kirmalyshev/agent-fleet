@@ -7715,6 +7715,21 @@ profile = "p"
     }
 
     #[tokio::test]
+    async fn a_retire_command_gets_its_own_arguments_then_the_worktree() {
+        let f = fx();
+        crate::write_script(
+            &f.co.join("x.sh"),
+            "#!/bin/sh\n[ \"$1 $2\" = \"retire --quick\" ] && git worktree remove --force \"$3\"\n",
+        );
+        let plan = Plan {
+            script: Some("./x.sh retire --quick"),
+            ..f.plan()
+        };
+        let got = guarded(&plan, f.wt(), None, WAIT).await;
+        assert!(got.is_ok() && !f.wt.exists(), "{got:?}");
+    }
+
+    #[tokio::test]
     async fn a_retire_key_script_is_given_no_tree_a_shell_stands_in() {
         let f = fx();
         crate::write_script(
