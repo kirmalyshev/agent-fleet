@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {DISK, FLOW, rest, STATS} from './fleetFixture.ts';
-import {cutTables, fakeHub, overflow, shortened} from './harness.ts';
+import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
 import type {Page} from 'playwright';
 import {size} from '../src/freed.ts';
 
@@ -81,6 +81,28 @@ test('on a phone the first message is in view, and the load is whole', async () 
     });
   }
 });
+
+// Every tab with a `Sheet`, and a header each of its tables has. Nothing here reads the tab's own words.
+const SHEETS = {
+  worktrees: ['Unpushed', 'Last commit'],
+  resources: ['Resource', 'Rule', 'Quota'],
+  hosts: ['Up, memory'],
+  flow: ['Why no reviewer'],
+  doorbells: ['Sent', 'Waiting', 'Unread'],
+};
+for (const [hash, headers] of Object.entries(SHEETS)) {
+  test(`#${hash}: on a phone no header or name is cut off, in a wider font too`, () =>
+    open(`#tab=${hash}&token=good`, {viewport: {width: 390, height: 844}}, async tab => {
+      for (const name of headers) await tab.getByRole('columnheader', {name, exact: true}).first().waitFor();
+      // A folded table is built only when it is opened.
+      if (hash === 'worktrees') {
+        await tab.getByRole('button', {name: /quiet worktree/}).click();
+        await tab.getByRole('table').nth(1).waitFor();
+      }
+      await widen(tab);
+      assert.deepEqual(await tab.evaluate(shortened), []);
+    }));
+}
 
 /** Where `name`, as drawn in a table, goes on to a new line: the text before each such place. */
 const breaks = (name: string) => {
