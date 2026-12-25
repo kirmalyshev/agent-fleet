@@ -22,4 +22,6 @@ node "$here/$drive" "$system" "$app" "$work" || status=$?
 # Not Appium's log: it holds the pairing links the driver typed, codes and all.
 cp "$work"/hub-*.log "$work/out/" || true
 [ "$system" = ios ] || adb logcat -d -t 3000 >"$work/out/logcat.txt"
+# A crash early in a run is gone from the lines above by its end.
+[ "$system" = ios ] || adb logcat -d -b crash >"$work/out/crash.txt"
 exit $status

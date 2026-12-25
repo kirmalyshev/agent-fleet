@@ -46,6 +46,11 @@ async function step(name, run) {
   console.log(JSON.stringify(results.at(-1)));
   writeFileSync(`${out}/results.json`, JSON.stringify(results, null, 2));
   await driver.saveScreenshot(`${out}/${name}.png`).catch(() => {});
+  // A step that failed may have ended the app: the next one starts it anew.
+  if (!results.at(-1).ok) {
+    await driver.execute('mobile: terminateApp', {appId});
+    await driver.execute('mobile: activateApp', {appId});
+  }
 }
 
 await step('01-the-scanner-opens', async () => {
