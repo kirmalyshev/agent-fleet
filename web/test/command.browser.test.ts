@@ -1,12 +1,13 @@
 // A command the operator is to run (#1641): its own block on the card, and Copy. Invented data.
 import assert from 'node:assert/strict';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type Page} from 'playwright';
+import {type Browser, type Page} from 'playwright';
 import {fakeHub} from './fakeHub.ts';
+import {engine, isWebKit} from './engine.ts';
 
 let browser: Browser;
 before(async () => {
-  browser = await chromium.launch();
+  browser = await engine.launch();
 });
 after(() => browser.close());
 
@@ -23,7 +24,8 @@ async function open(run: Run, {context = `Both are mine.\n\n$ laptop: ${KILL}\n$
   });
   const phone = width < 700;
   const browsing = await browser.newContext({viewport: {width, height: 900}, hasTouch: phone, isMobile: phone});
-  await browsing.grantPermissions(['clipboard-read', 'clipboard-write']);
+  // WebKit knows no permission to write: a press is enough there, as in Safari.
+  await browsing.grantPermissions(isWebKit ? ['clipboard-read'] : ['clipboard-read', 'clipboard-write']);
   if (isBare) await browsing.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {value: undefined}));
   const problems: string[] = [];
   browsing.on('weberror', error => problems.push(error.error().message));

@@ -3,12 +3,13 @@
 import assert from 'node:assert/strict';
 import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type Locator, type Page} from 'playwright';
+import {type Browser, type Locator, type Page} from 'playwright';
 import {arrived, fakeHub} from './fakeHub.ts';
+import {engine} from './engine.ts';
 
 let browser: Browser;
 before(async () => {
-  browser = await chromium.launch();
+  browser = await engine.launch();
 });
 after(() => browser.close());
 

@@ -618,9 +618,10 @@ pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
     Ok(c)
 }
 
-/// `[heavy]` in the machine's fleet.toml (`fleet_config::heavy_config`): the admission ceiling. The
-/// section itself is the switch — absent, `run --heavy` runs at once and nothing queues.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+/// `[heavy]`. In the machine's fleet.toml (`fleet_config::heavy_config`) the section is the queue's
+/// switch — absent, `run --heavy` runs at once and nothing queues. In a repository's it lists the
+/// commands of that repository that are heavy.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeavyConfig {
     /// Admit a job beyond the first only while the 1-minute load per online core stays under
@@ -628,6 +629,10 @@ pub struct HeavyConfig {
     /// machine that wants jobs to overlap names a positive ceiling.
     #[serde(default = "default_heavy_load_per_core")]
     pub max_load_per_core: f64,
+    /// Patterns of command lines a repository counts as heavy (#2037). Read, not acted on yet:
+    /// a binary from before this key refuses the whole file.
+    #[serde(default)]
+    pub commands: Vec<String>,
 }
 
 /// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host

@@ -512,19 +512,29 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### What the fleet did
+
+`agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
+reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
+the questions to you and to each lead. It counts only what the log records and says from which day.
+A question told to a lead has no id of its own, so the number says where it went, not who answered.
+
 ### What the cleanups freed
 
 The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
 the total, the days and the averages in a terminal.
 
-Both count only what was measured exactly. A record from before files held by a hard link
-elsewhere were left out counts those files too, so less was really freed than it says: such
-records are in no total, split, day or average, and one line names their sum, "and up to … before
-…, counted with shared files".
+Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
+picked in the browser; the command prints the three side by side.
 
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March and up to 37.5 GB before 2 March counted with shared files, a split by repository with recipes-app the largest at 160.7 GB beside a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+A record from before files held by a hard link elsewhere were left out counts those files too, so
+less was really freed than it says. Such space is never added to the measured one without saying
+so: a period that has any reads "up to …, … of it exact", the card draws it pale, and every
+average is of the exact part only.
 
-The card splits the same total three ways:
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: for all time, up to 357.3 GB cleared on 2 machines since 1 March, 319.8 GB of it exact, a split by repository with recipes-app the largest at up to 177.1 GB beside a column a day with the part counted with shared files pale, and an exact part of 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+
+The card splits the period three ways:
 
 - **Repository:** whose data it was.
 - **Kind of data:** worktree files, build output, packages, caches, temporary folders or
@@ -532,12 +542,13 @@ The card splits the same total three ways:
   worktrees".
 - **Machine:** the host that cleared it.
 
-Past seven names, the smallest are one row, "Other". The columns are UTC days, the last 60 of
-them. Pointing at, focusing or tapping a row or a day shows its details.
+Past seven names, the smallest are one row, "Other". The columns are UTC days, and past 60 days
+weeks from Monday. Pointing at, focusing or tapping a row or a day shows its details.
 
 A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
-notice of one disk sweep on one machine. "Per cleanup" is the total by their number; "per day" is
-the total by the days from the first cleanup to today, empty days too. A file that a hard link
+notice of one disk sweep on one machine. "Per cleanup" is the exact space by its cleanups; "per day" is
+the exact space by the days from the first exact cleanup, or the period's start, to today, empty
+days too. A file that a hard link
 outside the removed directory still holds is not counted. A sweep that freed under 0.1 GB and had
 nothing to tell sends no notice, so it is not counted either.
 
