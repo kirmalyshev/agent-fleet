@@ -85,6 +85,10 @@ protocol can still change without notice.
   `doctor` uses it to find open PRs no agent owns.
 - **lsof**: the host's watch tick uses it to tell hung processes from busy ones.
 
+`agent-fleet init` and `agent-fleet doctor` name what of these is missing (git, `gh` and its
+sign-in, the multiplexer `fleet.toml` names, `lsof`) and what fixes it; `doctor` does so with no
+hub up too. Neither installs or signs in anything.
+
 ## Install
 
 The commands are in [Start with the fleet, step 2](START.md#step-2-install). `self-update` later
