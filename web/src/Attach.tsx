@@ -82,7 +82,7 @@ function CornerRemove({name, onRemove}: {name: string; onRemove: () => void}) {
         </span>
       }
       onClick={onRemove}
-      style={{position: 'absolute', top: 0, insetInlineEnd: 0, width: size, height: size, minWidth: 0, minHeight: 0, padding: 0, background: 'transparent'}}
+      style={{position: 'absolute', top: 0, insetInlineEnd: 0, width: size, height: size, padding: 0, background: 'transparent'}}
     />
   );
 }
@@ -309,8 +309,7 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
   return (
     <div
       ref={box}
-      // Room for the box's focus ring, which a phone's screen would else clip.
-      style={{minWidth: 0, width: '100%', boxSizing: 'border-box', padding: 4}}
+      style={{minWidth: 0, width: '100%'}}
       onPaste={event => {
         // Pasted text stays text.
         const some = [...event.clipboardData.files];
