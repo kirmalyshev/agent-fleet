@@ -2590,11 +2590,13 @@ answer `--version` with `grok …` (other programs use the name), else the spawn
 any tree and names the file. The pane gets a link to that file first on its `PATH`, and its shell
 must confirm that `grok` resolves to it.
 
-A profile of `kind = "grok"` is refused at spawn for now: no live run has shown that Grok honours
-the guard's `failClosed`, that the matcher catches its shell tool and that the hook runs before an
-allow rule or a prompt, and nothing lifts the refusal but a later build. What a spawn then does:
-the profile may pick the model and the reasoning effort only, and the fleet adds `--trust
---permission-mode default`. The agent's `HOME` is `home` inside its scratch folder, so it goes
+Before any tree is made the host also runs `grok models` (unless the profile sets `env_file`,
+whose keys only the pane gets) and refuses when the answer is `You are not authenticated`. On a
+herdr host, where `GROK_HOME` lacks herdr's integration it runs `herdr integration install grok`
+there, and refuses with that command when it fails. What a spawn then does:
+the profile may pick the model, the reasoning effort and `--permission-mode` `default` or `auto`
+only, and the fleet adds `--trust`, `--sandbox agent-fleet`, `--allow "Bash(agent-fleet *)"`
+and, when the profile picks none, `--permission-mode default`. The agent's `HOME` is `home` inside its scratch folder, so it goes
 when the scratch does, since Grok loads permission rules from `$HOME/.claude/settings.json`;
 `GROK_HOME`, the `XDG_*` folders, rustup's, gh's and git's stay where they were; `CARGO_HOME` is
 a folder of the agent's own, so it fetches its own crates. The
@@ -2625,7 +2627,10 @@ or tool from rewriting or removing the hook file, Grok's trust and settings file
 text match, not a full defence: a glob or a built-up name gets past it. The spawn fails unless `grok --trust
 inspect --json`, run with the agent's environment, shows no permission rule, the folder trusted
 and that hook on. It never works in place. Its signed-out screen is a blocking screen. The
-folder stays in Grok's `trusted_folders.toml`.
+folder stays in Grok's `trusted_folders.toml`. Grok's sandbox leaves an empty locked file and
+folder in `GROK_HOME` for each run (`sandbox-blocked[-dir].<pid>`, the pid of the `bwrap` that
+wraps Grok, in the host's pid namespace); the host removes those of
+ended processes when it removes an agent's scratch and before a grok spawn.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with
