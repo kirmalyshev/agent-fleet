@@ -366,3 +366,12 @@ test('the project list is not there before the card above it has its answer', ()
     await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
     await project.waitFor();
   }));
+
+test('a period says its length only once all of it is measured', () =>
+  // The fixture's log is measured since 16 days ago.
+  open('#tab=hosts&token=good', {}, async tab => {
+    await tab.getByRole('radio', {name: '30 days', exact: true}).click();
+    await tab.getByText(/^cleared on 2 machines, measured since \d+ \w+$/).waitFor();
+    await tab.getByRole('radio', {name: '7 days', exact: true}).click();
+    await tab.getByText('cleared on 2 machines in the last 7 days', {exact: true}).waitFor();
+  }));

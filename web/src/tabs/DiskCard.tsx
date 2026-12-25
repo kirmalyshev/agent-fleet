@@ -91,7 +91,9 @@ export function DiskCard({told}: {told: Told}) {
     ...(whole.swept > 0 ? [`${size(whole.swept)} is from disk sweeps that recorded no repository and no kind of data.`] : []),
   ].join(' ');
   const machinesSaid = `cleared on ${machines === 1 ? '1 machine' : `${machines} machines`}`;
-  const sinceSaid = period === 'all' ? `, measured since ${dayName(from ?? '', false)}` : ` in the last ${period} days`;
+  // A period that starts before the first measured day names that day, not its own length.
+  const isWhole = period !== 'all' && !!from && Date.parse(from) / 86_400_000 <= span.today - Number(period) + 1;
+  const sinceSaid = isWhole ? ` in the last ${period} days` : `, measured since ${dayName(from ?? '', false)}`;
   return (
     <>
       <Card maxWidth={920} padding={4} style={{background: 'radial-gradient(120% 90% at 0 0, var(--color-background-green), var(--color-background-card) 70%)'}}>
