@@ -171,9 +171,9 @@ const WRAPPERS: &[&str] = &[
     "sudo", "doas", "nohup", "command", "builtin", "exec", "env", "nice", "setsid", "time",
     "timeout", "xargs", "stdbuf", "then", "do", "else", "if", "elif", "while", "until", "!",
 ];
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
+pub(super) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
 
-fn base(w: &str) -> &str {
+pub(super) fn base(w: &str) -> &str {
     w.rsplit('/').next().unwrap_or(w)
 }
 
@@ -200,7 +200,7 @@ fn scan_cmds<T>(
 
 /// `scan_cmds`, with the environment assignments (`FOO=bar`, before the command or behind a
 /// wrapper like `env`) each command carried, for a guard whose answer they change.
-fn scan_cmds_full<T>(
+pub(super) fn scan_cmds_full<T>(
     line: &str,
     depth: u32,
     remote: bool,

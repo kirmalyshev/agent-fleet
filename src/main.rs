@@ -237,6 +237,13 @@ async fn main() -> Result<()> {
                     eprintln!("{msg}");
                     std::process::exit(2);
                 }
+                let queue = paths
+                    .as_ref()
+                    .map(|p| crate::heavy::data_root(&p.dir, &cli.instance));
+                if let Some(msg) = kill::heavy_guard(&input, queue.as_deref()) {
+                    eprintln!("{msg}");
+                    std::process::exit(2);
+                }
                 // A pane in the repository's own checkout — a lead's, by default — shares it
                 // with the deployed binary and every in-place agent: nothing in it moves HEAD.
                 // The pane lookup runs only when a move was found, so plain calls pay nothing.

@@ -121,9 +121,9 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub doctor: DoctorConfig,
-    /// `[heavy]`: the machine's heavy-job queue ceiling (`fleet_config::heavy_config`). Read only from
-    /// the machine's own fleet.toml; accepted and ignored in a checkout's, as `repos` is, so
-    /// the machine file stays a valid `FleetConfig`.
+    /// `[heavy]`: in the machine's fleet.toml, the heavy-job queue (`fleet_config::heavy_config`);
+    /// in a checkout's, the repository's heavy `commands` (`fleet_config::repo_heavy_commands`).
+    /// Both read the file themselves, so nothing reads this field.
     #[serde(default)]
     #[allow(dead_code)]
     // lint-allow(wire): an old key; only the path of its type changed.
