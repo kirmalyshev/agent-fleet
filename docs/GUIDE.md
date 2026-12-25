@@ -346,9 +346,32 @@ keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and t
 with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
-A connected repository can also hand the host its own cleanup: `[sweep] clean = ["./dev",
-"clean", "--yes"]` in the `.agent-fleet/fleet.toml` committed on its default branch (never the
-machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is skipped). On a
+A connected repository can hand the fleet its own scripts by their place, with no
+`fleet.toml`:
+
+| File | Used when | Runs |
+|---|---|---|
+| `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
+| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane or a failed spawn |
+| `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
+
+Only the executable copy committed on the default branch (`origin/HEAD`), unmodified and inside
+the checkout, runs, read from the main checkout: keep it on its default branch. A `retire.sh`
+that does not qualify, or cannot start, refuses the retire: a retire never removes the tree
+without it. The scripts get the host process's `PATH`.
+
+Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
+decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
+work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
+found by its place it also refuses a locked worktree and commits on no branch. The script has to
+see to the rest itself: stop the processes it started, drop its databases and containers, and
+remove the worktree.
+
+`clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
+`.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
+(never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
+skipped). A committed `fleet.toml` replaces the machine's whole file for spawns there, so prefer
+the script's place. On a
 disk-pressure sweep, at most once every 30 minutes, the host runs it in the main checkout —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging

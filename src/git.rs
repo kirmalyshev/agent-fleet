@@ -68,6 +68,52 @@ pub(crate) fn scrub_git_env(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// A script a repository hands the fleet by its place, `rel` in its checkout `root`, with no
+/// fleet.toml (#1897). Only the copy committed on the default branch (`origin/HEAD`), unmodified
+/// and inside the checkout, may run. `Ok(false)`: it is neither there nor committed there.
+/// `Err`: one of the two, and why it may not run.
+pub(crate) fn repo_script(root: &Path, rel: &str) -> Result<bool, String> {
+    let ok = |args: &[&str]| {
+        untrusted(root, args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let on_disk = root.join(rel).symlink_metadata().is_ok();
+    let committed = ok(&["cat-file", "-e", &format!("origin/HEAD:{rel}")]);
+    if !on_disk && !committed {
+        return Ok(false);
+    }
+    if !committed {
+        return Err(format!("{rel} is not committed on origin/HEAD"));
+    }
+    // A checkout on an older branch, or not pulled since the script was merged.
+    let behind = |what: &str| {
+        let at = root.display();
+        format!("{rel} {what}: bring {at} to its default branch (`git pull`)")
+    };
+    if !on_disk {
+        return Err(behind("is on origin/HEAD and not in the checkout"));
+    }
+    let file = std::fs::canonicalize(root).and_then(|r| {
+        let f = std::fs::canonicalize(r.join(rel))?;
+        Ok((f.starts_with(&r), std::fs::metadata(f)?))
+    });
+    let Ok((true, meta)) = file else {
+        return Err(format!("{rel} is not a file inside the checkout"));
+    };
+    use std::os::unix::fs::PermissionsExt;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!("{rel} is not an executable file"));
+    }
+    let clean = untrusted(root, &["status", "--porcelain", "--ignored", "--", rel])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.is_empty());
+    if !clean || !ok(&["diff", "--quiet", "origin/HEAD", "--", rel]) {
+        return Err(behind("differs from origin/HEAD"));
+    }
+    Ok(true)
+}
+
 /// `git -C dir args`' stdout as it is; Err names the command and carries its stderr.
 pub(crate) async fn text(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     let out = command_async(dir, args)
@@ -224,5 +270,49 @@ mod tests {
         set(&mut plain);
         let said = String::from_utf8(plain.output().unwrap().stdout).unwrap();
         assert_eq!(Path::new(said.trim()), other.join(".git"));
+    }
+}
+
+#[cfg(test)]
+mod repo_script_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_committed_executable_copy_of_a_repositorys_script_qualifies() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let git = |args: &[&str]| {
+            let all = [&["-c", "user.name=t", "-c", "user.email=t@t"][..], args].concat();
+            let out = command(root, &all).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        let commit = || {
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "c"]);
+            git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        std::fs::write(root.join("a"), "a").unwrap();
+        commit();
+        let ask = || repo_script(root, "s.sh");
+        assert_eq!(ask(), Ok(false));
+        crate::write_script(&root.join("s.sh"), "#!/bin/sh\n");
+        assert!(ask().unwrap_err().contains("not committed"));
+        commit();
+        assert_eq!(ask(), Ok(true));
+        std::fs::write(root.join("s.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(ask().unwrap_err().contains("differs"));
+        std::fs::remove_file(root.join("s.sh")).unwrap();
+        let why = ask().expect_err("committed, so its absence is no `Ok(false)`");
+        assert!(why.contains("git pull"), "{why}");
+        // Written anew, it has no executable bit.
+        std::fs::write(root.join("s.sh"), "#!/bin/sh\n").unwrap();
+        commit();
+        assert!(ask().unwrap_err().contains("not an executable"));
     }
 }
