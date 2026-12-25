@@ -1478,8 +1478,11 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   local, never through the hub: every waiter re-runs the same rule under a flock on
   `heavy.flock`, every 5 s. The oldest live ticket goes first. No job is
   admitted while the machine is under the memory floor — less available than the report's floor,
-  or swap 90% full or more — except that a ticket 15 minutes old goes while no heavy job runs,
-  and says so. A job beyond the first also needs the 1-minute load per core under
+  or, on Linux, swap 90% full or more while less than a quarter of the total is available (old,
+  idle pages stay in swap; a machine that cannot say its total counts full swap alone; macOS makes
+  swap as it needs it, so swap does not count there) — except that a ticket
+  15 minutes old goes while no heavy job runs, and says so. A waiter says on stderr once why it
+  waits. A job beyond the first also needs the 1-minute load per core under
   `[heavy] max_load_per_core` (default 0: one job at a time) and the last admission 60 s old (the
   load has had a minute to show that job). A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the

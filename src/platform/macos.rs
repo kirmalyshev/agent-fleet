@@ -78,6 +78,11 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
     }
 }
 
+// macOS adds swap files as it goes: seen 90% full with a fifth to a third of memory free.
+pub fn full_swap_is_a_shortage() -> bool {
+    false
+}
+
 pub fn boot_start(_: u32) -> Option<BootStart> {
     None
 }
