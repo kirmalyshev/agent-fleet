@@ -74,22 +74,19 @@ fn unwrapped(line: &str, patterns: &[String]) -> Option<String> {
         let mut out = String::new();
         for a in assigns {
             if let Some((k, v)) = a.split_once('=') {
-                out.push_str(&format!("{k}={} ", quoted(v)));
+                out.push_str(&format!("{k}={} ", quoted(v, line)));
             }
         }
         out.push_str("agent-fleet run --heavy --");
         for a in w {
             out.push(' ');
-            out.push_str(&quoted(a));
+            out.push_str(&quoted(a, line));
         }
         Some(out)
     })
 }
 
 fn is_heavy(w: &[String], patterns: &[String]) -> bool {
-    if built_in(w) {
-        return true;
-    }
     let first = base(&w[0]);
     let skip = match first {
         "bun" | "npm" | "pnpm" | "yarn" if w.get(1).is_some_and(|a| a == "run") => 2,
@@ -98,6 +95,9 @@ fn is_heavy(w: &[String], patterns: &[String]) -> bool {
         _ => 0,
     };
     let script = w.get(skip..).filter(|s| skip > 0 && !s.is_empty());
+    if built_in(w) || script.is_some_and(built_in) {
+        return true;
+    }
     BUILT_IN
         .iter()
         .copied()
@@ -162,12 +162,26 @@ fn glob(pattern: &str, word: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// `w` as one word of a shell line.
-fn quoted(w: &str) -> String {
+/// `w` as one word of a shell line, `~` and globs left to expand where `line` typed them bare.
+fn quoted(w: &str, line: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=,@%+-".contains(c);
     if !w.is_empty() && w.chars().all(plain) {
-        w.to_string()
-    } else if w.contains('$') {
+        return w.to_string();
+    }
+    // The parser drops the quotes: a word that was quoted is no bare word of `line`.
+    let bare = |c: char| plain(c) || "~*?[]{}".contains(c);
+    let mut typed = line.split(|c: char| c.is_whitespace() || ";|&()<>".contains(c));
+    if w.chars().all(bare) && typed.any(|t| t == w) {
+        return w.to_string();
+    }
+    // `~/"My App"`, and `~/x` as an assignment's value.
+    if let Some(rest) = w.strip_prefix("~/")
+        && !line.contains("'~/")
+        && !line.contains("\"~/")
+    {
+        return format!("~/{}", quoted(rest, line));
+    }
+    if w.contains('$') {
         // Double quotes, so the variable still expands.
         format!("\"{}\"", w.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
@@ -197,6 +211,20 @@ mod tests {
                 "xcodebuild -scheme 'My App' build",
                 "xcodebuild -scheme 'My App' build",
             ),
+            (
+                "xcrun xcodebuild -scheme A build",
+                "xcrun xcodebuild -scheme A build",
+            ),
+            (
+                "cargo test --manifest-path ~/x/Cargo.toml",
+                "cargo test --manifest-path ~/x/Cargo.toml",
+            ),
+            ("cargo test --test it_*;ls", "cargo test --test it_*"),
+            ("cargo test 'a*' \"~/b\"", "cargo test 'a*' '~/b'"),
+            (
+                "xcodebuild -derivedDataPath ~/\"My Builds\" build",
+                "xcodebuild -derivedDataPath ~/'My Builds' build",
+            ),
             ("bun run check", "bun run check"),
             ("bun run test:pg", "bun run test:pg"),
             ("pnpm test:pg", "pnpm test:pg"),
@@ -207,6 +235,10 @@ mod tests {
             let want = format!("agent-fleet run --heavy -- {run}");
             assert_eq!(unwrapped(line, &[]), Some(want), "{line}");
         }
+        assert_eq!(
+            unwrapped("CARGO_HOME=~/c cargo build", &[]).unwrap(),
+            "CARGO_HOME=~/c agent-fleet run --heavy -- cargo build"
+        );
         assert_eq!(
             unwrapped("RUSTFLAGS='-D warnings' cargo build", &[]).unwrap(),
             "RUSTFLAGS='-D warnings' agent-fleet run --heavy -- cargo build"
