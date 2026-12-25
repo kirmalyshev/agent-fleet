@@ -711,8 +711,12 @@ async fn coordinator(
                 folder.display()
             )));
         }
+        // Its commands are this fleet's, also in a session that has another name (#2180).
+        let named = (ctx.cli.instance != DEFAULT_INSTANCE)
+            .then(|| ("AGENT_FLEET_INSTANCE".to_string(), ctx.cli.instance.clone()));
         let env: Vec<String> = fleet_env()
             .iter()
+            .chain(&named)
             .map(|(k, v)| format!("export {}", sh_quote(&format!("{k}={v}"))))
             .collect();
         match how {
