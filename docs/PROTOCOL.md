@@ -1365,8 +1365,9 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   `ui`) ask the hub and fall back to the replica only when the hub is unreachable, saying how
   old the replica's last event is. A hub that takes the connection is up, however slow: after
   60 s `ps`, `top`, `read`, `sent`, `kill`, `task ls` and `ask ls` do without its state and do not
-  fold the replica for it (#1374). Every other command takes the replica then, so that what it
-  sends is spooled and what it checks is checked.
+  fold the replica for it (#1374). Every other command asks twice more, after 5 s and 15 s
+  (the TUI does not), and then takes the replica, so that what it sends is spooled and what it
+  checks is checked.
 
 ## Metrics
 
@@ -1497,6 +1498,7 @@ how many worktrees may hold any of a set of resources at once.
 | Finding | When |
 |---|---|
 | `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and proposes `agent-fleet retire` only when nothing keeps it (`recommend::keeps`) and no hold is on it. The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
+| `skipped` | `doctor` ran past its 60 s budget: names the checks of this machine's disks and programs it did not do (temp dirs and folders, scratchpads, connected repos, build folders, browser tabs, caches; `--apply`'s cache cleanup always runs) |
 | `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
