@@ -48,10 +48,13 @@ const server = createServer((request, reply) => {
     let body = '';
     request.on('data', chunk => (body += chunk));
     return void request.on('end', () => {
-      if (!unused.delete(JSON.parse(body).code)) return reply.writeHead(410).end();
+      const {code} = JSON.parse(body);
+      if (code === 'proxied') return reply.writeHead(403).end();
+      if (!unused.delete(code)) return reply.writeHead(410).end();
       reply.writeHead(200, {'content-type': 'application/json'}).end('{"token":"good"}');
     });
   }
+  if (path === '/ui/fleet') return reply.writeHead(200, {'content-type': 'application/json'}).end('{"name":"blue"}');
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
   if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
@@ -565,3 +568,15 @@ test('a one-time code opened over an open tab that asks for the token signs it i
     await saw(tab, 'Inbox');
     assert.equal(new URL(tab.url()).hash, '#inbox');
   }));
+
+test('the sign-in page names the command with the fleet, and says why a link did not sign in', async () => {
+  await open('', {}, async tab => {
+    await tab.getByText('agent-fleet --instance blue ui').waitFor();
+    assert.equal(await tab.getByText(/used already|the hub sees/).count(), 0);
+  });
+  await open('#code=spent', {}, tab => tab.getByText(/used already or is older than 10 minutes/).waitFor());
+  await open('#code=proxied', {}, async tab => {
+    await tab.getByText(/not the one the hub sees/).waitFor();
+    assert.equal(await tab.getByText(/used already/).count(), 0);
+  });
+});

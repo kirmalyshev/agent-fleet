@@ -230,6 +230,14 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710 you@203.0.11
 - herdr keeps the `SSH_CONNECTION` it was started with. At the server's own screen,
   `env -u SSH_CONNECTION -u TMUX agent-fleet ui` opens the browser there.
 
+### A new token for the hub
+
+Somebody who signed in to your board (they used your one-time link first, say) holds the hub's
+token. With it they can read and type into your agents' panes, so changing it is not enough by
+itself: follow the five steps under [A phone](#a-phone), "If somebody else had the phone", in
+their order. With no phone paired, the phone files in them are not there. Once the hub has started
+with its new token, the old one is refused; open the board again with `agent-fleet ui`.
+
 ### A phone
 
 **A paired phone is as good as a shell on the hub's machine**: it types into your agents' panes.

@@ -809,6 +809,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
 | `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only |
 | `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `410` for a code used, ended or unknown |
+| `GET` | `/ui/fleet` | `{name}`: the fleet's instance name, for the sign-in page. No `Authorization` header. `404` unless the connection and `Host` are both loopback and no `Forwarded` or `X-Forwarded-For` header is there |
 | `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
@@ -4486,7 +4487,17 @@ says to update the hub. Only a `404` does that. Any other failure to get a code 
 with a nonzero exit, opens no browser and prints no token: a hub that does not answer (run
 `agent-fleet setup`, with `--instance` for a named fleet), a refused token (the token file is not
 this hub's) and a scoped one (only the operator's token opens the board signed in). `--url` prints the address without the token; anyone else opening it
-pastes the token once. The page refreshes every 3 s with a conditional
+pastes the token once.
+
+Without a sign-in the page shows the command to run on the fleet's computer (`agent-fleet ui`, or
+asking an agent for the board), with the token field below it. The command names the fleet
+(`--instance`) only when the browser's address is loopback and `GET /ui/fleet` answers, which
+needs a loopback connection too: a proxy on the hub's machine connects from loopback, and there
+the page is open to others. A proxy that rewrites `Host` to loopback and adds no forwarding header
+passes the hub's check; the page's own check of its address still keeps the name off the screen,
+but not from a request made by hand. While a code is swapped the page says `Connecting…`. A code
+that did not sign in is named on that page: used or too old (with the way to a new token), or a
+`403`, a proxy that changes the address. The page refreshes every 3 s with a conditional
 request: the hub answers `304` without rebuilding the JSON when neither the log nor an open
 ask's picture listing changed, and compresses a changed answer for a client that accepts gzip.
 `/board` is a projection for the page, not another `/state`: it carries the views' current

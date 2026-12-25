@@ -2,12 +2,15 @@ import '@astryxdesign/core/reset.css';
 import '@astryxdesign/core/astryx.css';
 import './theme/fleet.css';
 import './theme/fleet.fonts.css';
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import {Center} from '@astryxdesign/core/Center';
 import {LayerProvider} from '@astryxdesign/core/Layer';
+import {Text} from '@astryxdesign/core/Text';
 import {Theme, type ThemeMode} from '@astryxdesign/core/theme';
 import {App} from './App.tsx';
 import {PageDrop} from './Attach.tsx';
+import type {LinkFailure} from './SignIn.tsx';
 import {APPEARANCE, load, save} from './storage.ts';
 import {fleetTheme} from './theme/fleet.js';
 
@@ -28,11 +31,22 @@ function Page() {
     save(APPEARANCE, next);
     setMode(next);
   };
+  // Undefined while a one-time code is swapped, null once there is nothing to say about one.
+  const [linkFailure, setLinkFailure] = useState<LinkFailure | null | undefined>(window.signingIn ? undefined : null);
+  useEffect(() => void window.signingIn?.then(failure => setLinkFailure(failure ?? null)), []);
   return (
     <Theme theme={fleetTheme} mode={mode}>
       <LayerProvider toast={TOASTS}>
-        <App onAppearance={choose} />
-        <PageDrop />
+        {linkFailure === undefined ? (
+          <Center axis="both" height="100vh">
+            <Text color="secondary">Connecting…</Text>
+          </Center>
+        ) : (
+          <>
+            <App onAppearance={choose} linkFailure={linkFailure} />
+            <PageDrop />
+          </>
+        )}
       </LayerProvider>
     </Theme>
   );
@@ -41,11 +55,8 @@ function Page() {
 declare global {
   interface Window {
     /** Set by index.html while a one-time code is swapped for the token. */
-    signingIn?: Promise<unknown>;
+    signingIn?: Promise<LinkFailure | undefined>;
   }
 }
 
-const root = createRoot(document.getElementById('root')!);
-const draw = () => root.render(<Page />);
-if (window.signingIn) void window.signingIn.then(draw);
-else draw();
+createRoot(document.getElementById('root')!).render(<Page />);
