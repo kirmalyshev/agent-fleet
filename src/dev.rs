@@ -1559,55 +1559,105 @@ fn release_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
     Ok(Some(format!("released slot {slot}{stopped}")))
 }
 
+/// What became of the claim of a worktree that is gone from disk.
+#[derive(Debug, PartialEq)]
+pub enum Gone {
+    Freed(String),
+    /// A service still runs, or nothing says it does not: the line names why.
+    Kept(String),
+}
+
+impl Gone {
+    fn line(self) -> String {
+        match self {
+            Gone::Freed(line) | Gone::Kept(line) => line,
+        }
+    }
+}
+
 /// `dev prune`: frees the claim, state and logs of each registered worktree that is gone from
 /// disk and runs no service any more; one line per claim it drops or keeps as an orphan.
-fn prune(reg: &Registry) -> Result<Vec<String>> {
+fn prune(reg: &Registry) -> Result<Vec<(String, Gone)>> {
     let claims = claims_in(reg.dir)?;
     let procs = Procs::read();
     let mut out = Vec::new();
     for (root, claim) in &claims {
-        if Path::new(root).exists() {
-            continue;
-        }
-        let running = match claim {
-            Claim::Slot { slot, .. } => {
-                let state = reg.dir.join(format!("{slot}-{}", id_of(Path::new(root))));
-                running_in(&state, &procs)
-            }
-            Claim::Db { .. } => Some(Vec::new()),
-        };
-        // The table cannot run on evidence the host could not provide.
-        let Some(running) = running else {
-            out.push(format!(
-                "kept slot {} of {root} (deleted): processes unknown",
-                claim.slot().unwrap_or_default()
-            ));
-            continue;
-        };
-        let cur = slot_state(Some(claim), false, running.clone());
-        match cur.next(SlotEvent::Gone { running }) {
-            Some(Slot::Free) => {
-                if let Claim::Slot { slot, .. } = claim {
-                    match release_in(reg, Path::new(root))? {
-                        Some(line) if line.starts_with("kept") => out.push(line),
-                        _ => out.push(format!("dropped slot {slot} of {root} (deleted)")),
-                    }
-                } else {
-                    reg.release(root)?;
-                    out.push(format!("dropped db claim of {root} (deleted)"));
-                }
-            }
-            Some(Slot::Orphaned { slot, running, .. }) => {
-                out.push(format!(
-                    "kept slot {slot} of {root} (deleted): {} still running; agent-fleet dev \
-                     down cannot reach it, stop them by hand",
-                    running.join(", ")
-                ));
-            }
-            _ => {}
+        if let Some(gone) = prune_one(reg, root, claim, &procs)? {
+            out.push((root.clone(), gone));
         }
     }
     Ok(out)
+}
+
+/// `None` while the tree is there, or cannot be read: only a tree proven gone loses its claim.
+fn prune_one(reg: &Registry, root: &str, claim: &Claim, procs: &Procs) -> Result<Option<Gone>> {
+    if !matches!(Path::new(root).try_exists(), Ok(false)) {
+        return Ok(None);
+    }
+    let running = match claim {
+        Claim::Slot { slot, .. } => {
+            let state = reg.dir.join(format!("{slot}-{}", id_of(Path::new(root))));
+            running_in(&state, procs)
+        }
+        Claim::Db { .. } => Some(Vec::new()),
+    };
+    // The table cannot run on evidence the host could not provide.
+    let Some(running) = running else {
+        return Ok(Some(Gone::Kept(format!(
+            "kept slot {} of {root} (deleted): processes unknown",
+            claim.slot().unwrap_or_default()
+        ))));
+    };
+    let cur = slot_state(Some(claim), false, running.clone());
+    Ok(match cur.next(SlotEvent::Gone { running }) {
+        Some(Slot::Free) => match claim {
+            Claim::Slot { slot, .. } => Some(match release_in(reg, Path::new(root))? {
+                Some(line) if line.starts_with("kept") => Gone::Kept(line),
+                _ => Gone::Freed(format!("dropped slot {slot} of {root} (deleted)")),
+            }),
+            Claim::Db { .. } => {
+                reg.release(root)?;
+                Some(Gone::Freed(format!("dropped db claim of {root} (deleted)")))
+            }
+        },
+        Some(Slot::Orphaned { slot, running, .. }) => Some(Gone::Kept(format!(
+            "kept slot {slot} of {root} (deleted): {} still running; agent-fleet dev down cannot \
+             reach it, stop them by hand",
+            running.join(", ")
+        ))),
+        _ => None,
+    })
+}
+
+/// `dev prune` for the host's sweep: every claim of this user whose worktree is gone.
+pub fn prune_gone() -> Result<Vec<(String, Gone)>> {
+    // A test's sweep never reaches the claims of whoever runs the tests.
+    if cfg!(test) {
+        return Ok(Vec::new());
+    }
+    let (dir, shared) = dirs()?;
+    prune(&Registry {
+        dir: &dir,
+        shared: &shared,
+    })
+}
+
+/// The claim of the one worktree at `root`, just removed. `None` when it holds none.
+pub fn forget_gone(root: &str) -> Result<Option<Gone>> {
+    let (dir, shared) = dirs()?;
+    let reg = Registry {
+        dir: &dir,
+        shared: &shared,
+    };
+    forget_in(&reg, root)
+}
+
+fn forget_in(reg: &Registry, root: &str) -> Result<Option<Gone>> {
+    let claims = claims_in(reg.dir)?;
+    let Some(claim) = claims.get(root) else {
+        return Ok(None);
+    };
+    prune_one(reg, root, claim, &Procs::read())
 }
 
 pub async fn run(cmd: &Cmd) -> Result<()> {
@@ -1617,7 +1667,7 @@ pub async fn run(cmd: &Cmd) -> Result<()> {
         shared: &shared,
     };
     if let Cmd::Prune = cmd {
-        let lines = prune(&reg)?;
+        let lines: Vec<String> = prune(&reg)?.into_iter().map(|(_, g)| g.line()).collect();
         if lines.is_empty() {
             println!("nothing to prune");
         }
@@ -2328,7 +2378,9 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             let slot = reg.claim(root, 5).unwrap();
             served(&reg, root, slot, service);
         }
-        let lines = prune(&reg).unwrap();
+        let lines: Vec<String> = (prune(&reg).unwrap().into_iter())
+            .map(|(_, g)| g.line())
+            .collect();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines
@@ -2354,6 +2406,41 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             "released slot 3, stopped app"
         );
         assert!(prune(&reg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_removed_tree_loses_its_claim_and_a_running_service_keeps_it() {
+        let (data, shared, live) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let reg = Registry {
+            dir: data.path(),
+            shared: shared.path(),
+        };
+        let live = live.path().display().to_string();
+        let gone = data.path().join("gone").display().to_string();
+        let busy = data.path().join("busy").display().to_string();
+        let pid = group();
+        for (root, service) in [(&live, None), (&gone, None), (&busy, Some(pid))] {
+            let slot = reg.claim(root, 5).unwrap();
+            served(&reg, root, slot, service);
+        }
+        assert_eq!(forget_in(&reg, &live).unwrap(), None, "the tree is there");
+        assert!(matches!(
+            forget_in(&reg, &gone).unwrap(),
+            Some(Gone::Freed(_))
+        ));
+        let kept = forget_in(&reg, &busy).unwrap();
+        assert!(
+            matches!(&kept, Some(Gone::Kept(l)) if l.contains("app still")),
+            "{kept:?}"
+        );
+        assert_eq!(forget_in(&reg, &gone).unwrap(), None, "no claim left");
+        assert_eq!(claims_in(data.path()).unwrap().len(), 2);
+        release_in(&reg, Path::new(&busy)).unwrap();
     }
 
     #[test]
@@ -2404,7 +2491,9 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         };
         let gone = data.path().join("main").display().to_string();
         reg.use_db(&gone, "appdb").unwrap();
-        let lines = prune(&reg).unwrap();
+        let lines: Vec<String> = (prune(&reg).unwrap().into_iter())
+            .map(|(_, g)| g.line())
+            .collect();
         assert_eq!(lines, [format!("dropped db claim of {gone} (deleted)")]);
         assert!(claims_in(data.path()).unwrap().is_empty());
         // And the published name is unpublished on the next write.
