@@ -797,7 +797,7 @@ suite('the tick', {concurrency: availableParallelism()}, () => {
           assert.ok(before > 0, `under the field: ${before}`);
           await field.fill('one\ntwo\nthree');
           assert.ok(Math.abs((await gap()) - before) < 2, 'only moves by what the field grew');
-          const line = (await words.boundingBox())!.height;
+          const line = (await scope.locator('label', {hasText: TICK}).boundingBox())!.height;
           if (width < 600) assert.ok(line >= 44, `a finger's line: ${line}`);
           await words.click();
           assert.ok(!(await tick.isChecked()));

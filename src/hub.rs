@@ -4923,9 +4923,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                // 600 000 until the terminal code became a file of its own (#1767): the page is
-                // about 497 000 since, and the lower limit keeps that.
-                assert!(body.len() < 520_000, "{} bytes on the wire", body.len());
+                // 520 000 while the page was about 511 000. Astryx 0.7.36 brought it to about
+                // 730 000 (#2090): its own motion, gestures and CSS, inside the components used.
+                assert!(body.len() < 740_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),
