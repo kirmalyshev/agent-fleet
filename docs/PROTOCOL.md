@@ -1015,6 +1015,13 @@ the recipient's mail or this host's spool stops it). A `READY` written after an 
 delivery>`, `read`, `dead-lettered` or `dropped`; the board lists unread ones the same way. The
 last three stay in the state for 24 h.
 
+A host's status line (a `HELD`, `IDLE`, `SLOW`, `RATE_LIMIT`, `INFO`, `FYI`, `UNMANAGED` or
+`UNREAD` from a host) is never typed to a working recipient, never left in its mailbox and never
+digested: it waits for the recipient's next `agent-fleet read` (#1162). An `IDLE`, `SLOW` or
+`UNREAD` is also rung once when its recipient is idle or done, which has no next turn to read it
+at (#1930); one ring a pass, as the recipient reads them all on it. The host logs, once per tell
+and reason, why a tell for one of its agents is not rung.
+
 No unread tell is silently discarded. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
 down (`agent.down`) for 10 min (a listing flap that comes back up is not), is a **dead letter**:
 the recipient's host (for an expired one, also the coordinator's host, so a tell to an agent whose
@@ -3968,8 +3975,9 @@ The update is hardened:
   its run mode from `serving` to `draining` — one explicit state behind the one lock the work
   list lives in, so a guard's registration and the mode change cannot slip apart. No new guard
   is handed out: not to a spawn or handoff, not to a removal task (a worktree retire, the disk
-  sweep, the repos' cleans) or a doorbell typing, The restarted process's sweep and
-  delivery loop take these up again; a retire refused here waits for its dead-tree sweep. The host waits until the running ones end, then moves to
+  sweep, the repos' cleans). A doorbell is still typed while the drain waits for other work and
+  more than a minute of it is left, and the drain then waits for that ring too (#1930); after that,
+  none is. The restarted process's sweep and delivery loop take these up again; a retire refused here waits for its dead-tree sweep. The host waits until the running ones end, then moves to
   `exiting` and exits. It waits at most 10 minutes (under the
   15 at which a spawn request is answered `expired`, so one that arrived as the drain began is
   still fresh for the new process), then tells the root coordinator what was cut off and exits
