@@ -169,6 +169,132 @@ pub fn report(found: &[(Script, Found)]) -> String {
     out
 }
 
+/// A script longer than this, beside a `dev` that cleans, likely repeats that tool (#2027).
+const LONG_SCRIPT_LINES: usize = 30;
+
+/// Whether the text of a script has a `clean` subcommand, as far as its lines tell: a case arm,
+/// a quoted name or a function.
+fn has_clean(script: &str) -> bool {
+    script.lines().map(str::trim).any(|l| {
+        // `ls | clean)` is `ls|clean)`.
+        let l = l.split('|').map(str::trim).collect::<Vec<_>>().join("|");
+        !l.starts_with('#')
+            && (l.starts_with("clean)")
+                || l.starts_with("clean|")
+                || [
+                    "in clean)",
+                    "in clean|",
+                    "|clean)",
+                    "|clean|",
+                    "\"clean\"",
+                    "'clean'",
+                    "clean()",
+                    "cmd_clean",
+                    "def clean",
+                ]
+                .iter()
+                .any(|p| l.contains(p)))
+    })
+}
+
+/// Whether `./dev` of `checkout`, or a script of the checkout it hands over to with `exec`, has
+/// `clean`. It only reads them.
+fn dev_cleans(checkout: &Path) -> bool {
+    let Ok(dev) = std::fs::read_to_string(checkout.join("dev")) else {
+        return false;
+    };
+    let Ok(root) = checkout.canonicalize() else {
+        return false;
+    };
+    has_clean(&dev)
+        || dev
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("exec "))
+            .flat_map(|l| l.split([' ', '\t', '"', '\'', ')']))
+            // `$(dirname "$0")/x` and `$ROOT/x` are `x` of the checkout.
+            .map(|w| match w.strip_prefix('$') {
+                Some(var) => var.split_once('/').map_or("", |(_, rest)| rest),
+                None => w.trim_start_matches('/'),
+            })
+            .filter(|w| !w.is_empty())
+            .filter_map(|w| root.join(w).canonicalize().ok())
+            .filter(|p| p.starts_with(&root))
+            .any(|p| std::fs::read_to_string(p).is_ok_and(|s| has_clean(&s)))
+}
+
+/// The warnings of `repo check`: each `.agent-fleet/*.sh` of `checkout` that is long while its
+/// `./dev` has `clean`.
+pub fn long_scripts(checkout: &Path) -> String {
+    if !dev_cleans(checkout) {
+        return String::new();
+    }
+    let mut long: Vec<(String, usize)> = std::fs::read_dir(checkout.join(".agent-fleet"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let lines = std::fs::read_to_string(e.path()).ok()?.lines().count();
+            (name.ends_with(".sh") && lines > LONG_SCRIPT_LINES).then_some((name, lines))
+        })
+        .collect();
+    long.sort();
+    long.iter()
+        .map(|(name, lines)| {
+            format!(
+                "  warning: .agent-fleet/{name} is {lines} lines and likely repeats `./dev clean`: \
+                 call `./dev`, and add what it lacks there\n"
+            )
+        })
+        .collect()
+}
+
+/// The line by which a new script says where its owner accepted it (#2027).
+const ACCEPTED: &str = "# agent-fleet:accepted ";
+
+/// The warnings of `repo check`: each `.agent-fleet/*.sh` of `checkout` that the default branch
+/// lacks and that carries neither `ACCEPTED` nor the sample's line. None while `origin/HEAD` is
+/// not known.
+pub fn new_scripts(checkout: &Path) -> String {
+    let git = |args: &[&str]| {
+        crate::git::command(checkout, args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !git(&["rev-parse", "--verify", "-q", "origin/HEAD"]) {
+        return String::new();
+    }
+    let mut new: Vec<String> = std::fs::read_dir(checkout.join(".agent-fleet"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".sh"))
+        .filter(|name| {
+            !git(&[
+                "cat-file",
+                "-e",
+                &format!("origin/HEAD:.agent-fleet/{name}"),
+            ])
+        })
+        .filter(|name| {
+            std::fs::read_to_string(checkout.join(".agent-fleet").join(name)).is_ok_and(|text| {
+                !text.contains("agent-fleet:sample")
+                    && !text.lines().any(|l| l.starts_with(ACCEPTED))
+            })
+        })
+        .collect();
+    new.sort();
+    new.iter()
+        .map(|name| {
+            format!(
+                "  warning: .agent-fleet/{name} is a new file nobody accepted: the owner says \
+                 yes to exactly this file, then it carries `{ACCEPTED}<where>`\n"
+            )
+        })
+        .collect()
+}
+
 /// The repositories `repo check` looks at: the connected ones, and `here`, the slug and top of
 /// the checkout one stands in, when the file does not name it. With `one`, that one alone.
 pub fn to_check(
@@ -369,6 +495,69 @@ mod tests {
         let a = to_check(file.clone(), here("o/a"), Some("o/a"));
         assert_eq!(a["o/a"], PathBuf::from("/a"));
         assert!(to_check(file, here("o/b"), Some("o/c")).is_empty());
+    }
+
+    #[test]
+    fn a_long_script_beside_a_dev_that_cleans_is_warned_of() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |rel: &str| d.path().join(rel);
+        std::fs::create_dir(at(".agent-fleet")).unwrap();
+        std::fs::write(at(".agent-fleet/lib.sh"), "x\n".repeat(31)).unwrap();
+        std::fs::write(at(".agent-fleet/retire.sh"), "x\n".repeat(30)).unwrap();
+        std::fs::write(at(".agent-fleet/brief.md"), "x\n".repeat(99)).unwrap();
+        assert_eq!(long_scripts(d.path()), "", "no dev");
+        std::fs::write(at("dev"), "# clean) is not here\ncargo clean\n").unwrap();
+        assert_eq!(long_scripts(d.path()), "", "a dev with no clean");
+        std::fs::write(at("dev"), "case $1 in\n  clean) rm -r out ;;\nesac\n").unwrap();
+        let said = long_scripts(d.path());
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains(".agent-fleet/lib.sh is 31 lines"), "{said}");
+    }
+
+    #[test]
+    fn a_clean_is_told_from_a_spaced_arm_and_from_the_script_dev_execs() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |rel: &str| d.path().join(rel);
+        std::fs::create_dir(at(".agent-fleet")).unwrap();
+        std::fs::write(at(".agent-fleet/retire.sh"), "x\n".repeat(31)).unwrap();
+        for dev in [
+            "case $1 in ls | clean)\n;;\nesac\n",
+            "case $1 in clean | ls)\n;;\nesac\n",
+        ] {
+            std::fs::write(at("dev"), dev).unwrap();
+            assert_ne!(long_scripts(d.path()), "", "{dev}");
+        }
+        std::fs::create_dir(at("scripts")).unwrap();
+        std::fs::write(at("scripts/dev.sh"), "case $1 in\n  clean) ;;\nesac\n").unwrap();
+        for dev in [
+            "exec sh \"$(dirname \"$0\")/scripts/dev.sh\" \"$@\"\n",
+            "exec \"${ROOT}/scripts/dev.sh\" \"$@\"\n",
+            "exec ./scripts/dev.sh\n",
+        ] {
+            std::fs::write(at("dev"), dev).unwrap();
+            assert_ne!(long_scripts(d.path()), "", "{dev}");
+        }
+        // A script outside the checkout is not read.
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), "clean)\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), at("scripts/out.sh")).unwrap();
+        std::fs::write(at("dev"), "exec sh scripts/out.sh\n").unwrap();
+        assert_eq!(long_scripts(d.path()), "");
+    }
+
+    #[test]
+    fn a_new_script_nobody_accepted_is_warned_of() {
+        let d = repo();
+        let at = |rel: &str| d.path().join(".agent-fleet").join(rel);
+        std::fs::create_dir(d.path().join(".agent-fleet")).unwrap();
+        std::fs::write(at("old.sh"), "x\n").unwrap();
+        commit(d.path());
+        std::fs::write(at("new.sh"), "x\n").unwrap();
+        std::fs::write(at("yes.sh"), "# agent-fleet:accepted ask 1\n").unwrap();
+        std::fs::write(at("sample.sh"), Script::Left.sample()).unwrap();
+        let said = new_scripts(d.path());
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains(".agent-fleet/new.sh"), "{said}");
     }
 
     #[test]

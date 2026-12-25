@@ -7178,6 +7178,46 @@
           ],
           "type": "string"
         },
+        "GivenPhase": {
+          "description": "Where a task from the board stands, but for what its agents' tasks say (#1902).\n\n| from \\ move | link an agent | answer |\n|---|---|---|\n| `Open` | `Open` | `Answered` |\n| `Answered` | refused | refused |",
+          "oneOf": [
+            {
+              "description": "What came of it is what its agents' tasks say.",
+              "properties": {
+                "kind": {
+                  "const": "open",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The coordinator found nothing to do, and said so.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "answered",
+                  "type": "string"
+                },
+                "words": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "words",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "GivenWork": {
           "description": "One task given on the board.",
           "properties": {
@@ -7195,6 +7235,9 @@
                 "string",
                 "null"
               ]
+            },
+            "phase": {
+              "$ref": "#/$defs/GivenPhase"
             },
             "press": {
               "description": "The `ref` of the `TASK` itself: a `GO` may name the work by it.",
@@ -7551,6 +7594,10 @@
                 "string",
                 "null"
               ]
+            },
+            "session": {
+              "description": "The herdr session the host runs agents in: the project of its report. It runs no other\nsession's requests (#1902).",
+              "type": "string"
             },
             "started": {
               "description": "When the host process started: that report's time less its `uptime_s`.",

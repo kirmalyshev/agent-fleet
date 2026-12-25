@@ -1,9 +1,12 @@
 //! Whether CI on a base branch is red (#1433). PRs take their macOS check after the merge,
 //! so a red branch is told to the leads and the coordinator, and `agent-fleet merge` takes only
-//! its fix. Read from GitHub each time: nothing is stored. A failed job is cleared by the same
-//! job passing on a newer commit, or by a whole green run.
+//! its fix. Read from GitHub each time: the only thing kept is the jobs of finished runs
+//! ([`Cache`]). A failed job is cleared by the same job passing on a newer commit, or by a whole
+//! green run.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -74,6 +77,59 @@ pub struct Ci {
     pub red: Vec<Red>,
     /// Newer than the failure or the green run that decided, so still owed a re-run.
     pub dropped: Vec<Dropped>,
+    /// What was not read, where a failure could hide: said by whoever asked.
+    pub unread: Vec<String>,
+}
+
+/// How many push runs are listed; older ones are not looked at.
+const LISTED: usize = 50;
+
+/// The jobs of finished runs, which never change; a re-run is a new attempt, so another key.
+/// [`Cache::save`] writes only what was asked for since [`Cache::load`], so nothing piles up.
+#[derive(Default)]
+pub struct Cache {
+    old: BTreeMap<String, Value>,
+    used: Mutex<BTreeMap<String, Value>>,
+}
+
+impl Cache {
+    /// An absent or unreadable file is an empty cache.
+    pub fn load(path: &Path) -> Self {
+        let old = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        Cache {
+            old: old.unwrap_or_default(),
+            used: Mutex::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&*self.used.lock().unwrap())?)
+            .with_context(|| tmp.display().to_string())?;
+        std::fs::rename(&tmp, path).with_context(|| path.display().to_string())
+    }
+
+    /// The jobs of one run of the list; `None` when GitHub did not give them.
+    async fn jobs(&self, bin: &str, repo: &str, run: &Value) -> Option<Value> {
+        let id = id_of(run);
+        let key = format!("{repo} {id} {}", run["attempt"]);
+        let finished = run["status"] == "completed";
+        let kept = self.old.get(&key).filter(|_| finished).cloned();
+        let found = match kept {
+            Some(v) => v,
+            None => {
+                let path = format!("repos/{repo}/actions/runs/{id}/jobs?per_page=100");
+                let out = crate::gh::text(bin, &["api", &path]).await.ok()?;
+                serde_json::from_str(&out).ok()?
+            }
+        };
+        if finished && listed(&found).is_some() {
+            self.used.lock().unwrap().insert(key, found.clone());
+        }
+        Some(found)
+    }
 }
 
 fn failed(run: &Value) -> bool {
@@ -215,13 +271,14 @@ async fn requires_checks(bin: &str, repo: &str, branch: &str) -> Result<bool> {
 }
 
 /// What CI says of `repo`'s `branch`, for a repository with a `[merge] gate`: nothing when the
-/// branch requires no status check, for then the gate alone decides. The jobs are read only for
-/// a workflow with a failed run since its last green one, and then of every run since: a
-/// running or cancelled run may hold the pass, or the next failure. Jobs that cannot be read
-/// leave a failed run failed.
-pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
+/// branch requires no status check, for then the gate alone decides. The jobs are read of every
+/// run since a workflow's last green one that failed, was cancelled or is still going: a run
+/// ends `cancelled` with a failed job in it when another of its jobs was replaced. Jobs that
+/// cannot be read leave a failed run failed, and are named in [`Ci::unread`].
+pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<Ci> {
     let runs = |args: &'static [&'static str], extra: Vec<String>| async move {
-        let mut all = vec!["run", "list", "-R", repo, "--limit", "50"];
+        let limit = LISTED.to_string();
+        let mut all = vec!["run", "list", "-R", repo, "--limit", &limit];
         all.extend(args);
         all.extend(extra.iter().map(String::as_str));
         let out = crate::gh::text(bin, &all).await?;
@@ -232,16 +289,18 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
             "--event",
             "push",
             "--json",
-            "workflowName,conclusion,headSha,databaseId",
+            "workflowName,conclusion,status,attempt,headSha,databaseId",
         ],
         vec!["--branch".into(), branch.into()],
     )
     .await?;
-    // Nothing failed: no second call.
-    if !push.as_array().is_some_and(|a| {
-        a.iter()
-            .any(|r| !matches!(r["conclusion"].as_str(), Some("success" | "cancelled" | "")))
-    }) {
+    let runs_of = push.as_array().map(Vec::as_slice).unwrap_or_default();
+    // Each workflow's newest run is green: no second call.
+    let workflows: BTreeSet<&str> = runs_of.iter().map(name_of).collect();
+    if workflows
+        .iter()
+        .all(|w| since_green(runs_of, w).0.is_empty())
+    {
         return Ok(Ci::default());
     }
     // Asked only now: a green branch costs no further call.
@@ -253,7 +312,6 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
         Vec::new(),
     )
     .await?;
-    let runs = push.as_array().map(Vec::as_slice).unwrap_or_default();
     let checks_prs: BTreeSet<&str> = pulls
         .as_array()
         .into_iter()
@@ -262,17 +320,28 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
         .collect();
     let mut dropped = Vec::new();
     let mut jobs = BTreeMap::new();
+    let mut unread = Vec::new();
     for workflow in checks_prs {
-        let (newer, _) = since_green(runs, workflow);
-        if !newer.iter().any(|r| failed(r)) {
-            continue;
+        let (newer, green) = since_green(runs_of, workflow);
+        let of_it = runs_of.iter().filter(|r| name_of(r) == workflow).count();
+        if green.is_none() && of_it > 0 && runs_of.len() >= LISTED {
+            unread.push(format!(
+                "{workflow}: no green run among the last {LISTED}; older runs are not read"
+            ));
         }
         let mut decided = false;
         for r in newer {
+            let cancelled_or_going = matches!(r["conclusion"].as_str(), Some("cancelled" | ""));
+            if !failed(r) && !cancelled_or_going {
+                continue;
+            }
             let run = id_of(r);
-            let path = format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100");
-            let found = crate::gh::text(bin, &["api", &path]).await.ok();
-            let found = found.and_then(|o| serde_json::from_str::<Value>(&o).ok());
+            let found = cache.jobs(bin, repo, r).await;
+            if found.as_ref().and_then(listed).is_none() {
+                unread.push(format!(
+                    "{workflow}: the jobs of run {run} were not read whole; a failed job there may be missed"
+                ));
+            }
             if failed(r) && !decided {
                 match found.as_ref().filter(|j| no_job_failed(j)) {
                     // A re-run would help a cancelled job, not a refused one: only it is told.
@@ -298,6 +367,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str) -> Result<Ci> {
     Ok(Ci {
         red: judge(&push, &pulls, &jobs),
         dropped,
+        unread,
     })
 }
 
@@ -307,11 +377,12 @@ pub async fn read_gated(
     bin: &str,
     repo: &str,
     machine: &crate::fleet_config::MergeConfig,
+    cache: &Cache,
 ) -> Result<Option<(String, Ci)>> {
     let path = format!("repos/{repo}");
     let branch = crate::gh::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
     let branch = branch.trim().to_string();
-    let ci = read(bin, repo, &branch).await?;
+    let ci = read(bin, repo, &branch, cache).await?;
     // The config is read only when there is something to say.
     if ci == Ci::default()
         || crate::merge::config(bin, repo, &branch, machine)
@@ -596,14 +667,32 @@ esac
             ..Default::default()
         };
         let open = crate::fleet_config::MergeConfig::default();
-        assert_eq!(read_gated(gh, "o/r", &open).await.unwrap(), None);
-        let (branch, ci) = read_gated(gh, "o/r", &gated).await.unwrap().unwrap();
+        assert_eq!(
+            read_gated(gh, "o/r", &open, &Cache::default())
+                .await
+                .unwrap(),
+            None
+        );
+        let (branch, ci) = read_gated(gh, "o/r", &gated, &Cache::default())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((branch.as_str(), ci.red.len()), ("main", 1));
         // The repository's own file wins wholesale over the machine's.
         std::fs::write(&file, "[merge]\n").unwrap();
-        assert_eq!(read_gated(gh, "o/r", &gated).await.unwrap(), None);
+        assert_eq!(
+            read_gated(gh, "o/r", &gated, &Cache::default())
+                .await
+                .unwrap(),
+            None
+        );
         std::fs::write(&file, "[merge]\ngate = \"gate.sh\"\n").unwrap();
-        assert!(read_gated(gh, "o/r", &open).await.unwrap().is_some());
+        assert!(
+            read_gated(gh, "o/r", &open, &Cache::default())
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -631,16 +720,23 @@ esac
         for rules in ["echo '[]'", free] {
             crate::write_script(&gh, &script(rules));
             assert_eq!(
-                read(bin, "o/r", "main").await.unwrap(),
+                read(bin, "o/r", "main", &Cache::default()).await.unwrap(),
                 Ci::default(),
                 "{rules}"
             );
         }
         // A ruleset requires checks as protection does, and one that cannot be read is no proof.
         crate::write_script(&gh, &script(&format!("echo '{ruled}'")));
-        assert_eq!(read(bin, "o/r", "main").await.unwrap().red.len(), 1);
+        assert_eq!(
+            read(bin, "o/r", "main", &Cache::default())
+                .await
+                .unwrap()
+                .red
+                .len(),
+            1
+        );
         crate::write_script(&gh, &script("exit 1"));
-        assert!(read(bin, "o/r", "main").await.is_err());
+        assert!(read(bin, "o/r", "main", &Cache::default()).await.is_err());
     }
 
     /// A run's jobs as `name`, `conclusion` pairs; each ran a step.
@@ -786,6 +882,147 @@ esac
         assert!(!no_job_failed(&json!({})));
     }
 
+    /// `gh` for a branch that requires checks: `push` runs, and each run's jobs from the file
+    /// of its id beside it; a run with no file cannot be read. Every jobs call is logged.
+    struct Gh {
+        dir: tempfile::TempDir,
+    }
+
+    impl Gh {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path().display();
+            let script = format!(
+                r#"#!/bin/sh
+case "$*" in
+  *"--event push"*) cat {at}/push ;;
+  *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
+  "api repos/o/r/branches/main") echo '{{"protection":{{"required_status_checks":{{"contexts":["build"]}}}}}}' ;;
+  *actions/runs/*) id=${{2#*actions/runs/}}; id=${{id%%/*}}; echo $id >> {at}/asked; cat {at}/$id ;;
+  *) exit 3 ;;
+esac
+"#
+            );
+            crate::write_script(&dir.path().join("gh"), &script);
+            Gh { dir }
+        }
+
+        /// Newest first: `conclusion`, run id, attempt.
+        fn push(&self, runs: &[(&str, u64, u64)]) {
+            let runs: Vec<Value> = runs
+                .iter()
+                .map(|(c, id, attempt)| {
+                    let status = if c.is_empty() {
+                        "in_progress"
+                    } else {
+                        "completed"
+                    };
+                    let mut r = run("ci", c, &format!("sha{id}"), *id);
+                    r["status"] = status.into();
+                    r["attempt"] = (*attempt).into();
+                    r
+                })
+                .collect();
+            std::fs::write(self.dir.path().join("push"), json!(runs).to_string()).unwrap();
+        }
+
+        fn jobs_of(&self, id: u64, of: &Value) {
+            std::fs::write(self.dir.path().join(id.to_string()), of.to_string()).unwrap();
+        }
+
+        async fn read(&self, cache: &Cache) -> Ci {
+            let gh = self.dir.path().join("gh");
+            read(gh.to_str().unwrap(), "o/r", "main", cache)
+                .await
+                .unwrap()
+        }
+
+        /// The runs whose jobs were asked for since the last call of this.
+        fn asked(&self) -> Vec<String> {
+            let file = self.dir.path().join("asked");
+            let got = std::fs::read_to_string(&file).unwrap_or_default();
+            let _ = std::fs::remove_file(file);
+            got.lines().map(String::from).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_in_a_cancelled_or_running_run_is_red() {
+        let gh = Gh::new();
+        let web_red = ran(&[("web", "failure"), ("mac", "cancelled")]);
+        for conclusion in ["cancelled", ""] {
+            gh.push(&[(conclusion, 2, 1), ("success", 1, 1)]);
+            gh.jobs_of(2, &web_red);
+            let ci = gh.read(&Cache::default()).await;
+            assert_eq!(ci.red[0].failed, ["sha2"], "{conclusion:?}");
+            assert_eq!(ci.red[0].jobs, ["web"]);
+            assert!(ci.unread.is_empty());
+        }
+        // The same job green in a newer run clears it, cancelled or not.
+        gh.push(&[("cancelled", 3, 1), ("cancelled", 2, 1), ("success", 1, 1)]);
+        gh.jobs_of(3, &ran(&[("web", "success"), ("mac", "cancelled")]));
+        gh.jobs_of(2, &web_red);
+        assert!(gh.read(&Cache::default()).await.red.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_job_alone_or_one_that_got_no_machine_makes_nothing_red() {
+        let gh = Gh::new();
+        gh.push(&[("cancelled", 3, 1), ("cancelled", 2, 1), ("success", 1, 1)]);
+        // The Mac job replaced while it waited, and one GitHub refused a machine.
+        let replaced = json!({"name": "mac", "conclusion": "cancelled", "steps": []});
+        let refused =
+            json!({"name": "web", "conclusion": "failure", "runner_name": "", "steps": []});
+        gh.jobs_of(3, &jobs(&[replaced]));
+        gh.jobs_of(2, &jobs(&[refused]));
+        assert_eq!(gh.read(&Cache::default()).await, Ci::default());
+    }
+
+    #[tokio::test]
+    async fn the_jobs_of_a_finished_run_are_asked_once_and_a_rerun_is_read_anew() {
+        let gh = Gh::new();
+        let file = gh.dir.path().join("ci-jobs.json");
+        gh.push(&[("", 3, 1), ("cancelled", 2, 1), ("success", 1, 1)]);
+        gh.jobs_of(3, &ran(&[("web", "")]));
+        gh.jobs_of(2, &ran(&[("web", "failure")]));
+        let tick = async || {
+            let cache = Cache::load(&file);
+            let ci = gh.read(&cache).await;
+            cache.save(&file).unwrap();
+            ci
+        };
+        assert_eq!(tick().await.red.len(), 1);
+        assert_eq!(gh.asked(), ["3", "2"]);
+        // The finished run is kept, the running one is not.
+        assert_eq!(tick().await.red.len(), 1);
+        assert_eq!(gh.asked(), ["3"]);
+        // A re-run has the same id and other jobs.
+        gh.push(&[("cancelled", 2, 2), ("success", 1, 1)]);
+        gh.jobs_of(2, &ran(&[("web", "success")]));
+        assert!(tick().await.red.is_empty());
+        assert_eq!(gh.asked(), ["2"]);
+        // What was not asked for again is dropped from the file.
+        gh.push(&[("success", 4, 1)]);
+        tick().await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+    }
+
+    #[tokio::test]
+    async fn what_was_not_read_is_said() {
+        let gh = Gh::new();
+        gh.push(&[("cancelled", 2, 1), ("success", 1, 1)]);
+        let ci = gh.read(&Cache::default()).await;
+        assert!(ci.red.is_empty());
+        assert!(ci.unread[0].contains("jobs of run 2"), "{:?}", ci.unread);
+        // A list with no green run in it may have left an older failure out.
+        let many: Vec<(&str, u64, u64)> =
+            (1..=LISTED as u64).map(|id| ("skipped", id, 1)).collect();
+        gh.push(&many);
+        let ci = gh.read(&Cache::default()).await;
+        assert_eq!(ci.unread.len(), 1, "{:?}", ci.unread);
+        assert!(ci.unread[0].contains("older runs are not read"));
+    }
+
     #[tokio::test]
     async fn a_dropped_run_is_passed_over_for_the_next_older_one_and_told_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -813,14 +1050,14 @@ esac
         };
         let bin = gh.to_str().unwrap();
         crate::write_script(&gh, &script(&format!("echo '{dropped}'")));
-        let ci = read(bin, "o/r", "main").await.unwrap();
+        let ci = read(bin, "o/r", "main", &Cache::default()).await.unwrap();
         assert!(ci.red.is_empty(), "{ci:?}");
         assert_eq!(ci.dropped.len(), 2);
 
         // Jobs that cannot be read leave the run failed.
         for older in [format!("echo '{real}'"), "exit 1".into()] {
             crate::write_script(&gh, &script(&older));
-            let ci = read(bin, "o/r", "main").await.unwrap();
+            let ci = read(bin, "o/r", "main", &Cache::default()).await.unwrap();
             assert_eq!(ci.red[0].failed, ["cccccccccc"], "{older}");
             assert_eq!(ci.red[0].run, 3);
             assert_eq!(ci.dropped.len(), 1);
@@ -834,7 +1071,7 @@ esac
             &script(&format!("echo '{refused}'"))
                 .replace(&dropped.to_string(), &refused.to_string()),
         );
-        let ci = read(bin, "o/r", "main").await.unwrap();
+        let ci = read(bin, "o/r", "main", &Cache::default()).await.unwrap();
         assert_eq!(ci, Ci::default());
         crate::write_script(&gh, &script("exit 1"));
 
@@ -852,7 +1089,7 @@ esac
             };
             s.apply(&Envelope::new(by, "p", body).into_event());
         }
-        let ci = read(bin, "o/r", "main").await.unwrap();
+        let ci = read(bin, "o/r", "main", &Cache::default()).await.unwrap();
         let got = dropped_rings(&s, "o/r", "main", &ci.dropped, &[]);
         assert!(got[0].text.contains("gh run rerun 4 --failed -R o/r"));
         assert!(dropped_rings(&s, "o/r", "main", &ci.dropped, &got).is_empty());
