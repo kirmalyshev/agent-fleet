@@ -143,7 +143,7 @@ export function useTaskTruth(board: Board | null, askedAt: number) {
   useEffect(() => {
     if (!board) return;
     const rows = Object.values(all).filter(a => a.ask.startsWith(SETUP));
-    answers.seen(rows.map(a => ({id: a.ask, answer: board.given?.repos?.some(r => r.waits === a.press || r.agent) ? {answer: a.answer} : undefined}) as Item), askedAt);
+    answers.seen(rows.map(a => ({id: a.ask, answer: board.given?.repos?.some(r => a.ask === SETUP + r.repo && (r.waits === a.press || r.agent)) ? {answer: a.answer} : undefined}) as Item), askedAt);
   }, [board, all, askedAt]);
   useEffect(() => {
     if (!board) return;

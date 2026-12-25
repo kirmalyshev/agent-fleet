@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {cleanupTask} from '../src/cleanup.ts';
 import {STATS, rest} from './fleetFixture.ts';
-import {soon} from './clock.ts';
+import {polled, soon} from './clock.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 const REPO = 'acme/storefront-checkout-and-payments-service';
@@ -92,6 +92,23 @@ test('an older hub gives no repositories, and the filter keeps an open question'
   await open('#tab=hosts&token=good', {}, async tab => {
     await tab.getByText('mini').first().waitFor();
     assert.equal(await tab.getByText('Repositories').count(), 0);
+  });
+});
+
+test('a refusal stays while another repository has its agent, and under a filter', () => {
+  data.given.repos = [served({repo: 'acme/a', agent: 'agent:studio/a/scripts-acme-a'}), served({repo: 'acme/b'})];
+  return open('#tab=hosts&token=good', {}, async tab => {
+    await tab.route('**/board/task', route => route.fulfill({status: 409, json: {error: 'refused by the hub'}}));
+    await button(tab, 'Set up cleanup…').click();
+    await tab.clock.runFor(1000);
+    await button(tab, 'Start it').click();
+    await tab.getByText('Not sent: refused by the hub').waitFor();
+    // Past a poll asked after the refusal.
+    await polled(tab);
+    await polled(tab);
+    await tab.getByPlaceholder('Filter').fill('acme/a');
+    await tab.getByText('Not sent: refused by the hub').waitFor();
+    assert.equal(await button(tab, 'Try again').count(), 1);
   });
 });
 

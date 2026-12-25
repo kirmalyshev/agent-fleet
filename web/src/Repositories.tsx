@@ -125,9 +125,12 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
 /** Nothing with no repository, or with a hub that gives none. The filter keeps an open question. */
 export function Repositories({given, filter}: {given: Board['given']; filter: string}) {
   const open = useKept().open;
+  const presses = useAnswers();
   const all = given?.repos ?? [];
   if (!all.length) return null;
-  const shown = all.filter(r => open[`${SETUP}${r.repo}`] || matches(filter, r.repo, ...r.hosts));
+  // A question, and a press on its way or refused, stay whatever the filter says.
+  const isHeld = (ask: string) => open[ask] || presses[ask]?.phase === 'saving' || presses[ask]?.phase === 'failed';
+  const shown = all.filter(r => isHeld(`${SETUP}${r.repo}`) || matches(filter, r.repo, ...r.hosts));
   if (!shown.length) return null;
   return (
     <VStack gap={2} data-repositories="">
