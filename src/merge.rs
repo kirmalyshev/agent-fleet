@@ -21,6 +21,7 @@ use crate::fleet_config::MergeConfig as Config;
 use crate::git::{answer as git, scrub_git_env};
 use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
+mod labels;
 mod rebuild;
 mod serve;
 pub(crate) mod stack;
@@ -2057,6 +2058,7 @@ async fn admit(a: &Ask<'_>, pr: &Pr, say: &(dyn Fn(String) + Sync)) -> Result<Ad
     let mut proven = HashSet::new();
     let approved_sha = approved(a, a.hub, &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
+    labels::hold(a, &approved_sha, &cfg.merge.label_checks).await?;
     pins(a, &pr.base, say).await?;
     Ok(Admitted { head, cfg, proven })
 }
@@ -2174,6 +2176,7 @@ pub(crate) async fn run_detaching(
     };
     let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
+    labels::hold(a, &approved_sha, &cfg.merge.label_checks).await?;
     if gated {
         main_gate(a, &pr.base, say).await?;
     }
@@ -2538,6 +2541,11 @@ case "$*" in
   "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
   "api -X POST repos/o/r/actions/jobs/"*"/rerun") touch $d/rerun; rm -f $d/polls; echo '{{}}' ;;
   "api -X POST repos/o/r/issues/7/comments"*) echo "$*" >> $d/comment_posts; echo '{{}}' ;;
+  "pr view 7 -R o/r --json labels --jq .labels[].name")
+    if [ -f $d/labels_read ] && [ -f $d/labels2 ]; then cat $d/labels2; else cat $d/labels; fi
+    touch $d/labels_read ;;
+  "api repos/o/r/commits/"*"/check-runs?per_page=100&check_name="*)
+    cat "$d/${{2##*=}}" ;;
   "pr merge 7"*) touch $d/merged; echo merged ;;
   *) echo "fake gh: unexpected $*" >&2; exit 3 ;;
 esac
@@ -2581,7 +2589,11 @@ esac
         fn head(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("head")).unwrap()
         }
-        async fn run(&self, sha: &str, allow: Option<&str>) -> (Result<Merged>, Vec<String>) {
+        pub(super) async fn run(
+            &self,
+            sha: &str,
+            allow: Option<&str>,
+        ) -> (Result<Merged>, Vec<String>) {
             let state = verdict_state(&self.head());
             self.run_review(sha, allow, None, Some(&state)).await
         }
