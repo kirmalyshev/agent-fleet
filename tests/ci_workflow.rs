@@ -51,9 +51,9 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     let macos = macos_job(&text);
     assert!(
         macos.contains(
-            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: false\n"
+            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
         ),
-        "main's macOS jobs run one at a time, and a running one finishes"
+        "main's macOS jobs run one at a time and a running one finishes; a PR's newer run stops the older"
     );
     let runner = macos
         .lines()

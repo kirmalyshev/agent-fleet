@@ -127,10 +127,12 @@ jobs:
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
     runs-on: macos-26-intel
     # One at a time on main: the running one finishes, and a newer push replaces the waiting
-    # one, whose run then ends `cancelled`, which says nothing about its commit.
+    # one, whose run then ends `cancelled`, which says nothing about its commit. On a PR the newer
+    # run stops the older one's job: left running, it held the newer one back for the whole Mac
+    # time, as when the label `mac` came with the opening and made two runs (#1563).
     concurrency:
       group: build-macos-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     # One run each with the dependencies built (23 Dec): ARM, Clippy 52 s and tests 343 s;
     # Intel with debug info, 149 s and 609 s, and the median of 60 PR and main jobs that day
     # was 250 s and 740 s. Cold, without debug info: ARM 92 s and 365 s, Intel 334 s and 718 s.
