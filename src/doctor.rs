@@ -1206,10 +1206,9 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
         .collect()
 }
 
-/// `ownerless` (#1830): each linked worktree on `host` that no agent is in, no spawn record names
-/// and no mark gives an owner, with its size and what holds it. A name that fits one agent is
-/// only the likely maker, not a proof (#1210).
-pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
+/// The linked worktrees on `host` that no agent is in, no spawn record names and no mark gives
+/// an owner (#1830), by their key in the state.
+pub(crate) fn ownerless<'a>(s: &'a State, host: &str) -> Vec<(&'a String, &'a Worktree)> {
     let workers = workers(s);
     s.worktrees
         .iter()
@@ -1226,24 +1225,40 @@ pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
                 // Gone from disk: nothing to own or free.
                 && std::path::Path::new(path).join(".git").exists()
         })
+        .collect()
+}
+
+/// What holds the tree at `path` on `host`: unsaved work and running processes.
+pub(crate) fn holds(s: &State, host: &str, path: &str) -> String {
+    let key = crate::state::worktree_key(host, path);
+    let mut held = Vec::new();
+    if let Some(w) = s.worktrees.get(&key) {
+        if w.state.unpushed > 0 {
+            held.push(format!("{} unpushed commits", w.state.unpushed));
+        }
+        if w.state.dirty > 0 {
+            held.push(format!("{} uncommitted files", w.state.dirty));
+        }
+    }
+    if let Some(p) = s.worktree_procs.get(&key).filter(|p| p.procs.procs > 0) {
+        held.push(format!("running {}", p.procs.names.join(", ")));
+    }
+    match held.is_empty() {
+        true => "nothing unsaved, no process".to_string(),
+        false => held.join(", "),
+    }
+}
+
+/// `ownerless`: each of `ownerless`, with its size and what holds it. A name that fits one agent
+/// is only the likely maker, not a proof (#1210).
+pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
+    ownerless(s, host)
+        .into_iter()
         .map(|(k, w)| {
             let path = std::path::Path::new(&w.state.path);
             let (bytes, exact) = crate::tmpdir::size_known(path);
             let at_least = if exact { "" } else { "at least " };
-            let mut held = Vec::new();
-            if w.state.unpushed > 0 {
-                held.push(format!("{} unpushed commits", w.state.unpushed));
-            }
-            if w.state.dirty > 0 {
-                held.push(format!("{} uncommitted files", w.state.dirty));
-            }
-            if let Some(p) = s.worktree_procs.get(k).filter(|p| p.procs.procs > 0) {
-                held.push(format!("running {}", p.procs.names.join(", ")));
-            }
-            let held = match held.is_empty() {
-                true => "nothing unsaved, no process".to_string(),
-                false => held.join(", "),
-            };
+            let held = holds(s, host, &w.state.path);
             let maker = path
                 .file_name()
                 .and_then(|n| crate::cache::tree_owner(s, n.to_str()?))
