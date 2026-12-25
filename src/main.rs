@@ -1,6 +1,7 @@
 mod adopt;
 mod agent_id;
 mod asklog;
+mod assess;
 mod batch;
 mod behind;
 mod bench;
@@ -882,6 +883,23 @@ async fn main() -> Result<()> {
         Cmd::Sweep { .. } => return cli::teardown::sweep(&ctx, now).await,
         Cmd::Leads { repo, work } => {
             return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
+        }
+        Cmd::Assess {
+            db, truth, json, ..
+        } => {
+            let records = assess::records(&store::Store::open_readonly(db)?.all()?);
+            let truth = truth.as_deref().map(assess::read_truth).transpose()?;
+            let s = assess::score(
+                &assess::Rules::shipped(),
+                &records,
+                records.len() / 3,
+                &truth.unwrap_or_default(),
+            );
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                print!("{}", assess::render(&s));
+            }
         }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;

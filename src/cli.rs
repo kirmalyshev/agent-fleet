@@ -814,6 +814,22 @@ pub(crate) enum Cmd {
         #[arg(long = "for", value_name = "WHAT")]
         work: Option<String>,
     },
+    /// What tasks are, judged by rules from the record: kind, time, care (#2198).
+    Assess {
+        /// How good the advice is over the newest third of the finished tasks: each judged only by
+        /// what had ended before it began.
+        #[arg(long, required = true)]
+        score: bool,
+        /// The event log, read only, as `stats --wakes` takes it.
+        #[arg(long)]
+        db: PathBuf,
+        /// Kinds a person gave, one `<task id> <kind>` a line.
+        #[arg(long)]
+        truth: Option<PathBuf>,
+        /// With each judged task and its title.
+        #[arg(long)]
+        json: bool,
+    },
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
     /// instead: doorbell latency and loss, event lag, host and hub load.
