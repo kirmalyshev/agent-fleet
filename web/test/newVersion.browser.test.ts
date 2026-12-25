@@ -4,6 +4,7 @@ import {availableParallelism} from 'node:os';
 import {after, before, suite, test} from 'node:test';
 import {chromium, type Browser, type Page} from 'playwright';
 import {fakeHub} from './fakeHub.ts';
+import {still} from './still.ts';
 
 let browser: Browser;
 before(async () => (browser = await chromium.launch()));
@@ -32,7 +33,7 @@ const refresh = (page: Page) => line(page).getByRole('button', {name: 'Refresh'}
 /** Long enough for the next answer of `/board`, which would bring the news. */
 const nextAnswer = (page: Page) => page.waitForResponse(reply => new URL(reply.url()).pathname === '/board', {timeout: 15_000}).then(() => page.waitForTimeout(200));
 const field = (page: Page) => page.locator('[data-give-task] textarea, [data-give-task] [contenteditable="true"]').first();
-const where = async (page: Page) => (await field(page).boundingBox())!;
+const where = async (page: Page) => (await still(page), (await field(page).boundingBox())!);
 const startTyping = async (page: Page) => {
   if (!(await field(page).isVisible())) await page.getByRole('button', {name: 'Start new'}).click();
   await field(page).click();
@@ -61,6 +62,7 @@ suite('a new version of the page', {concurrency: availableParallelism()}, () => 
         await page.keyboard.press('Escape');
         await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
         await refresh(page).waitFor();
+        await still(page);
         if (width < 700) assert.ok((await refresh(page).boundingBox())!.height >= 44);
         await Promise.all([page.waitForEvent('load'), refresh(page).click()]);
         await page.getByRole('heading', {level: 1, name: 'Inbox'}).waitFor();
@@ -130,11 +132,13 @@ suite('a new version of the page', {concurrency: availableParallelism()}, () => 
       await page.goto(`${hub.url}#inbox/first`);
       const question = page.getByRole('heading', {name: 'Which plan should the pricing page show first?'});
       await question.waitFor();
+      await still(page);
       const before = await question.boundingBox();
       hub.page('two');
       await nextAnswer(page);
       await nextAnswer(page);
       assert.equal(await line(page).count(), 0);
+      await still(page);
       assert.deepEqual(await question.boundingBox(), before);
       await page.goto(`${hub.url}#inbox`);
       await refresh(page).waitFor();

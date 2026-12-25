@@ -24,9 +24,11 @@ const monday = (day: number) => day - ((day + 3) % 7);
 
 /** The most of `counted` by name, largest first, the small ones together. */
 function ranked(counted: Map<string, number>) {
-  const all = [...counted].map(([name, n]) => ({name, n})).sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
-  if (all.length <= NAMED + 1) return all;
-  return [...all.slice(0, NAMED), {name: OTHERS, n: all.slice(NAMED).reduce((n, r) => n + r.n, 0)}];
+  // The hub's own `Others` is one row with the small ones here, and last.
+  const all = [...counted].filter(([name]) => name !== OTHERS).map(([name, n]) => ({name, n})).sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
+  const named = all.length <= NAMED + 1 ? all : all.slice(0, NAMED);
+  const rest = all.slice(named.length).reduce((n, r) => n + r.n, counted.get(OTHERS) ?? 0);
+  return rest ? [...named, {name: OTHERS, n: rest}] : named;
 }
 const add = (to: Map<string, number>, key: string, n: number) => to.set(key, (to.get(key) ?? 0) + n);
 
