@@ -92,11 +92,27 @@ function reread(cards: Record<string, Card>) {
   return cards;
 }
 
-let kept: Kept = {filter: '', cards: reread(read<Card>(DRAFTS)), open: {}};
+/** The filter and what was opened, kept for this tab, so a refresh brings them back (#1963). */
+const VIEW = 'agent-fleet-view';
+function view(): Pick<Kept, 'filter' | 'open'> {
+  try {
+    const {filter = '', open = {}} = JSON.parse(sessionStorage.getItem(VIEW) ?? '{}') as Partial<Kept>;
+    return {filter, open};
+  } catch {
+    return {filter: '', open: {}};
+  }
+}
+
+let kept: Kept = {...view(), cards: reread(read<Card>(DRAFTS))};
 const listeners = new Set<() => void>();
 const set = (next: Kept) => {
   kept = next;
   write(DRAFTS, kept.cards);
+  try {
+    sessionStorage.setItem(VIEW, JSON.stringify({filter: kept.filter, open: kept.open}));
+  } catch {
+    // Kept while the page lives.
+  }
   listeners.forEach(tell => tell());
 };
 const subscribe = (listener: () => void) => {
