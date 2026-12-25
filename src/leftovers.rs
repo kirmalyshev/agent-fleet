@@ -33,10 +33,22 @@ const PASS_EVERY: Wait = Wait::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum Stage {
-    Maker { to: String, at: DateTime<Utc> },
-    Lead { to: String, at: DateTime<Utc> },
-    Card,
-    GivenUp { at: DateTime<Utc> },
+    Maker {
+        to: String,
+        at: DateTime<Utc>,
+    },
+    Lead {
+        to: String,
+        at: DateTime<Utc>,
+    },
+    /// On the card. `asked`: a maker or a lead was asked about it first.
+    Card {
+        #[serde(default)]
+        asked: bool,
+    },
+    GivenUp {
+        at: DateTime<Utc>,
+    },
     Kept,
 }
 
@@ -45,11 +57,13 @@ fn may(from: Option<&Stage>, to: &Stage) -> bool {
     use Stage::*;
     matches!(
         (from, to),
-        (None, Maker { .. } | Lead { .. } | Card)
-            | (Some(Maker { .. }), Lead { .. } | Card)
-            | (Some(Lead { .. }), Card)
-            | (Some(Card), Kept | GivenUp { .. })
-            | (Some(GivenUp { .. }), Card)
+        (None, Maker { .. } | Lead { .. } | Card { asked: false })
+            | (Some(Maker { .. }), Lead { .. } | Card { asked: true })
+            | (Some(Lead { .. }), Card { asked: true })
+            | (Some(Card { asked: false }), Maker { .. } | Lead { .. })
+            // An answer wins over an asking begun since the card that lists the tree.
+            | (Some(Maker { .. } | Lead { .. } | Card { .. }), Kept | GivenUp { .. })
+            | (Some(GivenUp { .. }), Card { asked: true })
     )
 }
 
@@ -154,18 +168,21 @@ pub fn plan(
                 )
             })
         };
-        let carded = (Stage::Card, None);
+        let carded = (Stage::Card { asked: true }, None);
+        let first = || match &t.maker {
+            Some(m) => Some((
+                Stage::Maker {
+                    to: m.clone(),
+                    at: now,
+                },
+                Some((m.clone(), false)),
+            )),
+            None => lead(),
+        };
         let next = match ledger.trees.get(&t.path) {
-            None => Some(match &t.maker {
-                Some(m) => (
-                    Stage::Maker {
-                        to: m.clone(),
-                        at: now,
-                    },
-                    Some((m.clone(), false)),
-                ),
-                None => lead().unwrap_or(carded),
-            }),
+            None => Some(first().unwrap_or((Stage::Card { asked: false }, None))),
+            // Nobody was there to ask: somebody may be now.
+            Some(Stage::Card { asked: false }) => first(),
             Some(Stage::Maker { to, at }) if due(at) || t.maker.as_ref() != Some(to) => {
                 let other = t.lead.as_ref() != Some(to);
                 Some(other.then(lead).flatten().unwrap_or(carded))
@@ -190,7 +207,7 @@ pub fn plan(
     let wanted: Vec<String> = ledger
         .trees
         .iter()
-        .filter(|(_, s)| **s == Stage::Card)
+        .filter(|(_, s)| matches!(s, Stage::Card { .. }))
         .map(|(p, _)| p.clone())
         .take(LISTED)
         .collect();
@@ -300,16 +317,43 @@ fn card_of(s: &State, host: &str) -> Option<Card> {
         })
 }
 
-/// The likely maker of the tree at `path` while it is up, and who answers for its task.
-fn who(s: &State, path: &str) -> (Option<String>, Option<String>) {
-    let Some(maker) = Path::new(path)
-        .file_name()
-        .and_then(|n| crate::cache::tree_owner(s, n.to_str()?))
-    else {
-        return (None, None);
-    };
-    let lead = crate::doctor::escalate(s, &maker).map(str::to_string);
-    (s.agents.contains_key(&maker).then_some(maker), lead)
+/// Who the name of the tree's directory points at, under the name it has now. A name that is
+/// one agent's own wins over one it only extends (`o-x-lead` is not `o-x`'s).
+fn maker_of(s: &State, path: &str) -> Option<String> {
+    let dir = Path::new(path).file_name()?.to_str()?;
+    let mut id = crate::cache::id_named(s, dir).or_else(|| crate::cache::tree_owner(s, dir))?;
+    let mut seen = vec![id.clone()];
+    while let Some(next) = s.renamed.get(&id) {
+        if seen.contains(next) {
+            break;
+        }
+        id = next.clone();
+        seen.push(id.clone());
+    }
+    Some(id)
+}
+
+/// The likely maker of the tree at `path` in the checkout `repo` while it is up, and who to ask
+/// next: the maker's own lead, else the repository's domain lead, else whoever its tells
+/// escalate to.
+fn who(s: &State, path: &str, repo: &str, now: DateTime<Utc>) -> (Option<String>, Option<String>) {
+    let maker = maker_of(s, path);
+    let root = s.coordinator();
+    let own = maker
+        .as_deref()
+        .and_then(|m| s.roles.get(m)?.lead.as_deref())
+        .filter(|l| s.agents.contains_key(l) && root != Some(*l))
+        .map(str::to_string);
+    let lead = own
+        .or_else(|| {
+            let name = Path::new(repo).file_name()?.to_str()?;
+            s.repo_lead(name, now)
+        })
+        .or_else(|| {
+            let m = maker.as_deref()?;
+            crate::doctor::escalate(s, m).map(str::to_string)
+        });
+    (maker.filter(|m| s.agents.contains_key(m)), lead)
 }
 
 fn ask_text(path: &str, host: &str, lead: bool) -> String {
@@ -342,9 +386,7 @@ fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> S
                 || "age unknown".to_string(),
                 |a| format!("{} days old", a.as_secs() / 86400),
             );
-        let maker = Path::new(path)
-            .file_name()
-            .and_then(|n| crate::cache::tree_owner(s, n.to_str()?))
+        let maker = maker_of(s, path)
             .map_or_else(|| "maker unknown".to_string(), |m| format!("maybe {m}'s"));
         let inside = crate::doctor::holds(s, host, path);
         out += &format!(
@@ -467,7 +509,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             settled(&w.state.path, known, SystemTime::now())
         })
         .map(|w| {
-            let (maker, lead) = who(s, &w.state.path);
+            let (maker, lead) = who(s, &w.state.path, &w.state.repo, now);
             Tree {
                 path: w.state.path.clone(),
                 maker,
@@ -598,7 +640,7 @@ mod tests {
         // A lead who is the maker is not asked twice.
         let (steps, l) = plan(&trees, l, None, now + Duration::minutes(30));
         assert!(steps.is_empty(), "within the hour: {steps:?}");
-        assert_eq!(l.trees["/w/self"], Stage::Card);
+        assert_eq!(l.trees["/w/self"], Stage::Card { asked: true });
     }
 
     #[test]
@@ -665,7 +707,8 @@ mod tests {
         let mut l = Ledger::default();
         l.trees.insert(here.clone(), Stage::Kept);
         l.trees.insert("/w/gone".into(), Stage::Kept);
-        l.trees.insert("/w/carded".into(), Stage::Card);
+        l.trees
+            .insert("/w/carded".into(), Stage::Card { asked: true });
         forget_gone(&mut l);
         let left: Vec<&str> = l.trees.keys().map(String::as_str).collect();
         let mut want = ["/w/carded", here.as_str()];
@@ -679,6 +722,81 @@ mod tests {
             let text = ask_text("/w/a", "box", lead);
             assert!(text.contains("/w/a on host box "), "{text}");
         }
+    }
+
+    #[test]
+    fn a_tree_carded_with_nobody_to_ask_is_asked_about_once_somebody_is() {
+        let now = Utc::now();
+        let (_, l) = plan(&[tree("/w/a", None, None)], Ledger::default(), None, now);
+        let found = [tree("/w/a", None, Some("l"))];
+        let (steps, _) = plan(&found, l, Some(&card("c1", &["/w/a"], None)), now);
+        assert_eq!(steps, [ask("l", "/w/a", true), Step::Withdraw("c1".into())]);
+        // A card entry written before this field is one nobody was asked about.
+        let old: Stage = serde_json::from_str(r#"{"stage":"card"}"#).unwrap();
+        assert_eq!(old, Stage::Card { asked: false });
+    }
+
+    #[test]
+    fn an_answer_on_the_card_wins_over_an_asking_begun_since() {
+        let now = Utc::now();
+        let nobody = [tree("/w/a", None, None), tree("/w/b", None, None)];
+        let (_, l) = plan(&nobody, Ledger::default(), None, now);
+        let found = [tree("/w/a", None, Some("l")), tree("/w/b", Some("m"), None)];
+        let open = card("c1", &["/w/a", "/w/b"], None);
+        // Within the hour the card is still open, or its answer is held.
+        let pending = Card {
+            pending: true,
+            open: false,
+            ..open.clone()
+        };
+        let (steps, l) = plan(&found, l, Some(&pending), now);
+        assert_eq!(steps, [ask("l", "/w/a", true), ask("m", "/w/b", false)]);
+        let answered = card("c1", &["/w/a", "/w/b"], Some("keep 1; give up 2"));
+        let (_, l) = plan(&found, l, Some(&answered), now);
+        assert_eq!(l.trees["/w/a"], Stage::Kept);
+        assert_eq!(l.trees["/w/b"], Stage::GivenUp { at: now });
+    }
+
+    #[test]
+    fn the_makers_own_lead_comes_before_the_domain_lead_unless_it_is_the_root() {
+        const MAKER: &str = "agent:h/s/dv-1";
+        const OWN: &str = "agent:h/s/own";
+        const DOMAIN: &str = "agent:h/s/domain";
+        const ROOT: &str = "agent:h/s/root";
+        let role = |agent: &str, level, lead: Option<&str>, domain: Option<&str>| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: domain.map(Into::into),
+            })
+        };
+        let lead_of_maker = |own: &str| {
+            let mut log: Vec<Known> = [MAKER, OWN, DOMAIN, ROOT]
+                .map(|agent| {
+                    Known::AgentUp(AgentUp {
+                        agent: agent.into(),
+                        host: "h".into(),
+                        kind: None,
+                        state: AgentState::Working,
+                        pane: None,
+                    })
+                })
+                .into();
+            log.extend([
+                role(ROOT, Level::RootCoordinator, None, None),
+                role(DOMAIN, Level::DomainLead, None, Some("o/r")),
+                role(MAKER, Level::Implementer, Some(own), None),
+            ]);
+            let mut s = State::default();
+            for (i, body) in log.into_iter().enumerate() {
+                s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
+            }
+            assert_eq!(s.coordinator(), Some(ROOT));
+            who(&s, "/w/dv-1", "/src/r", Utc::now()).1
+        };
+        assert_eq!(lead_of_maker(OWN).as_deref(), Some(OWN));
+        assert_eq!(lead_of_maker(ROOT).as_deref(), Some(DOMAIN));
     }
 
     #[test]
@@ -807,15 +925,70 @@ mod tests {
             s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
         }
         let lead = Some(LEAD.to_string());
-        assert_eq!(who(&s, "/w/shots-dv-1"), (Some(MAKER.into()), lead.clone()));
-        assert_eq!(who(&s, "/w/unnamed"), (None, None));
+        let ask = |s: &State, dir: &str| who(s, &format!("/w/{dir}"), "/src/r", Utc::now());
+        assert_eq!(ask(&s, "shots-dv-1"), (Some(MAKER.into()), lead.clone()));
+        assert_eq!(ask(&s, "unnamed"), (None, None));
         let down = Known::AgentDown(AgentDown {
             agent: MAKER.into(),
             reason: None,
             session: None,
         });
         s.apply(&event("d", 1, ActorKind::Host, down, None));
-        assert_eq!(who(&s, "/w/shots-dv-1"), (None, lead));
+        assert_eq!(ask(&s, "shots-dv-1"), (None, lead.clone()));
+        // Its name now.
+        s.renamed.insert(MAKER.into(), LEAD.into());
+        assert_eq!(ask(&s, "shots-dv-1").0, lead);
+    }
+
+    #[test]
+    fn a_gone_maker_is_followed_by_the_repositorys_domain_lead() {
+        const OLD: &str = "agent:h/s/o-r-lead";
+        const OTHER: &str = "agent:h/s/o-r";
+        const NEW: &str = "agent:h/s/r";
+        let role = |agent: &str, level| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: None,
+                domain: Some("o/r".into()),
+            })
+        };
+        let up = |agent: &str| {
+            Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Working,
+                pane: None,
+            })
+        };
+        let mut s = State::default();
+        let down = Known::AgentDown(AgentDown {
+            agent: OLD.into(),
+            reason: None,
+            session: None,
+        });
+        let log = [
+            up(OTHER),
+            up(OLD),
+            down,
+            up(NEW),
+            role(NEW, Level::DomainLead),
+        ];
+        for (i, body) in log.into_iter().enumerate() {
+            s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
+        }
+        // `o-r-lead` is that agent's own name, though `o-r` claims it too.
+        assert_eq!(maker_of(&s, "/w/o-r-lead").as_deref(), Some(OLD));
+        assert_eq!(
+            who(&s, "/w/o-r-lead", "/src/r", Utc::now()),
+            (None, Some(NEW.into()))
+        );
+        assert_eq!(
+            who(&s, "/w/unnamed", "/src/r", Utc::now()),
+            (None, Some(NEW.into()))
+        );
+        assert_eq!(who(&s, "/w/unnamed", "/src/else", Utc::now()), (None, None));
     }
 
     #[test]
@@ -892,8 +1065,9 @@ mod tests {
             at: now,
         };
         assert!(may(None, &lead));
-        assert!(!may(Some(&Stage::Card), &lead));
-        assert!(!may(Some(&Stage::Kept), &Stage::Card));
+        assert!(!may(Some(&Stage::Card { asked: true }), &lead));
+        assert!(may(Some(&Stage::Card { asked: false }), &lead));
+        assert!(!may(Some(&Stage::Kept), &Stage::Card { asked: true }));
         assert!(!may(None, &Stage::Kept));
     }
 }

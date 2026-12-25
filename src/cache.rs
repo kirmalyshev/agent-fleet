@@ -120,19 +120,30 @@ pub fn name_claims(dir_name: &str, name: &str) -> bool {
 /// host, up or down, spawned or asked for) whose name `name_claims` it. Two claimants, the same
 /// short name on two hosts too, make it nobody's.
 pub fn tree_owner(s: &State, dir_name: &str) -> Option<String> {
-    let ids: BTreeSet<&str> = s
-        .spawns
+    let mut claim = known_ids(s)
+        .into_iter()
+        .filter(|id| name_of(id).is_some_and(|n| name_claims(dir_name, n)));
+    let one = claim.next()?;
+    claim.next().is_none().then(|| one.to_string())
+}
+
+/// The one agent id the log knows whose name is `name` itself, on any host.
+pub(crate) fn id_named(s: &State, name: &str) -> Option<String> {
+    let mut same = known_ids(s)
+        .into_iter()
+        .filter(|id| name_of(id) == Some(name));
+    let one = same.next()?;
+    same.next().is_none().then(|| one.to_string())
+}
+
+fn known_ids(s: &State) -> BTreeSet<&str> {
+    s.spawns
         .values()
         .map(|sp| sp.request.agent.as_str())
         .chain(s.spawned.iter().map(String::as_str))
         .chain(s.agents.keys().map(String::as_str))
         .chain(s.agents.away_ids().map(String::as_str))
-        .collect();
-    let mut claim = ids
-        .into_iter()
-        .filter(|id| name_of(id).is_some_and(|n| name_claims(dir_name, n)));
-    let one = claim.next()?;
-    claim.next().is_none().then(|| one.to_string())
+        .collect()
 }
 
 /// Why `root` cannot be listed, when it exists but cannot be read: doctor says so instead of
