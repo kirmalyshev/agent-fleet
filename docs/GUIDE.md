@@ -544,6 +544,10 @@ roots; each reports the count and bytes freed.
 
 ### What the fleet did
 
+The Flow tab of the board starts with the card **What the fleet did**, with the same filter by
+time. It names the leads, leaves out the hours a lead stood while its team worked, and gives the
+hours with no reason in the log as one line.
+
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
 the questions to you and to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
