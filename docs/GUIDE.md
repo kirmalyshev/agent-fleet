@@ -1319,7 +1319,7 @@ A press on one of the three examples puts its text in the field and sends nothin
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
-Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. One with no
+Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. A task the coordinator found done or needless reads `Answered` with its words (`agent-fleet tell human:board DONE press:<press> "…"`), and stays a day unless cleared. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.

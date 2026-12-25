@@ -87,22 +87,8 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
 }
 
 /// `tell human:board DONE press:<press>`: the answer to a board task that needs no work (#1902).
-async fn answer_board(
-    ctx: &Ctx,
-    state: &State,
-    kind: &str,
-    reference: &str,
-    text: &str,
-) -> Result<()> {
-    let taken = state
-        .given_work
-        .iter()
-        .any(|(id, w)| w.answerable && (id == reference || w.press.as_deref() == Some(reference)));
-    if !taken {
-        bail!(
-            "not sent: the hub lists no board task {reference} that takes an answer (an older hub takes none)"
-        );
-    }
+/// The hub says who may, and for which task.
+async fn answer_board(ctx: &Ctx, kind: &str, reference: &str, text: &str) -> Result<()> {
     let e = Envelope::new(
         ctx.me().await?,
         &ctx.cli.project,
@@ -344,12 +330,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     if TellKind::parse(kind).is_report() {
         ack_shown(ctx, &ctx.me().await?).await?;
     }
+    if agent == event::BOARD_ACTOR {
+        return answer_board(ctx, kind, reference, &text.join(" ")).await;
+    }
     let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
-    }
-    if agent == event::BOARD_ACTOR {
-        return answer_board(ctx, &state, kind, reference, &text.join(" ")).await;
     }
     let mut to = tell_to(&state, agent)?;
     let mut said = text.join(" ");

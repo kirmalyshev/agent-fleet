@@ -889,9 +889,18 @@ impl Hub {
         // Of every task: one cleared from the list still counts as asked.
         let repos = self.cleanup_repos(&ids, now);
         let dismissed = self.dismissed();
+        let answered_at = |id: &String| match &self.state.given_work.get(id)?.phase {
+            crate::state::GivenPhase::Answered { at, .. } => Some(*at),
+            crate::state::GivenPhase::Open => None,
+        };
         let is_over = |id: &String| {
             let finished = self.state.given_work.get(id).and_then(|w| w.finished_at);
-            finished.is_some_and(|at| now - at >= DONE_SHOWN)
+            let shown = if answered_at(id).is_some() {
+                ANSWER_SHOWN
+            } else {
+                DONE_SHOWN
+            };
+            finished.is_some_and(|at| now - at >= shown)
         };
         let sent: Vec<Value> = ids
             .into_iter()
@@ -916,7 +925,8 @@ impl Hub {
                     "id": id,
                     "press": m.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF)),
                     "text": text.or_else(|| work.map(|w| w.text.as_str())),
-                    "since": since,
+                    // An answer's line counts its age from the answer.
+                    "since": answered_at(id).unwrap_or(since),
                     "state": state,
                     "outcome": work.map(|w| self.state.outcome_of(w)),
                     "answer": work.and_then(|w| match &w.phase {
@@ -1558,6 +1568,8 @@ const PRESS_REF: &str = "press:";
 const GIVEN_SHOWN: usize = 3;
 /// How long a finished one stays listed (#1971).
 const DONE_SHOWN: chrono::Duration = chrono::Duration::minutes(10);
+/// How long an answered one does, unless cleared: it leaves no work behind to look at (#1902).
+const ANSWER_SHOWN: chrono::Duration = chrono::Duration::days(1);
 /// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
 /// The hub's own, not an event: it changes nothing about the work.
 const DISMISSED: &str = "board.dismissed";
@@ -7780,7 +7792,8 @@ console.log("ok");
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
         presence(&mut h, root, Some(AgentState::Idle));
         let t0 = chrono::Utc::now();
-        h.give("set it up", "p1", t0).unwrap();
+        let asked = t0 - chrono::Duration::hours(2);
+        h.give("set it up", "p1", asked).unwrap();
         let tell = |h: &mut Hub, from: &str, kind: &str, reference: &str, text: &str| {
             let e = Envelope::new(
                 agent(from),
@@ -7809,17 +7822,20 @@ console.log("ok");
         }
         let mail = h.state.mail.len();
         tell(&mut h, root, "DONE", "press:p1", "Already there.").unwrap();
-        // Nobody is rung for it, and the line says it, as a finished one.
+        // Nobody is rung for it, and the line says it, as old as the answer.
         assert_eq!(h.state.mail.len(), mail);
         let line = h.given(chrono::Utc::now())["sent"][0].clone();
         assert_eq!(
             (&line["outcome"], &line["answer"]),
             (&json!("answered"), &json!("Already there."))
         );
+        let since = line["since"].as_str().unwrap();
+        assert!(since.parse::<chrono::DateTime<chrono::Utc>>().unwrap() >= t0);
         let again = tell(&mut h, root, "DONE", "press:p1", "Or not.");
         assert!(matches!(again, Err(Reject::Conflict(_))), "{again:?}");
-        let later = chrono::Utc::now() + DONE_SHOWN;
-        assert_eq!(h.given(later)["sent"], json!([]));
+        let at = |after| h.given(chrono::Utc::now() + after)["sent"].clone();
+        assert_eq!(at(DONE_SHOWN)[0]["answer"], json!("Already there."));
+        assert_eq!(at(ANSWER_SHOWN), json!([]));
 
         // One an agent has taken on ends by that agent's work, not by an answer.
         h.give("do it", "p2", t0).unwrap();
