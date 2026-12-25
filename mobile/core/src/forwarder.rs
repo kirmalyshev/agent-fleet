@@ -71,6 +71,12 @@ impl Forwarder {
         })
     }
 
+    /// Loses the listener, as a suspension can: for the device tests.
+    #[cfg(debug_assertions)]
+    pub fn lose_port(&self) {
+        self.task.abort();
+    }
+
     /// Whether this forwarder still holds its port: the system can take a suspended app's socket
     /// away, and another app can then listen there. A connection is made and awaited at our own
     /// listener; nothing is sent over it.

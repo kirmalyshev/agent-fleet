@@ -20,6 +20,7 @@ function failed(trouble) {
 async function home() {
   waiting = null;
   clearTimeout(retry);
+  await invoke('cancel').catch(() => {});
   show('home');
   let hubs = [];
   try {
@@ -55,7 +56,8 @@ async function open(id, title, delay = 1000) {
   try {
     await invoke('open', {id});
   } catch (trouble) {
-    if (waiting?.id !== id) return;
+    // Stale: a later call is under way, and a retry here would take over from it.
+    if (waiting?.id !== id || trouble?.kind === 'stale') return;
     if (trouble?.kind === 'damaged') return show('damaged');
     $('wait-title').textContent = title;
     say(trouble?.kind === 'refused' ? `${trouble.message}. If it was removed there, forget it here and pair again.` : (trouble?.message ?? String(trouble)));
@@ -120,7 +122,8 @@ $('cancel-scan').onclick = () => {
 $('read').onclick = () => confirm($('link').value);
 $('cancel-pair').onclick = home;
 $('cancel-wait').onclick = home;
-$('start-over').onclick = () => invoke('start_over').then(home, failed);
+$('start-over').onclick = () =>
+  invoke('start_over').then(home, trouble => say(`${trouble?.message ?? trouble}. Clear the app's data in the system's settings, then pair again.`));
 $('device').value = /Android/.test(navigator.userAgent) ? 'Android phone' : 'iPhone';
 
 /** The app says where to go after `#`; alone, one paired hub opens at once. */

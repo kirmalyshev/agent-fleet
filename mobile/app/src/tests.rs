@@ -11,7 +11,14 @@ fn ask(from: &str, command: &str) -> Result<(), String> {
     let app = mock_builder()
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            hubs, read_link, pair, forget, start_over, open
+            hubs,
+            read_link,
+            pair,
+            forget,
+            start_over,
+            open,
+            cancel,
+            launch_cookies
         ])
         .build(tauri::generate_context!())
         .unwrap();
@@ -41,6 +48,8 @@ fn a_hub_page_is_refused_every_command() {
         "forget",
         "start_over",
         "open",
+        "cancel",
+        "launch_cookies",
         "plugin:barcode-scanner|scan",
         "plugin:event|listen",
         "plugin:webview|create_webview_window",

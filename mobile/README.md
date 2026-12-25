@@ -36,7 +36,14 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
   the forwarder's origin and reaches the app's page only when the app asks (`src/nav.rs`).
 - **The launch secret**: a web view sends a cookie of `127.0.0.1` to every port of it, and another
   app can take a port just freed. So before a new `Forwarder` the old page is left, its port
-  freed, the web view's data cleared, and only then is there a new secret.
+  freed, the web view's data cleared (and no launch cookie left), and only then is there a new
+  secret. A call that a later one overtook changes nothing (`src/way.rs`).
+- **Back from the background**, a forwarder whose port the system took is replaced.
+- **Forget and Start over** drop the hub's forwarder, which holds its key, and the web view's
+  data.
+- **Not yet for a release build**: Tauri's Android template allows cleartext only in debug, and
+  the board is `http://127.0.0.1`. A release needs a network security config that allows it to
+  `127.0.0.1` alone.
 - **Android**: the keyboard is told to make no suggestions (`../.cargo/config.toml`); the app is
   kept out of backups and device transfer (`platform/`), and its page's service workers reach no
   network.

@@ -43,7 +43,8 @@ const openHub = name => page(`[...document.querySelectorAll('#list li button:fir
 const awaited = script => driver.execute(`return (async () => { ${script} })().catch(e => "threw: " + e)`);
 
 async function pair(which) {
-  const link = `${hubs('link', which)}&name=demo-${which}`;
+  // The hub may name itself already: one name, ours.
+  const link = `${hubs('link', which).replace(/&name=[^&]*/, '')}&name=demo-${which}`;
   await (await driver.$('#link')).setValue(link);
   await click('#read');
   await onScreen('confirm');
@@ -151,6 +152,32 @@ await step('08-a-removed-phone-is-told', async () => {
   await toHubs();
   await openHub('demo-a');
   await said('does not let this phone in');
+});
+await step('09-a-lost-port-comes-back-after-the-background', async () => {
+  // Step 08 left the app waiting for the hub that refused it.
+  await click('#cancel-wait');
+  await onScreen('home');
+  await openHub('demo-b');
+  await onBoard();
+  const before = await page('return location.origin');
+  await page(`location.assign('/__app/debug/lose-port')`);
+  await sleep(2000);
+  // Nothing but the app's return to the foreground opens a board on a new port.
+  assert.equal(await page('return location.origin'), before);
+  await driver.switchContext('NATIVE_APP');
+  await driver.execute('mobile: backgroundApp', {seconds: 5});
+  await sleep(5000);
+  await inWeb();
+  await until(`return location.hostname === '127.0.0.1' && location.origin !== ${JSON.stringify(before)} && document.body.innerText.includes('Inbox')`, 'the board did not come back on a new port');
+});
+await step('10-forget-drops-the-connection-and-the-cookie', async () => {
+  await toHubs();
+  const cookies = () => awaited(`return await window.__TAURI_INTERNALS__.invoke('launch_cookies');`);
+  // The count sees the cookie of the board just left, or a count of none would say nothing.
+  assert.ok((await cookies()) >= 1, 'no launch cookie is seen');
+  await page(`const row = [...document.querySelectorAll('#list li')].find(li => li.textContent.startsWith('demo-b')); row.lastChild.click(); row.lastChild.click();`);
+  await driver.waitUntil(async () => (await listed()).length === 1, {timeout: 30000, timeoutMsg: 'still listed'});
+  await driver.waitUntil(async () => (await cookies()) === 0, {timeout: 30000, timeoutMsg: 'the cookie is still there'});
 });
 
 await driver.deleteSession();

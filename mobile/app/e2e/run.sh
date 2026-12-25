@@ -17,6 +17,7 @@ nohup appium --port 4723 --allow-insecure '*:chromedriver_autodownload' >"$work/
 for _ in $(seq 60); do curl -sf http://127.0.0.1:4723/status >/dev/null && break; sleep 1; done
 status=0
 node "$here/drive.mjs" "$system" "$app" "$work" || status=$?
-cp "$work"/hub-*.log "$work/appium.log" "$work/out/" || true
+# Not Appium's log: it holds the pairing links the driver typed, codes and all.
+cp "$work"/hub-*.log "$work/out/" || true
 [ "$system" = ios ] || adb logcat -d -t 3000 >"$work/out/logcat.txt"
 exit $status

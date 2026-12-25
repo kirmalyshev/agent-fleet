@@ -5,8 +5,9 @@
 //! and Tauri refuses a remote origin every command that no capability names.
 
 mod nav;
+mod way;
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_fleet_phone::{
@@ -14,15 +15,19 @@ use agent_fleet_phone::{
     platform_start_over,
 };
 use serde::Serialize;
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use url::Url;
 
 use nav::Nav;
+use way::{Way, lock, switch};
 
 const HUB_PAGE: &str = include_str!("hub_page.js");
 const WINDOW: &str = "main";
-/// The clearing of the web view's data is not waited for by the system's own call.
+/// The clearing of the web view's data is not waited for by the system's own call: this long at
+/// least, and then until no launch cookie is left.
 const CLEARING: Duration = Duration::from_millis(700);
+const LAUNCH_COOKIE: &str = "af_launch_";
 
 #[derive(Default)]
 struct App {
@@ -32,24 +37,13 @@ struct App {
     /// port is never another's while its page may still be loaded.
     open: tokio::sync::Mutex<Option<Open>>,
     way: Mutex<Way>,
+    /// The app's page as the web view first had it.
+    home: Mutex<Option<Url>>,
 }
 
 struct Open {
     id: String,
     forwarder: Forwarder,
-}
-
-/// Where the web view is meant to be.
-#[derive(Default)]
-struct Way {
-    /// The app's page as the web view first had it.
-    home: Option<Url>,
-    wants_app_page: bool,
-    hub: Option<String>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What the app's page is told went wrong.
@@ -149,21 +143,87 @@ async fn pair(app: State<'_, App>, link: String, device: String) -> Result<HubVi
     })
 }
 
+/// The person went elsewhere: a board still being opened does not appear.
 #[tauri::command]
-fn forget(app: State<'_, App>, id: String) -> Result<(), Trouble> {
+fn cancel(app: State<'_, App>) {
+    lock(&app.way).cancel();
+}
+
+/// Drops the forwarder of the hub `id` (of any, for `None`), which holds that hub's key, and
+/// what the web view kept. Asked by the app's page, so no board is loaded.
+async fn disconnect<R: Runtime>(
+    window: &WebviewWindow<R>,
+    app: &App,
+    id: Option<&str>,
+) -> Result<(), Trouble> {
+    lock(&app.way).cancel();
+    let mut open = app.open.lock().await;
+    if id.is_none_or(|id| open.as_ref().is_some_and(|o| o.id == id)) {
+        *open = None;
+    }
+    clear(window).await
+}
+
+#[tauri::command]
+async fn forget<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+    id: String,
+) -> Result<(), Trouble> {
+    // The key first: it goes even if the web view will not be cleared.
     hubs_of(&app)?.forget(&id)?;
-    Ok(())
+    disconnect(&window, &app, Some(&id)).await
 }
 
 #[tauri::command]
-fn start_over(app: State<'_, App>) -> Result<(), Trouble> {
-    let mut held = lock(&app.hubs);
-    *held = None;
-    platform_start_over()?;
-    Ok(())
+async fn start_over<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+) -> Result<(), Trouble> {
+    {
+        let mut held = lock(&app.hubs);
+        *held = None;
+        platform_start_over()?;
+    }
+    disconnect(&window, &app, None).await
 }
 
-/// Shows the board of the hub `id`. Asked by the app's page, so no hub's page is loaded now.
+/// How many launch cookies the web view holds, of every port.
+#[tauri::command]
+async fn launch_cookies<R: Runtime>(window: WebviewWindow<R>) -> Result<usize, Trouble> {
+    count_launch_cookies(&window)
+        .map_err(|_| Trouble::new("other", "the web view's cookies could not be read"))
+}
+
+fn count_launch_cookies<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<usize> {
+    // Android gives cookies only for an address. iOS gives all, and its filter by address
+    // matches no IP.
+    #[cfg(target_os = "android")]
+    let cookies = window.cookies_for_url(Url::parse("http://127.0.0.1/")?)?;
+    #[cfg(not(target_os = "android"))]
+    let cookies = window.cookies()?;
+    Ok(cookies
+        .iter()
+        .filter(|c| c.name().starts_with(LAUNCH_COOKIE))
+        .count())
+}
+
+/// Clears the web view's data, and does not call it done while a launch cookie is left.
+async fn clear<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), Trouble> {
+    let failed = || Trouble::new("other", "the web view was not cleared");
+    clear_web_data(window).map_err(|_| failed())?;
+    for _ in 0..20 {
+        tokio::time::sleep(CLEARING / 4).await;
+        if count_launch_cookies(window).map_err(|_| failed())? == 0 {
+            // Storage has no such sign: give it the whole time.
+            tokio::time::sleep(CLEARING).await;
+            return Ok(());
+        }
+    }
+    Err(failed())
+}
+
+/// Shows the board of the hub `id`.
 #[tauri::command]
 async fn open<R: Runtime>(
     window: WebviewWindow<R>,
@@ -171,35 +231,35 @@ async fn open<R: Runtime>(
     id: String,
 ) -> Result<(), Trouble> {
     let hubs = hubs_of(&app)?;
-    let mut open = app.open.lock().await;
-    match hubs.probe(&id).await? {
-        None => return Err(Trouble::new("other", "no such hub")),
-        Some(Err(why)) => return Err(why.into()),
-        Some(Ok(())) => {}
-    }
+    let none = || Trouble::new("other", "no such hub");
+    let probe = async {
+        match hubs.probe(&id).await? {
+            None => Err(none()),
+            Some(Err(why)) => Err(why.into()),
+            Some(Ok(())) => Ok(()),
+        }
+    };
     // The rule of the launch secret (mobile/README.md): the old page is gone, then its port,
     // then what the web view keeps, and only then is there a new secret.
-    lock(&app.way).hub = None;
-    *open = None;
-    clear_web_data(&window).map_err(|_| Trouble::new("other", "the web view was not cleared"))?;
-    tokio::time::sleep(CLEARING).await;
-    let forwarder = match hubs.forward(&id).await {
-        Ok(Some(forwarder)) => forwarder,
-        Ok(None) => return Err(Trouble::new("other", "no such hub")),
-        Err(ForwardError::Vault(e)) => return Err(e.into()),
-        Err(e) => return Err(Trouble::new("other", e)),
+    let make = async {
+        clear(&window).await?;
+        let forwarder = match hubs.forward(&id).await {
+            Ok(Some(forwarder)) => forwarder,
+            Ok(None) => return Err(none()),
+            Err(ForwardError::Vault(e)) => return Err(e.into()),
+            Err(e) => return Err(Trouble::new("other", e)),
+        };
+        let origin = forwarder.origin();
+        let id = id.clone();
+        Ok((Open { id, forwarder }, origin))
     };
-    let launch = Url::parse(&forwarder.launch_url())
-        .map_err(|_| Trouble::new("other", "no launch address"))?;
-    {
-        let mut way = lock(&app.way);
-        way.hub = Some(forwarder.origin());
-        way.wants_app_page = false;
-    }
-    *open = Some(Open { id, forwarder });
-    window
-        .navigate(launch)
-        .map_err(|_| Trouble::new("other", "the board did not open"))
+    let go = |open: &Open| {
+        let failed = || Trouble::new("other", "the board did not open");
+        let launch = Url::parse(&open.forwarder.launch_url()).map_err(|_| failed())?;
+        window.navigate(launch).map_err(|_| failed())
+    };
+    let stale = Trouble::new("stale", "another call took over");
+    switch(&app.way, &app.open, probe, make, go, stale).await
 }
 
 /// Cookies, storage and caches of every hub page before this one.
@@ -285,38 +345,52 @@ fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str) {
         return;
     };
     let state = app.state::<App>();
-    let home = {
-        let mut way = lock(&state.way);
-        way.wants_app_page = true;
-        way.hub = None;
-        way.home.clone()
-    };
+    lock(&state.way).leave();
+    let home = lock(&state.home).clone();
     if let Some(mut home) = home {
         home.set_fragment(Some(then));
         let _ = window.navigate(home);
     }
 }
 
-/// After a suspension: a forwarder the system took the port from is replaced.
+/// Back in the foreground. The system may have taken a suspended app's port away: then the
+/// board is opened again, through the app's page.
 async fn resumed<R: Runtime>(app: AppHandle<R>) {
     let state = app.state::<App>();
     let open = state.open.lock().await;
     let Some(open) = &*open else { return };
-    let on_board = lock(&state.way).hub.is_some();
+    let on_board = lock(&state.way).board().is_some();
     if on_board && !open.forwarder.alive().await {
         go_home(&app, &format!("open={}", open.id));
     }
 }
 
+/// For the device tests, in a debug build: the board asks for its forwarder's listener to be
+/// lost, as a suspension can lose it.
+#[cfg(debug_assertions)]
+const LOSE_PORT: &str = "/__app/debug/lose-port";
+
 fn navigation<R: Runtime>(app: &AppHandle<R>, url: &Url) -> bool {
     let state = app.state::<App>();
+    let mut home = lock(&state.home);
+    if home.is_none() && nav::is_app_page(url) {
+        *home = Some(url.clone());
+    }
+    drop(home);
     let verdict = {
-        let mut way = lock(&state.way);
-        if way.home.is_none() && nav::is_app_page(url) {
-            way.home = Some(url.clone());
-        }
-        nav::judge(url, way.wants_app_page, way.hub.as_deref())
+        let way = lock(&state.way);
+        nav::judge(url, way.board().is_none(), way.board())
     };
+    #[cfg(debug_assertions)]
+    if verdict == Nav::Go && url.path() == LOSE_PORT {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(open) = &*app.state::<App>().open.lock().await {
+                open.forwarder.lose_port();
+            }
+        });
+        return false;
+    }
     match verdict {
         Nav::Go => true,
         Nav::Refuse => false,
@@ -334,15 +408,16 @@ pub fn run() {
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
     let built = builder
-        .manage(App {
-            way: Mutex::new(Way {
-                wants_app_page: true,
-                ..Way::default()
-            }),
-            ..App::default()
-        })
+        .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            hubs, read_link, pair, forget, start_over, open
+            hubs,
+            read_link,
+            pair,
+            forget,
+            start_over,
+            open,
+            cancel,
+            launch_cookies
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -350,6 +425,17 @@ pub fn run() {
                 WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
                     .initialization_script(HUB_PAGE)
                     .on_navigation(move |url| navigation(&handle, url))
+                    // The app's page can come back without the app asking (Android's "back"):
+                    // then no board is loaded any more.
+                    .on_page_load(|window, load| {
+                        let state = window.state::<App>();
+                        if load.event() == PageLoadEvent::Started
+                            && nav::is_app_page(load.url())
+                            && lock(&state.way).board().is_some()
+                        {
+                            lock(&state.way).leave();
+                        }
+                    })
                     .build()?;
             #[cfg(target_os = "ios")]
             keep_inside_safe_area(&window)?;
@@ -357,15 +443,22 @@ pub fn run() {
             if let Ok(url) = window.url()
                 && nav::is_app_page(&url)
             {
-                lock(&app.state::<App>().way).home.get_or_insert(url);
+                lock(&app.state::<App>().home).get_or_insert(url);
             }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("the app could not start");
     built.run(|app, event| {
+        // The window's event, not `RunEvent::Resumed`, which a phone's return does not send.
         #[cfg(mobile)]
-        if matches!(event, tauri::RunEvent::Resumed) {
+        if matches!(
+            event,
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::Resumed,
+                ..
+            }
+        ) {
             let app = app.clone();
             tauri::async_runtime::spawn(resumed(app));
         }
