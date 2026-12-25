@@ -9201,48 +9201,109 @@ profile = "p"
     #[cfg(unix)]
     #[tokio::test]
     async fn a_give_up_leaves_an_idle_shell_outside_every_pane_running() {
+        // With the repository's own script, which refuses a shell that stands in the tree.
+        for with_script in [false, true] {
+            let f = fx();
+            let ran = PathBuf::from(format!("{}.ran", f.wt()));
+            if with_script {
+                let notes =
+                    "#!/bin/sh\necho ran > \"$1.ran\"\ngit worktree remove --force \"$1\"\n";
+                with_repo_retire(&f, notes);
+            }
+            let pty = crate::platform::pty::Pty::open();
+            // Reparented, so no pane's shell and nothing of the fleet's is above it: the shape the
+            // removal would stop as a leftover, were it not left.
+            let out = std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    "bash -c 'exec -a -bash bash --noprofile --norc <>\"$0\"' \"$0\" \
+                 >/dev/null 2>&1 & echo -n $!",
+                ])
+                .arg(&pty.path)
+                .current_dir(&f.wt)
+                .output()
+                .unwrap();
+            let shell: u32 = String::from_utf8(out.stdout).unwrap().parse().unwrap();
+            let elsewhere = standing_in(f.co.parent().unwrap());
+            let bare = Shell::new(std::sync::Mutex::new(Some(elsewhere)));
+            let (sock, calls) =
+                herdr_two_panes(f.co.parent().unwrap(), u32::MAX - 1, bare.clone(), "");
+
+            pty.read_at(std::time::SystemTime::now());
+            let got = close_idle_shells(Some(&sock), f.wt()).await;
+            assert!(got.unwrap_err().contains("typed into within a day"));
+
+            pty.read_at(std::time::SystemTime::now() - Duration::from_secs(48 * 3600));
+            let left = close_idle_shells(Some(&sock), f.wt()).await.unwrap();
+            assert_eq!(left, [shell]);
+            let s = crate::state::State::default();
+            let done = run_path(&PathArgs {
+                state: &s,
+                wt: f.wt(),
+                host: "h",
+                decide: None,
+                machine: None,
+                data_dir: f.co.parent().unwrap(),
+                rule: false,
+                given_up: Some(&left),
+                prs: &|_| vec![],
+            })
+            .await;
+            assert!(done.ok, "{}", done.text);
+            assert!(!f.wt.exists(), "{}", done.text);
+            assert_eq!(ran.exists(), with_script, "{}", done.text);
+            assert!(crate::scan::Procs::read().0.contains_key(&shell));
+            assert!(
+                !calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.starts_with("pane.close"))
+            );
+            // SAFETY: the shell this test started.
+            unsafe { libc::kill(shell as i32, libc::SIGKILL) };
+            if let Some(c) = bare.lock().unwrap().take() {
+                end(c);
+            }
+        }
+    }
+
+    /// #1830: a shell under a pane's shell, or under a multiplexer, is in a pane, listed or
+    /// not: nothing closes and the tree stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_give_up_takes_no_shell_under_a_panes_shell_for_an_outside_one() {
+        use std::io::BufRead;
         let f = fx();
         let pty = crate::platform::pty::Pty::open();
-        // Reparented, so no pane's shell and nothing of the fleet's is above it: the shape the
-        // removal would stop as a leftover, were it not left.
-        let out = std::process::Command::new("bash")
+        // The pane's shell stands outside the tree; the idle one it started is in it.
+        let mut outer = std::process::Command::new("bash")
             .args([
                 "-c",
-                "bash -c 'exec -a -bash bash --noprofile --norc <>\"$0\"' \"$0\" \
-                 >/dev/null 2>&1 & echo -n $!",
+                "(cd \"$1\" && exec -a -bash bash --noprofile --norc) <>\"$0\" >/dev/null 2>&1 & \
+                 echo $!; wait",
             ])
             .arg(&pty.path)
-            .current_dir(&f.wt)
-            .output()
+            .arg(&f.wt)
+            .current_dir(f.co.parent().unwrap())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        let shell: u32 = String::from_utf8(out.stdout).unwrap().parse().unwrap();
-        let elsewhere = standing_in(f.co.parent().unwrap());
-        let bare = Shell::new(std::sync::Mutex::new(Some(elsewhere)));
-        let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), u32::MAX - 1, bare.clone(), "");
-
-        pty.read_at(std::time::SystemTime::now());
-        let got = close_idle_shells(Some(&sock), f.wt()).await;
-        assert!(got.unwrap_err().contains("typed into within a day"));
-
+        let mut line = String::new();
+        std::io::BufReader::new(outer.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let shell: u32 = line.trim().parse().unwrap();
         pty.read_at(std::time::SystemTime::now() - Duration::from_secs(48 * 3600));
-        let left = close_idle_shells(Some(&sock), f.wt()).await.unwrap();
-        assert_eq!(left, [shell]);
-        let s = crate::state::State::default();
-        let done = run_path(&PathArgs {
-            state: &s,
-            wt: f.wt(),
-            host: "h",
-            decide: None,
-            machine: None,
-            data_dir: f.co.parent().unwrap(),
-            rule: false,
-            given_up: Some(&left),
-            prs: &|_| vec![],
-        })
-        .await;
-        assert!(done.ok, "{}", done.text);
-        assert!(!f.wt.exists(), "{}", done.text);
-        assert!(crate::scan::Procs::read().0.contains_key(&shell));
+        let bare = Shell::new(std::sync::Mutex::new(Some(outer)));
+        let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), u32::MAX - 1, bare.clone(), "");
+        let got = close_idle_shells(Some(&sock), f.wt()).await;
+        assert!(
+            got.as_ref()
+                .is_err_and(|why| why.contains("a pane this herdr does not list")),
+            "{got:?}"
+        );
         assert!(
             !calls
                 .lock()
