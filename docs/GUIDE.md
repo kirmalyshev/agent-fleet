@@ -416,7 +416,7 @@ A connected repository can hand the fleet its own scripts by their place, with n
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
 checked from its checkout.
-Where the repository's `./dev` has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
+Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
 such a script likely repeats that tool. The scripts only wrap the repository's own tools.
 `agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
 there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
