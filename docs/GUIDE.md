@@ -512,6 +512,13 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### What the fleet did
+
+`agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
+reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
+the questions to you and to each lead. It counts only what the log records and says from which day.
+A question told to a lead has no id of its own, so the number says where it went, not who answered.
+
 ### What the cleanups freed
 
 The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
