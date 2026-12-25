@@ -687,7 +687,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
-| `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept` (every size as written, measured or not: for a page from before), `high` (of them, what was counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new. `measured` is the same report of only the measured bytes (#2102), the one the card and `stats --disk` show: what a record names as `measured=<bytes>` after a freed size (the disk blocks that came free, where no clone shares them; no writer yet), and, before 2027-01-01, the tree of a retire's answer with `unshared` from a host none of whose retires name a path under `/Users/`. `mac_cleanups` counts by day the unmarked cleanups of the other hosts, whose sizes are in no measured sum |
+| `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept` (every size as written, measured or not: for a page from before), `high` (of them, what was counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new. `measured` is the same report of only the measured bytes (#2102), the one the card and `stats --disk` show: what a record names as `measured=<bytes>` after a freed size (the disk blocks that came free, where no clone shares them: ext2, ext3, ext4 and tmpfs on Linux, never macOS; every pass writes it after each size, 0 where nothing was measured, and never counts Docker's own figure or the disk's difference around a repository's `clean`), and, before 2027-01-01, the tree of a retire's answer with `unshared` from a host none of whose retires name a path under `/Users/`. `mac_cleanups` counts by day the unmarked cleanups of the other hosts, whose sizes are in no measured sum |
 | `GET` | `/did` | what the fleet did (#2008), read off the log: `today`, `since` (the first day `merges`, `reviews`, `asked_operator`, `asked_leads` are recorded), `prs` (each `{repo, pr, merged, ready_min, reviewed, sent_back}`: merged by `merge.done` or `pr.state`, reviewed by a `CHANGES` tell, a `review.posted` or a `merge.done`, `sent_back` by a `CHANGES` tell, `ready_min` from the first `READY` tell) and `questions` (`{day, lead, n}`; `lead` null: an agent's `ask.raised` to the operator; else an `ASK`/`QUESTION` tell of one declared no lead to one an agent reports to, or an `ask.raised` to one, under the name now of the lead declared of a lead level: that one, else the first above it, else `Others`) and `waits` (`{day, on, lead, seconds}`, `lead`: the one that waited leads others: the time an agent was up, had a task that had not ended and was `idle`, `done` or `blocked`; `on` is the first of `operator` (its open question), `ci` (pending checks of its PR, which is the PR its tells first named), `lead` (its open question card to one, or a tell that waits on its lead as `agent-fleet leads` counts it, unsettled by a tell or the lead's `review.verdict` and with no merge), else `unknown`; nothing for one `idle` or `done` whose last tell is a `DONE` or whose PRs are all merged or closed, until its next task). UTC days; the reader picks the period. Token as for `/disk` |
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
@@ -2480,6 +2480,11 @@ refuses, killing nothing, when any pid is:
   applies to it: killable when
   the ownership rules make it the caller's (rooted in a
   worktree the caller owns or leads), and the `killed` line says so (#840).
+  A hub started by hand from a session's scratchpad is that session's throwaway (#2033): the
+  caller's agent process names its session (`sessions/<pid>.json`), the session's transcript
+  records its `scratchpadDirectory`, and the hub's `--db` and `--token-file` both lie there, in
+  no registered instance's data dir, while no agent's `AGENT_FLEET_HUB` names its port. A
+  refusal says which of these failed.
   A host hides its environment on Linux, so its database proves it instead (#1589): one that
   hides, run as `agent-fleet host` with no registered instance's name, is a scratch host of the
   caller's when `/proc/locks` shows it holding the lock on a `replica.db` in the caller's own
@@ -3934,7 +3939,8 @@ a step it does not list changes nothing.
 Every step but `stopped` is taken only from the writer of the `started`.
 
 `agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
-the repository's connected checkout.
+a checkout the host serves (`[repos]`, or its `--repo` flag, which the host notes in its data
+dir).
 
 - **A READY verdict means the PR may merge now:** a batch takes every one it finds. Whoever
   holds a PR back (the wire rule, a workflow) gives the verdict when it may go.
@@ -4413,10 +4419,14 @@ further. It closes after message 3, or later, when:
 **Pairing.** `agent-fleet pair` asks the hub for a code and prints it as a QR code and a link:
 
 ```
-agentfleet://pair?v=1&a=<address>:<port>&k=<the hub's public key>&c=<the code>
+agentfleet://pair?v=1&a=<address>:<port>&k=<the hub's public key>&c=<the code>&name=<the hub's name>
 ```
 
-`k` is 64 hex digits, `c` 32. The command refuses without a terminal and in an agent's pane, so a
+`k` is 64 hex digits, `c` 32. `name` is what the app calls the hub, 1 to 32 of
+`A-Za-z0-9._-`, taken as it is: `[phones] name`, else the machine's host name up to its first dot,
+less any other character, and no `name` at all when nothing is left. The host name tells whoever
+sees the link what the machine is called, which the board it opens shows too. A reader of the link
+must accept `name` and do without it. The command refuses without a terminal and in an agent's pane, so a
 code lands in no transcript: a guard against accidents, not a boundary, as whoever holds the shared
 token can ask the hub itself. `agent-fleet devices` lists the paired phones, and `devices remove
 <name>` removes one. A code is 128 random bits, good for 10 minutes and one use; a new one replaces the

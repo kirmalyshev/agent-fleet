@@ -388,3 +388,11 @@ async fn a_frame_from_a_phone_no_longer_paired_goes_nowhere() {
         .unwrap();
     assert_eq!(until_closed(&mut phone.wire).await, b"");
 }
+
+#[test]
+fn a_hub_with_no_name_of_its_own_goes_by_the_hosts_short_one() {
+    assert_eq!(default_name("desk-1.example.lan"), "desk-1");
+    assert_eq!(default_name("Büro &1"), "Bro1");
+    assert_eq!(default_name(&"n".repeat(40)), "n".repeat(MAX_HUB_NAME));
+    assert_eq!(default_name("…"), "");
+}
