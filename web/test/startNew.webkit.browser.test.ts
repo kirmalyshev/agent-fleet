@@ -48,15 +48,26 @@ async function onPhone(skip: () => void, run: (page: Page, hub: Hub) => Promise<
 const field = (page: Page) => page.getByRole('textbox', {name: 'What should the fleet do?'});
 const send = (page: Page) => page.locator('[data-give-task]').getByRole('button', {name: 'Send'});
 
+/** Whether what lies at Send's middle is Send. */
+const isOnTop = (page: Page) =>
+  send(page).evaluate(button => {
+    const {x, y, width, height} = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+  });
+
 /** Above the keyboard's top edge as the page stands, and a tap at its middle reaches it. */
 async function inReach(page: Page) {
+  // On a touch screen a Dialog that is still entering holds taps back, under a clear cover
+  // (Astryx's `holdEntranceInput`), which goes just after its animations end. A cover that stays
+  // fails below. Real time: the page's clock is the test's.
+  await page.evaluate(() => Promise.allSettled(document.querySelector('dialog[open]')?.getAnimations().map(a => a.finished) ?? []).then(() => undefined));
+  for (const until = Date.now() + 5000; Date.now() < until && !(await isOnTop(page)); ) await new Promise(done => setTimeout(done, 20));
   const box = (await send(page).boundingBox())!;
   const {width} = PHONE.viewport;
   // Playwright draws no keyboard. As on an iPhone, it lies over the page, which keeps its size.
   const height = PHONE.viewport.height - KEYBOARD;
   assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height, `Send at ${JSON.stringify(box)}, the keyboard from ${height}`);
-  const isOnTop = await send(page).evaluate((button, [x, y]) => button.contains(document.elementFromPoint(x, y)), [box.x + box.width / 2, box.y + box.height / 2]);
-  assert.ok(isOnTop, 'something lies over Send');
+  assert.ok(await isOnTop(page), 'something lies over Send');
 }
 
 /** Types, and taps Send once where the keyboard leaves it. */
