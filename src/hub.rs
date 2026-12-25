@@ -5010,12 +5010,14 @@ mod tests {
         let code = first.text().await.unwrap();
         let mark = code.lines().next().unwrap();
         assert!(mark.starts_with("/* agent-fleet terminal "), "{mark}");
+        // The pane's code asks for it, and that is in the page's late part (#2090).
         assert!(
-            super::BOARD.contains(mark),
+            super::BOARD_LATE.contains(mark),
             "the page was built with other code"
         );
         assert!(code.contains("xterm-helper-textarea"));
         assert!(!super::BOARD.contains("xterm-helper-textarea"));
+        assert!(!super::BOARD_LATE.contains("xterm-helper-textarea"));
         let again = get()
             .header(header::IF_NONE_MATCH, etag)
             .send()
