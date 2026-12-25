@@ -605,6 +605,10 @@ impl Hub {
                 m.to
             )));
         }
+        // An answer to a board task: refused here with the reason, not merely passed over (#1902).
+        if let Some(why) = self.state.refuses_board_answer(&e.clone().into_event()) {
+            return Err(Reject::Conflict(why));
+        }
         // A handoff request is sequenced through its target incarnation's one table too: a
         // second initiator's request is refused here, not merely ignored after it logged (#640).
         if let Some(why) = self.state.refuses_handoff_request(&e.clone().into_event()) {
@@ -923,6 +927,10 @@ impl Hub {
                     "since": since,
                     "state": state,
                     "outcome": work.map(|w| self.state.outcome_of(w)),
+                    "answer": work.and_then(|w| match &w.phase {
+                        crate::state::GivenPhase::Answered { words, .. } => Some(words),
+                        crate::state::GivenPhase::Open => None,
+                    }),
                     "agents": work.map(|w| self.started_for(w)).unwrap_or_default(),
                 })
             })
@@ -963,7 +971,10 @@ impl Hub {
                     });
                     let has_ended = work.is_some_and(|w| {
                         use crate::state::Outcome;
-                        matches!(self.state.outcome_of(w), Outcome::Done | Outcome::Failed)
+                        matches!(
+                            self.state.outcome_of(w),
+                            Outcome::Done | Outcome::Failed | Outcome::Answered
+                        )
                     });
                     // An agent started for the repository since: the task has been acted on,
                     // and what became of it is that agent's to say.
@@ -7705,6 +7716,76 @@ console.log("ok");
             (&after["agent"], &after["waits"]),
             (&Value::Null, &Value::Null)
         );
+    }
+
+    /// #1902: the coordinator answers a task that needs no work; the first answer stands.
+    #[test]
+    fn the_coordinator_answers_a_board_task_once() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let t0 = chrono::Utc::now();
+        h.give("set it up", "p1", t0).unwrap();
+        let tell = |h: &mut Hub, from: &str, kind: &str, reference: &str, text: &str| {
+            let e = Envelope::new(
+                agent(from),
+                "s",
+                Known::MsgSent(event::MsgSent {
+                    to: event::BOARD_ACTOR.into(),
+                    kind: kind.into(),
+                    reference: reference.into(),
+                    text: text.into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            );
+            h.submit(&serde_json::to_value(e).unwrap())
+        };
+        let long = "x".repeat(crate::state::MAX_ANSWER + 1);
+        for (from, kind, reference, text) in [
+            ("agent:h/s/a", "DONE", "press:p1", "no"),
+            (root, "INFO", "press:p1", "no"),
+            (root, "DONE", "press:p9", "no"),
+            (root, "DONE", "press:p1", " "),
+            (root, "DONE", "press:p1", long.as_str()),
+        ] {
+            let got = tell(&mut h, from, kind, reference, text);
+            assert!(got.is_err(), "{from} {kind} {reference}: {got:?}");
+        }
+        let mail = h.state.mail.len();
+        tell(&mut h, root, "DONE", "press:p1", "Already there.").unwrap();
+        // Nobody is rung for it, and the line says it, as a finished one.
+        assert_eq!(h.state.mail.len(), mail);
+        let line = h.given(chrono::Utc::now())["sent"][0].clone();
+        assert_eq!(
+            (&line["outcome"], &line["answer"]),
+            (&json!("answered"), &json!("Already there."))
+        );
+        let again = tell(&mut h, root, "DONE", "press:p1", "Or not.");
+        assert!(matches!(again, Err(Reject::Conflict(_))), "{again:?}");
+        let later = chrono::Utc::now() + DONE_SHOWN;
+        assert_eq!(h.given(later)["sent"], json!([]));
+
+        // One an agent has taken on ends by that agent's work, not by an answer.
+        h.give("do it", "p2", t0).unwrap();
+        presence(&mut h, "agent:h/s/a", Some(AgentState::Idle));
+        let go = Envelope::new(
+            agent(root),
+            "s",
+            Known::MsgSent(event::MsgSent {
+                to: "agent:h/s/a".into(),
+                kind: "GO".into(),
+                reference: "press:p2".into(),
+                text: "do it".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        h.submit(&serde_json::to_value(go).unwrap()).unwrap();
+        let taken = tell(&mut h, root, "DONE", "press:p2", "No need.");
+        assert!(matches!(taken, Err(Reject::Conflict(_))), "{taken:?}");
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.
