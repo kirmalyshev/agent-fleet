@@ -314,7 +314,7 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 ## Releases
 
-A version tag makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
+A version tag, `0.1.2` with no `v`, makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
 and the attestation on the GitHub release of that tag. Only a maintainer pushes a tag.
 
 1. Raise `version` in `Cargo.toml` and `desktop/Cargo.toml` (and both `Cargo.lock`) in a PR. A
@@ -323,7 +323,7 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a release
    does not carry half of one unnoticed. Machines on a release update by hand: a writer may only
    ship in a release after the one with its reader.
-3. Tag a commit of `main` `v<version>` and push the tag. CI refuses a tag that differs from
+3. Tag a commit of `main` `<version>` and push the tag. CI refuses a tag that differs from
    `Cargo.toml` or is not on `main`.
 4. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
@@ -331,14 +331,14 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and installs it by its full name on
    Linux and Apple Silicon (jobs `homebrew` and `homebrew-proof`). It needs a deploy key with
    write access to the tap, the secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment
-   `homebrew-tap`, which admits only `v*` tags.
+   `homebrew-tap`, which must admit the tag pattern `[0-9]*.[0-9]*.[0-9]*`.
 
    A job of the tag's run that failed for no fault of the commit (a flaky test stops the release
    too) is run again with `gh run rerun <run> --failed`: the tag stays. Without the key, or when
    the `homebrew` job cannot do it, do its work by hand from a checkout of the tag, then push:
 
    ```sh
-   gh release download v<version> -p SHA256SUMS
+   gh release download <version> -p SHA256SUMS
    git clone https://github.com/kirmalyshev/homebrew-tap ../homebrew-tap
    scripts/homebrew-tap-update.sh <version> SHA256SUMS ../homebrew-tap
    git -C ../homebrew-tap push
@@ -366,7 +366,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
-by hand and on a `v*` tag, on Apple Silicon. A failure there opens or updates one issue; a day
+by hand and on a release tag, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
 A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
 finds what a Mac would not compile or lint, not what it would do differently.

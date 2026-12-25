@@ -33,7 +33,7 @@ fn the_formula_names_each_program_of_the_release_with_its_sum() {
     );
     let (ok, f) = formula(&sums, None);
     assert!(ok, "{f}");
-    let base = "https://github.com/kirmalyshev/agent-fleet/releases/download/v1.2.3";
+    let base = "https://github.com/kirmalyshev/agent-fleet/releases/download/1.2.3";
     for line in [
         format!("  url \"{base}/agent-fleet-x86_64-unknown-linux-gnu\"\n"),
         format!("  sha256 \"{linux}\"\n"),
@@ -114,5 +114,12 @@ fn the_tap_takes_a_release_once_and_never_an_older_one() {
     std::fs::write(&sums, "").unwrap();
     assert!(!update("0.11.0"));
     let formula = std::fs::read_to_string(tap.join("Formula/agent-fleet.rb")).unwrap();
-    assert!(formula.contains("/releases/download/v0.10.0/"), "{formula}");
+    assert!(formula.contains("/releases/download/0.10.0/"), "{formula}");
+    // #2003: the tap's formula of today was made from a `v` tag, and it is read all the same.
+    std::fs::write(&sums, &both).unwrap();
+    let old = formula.replace("/download/0.10.0/", "/download/v0.10.0/");
+    std::fs::write(tap.join("Formula/agent-fleet.rb"), &old).unwrap();
+    assert!(update("0.9.0"));
+    let left = std::fs::read_to_string(tap.join("Formula/agent-fleet.rb")).unwrap();
+    assert_eq!(left, old, "an older release leaves a `v` formula as it is");
 }
