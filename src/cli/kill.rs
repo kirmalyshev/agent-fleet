@@ -313,37 +313,23 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     homes.marked.extend(&hidden);
     // A hub on the caller's session scratchpad (#2033): the session is the one the caller's
     // agent process runs, by its own record.
-    let pads: Vec<String> = kill::agent_of(&t, me).map_or_else(Vec::new, |agent| {
-        let configs = transcripts::config_dirs_here(Ok(Vec::new()), None).unwrap_or_default();
-        transcripts::scratchpads_of(&configs, agent)
-            .iter()
-            .map(|p| scan::real(&p.to_string_lossy()))
-            .collect()
-    });
+    // With no list of instances nothing is proven, so no scratchpad counts either.
+    let pads: Vec<String> = kill::agent_of(&t, me)
+        .filter(|_| registered.is_some())
+        .map_or_else(Vec::new, |agent| {
+            let configs = transcripts::config_dirs_here(Ok(Vec::new()), None).unwrap_or_default();
+            transcripts::scratchpads_of(&configs, agent)
+                .iter()
+                .map(|p| scan::real(&p.to_string_lossy()))
+                .collect()
+        });
     let clients: Vec<String> = t
         .keys()
         .copied()
         .filter(|&p| kill::is_agent_program(&t, p))
         .filter_map(|p| scan::env_value(p, "AGENT_FLEET_HUB"))
         .collect();
-    let in_pad: std::collections::HashMap<u32, std::result::Result<(), String>> = pids
-        .iter()
-        .filter_map(|&pid| {
-            let p = t.get(&pid).filter(|p| p.name == "agent-fleet")?;
-            let args = p.args.as_deref()?;
-            (kill::fleet_subcommand(args) == Some("hub")).then(|| {
-                let why = kill::scratchpad_hub(args, &pads, registered.as_deref()?, &clients);
-                Some((pid, why))
-            })?
-        })
-        .collect();
-    let pad_hubs: std::collections::HashSet<u32> = in_pad
-        .iter()
-        .filter(|(_, why)| why.is_ok())
-        .map(|(&pid, _)| pid)
-        .collect();
-    homes.marked.extend(&pad_hubs);
-    let is_test: std::collections::HashMap<u32, bool> = pids
+    let mut is_test: std::collections::HashMap<u32, bool> = pids
         .iter()
         .map(|&pid| {
             (
@@ -363,12 +349,20 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             )
         })
         .collect();
+    let in_pad = kill::admit_scratchpad_hubs(
+        &t,
+        pids,
+        &pads,
+        registered.as_deref().unwrap_or_default(),
+        &clients,
+        &mut homes.marked,
+        &mut is_test,
+    );
     // An `agent-fleet` command (no `hub` or `host`) the caller's own job or pane started is
     // no daemon either: a test's `dev clean` child (#1241).
     let test_daemon = |pid: u32| {
         is_test.get(&pid).copied().unwrap_or(false)
             || hidden.contains(&pid)
-            || pad_hubs.contains(&pid)
             || (homes.marked.contains(&pid) && t.get(&pid).is_some_and(kill::fleet_cli))
     };
     // Why a held-tree kill was allowed, read before the process (and its cwd) can be

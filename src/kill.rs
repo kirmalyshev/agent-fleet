@@ -268,18 +268,60 @@ pub fn scratchpad_hub(
             return Err(format!("its {flag} is instance {name}'s"));
         }
     }
-    let Some(port) = flag_value(args, "--listen").and_then(|l| l.rsplit_once(':')) else {
+    // `--listen` is repeatable: an agent on any of its addresses is served.
+    let mut words = args.split_whitespace();
+    let mut ports = Vec::new();
+    while let Some(w) = words.next() {
+        let value = match w.strip_prefix("--listen") {
+            Some("") => words.next(),
+            rest => rest.and_then(|r| r.strip_prefix('=')),
+        };
+        if let Some((_, port)) = value.and_then(|v| v.rsplit_once(':')) {
+            ports.push(format!(":{port}"));
+        }
+    }
+    if ports.is_empty() {
         return Err("it names no --listen port".into());
-    };
-    let port = format!(":{}", port.1);
+    }
     let talks = |urls: &String| {
         urls.split(',')
-            .any(|u| u.trim_end_matches('/').ends_with(&port))
+            .any(|u| ports.iter().any(|p| u.trim_end_matches('/').ends_with(p)))
     };
     if clients.iter().any(talks) {
         return Err("an agent talks to it".into());
     }
     Ok(())
+}
+
+/// `scratchpad_hub` of each hub among `pids`. One that passes is a test daemon (`is_test`) of
+/// the caller's own (`marked`); the answers say why the others are not.
+pub fn admit_scratchpad_hubs(
+    t: &Table,
+    pids: &[u32],
+    pads: &[String],
+    registered: &[(String, String)],
+    clients: &[String],
+    marked: &mut std::collections::HashSet<u32>,
+    is_test: &mut HashMap<u32, bool>,
+) -> HashMap<u32, std::result::Result<(), String>> {
+    let mut said = HashMap::new();
+    for &pid in pids {
+        let Some(args) = t
+            .get(&pid)
+            .filter(|p| p.name == "agent-fleet")
+            .and_then(|p| p.args.as_deref())
+            .filter(|a| fleet_subcommand(a) == Some("hub"))
+        else {
+            continue;
+        };
+        let why = scratchpad_hub(args, pads, registered, clients);
+        if why.is_ok() {
+            marked.insert(pid);
+            is_test.insert(pid, true);
+        }
+        said.insert(pid, why);
+    }
+    said
 }
 
 /// Every process on this machine: pid → parent and name.
@@ -1572,6 +1614,39 @@ mod tests {
         assert!(never_killable(&t, 601).is_some());
     }
 
+    /// #2033: what `kill` asks of an orphaned hub in the caller's scratchpad lets it go, and
+    /// without that it is a daemon.
+    #[test]
+    fn admitting_a_scratchpad_hub_is_what_lets_it_be_killed() {
+        let pads = ["/nx/s/1/scratchpad".to_string()];
+        let args = "agent-fleet hub --db /nx/s/1/scratchpad/hub.db --listen 127.0.0.1:7791 \
+                    --token-file /nx/s/1/scratchpad/token";
+        let proc = |ppid, name: &str, args: Option<&str>| Proc {
+            ppid,
+            name: name.into(),
+            args: args.map(Into::into),
+            service: None,
+        };
+        let t: Table = [
+            (10, proc(1, agents()[0], None)),
+            (11, proc(10, "agent-fleet", Some("agent-fleet kill 20"))),
+            (20, proc(1, "agent-fleet", Some(args))),
+        ]
+        .into();
+        let mut homes = Homes::default();
+        let mut is_test = HashMap::new();
+        let judge = |homes: &Homes, is_test: &HashMap<u32, bool>| {
+            let cwd = |_: u32| Some("/nx/s/1/scratchpad".to_string());
+            let test = |pid| is_test.get(&pid).copied().unwrap_or(false);
+            judge_in(&t, 11, 20, |_| false, homes, &cwd, &test)
+        };
+        assert!(judge(&homes, &is_test).unwrap_err().contains("daemon"));
+        let said =
+            admit_scratchpad_hubs(&t, &[20], &pads, &[], &[], &mut homes.marked, &mut is_test);
+        assert_eq!(said[&20], Ok(()));
+        assert_eq!(judge(&homes, &is_test), Ok(()));
+    }
+
     /// #2033: a hub on a database and a token in the caller's session scratchpad is its own
     /// throwaway; one condition failing names itself.
     #[test]
@@ -1589,6 +1664,15 @@ mod tests {
         assert_eq!(why(&mine, &["http://127.0.0.1:7710"]), None);
         let talked = why(&mine, &["http://h:1,http://127.0.0.1:7791/"]).unwrap();
         assert!(talked.contains("an agent talks to it"), "{talked}");
+        let two = format!("{mine} --listen=127.0.0.1:7792");
+        for port in [7791, 7792] {
+            let talked = why(&two, &[&format!("http://127.0.0.1:{port}")]);
+            assert!(talked.unwrap().contains("an agent talks to it"), "{port}");
+        }
+        let real = [("default".to_string(), "/nx/s/1/scratchpad/real".to_string())];
+        let theirs = hub("/nx/s/1/scratchpad/real/hub.db", "/nx/s/1/scratchpad/token");
+        let no = scratchpad_hub(&theirs, &pads, &real, &[]).unwrap_err();
+        assert!(no.contains("--db is instance default's"), "{no}");
         let db = hub("/nx/s/2/scratchpad/hub.db", "/nx/s/1/scratchpad/token");
         assert!(why(&db, &[]).unwrap().contains("--db is not in"));
         let token = hub("/nx/s/1/scratchpad/hub.db", "/nx/data/token");
