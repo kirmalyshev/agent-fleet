@@ -549,6 +549,78 @@ pub(super) mod tests {
         }
     }
 
+    fn rev(repo: &Path, name: &str) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn only_the_note_proves_a_copy_of_an_old_commit_unlike_the_tip() {
+        for noted in [false, true] {
+            let r = rig();
+            let (repo, first) = connected(&r);
+            // Every file changes, and `first` falls out of the newest commits.
+            for n in ["3", "4", "5"] {
+                for f in ["README.md", "src/lib.rs", "run.sh"] {
+                    std::fs::write(repo.join(f), format!("{n} {f}")).unwrap();
+                }
+                std::fs::remove_file(repo.join("link")).unwrap();
+                std::os::unix::fs::symlink(format!("to-{n}"), repo.join("link")).unwrap();
+                sh(&repo, &["add", "-A"]);
+                sh(&repo, &["commit", "-qm", n]);
+            }
+            sh(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            export(&repo, &first, &r.pad.join("copy"));
+            if noted {
+                let note = format!("reviewed {}", &first[..10]);
+                std::fs::write(r.pad.join("notes.md"), note).unwrap();
+            }
+            let rep = run(&r, idle()).await;
+            assert_eq!(!r.pad.join("copy").exists(), noted, "{noted}: {rep:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_commit_that_is_not_pushed_proves_nothing() {
+        let r = rig();
+        let (repo, _) = connected(&r);
+        let local = rev(&repo, "HEAD@{1}");
+        export(&repo, "origin/main", &r.pad.join("copy"));
+        std::fs::write(r.pad.join("copy/src/lib.rs"), "local").unwrap();
+        std::fs::write(r.pad.join("notes.md"), local).unwrap();
+        let rep = run(&r, idle()).await;
+        assert!(r.pad.join("copy").exists(), "{rep:?}");
+        assert_eq!(
+            rep.kept[0].2, "a copy of a connected repository, added or changed: src/lib.rs",
+            "{rep:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_git_runs_of_a_proof_do_not_grow_with_the_directories() {
+        let r = rig();
+        let (repo, _) = connected(&r);
+        for n in 0..60 {
+            let dir = r.pad.join(format!("out{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("README.md"), "readme").unwrap();
+            std::fs::write(dir.join("log"), format!("abc{n:04} 1234567{n}")).unwrap();
+        }
+        export(&repo, "origin/main", &r.pad.join("copy"));
+        super::super::copies::GITS.with(|c| c.set(0));
+        let copies = super::super::copies::prove(&r.pad, &[repo]).await.unwrap();
+        assert_eq!(copies, [r.pad.join("copy")]);
+        // The commits, the tip, the tip's tree, the files and the link's blob.
+        let gits = super::super::copies::GITS.with(std::cell::Cell::get);
+        assert!(gits <= 8, "{gits} git runs");
+    }
+
     #[tokio::test]
     async fn a_directory_that_is_no_copy_is_a_leftover_as_before() {
         let r = rig();

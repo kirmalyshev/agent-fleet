@@ -1984,7 +1984,8 @@ the host re-reads it each minute.
   around it stays unproven.
   A plain copy of a connected repository (#1956: no `.git`) is judged too. A directory is one
   when at least two of its files are as in the repository's `origin/HEAD` (or in a pushed commit
-  named beside it), and they are half of its files or half of the commit's. It goes with the
+  that the notes name: a directory's name, or a file of at most 64 KiB at the top of the
+  scratchpad or one directory down), and they are half of its files or half of the commit's. It goes with the
   repositories when every file in it is as in one pushed commit (a named one, or one of the 200
   newest on a remote ref), files missing and extra `target/`, `node_modules/`, `.venv/`
   allowed; else it keeps the scratchpad, with the added or changed files named. A directory
