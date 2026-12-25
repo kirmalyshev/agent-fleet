@@ -6134,8 +6134,7 @@ mod tests {
                     cores: 8,
                     memory_used: 1_000_000_000,
                     memory_total: 32_000_000_000,
-                    swap_used: 0,
-                    swap_total: 0,
+                    ..Default::default()
                 }),
                 disk: Some(crate::event::DiskReport {
                     sampled_at: now,
