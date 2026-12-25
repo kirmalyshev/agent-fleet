@@ -2,6 +2,8 @@
 //! they got slower: the median of the last 10 heads against that of the 100 before them. The
 //! baseline stands still while it is slow, and no slow run ever enters it.
 
+use std::collections::VecDeque;
+
 use super::*;
 use crate::event::CiTimes;
 
@@ -14,6 +16,10 @@ const MIN_BASE: usize = 30;
 const MIN_MORE: u64 = 30;
 /// After this long a slow time is the usual one, and the baseline starts anew.
 pub const SLOW_FOR: chrono::Duration = chrono::Duration::days(2);
+/// The heads remembered as counted, so that one that left `recent` while slow is not new again.
+const SEEN: usize = 400;
+/// The end of the reference of the tell that says checks are slow: `<repo>@ci-time`.
+pub const CI_TELL: &str = "@ci-time";
 
 /// One head's checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -27,6 +33,9 @@ pub struct CiRun {
 pub struct CiSlow {
     pub since: DateTime<Utc>,
     pub head: String,
+    /// The seconds last told to a lead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<u64>,
 }
 
 /// One repository's: `base` then `recent`, oldest first, one entry per head.
@@ -38,6 +47,9 @@ pub struct CiHistory {
     pub recent: Vec<CiRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slow: Option<CiSlow>,
+    /// The heads counted, oldest first.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub seen: VecDeque<String>,
 }
 
 /// The middle of `n`, the mean of the two middle ones of an even count; `None` of none.
@@ -61,7 +73,22 @@ pub struct Slower<'a> {
     pub slow: &'a CiSlow,
 }
 
+impl Slower<'_> {
+    /// Never told, or a quarter and `MIN_MORE` worse than when last told.
+    pub fn to_tell(&self) -> bool {
+        self.slow
+            .told
+            .is_none_or(|t| self.now * 4 >= t * 5 && self.now >= t + MIN_MORE)
+    }
+}
+
 impl CiHistory {
+    /// `recent` and `base` too: a state from a hub older than `seen` has them only.
+    pub fn counted(&self, head: &str) -> bool {
+        self.seen.iter().any(|h| h == head)
+            || self.recent.iter().chain(&self.base).any(|r| r.head == head)
+    }
+
     /// A head seen again replaces its entry and never adds one.
     fn add(&mut self, run: CiRun) {
         let slow = self.slow.is_some();
@@ -71,7 +98,11 @@ impl CiHistory {
             if !slow {
                 *had = run;
             }
-        } else {
+        } else if !self.counted(&run.head) {
+            self.seen.push_back(run.head.clone());
+            if self.seen.len() > SEEN {
+                self.seen.pop_front();
+            }
             self.recent.push(run);
         }
     }
@@ -98,6 +129,7 @@ impl CiHistory {
                 self.slow = Some(CiSlow {
                     since: at,
                     head: first.unwrap_or(&self.recent[0]).head.clone(),
+                    told: None,
                 });
             }
             None => {}
@@ -106,7 +138,12 @@ impl CiHistory {
                 self.slow = None;
                 self.recent.clear();
             }
-            Some(s) if at - s.since > SLOW_FOR => *self = Self::default(),
+            Some(s) if at - s.since > SLOW_FOR => {
+                *self = Self {
+                    seen: std::mem::take(&mut self.seen),
+                    ..Self::default()
+                }
+            }
             Some(_) => {}
         }
     }
@@ -148,7 +185,21 @@ impl State {
             head: head.clone(),
             times: times.clone(),
         };
-        self.ci.entry(d.repo.clone()).or_default().observe(run, at);
+        let repo = d.repo.to_ascii_lowercase();
+        self.ci.entry(repo).or_default().observe(run, at);
+    }
+
+    /// A host's tell that the checks are slow: what they take now is what was told.
+    pub(super) fn ci_told(&mut self, e: &Event, k: &Known) {
+        if e.actor.kind == crate::event::ActorKind::Host
+            && let Known::MsgSent(m) = k
+            && let Some(repo) = m.reference.strip_suffix(CI_TELL)
+            && let Some(h) = self.ci.get_mut(repo)
+            && let Some(now) = total(&h.recent)
+            && let Some(slow) = &mut h.slow
+        {
+            slow.told = Some(now);
+        }
     }
 }
 
@@ -224,10 +275,29 @@ mod tests {
         assert!(h.slower(since + SLOW_FOR + Duration::minutes(1)).is_none());
         let later = 2 * 24 * 60 + 200;
         h.observe(run("later", 200), at(later));
-        assert_eq!(h, CiHistory::default());
+        assert!(h.base.is_empty() && h.recent.is_empty() && h.slow.is_none());
         feed(&mut h, later + 1, 60, 200);
         assert_eq!(h.slow, None, "the new usual");
         assert!(h.base.iter().all(|r| r.times.secs == 200));
+    }
+
+    #[test]
+    fn a_slow_head_that_left_the_ten_is_not_counted_again() {
+        let mut h = CiHistory::default();
+        feed(&mut h, 0, 60, 100);
+        feed(&mut h, 100, 30, 200);
+        let had = h.clone();
+        h.observe(run(100, 200), at(200));
+        assert_eq!(h, had);
+    }
+
+    #[test]
+    fn a_state_without_seen_still_counts_a_head_it_holds() {
+        let mut h = CiHistory::default();
+        feed(&mut h, 0, 20, 100);
+        h.seen.clear();
+        assert!(h.counted("0") && h.counted("19"));
+        assert!(!h.counted("20"));
     }
 
     #[test]
