@@ -6186,7 +6186,7 @@
           "type": "object"
         },
         "CiSlow": {
-          "description": "Since when the checks are slow, and the first head of those that were.",
+          "description": "When the checks were first seen to be slow, and the first slow head among the ten.",
           "properties": {
             "head": {
               "type": "string"
