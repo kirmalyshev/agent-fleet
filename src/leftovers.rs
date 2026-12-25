@@ -3,7 +3,7 @@
 //! marks the tree, a lead removes what nothing needs, and the operator's answer on the card goes
 //! to the root coordinator.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration as Wait, Instant, SystemTime};
@@ -354,28 +354,91 @@ async fn answer_giveup(
     give_up(s, &g.request.host, data_dir, machine, mux, path, caller).await
 }
 
-/// The host's side of `giveup.requested`: each asked of this host and unanswered, once.
-pub async fn serve_giveups(host: &Host, seen: &mut BTreeSet<String>) {
+/// How long a refusal is held back before it is answered. A machine runs one host agent per
+/// herdr session, all under one host name, and only the one that lists the pane of a tree's
+/// shell can close it: the others refuse, and theirs must not be the answer.
+const HOLD_REFUSAL: Duration = Duration::minutes(3);
+
+/// What this host agent took up: the refusal it is holding back, or `None` once it answered.
+pub type Taken = BTreeMap<String, Option<(DateTime<Utc>, String)>>;
+
+/// The `giveup.requested` this host agent has something to do for: naming its host, unanswered,
+/// and either new to it or with a refusal it held long enough. Forgets the answered ones.
+fn due_giveups(
+    s: &State,
+    host: &str,
+    taken: &mut Taken,
+    now: DateTime<Utc>,
+) -> Vec<(String, Giveup, Option<String>)> {
+    taken.retain(|id, _| s.giveups.get(id).is_some_and(|g| g.result.is_none()));
+    s.giveups
+        .iter()
+        .filter(|(_, g)| g.request.host == host && g.result.is_none())
+        .filter_map(|(id, g)| {
+            let held = match taken.get(id) {
+                None => None,
+                Some(Some((at, why))) if now - *at >= HOLD_REFUSAL => Some(why.clone()),
+                Some(_) => return None,
+            };
+            Some((id.clone(), g.clone(), held))
+        })
+        .collect()
+}
+
+/// A held refusal, once due: another host agent may have removed the tree meanwhile.
+fn after_hold(path: &str, why: String) -> (bool, String) {
+    if Path::new(path).exists() {
+        (false, why)
+    } else {
+        (true, format!("{path} is gone"))
+    }
+}
+
+/// The host's side of `giveup.requested`. One host agent of the machine works at a time.
+pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
     let Ok(view) = host.view() else { return };
-    let due = view.state.giveups.iter().filter(|(id, g)| {
-        g.request.host == host.cfg.host && g.result.is_none() && !seen.contains(*id)
-    });
-    for (id, g) in due.collect::<Vec<_>>() {
-        let Some(_busy) = host.busy_guard(format!("give-up of {}", g.request.path)) else {
-            continue;
+    for (id, g, held) in due_giveups(&view.state, &host.cfg.host, taken, Utc::now()) {
+        let lock = std::env::temp_dir().join("agent-fleet-giveup.lock");
+        let Ok(_one) =
+            crate::lock::lock_file(&lock, Wait::ZERO, "another host agent's give-up").await
+        else {
+            return;
         };
-        seen.insert(id.clone());
-        let (ok, text) = answer_giveup(
-            &view.state,
-            g,
-            &host.cfg.data_dir,
-            host.cfg.config_dir.clone(),
-            Some(&host.cfg.mux),
-            Utc::now(),
-        )
-        .await;
+        let Some(_busy) = host.busy_guard(format!("give-up of {}", g.request.path)) else {
+            return;
+        };
+        // Read again under the lock: the one before this may have answered it.
+        let Ok(view) = host.view() else { return };
+        if view
+            .state
+            .giveups
+            .get(&id)
+            .is_none_or(|g| g.result.is_some())
+        {
+            continue;
+        }
+        let (ok, text) = match held {
+            Some(why) => after_hold(&g.request.path, why),
+            None => {
+                let got = answer_giveup(
+                    &view.state,
+                    &g,
+                    &host.cfg.data_dir,
+                    host.cfg.config_dir.clone(),
+                    Some(&host.cfg.mux),
+                    Utc::now(),
+                )
+                .await;
+                if !got.0 {
+                    taken.insert(id, Some((Utc::now(), got.1)));
+                    continue;
+                }
+                got
+            }
+        };
+        taken.insert(id.clone(), None);
         let result = Known::GiveupResult(GiveupResult { ok, text });
-        host.publish(host.presence(result).re(id)).await;
+        host.publish(host.presence(result).re(&id)).await;
     }
 }
 
@@ -1179,6 +1242,52 @@ mod tests {
         assert!(!Path::new(&tree).exists(), "{text}");
         let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
         assert!(ok && text.ends_with("is gone"), "{text}");
+    }
+
+    /// Two herdr sessions of one machine are two host agents under one host name: both take a
+    /// request up, the one that refuses holds its answer back, and drops it once the other's is
+    /// in. A request of another host is taken by neither.
+    #[test]
+    fn a_give_up_is_taken_up_once_by_each_host_agent_of_its_host_until_answered() {
+        let now = Utc::now();
+        let mut s = State::default();
+        for (id, host) in [("here", "h"), ("there", "other")] {
+            let request = crate::event::GiveupRequested {
+                host: host.into(),
+                path: "/w/a".into(),
+            };
+            let g = Giveup {
+                request,
+                by: "agent:x/s/lead".into(),
+                by_kind: ActorKind::Agent,
+                since: now,
+                result: None,
+            };
+            s.giveups.insert(id.into(), g);
+        }
+        let due = |s: &State, taken: &mut Taken, at| -> Vec<(String, Option<String>)> {
+            let all = due_giveups(s, "h", taken, at);
+            all.into_iter().map(|(id, _, held)| (id, held)).collect()
+        };
+        let (mut a, mut b) = (Taken::new(), Taken::new());
+        for taken in [&mut a, &mut b] {
+            assert_eq!(due(&s, taken, now), [("here".to_string(), None)]);
+        }
+        b.insert("here".into(), Some((now, "not my pane".into())));
+        assert_eq!(due(&s, &mut b, now), []);
+        let later = now + HOLD_REFUSAL;
+        let held = Some("not my pane".to_string());
+        assert_eq!(due(&s, &mut b, later), [("here".to_string(), held)]);
+        s.giveups.get_mut("here").unwrap().result = Some(GiveupResult {
+            ok: true,
+            text: "retired".into(),
+        });
+        assert_eq!(due(&s, &mut b, later), []);
+        assert!(b.is_empty(), "an answered request is forgotten");
+
+        // A held refusal of a tree that is gone by then says so.
+        assert_eq!(after_hold("/", "why".into()), (false, "why".into()));
+        assert!(after_hold("/no/such/tree", "why".into()).0);
     }
 
     #[test]

@@ -45,7 +45,7 @@ async fn requests_loop(host: Arc<Host>) {
     let mut leads_seen = crate::standing::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
     let mut leftovers_seen = crate::leftovers::Seen::default();
-    let mut giveups_seen = std::collections::BTreeSet::new();
+    let mut giveups_taken = crate::leftovers::Taken::new();
     let mut unblocked_told = HashSet::new();
     let mut profiles_told = HashSet::new();
     loop {
@@ -64,7 +64,7 @@ async fn requests_loop(host: Arc<Host>) {
         let (state, events) = (&view.state, &view.events);
         crate::spawn::serve(&host, state, events, &mut spawns_seen).await;
         crate::retire::serve(&host, &mut retire_served).await;
-        crate::leftovers::serve_giveups(&host, &mut giveups_seen).await;
+        crate::leftovers::serve_giveups(&host, &mut giveups_taken).await;
         host.restarts_serve().await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
