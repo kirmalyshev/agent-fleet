@@ -1483,7 +1483,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   admitted while the machine is under the memory floor — less available than the report's floor,
   or, on Linux, swap 90% full or more while less than a quarter of the total is available (old,
   idle pages stay in swap; a machine that cannot say its total counts full swap alone; macOS makes
-  swap as it needs it, so swap does not count there) — except that a ticket
+  swap as it needs it, so swap does not count there), or, on macOS, the system's own memory
+  pressure level (`kern.memorystatus_vm_pressure_level`) at warn or critical — except that a ticket
   15 minutes old goes while no heavy job runs, and says so. A waiter says on stderr once why it
   waits. A job beyond the first also needs the 1-minute load per core under
   `[heavy] max_load_per_core` (default 0: one job at a time) and the last admission 60 s old (the
