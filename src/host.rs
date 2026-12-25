@@ -699,6 +699,13 @@ impl Host {
         Some(Busy { run: &self.run, id })
     }
 
+    /// `busy_guard` for a doorbell (`run_mode::Run::guard_ring`).
+    pub(crate) fn ring_guard(&self, what: impl Into<String>) -> Option<Busy<'_>> {
+        let now = tokio::time::Instant::now();
+        let id = self.run.lock().unwrap().guard_ring(what.into(), now)?;
+        Some(Busy { run: &self.run, id })
+    }
+
     /// The commit the due self-update is for, when it names one.
     pub(crate) fn update_target(&self) -> Option<String> {
         self.update_target.lock().unwrap().clone()

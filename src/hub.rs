@@ -887,9 +887,16 @@ impl Hub {
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
+        // Of every task: one cleared from the list still counts as asked.
         let repos = self.cleanup_repos(&ids, now);
+        let dismissed = self.dismissed();
+        let is_over = |id: &String| {
+            let finished = self.state.given_work.get(id).and_then(|w| w.finished_at);
+            finished.is_some_and(|at| now - at >= DONE_SHOWN)
+        };
         let sent: Vec<Value> = ids
             .into_iter()
+            .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
             .take(GIVEN_SHOWN)
             .map(|(since, id)| {
                 let m = mail.get(id);
@@ -970,6 +977,39 @@ impl Hub {
                 json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits })
             })
             .collect()
+    }
+
+    fn dismissed(&self) -> BTreeSet<String> {
+        let kept = self.store.meta(DISMISSED).ok().flatten();
+        kept.and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// Clears the sent task `id` from the board's list. Only a listed one is taken; one cleared
+    /// already is fine. The note keeps no id the fleet has forgotten, which bounds it.
+    fn dismiss(&mut self, id: &str, now: chrono::DateTime<chrono::Utc>) -> Result<(), Reject> {
+        let mut dismissed = self.dismissed();
+        if dismissed.contains(id) {
+            return Ok(());
+        }
+        let listed = self.given(now);
+        let is_listed = listed["sent"]
+            .as_array()
+            .is_some_and(|sent| sent.iter().any(|g| g["id"] == id));
+        if !is_listed {
+            return Err(Reject::BadRequest(format!("no sent task {id}")));
+        }
+        dismissed
+            .retain(|d| self.state.mail.contains_key(d) || self.state.given_work.contains_key(d));
+        dismissed.insert(id.to_string());
+        let note =
+            serde_json::to_string(&dismissed).map_err(|e| Reject::Internal(e.to_string()))?;
+        self.store
+            .set_meta(DISMISSED, &note)
+            .map_err(|e| Reject::Internal(e.to_string()))?;
+        // No event says so: the board is built anew.
+        self.board_cache = [None, None];
+        Ok(())
     }
 
     /// The agents of one board task's work, each under the one that linked it.
@@ -1462,6 +1502,11 @@ fn check_press(press: &str) -> Result<(), Reject> {
 const PRESS_REF: &str = "press:";
 /// How many sent tasks the board lists.
 const GIVEN_SHOWN: usize = 3;
+/// How long a finished one stays listed (#1971).
+const DONE_SHOWN: chrono::Duration = chrono::Duration::minutes(10);
+/// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
+/// The hub's own, not an event: it changes nothing about the work.
+const DISMISSED: &str = "board.dismissed";
 
 /// How often the hub looks for held answers whose time is up, and how soon it tries again after
 /// one could not be written. Polled by the wall clock: a sleep to the deadline would stand still
@@ -2115,6 +2160,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
+        .route("/board/dismiss", post(post_dismiss))
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
@@ -2199,7 +2245,12 @@ impl Page {
     }
 }
 
-static PAGE: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD));
+/// Which page this binary serves (#1963): the built page's own hash, so an update that leaves
+/// the page as it is names the same one. It is written into the page and sent with `/board`.
+static PAGE_NAME: LazyLock<String> =
+    LazyLock::new(|| format!("{:016x}", fnv1a(FNV_START, BOARD.as_bytes())));
+static PAGE: LazyLock<Page> =
+    LazyLock::new(|| Page::new(BOARD.replacen("__BOARD_PAGE__", &PAGE_NAME, 1).leak()));
 static TERM: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD_TERM));
 
 /// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
@@ -2383,6 +2434,7 @@ async fn get_board(
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    name_page(h);
     h.insert(
         header::ETAG,
         HeaderValue::from_str(&etag).expect("the hub builds ASCII etags"),
@@ -2398,6 +2450,13 @@ async fn get_board(
 
 /// On a `/board` answer: the seconds this hub keeps a `wait`.
 const BOARD_WAIT: header::HeaderName = header::HeaderName::from_static("board-wait");
+const BOARD_PAGE: header::HeaderName = header::HeaderName::from_static("board-page");
+
+/// Tells an open board which page the hub serves now (`PAGE_NAME`).
+fn name_page(h: &mut HeaderMap) {
+    let name = HeaderValue::from_str(&PAGE_NAME).expect("a hex name");
+    h.insert(BOARD_PAGE, name);
+}
 
 fn content_etag(body: &[u8]) -> String {
     format!("W/\"{:016x}\"", fnv1a(FNV_START, body))
@@ -2469,6 +2528,7 @@ fn not_modified(etag: &str, holds: bool) -> Response {
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    name_page(h);
     if holds {
         h.insert(BOARD_WAIT, HeaderValue::from(wait::HOLD.as_secs()));
     }
@@ -2644,6 +2704,11 @@ struct UndoBody {
 }
 
 #[derive(Deserialize)]
+struct DismissBody {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct TaskBody {
     text: String,
     /// The page's id of this press.
@@ -2746,6 +2811,19 @@ async fn post_task(
     let now = chrono::Utc::now();
     match operator_only(&scope).and_then(|()| hub.give(&b.text, &b.press, now)) {
         Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
+        Err(r) => board_reject(r, now, json!({})),
+    }
+}
+
+async fn post_dismiss(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Json(b): Json<DismissBody>,
+) -> Response {
+    let mut hub = hub.lock().unwrap();
+    let now = chrono::Utc::now();
+    match operator_only(&scope).and_then(|()| hub.dismiss(&b.id, now)) {
+        Ok(()) => Json(json!({ "now": now })).into_response(),
         Err(r) => board_reject(r, now, json!({})),
     }
 }
@@ -4760,10 +4838,10 @@ mod tests {
                     &mut plain,
                 )
                 .unwrap();
-                assert_eq!(plain, super::BOARD);
+                assert_eq!(plain, super::PAGE.plain);
             } else {
                 assert!(!headers.contains_key(header::CONTENT_ENCODING));
-                assert_eq!(body, super::BOARD.as_bytes());
+                assert_eq!(body, super::PAGE.plain.as_bytes());
             }
             let again = get()
                 .header(header::IF_NONE_MATCH, &etag)
@@ -4825,6 +4903,35 @@ mod tests {
         assert_eq!(again.status(), 304);
     }
 
+    /// #1963: the page says which it is, and every `/board` answer which the hub serves.
+    #[tokio::test]
+    async fn the_page_carries_the_name_the_board_answers_with() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(hub(), "tok".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let page = http.get(format!("{base}/")).send().await.unwrap();
+        let page = page.text().await.unwrap();
+        let get = || http.get(format!("{base}/board")).bearer_auth("tok");
+        let board = get().send().await.unwrap();
+        let name = board.headers()["board-page"].to_str().unwrap().to_string();
+        assert_eq!(name.len(), 16);
+        let meta = format!("<meta name=\"board-page\" content=\"{name}\"");
+        assert!(page.contains(&meta), "the page names itself");
+        assert!(!page.contains("__BOARD_PAGE__"));
+        // The built file holds the place for it, once.
+        assert_eq!(super::BOARD.matches("__BOARD_PAGE__").count(), 1);
+        let tag = board.headers()[header::ETAG].clone();
+        let same = get()
+            .header(header::IF_NONE_MATCH, tag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same.status(), 304);
+        assert_eq!(same.headers()["board-page"], name.as_str());
+    }
+
     #[tokio::test]
     async fn the_board_page_is_open_and_its_data_is_not() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4834,17 +4941,17 @@ mod tests {
         let http = reqwest::Client::new();
         let page = http.get(format!("{base}/")).send().await.unwrap();
         assert_eq!(page.status(), 200);
-        assert_eq!(page.text().await.unwrap(), super::BOARD);
+        assert_eq!(page.text().await.unwrap(), super::PAGE.plain);
         for before in ["/?old", "/?new"] {
             let old = http.get(format!("{base}{before}")).send().await.unwrap();
-            assert_eq!(old.text().await.unwrap(), super::BOARD, "{before}");
+            assert_eq!(old.text().await.unwrap(), super::PAGE.plain, "{before}");
         }
         let next = http.get(format!("{base}/?next")).send().await.unwrap();
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap();
         assert!(csp.contains("font-src data:"), "{csp}");
-        assert_eq!(next.text().await.unwrap(), super::BOARD);
+        assert_eq!(next.text().await.unwrap(), super::PAGE.plain);
         let anon = http.get(format!("{base}/board")).send().await.unwrap();
         assert_eq!(anon.status(), 401);
         let board: Value = http
@@ -7399,6 +7506,39 @@ console.log("ok");
             (&json!("fix the login\nand test it"), &json!("read")),
             "listed while its work is unfinished"
         );
+
+        // #1971: done, it leaves after a while; the operator clears a line at once.
+        let listed = |h: &Hub, after| {
+            h.given(chrono::Utc::now() + after)["sent"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        {
+            let mut h = shared.lock().unwrap();
+            let now = chrono::Utc::now();
+            h.state.given_work.get_mut(id).unwrap().finished_at = Some(now);
+            assert_eq!(listed(&h, chrono::Duration::minutes(9)), 1);
+            assert_eq!(listed(&h, DONE_SHOWN), 0);
+            assert!(h.dismiss("nothing", now).is_err(), "only a listed one");
+        }
+        let dismiss = async |token: &str, id: &str| {
+            let r = http
+                .post(format!("{base}/board/dismiss"))
+                .bearer_auth(token)
+                .json(&json!({ "id": id }))
+                .send();
+            r.await.unwrap().status().as_u16()
+        };
+        assert_eq!(dismiss("hosttok", id).await, 403);
+        assert_eq!(given().await["sent"].as_array().unwrap().len(), 1);
+        let before = events();
+        // The board that was just read is cached: the next read shows it gone all the same.
+        assert_eq!(dismiss("tok", id).await, 200);
+        assert_eq!(given().await["sent"], json!([]));
+        assert_eq!(dismiss("tok", id).await, 200, "again is fine");
+        assert_eq!(events(), before, "nothing about the work changes");
+        assert!(shared.lock().unwrap().state.given_work.contains_key(id));
 
         // The fold drops an ended tell after a day: the log still refuses a second one.
         shared.lock().unwrap().state.mail.clear();

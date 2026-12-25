@@ -149,3 +149,18 @@ test('on a phone the buttons are 44 px high and nothing runs off the side', () =
     for (const name of ['Start it', 'Cancel']) assert.ok((await button(tab, name).boundingBox())!.height >= 44, name);
     assert.deepEqual(await overflow(tab), []);
   }));
+
+test('an open question is still there after a reload, takes no focus, and Start it sends the task', () =>
+  open('#tab=hosts&token=good', {}, async tab => {
+    const sent = await tasks(tab);
+    await button(tab, 'Set up cleanup…').click();
+    await tab.getByText(WARN).waitFor();
+    // As Refresh for a new version does (#1963).
+    await tab.reload();
+    await tab.getByText(WARN).waitFor();
+    assert.notEqual(await tab.evaluate(() => document.activeElement?.textContent), 'Cancel');
+    await button(tab, 'Start it').click();
+    await tab.getByText('Cleanup scripts: with the coordinator').waitFor();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].text, cleanupTask(REPO, 'studio'));
+  }));

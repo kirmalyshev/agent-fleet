@@ -28,6 +28,9 @@ pub struct GivenWork {
     pub since: DateTime<Utc>,
     #[serde(default)]
     pub agents: BTreeMap<String, Linked>,
+    /// Since when the work reads `Done` (#1971); none again once it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -65,6 +68,7 @@ impl State {
                         text: m.text.clone(),
                         since: e.ts,
                         agents: BTreeMap::new(),
+                        finished_at: None,
                     },
                 );
             }
@@ -128,6 +132,24 @@ impl State {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Keeps each work's `finished_at` with its outcome: any event that ends a linked task sets
+    /// it, and a new task or agent of the work clears it.
+    pub(super) fn mark_finished(&mut self, at: DateTime<Utc>) {
+        let done: BTreeSet<String> = self
+            .given_work
+            .iter()
+            .filter(|(_, w)| self.outcome_of(w) == Outcome::Done)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for (id, work) in &mut self.given_work {
+            if done.contains(id) {
+                work.finished_at.get_or_insert(at);
+            } else {
+                work.finished_at = None;
+            }
         }
     }
 
@@ -366,6 +388,29 @@ mod tests {
         assert_eq!(outcome(&s, &t), Outcome::Working);
         finish(&mut s, B, "task:o/r#2", &b, TaskState::Completed);
         assert_eq!(outcome(&s, &t), Outcome::Done, "the lead only passed it on");
+    }
+
+    /// #1971: since when it reads done, and not while it goes on.
+    #[test]
+    fn finished_at_goes_when_the_work_goes_on_and_comes_back_with_its_end() {
+        let (mut s, t) = given();
+        spawn(&mut s, ROOT, A);
+        s.apply(&tell(ROOT, A, "GO", &t));
+        let a = assign(&mut s, A, "task:o/r#1");
+        let finished = |s: &State| s.given_work[&t].finished_at;
+        assert_eq!(finished(&s), None);
+        finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
+        let first = finished(&s).expect("done");
+        // Anything later leaves the time it ended.
+        s.apply(&tell(ROOT, A, "FYI", "x"));
+        assert_eq!(finished(&s), Some(first));
+        let b = assign(&mut s, A, "task:o/r#2");
+        assert_eq!((outcome(&s, &t), finished(&s)), (Outcome::Working, None));
+        finish(&mut s, A, "task:o/r#2", &b, TaskState::Completed);
+        assert!(finished(&s).is_some_and(|at| at >= first));
+        // A new agent of the work counts as much as a new task.
+        spawn(&mut s, A, B);
+        assert_eq!((outcome(&s, &t), finished(&s)), (Outcome::Working, None));
     }
 
     #[test]

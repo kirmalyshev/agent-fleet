@@ -32,7 +32,8 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
   const isBack = useRef(false);
   // To Cancel, never to Start it: a second Enter must not send.
   useEffect(() => {
-    if (isOpen) line.current?.querySelector<HTMLButtonElement>('button[data-cancel]')?.focus();
+    // Not one a reload brought back (#1963): it takes no focus from the page.
+    if (isOpen && presses.has(ask)) line.current?.querySelector<HTMLButtonElement>('button[data-cancel]')?.focus();
   }, [isOpen]);
   useEffect(() => {
     if (isAsking || !isBack.current) return;
@@ -52,9 +53,10 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
     setOpen(ask, false);
   };
   const start = (event: MouseEvent) => {
-    const asked = presses.get(ask);
+    // A question a reload brought back has no press yet (#1963): it is made at this click.
+    const asked = presses.get(ask) ?? {press: pressId(), openedAt: 0};
     // The second click of a double one lands where the first button was.
-    if (event.detail > 1 || !asked || Date.now() - asked.openedAt < 400) return;
+    if (event.detail > 1 || Date.now() - asked.openedAt < 400) return;
     setOpen(ask, false);
     answers.press({ask, press: asked.press, answer: cleanupTask(repo, hosts[0]), approve: false});
   };
