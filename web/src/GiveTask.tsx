@@ -321,7 +321,7 @@ export function GiveTask({
     <VStack gap={4} data-give-task="" width="100%">
       {hasField && (
         <VStack gap={4} onFocus={onFocus} onBlur={onBlur} onKeyDown={sendFromField(send)}>
-          <Heading level={2} type="display-3" justify="center">
+          <Heading level={2} justify="center">
             {ASKS}
           </Heading>
           {composer}
