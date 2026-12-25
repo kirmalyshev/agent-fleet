@@ -92,6 +92,17 @@ pub struct PhonesConfig {
     /// What a pairing code names instead, when phones reach the hub at another address.
     #[serde(default)]
     pub address: Option<String>,
+    /// What the app calls this hub; the machine's host name when absent.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The most a hub's name in a pairing link has.
+pub(crate) const MAX_HUB_NAME: usize = 32;
+
+/// What a hub's name is made of: what goes into a link as it is, and what the app accepts.
+pub(crate) fn in_hub_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._-".contains(c)
 }
 
 /// The machine's `[phones]`; `None` when there is no fleet.toml or no section.
@@ -115,6 +126,11 @@ pub fn phones_config(dir: &Path) -> Result<Option<PhonesConfig>> {
         if !a.chars().all(plain) || !port.is_some_and(|p| p != 0) {
             bail!("phones.address = {a:?}: a host or an address, a colon and a port");
         }
+    }
+    if let Some(n) = &c.name
+        && (n.is_empty() || n.len() > MAX_HUB_NAME || !n.chars().all(in_hub_name))
+    {
+        bail!("phones.name = {n:?}: 1 to {MAX_HUB_NAME} letters, digits, `.`, `_` or `-`");
     }
     Ok(Some(c))
 }
@@ -712,6 +728,38 @@ pub fn registered(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     Ok(machine(dir)?.map(|m| m.repos).unwrap_or_default())
 }
 
+/// The host's `--repo` flags in its data dir, for a command that must serve a repository where
+/// the host does: the flags are known to no other process.
+const SERVED: &str = "served-repos.json";
+
+/// Written at each start of the host, with no flags too: an older start's must not stay.
+pub(crate) fn note_flags(data_dir: &Path, flags: &BTreeMap<String, PathBuf>) -> Result<()> {
+    crate::files::write_private(data_dir, SERVED, &serde_json::to_vec(flags)?)?;
+    Ok(())
+}
+
+/// The checkouts the host of this instance serves, as another process reads them: `[repos]`
+/// under the flags it noted, as `host::Config::checkouts_now` has them.
+pub(crate) fn served(
+    data_dir: &Path,
+    config_dir: Option<&Path>,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut all = match config_dir {
+        Some(d) => registered(d)?,
+        None => BTreeMap::new(),
+    };
+    let file = data_dir.join(SERVED);
+    let bad = || format!("read {}", file.display());
+    match std::fs::read(&file) {
+        Ok(b) => {
+            all.extend(serde_json::from_slice::<BTreeMap<String, PathBuf>>(&b).with_context(bad)?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(bad),
+    }
+    Ok(all)
+}
+
 /// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -769,5 +817,28 @@ pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
     match table.get("mux") {
         None => Ok(MuxKind::Herdr),
         Some(v) => MuxKind::deserialize(v.clone()).with_context(|| format!("{}: mux", p.display())),
+    }
+}
+
+#[cfg(test)]
+mod served_tests {
+    use super::*;
+
+    /// A flag wins over `[repos]`, and a start without flags takes the older ones back.
+    #[test]
+    fn what_a_host_notes_of_its_flags_is_served_over_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[repos]\n\"o/r\" = \"/from-toml\"\n\"o/t\" = \"/t\"\n",
+        )
+        .unwrap();
+        let read = || served(dir.path(), Some(dir.path())).unwrap();
+        let flags = [("o/r".to_string(), PathBuf::from("/flag"))].into();
+        note_flags(dir.path(), &flags).unwrap();
+        assert_eq!(read()["o/r"], PathBuf::from("/flag"));
+        assert_eq!(read()["o/t"], PathBuf::from("/t"));
+        note_flags(dir.path(), &BTreeMap::new()).unwrap();
+        assert_eq!(read()["o/r"], PathBuf::from("/from-toml"));
     }
 }

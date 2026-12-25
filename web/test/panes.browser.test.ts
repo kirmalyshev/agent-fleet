@@ -439,6 +439,8 @@ test('Panes keeps Start new, and J, K and Enter open a tab', async () => {
     await hub.open('#tab=kanban&token=good', DESK, async page => {
       await live(page);
       await page.getByRole('button', {name: /^Start new/}).waitFor();
+      // The tabs J moves over come with the list of panes, which the title line does not wait for.
+      await page.locator('[data-row][href$="a-lead"]').waitFor();
       await page.keyboard.press('j');
       await page.keyboard.press('j');
       await page.keyboard.press('Enter');

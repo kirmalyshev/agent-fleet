@@ -6,11 +6,9 @@ import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {age} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
-import type {Did} from '../did.ts';
 import {Page} from '../Page.tsx';
 import {flowFacts, LISTS, type Flow, type ListKind} from '../rest.ts';
-import {isSettled, useAsked} from '../useAsked.ts';
-import {DidCard} from './DidCard.tsx';
+import {useAsked} from '../useAsked.ts';
 import {Facts} from './Facts.tsx';
 import type {TabProps} from './tab.ts';
 import {WaitingList} from './WaitingList.tsx';
@@ -47,16 +45,11 @@ export function FlowTab(props: TabProps) {
 function Overview({title, filter, onFilter, token}: TabProps) {
   const {isMobile} = useAppShellMobile();
   const flow = useAsked<Flow>('/flow', token, 300_000);
-  // A hub from before has no `/did`: then there is no card.
-  const did = useAsked<Did>('/did', token, 300_000);
-  // The list waits for the card above it, which would push it down under a reader.
-  const isReading = !flow || !isSettled('/did', token);
   const projects = Object.entries(flow ?? {}).filter(([name]) => matches(filter, name));
   return (
     <Page title={title} summary="For each project: how long a ready change takes to merge, and what waits for a review." filter={filter} onFilter={onFilter}>
       <VStack gap={6}>
-        {did && <DidCard did={did} />}
-        {isReading ? (
+        {!flow ? (
           <Text color="secondary">Reading the log…</Text>
         ) : !projects.length ? (
           <EmptyState headingLevel={2} title={filter.trim() ? 'Nothing matches the filter' : 'No flow in the log yet'} description={filter.trim() ? 'Clear the filter to see everything.' : 'A project appears here once a change of it is ready.'} />

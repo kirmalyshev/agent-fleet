@@ -2956,6 +2956,62 @@ struct Incarnations {
 }
 
 impl Host {
+    /// A multiplexer that runs the agents itself shows a failed run as an agent at rest (T3
+    /// Code). Each pass records why as the `agent.signal` `error`, once while it stands, and
+    /// takes it back with `resumed` once the latest run is no failed one.
+    pub(crate) async fn run_failures(&self, s: &State) {
+        // Each pane with its agent, program, and whether an error of this stretch is on record.
+        let agents: Vec<(String, String, String, bool)> = self
+            .panes
+            .read()
+            .agents()
+            .filter_map(|(pane, l)| {
+                let a = s.agents.get(&l.agent)?;
+                let recorded = s
+                    .episodes
+                    .get(&l.agent)
+                    .and_then(|e| e.program.as_ref())
+                    .is_some_and(|p| {
+                        p.cause.kind() == StuckCause::Error && a.worked.is_none_or(|w| p.since >= w)
+                    });
+                Some((pane.clone(), l.agent.clone(), a.kind.clone()?, recorded))
+            })
+            .collect();
+        if agents.is_empty() {
+            return;
+        }
+        let asked: Vec<(String, bool)> = agents
+            .iter()
+            .map(|(pane, _, _, recorded)| (pane.clone(), *recorded))
+            .collect();
+        let (found, ended) = self.cfg.mux.run_failures(&asked).await;
+        if let Some(e) = ended {
+            eprintln!("agent-fleet host: runs not read: {e:#}");
+        }
+        for (pane, why) in found {
+            let Some((_, agent, program, recorded)) = agents.iter().find(|a| a.0 == pane) else {
+                continue;
+            };
+            let (signal, detail) = match why {
+                Some(why) => ("error", Some(why)),
+                None if *recorded => ("resumed", None),
+                None => continue,
+            };
+            let signal = AgentSignal {
+                agent: agent.clone(),
+                program: program.clone(),
+                signal: signal.into(),
+                detail,
+            };
+            if !self
+                .publish(self.presence(Known::AgentSignal(signal)))
+                .await
+            {
+                eprintln!("agent-fleet host: {agent}: run signal not written; will retry");
+            }
+        }
+    }
+
     /// herdr's status for some programs does not follow their screen: a Devin pane stays
     /// `working` (or turns `done`) after a rate-limit notice (#310), a Codex pane turns `done` at
     /// its usage-limit notice (#335). Each pass reads every pane whose program has a screen
@@ -4492,6 +4548,70 @@ pub(crate) mod tests {
         format!(
             "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 1k / 262k tokens (1%)\n"
         )
+    }
+
+    /// #2157: a run that fails after the spawn leaves T3 Code's thread at rest with no screen.
+    #[tokio::test]
+    async fn a_t3code_run_that_fails_later_is_idle_with_an_error_that_says_why() {
+        let other = tempfile::tempdir().unwrap();
+        let (t3, status, _) = crate::mux::signed_out(other.path()).await;
+        let mux = crate::mux::Mux::T3Code(t3.clone());
+        let host = Arc::new(Host::new(
+            Config {
+                host: "h".into(),
+                session: "s".into(),
+                mux: mux.clone(),
+                replica: other.path().join("replica.db"),
+                data_dir: other.path().to_path_buf(),
+                repos: Vec::new(),
+                checkouts: Default::default(),
+                config_dir: None,
+                locks: Vec::new(),
+                heavy_root: None,
+                stall_min: 15,
+                waiting_min: 10,
+                stuck_act: false,
+                scratch: None,
+            },
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                other.path().join("spool.jsonl"),
+            ),
+            Store::open(&other.path().join("replica.db")).unwrap(),
+        ));
+        let made = t3
+            .call("workspace.create", json!({"cwd": "/trees/a"}))
+            .await
+            .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let start =
+            json!({"pane_id": pane, "name": "a", "kind": "claude", "args": ["--model", "m"]});
+        t3.call("agent.start", start).await.unwrap();
+        t3.call("agent.prompt", json!({"target": "a", "text": "brief"}))
+            .await
+            .unwrap();
+        *status.lock().unwrap() = "completed";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
+        host.agent_up(&pane, &info).await;
+        let state = || host.view().unwrap().state.clone();
+        let pass = || async { host.run_failures(&state()).await };
+        let signals = || types(&host).iter().filter(|t| *t == "agent.signal").count();
+        pass().await;
+        assert_eq!(signals(), 0, "a finished run is no failure");
+
+        *status.lock().unwrap() = "failed";
+        pass().await;
+        pass().await;
+        assert_eq!(signals(), 1, "once");
+        let stop = state().episodes["agent:h/s/a"].clone();
+        assert_eq!(stop.cause.kind(), crate::event::StuckCause::Error);
+        assert_eq!(stop.detail, crate::mux::SIGNED_OUT);
+
+        // A later run that ended well takes it back.
+        *status.lock().unwrap() = "completed";
+        pass().await;
+        assert!(!state().episodes.contains_key("agent:h/s/a"));
     }
 
     #[tokio::test]

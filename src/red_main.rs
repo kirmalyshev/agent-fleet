@@ -249,25 +249,61 @@ pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Re
     out
 }
 
-/// Whether `branch` requires any status check, by its protection or a ruleset.
-async fn requires_checks(bin: &str, repo: &str, branch: &str) -> Result<bool> {
+/// What `branch` requires by its protection and its rulesets: whether any status check, and
+/// their names. Without `every`, a protection that lists some answers for both, and the
+/// rulesets are not asked.
+async fn required(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    every: bool,
+) -> Result<(bool, BTreeSet<String>)> {
     let json = |out: String| serde_json::from_str::<Value>(&out).context("gh api: bad JSON");
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let context = |c: &Value| c["context"].as_str().map(String::from);
     let at = format!("repos/{repo}/branches/{branch}");
     let v = json(crate::gh::text(bin, &["api", &at]).await?)?;
     let p = &v["protection"]["required_status_checks"];
-    let listed = |k: &str| p[k].as_array().is_some_and(|a| !a.is_empty());
-    if p["enforcement_level"] != "off" && (listed("contexts") || listed("checks")) {
-        return Ok(true);
+    let mut any = false;
+    let mut names = BTreeSet::new();
+    if p["enforcement_level"] != "off" {
+        let (contexts, checks) = (list(&p["contexts"]), list(&p["checks"]));
+        any = !contexts.is_empty() || !checks.is_empty();
+        names.extend(contexts.iter().filter_map(|c| c.as_str().map(String::from)));
+        names.extend(checks.iter().filter_map(context));
+    }
+    if any && !every {
+        return Ok((any, names));
     }
     let at = format!("repos/{repo}/rules/branches/{branch}");
     match crate::gh::text(bin, &["api", &at]).await {
-        Ok(out) => Ok(json(out)?
-            .as_array()
-            .is_some_and(|a| a.iter().any(|r| r["type"] == "required_status_checks"))),
+        Ok(out) => {
+            let rules = list(&json(out)?);
+            let status = rules
+                .iter()
+                .filter(|r| r["type"] == "required_status_checks");
+            for r in status {
+                // A rule with an empty list counts as required all the same.
+                any = true;
+                let checks = list(&r["parameters"]["required_status_checks"]);
+                names.extend(checks.iter().filter_map(context));
+            }
+        }
         // A private repository on a free plan can have no ruleset: GitHub says so with a 403.
-        Err(e) if format!("{e:#}").contains("Upgrade to GitHub Pro") => Ok(false),
-        Err(e) => Err(e),
+        Err(e) if format!("{e:#}").contains("Upgrade to GitHub Pro") => {}
+        Err(e) => return Err(e),
     }
+    Ok((any, names))
+}
+
+/// The check names protection and rulesets require on `branch`; none when it requires none.
+pub async fn required_names(bin: &str, repo: &str, branch: &str) -> Result<BTreeSet<String>> {
+    Ok(required(bin, repo, branch, true).await?.1)
+}
+
+/// Whether `branch` requires any status check, by its protection or a ruleset.
+async fn requires_checks(bin: &str, repo: &str, branch: &str) -> Result<bool> {
+    Ok(required(bin, repo, branch, false).await?.0)
 }
 
 /// What CI says of `repo`'s `branch`, for a repository with a `[merge] gate`: nothing when the

@@ -115,6 +115,12 @@ pub struct Task {
     /// release and a finish, until another agent owns the task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<OwnedBefore>,
+    /// The goal it hangs on (#2130).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<super::goals::TaskGoal>,
+    /// Who wrote its `task.created`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// The owner directly before the newest one (#1586), a release in between or not.
@@ -152,6 +158,12 @@ impl Serialize for Task {
         out.serialize_entry("handoffs", &self.handoffs)?;
         if let Some(before) = &self.before {
             out.serialize_entry("before", before)?;
+        }
+        if let Some(goal) = &self.goal {
+            out.serialize_entry("goal", goal)?;
+        }
+        if let Some(by) = &self.created_by {
+            out.serialize_entry("created_by", by)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -249,6 +261,10 @@ struct TaskJson {
     handoffs: Vec<String>,
     #[serde(default)]
     before: Option<OwnedBefore>,
+    #[serde(default)]
+    goal: Option<super::goals::TaskGoal>,
+    #[serde(default)]
+    created_by: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -273,6 +289,8 @@ impl<'de> Deserialize<'de> for Task {
             blocked_by: t.blocked_by,
             handoffs: t.handoffs,
             before: t.before,
+            goal: t.goal,
+            created_by: t.created_by,
         })
     }
 }
@@ -440,6 +458,8 @@ pub(crate) fn task_for_test(
         blocked_by: Default::default(),
         handoffs: vec![],
         before: None,
+        goal: None,
+        created_by: None,
     }
 }
 
@@ -1218,6 +1238,8 @@ impl State {
             blocked_by: BTreeSet::new(),
             handoffs: Vec::new(),
             before: None,
+            goal: None,
+            created_by: None,
         })
     }
 }
@@ -1239,6 +1261,7 @@ impl State {
                         t.title = d.title.clone();
                     }
                     t.url = t.url.take().or(d.url.clone());
+                    t.created_by.get_or_insert_with(|| e.actor.id.clone());
                 }
             }
             Known::TaskAssigned(d) => {

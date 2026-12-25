@@ -927,6 +927,75 @@ pub fn stale_fleet_toml_findings(
         .collect()
 }
 
+/// #1989: `agent-fleet merge` here cannot rebuild a repository's built files without the Bun its
+/// rebuild script pins. Only a script with a `# needs-bun: <file>` line says so. The script and
+/// that file are read at the default branch, as a merge reads them, and the script is never run.
+/// Bun is looked for as the script does: on `path`, then in `installed`, its installer's place.
+pub fn bun_findings(
+    checkouts: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    path: &std::ffi::OsStr,
+    installed: Option<&std::path::Path>,
+) -> Vec<Finding> {
+    let version = |dir: &std::path::Path| {
+        let out = std::process::Command::new(dir.join("bun"))
+            .arg("--version")
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !line.is_empty()).then_some(line)
+    };
+    let mut on_path = None;
+    checkouts
+        .iter()
+        .filter_map(|(repo, dir)| {
+            let git = |a: &[&str]| crate::worktree::git(dir, a);
+            let base = git(&["rev-parse", "--abbrev-ref", "origin/HEAD"])?;
+            let base = base.trim();
+            let script = git(&["show", &format!("{base}:.agent-fleet/rebuild.sh")])?;
+            let file = script
+                .lines()
+                .find_map(|l| l.strip_prefix("# needs-bun:"))?;
+            let package = git(&["show", &format!("{base}:{}", file.trim())])?;
+            let package: serde_json::Value = serde_json::from_str(&package).ok()?;
+            let want = package["packageManager"].as_str()?.strip_prefix("bun@")?;
+            // It goes into a command line a person runs: a version and nothing else.
+            if !want
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+            {
+                return None;
+            }
+            let on_path = on_path
+                .get_or_insert_with(|| {
+                    std::env::split_paths(path)
+                        .find(|d| d.join("bun").is_file())
+                        .and_then(|d| version(&d))
+                })
+                .as_deref();
+            let there = installed.and_then(version);
+            if on_path == Some(want) || there.as_deref() == Some(want) {
+                return None;
+            }
+            let place = installed.map_or_else(
+                || "its installer's place".to_string(),
+                |d| d.display().to_string(),
+            );
+            Some(finding(
+                "missing",
+                repo,
+                format!(
+                    "agent-fleet merge on this machine cannot rebuild the built files of {repo}: \
+                     needs Bun {want}, found {} on PATH and {} in {place}. Install it: \
+                     curl -fsSL https://bun.sh/install | bash -s bun-v{want} (checked with this \
+                     shell's PATH; a host service that merges has a PATH of its own)",
+                    on_path.unwrap_or("none"),
+                    there.as_deref().unwrap_or("none"),
+                ),
+            ))
+        })
+        .collect()
+}
+
 /// The docs schedule the tick every 5 minutes. Six of those leave room for slow ticks (each
 /// `gh` and probe call may take 15 s), ones skipped behind the lock and a short sleep of the
 /// machine, and still report within the half hour a change already waits before it wakes.
@@ -6197,6 +6266,83 @@ mod tests {
         assert_eq!(lead_findings(&s, &leads).len(), 1);
         fold(&mut s, "agent.role", role("o/r"));
         assert!(lead_findings(&s, &leads).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_without_the_bun_a_repositorys_rebuild_pins_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let sh = |d: &std::path::Path, a: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(a)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{a:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let (origin, co, other) = (t.path().join("o"), t.path().join("c"), t.path().join("p"));
+        std::fs::create_dir(&origin).unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "p"]);
+        let put = |script: &str| {
+            std::fs::create_dir_all(other.join(".agent-fleet")).unwrap();
+            std::fs::create_dir_all(other.join("web")).unwrap();
+            std::fs::write(other.join(".agent-fleet/rebuild.sh"), script).unwrap();
+            let package = "{\"packageManager\": \"bun@1.2.3\"}";
+            std::fs::write(other.join("web/package.json"), package).unwrap();
+            sh(&other, &["add", "."]);
+            sh(&other, &["commit", "-qm", "x", "--allow-empty"]);
+            sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+        };
+        // Run, it would leave a mark: it is only read.
+        let mark = t.path().join("ran");
+        put(&format!(
+            "# needs-bun: web/package.json\ntouch {}\n",
+            mark.display()
+        ));
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "c"]);
+        let repos = std::collections::BTreeMap::from([("o/r".to_string(), co.clone())]);
+        let (on_path, installed) = (t.path().join("path"), t.path().join("installed"));
+        std::fs::create_dir(&on_path).unwrap();
+        std::fs::create_dir(&installed).unwrap();
+        let fake = |dir: &std::path::Path, v: &str| {
+            crate::write_script(&dir.join("bun"), &format!("#!/bin/sh\necho {v}\n"));
+        };
+        let look = || bun_findings(&repos, on_path.as_os_str(), Some(&installed));
+
+        let f = look();
+        assert_eq!(kinds(&f), vec![("missing", "o/r")], "{f:#?}");
+        let said = &f[0].detail;
+        assert!(
+            said.contains("needs Bun 1.2.3, found none on PATH and none in"),
+            "{said}"
+        );
+        assert!(said.contains("bash -s bun-v1.2.3"), "{said}");
+
+        fake(&on_path, "1.0.0");
+        assert!(look()[0].detail.contains("found 1.0.0 on PATH and none in"));
+        fake(&installed, "1.2.3");
+        assert!(look().is_empty(), "the installer's place has it");
+        std::fs::remove_file(installed.join("bun")).unwrap();
+        fake(&on_path, "1.2.3");
+        assert!(look().is_empty(), "the PATH has it");
+        std::fs::remove_file(on_path.join("bun")).unwrap();
+
+        // Whatever branch the checkout is on, the default branch's script counts.
+        sh(&co, &["checkout", "-q", "-b", "elsewhere"]);
+        std::fs::remove_file(co.join(".agent-fleet/rebuild.sh")).unwrap();
+        assert_eq!(look().len(), 1);
+
+        put("npm run build\n");
+        sh(&co, &["fetch", "-q", "origin"]);
+        assert!(look().is_empty(), "a script without the line says nothing");
+        assert!(!mark.exists());
     }
 
     #[test]
