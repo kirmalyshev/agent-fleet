@@ -1174,6 +1174,13 @@ impl Hub {
                     "{text} [the operator's answer to the escalation of host {host}; see to it. Question: \"{}\"]",
                     open.question
                 );
+                if let Some(order) = open
+                    .cause
+                    .as_deref()
+                    .and_then(|c| crate::cleanup_watch::order(c, answer))
+                {
+                    text = format!("{text} {order}");
+                }
                 event::COORDINATOR
             }
             None => open.by.as_str(),
