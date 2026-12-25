@@ -257,3 +257,13 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
     Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
 }
+
+#[cfg(test)]
+mod tests {
+    /// A level that cannot be read says nothing, so a name the system refused would go unseen.
+    #[test]
+    fn this_mac_says_its_memory_pressure_level() {
+        let level = super::sysctl_u64("kern.memorystatus_vm_pressure_level");
+        assert!(matches!(level, Some(1 | 2 | 4)), "{level:?}");
+    }
+}
