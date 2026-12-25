@@ -83,6 +83,20 @@ impl Mux {
         !matches!(self, Mux::T3Code(_))
     }
 
+    /// Whether a `kind` agent's state here is nothing but the words of a file: tmux knows no
+    /// states and reads them off the screen.
+    pub(crate) fn state_from_a_file(&self, kind: Option<&str>) -> bool {
+        matches!(self, Mux::Tmux(_)) && crate::program::screen::word_of_a_file(kind)
+    }
+
+    /// A tmux that no test runs a command on.
+    #[cfg(test)]
+    pub(crate) fn tmux_for_test() -> Self {
+        Mux::Tmux(Arc::new(
+            tmux::Tmux::new("test", "s").expect("a name tmux takes"),
+        ))
+    }
+
     /// herdr at `sock`.
     pub fn herdr(sock: impl Into<PathBuf>) -> Self {
         Mux::Herdr(sock.into())

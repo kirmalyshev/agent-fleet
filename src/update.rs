@@ -359,14 +359,28 @@ pub fn sweep(dir: &Path, older_than: Duration) {
     }
 }
 
-/// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*` is the root glob: this is
-/// one crate, and a manifest in a subdirectory is not its own.
+/// What is compiled in from outside `src/`, a folder with its `/`. A test finds each
+/// `include_str!` and `include_bytes!` that leaves `src/` and fails on one that is not here.
+/// `programs/` holds the programs that are a file (#2018).
+const COMPILED_IN: [&str; 5] = [
+    "agents/coordinator.md",
+    "docs/brief.example.md",
+    "docs/fleet.example.toml",
+    "docs/shipped/",
+    "programs/",
+];
+
+/// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*`
+/// is the root glob: this is one crate, and a manifest in a subdirectory is not its own.
 fn affects_binary(path: &str) -> bool {
     path == "build.rs"
         || path == "rust-toolchain.toml"
         || path == "src"
         || path.starts_with("src/")
         || (path.starts_with("Cargo.") && !path.contains('/'))
+        || COMPILED_IN
+            .iter()
+            .any(|c| path == *c || (c.ends_with('/') && path.starts_with(c)))
 }
 
 /// Whether `from..to` changes anything the binary is built from.
@@ -404,7 +418,7 @@ async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
 
 /// Pulls `clone` (which must be on `main` with no uncommitted changes), and unless `running` is
 /// already its head, builds it and renames the build over `exe`. A pull whose commits touch none
-/// of `src/`, root `Cargo.*`, `rust-toolchain.toml` or `build.rs` fast-forwards the clone but does not build. The old
+/// of what `affects_binary` names fast-forwards the clone but does not build. The old
 /// binary stays as `<exe>.prev`: to roll back, rename it over `exe` and restart.
 /// `takes` says how far the clone moves, and builds: to the head of `origin/main`, or no further
 /// than the newest published commit (`newest_published`) or release (`newest_release`). A clean
@@ -1788,6 +1802,11 @@ pub async fn path_check(commit: &str) -> Option<String> {
     shadowed(&hits, commit)
 }
 
+/// The reader of this crate's own source, shared with the tests under `tests/`.
+#[cfg(test)]
+#[path = "../tests/source/mod.rs"]
+mod source;
+
 #[cfg(test)]
 mod tests {
 
@@ -2013,6 +2032,9 @@ chmod +x "$root/bin/agent-fleet"
             "Cargo.config",
             "build.rs",
             "rust-toolchain.toml",
+            "docs/fleet.example.toml",
+            "docs/shipped/brief.md.history",
+            "programs/omp.toml",
         ] {
             assert!(affects_binary(path), "{path}");
         }
@@ -2026,6 +2048,51 @@ chmod +x "$root/bin/agent-fleet"
         ] {
             assert!(!affects_binary(path), "{path}");
         }
+    }
+
+    /// The repository path `from`'s `include` of `path` names; `from` is a module of `src/`.
+    fn included(from: &str, path: &str) -> String {
+        let mut at: Vec<&str> = vec!["src"];
+        at.extend(from.split('/'));
+        at.pop();
+        for part in path.split('/') {
+            match part {
+                ".." => assert!(at.pop().is_some(), "{from}: {path} leaves the repository"),
+                "." => {}
+                part => at.push(part),
+            }
+        }
+        at.join("/")
+    }
+
+    #[test]
+    fn every_file_compiled_in_counts_as_a_binary_change() {
+        let mut files = BTreeMap::new();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        super::source::sources(&src, "", &mut files);
+        let mut outside = 0;
+        // Only what can be a path stays: a bracket in a string would end a test item too early.
+        let path = |s: &str| {
+            !s.contains(['{', '}', '(', ')', '[', ']', ';', ' ']) && !s.contains("include_")
+        };
+        for (module, code) in super::source::products(&files, path) {
+            for include in ["include_str!(", "include_bytes!("] {
+                for (at, _) in code.match_indices(include) {
+                    let arg = code[at + include.len()..].trim_start();
+                    let path = arg.strip_prefix('"').and_then(|a| a.split_once('"'));
+                    let (path, _) = path.unwrap_or_else(|| {
+                        panic!("{module}: write the path of {include}…) as one string")
+                    });
+                    let file = included(module, path);
+                    assert!(
+                        affects_binary(&file),
+                        "{module} compiles in {file}: add it to `COMPILED_IN` (src/update.rs)"
+                    );
+                    outside += usize::from(!file.starts_with("src/"));
+                }
+            }
+        }
+        assert!(outside >= 5, "the search found only {outside}");
     }
 
     #[tokio::test]
@@ -3913,6 +3980,7 @@ chmod +x "$root/bin/agent-fleet"
             s.hosts.insert(
                 h.to_string(),
                 crate::state::Host {
+                    session: String::new(),
                     with_cleanup: Vec::new(),
                     disk_free: 50_000_000_000,
                     disk_total: 100_000_000_000,
@@ -3931,6 +3999,7 @@ chmod +x "$root/bin/agent-fleet"
                     homebrew: false,
                     ts,
                     started: None,
+                    programs: None,
                 },
             );
         }

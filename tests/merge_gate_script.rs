@@ -299,11 +299,11 @@ fn a_reducer_pr_is_refused_on_a_changed_fold_unless_the_body_names_it() {
     assert!(ok);
     let db = t.path().join("events.db");
     let db = db.to_str().unwrap();
-    let run = |exit: &'static str, body: &'static str| {
-        let says = if exit == "1" {
-            "replay: 3 places differ in 1 shapes"
+    let run = |says: &str, body: &str| {
+        let exit = if says.ends_with("no difference") {
+            "0"
         } else {
-            "replay: no difference"
+            "1"
         };
         gate_with(
             t.path(),
@@ -318,12 +318,58 @@ fn a_reducer_pr_is_refused_on_a_changed_fold_unless_the_body_names_it() {
             ],
         )
     };
-    assert!(run("0", "").0, "an unchanged fold passes");
-    let (ok, err) = run("1", "no marker");
-    assert!(!ok && err.contains("replay: expected"), "{err}");
+    let differs = |paths: &[&str]| {
+        let mut says = format!("replay: {n} places differ in {n} shapes", n = paths.len());
+        for p in paths {
+            says.push_str(&format!("\n  1 x {p}"));
+        }
+        says
+    };
     assert!(
-        run("1", "text\nreplay: expected\n").0,
-        "a named change passes"
+        run("replay: no difference", "").0,
+        "an unchanged fold passes"
+    );
+
+    let two = differs(&["/lead_load/*/waits", "/hosts/*/session"]);
+    let all = "text\r\nreplay: expected /lead_load /hosts/*/session\r\n";
+    assert!(run(&two, all).0, "all covered");
+    let split = "replay: expected /lead_load/\nreplay: expected /hosts (a new field)";
+    assert!(run(&two, split).0, "lines add up");
+
+    // #2036: one named path lets no other difference through.
+    let renamed = differs(&["/lead_load/*", "/renamed/*", "/roles/*"]);
+    let (ok, err) = run(&renamed, "replay: expected /lead_load");
+    assert!(
+        !ok && err.contains("the fold of the event log changed"),
+        "{err}"
+    );
+    assert!(
+        err.contains("1 x /renamed/*") && err.contains("1 x /roles/*"),
+        "{err}"
+    );
+    assert!(!err.contains("1 x /lead_load"), "{err}");
+
+    for body in [
+        "no marker",
+        "replay: expected",
+        "replay: expected lead_load",
+        "replay: expected /",
+    ] {
+        let (ok, err) = run(&two, body);
+        assert!(!ok, "{body} covers nothing");
+        assert!(err.contains("replay: expected /path"), "{err}");
+    }
+    let longer = differs(&["/lead_loads"]);
+    assert!(!run(&longer, "replay: expected /lead_load").0);
+    // `*` is the replay's own mask: it matches that character, not any name.
+    let named = differs(&["/hosts/laptop/session"]);
+    assert!(!run(&named, "replay: expected /hosts/*/session").0);
+    assert!(!run(&named, "replay: expected /h*").0);
+
+    let cut = "replay: 2 places differ in 2 shapes\n  1 x /lead_load";
+    assert!(
+        !run(cut, "replay: expected /lead_load").0,
+        "a list cut short"
     );
 }
 

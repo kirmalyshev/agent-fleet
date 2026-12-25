@@ -416,9 +416,16 @@ A connected repository can hand the fleet its own scripts by their place, with n
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
 checked from its checkout.
-`agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
-there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
-the agent opens a draft pull request it never merges. A second call names the agent that is at it.
+Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
+such a script likely repeats that tool. The scripts only wrap the repository's own tools.
+`agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
+analyses, read-only: what the repository already has for a worktree, what is particular there, what
+it tried on a throwaway tree, and what is missing, measured. Then it proposes changes to the
+repository's own tools and waits: it builds only what the owner accepts, in one draft pull request
+it never merges. A new file is the last resort and needs a yes for exactly that file; `repo check`
+reports a `.agent-fleet/*.sh` that the default branch lacks and that carries no
+`# agent-fleet:accepted <where>` line. The command says which program and profile it starts and asks
+once (`--yes` without a terminal); a second call names the agent that is at it.
 
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
@@ -537,7 +544,8 @@ roots; each reports the count and bytes freed.
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
-the questions to you and to each lead. It counts only what the log records and says from which day.
+the questions to you and to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
+names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
 
 ### What the cleanups freed
@@ -1860,6 +1868,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks. The root gets the same text once a day as `DIGEST` |
+| `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody |
 | `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |

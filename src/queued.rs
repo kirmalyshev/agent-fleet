@@ -829,6 +829,7 @@ mod tests {
         s.hosts.insert(
             "box".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
@@ -847,6 +848,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
+                programs: None,
             },
         );
         let mut failed = queued("box", "agent:box/s/l", 1, now);
@@ -910,6 +912,7 @@ mod tests {
         s.hosts.insert(
             "box".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
@@ -928,6 +931,7 @@ mod tests {
                 homebrew: false,
                 ts: now - Duration::minutes(5),
                 started: None,
+                programs: None,
             },
         );
         assert!(
