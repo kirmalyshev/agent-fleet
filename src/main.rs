@@ -519,12 +519,7 @@ async fn main() -> Result<()> {
                     &session,
                     match (&config_dir, kind) {
                         (Some(d), crate::fleet_config::MuxKind::T3Code) => {
-                            crate::fleet_config::t3code_config(d)?.map(|c| mux::T3Settings {
-                                url: c.url,
-                                token_file: c.token_file,
-                                project: c.project,
-                                data_dir: ctx.paths.dir.clone(),
-                            })
+                            mux::t3_settings(d, &ctx.paths.dir)?
                         }
                         _ => None,
                     },
@@ -681,6 +676,7 @@ async fn main() -> Result<()> {
             "{}",
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
+        Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
         Cmd::SelfUpdate { host: only } => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.

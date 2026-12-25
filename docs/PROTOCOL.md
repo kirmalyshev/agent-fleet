@@ -3953,6 +3953,17 @@ because the pulled commits do not change the binary, or failed with the cause.
 `/sbin` that its `PATH` lacks, so every hook it spawns (`ready`, `retire`, the merge gate) finds
 `lsof` (#353). Existing entries keep their order.
 
+## Reading a screen
+
+`agent-fleet peek <agent>` prints the visible screen of an agent of the machine it runs on (#1884).
+It asks the hub (or, unreachable, the replica) for the agent's host and pane, then the machine's
+multiplexer for `agent.read`: under herdr, the socket of the agent's session, so it works from
+another session and from no pane at all. Escape sequences and every control character but the line
+break and the tab are removed before printing. It types, focuses and resizes nothing. The screen
+goes to the caller's standard output only: no event, hub database or log gets it, because a screen
+can hold secrets. An agent of another machine is refused, naming that machine, and so is a pane
+that is gone. Under T3 Code a pane is a thread, and `peek` prints its transcript.
+
 ## The operator's screen
 
 `agent-fleet tui` shows the state live (every 2 s): agents with their CPU, memory, task and branch;
