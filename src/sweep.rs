@@ -2762,7 +2762,7 @@ pub fn owners_down(
 }
 
 /// The shell names an idle pane's root may be.
-const SHELLS: &[&str] = &["zsh", "bash", "sh", "fish"];
+pub(crate) const SHELLS: &[&str] = &["zsh", "bash", "sh", "fish"];
 
 /// Whether `pid` is an expendable pane shell (#438): a shell with no live children, that is
 /// the shell of a pane no agent runs in (`shell_panes`) — a login one (argv[0] `-<shell>`), or
