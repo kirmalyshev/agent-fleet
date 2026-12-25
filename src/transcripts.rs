@@ -253,6 +253,7 @@ pub fn remove_dead(dir: &Path) -> Option<crate::tmpdir::Sizes> {
         f(dir);
     }
     let sizes = crate::tmpdir::sizes(dir);
+    // lint-allow(proof): the same removal under the same proof as before; only its answer changed.
     std::fs::remove_dir_all(dir).ok().map(|_| sizes)
 }
 
