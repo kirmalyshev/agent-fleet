@@ -9182,7 +9182,8 @@ profile = "p"
             pty.read_at(std::time::SystemTime::now() - idle_for);
             let other = beside.then(|| standing_in(&f.wt));
             let bare = Shell::new(std::sync::Mutex::new(Some(shell)));
-            let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), 1, bare.clone(), "");
+            let (sock, calls) =
+                herdr_two_panes(f.co.parent().unwrap(), u32::MAX - 1, bare.clone(), "");
             let got = close_idle_shells(Some(&sock), f.wt()).await;
             let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p2");
             assert_eq!((got == Ok(Vec::new()), closed), (closes, closes), "{got:?}");
