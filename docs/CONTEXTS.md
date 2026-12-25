@@ -8,11 +8,12 @@ the others ask it and do not write it again. The file list is the
 |---|---|---|
 | Agents | who is up, in which life, under which name and lead; whom the board names by themselves | `State::life`, `State::current`, `State::chain`; `State::board_seats`, `State::folded_under` |
 | Worktrees | who owns a tree, when it may go (only on positive proof) | `tree::owners`, `tree::tree_of`, `tree::may_retire`; for one tree on this machine `worktree::tree_at` |
-| Review and merge | a PR's READY, review, verdict and merge | `pr_lifecycle::next`, `State::open_pr`; who wrote it `pr_lifecycle::author`; its worker's repository and profile `review::worker_repo`, `worker_profile` |
+| Review and merge | a PR's READY, review, verdict and merge | `pr_lifecycle::next`, `State::open_pr`; who wrote it `pr_lifecycle::author`; its worker's repository and profile `review::worker_repo`, `worker_profile`; a batch merge's moves `batch::Batch::apply` |
 | Tasks and asks | work and its owner, questions | `state/tasks.rs`, `state/asks.rs` |
 | Spawns and handoffs | a request and its one answer, the trees it names; a profile held back because its agents never start | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next`; `State::profile_held`, `stall::next_breaker` |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
 | Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` in the fold, `tokens.rs` on the host |
+| Lead load | what waits on a lead, when a reply settles it, when a lead is over its limits | `state/load.rs` in the fold, `lead_advice.rs` |
 | Phones | who may connect as a phone: the hub's key, the paired devices, the open code | `Phones::admit`, `is_paired` (`hub/phones/store.rs`) |
 | Platform | how one operating system answers; not every question stands there yet (`tests/platform_names.txt` counts the rest) | the functions of `platform.rs`, `FACTS` |
 | Agent programs | what is true of one program; not every answer stands there yet (`tests/program_names.txt` counts the rest) | `Program::of`, `Program::of_process`; a key's provider: `provider::of` |

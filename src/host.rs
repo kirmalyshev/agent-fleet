@@ -1194,6 +1194,7 @@ impl Host {
                 scanned_at: None,
                 heavy_running: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
+                with_cleanup: None,
             }))))
             .await;
         if sent {
@@ -1320,6 +1321,7 @@ impl Host {
                     .as_deref()
                     .and_then(crate::heavy::running_count),
                 homebrew: crate::cmdline::homebrew().map(|_| true),
+                with_cleanup: None,
             })));
             let accepted = matches!(
                 self.publish_outcome(health).await,
@@ -1790,6 +1792,7 @@ impl Host {
                         session: Some(local.session.clone()),
                         context_tokens,
                         context_session,
+                        behind: None,
                     })))
                     .await;
                 }
@@ -1816,6 +1819,7 @@ impl Host {
                 session: Some(local.session.clone()),
                 context_tokens,
                 context_session,
+                behind: None,
             })))
             .await;
         }
@@ -1895,13 +1899,13 @@ impl Host {
         let infra: HashSet<u32> = procs
             .0
             .iter()
-            .filter(|(_, p)| crate::kill::AGENTS.contains(&p.name.as_str()))
+            .filter(|(_, p)| crate::kill::agents().contains(&p.name.as_str()))
             .filter(|&(&pid, _)| crate::scan::daemonish(pid))
             .map(|(&pid, _)| pid)
             .collect();
         let mut seen = HashSet::new();
         for (&pid, p) in &procs.0 {
-            if !crate::kill::AGENTS.contains(&p.name.as_str())
+            if !crate::kill::agents().contains(&p.name.as_str())
                 || own.contains(&pid)
                 || procs.under(pid, "herdr")
                 || self.cfg.mux.holds(procs, pid)
@@ -5241,6 +5245,7 @@ pub(crate) mod tests {
                     scanned_at: None,
                     heavy_running: None,
                     homebrew: None,
+                    with_cleanup: None,
                 })),
             )
             .into_event();

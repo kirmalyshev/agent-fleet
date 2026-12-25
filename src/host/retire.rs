@@ -1158,6 +1158,12 @@ impl Host {
             }
             _ => false,
         };
+        // The tree's own dev services hold nothing back: the retire below stops them, once
+        // every other check has passed (#2014).
+        let protect = crate::retire::protect_for(cx.state, &self.cfg.host, None);
+        let served = crate::retire::own_services(Some(&*protect), t);
+        let mut holders = probe.holders.clone();
+        holders.retain(|p| !served.iter().any(|s| s.pids.contains(p)));
         if let Err(why) = crate::sweep::dead_tree(
             &crate::sweep::Dead {
                 tree: &claim.tree,
@@ -1167,7 +1173,7 @@ impl Host {
                 prs: list,
                 ahead,
                 in_pr,
-                holders: &probe.holders,
+                holders: &holders,
                 shell_panes: &shell_panes,
                 unseen,
             },
@@ -3616,6 +3622,11 @@ mod tests {
         left.read_at(days(2));
         quiet.read_at(std::time::SystemTime::from(old) - Duration::from_secs(60));
         used.read_at(std::time::SystemTime::now());
+        // #2014: a `dev up` service of dv's tree still runs; it keeps nothing back.
+        use crate::retire::dev_service_tests::{Service, claims, record};
+        let dev = claims();
+        let service = Service::start(&wt1);
+        record(&dev, 1, &wt1.to_string_lossy(), &service);
         *fake.bare.lock().unwrap() = vec![
             json!({ "pane_id": "w9", "workspace_id": "w9ws", "agent": null,
                 "agent_status": "unknown" }),
@@ -3714,6 +3725,7 @@ mod tests {
                 libc::kill(sh1 as i32, libc::SIGKILL);
             }
             assert!(wt1.exists(), "{:?}", rep.removed);
+            assert!(service.up(), "a kept tree stops nothing");
             assert!(
                 rep.kept
                     .iter()
@@ -3723,6 +3735,7 @@ mod tests {
             );
         } else {
             assert!(!wt1.exists(), "{:?}", rep.removed);
+            assert!(!service.up(), "{rep:?}");
             assert!(
                 rep.removed.iter().any(|l| l.contains("ret-wt")),
                 "{:?}",
@@ -3945,6 +3958,7 @@ mod tests {
                 cpu_pct: None,
                 procs: None,
                 cwd: Some(wt3.to_string_lossy().into_owned()),
+                behind: None,
             }),
         );
         usage.ts = old + chrono::Duration::seconds(1);

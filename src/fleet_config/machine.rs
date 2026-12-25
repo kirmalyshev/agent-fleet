@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use super::{IdleConfig, IdleRepos, LeadDecl, WatchPrs};
+use super::{IdleConfig, IdleRepos, LeadDecl, LeadLimits, WatchPrs};
 
 /// `[tells]` in the machine's fleet.toml: host-wide doorbell delivery. The coordinator digest
 /// is fleet-wide, not per project, so only the machine's file sets it.
@@ -424,6 +424,9 @@ struct Machine {
     locks: Vec<LockEntry>,
     #[serde(default)]
     leads: BTreeMap<String, LeadDecl>,
+    /// Raw for the same reason as `watch_prs` (`lead_limits`).
+    #[serde(default)]
+    lead_limits: Option<toml::Value>,
     /// `retire` as a raw value: the scalar hook path or the `[retire]` table. Kept loose so a
     /// shape `FleetConfig` would reject does not break the machine-only readers.
     #[serde(default)]
@@ -527,6 +530,14 @@ pub fn leads(dir: &Path) -> Result<BTreeMap<String, LeadDecl>> {
     Ok(machine(dir)?.map(|m| m.leads).unwrap_or_default())
 }
 
+/// The machine's `[lead_limits]`, none when there is no fleet.toml.
+pub fn lead_limits(dir: &Path) -> Result<BTreeMap<String, LeadLimits>> {
+    match machine(dir)?.and_then(|m| m.lead_limits) {
+        Some(v) => v.try_into().context("lead_limits"),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 /// The smallest temp folder `doctor` lists, in bytes: `[doctor] temp_min_mb`, else the default.
 pub fn temp_min_bytes(dir: &Path) -> Result<u64> {
     Ok(machine(dir)?
@@ -541,6 +552,44 @@ pub fn tick_config(dir: &Path) -> Result<TickConfig> {
         .unwrap_or_default();
     c.check()?;
     Ok(c)
+}
+
+/// What `[update] follow` names: the commits this machine's self-update takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Follows {
+    /// `origin/main` (on macOS, its newest published build).
+    #[default]
+    Main,
+    /// The newest release tag.
+    Releases,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct UpdateConfig {
+    follow: Follows,
+}
+
+/// The machine's `[update] follow`, `main` when there is no fleet.toml or no table. Only this
+/// table is read: a mistake in another, or a key a newer version knows, must not keep a host from
+/// updating. An unknown value here, or a file that is no TOML, is an error: taking `main` for it
+/// would move a machine past every release, for good.
+pub fn update_follows(dir: &Path) -> Result<Follows> {
+    let p = file(dir);
+    let src = match std::fs::read_to_string(&p) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Follows::Main),
+        Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
+    };
+    let mut table: toml::Table = toml::from_str(&src).with_context(|| p.display().to_string())?;
+    let Some(update) = table.remove("update") else {
+        return Ok(Follows::Main);
+    };
+    let c: UpdateConfig = update
+        .try_into()
+        .with_context(|| format!("{}: [update]", p.display()))?;
+    Ok(c.follow)
 }
 
 /// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or
@@ -580,9 +629,10 @@ pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
     Ok(c)
 }
 
-/// `[heavy]` in the machine's fleet.toml (`fleet_config::heavy_config`): the admission ceiling. The
-/// section itself is the switch — absent, `run --heavy` runs at once and nothing queues.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+/// `[heavy]`. In the machine's fleet.toml (`fleet_config::heavy_config`) the section is the queue's
+/// switch — absent, `run --heavy` runs at once and nothing queues. In a repository's it lists the
+/// commands of that repository that are heavy.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeavyConfig {
     /// Admit a job beyond the first only while the 1-minute load per online core stays under
@@ -590,6 +640,10 @@ pub struct HeavyConfig {
     /// machine that wants jobs to overlap names a positive ceiling.
     #[serde(default = "default_heavy_load_per_core")]
     pub max_load_per_core: f64,
+    /// Patterns of command lines a repository counts as heavy (#2037). Read, not acted on yet:
+    /// a binary from before this key refuses the whole file.
+    #[serde(default)]
+    pub commands: Vec<String>,
 }
 
 /// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host

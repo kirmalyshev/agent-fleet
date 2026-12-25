@@ -325,6 +325,25 @@ HOSTS
             hosts(s, now)
         );
     }
+    let behind: Vec<_> = s
+        .agents
+        .iter()
+        .filter_map(|(id, a)| Some((id, a.usage.as_ref()?.behind.as_ref()?)))
+        .collect();
+    if !behind.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<44} {:<10} {:<10} TO UPDATE",
+            "BEHIND", "RUNS", "INSTALLED"
+        );
+        for (id, b) in behind {
+            let _ = writeln!(
+                out,
+                "{id:<44} {:<10} {:<10} agent-fleet restart {id}",
+                b.running, b.installed
+            );
+        }
+    }
     if !s.context.is_empty() {
         let _ = writeln!(
             out,
@@ -946,6 +965,7 @@ mod tests {
                     procs: Some(5),
                     cwd: None,
                     ts: now,
+                    behind: None,
                 }),
             ),
             ("agent:h/s/b", None),
@@ -1108,6 +1128,8 @@ mod tests {
         s.hosts.insert(
             "h".into(),
             crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 1_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 2,

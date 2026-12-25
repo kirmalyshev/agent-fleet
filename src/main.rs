@@ -1,6 +1,8 @@
 mod adopt;
 mod agent_id;
 mod asklog;
+mod batch;
+mod behind;
 mod bench;
 mod born;
 mod brief;
@@ -16,6 +18,7 @@ mod cmdline;
 mod context_snapshot;
 mod dev;
 mod devin;
+mod did;
 mod doctor;
 mod event;
 mod files;
@@ -37,6 +40,7 @@ mod idle;
 mod idle_state;
 mod job;
 mod kill;
+mod lead_advice;
 mod lean;
 mod leftovers;
 mod lock;
@@ -854,6 +858,9 @@ async fn main() -> Result<()> {
             waited?;
         }
         Cmd::Sweep { .. } => return cli::teardown::sweep(&ctx, now).await,
+        Cmd::Leads { repo, work } => {
+            return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
+        }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
             println!(
@@ -890,11 +897,19 @@ async fn main() -> Result<()> {
             log,
             flow,
             disk,
+            did,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *disk {
+            if *did {
+                let v = client.did().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", did::render(&v));
+                }
+            } else if *disk {
                 let v = client.disk().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1067,8 +1082,11 @@ async fn main() -> Result<()> {
                 .map(|d| setup::heavy_limits(&d))
                 .transpose()?
                 .unwrap_or_default();
+            // This machine's agents are looked at now; the others are as their hosts sampled them.
+            let looked = behind::look(&state, &ctx.host_name(), &scan::Procs::read());
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
+            f.extend(doctor::behind_findings(&state, &looked));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
@@ -1103,6 +1121,10 @@ async fn main() -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::program_findings(
+                program::local(),
+                program::refused(),
+            ));
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }

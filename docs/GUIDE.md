@@ -242,6 +242,27 @@ The phone app is not released yet (#1853); this is the hub's side of it.
 4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
+   **If somebody else had the phone, that is not enough.** They could type into your agents' panes,
+   so they could have read every token on the hub's machine, paired a phone of their own, copied
+   the hub's phone key, and started agents on any machine with a host. Do this in order: what they
+   left running can read every secret you make, so it goes first. The hub's data directory is
+   `~/.local/share/agent-fleet` on Linux and `~/Library/Application Support/agent-fleet` on a Mac
+   (its `instances/<name>` for `--instance <name>`).
+
+   1. Stop the hub.
+   2. On the hub's machine and on every machine with a host, look at what ran since the phone was
+      lost, and stop what you did not start: agents, other processes, services, cron jobs. If you
+      cannot tell what was left on a machine, the new secrets are not safe there either.
+   3. In the hub's data directory delete `token`, `phone-key` and `phones.json`. The hub makes a
+      new token and key when it starts, and no phone is paired any more.
+   4. If there is a `hub-tokens` file there, remove **every** line of it: the hub accepts each
+      token that has a line, so minting a new one does not end the old. Then, for each scope you
+      use, `agent-fleet mint-token <scope> --out <new file>` (`--out` refuses a file that exists;
+      for a named instance add `--instance <name>`).
+   5. Start the hub. Give each new token to the machines that used the old one, as you did the
+      first time, then restart `agent-fleet host` on every machine, the hub's own included: a host
+      reads its token only when it starts. Pair your own phones again with `agent-fleet pair`.
+
 The connection is encrypted end to end and the port answers nobody who does not have the hub's
 key. The board's own port stays as it was. A phone has the board and its panes, not the event log,
 the state or the numbers. [PROTOCOL.md](PROTOCOL.md#phones) has the wire and every refusal.
@@ -395,6 +416,8 @@ A connected repository can hand the fleet its own scripts by their place, with n
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
 checked from its checkout.
+Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
+such a script likely repeats that tool. The scripts only wrap the repository's own tools.
 `agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
 there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
 the agent opens a draft pull request it never merges. A second call names the agent that is at it.
@@ -512,19 +535,29 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### What the fleet did
+
+`agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
+reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
+the questions to you and to each lead. It counts only what the log records and says from which day.
+A question told to a lead has no id of its own, so the number says where it went, not who answered.
+
 ### What the cleanups freed
 
 The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
 the total, the days and the averages in a terminal.
 
-Both count only what was measured exactly. A record from before files held by a hard link
-elsewhere were left out counts those files too, so less was really freed than it says: such
-records are in no total, split, day or average, and one line names their sum, "and up to … before
-…, counted with shared files".
+Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
+picked in the browser; the command prints the three side by side.
 
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 319.8 GB cleared on 2 machines since 2 March and up to 37.5 GB before 2 March counted with shared files, a split by repository with recipes-app the largest at 160.7 GB beside a column for each of 21 days, and 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+A record from before files held by a hard link elsewhere were left out counts those files too, so
+less was really freed than it says. Such space is never added to the measured one without saying
+so: a period that has any reads "up to …, … of it exact", the card draws it pale, and every
+average is of the exact part only.
 
-The card splits the same total three ways:
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: for all time, up to 357.3 GB cleared on 2 machines since 1 March, 319.8 GB of it exact, a split by repository with recipes-app the largest at up to 177.1 GB beside a column a day with the part counted with shared files pale, and an exact part of 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+
+The card splits the period three ways:
 
 - **Repository:** whose data it was.
 - **Kind of data:** worktree files, build output, packages, caches, temporary folders or
@@ -532,12 +565,13 @@ The card splits the same total three ways:
   worktrees".
 - **Machine:** the host that cleared it.
 
-Past seven names, the smallest are one row, "Other". The columns are UTC days, the last 60 of
-them. Pointing at, focusing or tapping a row or a day shows its details.
+Past seven names, the smallest are one row, "Other". The columns are UTC days, and past 60 days
+weeks from Monday. Pointing at, focusing or tapping a row or a day shows its details.
 
 A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
-notice of one disk sweep on one machine. "Per cleanup" is the total by their number; "per day" is
-the total by the days from the first cleanup to today, empty days too. A file that a hard link
+notice of one disk sweep on one machine. "Per cleanup" is the exact space by its cleanups; "per day" is
+the exact space by the days from the first exact cleanup, or the period's start, to today, empty
+days too. A file that a hard link
 outside the removed directory still holds is not counted. A sweep that freed under 0.1 GB and had
 nothing to tell sends no notice, so it is not counted either.
 
@@ -588,8 +622,19 @@ supervisor starts the new binary.
 A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
 has tested: it follows a merge later than a Linux host (CI publishes about one build in five
 merges on a busy day, typically more than an hour after the merge, so wait for that too between the
-two steps of a wire change), and `doctor` names it after 2 hours with no
+two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
+`doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
+A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
+
+```toml
+[update]
+follow = "releases"   # default: "main"
+```
+
+It then takes the newest release after the commit it runs, a merge alone changes nothing on it, and
+it never goes back to an older one ([details](PROTOCOL.md#self-update)). Remove the table before
+rolling the machine back to a binary from before this setting: that one refuses the file.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
@@ -1219,10 +1264,8 @@ same `--instance` and `TMUX_TMPDIR`.
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question
 (a long one under its task's title, with its lists on their own lines and the closing question set
 apart), its
-context with its links, the options (each its own small button with its number, `label — detail`
-with the detail under the label, the recommended one with a star and the word; the buttons stand between `+`
-and Send when they fit on that one line, else above the field, wrapping, each as wide as its text,
-and always above when one has a detail), and any pictures the asker attached
+context with its links, the options (a list above the field, one row each with its number, `label — detail`
+with the detail under the label, the recommended one marked at the row's end), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
@@ -1240,6 +1283,10 @@ in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>`
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
+A command written into the question or the context by other means is found by rules and set as
+code; it gets the same block where its end is certain: in backticks or quotes after "run" or a
+colon, or running to the end of its line with no other words. The block stands under the line
+that introduced it. A command that line forbids ("do not run") is never offered.
 A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
@@ -1276,9 +1323,8 @@ greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
-at the card's address `#inbox/<id>`, with a field for a note or your own answer at the bottom and
-one button per option, the recommended one first, filled and starred: beside Send when one line holds them,
-else above the field. After an answer the list says
+at the card's address `#inbox/<id>`, with the same list of options at the bottom, each row a finger high,
+and under it a field for a note or your own answer. After an answer the list says
 what you chose, with Undo. The list has no filter.
 
 ## Configuration
@@ -1816,6 +1862,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks. The root gets the same text once a day as `DIGEST` |
+| `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody |
 | `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |

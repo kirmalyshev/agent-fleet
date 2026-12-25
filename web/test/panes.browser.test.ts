@@ -304,7 +304,7 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
         await answer(page);
         await card(page).getByText('the invoices need one of them').waitFor();
         await card(page).getByText('the month closes on Friday').waitFor();
-        const option = (await card(page).getByRole('button', {name: /Yes/}).boundingBox())!;
+        const option = (await card(page).getByRole('listitem').filter({hasText: 'Yes'}).boundingBox())!;
         if (where === 'a phone') assert.ok(option.height >= 44, `an option is ${option.height} px high`);
       }),
     ));

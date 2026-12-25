@@ -886,7 +886,18 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         match at(pane).await? {
             Stands::Running | Stands::Idle => {
                 if let Some(mux) = &mux {
-                    close(mux, pane).await?;
+                    if let Err(e) = close(mux, pane).await {
+                        // Agents' worktrees stand grouped under the coordinator's workspace.
+                        if !format!("{e:#}").contains("confirmation_required") {
+                            return Err(e);
+                        }
+                        println!(
+                            "herdr would close agents' worktree workspaces with the {name}'s pane, \
+                             so it stays. Retire those agents (`agent-fleet retire <name>`) or \
+                             close their workspaces in herdr, and run this again."
+                        );
+                        std::process::exit(1);
+                    }
                     say(good(format!("closed the {name}'s pane")));
                 }
             }

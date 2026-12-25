@@ -1,12 +1,13 @@
 // A command the operator is to run (#1641): its own block on the card, and Copy. Invented data.
 import assert from 'node:assert/strict';
 import {after, before, suite, test} from 'node:test';
-import {chromium, type Browser, type Page} from 'playwright';
+import {type Browser, type Page} from 'playwright';
 import {fakeHub} from './fakeHub.ts';
+import {engine, isWebKit} from './engine.ts';
 
 let browser: Browser;
 before(async () => {
-  browser = await chromium.launch();
+  browser = await engine.launch();
 });
 after(() => browser.close());
 
@@ -23,7 +24,8 @@ async function open(run: Run, {context = `Both are mine.\n\n$ laptop: ${KILL}\n$
   });
   const phone = width < 700;
   const browsing = await browser.newContext({viewport: {width, height: 900}, hasTouch: phone, isMobile: phone});
-  await browsing.grantPermissions(['clipboard-read', 'clipboard-write']);
+  // WebKit knows no permission to write: a press is enough there, as in Safari.
+  await browsing.grantPermissions(isWebKit ? ['clipboard-read'] : ['clipboard-read', 'clipboard-write']);
   if (isBare) await browsing.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {value: undefined}));
   const problems: string[] = [];
   browsing.on('weberror', error => problems.push(error.error().message));
@@ -116,6 +118,33 @@ suite('a command on a card', () => {
         assert.equal(await card(page).locator('a[href="https://example.com/x"]').count(), 0);
       },
       {question: 'May you run `agent-fleet kill`?', context: 'It reads `https://example.com/x` once.\n$ laptop: ls'},
+    ));
+
+  test('a command written into the words of an older card gets its block, the words stay (#1992)', () => {
+    const SSH = `ssh -t deploy@example.invalid 'cd /srv/shop && ./bin/migrate --apply'`;
+    return open(
+      async page => {
+        assert.equal(await block(page, 0).locator('[data-command-text]').innerText(), SSH);
+        await card(page).getByText('Open the Terminal on the Mac and paste:').waitFor();
+        await copy(page, 0).click();
+        assert.equal(await clipboard(page), SSH);
+        assert.equal(await card(page).locator('[data-command]').count(), 1);
+        assert.ok((await card(page).locator('code').allInnerTexts()).includes('git push --force'));
+      },
+      {question: 'May git push --force stay blocked?', context: `Open the Terminal on the Mac and paste: ${SSH}`},
+    );
+  });
+
+  test('two commands each stand under the line that introduced them (#1992)', () =>
+    open(
+      async page => {
+        const tops = [];
+        for (const at of [card(page).getByText('On the server:'), block(page, 0), card(page).getByText('On the laptop:'), block(page, 1), card(page).getByText('Both ask once.')]) {
+          tops.push((await at.boundingBox())!.y);
+        }
+        assert.deepEqual(tops, tops.toSorted((x, y) => x - y), tops.join());
+      },
+      {context: 'On the server: git -C /srv/shop pull --ff-only\nOn the laptop: ./dev up --all\nBoth ask once.'},
     ));
 
   for (const width of [1440, 390]) {

@@ -1,6 +1,7 @@
 //! What came of a task given on the board (#1535): the agents started for it and their tasks.
 //!
 //! The link is the `ref` a tell already has. A `GO` whose `ref` is the board `TASK`'s event id,
+//! or the `press:` ref that `TASK` carries (#1971),
 //! from the root coordinator or an agent already linked, links its recipient. What a linked agent
 //! that was itself started after the `TASK` spawns is linked without a tell. One that was already
 //! running passes the work on by tell only, or its other work would show here.
@@ -18,6 +19,21 @@ use crate::event::{BOARD_ACTOR, Known, TaskState};
 pub const BOARD_TASK: &str = "TASK";
 /// The kind of the tell that links its recipient.
 const PASSES: &str = "GO";
+/// The reports that come all day and touch no task and no board work, nine events in ten:
+/// `finished_at` is not worked out after them. A type not named here is worked out.
+const PASSED_OVER: [&str; 11] = [
+    "agent.seen",
+    "agent.state",
+    "agent.usage",
+    "agent.signal",
+    "agent.quota",
+    "host.health",
+    "worktree.state",
+    "worktree.procs",
+    "tokens.used",
+    "msg.delivered",
+    "msg.read",
+];
 /// How many board tasks are followed at most.
 pub const MAX_GIVEN_WORK: usize = 64;
 
@@ -28,6 +44,9 @@ pub struct GivenWork {
     pub since: DateTime<Utc>,
     #[serde(default)]
     pub agents: BTreeMap<String, Linked>,
+    /// The `ref` of the `TASK` itself: a `GO` may name the work by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
     /// Since when the work reads `Done` (#1971); none again once it goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
@@ -68,25 +87,30 @@ impl State {
                         text: m.text.clone(),
                         since: e.ts,
                         agents: BTreeMap::new(),
+                        press: Some(m.reference.clone()).filter(|r| r.starts_with("press:")),
                         finished_at: None,
                     },
                 );
             }
             Known::MsgSent(m) if m.kind == PASSES && m.to.starts_with("agent:") => {
                 let from = e.actor.id.as_str();
-                let Some(work) = self.given_work.get(&m.reference) else {
+                let named = |w: &GivenWork| w.press.as_ref() == Some(&m.reference);
+                let found = self.given_work.get_key_value(&m.reference);
+                let Some((id, work)) =
+                    found.or_else(|| self.given_work.iter().find(|(_, w)| named(w)))
+                else {
                     return;
                 };
                 let may_pass = self.is_root(from) || work.agents.contains_key(from);
                 if !may_pass || self.is_root(&m.to) || m.to == from {
                     return;
                 }
-                let since = work.since;
+                let (id, since) = (id.clone(), work.since);
                 // A replacement started since is its predecessor going on, not a new agent.
                 let is_new = self.spawns.values().any(|s| {
                     s.request.agent == m.to && s.since >= since && s.request.replaces.is_none()
                 });
-                self.link(&m.reference.clone(), &m.to.clone(), from, is_new);
+                self.link(&id, &m.to.clone(), from, is_new);
             }
             Known::SpawnRequested(d) => match d.replaces.as_deref() {
                 // A handoff's replacement goes on as the one it replaces did.
@@ -137,7 +161,15 @@ impl State {
 
     /// Keeps each work's `finished_at` with its outcome: any event that ends a linked task sets
     /// it, and a new task or agent of the work clears it.
-    pub(super) fn mark_finished(&mut self, at: DateTime<Utc>) {
+    pub(super) fn mark_finished(&mut self, k: &Known, at: DateTime<Utc>) {
+        // Reports that come all day and touch no task and no board work, nine events in ten:
+        // with 64 tasks followed, working them all out costs about 5 µs an event.
+        if !PASSED_OVER.contains(&k.type_name()) {
+            self.stamp_finished(at);
+        }
+    }
+
+    fn stamp_finished(&mut self, at: DateTime<Utc>) {
         let done: BTreeSet<String> = self
             .given_work
             .iter()
@@ -282,6 +314,7 @@ mod tests {
     };
     use crate::state::succession::tests::{Fleet, NAME, NEXT};
     use crate::state::tests::role;
+    use serde_json::json;
 
     const ROOT: &str = "agent:h/s/root";
     const LEAD: &str = "agent:h/s/lead";
@@ -413,6 +446,158 @@ mod tests {
         assert_eq!((outcome(&s, &t), finished(&s)), (Outcome::Working, None));
     }
 
+    /// A new event type is named here or in `PASSED_OVER`, by whoever adds it.
+    #[test]
+    fn every_event_type_is_passed_over_or_may_change_an_outcome() {
+        const MAY_CHANGE: &[&str] = &[
+            "agent.up",
+            "agent.down",
+            "agent.cleared",
+            "agent.role",
+            "agent.renamed",
+            "worktree.gone",
+            "worktree.retiring",
+            "worktree.retire_ended",
+            "resource.taken",
+            "resource.waiting",
+            "resource.released",
+            "resource.limit",
+            "kill.refused",
+            "pane.refused",
+            "watch.reported",
+            "lead.declared",
+            "lead.stopped",
+            "task.created",
+            "task.renamed",
+            "task.assigned",
+            "task.unassigned",
+            "task.state",
+            "task.dep.added",
+            "task.dep.removed",
+            "blocker.raised",
+            "blocker.resolved",
+            "ask.raised",
+            "ask.answered",
+            "ask.withdrawn",
+            "answer.held",
+            "answer.undone",
+            "msg.sent",
+            "handoff",
+            "spawn.requested",
+            "spawn.started",
+            "spawn.result",
+            "spawn.queued",
+            "spawn.unqueued",
+            "spawn.retry",
+            "retire.requested",
+            "retire.result",
+            "restart.requested",
+            "restart.result",
+            "trees.requested",
+            "trees.result",
+            "merge.requested",
+            "merge.waiting",
+            "merge.started",
+            "merge.result",
+            "merge.done",
+            "merge.batch",
+            "review.verdict",
+            "review.posted",
+            "review.named",
+            "review.handoff",
+            "agent.unmanaged",
+            "proc.orphaned",
+            "proc.service",
+            "proc.kept",
+            "proc.unkept",
+            "proc.detached",
+            "tree.claim",
+            "agent.adopted",
+            "proc.killed",
+            "proc.hog",
+            "proc.hung",
+            "agent.stuck",
+            "update.requested",
+            "update.result",
+            "sweep.requested",
+            "sweep.result",
+            "sweep.kept",
+            "disk.freed",
+            "rotate.nudged",
+            "rotate.started",
+            "rotate.failed",
+            "gate.started",
+            "gate.lane",
+            "gate.finished",
+            "job.started",
+            "job.ended",
+            "pr.state",
+        ];
+        let source = include_str!("../event.rs");
+        let body = &source[source.find("pub fn type_name(&self)").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let all: BTreeSet<&str> = body
+            .lines()
+            .filter_map(|l| l.split_once("=> \"")?.1.split('"').next())
+            .collect();
+        let passed: BTreeSet<&str> = PASSED_OVER.into();
+        let may: BTreeSet<&str> = MAY_CHANGE.iter().copied().collect();
+        assert!(passed.is_disjoint(&may));
+        assert_eq!(&passed | &may, all);
+    }
+
+    /// The reports `mark_finished` passes over change nothing it reads: working every task out
+    /// after each of them gives the same `finished_at`.
+    #[test]
+    fn a_passed_over_report_leaves_finished_at_as_working_it_out_would() {
+        fn of<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+            serde_json::from_value(v).unwrap()
+        }
+        let (mut s, t) = given();
+        s.apply(&tell(ROOT, A, "GO", &t));
+        let attempt = assign(&mut s, A, "task:o/r#1");
+        let (host, at) = ("h", "2026-01-01T00:00:00Z");
+        let reports = [
+            Known::AgentSeen(of(json!({"agent": A, "session": "x", "state": "working"}))),
+            Known::AgentState(of(json!({"agent": A, "state": "idle"}))),
+            Known::AgentUsage(of(json!({"agent": A}))),
+            Known::AgentSignal(of(
+                json!({"agent": A, "program": "claude", "signal": "stop"}),
+            )),
+            Known::AgentQuota(of(
+                json!({"host": host, "kind": "claude", "windows": [], "read_at": at}),
+            )),
+            Known::HostHealth(of(
+                json!({"host": host, "disk_free": 1, "disk_total": 2, "agents": 0}),
+            )),
+            Known::WorktreeState(of(
+                json!({"host": host, "path": "/t", "repo": "o/r", "head": "0",
+                "unpushed": 0, "dirty": 0, "files": [], "last_commit": at}),
+            )),
+            Known::WorktreeProcs(of(
+                json!({"host": host, "path": "/t", "procs": 0, "rss_kb": 0,
+                "cpu_pct": 0, "names": [], "pids": [], "orphaned": false}),
+            )),
+            Known::TokensUsed(of(json!({"host": host, "agent": A, "day": "2026-01-01"}))),
+            Known::MsgDelivered(of(json!({"to": A, "observed": "working"}))),
+            Known::MsgRead(of(json!({}))),
+        ];
+        let tried: BTreeSet<&str> = reports.iter().map(Known::type_name).collect();
+        assert_eq!(tried, PASSED_OVER.into());
+        let check = |s: &mut State, expects: bool| {
+            for k in &reports {
+                s.apply(&ev(A, k.clone()).into_event());
+                let mut worked_out = s.clone();
+                worked_out.stamp_finished(Utc::now());
+                assert_eq!(worked_out.given_work, s.given_work, "{k:?}");
+                assert_eq!(s.given_work[&t].finished_at.is_some(), expects, "{k:?}");
+            }
+        };
+        check(&mut s, false);
+        finish(&mut s, A, "task:o/r#1", &attempt, TaskState::Completed);
+        check(&mut s, true);
+    }
+
     #[test]
     fn a_task_assigned_before_the_go_counts_and_a_failed_one_says_so() {
         let (mut s, t) = given();
@@ -443,6 +628,21 @@ mod tests {
         let a = assign(&mut s, A, "task:o/r#1");
         finish(&mut s, A, "task:o/r#1", &a, TaskState::Completed);
         assert_eq!(outcome(&s, &t), Outcome::Done);
+    }
+
+    /// #1971: the coordinator passed the work on with the `press:` ref the task's tell shows.
+    #[test]
+    fn a_go_with_the_tasks_press_ref_links_as_its_event_id_does() {
+        let (mut s, t) = given();
+        s.apply(&tell(LEAD, A, "GO", "press:1"));
+        s.apply(&tell(ROOT, B, "GO", "press:2"));
+        assert!(
+            agents(&s, &t).is_empty(),
+            "who may not pass, and no task's ref"
+        );
+        s.apply(&tell(ROOT, A, "GO", "press:1"));
+        s.apply(&tell(A, B, "GO", "press:1"));
+        assert_eq!(agents(&s, &t), [A, B]);
     }
 
     #[test]

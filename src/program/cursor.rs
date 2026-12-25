@@ -1,4 +1,5 @@
-//! Cursor's CLI.
+//! Cursor's CLI. In code, not a file: its trust dialog is told by its shape, and its process is
+//! renamed from its argv (`kill::name_program`).
 
 use anyhow::Result;
 
@@ -35,7 +36,8 @@ pub(super) const PROGRAM: Program = Program {
         log_flag: None,
         resume: None,
         resume_word: "--resume",
-        coordinator: Coordinator::Args(coordinator),
+        // It has no flag for a system prompt: the rules open its first message.
+        coordinator: Coordinator::Args(&["{prompt}\n\n{opening}"]),
         t3code: None,
     },
     account: Account {
@@ -46,6 +48,7 @@ pub(super) const PROGRAM: Program = Program {
         endpoint: None,
         sessions: Sessions::Unknown,
     },
+    version_of: None,
     commands: Commands {
         admin: &["status", "whoami", "about", "--list-models"],
         one_shot: OneShot::Option(&["-p", "--print"]),
@@ -103,11 +106,6 @@ fn cursor_trust_dialog(lines: &[String]) -> bool {
 fn args(at: &At<'_>) -> Result<Vec<String>> {
     let given = at.args.iter().any(|a| a == "--trust");
     Ok((!given).then(|| "--trust".into()).into_iter().collect())
-}
-
-/// It has no flag for a system prompt: the rules open its first message.
-fn coordinator(prompt: String, opening: &str) -> Vec<String> {
-    vec![format!("{prompt}\n\n{opening}")]
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-//! xAI's Grok Build. How it is guarded: `spawn/grok.rs`.
+//! xAI's Grok Build. How it is guarded: `spawn/grok.rs`. In code, not a file: its limit is told
+//! by the shape of a box.
 
 use super::account::{Account, Gate, Quota, Sessions};
 use chrono::{DateTime, Utc};
@@ -47,6 +48,7 @@ pub(super) const PROGRAM: Program = Program {
         endpoint: None,
         sessions: Sessions::Unknown,
     },
+    version_of: None,
     commands: Commands {
         admin: &["whoami", "usage", "inspect", "about"],
         one_shot: OneShot::Option(&["-p", "--single", "--prompt-file", "--prompt-json"]),
