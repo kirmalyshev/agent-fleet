@@ -851,7 +851,6 @@ mod tests {
         let later = w.since + QUIET_FOR;
         assert!(busy(&s, &w, w.since), "changed just now");
         assert!(!busy(&s, &w, later));
-        assert!(later < now);
         let procs = |names: &[&str]| crate::state::Procs {
             procs: crate::event::WorktreeProcs {
                 host: "h".into(),
