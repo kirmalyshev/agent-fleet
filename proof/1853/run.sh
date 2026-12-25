@@ -11,12 +11,6 @@ if [ "$system" = ios ]; then
   app=$(find "$here/app/src-tauri/gen/apple/build" -name '*.app' -type d | head -1)
 else
   appium driver install uiautomator2@10.12.0
-  # A second system language gives the keyboard a second layout.
-  adb root && adb wait-for-device
-  adb shell 'setprop persist.sys.locale en-US; settings put system system_locales en-US,ru-RU; stop; start'
-  sleep 10
-  until [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && adb shell pm path android >/dev/null 2>&1; do sleep 3; done
-  sleep 30
   # A slow emulator's "isn't responding" dialog would cover the app.
   adb shell settings put global hide_error_dialogs 1
   app=$(find "$here/app/src-tauri/gen/android" -name '*.apk' | head -1)

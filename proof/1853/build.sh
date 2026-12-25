@@ -16,5 +16,7 @@ tauri "$system" init --ci
 if [ "$system" = ios ]; then
   tauri ios build --target aarch64-sim --debug --ci
 else
+  main=$(find src-tauri/gen/android -name MainActivity.kt)
+  cp MainActivity.kt "$main"
   tauri android build --target x86_64 --debug --apk --ci
 fi

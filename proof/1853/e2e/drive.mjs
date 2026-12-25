@@ -71,8 +71,8 @@ async function got(from, want) {
 
 // Keys of the on-screen keyboard. A letter is tapped wherever it is, whatever case the keyboard shows.
 const NAMED = isIos
-  ? {' ': ['space', 'пробел'], '\r': ['Return', 'return', 'ввод'], '\b': ['delete', 'удалить'], next: ['Next keyboard'], symbols: ['more', 'numbers', '123']}
-  : {' ': ['Space', 'Пробел'], '\r': ['Enter', 'Return', 'Done', 'Go', 'Ввод'], '\b': ['Delete', 'Удалить'], next: ['Switch to next language', 'Language switch', 'Next language'], symbols: ['Symbol keyboard']};
+  ? {' ': ['space', 'пробел'], '\r': ['Return', 'return', 'ввод'], '\b': ['delete', 'удалить'], next: ['Next keyboard'], symbols: ['more', 'numbers', '123'], letters: ['more', 'letters', 'ABC']}
+  : {' ': ['Space', 'Пробел'], '\r': ['Enter', 'Return', 'Done', 'Go', 'Ввод'], '\b': ['Delete', 'Удалить'], next: ['Switch to next language', 'Language switch', 'Next language'], symbols: ['Symbol keyboard'], letters: ['Letter keyboard'], '-': ['Dash']};
 const keyboardRoot = isIos ? '//XCUIElementTypeKeyboard' : '//*[contains(@package,"inputmethod")]';
 async function press(ch) {
   const names = NAMED[ch] ?? [ch, ch.toUpperCase()];
@@ -132,10 +132,40 @@ await step('06-backspace', async () => {
 await step('06b-dashes-and-quotes', async () => {
   const from = typed().length;
   await press('symbols');
-  await keys('--""');
-  await press('\r');
-  return got(from, '--""\r');
+  try {
+    await keys('--""');
+    await press('\r');
+    return await got(from, '--""\r');
+  } finally {
+    await press('letters').catch(() => {});
+  }
 });
+// Whether what follows Enter depends on how soon it comes.
+await step('06c-enter-after-a-pause', async () => {
+  const from = typed().length;
+  await keys('ab');
+  await sleep(3000);
+  await press('\r');
+  return got(from, 'ab\r');
+});
+// Gboard keeps its own list of languages; the Russian layout is added as a person would.
+if (!isIos)
+  await step('06d-add-russian-keyboard', async () => {
+    await tap(`${keyboardRoot}//*[@content-desc="Settings"]`);
+    await tap(containing('Languages'));
+    await tap(containing('Add keyboard'));
+    await driver.$('android=new UiScrollable(new UiSelector().scrollable(true)).scrollIntoView(new UiSelector().textContains("Russian"))').click();
+    await sleep(1000);
+    await tap(containing('Done'));
+    await onApp('activateApp');
+    await sleep(2000);
+    for (let i = 0; i < 3 && !(await driver.$(keyboardRoot).isExisting()); i++) {
+      await driver.back();
+      await sleep(1000);
+    }
+    await openPane();
+    return 'added';
+  });
 await step('07-cyrillic', async () => {
   await press('next');
   await sleep(1000);
