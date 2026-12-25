@@ -161,12 +161,13 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
         Err(e) => vec![format!("could not be looked at: {e:#}")],
     };
     let said = render(&halt, &here);
-    print!("{}", clean(named(&said, &ctx.cli.instance)));
+    print!("{}", named(&clean(said)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::remote_board::in_fleet;
 
     fn fleet(hub: Hub) -> Fleet {
         Fleet {
@@ -213,7 +214,7 @@ mod tests {
             next: "run `agent-fleet setup --remove` first".into(),
         };
         let said = render(&halt, &[]);
-        let tea = named(&said, "tea");
+        let tea = in_fleet(&said, "tea");
         assert!(
             tea.contains("run `agent-fleet --instance tea setup --remove` first"),
             "{tea}"
@@ -224,7 +225,7 @@ mod tests {
         );
         assert_eq!(tea.matches("`agent-fleet ").count(), 2, "{tea}");
         assert_eq!(tea.matches("--instance tea").count(), 2, "{tea}");
-        assert_eq!(named(&said, crate::client::DEFAULT_INSTANCE), said);
+        assert_eq!(in_fleet(&said, crate::client::DEFAULT_INSTANCE), said);
     }
 
     #[test]

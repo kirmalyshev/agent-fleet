@@ -120,7 +120,8 @@ into each other's panes. Edit the two files if you want other rules.
 
 `agent-fleet setup` does `init` and the rest
 ([step 3](START.md#step-3-set-the-fleet-up)): the hub and the host in panes of a `fleet hub` and a
-`fleet host` workspace, the repository, the coordinator, the board. Run it again after a restart of
+`fleet host` workspace, the repository, the coordinator, the board. Run by an agent on a machine
+with a screen and not over ssh, it opens the board signed in, once. Run it again after a restart of
 the machine: it starts what is down. `--check` only looks. `--remove` closes the panes `setup` made,
 each only while the process it started is proven to be in it (pid and start time), and the
 coordinator only after a yes typed in a terminal; the settings, log, token and worktrees stay.
@@ -912,7 +913,8 @@ show each tell twice.
 - `hook signal` reports rate limits, permission prompts, questions and turn ends as
   `agent.signal`, so `ps` and `doctor` can say why an agent is stuck. On `Stop` it also keeps a
   coordinator's or a lead's turn going, once, when its last message asks a question and the turn
-  raised or named no open ask of its own (see `docs/PROTOCOL.md`).
+  raised or named no open ask of its own (see `docs/PROTOCOL.md`). And on `Stop` it marks read
+  the tell that started a Claude Code turn, so one answered in words is not rung again.
 - Devin CLI's compactions are counted only when they complete: add
   `"PostCompaction": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ]`
   to the `hooks` of `~/.config/devin/config.json`. Without it a Devin agent is never handed off
@@ -1520,6 +1522,11 @@ profile's `env`, `unset` and per-launch `args` do not apply (set them on the T3 
 instance), and its fleet identity is in its brief. One project is one repository, so a spawn in
 another repository is refused by T3 Code. The token's access is `approval-required`, so an agent
 asks before it acts. `pane.read` is the transcript, and there is no pid, key or screen.
+
+A run can fail with T3 Code running well, for one when the provider is signed out. A spawn whose
+first run fails ends with exit code 1 and T3 Code's reason. An agent whose run fails later shows as
+`idle` with `error` under STUCK; the reason is in `agent-fleet tui` on that agent and in the tell
+its lead gets. Sign the provider in, then send the agent a message to start a new run.
 
 `npm install` puts `t3` in the npm prefix's `bin` directory (`npm config get prefix`, then `bin/`),
 which a user prefix does not put on `PATH`: run it by that path or add the directory to `PATH`.
