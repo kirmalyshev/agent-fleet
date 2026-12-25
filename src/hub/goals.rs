@@ -1,0 +1,984 @@
+//! What the board shows of goals (#2130, #2191): `board.goals`, and one goal's page. The types
+//! are `web/src/goals.ts`. Every count, wait and mark is asked of `state/goals/marks.rs`; this
+//! file puts them in order and words them. It reads the state alone, so what only the log has
+//! (history, "you said yes", when the lead was told) and the decisions are not here yet.
+
+use std::collections::BTreeMap;
+
+use axum::Extension;
+use axum::extract::{Query, State as AxState};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::{Reject, Scope, Shared, operator_only, reject};
+use crate::event::{BOARD_ACTOR, TaskState};
+use crate::pr_lifecycle::PrLifecycle;
+use crate::state::{Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level};
+
+#[derive(Serialize)]
+pub(super) struct GoalsBoard {
+    rows: Vec<Row>,
+    projects: Vec<Project>,
+    #[serde(rename = "byLead")]
+    by_lead: Vec<ByLead>,
+    leads: Vec<String>,
+    counts: BoardCounts,
+    inbox: usize,
+    waiting: Vec<InboxWait>,
+    fresh: Vec<Fresh>,
+    noted: [(); 0],
+}
+
+#[derive(Serialize)]
+struct BoardCounts {
+    /// The accepted goals that are not ended.
+    goals: usize,
+    proposed: usize,
+    waits: usize,
+    still: usize,
+    nobody: usize,
+}
+
+#[derive(Serialize, Clone)]
+struct Lead {
+    agent: String,
+    #[serde(rename = "goneSince", skip_serializing_if = "Option::is_none")]
+    gone_since: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+struct Waits {
+    n: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ask: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Behind {
+    works: u32,
+    current: u32,
+}
+
+#[derive(Serialize)]
+struct NotLooked {
+    tasks: usize,
+    since: u32,
+}
+
+#[derive(Serialize)]
+struct Row {
+    id: String,
+    project: String,
+    text: String,
+    mark: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lead: Option<Lead>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    behind: Option<Behind>,
+    #[serde(rename = "notLooked", skip_serializing_if = "Option::is_none")]
+    not_looked: Option<NotLooked>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waits: Option<Waits>,
+    tasks: RowTasks,
+    moved: DateTime<Utc>,
+    #[serde(rename = "stillDays", skip_serializing_if = "Option::is_none")]
+    still_days: Option<i64>,
+    /// Its place in its project and in "By lead"; not sent.
+    #[serde(skip)]
+    rank: u8,
+}
+
+#[derive(Serialize, Default, Clone, Copy)]
+struct RowTasks {
+    done: usize,
+    all: usize,
+    blocked: usize,
+}
+
+#[derive(Serialize)]
+struct Project {
+    name: String,
+    decisions: OpenMade,
+    #[serde(rename = "noGoal")]
+    no_goal: NoGoalCounts,
+    reached: usize,
+}
+
+#[derive(Serialize, Default)]
+struct OpenMade {
+    open: usize,
+    made: usize,
+}
+
+#[derive(Serialize, Default)]
+struct NoGoalCounts {
+    open: usize,
+    working: usize,
+}
+
+#[derive(Serialize)]
+struct ByLead {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lead: Option<Lead>,
+    goals: Vec<String>,
+    #[serde(rename = "noGoalSince", skip_serializing_if = "Option::is_none")]
+    no_goal_since: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+struct GoalName {
+    id: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Pull {
+    number: u64,
+    url: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum InboxKind {
+    Close {
+        by: String,
+    },
+    Change {
+        by: String,
+    },
+    Wait {
+        what: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pr: Option<Pull>,
+        since: DateTime<Utc>,
+    },
+}
+
+#[derive(Serialize)]
+struct InboxWait {
+    goal: GoalName,
+    #[serde(flatten)]
+    kind: InboxKind,
+}
+
+#[derive(Serialize)]
+struct Fresh {
+    id: String,
+    project: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known: Option<String>,
+    version: u32,
+    by: String,
+    at: DateTime<Utc>,
+}
+
+/// What one pass over the tasks and the questions gives every goal.
+struct Index<'a> {
+    state: &'a State,
+    tasks: BTreeMap<&'a str, Vec<(&'a str, &'a Task)>>,
+    questions: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> Index<'a> {
+    fn new(state: &'a State) -> Self {
+        let mut tasks: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (id, task) in &state.tasks {
+            if let Some(goal) = state.goal_of(task) {
+                tasks.entry(goal).or_default().push((id.as_str(), task));
+            }
+        }
+        let mut questions = BTreeMap::new();
+        for goal in state.operator_questions().flatten() {
+            *questions.entry(goal).or_default() += 1;
+        }
+        Index {
+            state,
+            tasks,
+            questions,
+        }
+    }
+
+    fn tasks(&self, goal: &str) -> &[(&'a str, &'a Task)] {
+        self.tasks.get(goal).map_or(&[], Vec::as_slice)
+    }
+
+    fn rows(&self, goal: &str) -> impl Iterator<Item = (TaskRow, &'a str, &'a Task)> {
+        let all = self.tasks(goal).iter();
+        all.filter_map(|(id, t)| Some((self.state.task_row(id, t)?, *id, *t)))
+    }
+
+    fn waits(&self, id: &str, g: &Goal) -> usize {
+        self.questions.get(id).copied().unwrap_or(0) + State::goal_asks_operator(g)
+    }
+
+    fn row(&self, id: &str, g: &Goal, now: DateTime<Utc>) -> Row {
+        let mut tasks = RowTasks::default();
+        let mut in_work = 0;
+        for (row, ..) in self.rows(id) {
+            tasks.all += 1;
+            match row {
+                TaskRow::Done => tasks.done += 1,
+                TaskRow::Blocked => tasks.blocked += 1,
+                TaskRow::InWork => in_work += 1,
+                TaskRow::NotStarted => {}
+            }
+        }
+        let marks = self.state.goal_marks(id, now);
+        let proposed = *g.phase() == GoalPhase::Proposed;
+        let n = if proposed { 0 } else { self.waits(id, g) };
+        let ask = match g.phase() {
+            GoalPhase::Proposed => Some("accept"),
+            GoalPhase::Closing(_) => Some("close"),
+            _ if matches!(g.asked(), Asked::Waiting(_)) => Some("change"),
+            _ => None,
+        };
+        let mark = if n > 0 {
+            "asking"
+        } else if in_work > 0 {
+            "working"
+        } else if tasks.blocked > 0 {
+            "stuck"
+        } else if tasks.all == 0 {
+            "none"
+        } else {
+            "idle"
+        };
+        let current = g.words.version;
+        let behind = (self.state.goal_works_to(id)).map(|works| Behind { works, current });
+        let unlooked = self.tasks(id).iter().filter(|(_, t)| g.not_looked(t));
+        let not_looked = Some(unlooked.count())
+            .filter(|n| *n > 0 && behind.is_none())
+            .map(|tasks| NotLooked {
+                tasks,
+                since: current,
+            });
+        let rank = if n > 0 {
+            0
+        } else if proposed {
+            1
+        } else if marks.does_not_move || marks.no_lead.is_some() {
+            2
+        } else {
+            3
+        };
+        Row {
+            id: id.into(),
+            project: g.project.clone(),
+            text: g.words.text.clone(),
+            mark,
+            lead: lead_of(self.state, g, now),
+            behind,
+            not_looked,
+            waits: (n > 0 || proposed).then_some(Waits { n, ask }),
+            tasks,
+            moved: g.moved,
+            still_days: marks.does_not_move.then(|| (now - g.moved).num_days()),
+            rank,
+        }
+    }
+}
+
+fn lead_of(state: &State, g: &Goal, now: DateTime<Utc>) -> Option<Lead> {
+    let agent = state.current(g.answers().lead()?);
+    Some(Lead {
+        agent: agent.into(),
+        gone_since: state.goal_lead_gone_since(g, now),
+    })
+}
+
+fn name(id: &str, g: &Goal) -> GoalName {
+    GoalName {
+        id: id.into(),
+        text: g.words.text.clone(),
+    }
+}
+
+/// `by` as the page takes it: `you`, or an agent id.
+fn who(by: &str) -> String {
+    if by == BOARD_ACTOR { "you" } else { by }.into()
+}
+
+/// `owner/repo#n` of a wait.
+fn pull(reference: &str) -> Option<Pull> {
+    let (repo, n) = reference.split_once('#')?;
+    let number = n.parse().ok()?;
+    let url = format!("https://github.com/{repo}/pull/{number}");
+    Some(Pull { number, url })
+}
+
+/// `board.goals`; `None` while there is no goal, so the board is as it was.
+pub(super) fn board(state: &State, now: DateTime<Utc>) -> Option<GoalsBoard> {
+    if state.goals.is_empty() {
+        return None;
+    }
+    let index = Index::new(state);
+    let open = || state.goals.iter().filter(|(_, g)| !g.phase().ended());
+    let mut rows: Vec<Row> = open().map(|(id, g)| index.row(id, g, now)).collect();
+    // What moved last is first among equals.
+    rows.sort_by(|a, b| (a.rank, b.moved, &a.id).cmp(&(b.rank, a.moved, &b.id)));
+    let projects = projects(state, &rows);
+    // The rows go project by project, in the order of the page's sections.
+    let at = |name: &str| projects.iter().position(|p| p.name == name);
+    rows.sort_by_key(|r| at(&r.project));
+    let mut counts = BoardCounts {
+        goals: 0,
+        proposed: 0,
+        waits: 0,
+        still: 0,
+        nobody: 0,
+    };
+    let mut waiting = Vec::new();
+    let mut fresh = Vec::new();
+    for (id, g) in open() {
+        if *g.phase() == GoalPhase::Proposed {
+            counts.proposed += 1;
+            continue;
+        }
+        let marks = state.goal_marks(id, now);
+        counts.goals += 1;
+        counts.waits += index.waits(id, g);
+        counts.still += usize::from(marks.does_not_move);
+        counts.nobody += usize::from(marks.no_lead.is_some());
+        let mut wait = |kind| {
+            waiting.push(InboxWait {
+                goal: name(id, g),
+                kind,
+            });
+        };
+        if let GoalPhase::Closing(c) = g.phase() {
+            wait(InboxKind::Close { by: who(&c.by) });
+        }
+        if let Asked::Waiting(p) = g.asked() {
+            wait(InboxKind::Change { by: who(&p.by) });
+        }
+        for w in g.waits.values().filter(|w| w.on == OPERATOR) {
+            wait(InboxKind::Wait {
+                what: w.what.clone(),
+                pr: w.pr.as_deref().and_then(pull),
+                since: w.since,
+            });
+        }
+        if !g.words.persons {
+            fresh.push(Fresh {
+                id: id.clone(),
+                project: g.project.clone(),
+                text: g.words.text.clone(),
+                known: g.words.known.clone(),
+                version: g.words.version,
+                by: who(&g.words.by),
+                at: g.words.at,
+            });
+        }
+    }
+    fresh.sort_by(|a, b| b.at.cmp(&a.at));
+    Some(GoalsBoard {
+        by_lead: by_lead(state, &rows, now),
+        leads: leads(state, now),
+        inbox: state.waits_for_operator(),
+        rows,
+        projects,
+        counts,
+        waiting,
+        fresh,
+        noted: [],
+    })
+}
+
+/// Every project with a goal row, a task with no goal or a goal that was reached, in the order
+/// of its first row; the ones with no row after them, by name.
+fn projects(state: &State, rows: &[Row]) -> Vec<Project> {
+    let mut all: BTreeMap<&str, Project> = BTreeMap::new();
+    fn entry<'a, 'b>(all: &'b mut BTreeMap<&'a str, Project>, name: &'a str) -> &'b mut Project {
+        all.entry(name).or_insert_with(|| Project {
+            name: name.into(),
+            decisions: OpenMade::default(),
+            no_goal: NoGoalCounts::default(),
+            reached: 0,
+        })
+    }
+    for g in state.goals.values() {
+        if matches!(g.phase(), GoalPhase::Reached { .. }) {
+            entry(&mut all, &g.project).reached += 1;
+        }
+        // A goal that asks to be closed or changed is an open decision.
+        let asks =
+            matches!(g.phase(), GoalPhase::Closing(_)) || matches!(g.asked(), Asked::Waiting(_));
+        if asks {
+            entry(&mut all, &g.project).decisions.open += 1;
+        }
+    }
+    for ask in state.asks.values().filter_map(|a| state.operators_open(a)) {
+        entry(&mut all, &ask.project).decisions.open += 1;
+    }
+    for (id, task) in &state.tasks {
+        if task.state().is_terminal() || state.goal_of(task).is_some() {
+            continue;
+        }
+        let no_goal = &mut entry(&mut all, &task.project).no_goal;
+        no_goal.open += 1;
+        no_goal.working += usize::from(state.task_row(id, task) == Some(TaskRow::InWork));
+    }
+    let mut out = Vec::new();
+    for row in rows {
+        if out.iter().all(|p: &Project| p.name != row.project) {
+            entry(&mut all, &row.project);
+            out.extend(all.remove(row.project.as_str()));
+        }
+    }
+    // A project whose only news is an open question has nothing to show under it here.
+    let shown = |p: &Project| p.no_goal.open > 0 || p.reached > 0;
+    out.extend(all.into_values().filter(shown));
+    out
+}
+
+/// The goals nobody answers for, then each lead: those with something for the person, those
+/// whose goal does not move or who have none, then the rest.
+fn by_lead(state: &State, rows: &[Row], now: DateTime<Utc>) -> Vec<ByLead> {
+    let mut nobody = Vec::new();
+    let mut leads: Vec<(u8, ByLead)> = Vec::new();
+    for row in rows {
+        let Some(lead) = &row.lead else {
+            nobody.push(row.id.clone());
+            continue;
+        };
+        let rank = match row.rank {
+            _ if lead.gone_since.is_some() => 0,
+            0 => 1,
+            2 => 2,
+            _ => 3,
+        };
+        let held = leads
+            .iter_mut()
+            .find(|(_, l)| l.lead.as_ref().is_some_and(|l| l.agent == lead.agent));
+        match held {
+            Some((was, group)) => {
+                *was = (*was).min(rank);
+                group.goals.push(row.id.clone());
+                // Gone for one goal is gone.
+                if let Some(held) = group.lead.as_mut() {
+                    held.gone_since = held.gone_since.or(lead.gone_since);
+                }
+            }
+            None => leads.push((
+                rank,
+                ByLead {
+                    lead: Some(lead.clone()),
+                    goals: vec![row.id.clone()],
+                    no_goal_since: None,
+                },
+            )),
+        }
+    }
+    for (agent, a) in &state.agents {
+        if state.lead_without_goal(agent, now) {
+            let lead = Lead {
+                agent: agent.clone(),
+                gone_since: None,
+            };
+            let group = ByLead {
+                lead: Some(lead),
+                goals: Vec::new(),
+                no_goal_since: Some(State::ulid_ts(&a.life)),
+            };
+            leads.push((2, group));
+        }
+    }
+    leads.sort_by_key(|(rank, _)| *rank);
+    let nobody = (!nobody.is_empty()).then(|| ByLead {
+        lead: None,
+        goals: nobody,
+        no_goal_since: None,
+    });
+    let leads = leads.into_iter().map(|(_, l)| l);
+    nobody.into_iter().chain(leads).collect()
+}
+
+/// Who a goal can be given to: the leads that are up.
+fn leads(state: &State, now: DateTime<Utc>) -> Vec<String> {
+    (state.roles.iter())
+        .filter(|(agent, r)| {
+            is_lead_level(r.level) && state.life(agent, now) == crate::presence::Life::Up
+        })
+        .map(|(agent, _)| agent.clone())
+        .collect()
+}
+
+// ---- One goal's page ----
+
+#[derive(Serialize)]
+pub(super) struct GoalPage {
+    id: String,
+    project: String,
+    phase: &'static str,
+    words: Words,
+    versions: u32,
+    waits: usize,
+    asks: Vec<PageAsk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closing: Option<PageClosing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change: Option<PageChange>,
+    #[serde(rename = "forYou")]
+    for_you: Vec<ForYou>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lead: Option<Lead>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    behind: Option<PageBehind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    said: Option<PageSaid>,
+    counts: PageCounts,
+    others: Vec<Other>,
+    tasks: Vec<PageTask>,
+    decisions: [(); 0],
+    #[serde(rename = "decisionsAll")]
+    decisions_all: usize,
+}
+
+#[derive(Serialize)]
+struct Words {
+    version: u32,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known: Option<String>,
+    by: String,
+    at: DateTime<Utc>,
+    #[serde(rename = "canAccept", skip_serializing_if = "std::ops::Not::not")]
+    can_accept: bool,
+}
+
+#[derive(Serialize)]
+struct Link {
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr: Option<Pull>,
+}
+
+#[derive(Serialize)]
+struct PageAsk {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holds: Option<Link>,
+}
+
+#[derive(Serialize)]
+struct PageClosing {
+    proposal: String,
+    by: String,
+    version: u32,
+    at: DateTime<Utc>,
+    reached: Vec<String>,
+    left: Vec<Link>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PageChange {
+    proposal: String,
+    by: String,
+    at: DateTime<Utc>,
+    why: String,
+    on: u32,
+    diff: Diff,
+}
+
+#[derive(Serialize)]
+struct Diff {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<WasNow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known: Option<WasNow>,
+}
+
+#[derive(Serialize)]
+struct WasNow {
+    was: Vec<Run>,
+    now: Vec<Run>,
+}
+
+/// A run of words, with no space at its ends: the page puts one between runs.
+#[derive(Debug, Serialize, PartialEq)]
+struct Run {
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mark: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ForYou {
+    id: String,
+    what: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr: Option<Pull>,
+    since: DateTime<Utc>,
+    #[serde(rename = "agentGone", skip_serializing_if = "std::ops::Not::not")]
+    agent_gone: bool,
+}
+
+#[derive(Serialize)]
+struct PageBehind {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    works: Option<u32>,
+    #[serde(rename = "notLooked")]
+    not_looked: usize,
+}
+
+#[derive(Serialize)]
+struct PageSaid {
+    text: String,
+    at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct PageCounts {
+    done: usize,
+    all: usize,
+    working: usize,
+    blocked: usize,
+    todo: usize,
+    moved: DateTime<Utc>,
+    #[serde(rename = "stillDays", skip_serializing_if = "Option::is_none")]
+    still_days: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Other {
+    id: String,
+    what: String,
+    on: String,
+    since: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    followed: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct PageTask {
+    id: String,
+    kind: &'static str,
+    title: String,
+    since: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr: Option<Pull>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+    #[serde(rename = "notLooked", skip_serializing_if = "std::ops::Not::not")]
+    not_looked: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    agents: Vec<TaskAgent>,
+}
+
+#[derive(Serialize)]
+struct TaskAgent {
+    agent: String,
+    does: &'static str,
+}
+
+/// `owner/repo#n` of an issue or pull request's address.
+fn reference(url: &str) -> Option<String> {
+    let mut parts = url.strip_prefix("https://github.com/")?.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    let (kind, n) = (parts.next()?, parts.next()?);
+    let numbered = matches!(kind, "issues" | "pull") && n.parse::<u64>().is_ok();
+    numbered.then(|| format!("{owner}/{repo}#{n}"))
+}
+
+/// The open pull request whose implementer owns the task.
+fn open_pull(state: &State, task: &Task) -> Option<Pull> {
+    let owner = task.owner()?;
+    state.prs.iter().find_map(|(key, life)| match life {
+        PrLifecycle::Open(o) if o.implementer.as_deref() == Some(owner) => pull(key),
+        _ => None,
+    })
+}
+
+fn link(state: &State, task: &Task) -> Link {
+    Link {
+        title: task.title.clone(),
+        url: task.url.clone(),
+        reference: task.url.as_deref().and_then(reference),
+        pr: open_pull(state, task),
+    }
+}
+
+fn diff(g: &Goal, text: &str, known: Option<&str>) -> Diff {
+    let now = g.words.known.as_deref();
+    Diff {
+        text: (g.words.text != text).then(|| compare(&g.words.text, text)),
+        known: (now != known).then(|| compare(now.unwrap_or(""), known.unwrap_or(""))),
+    }
+}
+
+/// The two texts as runs of words: what only `was` has is gone, what only `now` has is new.
+fn compare(was: &str, now: &str) -> WasNow {
+    let a: Vec<&str> = was.split_whitespace().collect();
+    let b: Vec<&str> = now.split_whitespace().collect();
+    // The length of the longest common run of words after each pair of places.
+    let mut common = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            common[i][j] = if a[i] == b[j] {
+                common[i + 1][j + 1] + 1
+            } else {
+                common[i + 1][j].max(common[i][j + 1])
+            };
+        }
+    }
+    let mut out = WasNow {
+        was: Vec::new(),
+        now: Vec::new(),
+    };
+    fn push(runs: &mut Vec<Run>, word: &str, mark: Option<&'static str>) {
+        match runs.last_mut() {
+            Some(run) if run.mark == mark => {
+                run.text.push(' ');
+                run.text.push_str(word);
+            }
+            _ => runs.push(Run {
+                text: word.into(),
+                mark,
+            }),
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            push(&mut out.was, a[i], None);
+            push(&mut out.now, b[j], None);
+            (i, j) = (i + 1, j + 1);
+        } else if j == b.len() || (i < a.len() && common[i + 1][j] >= common[i][j + 1]) {
+            push(&mut out.was, a[i], Some("gone"));
+            i += 1;
+        } else {
+            push(&mut out.now, b[j], Some("new"));
+            j += 1;
+        }
+    }
+    out
+}
+
+/// One goal's page; `None`: there is no such goal.
+pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {
+    let g = state.goals.get(id)?;
+    let index = Index::new(state);
+    let row = index.row(id, g, now);
+    let phase = match g.phase() {
+        GoalPhase::Proposed => "proposed",
+        GoalPhase::Open => "open",
+        GoalPhase::Closing(_) => "closing",
+        GoalPhase::Reached { .. } => "reached",
+        GoalPhase::Dropped { .. } => "dropped",
+    };
+    let mut tasks: Vec<PageTask> = Vec::new();
+    let mut counts = PageCounts {
+        done: 0,
+        all: 0,
+        working: 0,
+        blocked: 0,
+        todo: 0,
+        moved: g.moved,
+        still_days: row.still_days,
+    };
+    let mut left = Vec::new();
+    for (kind, task_id, task) in index.rows(id) {
+        counts.all += 1;
+        let kind = match kind {
+            TaskRow::Blocked => {
+                counts.blocked += 1;
+                "blocked"
+            }
+            TaskRow::InWork => {
+                counts.working += 1;
+                "working"
+            }
+            TaskRow::NotStarted => {
+                counts.todo += 1;
+                "todo"
+            }
+            TaskRow::Done => {
+                counts.done += 1;
+                "done"
+            }
+        };
+        if !task.state().is_terminal() {
+            left.push(link(state, task));
+        }
+        let pr = open_pull(state, task);
+        let mut agents = Vec::new();
+        if let Some(owner) = task.owner() {
+            agents.push(TaskAgent {
+                agent: owner.into(),
+                does: "has the task",
+            });
+        }
+        tasks.push(PageTask {
+            id: task_id.into(),
+            kind,
+            title: task.title.clone(),
+            since: task.since,
+            url: task.url.clone(),
+            reference: task.url.as_deref().and_then(reference),
+            pr,
+            why: (kind == "blocked")
+                .then(|| why_blocked(state, task_id, task))
+                .flatten(),
+            not_looked: g.not_looked(task),
+            agents,
+        });
+    }
+    let order = |kind| {
+        ["blocked", "working", "todo", "done"]
+            .iter()
+            .position(|k| *k == kind)
+    };
+    tasks.sort_by(|a, b| (order(a.kind), b.since, &a.id).cmp(&(order(b.kind), a.since, &b.id)));
+    let ended = g.phase().ended();
+    let asks = state.asks.iter().filter_map(|(ask_id, a)| {
+        let ask = state.operators_open(a)?;
+        let task = ask.task.as_ref().and_then(|t| state.tasks.get(t))?;
+        (state.goal_of(task) == Some(id)).then(|| PageAsk {
+            id: ask_id.clone(),
+            holds: Some(link(state, task)),
+        })
+    });
+    let closing = match g.phase() {
+        GoalPhase::Closing(c) => Some(PageClosing {
+            proposal: c.id.clone(),
+            by: who(&c.by),
+            version: c.version,
+            at: c.at,
+            reached: c.reached.clone(),
+            left,
+            why: c.left.clone(),
+        }),
+        _ => None,
+    };
+    let change = match g.asked() {
+        Asked::Waiting(p) => Some(PageChange {
+            proposal: p.id.clone(),
+            by: who(&p.by),
+            at: State::ulid_ts(&p.id),
+            why: p.why.clone(),
+            on: p.on,
+            diff: diff(g, &p.text, p.known.as_deref()),
+        }),
+        Asked::None => None,
+    };
+    let for_you = g.waits.iter().filter(|(_, w)| w.on == OPERATOR);
+    let for_you = for_you.map(|(wait, w)| {
+        let implementer = w.pr.as_deref().and_then(|r| {
+            let (repo, n) = r.split_once('#')?;
+            match state.prs.get(&State::verdict_key(repo, n.parse().ok()?))? {
+                PrLifecycle::Open(o) => o.implementer.as_deref(),
+                _ => None,
+            }
+        });
+        ForYou {
+            id: wait.clone(),
+            what: w.what.clone(),
+            pr: w.pr.as_deref().and_then(pull),
+            since: w.since,
+            agent_gone: implementer.is_some_and(|a| !state.agents.contains_key(state.current(a))),
+        }
+    });
+    let lead = lead_of(state, g, now);
+    let followed = lead.as_ref().is_some_and(|l| l.gone_since.is_none());
+    let others = g.waits.iter().filter(|(_, w)| w.on != OPERATOR);
+    let others = others.map(|(wait, w)| Other {
+        id: wait.clone(),
+        what: w.what.clone(),
+        on: w.on.clone(),
+        since: w.since,
+        followed: (!followed).then_some(false),
+    });
+    let works = state.goal_works_to(id);
+    let not_looked = state.goal_not_looked(id).len();
+    let behind = (works.is_some() || not_looked > 0).then_some(PageBehind { works, not_looked });
+    Some(GoalPage {
+        id: id.into(),
+        project: g.project.clone(),
+        phase,
+        words: Words {
+            version: g.words.version,
+            text: g.words.text.clone(),
+            known: g.words.known.clone(),
+            by: who(&g.words.by),
+            at: g.words.at,
+            can_accept: !ended && (!g.words.persons || phase == "proposed"),
+        },
+        versions: g.words.version,
+        waits: if phase == "proposed" {
+            0
+        } else {
+            index.waits(id, g)
+        },
+        asks: asks.collect(),
+        closing,
+        change,
+        for_you: for_you.collect(),
+        lead,
+        behind,
+        said: g.said.as_ref().map(|s| PageSaid {
+            text: s.text.clone(),
+            at: s.at,
+        }),
+        counts,
+        others: others.collect(),
+        tasks,
+        decisions: [],
+        decisions_all: 0,
+    })
+}
+
+/// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
+/// failed.
+fn why_blocked(state: &State, id: &str, task: &Task) -> Option<String> {
+    if task.state() == TaskState::Failed {
+        return Some("failed".into());
+    }
+    let blocker = state
+        .blockers
+        .values()
+        .find(|b| b.task.as_deref() == Some(id));
+    if let Some(b) = blocker {
+        return Some(b.what.clone());
+    }
+    task.blocked_by.iter().find_map(|on| {
+        let t = state.tasks.get(on)?;
+        (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
+    })
+}
+
+#[derive(Deserialize)]
+pub(super) struct GoalQuery {
+    id: String,
+}
+
+/// `GET /board/goals/goal?id=`.
+pub(super) async fn get_goal(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Query(q): Query<GoalQuery>,
+) -> Response {
+    if let Err(r) = operator_only(&scope) {
+        return reject(r);
+    }
+    let now = Utc::now();
+    let page = page(&hub.lock().unwrap().state, &q.id, now);
+    match page {
+        Some(page) => axum::Json(page).into_response(),
+        None => reject(Reject::BadRequest(format!("no goal {}", q.id))),
+    }
+}
+
+#[cfg(test)]
+mod tests;
