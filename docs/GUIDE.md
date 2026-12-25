@@ -93,7 +93,8 @@ installs a release and updates by hand with `brew upgrade agent-fleet`, or a bui
 There `self-update` later pulls `main` in the same clone and rebuilds, so keep the clone on
 `main`. In the service files below, a Homebrew install's program is
 `$(brew --prefix)/opt/agent-fleet/bin/agent-fleet` (write the path out), and `PATH` needs
-`$(brew --prefix)/bin`.
+`$(brew --prefix)/bin`. `brew uninstall` removes the program only: stop the hub, the host and their
+services first.
 
 `agent-fleet init` writes this machine's `fleet.toml`, `brief.md` and `coordinator.md` into the user config dir
 (`~/.config/agent-fleet` on Linux, `instances/<name>` under it for an instance other than

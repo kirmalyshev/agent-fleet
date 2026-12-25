@@ -1,0 +1,60 @@
+//! `scripts/homebrew-formula.sh` fills `packaging/homebrew/agent-fleet.rb` from a release's sums
+//! (#1834). Whether Homebrew takes the result is CI's Mac step to say.
+
+use std::process::Command;
+
+fn formula(sums: &str, mac: Option<&str>) -> (bool, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("SHA256SUMS");
+    std::fs::write(&file, sums).unwrap();
+    let mut c = Command::new("sh");
+    c.arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/scripts/homebrew-formula.sh"
+    ))
+    .args(["1.2.3", &file.display().to_string()])
+    .env_remove("MAC_TARGET");
+    if let Some(mac) = mac {
+        c.env("MAC_TARGET", mac);
+    }
+    let out = c.output().unwrap();
+    let said = if out.status.success() {
+        out.stdout
+    } else {
+        out.stderr
+    };
+    (out.status.success(), String::from_utf8(said).unwrap())
+}
+
+#[test]
+fn the_formula_names_each_program_of_the_release_with_its_sum() {
+    let (linux, mac) = ("a".repeat(64), "b".repeat(64));
+    // As `sha256sum` writes them.
+    let sums = format!(
+        "{mac}  agent-fleet-aarch64-apple-darwin\n{linux}  agent-fleet-x86_64-unknown-linux-gnu\n"
+    );
+    let (ok, f) = formula(&sums, None);
+    assert!(ok, "{f}");
+    let base = "https://github.com/kirmalyshev/agent-fleet/releases/download/v1.2.3";
+    for line in [
+        "  version \"1.2.3\"\n".to_string(),
+        format!("  url \"{base}/agent-fleet-x86_64-unknown-linux-gnu\"\n"),
+        format!("  sha256 \"{linux}\"\n"),
+        format!(
+            "    on_arm do\n      url \"{base}/agent-fleet-aarch64-apple-darwin\"\n      sha256 \"{mac}\"\n"
+        ),
+        "        Hardware::CPU.arm?\n".to_string(),
+    ] {
+        assert!(f.contains(&line), "{line} not in:\n{f}");
+    }
+    let left = f.split('@').skip(1).step_by(2).next();
+    assert_eq!(left, None, "a placeholder is left");
+}
+
+#[test]
+fn a_release_without_a_programs_sum_gives_no_formula() {
+    let sums = format!("{}  agent-fleet-x86_64-unknown-linux-gnu\n", "a".repeat(64));
+    let (ok, said) = formula(&sums, None);
+    assert!(!ok, "{said}");
+    assert!(said.contains("agent-fleet-aarch64-apple-darwin"), "{said}");
+}
