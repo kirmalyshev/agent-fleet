@@ -3942,7 +3942,7 @@ a step it does not list changes nothing.
 
 Every step but `stopped` is taken only from the writer of the `started`.
 
-`agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
+`agent-fleet merge --batch <owner/repo> [--only <pr>,<pr>] [--max 4] [--dry-run]` runs one, on the merge host, from
 a checkout the host serves (`[repos]`, or its `--repo` flag, which the host notes in its data
 dir).
 
@@ -3951,10 +3951,15 @@ dir).
 - **Gathered:** open PRs of the repository with a kept `ready` that pass every rule of a single
   merge that needs no gate, with green required checks, no draft, and not already blamed by a
   batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
-  `up_to_date`.
-- **Order:** `Fixes-main` first, then the oldest READY. While the base is red only its fix, alone.
+  `up_to_date`. With `--only`, the PRs it names and no other, under the same rules.
+- **Order:** `Fixes-main` first, then as `--only` names them, else the oldest READY. While the base
+  is red only its fix, alone.
   A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or
   `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
+- **One owner:** at most one PR of a batch changes a file the base's `rebuild.sh --list` names
+  (two built files that merge without a conflict may match no source, and the stack builds only
+  on a conflict), and, under `merge-gate.sh`, at most one changes the reducer's paths, so a replay
+  difference is one PR's. The others are said and wait.
 - **One PR** is the plain merge, with no batch.
 - **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`, built
   files rebuilt). A PR that conflicts is left out. The gate gets the tip and

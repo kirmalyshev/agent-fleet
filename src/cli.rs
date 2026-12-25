@@ -728,6 +728,9 @@ pub(crate) enum Cmd {
         /// The most PRs one batch takes.
         #[arg(long, default_value_t = 4, requires = "batch")]
         max: usize,
+        /// The batch's PRs, merged in this order; one that may not is said and left out.
+        #[arg(long, value_delimiter = ',', value_name = "PR", requires = "batch")]
+        only: Vec<u64>,
         /// Print the batch this run would take, and do nothing.
         #[arg(long, requires = "batch")]
         dry_run: bool,
