@@ -105,11 +105,12 @@ impl Fleet {
         format!("{}{}", &host[..1], run.trim_start_matches(".tmp"))
     }
 
-    /// `agent-fleet` as `host` runs it: nothing of the caller's environment reaches it.
+    /// `agent-fleet` as `host` runs it: nothing of the caller's environment or folder reaches it.
     fn command(&self, host: &str) -> Command {
         let mut cmd = Command::new(BIN);
         cmd.env_clear()
             .envs(self.env(host))
+            .current_dir(self.dir.path())
             .args(["--instance", &self.instance(host)]);
         cmd
     }
@@ -131,10 +132,12 @@ impl Fleet {
         ]
     }
 
+    /// Its panes start in the temp dir: a host takes the folder of an agent's pane for its tree.
     fn tmux(&self, host: &str, args: &[&str]) -> std::io::Result<String> {
         let out = Command::new("tmux")
             .env_clear()
             .envs(self.env(host))
+            .current_dir(self.dir.path())
             .args(["-L", &format!("agent-fleet-{}", self.instance(host))])
             .args(["-f", "/dev/null"])
             .args(args)
@@ -376,8 +379,20 @@ fn on(host: &str, name: &str) -> (String, String) {
     (format!("agent:{host}/s/{name}"), host.to_string())
 }
 
+/// The git lock on the worktree this test runs in; none in a main checkout or outside git.
+fn lock_here() -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--path-format=absolute", "--git-path"])
+        .arg("locked")
+        .output()
+        .ok()?;
+    std::fs::read_to_string(String::from_utf8_lossy(&out.stdout).trim()).ok()
+}
+
 #[test]
 fn a_board_task_is_followed_across_two_hosts() {
+    let lock = lock_here();
     // CI sets it on pull requests: the test is slow, and runs on main.
     if std::env::var("AGENT_FLEET_SKIP_TWO_HOSTS").is_ok_and(|v| !v.is_empty()) {
         eprintln!("AGENT_FLEET_SKIP_TWO_HOSTS: skipped");
@@ -503,4 +518,8 @@ fn a_board_task_is_followed_across_two_hosts() {
         "working",
         "beta said nothing of export"
     );
+
+    let after = lock_here();
+    let ours = after.as_deref().is_some_and(|l| l.contains(":alpha/"));
+    assert!(!ours || after == lock, "left on this worktree: {after:?}");
 }
