@@ -511,8 +511,8 @@ pub(crate) async fn idle_tree(
         Err(e) => return Idle::Keep(Keep::unproven(e)),
     };
     if let Some(&pid) = seen.holders.first() {
-        let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .map_or_else(|_| String::new(), |c| format!(" ({})", c.trim()));
+        let name = crate::platform::glance(pid)
+            .map_or_else(String::new, |g| format!(" ({})", g.name.trim()));
         return Idle::Keep(Keep::in_use_by(pid, &name));
     }
     let tip = match crate::sweep::vet(tree, pr_head).await {

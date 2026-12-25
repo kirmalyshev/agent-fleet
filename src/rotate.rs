@@ -3,6 +3,7 @@
 //! over; what the old session knew travels in the handover file.
 
 use crate::mux::Mux;
+pub(crate) use crate::platform::started_exact as process_started;
 use crate::program::start::rotates;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -691,60 +692,6 @@ pub async fn fail_rotation(
         Ok(_) => Ok(()),
         Err(e) => Err(anyhow::Error::new(e)),
     }
-}
-
-/// When the process `pid` started, pinned closely enough that a reused pid does not inherit a
-/// rotation. Linux reads `/proc`; macOS asks `proc_pidinfo`.
-#[cfg(target_os = "macos")]
-pub fn process_started(pid: u32) -> Option<DateTime<Utc>> {
-    unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let want = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        let got = libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            &mut info as *mut _ as *mut libc::c_void,
-            want,
-        );
-        if got != want {
-            return None;
-        }
-        DateTime::from_timestamp(
-            info.pbi_start_tvsec as i64,
-            (info.pbi_start_tvusec as u32).saturating_mul(1_000),
-        )
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn process_started(pid: u32) -> Option<DateTime<Utc>> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    // After the closing parenthesis field 3 is index 0, so field 22 (`starttime`) is 19.
-    let ticks: u64 = fields.get(19)?.parse().ok()?;
-    let boot = std::fs::read_to_string("/proc/stat").ok()?;
-    let btime: u64 = boot
-        .lines()
-        .find_map(|l| l.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if hz <= 0 {
-        return None;
-    }
-    let hz = hz as u64;
-    DateTime::from_timestamp(
-        (btime + ticks / hz) as i64,
-        ((ticks % hz) * 1_000_000_000 / hz) as u32,
-    )
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn process_started(_pid: u32) -> Option<DateTime<Utc>> {
-    None
 }
 
 /// Whether the recorded finish child is the process that still owns `pid`. An exact start-time

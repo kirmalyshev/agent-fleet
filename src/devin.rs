@@ -91,11 +91,8 @@ fn rm(bin: &Path, id: &str, limit: Duration) -> String {
 /// Whether a process runs from `dir`: its program or an argument is under it.
 fn runs_from(procs: &crate::scan::Procs, dir: &Path) -> bool {
     let under = format!("{}/", dir.display());
-    let exe = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|p| std::fs::read_link(p.path().join("exe")).ok())
+    let exe = crate::platform::program_files()
+        .iter()
         .any(|exe| exe.starts_with(dir));
     exe || procs
         .0

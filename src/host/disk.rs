@@ -147,70 +147,6 @@ fn foreign(p: &Path, home: &Path, mounts: &HashSet<PathBuf>) -> bool {
         .any(|m| p.starts_with(m) && !home.starts_with(m))
 }
 
-/// Every mount point on this machine. Read from the table the kernel keeps
-/// (`getmntinfo(MNT_NOWAIT)` asks no filesystem anything); empty if it cannot be read.
-fn mount_points() -> HashSet<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let mut buf: *mut libc::statfs = std::ptr::null_mut();
-        // SAFETY: on success `buf` points at `n` statfs records in libc's own buffer, valid
-        // until the next getmntinfo call; they are copied out before this returns.
-        let n = unsafe { libc::getmntinfo(&mut buf, libc::MNT_NOWAIT) };
-        if n <= 0 || buf.is_null() {
-            return HashSet::new();
-        }
-        let all = unsafe { std::slice::from_raw_parts(buf, n as usize) };
-        all.iter()
-            .map(|m| {
-                // SAFETY: f_mntonname is a NUL-terminated C string the kernel filled.
-                let c = unsafe { std::ffi::CStr::from_ptr(m.f_mntonname.as_ptr()) };
-                PathBuf::from(std::ffi::OsStr::from_bytes(c.to_bytes()))
-            })
-            .collect()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::fs::read_to_string("/proc/self/mounts")
-            .map(|s| parse_mounts(&s))
-            .unwrap_or_default()
-    }
-}
-
-/// The mount points in a `/proc/self/mounts` table; `\040`-style octal escapes decoded.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn parse_mounts(table: &str) -> HashSet<PathBuf> {
-    table
-        .lines()
-        .filter_map(|l| l.split_whitespace().nth(1))
-        .filter(|p| *p != "/")
-        .map(|p| {
-            let b = p.as_bytes();
-            let mut out = Vec::with_capacity(b.len());
-            let mut i = 0;
-            while i < b.len() {
-                let oct = b
-                    .get(i + 1..i + 4)
-                    .filter(|o| o.iter().all(|c| (b'0'..=b'7').contains(c)));
-                match oct {
-                    Some(o) if b[i] == b'\\' => {
-                        out.push(
-                            o.iter()
-                                .fold(0u8, |a, c| a.wrapping_mul(8).wrapping_add(c - b'0')),
-                        );
-                        i += 4;
-                    }
-                    _ => {
-                        out.push(b[i]);
-                        i += 1;
-                    }
-                }
-            }
-            PathBuf::from(String::from_utf8_lossy(&out).into_owned())
-        })
-        .collect()
-}
-
 /// The `dust` argv for one scan: a JSON byte report of each root at `depth`, capped at `lines`
 /// entries. No path ever appears in a filter — only `disk_roots`' do.
 /// Roots go as `OsString`s: a non-UTF-8 name survives to dust unmangled.
@@ -381,7 +317,13 @@ pub(super) async fn dust_breakdown(
     let home = base.home_dir();
     let worktrees =
         crate::scan::herdr_worktrees().unwrap_or_else(|| home.join(".herdr").join("worktrees"));
-    let (trees, caches) = disk_roots(home, &worktrees, &checkouts, &mount_points(), ios);
+    let (trees, caches) = disk_roots(
+        home,
+        &worktrees,
+        &checkouts,
+        &crate::platform::mounts(),
+        ios,
+    );
     let roots: Vec<(PathBuf, &str)> = trees
         .into_iter()
         .map(|p| (p, "worktrees"))
@@ -1967,7 +1909,7 @@ mod tests {
         assert!(!args.contains(&"-X".into()));
 
         assert_eq!(
-            parse_mounts(
+            crate::platform::procfs::parse_mounts(
                 "auto_home /System/Volumes/Data/home autofs rw 0 0\nOrbStack:/OrbStack /home/k/Orb\\040Stack nfs rw 0 0\n/dev/sda1 / ext4 rw 0 0\n"
             ),
             HashSet::from([

@@ -18,6 +18,7 @@ mod event;
 mod files;
 mod fleet_config;
 mod flow;
+mod follow;
 mod freed;
 mod gh;
 mod git;
@@ -39,6 +40,7 @@ mod merge;
 mod mux;
 mod orphanpr;
 mod pane;
+mod platform;
 mod pr_lifecycle;
 mod presence;
 mod program;
@@ -983,6 +985,8 @@ async fn main() -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            f.extend(doctor::grok_findings(setup::grok_here(&path)));
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }

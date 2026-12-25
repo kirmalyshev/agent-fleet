@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::AGENTS;
+use crate::program::{OneShot, PROGRAMS, Program};
 
 /// The words of each simple command in a shell line, roughly: quotes group words, separators
 /// (`;` `&` `|` newline, parentheses, backticks) split commands.
@@ -305,18 +306,8 @@ pub(super) fn raw_kill(line: &str) -> Option<String> {
 /// The read-only and admin forms of an agent program — anything else starts a session.
 fn agent_admin(w: &[String]) -> bool {
     let args = &w[1..];
-    if base(&w[0]) == super::CURSOR
-        && args
-            .first()
-            .is_some_and(|a| matches!(a.as_str(), "status" | "whoami" | "about" | "--list-models"))
-    {
-        return true;
-    }
-    if base(&w[0]) == super::GROK
-        && args
-            .first()
-            .is_some_and(|a| matches!(a.as_str(), "whoami" | "usage" | "inspect" | "about"))
-    {
+    let own = Program::of_process(base(&w[0])).map_or(&[][..], |p| p.commands.admin);
+    if args.first().is_some_and(|a| own.contains(&a.as_str())) {
         return true;
     }
     match args {
@@ -335,23 +326,12 @@ fn agent_admin(w: &[String]) -> bool {
     }
 }
 
-/// A one-shot run that answers and exits: `claude -p|--print …`, `codex exec …`, `agy -p|--print|--prompt …`,
-/// `cursor-agent -p|--print …`, `grok -p|--single|--prompt-file|--prompt-json …`.
+/// A one-shot run that answers and exits, such as `claude -p …` or `codex exec …`.
 fn agent_oneshot(w: &[String]) -> bool {
-    match base(&w[0]) {
-        "claude" => w[1..].iter().any(|a| a == "-p" || a == "--print"),
-        "codex" => first_arg(&w[1..]).is_some_and(|a| a == "exec"),
-        "agy" => w[1..]
-            .iter()
-            .any(|a| matches!(a.as_str(), "-p" | "--print" | "--prompt")),
-        super::CURSOR => w[1..].iter().any(|a| a == "-p" || a == "--print"),
-        super::GROK => w[1..].iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-p" | "--single" | "--prompt-file" | "--prompt-json"
-            )
-        }),
-        _ => false,
+    match Program::of_process(base(&w[0])).map(|p| &p.commands.one_shot) {
+        Some(OneShot::Option(of)) => w[1..].iter().any(|a| of.contains(&a.as_str())),
+        Some(OneShot::Word(of)) => first_arg(&w[1..]).is_some_and(|a| a == of),
+        Some(OneShot::No) | None => false,
     }
 }
 
@@ -363,7 +343,7 @@ fn agent_pkg(w: &[String]) -> bool {
                 Some(i) if i > 0 => &p[..i],
                 _ => p.as_str(),
             };
-            matches!(name, "@anthropic-ai/claude-code" | "@openai/codex")
+            PROGRAMS.iter().any(|p| p.commands.package == Some(name))
         })
     };
     match base(&w[0]) {
@@ -380,8 +360,8 @@ fn first_arg(w: &[String]) -> Option<&String> {
     w.iter().find(|a| !a.starts_with('-'))
 }
 
-/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy`, `omp`,
-/// `cursor-agent` or `grok` run for a session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
+/// A command that starts an agent program outside herdr — one of `AGENTS` run for a session, or
+/// an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
 /// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
 pub(super) fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
     scan_cmds(line, 0, false, &|w: &[String], _| {

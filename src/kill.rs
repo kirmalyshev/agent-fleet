@@ -158,15 +158,7 @@ fn data_dir_of(env: &dyn Fn(&str) -> Option<String>, instance: &str) -> Option<(
         let home = PathBuf::from(home);
         return home.is_absolute().then_some((home.clone(), home));
     }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(x) = env("XDG_DATA_HOME").filter(|x| Path::new(x).is_absolute()) {
-        return both(Path::new(&x).join("agent-fleet"));
-    }
-    let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
-    #[cfg(target_os = "macos")]
-    return both(Path::new(&home).join("Library/Application Support/agent-fleet"));
-    #[cfg(not(target_os = "macos"))]
-    both(Path::new(&home).join(".local/share/agent-fleet"))
+    both(crate::platform::data_dir(env)?)
 }
 
 /// Whether an `agent-fleet` process proves a test daemon — a `hub` or `host` nobody could
@@ -287,33 +279,10 @@ pub fn names() -> Result<Table> {
 /// `names`, with what a refusal to kill reads besides.
 pub fn table() -> Result<Table> {
     let mut t = names()?;
-    #[cfg(target_os = "linux")]
-    {
-        // The unit this command itself runs in never exempts a pid from refusal's
-        // mirror image: the host's own service must not shield a leftover.
-        let own = std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|s| crate::scan::service_unit(&s));
-        for (&pid, p) in t.iter_mut() {
-            p.service = crate::scan::unless_own(
-                std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-                    .ok()
-                    .and_then(|s| crate::scan::service_unit(&s)),
-                own.as_deref(),
-            );
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let units = std::process::Command::new("launchctl")
-            .arg("list")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| crate::scan::launchd_units(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-        for (&pid, p) in t.iter_mut() {
-            p.service = units.get(&pid).cloned();
+    let pids: Vec<u32> = t.keys().copied().collect();
+    for (pid, unit) in crate::platform::services(&pids) {
+        if let Some(p) = t.get_mut(&pid) {
+            p.service = Some(unit);
         }
     }
     for (&pid, p) in t.iter_mut() {

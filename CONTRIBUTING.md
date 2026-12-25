@@ -108,7 +108,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/state/succession.rs` | A successor takes its predecessor's name (`agent.renamed` rule `succeed`): the hub's check, the fold, and the one place that says which agent an id or a short name means now (`State::current`, `State::agents_named`). |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
-| `src/program.rs` | The agent programs the fleet knows (#1823): `Program`, what is true of one (its names, whether `init` offers it, whether it queues typed input, what proves a compaction, its cache directory, the limit that ends its turn, how its screen is read, how it is started, where its quota is read), with no default, and the lists made of them. `src/program/<kind>.rs`: one program each. `src/program/screen.rs`: what the programs' screens share, and one function per question the fleet asks a screen (blocked at start, state, input box, typed text, notices), which asks the program's own file. Pure. `src/program/start.rs`: the same for the start: whose settings the fleet replaces, what must show before the brief, the arguments of a start, a resume and a coordinator. `src/program/account.rs`: the same for its account: where its quota is read (`Quota`), when that holds a spawn (`Gate`), which provider a profile is pointed at, whose session files it leaves. `src/program/template.rs`: the file to copy for a new program; its answers are those of an unknown kind, and only tests compile it. |
+| `src/program.rs` | The agent programs the fleet knows (#1823): `Program`, what is true of one (its names, whether `init` offers it, whether it queues typed input, what proves a compaction, its cache directory, the limit that ends its turn, how its screen is read, how it is started, where its quota is read, which of its command lines are no session), with no default, and the lists made of them. `src/program/<kind>.rs`: one program each. `src/program/screen.rs`: what the programs' screens share, and one function per question the fleet asks a screen (blocked at start, state, input box, typed text, notices), which asks the program's own file. Pure. `src/program/start.rs`: the same for the start: whose settings the fleet replaces, what must show before the brief, the arguments of a start, a resume and a coordinator. `src/program/account.rs`: the same for its account: where its quota is read (`Quota`), when that holds a spawn (`Gate`), which provider a profile is pointed at, whose session files it leaves. `src/program/template.rs`: the file to copy for a new program; its answers are those of an unknown kind, and only tests compile it. |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
 | `src/checkpoint.rs` | The hub's folded state saved beside its log, so a start folds only the events after it (#1374). |
@@ -182,6 +182,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). |
 | `src/quota.rs` | The files a program's usage quota is read from, claude's accounts, and `hook statusline`. |
+| `src/platform.rs` | What the fleet asks the operating system: the process table, a process's start, argv, folder, environment and program, the service manager's units, memory, mounts, the data folder, and what is so on the platform (`FACTS`). One file per platform in `src/platform/`, one of them compiled in, all with the same functions; `other.rs` is the one to copy. `platform/procfs.rs` and `platform/tools.rs` read what `/proc` and the BSD tools say, tested everywhere. |
 | `src/provider.rs` | The model providers whose keys the fleet can ask about: `PROVIDERS`, which one a profile is pointed at, one read of a key's balance. `src/provider/<name>.rs`: one provider each. |
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
 | `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
@@ -239,6 +240,8 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 
 ## Conventions
 
+- **To add something of a known kind**, a program or a host pass, say, follow its recipe in
+  [docs/EXTENDING.md](docs/EXTENDING.md).
 - **A new event type** is a variant in `src/event.rs` (`Known`, `type_name`, `writers`), a case
   in `State::apply` (`src/state.rs`), a row in `docs/PROTOCOL.md`, and a regenerated schema:
   `cargo run -q -- api schema > schema/agent-fleet.schema.json`. The schema test fails until the
@@ -282,6 +285,20 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
   run).
 - **What you did not verify**, for example macOS when you tested on Linux, or a multi-machine
   setup.
+
+## Releases
+
+A version tag makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
+and the attestation on the GitHub release of that tag. Only a maintainer pushes a tag.
+
+1. Raise `version` in `Cargo.toml` (and `Cargo.lock`) in a PR. A Homebrew install follows only a
+   higher version.
+2. List the wire changes of which `main` holds only the first phase (`AGENTS.md`, the wire rule;
+   such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a release
+   does not carry half of one unnoticed. Machines on a release update by hand: a writer may only
+   ship in a release after the one with its reader.
+3. Tag a commit of `main` `v<version>` and push the tag. CI refuses a tag that differs from
+   `Cargo.toml` or is not on `main`.
 
 ## CI
 

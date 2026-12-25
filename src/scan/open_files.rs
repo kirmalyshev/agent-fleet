@@ -7,19 +7,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use super::inside;
 use super::{BLOCK_MAX, Deleted, Procs};
-
-/// `lsof` by absolute path: a supervisor's PATH (launchd's default) lacks `/usr/sbin`, where
-/// macOS keeps it.
-pub fn lsof_path() -> &'static str {
-    pick_lsof(|p| Path::new(p).exists())
-}
-
-fn pick_lsof(exists: impl Fn(&str) -> bool) -> &'static str {
-    ["/usr/sbin/lsof", "/usr/bin/lsof"]
-        .into_iter()
-        .find(|p| exists(p))
-        .unwrap_or("lsof")
-}
+pub use crate::platform::tools::lsof_path;
 
 /// Pids in lsof `-Fpn` output whose cwd is `dir` or under it.
 pub fn rooted_in_lsof(out: &str, dir: &str) -> Vec<u32> {
@@ -282,22 +270,6 @@ pub async fn wait_free(dir: &Path, max: std::time::Duration) -> Vec<u32> {
     }
 }
 
-/// The working directory of a live process on this machine.
-pub fn cwd_of(pid: u32) -> Option<String> {
-    if cfg!(target_os = "linux") {
-        return std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
-    }
-    let out = std::process::Command::new(lsof_path())
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix('n').map(str::to_string))
-}
-
 /// `lsof -Fpn` output → pid → path of each `n` line (one per pid with `-d cwd`).
 fn parse_lsof_cwds(s: &str) -> BTreeMap<u32, String> {
     let (mut out, mut pid) = (BTreeMap::new(), None);
@@ -438,6 +410,7 @@ pub fn with_cwds(mut procs: Procs, lsof: impl FnOnce() -> Option<String>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::tools::pick_lsof;
     use crate::scan::tests::procs;
 
     #[test]

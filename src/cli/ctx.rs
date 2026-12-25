@@ -56,13 +56,9 @@ impl tui::Fleet for Ctx {
 
     fn cli(&self) -> Vec<String> {
         // After a self-update the running binary's file is replaced: run the new one.
-        let exe = std::env::current_exe().map_or_else(
+        let exe = crate::cmdline::this_exe().map_or_else(
             |_| "agent-fleet".to_string(),
-            |p| {
-                p.to_string_lossy()
-                    .trim_end_matches(" (deleted)")
-                    .to_string()
-            },
+            |p| p.to_string_lossy().into_owned(),
         );
         let c = &self.cli;
         let mut v = vec![

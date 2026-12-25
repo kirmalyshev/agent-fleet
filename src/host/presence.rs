@@ -875,6 +875,12 @@ impl Host {
                     self.stop_scratch_leaks(v, &l.agent).await;
                 }
                 crate::tmpdir::remove_logged(&d);
+                // A test's host never reads the machine's own folders.
+                if !cfg!(test)
+                    && let Some(home) = crate::tmpdir::home()
+                {
+                    crate::scan::remove_sandbox_leftovers(&crate::scan::grok_home(&home));
+                }
             }
         }
         if let Some((repo, wt, issue)) = target {

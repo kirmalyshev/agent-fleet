@@ -144,9 +144,10 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         top.contains("\npermissions:\n  contents: read\n"),
         "without it the jobs take the repository's default rights"
     );
+    let release = job(&text, "release");
     assert_eq!(
         text.matches(": write").count(),
-        publish.matches(": write").count(),
+        publish.matches(": write").count() + release.matches(": write").count(),
         "another job may write"
     );
     let code = |job: &str| -> String {
@@ -173,15 +174,17 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     ] {
         assert!(binaries[1].contains(line), "{line}");
     }
-    for own in ["checkout", "cargo", "rustup"] {
-        assert!(
-            !code(publish).contains(own),
-            "the job that can write must run no code of the crate: {own}"
-        );
+    for own in ["checkout", "cargo ", "rustup"] {
+        for writer in [publish, release] {
+            assert!(
+                !code(writer).contains(own),
+                "a job that can write must run no code of the crate: {own}"
+            );
+        }
     }
     assert!(!text.contains("write-all"));
     // A moved tag must not reach a binary the machines run.
-    for j in [binaries[0], binaries[1], publish] {
+    for j in [binaries[0], binaries[1], publish, release] {
         for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
@@ -442,6 +445,105 @@ fn publish_skips_a_commit_its_token_may_not_tag_and_fails_on_any_other_refusal()
     assert_eq!(publish_step("a", "b", 0), (0, String::new()));
     // Refused though the files match: a real failure.
     assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
+}
+
+/// The script of the step `name` of `release`, run in an empty folder with `gh` as told.
+fn release_step(name: &str, gh: &str, env: &[(&str, &str)]) -> (i32, String) {
+    let text = workflow();
+    let (_, step) = job(&text, "release")
+        .split_once(&format!("    - name: {name}\n"))
+        .expect("the step");
+    let (_, run) = step.split_once("      run: |\n").expect("its script");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("agent-fleet-x"), "program").unwrap();
+    let out = Command::new("bash")
+        .args(["-eo", "pipefail", "-c", &format!("{gh}\n{script}")])
+        .current_dir(dir.path())
+        .env("GITHUB_SHA", "0123456789abcdef")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code().unwrap(), said)
+}
+
+#[test]
+fn a_tag_is_released_only_when_it_is_the_crates_version_on_main() {
+    let text = workflow();
+    assert!(text.contains("    tags: [ \"v*\" ]\n"));
+    let release = job(&text, "release");
+    assert!(
+        release
+            .contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&\n")
+    );
+    for need in [
+        "clippy",
+        "test",
+        "build-macos",
+        "web",
+        "host-install",
+        "binary",
+        "binary-macos",
+    ] {
+        assert!(
+            release.contains(&format!("needs.{need}.result == 'success'")),
+            "{need}"
+        );
+    }
+    // The real manifest, so that the version is read as it is written.
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let gh = r#"gh() { case "$*" in *Cargo.toml*) command cat "$MANIFEST" ;; *) echo "$STATUS" ;; esac; }"#;
+    let check = |tag: &str, status: &str| {
+        let env = [
+            ("MANIFEST", manifest),
+            ("STATUS", status),
+            ("GITHUB_REF_NAME", tag),
+        ];
+        release_step("The tag is the crate's version, on main", gh, &env).0
+    };
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    assert_eq!(check(tag, "behind"), 0);
+    assert_eq!(check(tag, "identical"), 0);
+    assert_eq!(check(tag, "ahead"), 1, "not merged");
+    assert_eq!(check(tag, "diverged"), 1, "not merged");
+    assert_eq!(check("v999.0.0", "behind"), 1, "another version");
+}
+
+#[test]
+fn a_release_has_its_sums_and_is_never_deleted_by_the_cleanup_of_builds() {
+    let gh = r#"gh() {
+      case "$1 $2" in
+        "release view") echo "$DRAFT"; [ -n "$DRAFT" ] ;;
+        *) echo "$*" >&2 ;;
+      esac
+    }"#;
+    let run = |draft: &str| {
+        release_step(
+            "Release",
+            gh,
+            &[("DRAFT", draft), ("GITHUB_REF_NAME", "v1.2.3")],
+        )
+    };
+    let (code, made) = run("");
+    assert_eq!(code, 0, "{made}");
+    assert!(
+        made.starts_with("release create v1.2.3 agent-fleet-x SHA256SUMS --verify-tag --latest "),
+        "{made}"
+    );
+    // Out already: left as it is. A draft of a cut-off run: made anew, its tag kept.
+    assert_eq!(run("false"), (0, String::new()));
+    let (code, again) = run("true");
+    assert!(
+        code == 0 && again.starts_with("release delete v1.2.3 --yes\nrelease create "),
+        "{again}"
+    );
+    assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
 }
 
 /// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.

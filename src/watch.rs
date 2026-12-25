@@ -1545,7 +1545,7 @@ fn booted_devices(s: &str) -> Vec<SimDevice> {
 
 /// The simulators booted on this host; empty off macOS or when `simctl` gives no answer.
 async fn booted() -> Vec<SimDevice> {
-    if !cfg!(target_os = "macos") {
+    if !crate::platform::FACTS.apple_devices {
         return Vec::new();
     }
     let Some(out) = run("xcrun", &["simctl", "list", "devices", "booted"]).await else {

@@ -30,6 +30,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
+use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
 use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
@@ -1617,20 +1618,6 @@ type Shared = Arc<Mutex<Hub>>;
 /// How often the hub looks whether its binary was replaced.
 const BINARY_POLL: Duration = Duration::from_secs(5);
 
-/// A file's identity (device, inode): a rename over the path gives it a new one.
-fn file_id(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino()))
-}
-
-/// The command that starts this same hub again: the same arguments and environment.
-fn restart_command(exe: &Path) -> std::process::Command {
-    let mut c = std::process::Command::new(exe);
-    c.args(std::env::args_os().skip(1));
-    c
-}
-
 /// Names the listening sockets a restarting hub hands to the binary that replaces it (#789):
 /// `<addr>=<fd>,…`. Every hub reads it since #790, so the writer is on (#793).
 const HANDED_FDS: &str = "AGENT_FLEET_HUB_FDS";
@@ -1749,199 +1736,6 @@ fn restart_in_place(exe: &Path) -> ! {
     std::process::exit(crate::update::RESTART_STATUS)
 }
 
-/// A file's identity: enough to tell one binary from its replacement.
-type FileId = (u64, u64);
-
-/// What the file at the followed path is this poll: `Same` is the binary the hub started as, or
-/// a file briefly missing (a rename's in-between is not a change).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Now {
-    Same,
-    Other(FileId),
-}
-
-/// What the check said about the `Checking` file, with what the file is now.
-#[derive(Debug, PartialEq)]
-enum FollowEvent {
-    /// A poll read the file's identity.
-    Poll { now: Now, at: tokio::time::Instant },
-    /// `verify` answered: `why` is its refusal reason when it has one. `retry` is how soon an
-    /// inconclusive one is asked again.
-    Checked {
-        verdict: Result<(), String>,
-        definite: bool,
-        now: Now,
-        at: tokio::time::Instant,
-        retry: Duration,
-    },
-}
-
-/// The hub's follow of its own binary as one state: a file that stays replaced for two polls is
-/// checked; a check that passes while the file still stands ends in `Exec`. A definite refusal
-/// keeps that file out for good — a revert and return does not ask again — while a check that
-/// proved nothing is asked again after `retry`.
-#[derive(Debug, Clone, PartialEq)]
-enum Follow {
-    /// The file is the running binary (or briefly missing).
-    Quiet,
-    /// A different file seen once; it must stand for two polls in a row.
-    Settling(FileId),
-    /// Settled: the check is running. `said` is the refusal reason already logged, kept from a
-    /// `Retry` so a repeated one is not said twice.
-    Checking { id: FileId, said: Option<String> },
-    /// The check said no for good (does not run, a rollback): the file stays out.
-    Refused { id: FileId, why: String },
-    /// The check proved nothing: asked again at `at`.
-    Retry {
-        id: FileId,
-        why: String,
-        at: tokio::time::Instant,
-    },
-    /// Passed and still there: hand the exec to the caller.
-    Exec(FileId),
-}
-
-impl Follow {
-    /// The transition table; `None`: not a legal move, nothing changes. `Checking` is the only
-    /// state a `Checked` may land on — a verdict for no running check, or of an older file,
-    /// is refused; `Exec` is terminal.
-    fn next(&self, e: &FollowEvent) -> Option<Follow> {
-        match (self, e) {
-            (
-                Follow::Quiet,
-                FollowEvent::Poll {
-                    now: Now::Other(id),
-                    ..
-                },
-            ) => Some(Follow::Settling(*id)),
-            (Follow::Settling(p), FollowEvent::Poll { now, .. }) => match now {
-                Now::Other(id) if id == p => Some(Follow::Checking {
-                    id: *id,
-                    said: None,
-                }),
-                Now::Other(id) => Some(Follow::Settling(*id)),
-                Now::Same => Some(Follow::Quiet),
-            },
-            (
-                Follow::Refused { id, .. },
-                FollowEvent::Poll {
-                    now: Now::Other(other),
-                    ..
-                },
-            ) if other != id => Some(Follow::Settling(*other)),
-            (Follow::Retry { id, why, at }, FollowEvent::Poll { now, at: t }) => match now {
-                Now::Other(other) if other == id => (t >= at).then(|| Follow::Checking {
-                    id: *id,
-                    said: Some(why.clone()),
-                }),
-                Now::Other(other) => Some(Follow::Settling(*other)),
-                Now::Same => Some(Follow::Quiet),
-            },
-            (
-                Follow::Checking { id, .. },
-                FollowEvent::Checked {
-                    verdict,
-                    definite,
-                    now,
-                    at,
-                    retry,
-                },
-            ) => match (verdict, definite, now) {
-                (Ok(()), _, Now::Other(still)) if still == id => Some(Follow::Exec(*id)),
-                (Ok(()), _, Now::Other(still)) => Some(Follow::Settling(*still)),
-                (Ok(()), _, Now::Same) => Some(Follow::Quiet),
-                (Err(why), true, _) => Some(Follow::Refused {
-                    id: *id,
-                    why: why.clone(),
-                }),
-                (Err(why), false, _) => Some(Follow::Retry {
-                    id: *id,
-                    why: why.clone(),
-                    at: *at + *retry,
-                }),
-            },
-            _ => None,
-        }
-    }
-
-    /// The refusal reason a `Refused` or `Retry` carries, and whether it is definite.
-    fn why(&self) -> Option<(&str, bool)> {
-        match self {
-            Follow::Refused { why, .. } => Some((why, true)),
-            Follow::Retry { why, .. } => Some((why, false)),
-            _ => None,
-        }
-    }
-}
-
-/// Calls `changed` once when the file at `path` has been replaced by one that `verify` accepts
-/// (a host's self-update renames a new binary over the installed one, and a hub still running the
-/// old one would stay on the old code and protocol). Settled but refused (a binary that does not
-/// run, a rollback): the hub keeps running, says why once, and looks again only when the file is
-/// replaced again. A file that is briefly missing is not a change.
-async fn follow_binary<V, Fut>(
-    path: PathBuf,
-    start: Option<(u64, u64)>,
-    poll: Duration,
-    retry: Duration,
-    verify: V,
-    changed: impl FnOnce(),
-) where
-    V: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<(), crate::update::Refusal>>,
-{
-    use crate::update::Refusal;
-    let mut state = Follow::Quiet;
-    loop {
-        tokio::time::sleep(poll).await;
-        let at = tokio::time::Instant::now();
-        let now = match file_id(&path) {
-            Some(id) if Some(id) != start => Now::Other(id),
-            _ => Now::Same,
-        };
-        if let Some(next) = state.next(&FollowEvent::Poll { now, at }) {
-            state = next;
-        }
-        let Follow::Checking { said, .. } = &state else {
-            continue;
-        };
-        let said = said.clone();
-        let (verdict, definite) = match verify().await {
-            Ok(()) => (Ok(()), false),
-            Err(r) => (Err(r.why().to_string()), matches!(r, Refusal::Definite(_))),
-        };
-        // The checks took a while: if the file was replaced again meanwhile, what passed is not
-        // what would be run. Look at the new one (the poll sees it).
-        let still = match file_id(&path) {
-            Some(other) if Some(other) != start => Now::Other(other),
-            _ => Now::Same,
-        };
-        let at = tokio::time::Instant::now();
-        if let Some(next) = state.next(&FollowEvent::Checked {
-            verdict,
-            definite,
-            now: still,
-            at,
-            retry,
-        }) {
-            state = next;
-        }
-        if let Follow::Exec(_) = &state {
-            changed();
-            return;
-        }
-        if let Some((why, definite)) = state.why()
-            && said.as_deref() != Some(why)
-        {
-            eprintln!(
-                "agent-fleet hub: {} was replaced but is not followed{}: {why}",
-                path.display(),
-                if definite { "" } else { " yet" }
-            );
-        }
-    }
-}
-
 /// How long the new binary may take to read the whole log.
 const CHECK_LIMIT: Duration = Duration::from_secs(120);
 /// How soon a follow check that proved nothing is run again.
@@ -1951,10 +1745,12 @@ const RETRY: Duration = Duration::from_secs(60);
 /// as this one or built on it (not a rollback; unknown refuses), and it can run this hub's log
 /// (`hub --check`, read-only, with this hub's own arguments): replacing the only hub with a
 /// binary that cannot start would leave no hub.
-async fn followable(exe: &Path) -> Result<(), crate::update::Refusal> {
+async fn followable(exe: &Path) -> Result<(), Refusal> {
+    // A Homebrew install has no clone: the version orders two builds.
+    let clone = Path::new(crate::update::CLONE);
     followable_with(
         exe,
-        Path::new(crate::update::CLONE),
+        crate::cmdline::homebrew().is_none().then_some(clone),
         crate::cmdline::COMMIT,
         CHECK_LIMIT,
     )
@@ -1963,16 +1759,18 @@ async fn followable(exe: &Path) -> Result<(), crate::update::Refusal> {
 
 async fn followable_with(
     exe: &Path,
-    clone: &Path,
+    clone: Option<&Path>,
     running: Option<&str>,
     limit: Duration,
-) -> Result<(), crate::update::Refusal> {
-    use crate::update::Refusal;
+) -> Result<(), Refusal> {
     // It did not run, or not in time: nothing is proved either way.
     let says = crate::update::binary_says(exe)
         .await
         .map_err(|e| Refusal::Retry(format!("{e:#}")))?;
-    crate::update::can_follow(clone, running, &says).await?;
+    match clone {
+        Some(clone) => crate::update::can_follow(clone, running, &says).await?,
+        None => version_follows(env!("CARGO_PKG_VERSION"), running, &says)?,
+    }
     let mut check = tokio::process::Command::from(restart_command(exe));
     check.arg("--check");
     crate::update::probe(check, limit)
@@ -2012,7 +1810,7 @@ pub async fn serve(
     }
     // Taken before the log loads, which can take a while: a replacement meanwhile is noticed.
     let exe = crate::cmdline::this_exe();
-    let started_as = exe.as_ref().ok().and_then(|e| file_id(e));
+    let started_as = crate::cmdline::running_exe().ok().and_then(|e| file_id(&e));
     // Bound before the log loads (#789): a client meanwhile waits in the accept queue instead of
     // being refused. A restarted hub takes the sockets its predecessor handed over.
     let mut from = std::env::var(HANDED_FDS)
@@ -3230,6 +3028,7 @@ const BOARD_TERM: &str = include_str!("board-term.js");
 
 #[cfg(test)]
 mod tests {
+    use crate::follow::{Follow, FollowEvent, Now};
     #[tokio::test]
     async fn a_file_replaced_again_while_it_was_being_checked_is_checked_again_before_the_exec() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3346,11 +3145,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_new_binary_must_pass_the_check_with_the_hubs_own_arguments_to_be_followed() {
-        use crate::update::Refusal;
         let f = follow_fx();
         let limit = Duration::from_secs(5);
         script(&f, &f.new, 0, 0);
-        followable_with(&f.exe, &f.clone, Some(&f.old), limit)
+        followable_with(&f.exe, Some(&f.clone), Some(&f.old), limit)
             .await
             .unwrap();
         let said = std::fs::read_to_string(&f.argv).unwrap();
@@ -3360,7 +3158,7 @@ mod tests {
         );
         // The check fails: definite, and it says why.
         script(&f, &f.new, 1, 0);
-        let e = followable_with(&f.exe, &f.clone, Some(&f.old), limit)
+        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.old), limit)
             .await
             .unwrap_err();
         assert!(
@@ -3369,9 +3167,14 @@ mod tests {
         );
         // It does not finish in time: nothing proved, ask again.
         script(&f, &f.new, 0, 30);
-        let e = followable_with(&f.exe, &f.clone, Some(&f.old), Duration::from_millis(300))
-            .await
-            .unwrap_err();
+        let e = followable_with(
+            &f.exe,
+            Some(&f.clone),
+            Some(&f.old),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&e, Refusal::Retry(w) if w.contains("hub --check")),
             "{e:?}"
@@ -3380,10 +3183,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_older_build_is_refused_before_it_is_ever_asked_to_check_the_log() {
-        use crate::update::Refusal;
         let f = follow_fx();
         script(&f, &f.old, 0, 0);
-        let e = followable_with(&f.exe, &f.clone, Some(&f.new), Duration::from_secs(5))
+        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.new), Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(matches!(e, Refusal::Definite(_)), "{e:?}");
@@ -3392,7 +3194,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_check_that_proved_nothing_is_asked_again_and_a_definite_refusal_is_not() {
-        use crate::update::Refusal;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("agent-fleet");
@@ -3566,7 +3367,7 @@ mod tests {
                 let n = count.fetch_add(1, Ordering::SeqCst);
                 async move {
                     if n == 0 {
-                        Err(crate::update::Refusal::Definite("half written".to_string()))
+                        Err(crate::follow::Refusal::Definite("half written".to_string()))
                     } else {
                         Ok(())
                     }

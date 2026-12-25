@@ -3,7 +3,7 @@
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Compaction, Offer, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program};
 
 pub(super) const OMP: Program = Program {
     kind: "omp",
@@ -39,6 +39,11 @@ pub(super) const OMP: Program = Program {
         account_per_home: false,
         endpoint: None,
         sessions: Sessions::Unknown,
+    },
+    commands: Commands {
+        admin: &[],
+        one_shot: OneShot::No,
+        package: None,
     },
 };
 

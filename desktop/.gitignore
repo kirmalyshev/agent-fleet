@@ -1,2 +1,4 @@
 # Written by tauri-build.
 /gen/
+# The agent-fleet a bundle carries, built before it.
+/binaries/

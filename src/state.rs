@@ -7314,8 +7314,7 @@ mod tests {
                 cores: 8,
                 memory_used: 4_000_000_000,
                 memory_total: 8_000_000_000,
-                swap_used: 0,
-                swap_total: 0,
+                ..Default::default()
             }),
             disk: Some(DiskReport {
                 sampled_at: Utc::now(),

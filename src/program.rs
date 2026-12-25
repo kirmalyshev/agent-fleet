@@ -45,6 +45,30 @@ pub(crate) struct Program {
     pub start: start::Start,
     /// Where its quota is read, and whose sessions it leaves.
     pub account: account::Account,
+    /// Which of its command lines are no session.
+    pub commands: Commands,
+}
+
+/// The command lines of a program that start no session: the hook that refuses an agent outside
+/// herdr lets them pass.
+pub(crate) struct Commands {
+    /// First words that only look or set up, beside those of every program (`--version`, `doctor`,
+    /// `auth status`: `kill/hook.rs`).
+    pub admin: &'static [&'static str],
+    /// A run that answers and exits.
+    pub one_shot: OneShot,
+    /// Its npm package: `npx` and the like start the program too.
+    pub package: Option<&'static str>,
+}
+
+/// How a program is told to answer once and exit.
+pub(crate) enum OneShot {
+    /// It cannot, or nobody has looked: each run counts as a session.
+    No,
+    /// Any of these options, wherever it stands.
+    Option(&'static [&'static str]),
+    /// This word, before any other that is not an option.
+    Word(&'static str),
 }
 
 /// Whether `init` looks for the program and writes it a profile.

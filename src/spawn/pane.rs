@@ -58,10 +58,7 @@ pub(super) fn resolves_guard(name: &str, file: &Path) -> String {
 
 /// Compares what `command` prints, as hex, with `said`; see [`env_arithmetic_guard`].
 fn output_guard(command: &str, said: &str) -> String {
-    #[cfg(target_os = "macos")]
-    let expr = "/bin/expr";
-    #[cfg(not(target_os = "macos"))]
-    let expr = "/usr/bin/expr";
+    let expr = crate::platform::FACTS.expr;
     let bytes = format!("x:{said}y");
     let expected = format!(
         "h{}",

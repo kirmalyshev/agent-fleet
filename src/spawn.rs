@@ -80,7 +80,7 @@ pub(crate) const WAIT: Duration = Duration::from_secs(600);
 /// the worktree up to `/`, and `cargo_home`'s. A value already in the environment is kept.
 pub fn cargo_debuginfo_line(
     wt: &std::path::Path,
-    macos: bool,
+    unpacked: bool,
     cargo_home: Option<&std::path::Path>,
 ) -> Option<String> {
     let sets = |p: &std::path::Path| {
@@ -92,7 +92,7 @@ pub fn cargo_debuginfo_line(
         .chain(cargo_home.map(std::path::Path::to_path_buf))
         .flat_map(|d| [d.join("config.toml"), d.join("config")]);
     let set_by_config = sets(&wt.join("Cargo.toml")) || configs.into_iter().any(|p| sets(&p));
-    (macos && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
+    (unpacked && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
         ["DEV", "TEST"]
             .iter()
             .map(|p| {
@@ -550,7 +550,12 @@ async fn run_spawn(
         } else {
             std::env::var_os("PATH")
         };
-        grok_program = Some(crate::setup::grok_build(&path.unwrap_or_default()).await?);
+        let program = crate::setup::grok_build(&path.unwrap_or_default()).await?;
+        // A key in an env_file reaches the pane alone, so Grok cannot be asked here.
+        if prof.env_file.is_empty() {
+            grok::signed_in(&program, &prof.env, &prof.unset_env).await?;
+        }
+        grok_program = Some(program);
     }
     if !prof.env_file.is_empty() {
         // Without the key the program would run on whatever account it is signed in to.
@@ -1011,12 +1016,13 @@ async fn run_spawn(
             made.pane.as_deref().unwrap_or_default(),
         )
         .await?;
-        prof.args.extend(grok::args().map(String::from));
+        let added = grok::args(&prof.args);
+        prof.args.extend(added.into_iter().map(String::from));
     }
     // Best effort as TMPDIR: a pane that refuses it costs disk, not the spawn.
     if let Some(line) = cargo_debuginfo_line(
         std::path::Path::new(&wt),
-        cfg!(target_os = "macos"),
+        crate::platform::FACTS.unpacked_debuginfo,
         std::env::var_os("CARGO_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| crate::tmpdir::home().map(|h| h.join(".cargo")))
@@ -2675,6 +2681,19 @@ async fn grok_prepare(
         std::fs::create_dir_all(scratch.join(dir)).context("grok: make the agent's folders")?;
     }
     let tree = Path::new(tree);
+    // What agents that ended without a retire left there.
+    crate::scan::remove_sandbox_leftovers(Path::new(&env["GROK_HOME"]));
+    // The herdr a test's spawn asks is its own stand-in.
+    let path = if cfg!(test) {
+        crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+    } else {
+        std::env::var_os("PATH")
+    };
+    if matches!(host.cfg.mux, crate::mux::Mux::Herdr(_)) {
+        let herdr = crate::setup::on(&path.unwrap_or_default(), "herdr")
+            .context("herdr is not on the host's PATH")?;
+        grok::integration(&herdr, Path::new(&env["GROK_HOME"])).await?;
+    }
     let guard = grok::guard_program()?;
     grok::write_hook(tree, &env, &guard).await?;
     let mut inspected = prof.env.clone();
@@ -3020,8 +3039,7 @@ pub(crate) mod tests {
                 cores: 8,
                 memory_used: 1_000_000_000,
                 memory_total: 32_000_000_000,
-                swap_used: 0,
-                swap_total: 0,
+                ..Default::default()
             }),
             disk: None,
             repos: vec!["o/r".into()],
@@ -5717,27 +5735,37 @@ profile = "devin"
         };
         let body = format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'grok 2.0.25'; exit; }}\n\
+             [ \"$1\" = models ] && exit\n\
              printf '{{\"projectTrusted\":true,\"permissions\":{{\"loaded\":{loaded},\
              \"sources\":[]}},\"hooks\":[{},{}]}}' \"$PWD\" \"$PWD\"\n",
             hook("Bash"),
             hook(".*")
         );
         crate::write_script(&bin.join("grok"), &body);
+        crate::write_script(
+            &bin.join("herdr"),
+            "#!/bin/sh\nmkdir -p \"$GROK_HOME/hooks\" && cd \"$GROK_HOME/hooks\" && \
+             touch herdr.json herdr-agent-state.sh\n",
+        );
     }
 
-    async fn grok_spawn(proven: bool, screen: &str) -> (Vec<(String, Value)>, SpawnResult) {
-        super::grok::PROVEN.set(proven);
-        let out = program_spawn("grok", &[("pane.read", vec![pane_read(screen)])]).await;
-        super::grok::PROVEN.set(false);
-        out
+    async fn grok_spawn(screen: &str) -> (Vec<(String, Value)>, SpawnResult) {
+        program_spawn("grok", &[("pane.read", vec![pane_read(screen)])]).await
     }
 
     #[tokio::test]
-    async fn no_grok_is_started_until_it_is_proven() {
-        grok_stand_in(0);
-        let (calls, r) = grok_spawn(false, "").await;
+    async fn a_signed_out_grok_is_refused_before_a_tree() {
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::write_script(
+            &bin.join("grok"),
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'grok 2.0.25'; exit; }\n\
+             echo 'You are not authenticated.'\n",
+        );
+        let (calls, r) = grok_spawn("").await;
         let e = r.error.unwrap_or_default();
-        assert!(!r.ok && e.contains("not proven"), "{e}");
+        assert!(!r.ok && e.contains("signed out"), "{e}");
+        assert!(e.contains("login"), "{e}");
         assert!(
             !calls.iter().any(|(m, _)| m == "worktree.create"),
             "{calls:?}"
@@ -5747,7 +5775,7 @@ profile = "devin"
     #[tokio::test]
     async fn a_grok_with_rules_of_someone_elses_is_not_started() {
         grok_stand_in(3);
-        let (calls, r) = grok_spawn(true, "").await;
+        let (calls, r) = grok_spawn("").await;
         let e = r.error.unwrap_or_default();
         assert!(!r.ok && e.contains("permission rules"), "{e}");
         assert!(!calls.iter().any(|(m, _)| m == "agent.start"), "{calls:?}");
@@ -5759,7 +5787,7 @@ profile = "devin"
         let bin = crate::tmpdir::base().unwrap().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         crate::write_script(&bin.join("grok"), "#!/bin/sh\necho 1.0.1\n");
-        let (calls, r) = grok_spawn(true, "").await;
+        let (calls, r) = grok_spawn("").await;
         let e = r.error.unwrap_or_default();
         let file = bin.join("grok").display().to_string();
         assert!(!r.ok && e.contains(&file), "{e}");
@@ -5801,7 +5829,7 @@ profile = "devin"
         grok_stand_in(0);
         let screen = "  Grok Build\n    v2.0.25\n  Choose a sign-in method\n  ▶ Sign in with Grok Build\n\
                       \x20 Select ↑/↓ | Continue Enter | Continue signed out Esc | Quit Ctrl+q\n\n";
-        let (calls, r) = grok_spawn(true, screen).await;
+        let (calls, r) = grok_spawn(screen).await;
         let e = r.error.unwrap_or_default();
         assert!(!r.ok && e.starts_with(GROK_SIGNIN_CAUSE), "{e}");
         let start = &calls.iter().find(|(m, _)| m == "agent.start").unwrap().1;
@@ -5809,10 +5837,12 @@ profile = "devin"
             start["args"],
             json!([
                 "--trust",
-                "--permission-mode",
-                "default",
                 "--sandbox",
-                "agent-fleet"
+                "agent-fleet",
+                "--allow",
+                "Bash(agent-fleet *)",
+                "--permission-mode",
+                "default"
             ]),
             "{start}"
         );

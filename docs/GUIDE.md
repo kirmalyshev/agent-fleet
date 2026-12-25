@@ -441,6 +441,15 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 
 ## Run the hub and host as services
 
+**A Homebrew install** (#1834) has no clone and builds nothing: `brew upgrade agent-fleet` is its
+update. It changes no file of Homebrew's, `self-update` answers with that command, and `doctor`
+names a Homebrew host whose build differs from the others'. After the upgrade a running hub and
+host go on to the new version by themselves, in the same process; a sealed host exits for its
+supervisor instead. Only a higher version (or the same commit) is followed: after a downgrade,
+restart them by hand. In a service file name `$(brew --prefix)/opt/agent-fleet/bin/agent-fleet`,
+never a `Cellar` path. Run one release on every machine: a host older than the hub skips the
+events it cannot read, and a hub older than a host refuses them; the host's log says which.
+
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
 supervisor starts the new binary.
@@ -512,6 +521,9 @@ After=agent-fleet-hub.service
 ExecStart=%h/.cargo/bin/agent-fleet host --herdr-socket %h/.config/herdr/herdr.sock --session default
 Restart=on-failure
 RestartSec=2
+# With tmux the host starts the tmux server: without this, a stop or restart of the unit ends
+# that server and every agent in it.
+KillMode=process
 
 [Install]
 WantedBy=default.target
@@ -601,11 +613,9 @@ machine that is to run one:
 3. `herdr integration install cursor`.
 4. Add the `cursor` profile to `fleet.toml` if `init` did not (see `docs/fleet.example.toml`).
 
-Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. The
-fleet does not start Grok Build yet (`kind = "grok"` is refused until its guard is proven on a
-live run). Other programs are called `grok` too: Grok Build's answers `grok --version` with
-`grok …`, and `grok login` is run with that one. Where `cursor-agent --version` answers `grok …`, a `cursor`
-spawn and `coordinator cursor` refuse, and `init` writes no `cursor` profile.
+Cursor renamed its CLI to Grok Build, whose updater replaces `cursor-agent` with itself. Where
+`cursor-agent --version` answers `grok …`, a `cursor` spawn and `coordinator cursor` refuse, and
+`init` writes no `cursor` profile: use [Grok Build](#grok-build-agents).
 
 Then spawn with `agent-fleet spawn owner/repo#123 --profile cursor`, with `--host <name>` for
 another machine. A spawn on a machine that is signed out fails and says so, without typing
@@ -616,6 +626,38 @@ it off when its account runs out, and a tell reaches it at the turn boundary. Th
 which refuses a raw `kill` or an agent started outside herdr, has not been seen to run inside
 Cursor, and the profile's `--force` lets such an agent run any command: know that before the first
 spawn.
+
+## Grok Build agents
+
+Three steps on the machine that is to run them:
+
+1. Install Grok Build (`curl -fsSL https://x.ai/cli/install.sh | bash`) and sign in once, yourself:
+   `grok login`. The fleet never signs in and reads no key.
+2. `agent-fleet init` writes the `grok` profile. Where `fleet.toml` exists already, it prints the
+   block to paste.
+3. Start an agent as with any program: the board's start field, the coordinator, or
+   `agent-fleet spawn owner/repo#123 --profile grok`.
+
+The fleet does the rest. Each agent gets a `HOME` of its own, its guard hook in its tree and Grok's
+kernel sandbox. Where herdr's integration for grok is missing, the fleet installs it into your
+`GROK_HOME` (`~/.grok`). A spawn says before it starts when Grok is not installed, is another
+program of that name, or is signed out. A used-up account cannot be asked beforehand: the start
+fails and shows Grok's screen.
+
+The profile may pick the model, the reasoning effort and `--permission-mode` (`default` or
+`auto`). The fleet always allows `agent-fleet` commands, so a tell or `task done` waits for
+nobody.
+
+Know before the first spawn:
+
+- Grok does not ask before every command: in `default` mode `touch` runs unasked. What bounds an
+  agent is the sandbox and the guard hook, not the prompt.
+- `git push -u` pushes, but cannot record the upstream: the sandbox keeps `.git/config`.
+- No usage limit is reported, so nothing hands an agent off when the account runs out.
+- It needs herdr for its state; a tmux host does not read its screen.
+- The guard was proven on Grok Build 2.0.25, on Linux, with a stand-in model
+  (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version
+  `doctor` says so.
 
 ## Wire the agents
 

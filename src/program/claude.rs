@@ -5,7 +5,7 @@ use super::screen::{
     Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open, draft,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
-use super::{Compaction, Offer, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -44,6 +44,11 @@ pub(super) const CLAUDE: Program = Program {
         account_per_home: true,
         endpoint: Some(endpoint),
         sessions: Sessions::Claude,
+    },
+    commands: Commands {
+        admin: &[],
+        one_shot: OneShot::Option(&["-p", "--print"]),
+        package: Some("@anthropic-ai/claude-code"),
     },
 };
 
