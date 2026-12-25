@@ -2957,45 +2957,49 @@ struct Incarnations {
 
 impl Host {
     /// A multiplexer that runs the agents itself shows a failed run as an agent at rest (T3
-    /// Code). Each pass records why as the `agent.signal` `error`, once per reason, and takes
-    /// it back with `resumed` once the latest run is no failed one.
+    /// Code). Each pass records why as the `agent.signal` `error`, once while it stands, and
+    /// takes it back with `resumed` once the latest run is no failed one.
     pub(crate) async fn run_failures(&self, s: &State) {
-        let panes: Vec<(String, String)> = self
+        // Each pane with its agent, program, and whether an error of this stretch is on record.
+        let agents: Vec<(String, String, String, bool)> = self
             .panes
             .read()
             .agents()
-            .map(|(p, l)| (p.clone(), l.agent.clone()))
+            .filter_map(|(pane, l)| {
+                let a = s.agents.get(&l.agent)?;
+                let recorded = s
+                    .episodes
+                    .get(&l.agent)
+                    .and_then(|e| e.program.as_ref())
+                    .is_some_and(|p| {
+                        p.cause.kind() == StuckCause::Error && a.worked.is_none_or(|w| p.since >= w)
+                    });
+                Some((pane.clone(), l.agent.clone(), a.kind.clone()?, recorded))
+            })
             .collect();
-        for (pane, agent) in panes {
-            let Some(a) = s.agents.get(&agent) else {
+        if agents.is_empty() {
+            return;
+        }
+        let asked: Vec<(String, bool)> = agents
+            .iter()
+            .map(|(pane, _, _, recorded)| (pane.clone(), *recorded))
+            .collect();
+        let (found, ended) = self.cfg.mux.run_failures(&asked).await;
+        if let Some(e) = ended {
+            eprintln!("agent-fleet host: runs not read: {e:#}");
+        }
+        for (pane, why) in found {
+            let Some((_, agent, program, recorded)) = agents.iter().find(|a| a.0 == pane) else {
                 continue;
             };
-            let Some(program) = a.kind.clone() else {
-                continue;
-            };
-            let why = match self.cfg.mux.run_failure(&pane).await {
-                Ok(why) => why,
-                Err(e) => {
-                    eprintln!("agent-fleet host: {agent}: run not read: {e:#}");
-                    continue;
-                }
-            };
-            let standing = s
-                .episodes
-                .get(&agent)
-                .and_then(|e| e.program.as_ref())
-                .filter(|p| {
-                    p.cause.kind() == StuckCause::Error && a.worked.is_none_or(|w| p.since >= w)
-                });
-            let (signal, detail) = match (why, standing) {
-                (Some(why), p) if p.is_none_or(|p| p.detail != why) => ("error", Some(why)),
-                // Only where a failure is read at all: a terminal's error signal is its own.
-                (None, Some(_)) if !self.cfg.mux.has_shell() => ("resumed", None),
-                _ => continue,
+            let (signal, detail) = match why {
+                Some(why) => ("error", Some(why)),
+                None if *recorded => ("resumed", None),
+                None => continue,
             };
             let signal = AgentSignal {
                 agent: agent.clone(),
-                program,
+                program: program.clone(),
                 signal: signal.into(),
                 detail,
             };

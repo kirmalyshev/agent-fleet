@@ -1108,7 +1108,7 @@ line (the agent's fleet identity goes in its brief). Events are the same 2 s pol
 T3 Code accepts a brief before the provider is asked, so after sending it the spawn watches the first
 run: one that fails within 15 s fails the spawn with T3 Code's reason (the `error` item of the
 thread's `activity` view). A run that fails later is an `agent.signal` `error` from the host, its
-`detail` that reason, once per reason; `resumed` follows when the latest run is no failed one.
+`detail` that reason, once while it stands (one thread list for all agents in a pass, which ends early when T3 Code does not answer); `resumed` follows when the latest run is no failed one.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence

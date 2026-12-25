@@ -28,7 +28,7 @@ pub(crate) use herdr::{
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, signed_out};
-pub(crate) use t3code::{FirstRun, Settings as T3Settings, T3Code};
+pub(crate) use t3code::{FirstRun, RunFailures, Settings as T3Settings, T3Code};
 pub(crate) use tmux::Tmux;
 
 /// Which multiplexer a host runs its agents in: machine fleet.toml
@@ -94,12 +94,12 @@ impl Mux {
         }
     }
 
-    /// Why the latest run in `pane` failed, where the multiplexer says so (T3 Code); `None`
-    /// when it did not fail, and on every terminal.
-    pub(crate) async fn run_failure(&self, pane: &str) -> Result<Option<String>> {
+    /// Which of `panes` (the pane, whether its failure is on record) hold a failed run, where
+    /// the multiplexer says so (T3 Code); nothing on every terminal.
+    pub(crate) async fn run_failures(&self, panes: &[(String, bool)]) -> RunFailures {
         match self {
-            Mux::T3Code(t) => t.run_failure(pane).await,
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Ok(None),
+            Mux::T3Code(t) => t.run_failures(panes).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => (Vec::new(), None),
         }
     }
 

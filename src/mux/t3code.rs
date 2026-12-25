@@ -39,8 +39,29 @@ const READ_ITEMS: u64 = 40;
 const FIRST_RUN_WATCH: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 15_000 });
 /// How long a sent brief may take to start a run at all.
 const FIRST_RUN_START: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 30_000 });
+/// The most one request to T3 Code may take.
+const HTTP_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    CALL_TIMEOUT
+};
 /// The most of T3 Code's reason the fleet repeats.
 const REASON_CHARS: usize = 500;
+
+/// The mark on a call T3 Code never answered (not reached, or timed out), apart from one it
+/// answered with a refusal: the next call of a pass would only wait as long again.
+#[derive(Debug)]
+struct Unanswered;
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("T3 Code did not answer")
+    }
+}
+
+/// What one pass over the threads found: by pane, `Some` the reason of a failed run not on
+/// record yet, `None` a latest run that did not fail; and why the pass ended early.
+pub(crate) type RunFailures = (Vec<(String, Option<String>)>, Option<anyhow::Error>);
 
 /// What became of a thread's first run, watched after its brief was sent.
 #[derive(Debug, PartialEq, Eq)]
@@ -215,7 +236,7 @@ impl Ledger {
 /// herdr's word for a thread's state. A finished run is `done` (herdr's "worked, not yet looked
 /// at"), so a prompt that ran between two polls is still seen to have taken. A failed run is
 /// `idle`: nothing was finished, the thread takes a new message, and why it failed is read
-/// apart (`run_failure`).
+/// apart (`run_failures`).
 fn status_of(status: &str, waiting_for_input: bool) -> &'static str {
     if waiting_for_input {
         return "blocked";
@@ -326,7 +347,7 @@ impl T3Code {
         let ledger = Ledger::load(&settings.data_dir.join("t3code-ledger.json"))?;
         Ok(Self {
             http: reqwest::Client::builder()
-                .timeout(CALL_TIMEOUT)
+                .timeout(HTTP_TIMEOUT)
                 .build()
                 .context("http client")?,
             instance: instance.to_string(),
@@ -361,14 +382,15 @@ impl T3Code {
             req = req.header("mcp-session-id", s);
         }
         let resp = req.send().await.map_err(|e| {
-            if e.is_connect() {
+            let err = if e.is_connect() {
                 anyhow::Error::from(NotTaken(format!(
                     "t3code: cannot reach {}: {e}",
                     self.settings.url
                 )))
             } else {
                 anyhow::anyhow!("t3code: {e}")
-            }
+            };
+            err.context(Unanswered)
         })?;
         let status = resp.status();
         let new_sid = resp
@@ -376,7 +398,11 @@ impl T3Code {
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let text = resp.text().await.context("t3code: read the answer")?;
+        let text = resp
+            .text()
+            .await
+            .context("t3code: read the answer")
+            .context(Unanswered)?;
         if !status.is_success() {
             let e = anyhow::anyhow!(
                 "t3code: HTTP {status}: {}",
@@ -581,13 +607,38 @@ impl T3Code {
         Ok(reason.chars().take(REASON_CHARS).collect())
     }
 
-    /// The reason when the latest run of `target`'s thread failed; `None` when it did not.
-    pub(crate) async fn run_failure(&self, target: &str) -> Result<Option<String>> {
-        let (_, thread) = self.open(target)?;
-        if self.state_of(target).await?.1 != "failed" {
-            return Ok(None);
+    /// One pass over `panes` (the pane, whether its failure is on record): one list for all of
+    /// them, and a read of a thread only for a failure not on record, or for a thread the list
+    /// does not hold. A thread that is gone or refused is left out; a server that does not
+    /// answer ends the pass.
+    pub(crate) async fn run_failures(&self, panes: &[(String, bool)]) -> RunFailures {
+        let mut out = Vec::new();
+        let listed = match self.threads().await {
+            Ok(l) => l,
+            Err(e) => return (out, Some(e)),
+        };
+        for (pane, recorded) in panes {
+            let Ok((_, thread)) = self.open(pane) else {
+                continue;
+            };
+            let found = async {
+                let Some(t) = self.thread_now(&thread, &listed).await? else {
+                    return Ok(None);
+                };
+                Ok::<_, anyhow::Error>(match (t["status"] == "failed", recorded) {
+                    (false, _) => Some(None),
+                    (true, true) => None,
+                    (true, false) => Some(Some(self.failure_reason(&thread).await?)),
+                })
+            };
+            match found.await {
+                Ok(Some(why)) => out.push((pane.clone(), why)),
+                Ok(None) => {}
+                Err(e) if e.downcast_ref::<Unanswered>().is_some() => return (out, Some(e)),
+                Err(e) => eprintln!("agent-fleet host: {pane}: run not read: {e:#}"),
+            }
         }
-        self.failure_reason(&thread).await.map(Some)
+        (out, None)
     }
 
     /// Watches the run a just-sent brief started. A send is accepted before the provider is
@@ -1538,9 +1589,10 @@ pub(crate) mod tests {
         );
         let got = m.call("agent.get", json!({"target": "k"})).await.unwrap();
         assert_eq!(got["agent"]["agent_status"], "idle");
+        let pass = || async { m.run_failures(&[("k".into(), false)]).await.0 };
         assert_eq!(
-            m.run_failure("k").await.unwrap(),
-            Some(SIGNED_OUT.to_string())
+            pass().await,
+            [("k".to_string(), Some(SIGNED_OUT.to_string()))]
         );
         // A ring that waits for the run to be seen is not sent twice over a failed one.
         m.call(
@@ -1551,7 +1603,7 @@ pub(crate) mod tests {
         .unwrap();
         for ended in ["completed", "interrupted", "cancelled", "rolled_back"] {
             *status.lock().unwrap() = ended;
-            assert_eq!(m.run_failure("k").await.unwrap(), None, "{ended}");
+            assert_eq!(pass().await, [("k".to_string(), None)], "{ended}");
             assert_eq!(
                 m.first_run("k").await.unwrap(),
                 FirstRun::Started,
@@ -1563,6 +1615,73 @@ pub(crate) mod tests {
         assert_eq!(m.first_run("k").await.unwrap(), FirstRun::Started);
         *status.lock().unwrap() = "idle";
         assert_eq!(m.first_run("k").await.unwrap(), FirstRun::Never);
+    }
+
+    #[tokio::test]
+    async fn a_pass_over_three_agents_lists_once_and_reads_only_an_unrecorded_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let (url, seen) = serve(|name, args| {
+            let failed = |id: &str| json!({"threadId": id, "status": "failed"});
+            Some(match name {
+                "t3_thread_list" => json!({"nextCursor": null,
+                    "threads": [failed("a"), failed("b"), failed("c")]}),
+                // One thread the server refuses to show costs that agent alone.
+                "t3_thread_read" if args["threadId"] == "a" => fail("thread_not_found"),
+                "t3_thread_read" => json!({"thread": {"latestRunId": "r"}, "items": [
+                    {"position": 1, "runId": "r", "type": "error", "text": "why"}]}),
+                _ => return None,
+            })
+        })
+        .await;
+        let m = t3(d.path(), &url);
+        for k in ["a", "b", "c"] {
+            opened(&m, k, k);
+        }
+        let panes = |recorded| ["a", "b", "c"].map(|k| (k.to_string(), recorded));
+        let calls = |tool: &str| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| n == tool)
+                .count()
+        };
+        let (got, ended) = m.run_failures(&panes(false)).await;
+        assert!(ended.is_none(), "{ended:?}");
+        let why = Some("why".to_string());
+        assert_eq!(
+            got,
+            [("b".to_string(), why.clone()), ("c".to_string(), why)]
+        );
+        assert_eq!((calls("t3_thread_list"), calls("t3_thread_read")), (1, 3));
+        // On record: the list alone.
+        assert!(m.run_failures(&panes(true)).await.0.is_empty());
+        assert_eq!((calls("t3_thread_list"), calls("t3_thread_read")), (2, 3));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_ends_the_pass_after_one_call() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let taken = calls.clone();
+        // Takes every connection and never answers.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(s);
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let m = t3(d.path(), &url);
+        for k in ["a", "b", "c"] {
+            opened(&m, k, k);
+        }
+        let panes = ["a", "b", "c"].map(|k| (k.to_string(), false));
+        let (got, ended) = m.run_failures(&panes).await;
+        assert!(got.is_empty());
+        assert!(ended.unwrap().downcast_ref::<Unanswered>().is_some());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
