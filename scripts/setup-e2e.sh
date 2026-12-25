@@ -31,7 +31,16 @@ esac
 # The coordinator takes its role and starts the one agent; that agent only stays at its prompt.
 case "$*" in *"agent-fleet role me root-coordinator"*)
   (for i in $(seq 1 30); do agent-fleet role me root-coordinator && break; sleep 2; done
-    [ -e "$HOME/spawned" ] || { : >"$HOME/spawned"; agent-fleet spawn o/r --title "First agent"; }
+    [ -e "$HOME/spawned" ] || {
+      : >"$HOME/spawned"
+      # A runner fresh from its build is over the spawn's load limit for minutes, and the spawn
+      # would wait in the queue.
+      for f in "$HOME/.config/agent-fleet/fleet.toml" "$HOME/Library/Application Support/agent-fleet/fleet.toml"; do
+        [ -e "$f" ] || continue
+        { echo 'max_load_per_core = 1000'; cat "$f"; } >"$f.new" && mv "$f.new" "$f"
+      done
+      agent-fleet spawn o/r --title "First agent"
+    }
   ) >>"$HOME/coordinator.log" 2>&1 & ;;
 esac
 box() { printf '%s\n──────────────────────────────\n❯ \n──────────────────────────────\n' "$1"; }
