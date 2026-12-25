@@ -384,16 +384,58 @@ fn settled(path: &str, known: bool, now: SystemTime) -> bool {
             .is_some_and(|age| age >= SETTLE)
 }
 
-/// What the loop remembers: when the pass last ran.
+/// Only the disk says a kept tree is gone for good.
+fn forget_gone(ledger: &mut Ledger) {
+    ledger
+        .trees
+        .retain(|p, s| *s != Stage::Kept || Path::new(p).join(".git").exists());
+}
+
+/// Walk the trees at `paths` and raise their card. A task of its own: the walk is long, and the
+/// host's loop does not wait for it.
+async fn raise(host: Arc<Host>, paths: Vec<String>) {
+    let sizes = sizes(paths.clone()).await;
+    let name = host.cfg.host.as_str();
+    let view = match host.view() {
+        Ok(view) => view,
+        Err(err) => return eprintln!("agent-fleet host: replica: {err}"),
+    };
+    let card = host.presence(Known::AskRaised(AskRaised {
+        question: question(&view.state, name, &paths, &sizes),
+        options: options(paths.len()),
+        recommendation: None,
+        context: None,
+        cause: Some(cause(name)),
+        note_options: vec![],
+        not_urgent: false,
+        lead: None,
+        reference: None,
+        rule: Some("only a person decides on work nobody owns".into()),
+        why: Some("No maker or lead answered for these trees.".into()),
+        addressee: None,
+        passes: vec![],
+    }));
+    if !host.publish(card).await {
+        eprintln!("agent-fleet host: the ownerless-worktree card was not sent");
+    }
+}
+
+/// What the loop remembers: when the pass last ran, and the card still being written.
 #[derive(Default)]
-pub struct Seen(Option<Instant>);
+pub struct Seen {
+    at: Option<Instant>,
+    raising: Option<tokio::task::JoinHandle<()>>,
+}
 
 /// Ask about this host's ownerless trees and keep its card.
 pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
-    if seen.0.is_some_and(|at| at.elapsed() < PASS_EVERY) {
+    // No pass while a card is being written: it would not see it, and might raise another.
+    if seen.raising.as_ref().is_some_and(|t| !t.is_finished())
+        || seen.at.is_some_and(|at| at.elapsed() < PASS_EVERY)
+    {
         return;
     }
-    seen.0 = Some(Instant::now());
+    seen.at = Some(Instant::now());
     let now = Utc::now();
     let name = host.cfg.host.as_str();
     let file = host.cfg.data_dir.join("ownerless.json");
@@ -407,10 +449,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
         Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
     };
     let mut ledger = before.clone();
-    // Only the disk says a kept tree is gone for good.
-    ledger
-        .trees
-        .retain(|p, s| *s != Stage::Kept || Path::new(p).join(".git").exists());
+    forget_gone(&mut ledger);
     let trees: Vec<Tree> = crate::doctor::ownerless(s, name)
         .into_iter()
         .filter(|(_, w)| {
@@ -448,21 +487,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 closes: Vec::new(),
                 group: None,
             })),
-            Step::Raise(paths) => host.presence(Known::AskRaised(AskRaised {
-                question: question(s, name, &paths, &sizes(paths.clone()).await),
-                options: options(paths.len()),
-                recommendation: None,
-                context: None,
-                cause: Some(cause(name)),
-                note_options: vec![],
-                not_urgent: false,
-                lead: None,
-                reference: None,
-                rule: Some("only a person decides on work nobody owns".into()),
-                why: Some("No maker or lead answered for these trees.".into()),
-                addressee: None,
-                passes: vec![],
-            })),
+            Step::Raise(paths) => {
+                seen.raising = Some(tokio::spawn(raise(host.clone(), paths)));
+                continue;
+            }
             Step::Withdraw(ask) => host
                 .presence(Known::AskWithdrawn(AskWithdrawn {
                     reason: "the list of ownerless worktrees changed".into(),
@@ -617,6 +645,30 @@ mod tests {
         let (_, away) = plan(&[], kept, None, now);
         let (steps, _) = plan(&trees, away, None, now);
         assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    #[test]
+    fn a_kept_tree_is_forgotten_only_once_it_leaves_the_disk() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".git"), "gitdir: x").unwrap();
+        let here = d.path().to_str().unwrap().to_string();
+        let mut l = Ledger::default();
+        l.trees.insert(here.clone(), Stage::Kept);
+        l.trees.insert("/w/gone".into(), Stage::Kept);
+        l.trees.insert("/w/carded".into(), Stage::Card);
+        forget_gone(&mut l);
+        let left: Vec<&str> = l.trees.keys().map(String::as_str).collect();
+        let mut want = ["/w/carded", here.as_str()];
+        want.sort();
+        assert_eq!(left, want);
+    }
+
+    #[test]
+    fn the_message_names_the_host_the_tree_is_on() {
+        for lead in [false, true] {
+            let text = ask_text("/w/a", "box", lead);
+            assert!(text.contains("/w/a on host box "), "{text}");
+        }
     }
 
     #[test]
