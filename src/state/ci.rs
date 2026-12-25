@@ -83,8 +83,10 @@ impl Slower<'_> {
 }
 
 impl CiHistory {
+    /// `recent` and `base` too: a state from a hub older than `seen` has them only.
     pub fn counted(&self, head: &str) -> bool {
         self.seen.iter().any(|h| h == head)
+            || self.recent.iter().chain(&self.base).any(|r| r.head == head)
     }
 
     /// A head seen again replaces its entry and never adds one.
@@ -287,6 +289,15 @@ mod tests {
         let had = h.clone();
         h.observe(run(100, 200), at(200));
         assert_eq!(h, had);
+    }
+
+    #[test]
+    fn a_state_without_seen_still_counts_a_head_it_holds() {
+        let mut h = CiHistory::default();
+        feed(&mut h, 0, 20, 100);
+        h.seen.clear();
+        assert!(h.counted("0") && h.counted("19"));
+        assert!(!h.counted("20"));
     }
 
     #[test]

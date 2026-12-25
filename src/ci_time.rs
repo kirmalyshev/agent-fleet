@@ -70,6 +70,8 @@ pub async fn attach(
     writes: &mut Vec<PrState>,
 ) {
     let mut done = BTreeSet::new();
+    // The branches whose names did not read, asked once a tick.
+    let mut unread = BTreeSet::new();
     for g in greens {
         let head = g.pr.head.as_str();
         let counted =
@@ -82,6 +84,10 @@ pub async fn attach(
         {
             continue;
         }
+        let branch = (g.repo.to_ascii_lowercase(), g.pr.base.clone());
+        if unread.contains(&branch) {
+            continue;
+        }
         let names = match required(gh, dir, g.repo, &g.pr.base).await {
             Ok(names) => names,
             Err(e) => {
@@ -89,6 +95,7 @@ pub async fn attach(
                     "agent-fleet: tick: the required checks of {} unknown: {e:#}",
                     g.repo
                 );
+                unread.insert(branch);
                 continue;
             }
         };
@@ -221,17 +228,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn names_that_cannot_be_read_leave_the_head_for_the_next_tick() {
+    async fn names_that_cannot_be_read_are_asked_once_and_leave_the_head_for_the_next_tick() {
         let dir = tempfile::tempdir().unwrap();
-        let pr = pr("abc", GREEN);
-        let green = [Green {
-            repo: "o/r",
-            pr: &pr,
-        }];
+        let (one, two) = (pr("abc", GREEN), pr("def", GREEN));
+        let green = [&one, &two].map(|pr| Green { repo: "o/r", pr });
+        let (gh, asked) = (dir.path().join("gh"), dir.path().join("asked"));
+        let script = format!("#!/bin/sh\necho >>'{}'\nexit 1\n", asked.display());
+        crate::write_script(&gh, &script);
         let mut writes = Vec::new();
-        let none = dir.path().join("none").display().to_string();
-        attach(&none, dir.path(), &State::default(), &green, &mut writes).await;
+        let gh = gh.display().to_string();
+        attach(&gh, dir.path(), &State::default(), &green, &mut writes).await;
         assert!(writes.is_empty());
+        assert_eq!(std::fs::read_to_string(asked).unwrap().lines().count(), 1);
     }
 
     #[test]
