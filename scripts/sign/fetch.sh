@@ -18,8 +18,8 @@ case $status in
 esac
 run=$(gh run list --repo "$repo" --workflow desktop.yml --commit "$commit" --event push \
   --status success --json databaseId,headBranch \
-  --jq '[.[] | select(.headBranch | startswith("v"))][0].databaseId // empty')
-[ -n "$run" ] || die "No successful \"Desktop app\" run of a version tag for $commit: push the tag v<version>, or wait for its run."
+  --jq '[.[] | select(.headBranch | test("^v?[0-9]+[.][0-9]+[.][0-9]+$"))][0].databaseId // empty')
+[ -n "$run" ] || die "No successful \"Desktop app\" run of a version tag for $commit: push the tag <version>, or wait for its run."
 
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT

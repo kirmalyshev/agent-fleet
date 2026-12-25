@@ -38,15 +38,10 @@ export const FIELD: CSSProperties & {fieldSizing: 'content'} = {
   lineHeight: 1.5,
 };
 
-/** ChatGPT's corners and round send button, by the library's own radius variables. */
-const ROUND = {'--radius-chat': '28px', '--radius-inner': '12px', '--radius-element': '12px', '--radius-container': '12px'} as CSSProperties;
-export const ROUND_SEND: CSSProperties = {borderRadius: '50%'};
-
 /**
- * One thin quiet line round the box, which darkens where the library would draw its focus ring, on
- * the same pixels: one frame, and the focus still seen. What is in the box keeps the board's ring.
+ * The focus ring round the box is one thin line that darkens: the box's own edge is the theme's
+ * (`chat-composer`). What is in the box keeps the board's ring.
  */
-const FRAME = {boxShadow: '0 0 0 1px var(--color-border)', borderRadius: 'var(--radius-chat)'} as CSSProperties;
 const QUIET_RING = {'--focus-outline-width': '1px', '--focus-outline-color': 'var(--color-text-secondary)', '--focus-outline-offset': '0px'} as CSSProperties;
 const Ringed = ({children}: {children: ReactNode}) => (
   <div style={{display: 'contents', '--focus-outline-width': '2px', '--focus-outline-color': 'var(--color-accent)', '--focus-outline-offset': '2px'} as CSSProperties}>{children}</div>
@@ -86,7 +81,7 @@ function CornerRemove({name, onRemove}: {name: string; onRemove: () => void}) {
       variant="ghost"
       icon={<Icon icon={X} size="xsm" color="inherit" />}
       onClick={onRemove}
-      style={{position: 'absolute', top: 4, insetInlineEnd: 4, width: 20, height: 20, minWidth: 0, minHeight: 0, padding: 0, borderRadius: '50%', background: '#000', color: '#fff', boxShadow: '0 0 0 1px #fff'}}
+      style={{position: 'absolute', top: 4, insetInlineEnd: 4, width: 20, height: 20, minWidth: 0, minHeight: 0, padding: 0, background: '#000', color: '#fff', boxShadow: '0 0 0 1px #fff'}}
     />
   );
 }
@@ -101,7 +96,7 @@ function FileTile({name, isLoading, onRemove}: {name: string; isLoading?: boolea
     <div style={{position: 'relative'}}>
       <Card padding={2} maxWidth={260} height={64} style={{border: '1px solid var(--color-border)', boxSizing: 'border-box'}}>
         <HStack gap={2} vAlign="center" style={{height: '100%', ...(onRemove && {paddingInlineEnd: 24})}}>
-          <div style={{display: 'grid', placeItems: 'center', flexShrink: 0, width: 40, height: 40, borderRadius: 8, background: '#3f48d6', color: '#fff'}}>
+          <div style={{display: 'grid', placeItems: 'center', flexShrink: 0, width: 40, height: 40, borderRadius: 'var(--radius-inner)', background: '#3f48d6', color: '#fff'}}>
             {isLoading ? <Spinner size="sm" shade="onMedia" aria-label={`Uploading ${name}`} /> : <Icon icon={FileText} color="inherit" />}
           </div>
           <VStack gap={0} style={{minWidth: 0}}>
@@ -310,7 +305,7 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
   return (
     <div
       ref={box}
-      style={{minWidth: 0, width: '100%', ...ROUND, ...QUIET_RING}}
+      style={{minWidth: 0, width: '100%', ...QUIET_RING}}
       onPaste={event => {
         // Pasted text stays text.
         const some = [...event.clipboardData.files];
@@ -320,7 +315,6 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
       }}>
       <ChatComposer
         {...rest}
-        style={FRAME}
         onSubmit={onSend}
         // In the input's own place, above the text: the library's header row grows with what is in
         // it and so cannot scroll, and its drawer is a panel behind the box.
@@ -342,7 +336,7 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
         // The library names its button itself; its own name is taken by the note's.
         sendButton={
           <Ringed>
-            {!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} style={ROUND_SEND} />}
+            {!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} />}
           </Ringed>
         }
       />

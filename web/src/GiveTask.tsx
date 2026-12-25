@@ -14,7 +14,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
-import {Composer, FIELD, ROUND_SEND, SentFiles} from './Attach.tsx';
+import {Composer, FIELD, SentFiles} from './Attach.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
 import {settling, type Item} from './inbox.ts';
@@ -36,7 +36,7 @@ const WINDOW_FIELD = {...PROMPT_FIELD, fontSize: 18};
 /** The heading in the body's face, large and tight. */
 const HEADING: CSSProperties = {fontFamily: 'var(--font-family-body)', fontSize: 28, fontWeight: 600, letterSpacing: '-0.02em', lineHeight: 1.2};
 
-const CHIP: CSSProperties = {borderRadius: 'var(--radius-page)', borderColor: 'var(--color-border)', color: 'var(--color-text-secondary)', fontWeight: 400};
+const CHIP: CSSProperties = {borderColor: 'var(--color-border)', color: 'var(--color-text-secondary)', fontWeight: 400};
 
 /** Comes in over 150 ms, rising a little; at once with reduced motion. */
 function appear(node: HTMLElement | null) {
@@ -312,7 +312,7 @@ export function GiveTask({
   if (isDialog) {
     return (
       <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)} style={isMobile ? {minHeight: 0} : undefined}>
-        {titleRow?.(isMobile ? <ChatSendButton isDisabled={!canSend} onSend={send} style={{...ROUND_SEND, minWidth: 44, minHeight: 44}} /> : null)}
+        {titleRow?.(isMobile ? <ChatSendButton isDisabled={!canSend} onSend={send} style={{minWidth: 44, minHeight: 44}} /> : null)}
         <VStack ref={scrolls} gap={3} style={{padding: '8px 20px 16px', ...(isMobile && {minHeight: 0, overflowY: 'auto'})}}>
           {composer}
           {examples}

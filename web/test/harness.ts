@@ -18,9 +18,14 @@ export function fakeHub(answers: (path: string) => unknown) {
     const {pathname} = new URL(request.url!, 'http://hub');
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
     asked.push(pathname);
+    // Only a script stands in for one: a test may answer every `/board…` path with its board.
+    const script = (path: string) => {
+      const other = answers(path);
+      return typeof other === 'string' ? other : undefined;
+    };
     // The terminal's code, unless a test gives another.
-    if (pathname === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-late.js'));
-    if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
+    if (pathname === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(script(pathname) ?? read('../../src/board-late.js'));
+    if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(script(pathname) ?? read('../../src/board-term.js'));
     // A tab asks for it beside `/board`; a test that does not care gets an empty list.
     const body = answers(pathname) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : undefined);
     if (body === undefined) return reply.writeHead(404).end();

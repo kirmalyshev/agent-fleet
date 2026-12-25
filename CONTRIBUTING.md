@@ -259,7 +259,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
 | `src/scorecard.rs` | `stats`: the per-profile scorecard (speed, quality, predictability), pure over the event log. |
 | `build.rs` | Embeds the commit the binary is built from. |
-| `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084), or a batch's stack on it (#2006), with `cargo fmt --check`, Clippy and the tests; without tmux it says that the live tmux tests are skipped; `merge-gate.known-failures` lists the #740 tests it skips. With `AGENT_FLEET_REPLAY_DB` set on the merging host, a PR touching the reducer or event types also gets `agent-fleet api replay` of that log against the base tip's build (#1052); a changed fold refuses unless the PR body names every path that differs, in lines of the form `replay: expected /lead_load /hosts/*/session` (bare paths, space-separated; a path covers what is below it, `*` is the replay's mask and no pattern; a line with no path covers nothing; in a stack the lines of the PRs that touch the reducer count together). A failed cargo step prints `gate-report.sh`'s short account of it and keeps its whole output in `merge-gate.logs/<pr>.log` beside the checkout (#1760). |
+| `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084), or a batch's stack on it (#2006), with `cargo fmt --check`, Clippy and the tests; a change of `src/board-next.html` or `web/` also runs `webkit-gate.sh`, the WebKit tests in Playwright's container (once, five times when `web/package.json`, `web/bun.lock` or anything under `web/src/theme/` changed; no Bun, docker or image on the host refuses, #2113); without tmux it says that the live tmux tests are skipped; `merge-gate.known-failures` lists the #740 tests it skips. With `AGENT_FLEET_REPLAY_DB` set on the merging host, a PR touching the reducer or event types also gets `agent-fleet api replay` of that log against the base tip's build (#1052); a changed fold refuses unless the PR body names every path that differs, in lines of the form `replay: expected /lead_load /hosts/*/session` (bare paths, space-separated; a path covers what is below it, `*` is the replay's mask and no pattern; a line with no path covers nothing; in a stack the lines of the PRs that touch the reducer count together). A failed cargo step prints `gate-report.sh`'s short account of it and keeps its whole output in `merge-gate.logs/<pr>.log` beside the checkout (#1760). |
 | `tests/` | Tests that run the built binary, the README diagram check, the check that no new pair of modules uses each other (`module_pairs.rs`), the check that no module names an agent program more often (`program_names.rs`), and the [state machine example](docs/STATE-MACHINES.md). |
 | `docs/images/` | Screenshots, and the animated diagrams of the README and the guide: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. `disk-card.png` is the board's disk card with the invented data of `web/test/diskFixture.ts`: `npm run picture:disk` in `web/` takes it again (after `npm ci`; wants ffmpeg and `npx playwright install chromium`). `demo.gif` is a recording of a throwaway fleet, taken by hand (#1836): no script here renders it again, so take it anew when the board it shows has changed much. |
 
@@ -318,7 +318,7 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 ## Releases
 
-A version tag makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
+A version tag, `0.1.2` with no `v`, makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
 and the attestation on the GitHub release of that tag. Only a maintainer pushes a tag.
 
 1. Raise `version` in `Cargo.toml` and `desktop/Cargo.toml` (and both `Cargo.lock`) in a PR. A
@@ -327,7 +327,7 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a release
    does not carry half of one unnoticed. Machines on a release update by hand: a writer may only
    ship in a release after the one with its reader.
-3. Tag a commit of `main` `v<version>` and push the tag. CI refuses a tag that differs from
+3. Tag a commit of `main` `<version>` and push the tag. CI refuses a tag that differs from
    `Cargo.toml` or is not on `main`.
 4. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
@@ -335,14 +335,14 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and installs it by its full name on
    Linux and Apple Silicon (jobs `homebrew` and `homebrew-proof`). It needs a deploy key with
    write access to the tap, the secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment
-   `homebrew-tap`, which admits only `v*` tags.
+   `homebrew-tap`, which must admit the tag pattern `[0-9]*.[0-9]*.[0-9]*`.
 
    A job of the tag's run that failed for no fault of the commit (a flaky test stops the release
    too) is run again with `gh run rerun <run> --failed`: the tag stays. Without the key, or when
    the `homebrew` job cannot do it, do its work by hand from a checkout of the tag, then push:
 
    ```sh
-   gh release download v<version> -p SHA256SUMS
+   gh release download <version> -p SHA256SUMS
    git clone https://github.com/kirmalyshev/homebrew-tap ../homebrew-tap
    scripts/homebrew-tap-update.sh <version> SHA256SUMS ../homebrew-tap
    git -C ../homebrew-tap push
@@ -370,7 +370,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
-by hand and on a `v*` tag, on Apple Silicon. A failure there opens or updates one issue; a day
+by hand and on a release tag, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
 A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
 finds what a Mac would not compile or lint, not what it would do differently.
