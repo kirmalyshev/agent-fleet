@@ -1396,14 +1396,41 @@ async fn remote_tags(clone: &Path, pattern: &str) -> Result<BTreeMap<String, Str
 }
 
 /// The commits with a published build: `publish` in CI releases each as `build-<commit>`, a tag on
-/// that commit (a draft has none).
+/// that commit (a draft has none). GitHub lets its token make no such tag once `main` has other
+/// workflow files, so those it may also list on the branch `builds`.
 async fn built_commits(clone: &Path) -> Result<HashSet<String>> {
-    Ok(remote_tags(clone, "refs/tags/build-*")
+    let mut built: HashSet<String> = remote_tags(clone, "refs/tags/build-*")
         .await?
         .into_iter()
         .filter(|(name, commit)| name.strip_prefix("build-") == Some(commit.as_str()))
         .map(|(_, commit)| commit)
-        .collect())
+        .collect();
+    built.extend(listed_builds(clone).await?);
+    Ok(built)
+}
+
+/// The commits the file `commits` of origin's branch `builds` lists, one full SHA a line. An
+/// origin without the branch lists none.
+async fn listed_builds(clone: &Path) -> Result<Vec<String>> {
+    let branch = "refs/heads/builds";
+    if git_in(clone, &["ls-remote", "origin", branch], GIT)
+        .await?
+        .trim()
+        .is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let to = "refs/remotes/origin/builds";
+    let spec = format!("+{branch}:{to}");
+    git_in(
+        clone,
+        &["fetch", "--quiet", "--no-tags", "origin", &spec],
+        GIT,
+    )
+    .await?;
+    let list = git_in(clone, &["show", &format!("{to}:commits")], GIT).await?;
+    let sha = |l: &&str| l.len() == 40 && l.bytes().all(|b| b.is_ascii_hexdigit());
+    Ok(list.lines().filter(sha).map(String::from).collect())
 }
 
 /// `origin/main`, its first parents, newest first.
@@ -2500,6 +2527,29 @@ chmod +x "$root/bin/agent-fleet"
             update(&clone, &exe, Some(&first)).await.unwrap(),
             Outcome::Replaced(second)
         );
+    }
+
+    #[tokio::test]
+    async fn a_macos_host_takes_a_commit_the_builds_branch_lists() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let built = sh(&origin, &["rev-parse", "HEAD"]);
+        commit_file(&origin, "src/other.rs", "\n", "three");
+        let head = sh(&origin, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        sh(&origin, &["switch", "-q", "--orphan", "builds"]);
+        commit_file(
+            &origin,
+            "commits",
+            &format!("not-a-commit\n{built}\n"),
+            "builds",
+        );
+        sh(&origin, &["switch", "-q", &head]);
+        assert_eq!(
+            mac_update(&clone, &exe, &first).await.unwrap(),
+            Outcome::Replaced(built.clone())
+        );
+        assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), built);
     }
 
     #[tokio::test]
