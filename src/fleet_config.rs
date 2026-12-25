@@ -1892,9 +1892,9 @@ digest_sec = 0
             format!("{e:#}").contains(".agent-fleet/fleet.toml"),
             "{e:#}"
         );
-        // Any other key makes it a whole file, which needs its profiles.
+        // Any other key makes it a whole file, refused for what one lacks.
         let e = load("base = \"origin/main\"\n[sweep]\nclean = [\"c\"]\n").unwrap_err();
-        assert!(format!("{e:#}").contains("profiles"), "{e:#}");
+        assert!(format!("{e:#}").contains("missing field `brief`"), "{e:#}");
     }
 
     #[test]
