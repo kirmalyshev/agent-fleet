@@ -236,6 +236,32 @@ jobs:
       if: matrix.shard == 3
       timeout-minutes: 3
       run: npm run build
+    - name: TEMPORARY, the built files
+      if: matrix.shard == 3
+      timeout-minutes: 3
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: built
+        path: src/board-next.html
+    - name: TEMPORARY, pictures after and before
+      if: matrix.shard == 3
+      timeout-minutes: 8
+      run: |
+        ../scripts/playwright-install.sh
+        mkdir -p ../pictures
+        PICTURE=after node --test test/zzPictures.ts
+        cp ../src/board-next.html ../built.html
+        git fetch -q --depth 1 origin main
+        git show FETCH_HEAD:src/board-next.html >../src/board-next.html
+        PICTURE=before node --test test/zzPictures.ts
+        cp ../built.html ../src/board-next.html
+    - name: TEMPORARY, the pictures
+      if: matrix.shard == 3
+      timeout-minutes: 3
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: pictures
+        path: pictures
     - name: The committed page is fresh
       if: matrix.shard == 3
       timeout-minutes: 1

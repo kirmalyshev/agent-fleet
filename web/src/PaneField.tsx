@@ -37,7 +37,9 @@ export function PaneField({ref, send}: Props) {
         field.dataset.held = field.value;
       }}
       onKeyDown={event => {
-        if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+        // Also while a word is still composed: its letters went as they came, and a keyboard's own
+        // Enter does not end the composition first.
+        if (event.key !== 'Enter') return;
         event.preventDefault();
         if (send(typed('\r'))) emptied(event.currentTarget);
       }}
