@@ -202,6 +202,12 @@ pub fn parse_vm_stat(s: &str) -> Option<u64> {
     )
 }
 
+/// Whether `kern.memorystatus_vm_pressure_level` says warn (2) or critical (4), not normal (1).
+/// A level that could not be read says nothing.
+pub fn pressure_is_high(level: Option<u64>) -> bool {
+    level.is_some_and(|l| l >= 2)
+}
+
 /// `sysctl -n vm.swapusage` as (used, total) bytes: `total = 2048.00M  used = 512.25M  free =
 /// 1535.75M  (encrypted)`. A line without the two numbers proves nothing.
 pub fn parse_swapusage(s: &str) -> Option<(u64, u64)> {

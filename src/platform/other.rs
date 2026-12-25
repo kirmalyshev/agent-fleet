@@ -33,6 +33,10 @@ pub fn started_exact(_: u32) -> Option<DateTime<Utc>> {
     None
 }
 
+pub fn memory_pressed() -> bool {
+    false
+}
+
 pub fn full_swap_is_a_shortage() -> bool {
     true
 }

@@ -62,6 +62,8 @@ pub struct Measure {
     pub swap_total: u64,
     /// The platform's answer: `full_swap_is_a_shortage`.
     pub swap_counts: bool,
+    /// The platform's answer: `memory_pressed`.
+    pub pressed: bool,
 }
 
 impl Measure {
@@ -73,7 +75,9 @@ impl Measure {
             || self
                 .memory_free
                 .is_none_or(|f| f < self.memory_total / SWAP_MATTERS_UNDER);
-        self.memory_free.is_some_and(|f| f < rule.min_memory_free) || (swap_full && little)
+        self.pressed
+            || self.memory_free.is_some_and(|f| f < rule.min_memory_free)
+            || (swap_full && little)
     }
 
     /// Why a waiter that was not admitted waits, for its own stderr.
@@ -89,8 +93,13 @@ impl Measure {
             0 => 0,
             t => self.swap_used * 100 / t,
         };
+        let said = if self.pressed {
+            ", and the system says memory is short"
+        } else {
+            ""
+        };
         format!(
-            "it waits for memory ({free} available, swap {swap}% full); after {} minutes the \
+            "it waits for memory ({free} available, swap {swap}% full{said}); after {} minutes the \
              oldest waiter goes if no heavy job runs",
             RELEASE_AFTER_S / 60
         )
@@ -110,6 +119,7 @@ pub fn measure() -> Measure {
         swap_used: m.swap_used,
         swap_total: m.swap_total,
         swap_counts: crate::platform::full_swap_is_a_shortage(),
+        pressed: crate::platform::memory_pressed(),
     }
 }
 
@@ -641,6 +651,7 @@ mod tests {
             swap_used: 0,
             swap_total: 0,
             swap_counts: true,
+            pressed: false,
         }
     }
 
@@ -652,6 +663,7 @@ mod tests {
             swap_used: 0,
             swap_total: 0,
             swap_counts: true,
+            pressed: false,
         }
     }
 
@@ -842,6 +854,17 @@ mod tests {
         };
         assert!(!mac(24).under_floor(&floor));
         assert!(mac(9).under_floor(&floor));
+        // The system's own word counts whatever is free.
+        let pressed = Measure {
+            pressed: true,
+            ..mac(80)
+        };
+        assert!(pressed.under_floor(&floor));
+        assert!(
+            pressed
+                .why(&floor)
+                .contains("the system says memory is short")
+        );
         // Little available: it waits, its 15 minutes at most, and says why.
         let tmp = tempfile::tempdir().unwrap();
         let (w, job) = (Sleeper::new(), Sleeper::new());

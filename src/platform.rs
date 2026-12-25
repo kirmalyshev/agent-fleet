@@ -128,6 +128,10 @@ pub(crate) use os::boot_start;
 /// makes swap as it needs it, so that it always looks nearly full.
 pub(crate) use os::full_swap_is_a_shortage;
 
+/// Whether the system itself says right now that memory is short. No where it says no such
+/// thing, or cannot be asked.
+pub(crate) use os::memory_pressed;
+
 /// One look at `pid`, for the price of a small file: `None` also where there is no such file.
 pub(crate) use os::glance;
 

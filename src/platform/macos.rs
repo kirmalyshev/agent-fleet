@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use super::tools::{
     launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
-    parse_vm_stat, ps_argv, ps_argvs,
+    parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
@@ -76,6 +76,10 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
             (info.pbi_start_tvusec as u32).saturating_mul(1_000),
         )
     }
+}
+
+pub fn memory_pressed() -> bool {
+    pressure_is_high(sysctl_u64("kern.memorystatus_vm_pressure_level"))
 }
 
 // macOS adds swap files as it goes: seen 90% full with a fifth to a third of memory free.

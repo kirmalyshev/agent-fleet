@@ -76,7 +76,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # load per core is under this, the last admission is 60 s old
 #                                # and memory is not under the floor: the machine report's floor
 #                                # available, and, on Linux, swap under 90% full (counted only while
-#                                # less than a quarter of the memory is available). The first job waits for
+#                                # less than a quarter of the memory is available), or, on macOS, no
+#                                # memory pressure the system itself reports. The first job waits for
 #                                # the floor too, for 15 minutes at most;
 #                                # 0.0, the default, runs one job at a time
 #                                # (a --heavy run inside an admitted job runs at once)

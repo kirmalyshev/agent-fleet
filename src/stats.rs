@@ -761,6 +761,19 @@ mod tests {
         );
     }
     #[test]
+    fn warn_and_critical_memory_pressure_are_high_and_the_rest_is_not() {
+        use crate::platform::tools::pressure_is_high;
+        for (level, high) in [
+            (None, false),
+            (Some(1), false),
+            (Some(2), true),
+            (Some(4), true),
+        ] {
+            assert_eq!(pressure_is_high(level), high, "{level:?}");
+        }
+    }
+
+    #[test]
     fn meminfo_and_vm_stat_parse_memory_used() {
         use crate::platform::procfs::parse_meminfo;
         use crate::platform::tools::{parse_swapusage, parse_vm_stat};
