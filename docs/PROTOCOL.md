@@ -1514,7 +1514,8 @@ of type `OWNERLESS`, `ref` the path), and after 30 minutes the maker's lead, or 
 coordinator, to look inside and remove what nothing needs. A tree neither answered for, or with
 no likely maker, goes on the host's one card: an `ask.raised` with cause `ownerless@<host>`
 listing up to 12 trees, one line each with size, age, likely maker and contents, answered
-`keep <n>` or `give up <n>` (several as `keep 1, 3; give up 2`, or `all`). The answer reaches the
+`keep <n>` or `give up <n>` (several as `keep 1, 3; give up 2`, or `all`; a part with a word it
+cannot read, or a tree answered both ways, says nothing and is carded again). The answer reaches the
 root coordinator, which carries out a give up; the host removes nothing. A kept tree is not
 asked about again, a given up one still standing a day later is listed again, and after an answer
 the rest are carded at once. A tree that joins replaces the open card with one listing both, at

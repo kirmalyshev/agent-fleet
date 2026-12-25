@@ -6,14 +6,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration as Wait, Instant};
+use std::time::{Duration as Wait, Instant, SystemTime};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{AskRaised, AskWithdrawn, Known, MsgSent};
 use crate::host::Host;
-use crate::presence::Life;
 use crate::state::{AskState, State};
 
 /// How long the one asked has before the next is.
@@ -226,31 +225,55 @@ fn listed(question: &str) -> Vec<String> {
 }
 
 /// What an answer says of each tree it names: `keep 1, 3; give up 2`, or `keep all`. `true` is
-/// keep. A clause that starts with neither says nothing.
+/// keep. A part between `;` or lines holds clauses, each begun by a verb. A word this cannot
+/// read (`all except 3`, `not`) makes its whole part say nothing, and so does the whole answer
+/// for a tree it says both of: a tree wrongly kept is never listed again.
 fn verdicts(answer: &str, listed: &[String]) -> Vec<(String, bool)> {
-    let mut out = Vec::new();
-    for clause in answer.to_lowercase().split([';', '\n']) {
-        let clause = clause.trim();
-        let (keep, rest) = if let Some(rest) = clause.strip_prefix("keep") {
-            (true, rest)
-        } else if let Some(rest) = clause.strip_prefix("give up") {
-            (false, rest)
-        } else {
-            continue;
-        };
-        for word in rest.split([',', ' ']).filter(|w| !w.is_empty()) {
-            if word == "all" {
-                out.extend(listed.iter().map(|p| (p.clone(), keep)));
-            } else if let Some(p) = word
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| listed.get(n.checked_sub(1)?))
-            {
-                out.push((p.clone(), keep));
+    let mut said: BTreeMap<&String, Option<bool>> = BTreeMap::new();
+    for part in answer.to_lowercase().split([';', '\n']) {
+        let mut words = part
+            .split([',', ' ', '\t'])
+            .map(|w| w.trim_end_matches('.'))
+            .filter(|w| !w.is_empty() && *w != "and");
+        let mut verb = None;
+        let mut here = Vec::new();
+        let read = loop {
+            let Some(word) = words.next() else {
+                break true;
+            };
+            match word {
+                "keep" => verb = Some(true),
+                "give" if words.next() == Some("up") => verb = Some(false),
+                _ => {
+                    let Some(keep) = verb else {
+                        break false;
+                    };
+                    if word == "all" {
+                        here.extend(listed.iter().map(|p| (p, keep)));
+                    } else if let Some(p) = word
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| listed.get(n.checked_sub(1)?))
+                    {
+                        here.push((p, keep));
+                    } else {
+                        break false;
+                    }
+                }
             }
+        };
+        if !read {
+            continue;
+        }
+        for (path, keep) in here {
+            said.entry(path)
+                .and_modify(|v| *v = v.filter(|v| *v == keep))
+                .or_insert(Some(keep));
         }
     }
-    out
+    said.into_iter()
+        .filter_map(|(p, v)| Some((p.clone(), v?)))
+        .collect()
 }
 
 fn cause(host: &str) -> String {
@@ -277,7 +300,7 @@ fn card_of(s: &State, host: &str) -> Option<Card> {
 }
 
 /// The likely maker of the tree at `path` while it is up, and who answers for its task.
-fn who(s: &State, path: &str, now: DateTime<Utc>) -> (Option<String>, Option<String>) {
+fn who(s: &State, path: &str) -> (Option<String>, Option<String>) {
     let Some(maker) = Path::new(path)
         .file_name()
         .and_then(|n| crate::cache::tree_owner(s, n.to_str()?))
@@ -285,12 +308,7 @@ fn who(s: &State, path: &str, now: DateTime<Utc>) -> (Option<String>, Option<Str
         return (None, None);
     };
     let lead = crate::doctor::escalate(s, &maker).map(str::to_string);
-    let gone = matches!(
-        s.life(&maker, now),
-        Life::Down { .. } | Life::Gone { .. } | Life::Retired
-    );
-    let up = s.agents.contains_key(&maker) && !gone;
-    (up.then_some(maker), lead)
+    (s.agents.contains_key(&maker).then_some(maker), lead)
 }
 
 fn ask_text(path: &str, lead: bool) -> String {
@@ -346,6 +364,14 @@ fn options(n: usize) -> Vec<String> {
     out
 }
 
+/// Whether the pass takes the tree at `path`: one it already knows, or one old enough.
+fn settled(path: &str, known: bool, now: SystemTime) -> bool {
+    known
+        || crate::sweep::made_at(path)
+            .and_then(|made| now.duration_since(made).ok())
+            .is_some_and(|age| age >= SETTLE)
+}
+
 /// What the loop remembers: when the pass last ran.
 #[derive(Default)]
 pub struct Seen(Option<Instant>);
@@ -371,14 +397,11 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     let trees: Vec<Tree> = crate::doctor::ownerless(s, name)
         .into_iter()
         .filter(|(_, w)| {
-            // One already known stays; a new one must have settled.
-            before.trees.contains_key(&w.state.path)
-                || crate::sweep::made_at(&w.state.path)
-                    .and_then(|m| m.elapsed().ok())
-                    .is_some_and(|age| age >= SETTLE)
+            let known = before.trees.contains_key(&w.state.path);
+            settled(&w.state.path, known, SystemTime::now())
         })
         .map(|(_, w)| {
-            let (maker, lead) = who(s, &w.state.path, now);
+            let (maker, lead) = who(s, &w.state.path);
             Tree {
                 path: w.state.path.clone(),
                 maker,
@@ -439,6 +462,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{
+        Actor, ActorKind, AgentDown, AgentRole, AgentState, AgentUp, AnswerHeld, AskAnswered,
+        Envelope, Event, Level,
+    };
 
     fn tree(path: &str, maker: Option<&str>, lead: Option<&str>) -> Tree {
         Tree {
@@ -571,6 +598,151 @@ mod tests {
         assert_eq!(verdicts("keep all", &l), all(true));
         assert_eq!(verdicts("give up 1, 2", &l), all(false));
         assert!(verdicts("keep 3; keep 0; look later", &l).is_empty());
+        let one = |a: bool, b: bool| vec![("/w/a".to_string(), a), ("/w/b".to_string(), b)];
+        assert_eq!(verdicts("keep 1, give up 2", &l), one(true, false));
+        assert_eq!(verdicts("Keep 1 and give up 2.", &l), one(true, false));
+        assert_eq!(verdicts("give up 1, keep 2", &l), one(false, true));
+        for nothing in [
+            "keep all except 2",
+            "do not keep 1",
+            "keep 1, not give up 2",
+            "give up",
+            "keep 1; give up 1",
+        ] {
+            assert!(verdicts(nothing, &l).is_empty(), "{nothing}");
+        }
+        assert_eq!(
+            verdicts("keep all; give up 2", &l),
+            [("/w/a".to_string(), true)],
+            "2 is said both ways"
+        );
+    }
+
+    fn event(id: &str, mins: i64, kind: ActorKind, body: Known, re: Option<&str>) -> Event {
+        let actor = Actor {
+            kind,
+            id: "host:h".into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        if let Some(re) = re {
+            e = e.re(re);
+        }
+        e.id = id.into();
+        e.ts = DateTime::from_timestamp(1_000_000 + mins * 60, 0).unwrap();
+        e.into_event()
+    }
+
+    #[test]
+    fn the_card_read_back_is_this_hosts_latest_with_the_trees_it_was_written_with() {
+        let paths: Vec<String> = ["/w/a b", "/w/c"].map(String::from).into();
+        let text = question(&State::default(), "h", &paths);
+        assert_eq!(listed(&text), paths, "{text}");
+
+        let mut s = State::default();
+        let raised = |id: &str, mins, host: &str| {
+            let body = Known::AskRaised(AskRaised {
+                question: text.clone(),
+                cause: Some(cause(host)),
+                options: options(2),
+                recommendation: None,
+                context: None,
+                note_options: vec![],
+                not_urgent: false,
+                lead: None,
+                reference: None,
+                rule: None,
+                why: None,
+                addressee: None,
+                passes: vec![],
+            });
+            event(id, mins, ActorKind::Host, body, None)
+        };
+        assert_eq!(card_of(&s, "h"), None);
+        s.apply(&raised("c1", 0, "h"));
+        s.apply(&raised("c2", 1, "h"));
+        s.apply(&raised("x1", 2, "other"));
+        let got = card_of(&s, "h").unwrap();
+        assert_eq!(
+            (got.id.as_str(), got.open, got.pending),
+            ("c2", true, false)
+        );
+        assert_eq!(got.answer, None);
+
+        let held = Known::AnswerHeld(AnswerHeld {
+            answer: "keep all".into(),
+            approve: false,
+            replaces: None,
+            press: "p".into(),
+            until: Utc::now(),
+            avoidable: None,
+        });
+        s.apply(&event("h1", 3, ActorKind::Human, held, Some("c2")));
+        let got = card_of(&s, "h").unwrap();
+        assert_eq!((got.open, got.pending), (false, true));
+
+        let answered = Known::AskAnswered(AskAnswered {
+            answer: "keep all".into(),
+            approve: false,
+            approves: None,
+            msg: "m".into(),
+            avoidable: None,
+        });
+        s.apply(&event("a1", 4, ActorKind::Human, answered, Some("c2")));
+        let got = card_of(&s, "h").unwrap();
+        assert_eq!((got.open, got.pending), (false, false));
+        assert_eq!(got.answer.as_deref(), Some("keep all"));
+    }
+
+    #[test]
+    fn a_maker_is_asked_only_while_up_and_the_lead_either_way() {
+        const MAKER: &str = "agent:h/s/dv-1";
+        const LEAD: &str = "agent:h/s/lead";
+        let up = |agent: &str| {
+            Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Working,
+                pane: None,
+            })
+        };
+        let role = Known::AgentRole(AgentRole {
+            agent: MAKER.into(),
+            level: Some(Level::Implementer),
+            lead: Some(LEAD.into()),
+            domain: None,
+        });
+        let mut s = State::default();
+        for (i, body) in [up(MAKER), up(LEAD), role].into_iter().enumerate() {
+            s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
+        }
+        let lead = Some(LEAD.to_string());
+        assert_eq!(who(&s, "/w/shots-dv-1"), (Some(MAKER.into()), lead.clone()));
+        assert_eq!(who(&s, "/w/unnamed"), (None, None));
+        let down = Known::AgentDown(AgentDown {
+            agent: MAKER.into(),
+            reason: None,
+            session: None,
+        });
+        s.apply(&event("d", 1, ActorKind::Host, down, None));
+        assert_eq!(who(&s, "/w/shots-dv-1"), (None, lead));
+    }
+
+    #[test]
+    fn a_new_tree_waits_for_its_mark_and_a_known_one_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let gitdir = d.path().join("gitdir");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(
+            d.path().join(".git"),
+            format!("gitdir: {}", gitdir.display()),
+        )
+        .unwrap();
+        let tree = d.path().to_str().unwrap();
+        let made = crate::sweep::made_at(tree).unwrap();
+        assert!(!settled(tree, false, made + SETTLE - Wait::from_secs(1)));
+        assert!(settled(tree, false, made + SETTLE));
+        assert!(settled(tree, true, made));
     }
 
     #[test]
