@@ -76,7 +76,8 @@ protocol can still change without notice.
 
 ## Prerequisites
 
-- **Rust** (stable, with `cargo`) to build. A host that runs `self-update` needs `cargo` too.
+- **Rust** (stable, with `cargo`) to build from source. A host that runs `self-update` needs
+  `cargo` too. A Homebrew install needs neither.
 - **[herdr](https://herdr.dev)**: the agents run in its panes, and the host reads presence from it.
   Or **[Orca](https://orca.dev)** or **tmux** instead, per machine: see [Run on Orca](#run-on-orca)
   and [Run on tmux](#run-on-tmux).
@@ -87,8 +88,12 @@ protocol can still change without notice.
 
 ## Install
 
-The commands are in [Start with the fleet, step 2](START.md#step-2-install). `self-update` later
-pulls `main` in the same clone and rebuilds, so keep the clone on `main`.
+The commands are in [Start with the fleet, step 2](START.md#step-2-install): Homebrew, which
+installs a release and updates by hand with `brew upgrade agent-fleet`, or a build from source.
+There `self-update` later pulls `main` in the same clone and rebuilds, so keep the clone on
+`main`. In the service files below, a Homebrew install's program is
+`$(brew --prefix)/opt/agent-fleet/bin/agent-fleet` (write the path out), and `PATH` needs
+`$(brew --prefix)/bin`.
 
 `agent-fleet init` writes this machine's `fleet.toml`, `brief.md` and `coordinator.md` into the user config dir
 (`~/.config/agent-fleet` on Linux, `instances/<name>` under it for an instance other than
