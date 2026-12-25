@@ -72,6 +72,12 @@ against slips, not against an agent set on evading it. See
 `0.0.0.0` and `::`. It speaks plain HTTP: there is no TLS, so the token and every event cross
 the network in clear text. Bind it to a non-loopback address only on a network you trust.
 
+**Phones.** With `[phones]` in its machine's `fleet.toml` the hub opens a second port, for paired
+phones only, encrypted (Noise) and silent to anyone without the hub's public key. A paired phone
+has the board and its panes, so it is as good as a shell on that machine. It holds a key of its
+own, never a token; `agent-fleet devices remove` cuts it off. See
+[Phones](docs/PROTOCOL.md#phones).
+
 **Opening the board.** `agent-fleet ui` hands the signed-in address, token included, to `$BROWSER`
 (or the system's opener) on its command line, so on a server shared with other users the address is
 briefly visible to them.

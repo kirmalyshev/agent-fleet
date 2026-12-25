@@ -221,6 +221,31 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710 you@203.0.11
 - herdr keeps the `SSH_CONNECTION` it was started with. At the server's own screen,
   `env -u SSH_CONNECTION -u TMUX agent-fleet ui` opens the browser there.
 
+### A phone
+
+**A paired phone is as good as a shell on the hub's machine**: it types into your agents' panes.
+The phone app is not released yet (#1853); this is the hub's side of it.
+
+1. In the `fleet.toml` of the hub's machine, name the one address the phone will reach: that of
+   your own network or VPN.
+
+   ```toml
+   [phones]
+   listen = "192.168.1.20:7443"
+   ```
+
+   Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the
+   whole file, so take the section out before you roll a machine back.
+2. Restart the hub.
+3. In a terminal of your own on any machine that reaches the hub: `agent-fleet pair`. Scan the
+   code with the app, or open the link on the phone. It pairs one phone, within 10 minutes.
+4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
+   `agent-fleet devices remove <name>`, which closes its connections at once.
+
+The connection is encrypted end to end and the port answers nobody who does not have the hub's
+key. The board's own port stays as it was. A phone has the board and its panes, not the event log,
+the state or the numbers. [PROTOCOL.md](PROTOCOL.md#phones) has the wire and every refusal.
+
 ## Sessions you started yourself
 
 An agent you already run in your own terminal, your own tmux server included, is not a fleet
@@ -367,7 +392,11 @@ A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it 
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
-`agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
+`agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
+there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
+the agent opens a draft pull request it never merges. A second call names the agent that is at it.
+
+With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
 and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
 
@@ -404,7 +433,10 @@ A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`,
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
 long and not come back, with no commit on no remote — or its tip the head of a merged or
 closed PR, or behind a merged one of its branch — and nothing rooted in it but the idle shell of a
-pane no agent runs in. A tree a
+pane no agent runs in: a pane known by its agent's name, or in the tree's own window labelled for
+that agent or for the tree's directory, with nothing typed into its terminal since the agent
+ended (for an agent that never came up, since its spawn; once the log has forgotten the agent, a
+day after it went down: nothing typed in the last day). A tree a
 spawn's unanswered `worktree.create` left behind counts as that agent's for a day.
 The pane is closed, uncommitted changes are stashed as a patch under the data dir
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
@@ -1746,6 +1778,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
 | `state` | The folded state |
 | `ui` | The board in the browser (live, every status), or with --text here. Over ssh: the line that opens it on your own computer |
+| `pair` | Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one phone. Only in a terminal of your own |
+| `devices` | The phones paired with this hub and when each was last seen |
 
 ## Security
 
@@ -1754,6 +1788,8 @@ Agents run as the same Unix user as their host and can read its token. `agent-fl
 other agents' processes and checks every hung report against the live process before it signals.
 An agent can also read an `env_file` key, and print it: protect yourself with a key made for the
 fleet, with a spending cap at the provider, never your main key.
+A paired phone ([A phone](#a-phone)) is as good as a shell; the port for phones is closed unless
+you open it.
 [SECURITY.md](../SECURITY.md) has the trust model and how to report a vulnerability.
 
 ## More

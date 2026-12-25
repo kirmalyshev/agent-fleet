@@ -341,8 +341,15 @@ async fn main() -> Result<()> {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
-        cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. } | RepoCmd::Sample { .. },
+        cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. },
     } = &cli.cmd
+    {
+        return machine_config(&cli).await;
+    }
+    if let Cmd::Repo {
+        cmd: RepoCmd::Sample { print, write, .. },
+    } = &cli.cmd
+        && (print.is_some() || *write)
     {
         return machine_config(&cli).await;
     }
@@ -391,10 +398,22 @@ async fn main() -> Result<()> {
         }
         return cli::onboard::setup_fleet(ctx, remove, answers).await;
     }
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         paths: Paths::from_env(&cli.instance)?,
         cli,
     };
+    // `repo sample` with nothing to print or write is a spawn with the brief in the binary.
+    if let Cmd::Repo {
+        cmd: RepoCmd::Sample {
+            repo, profile, yes, ..
+        },
+    } = &ctx.cli.cmd
+    {
+        match cli::spawns::sample_agent(&ctx, repo.clone(), profile.clone(), *yes).await? {
+            Some(spawn) => ctx.cli.cmd = spawn,
+            None => return Ok(()),
+        }
+    }
     let now = Utc::now();
     match &ctx.cli.cmd {
         Cmd::Api { .. }
@@ -403,7 +422,7 @@ async fn main() -> Result<()> {
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {
             cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. } | RepoCmd::Sample { .. },
-        } => unreachable!(),
+        } => unreachable!("handled above"),
         Cmd::Repo {
             cmd: RepoCmd::Rm { .. },
         } => return cli::tasks::rm_repo(&ctx).await,
@@ -450,7 +469,7 @@ async fn main() -> Result<()> {
                 .map(|d| crate::fleet_config::phones_config(&d))
                 .transpose()
             {
-                Ok(c) => c.flatten().map(|c| c.listen),
+                Ok(c) => c.flatten(),
                 Err(e) => {
                     eprintln!("agent-fleet hub: [phones]: {e:#}; not listening for phones");
                     None
@@ -726,6 +745,8 @@ async fn main() -> Result<()> {
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
+        Cmd::Pair => return cli::phones::pair(&ctx).await,
+        Cmd::Devices { cmd } => return cli::phones::devices(&ctx, cmd.as_ref()).await,
         Cmd::SelfUpdate { host: only } => {
             let s = ctx.client()?.state().await?;
             // Up = a `host.health` in the last 3 minutes; they report every minute.

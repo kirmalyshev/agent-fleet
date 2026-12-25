@@ -8,6 +8,7 @@ pub(crate) mod kill;
 pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod peek;
+pub(crate) mod phones;
 pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -854,6 +855,20 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with = "text")]
         url: bool,
     },
+    /// Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one
+    /// phone. Only in a terminal of your own.
+    Pair,
+    /// The phones paired with this hub and when each was last seen.
+    Devices {
+        #[command(subcommand)]
+        cmd: Option<DevicesCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DevicesCmd {
+    /// Forget a phone: its open connections close at once.
+    Remove { name: String },
 }
 
 fn parse_expect(s: &str) -> Result<i64, String> {
@@ -974,9 +989,19 @@ pub(crate) enum RepoCmd {
         /// `owner/repo` [default: every connected one].
         repo: Option<String>,
     },
-    /// The starting points of those scripts, and the brief for an agent that fills them in.
-    #[command(group(clap::ArgGroup::new("what").required(true).args(["print", "write"])))]
+    /// Have one of your agents write a repository's scripts, or improve them: it opens a draft
+    /// pull request. `--print` and `--write` give you their starting points instead.
+    #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
     Sample {
+        /// `owner/repo` [default: the checkout you stand in].
+        #[arg(conflicts_with = "what")]
+        repo: Option<String>,
+        /// The agent's profile [default: what the rules pick].
+        #[arg(long, conflicts_with = "what")]
+        profile: Option<String>,
+        /// Start it without asking.
+        #[arg(long, conflicts_with = "what")]
+        yes: bool,
         /// Print one.
         #[arg(long, value_parser = ["ready", "retire", "clean", "left", "brief"])]
         print: Option<String>,

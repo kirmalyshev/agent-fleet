@@ -136,6 +136,7 @@ pub(crate) use os::argvs;
 
 /// `pid`'s working directory.
 pub(crate) use os::cwd;
+pub(crate) use os::terminal_input;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
@@ -169,3 +170,105 @@ pub(crate) use os::in_memory;
 pub(crate) use os::data_dir;
 
 pub(crate) type Services = HashMap<u32, String>;
+
+/// A pseudo-terminal for tests of `terminal_input`, here and in the sweep's.
+#[cfg(test)]
+pub(crate) mod pty {
+    use std::ffi::CStr;
+    use std::fs::{File, FileTimes};
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    pub(crate) struct Pty {
+        /// What is written here is typed into the terminal.
+        master: File,
+        pub(crate) path: PathBuf,
+    }
+
+    impl Pty {
+        pub(crate) fn open() -> Pty {
+            // SAFETY: the descriptor is checked and then owned; `ptsname`'s answer is copied
+            // at once, and the lock keeps two tests from sharing its buffer.
+            static NAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+                assert!(fd >= 0, "posix_openpt");
+                let master = File::from(OwnedFd::from_raw_fd(fd));
+                assert_eq!(libc::grantpt(fd), 0, "grantpt");
+                assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
+                let name = libc::ptsname(fd);
+                assert!(!name.is_null(), "ptsname");
+                let path = PathBuf::from(CStr::from_ptr(name).to_string_lossy().into_owned());
+                Pty { master, path }
+            }
+        }
+
+        /// The terminal's side a program has as its stdin.
+        pub(crate) fn side(&self) -> File {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(&self.path)
+                .unwrap()
+        }
+
+        /// Sets when the terminal was last read from.
+        pub(crate) fn read_at(&self, at: SystemTime) {
+            let times = FileTimes::new().set_accessed(at);
+            self.side().set_times(times).unwrap();
+        }
+
+        pub(crate) fn type_in(&mut self, text: &str) {
+            self.master.write_all(text.as_bytes()).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn secs(at: Option<SystemTime>) -> Option<u64> {
+        at.map(|t| t.duration_since(UNIX_EPOCH).unwrap().as_secs())
+    }
+
+    #[test]
+    fn a_terminals_input_time_moves_when_something_is_typed_into_it() {
+        let mut pty = super::pty::Pty::open();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read line; exec sleep 60"])
+            .stdin(pty.side())
+            .spawn()
+            .unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        pty.read_at(old);
+        let untouched = super::terminal_input(child.id());
+        pty.type_in("git push\n");
+        let typed = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            secs(super::terminal_input(child.id())) > secs(Some(old))
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(secs(untouched), secs(Some(old)));
+        assert!(typed);
+    }
+
+    #[test]
+    fn a_process_with_no_terminal_on_its_stdin_has_no_input_time() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let got = super::terminal_input(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(got, None);
+    }
+}

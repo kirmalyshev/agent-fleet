@@ -1990,6 +1990,16 @@ profile = "devin"
             assert!(e.is_err(), "{bad}");
         }
         assert!(with("[phones]\nlisten = \"127.0.0.1:1\"\nport = 2\n").is_err());
+        let named = |a: &str| {
+            with(&format!(
+                "[phones]\nlisten = \"127.0.0.1:1\"\naddress = \"{a}\"\n"
+            ))
+        };
+        assert!(named("hub.example:7443").is_ok());
+        assert!(named("[::1]:7443").is_ok());
+        for bad in ["hub.example", "hub.example:0", "a&k=1:2", "a b:1", ""] {
+            assert!(named(bad).is_err(), "{bad}");
+        }
         // A bad section fails its own reader, not the others of the machine file.
         assert!(registered(dir.path()).unwrap().is_empty());
     }

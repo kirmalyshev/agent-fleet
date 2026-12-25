@@ -6,6 +6,9 @@ Delete the `agent-fleet:sample` line of a script you fill in, else the fleet ign
 with what the fleet passes and what the script must refuse. `agent-fleet repo check` says which
 are usable.
 
+First look for an open pull request that adds or changes `.agent-fleet/`. If there is one,
+improve that one, or report it and stop: never open a second.
+
 1. Read how the repository starts, stops and cleans itself: README, Makefile, package
    scripts, compose files, CI, and the scripts already in `.agent-fleet/`.
 2. Missing scripts: write only those that have something to do here. A repository with no

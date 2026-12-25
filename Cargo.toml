@@ -35,6 +35,7 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "defau
 getrandom = "0.4"
 subtle = "2"
 blake2 = "0.11"
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # The pane view's WebSocket client (#1397): the one axum's `ws` already builds.

@@ -53,6 +53,12 @@ pub fn cwd(pid: u32) -> Option<String> {
     lsof_cwd(pid)
 }
 
+/// When the terminal of `pid` was last read from, which is when something was last typed into
+/// it; `None` when it has no terminal or that cannot be told.
+pub fn terminal_input(_: u32) -> Option<std::time::SystemTime> {
+    None
+}
+
 pub fn environ(_: u32) -> Option<Vec<u8>> {
     None
 }

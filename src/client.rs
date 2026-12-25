@@ -1199,6 +1199,34 @@ impl Client {
         Ok(self.get("/disk").await?.json().await?)
     }
 
+    /// `GET /phones/devices` (#1853).
+    pub async fn phones(&self) -> Result<Value> {
+        Ok(self.get("/phones/devices").await?.json().await?)
+    }
+
+    /// A request of the operator's that is no event: sent once, never spooled.
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let limit = Duration::from_secs(30);
+        let res = self
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}{path}"))
+                    .timeout(limit)
+                    .json(body)
+            })
+            .await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body: Value = res.json().await.unwrap_or_default();
+            return Err(Refused {
+                status,
+                message: body["error"].as_str().unwrap_or("").to_string(),
+            }
+            .into());
+        }
+        Ok(res.json().await?)
+    }
+
     pub async fn events_after(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let path = match after {
             Some(id) => format!("/events?after={id}"),
