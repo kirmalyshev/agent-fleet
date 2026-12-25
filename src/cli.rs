@@ -624,6 +624,11 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "NAME", conflicts_with = "all", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         mcp: Vec<String>,
     },
+    /// Say whose a worktree is, when the fleet has no record of it (`claim`).
+    Worktree {
+        #[command(subcommand)]
+        cmd: WorktreeCmd,
+    },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
     /// agent holds and a name already up in another pane.
@@ -1112,6 +1117,16 @@ pub(crate) enum AskCmd {
         /// decides nothing by itself.
         #[arg(long)]
         answer: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum WorktreeCmd {
+    /// Record a worktree with no owner as yours: accepted only when your own session's
+    /// transcript shows the command that made it. Run it in your agent's herdr pane.
+    Claim {
+        /// The worktree.
+        path: PathBuf,
     },
 }
 
