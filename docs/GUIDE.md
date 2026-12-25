@@ -416,9 +416,16 @@ A connected repository can hand the fleet its own scripts by their place, with n
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
 checked from its checkout.
-`agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
-there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
-the agent opens a draft pull request it never merges. A second call names the agent that is at it.
+Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
+such a script likely repeats that tool. The scripts only wrap the repository's own tools.
+`agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
+analyses, read-only: what the repository already has for a worktree, what is particular there, what
+it tried on a throwaway tree, and what is missing, measured. Then it proposes changes to the
+repository's own tools and waits: it builds only what the owner accepts, in one draft pull request
+it never merges. A new file is the last resort and needs a yes for exactly that file; `repo check`
+reports a `.agent-fleet/*.sh` that the default branch lacks and that carries no
+`# agent-fleet:accepted <where>` line. The command says which program and profile it starts and asks
+once (`--yes` without a terminal); a second call names the agent that is at it.
 
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone

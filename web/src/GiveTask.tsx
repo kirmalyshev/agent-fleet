@@ -151,7 +151,10 @@ export function useTaskTruth(board: Board | null, askedAt: number) {
   useEffect(() => {
     if (!board) return;
     const rows = Object.values(all).filter(a => a.ask.startsWith(SETUP));
-    answers.seen(rows.map(a => ({id: a.ask, answer: board.given?.repos?.some(r => a.ask === SETUP + r.repo && (r.waits === a.press || r.agent)) ? {answer: a.answer} : undefined}) as Item), askedAt);
+    // Listed as sent settles it too: an answered task waits for nothing.
+    const isThere = (a: (typeof rows)[number]) =>
+      board.given?.sent.some(g => g.press === a.press) || board.given?.repos?.some(r => a.ask === SETUP + r.repo && (r.waits === a.press || r.agent));
+    answers.seen(rows.map(a => ({id: a.ask, answer: isThere(a) ? {answer: a.answer} : undefined}) as Item), askedAt);
   }, [board, all, askedAt]);
   useEffect(() => {
     if (!board) return;
@@ -345,7 +348,7 @@ export function GiveTask({
               text={g.text}
               said={`${taskSays(g).word} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
               agents={g.agents}
-              more={cleared[g.id] ? `Not cleared: ${cleared[g.id]}` : g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
+              more={cleared[g.id] ? `Not cleared: ${cleared[g.id]}` : g.answer ? g.answer : g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
               onClear={(button, isKeys) => clear(g.id, button, isKeys)}
             />
           ))}

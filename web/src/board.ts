@@ -44,7 +44,9 @@ export type Given = {
   since: string;
   state: 'sent' | 'late' | 'delivered' | 'read' | 'dead';
   /** What came of it (#1535); absent from an older hub, null for a task it did not follow. */
-  outcome?: 'unlinked' | 'working' | 'done' | 'failed' | null;
+  outcome?: 'unlinked' | 'working' | 'done' | 'failed' | 'answered' | null;
+  /** The coordinator's words on a task that needed no work (#1902). */
+  answer?: string | null;
   agents?: Started[];
 };
 

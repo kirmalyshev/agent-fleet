@@ -3094,7 +3094,8 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         )));
     }
     let recipients: Vec<&String> = match &e.body {
-        Known::MsgSent(m) if m.to == COORDINATOR => vec![],
+        // The board is told only the answer to a task; `State::refuses_board_answer` says which.
+        Known::MsgSent(m) if m.to == COORDINATOR || m.to == BOARD_ACTOR => vec![],
         Known::MsgSent(m) => vec![&m.to],
         Known::Handoff(h) => vec![&h.to],
         Known::TaskAssigned(a) => vec![&a.agent],

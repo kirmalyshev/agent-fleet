@@ -1689,10 +1689,13 @@ pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 /// CI it did not wait for runs on the base after.
 async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
     let n = a.pr;
-    let reds = crate::red_main::read(a.gh, a.repo, base)
+    let ci = crate::red_main::read(a.gh, a.repo, base, &Default::default())
         .await
-        .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?
-        .red;
+        .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?;
+    for note in &ci.unread {
+        say(format!("#{n}: CI of {base}: {note}"));
+    }
+    let reds = ci.red;
     let Some(red) = reds.first() else {
         return Ok(());
     };

@@ -829,6 +829,7 @@ mod tests {
         s.hosts.insert(
             "box".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
@@ -911,6 +912,7 @@ mod tests {
         s.hosts.insert(
             "box".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,

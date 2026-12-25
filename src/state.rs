@@ -23,7 +23,9 @@ use crate::event::{
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
-pub use given::{BOARD_TASK, GivenWork, Outcome};
+#[cfg(test)]
+pub use given::MAX_ANSWER;
+pub use given::{BOARD_TASK, GivenPhase, GivenWork, Outcome};
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -31,6 +33,8 @@ pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
 #[cfg(test)]
 pub use load::area;
 // For the time lost waiting (#2045).
+#[cfg(test)]
+pub use load::TreeAreas;
 pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 #[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
@@ -434,6 +438,10 @@ pub struct Host {
     /// The repositories that have cleanup scripts of their own, as last looked (#1902).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with_cleanup: Vec<String>,
+    /// The herdr session the host runs agents in: the project of its report. It runs no other
+    /// session's requests (#1902).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2354,6 +2362,7 @@ impl State {
                         scanned_at: d.scanned_at,
                         heavy_running: d.heavy_running,
                         homebrew: d.homebrew == Some(true),
+                        session: e.project.clone(),
                         with_cleanup: d
                             .with_cleanup
                             .clone()
@@ -2613,16 +2622,19 @@ impl State {
                     }
                     self.escalated.extend(queued);
                 }
-                self.mail.entry(e.id.clone()).or_insert_with(|| {
-                    Mail::sent(Msg {
-                        from: e.actor.id.clone(),
-                        to: d.to.clone(),
-                        kind: d.kind.clone(),
-                        reference: d.reference.clone(),
-                        text: d.text.clone(),
-                        since: ts,
-                    })
-                });
+                // A tell to the board answers a task there (#1902); nobody is rung for it.
+                if d.to != crate::event::BOARD_ACTOR {
+                    self.mail.entry(e.id.clone()).or_insert_with(|| {
+                        Mail::sent(Msg {
+                            from: e.actor.id.clone(),
+                            to: d.to.clone(),
+                            kind: d.kind.clone(),
+                            reference: d.reference.clone(),
+                            text: d.text.clone(),
+                            since: ts,
+                        })
+                    });
+                }
             }
             Known::MsgDelivered(d) => {
                 if let Some(re) = &e.re {
@@ -7274,6 +7286,7 @@ mod tests {
         .into_event();
         let now = trigger.ts;
         let host = |commit: &str| Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,

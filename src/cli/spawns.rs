@@ -95,8 +95,8 @@ pub(crate) async fn sample_agent(
     };
     let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
     println!(
-        "Starting an agent on {repo}: {} (profile {}) on {}. It opens a draft pull request with \
-         the scripts and never merges it.",
+        "Starting an agent on {repo}: {} (profile {}) on {}. It analyses read-only, reports and \
+         proposes; it builds only what the owner accepts, in a draft pull request.",
         cfg.profiles[&d.profile].kind, d.profile, d.host
     );
     if !yes {
@@ -128,8 +128,9 @@ pub(crate) async fn sample_agent(
 /// result left on the agent's own screen reaches nobody.
 fn sample_brief(repo: &str, lead: &str) -> String {
     format!(
-        "Repository: {repo}\n\n{}\nWhen you are done, send the result (the pull request's link, or in \
-         one line why there is none):\n`agent-fleet tell {lead} DONE {repo} \"<result>\"`\n",
+        "Repository: {repo}\n\n{}\nSend your report and proposals:\n`agent-fleet tell {lead} ASK {repo} \
+         \"<the owner's yes is needed: report, then numbered proposals>\"`\nWhen you are done, send \
+         the result (the pull request's link, or in one line why there is none):\n`agent-fleet tell {lead} DONE {repo} \"<result>\"`\n",
         crate::repo_scripts::BRIEF
     )
 }
@@ -596,6 +597,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         "spawn {target_ref} → {} ({}) on {} as {name} · {}",
         d.profile, prof.kind, d.host, d.why
     );
+    if let Some(why) = crate::spawn::session_refused(&state, &d.host, &cfg.session) {
+        bail!(why);
+    }
     let me = me.map_err(|e| anyhow::anyhow!("{e:#}"))?;
     // A queue retry that runs twice (its claim went stale with the hub unreachable)
     // repeats the task writes below; only the first request counts.

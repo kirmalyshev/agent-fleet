@@ -271,7 +271,8 @@ pub(crate) mod running {
     impl Running {
         /// Copies this test binary to `at` and runs it with `env` besides the usual. By `cp`,
         /// so no thread here holds the file open for writing when it is run; and not a
-        /// system program, whose copy macOS kills.
+        /// system program, whose copy macOS kills. Returns once its environment can be read:
+        /// `spawn` returns when the exec is under way, and for a moment after it is empty.
         pub(crate) fn copy(at: &Path, env: &[(&str, &str)]) -> Running {
             let me = std::env::current_exe().unwrap();
             let ok = Command::new("cp").args([me.as_path(), at]).status();
@@ -283,7 +284,20 @@ pub(crate) mod running {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            Running(child)
+            let running = Running(child);
+            let mark = format!("{SLEEP}=1");
+            let by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !super::environ(running.0.id())
+                .is_some_and(|e| e.split(|&b| b == 0).any(|v| v == mark.as_bytes()))
+            {
+                assert!(
+                    std::time::Instant::now() < by,
+                    "Running::copy: {}'s environment is not readable",
+                    at.display()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            running
         }
     }
 
