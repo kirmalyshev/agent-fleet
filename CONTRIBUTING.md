@@ -244,6 +244,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/freed.rs` | `stats --disk` and `GET /disk`: the space retires and sweeps freed, read off the text they logged; pure, a tally that only grows. |
 | `src/cleared.rs` | What one cleanup removed, by repository and kind, as measured where it was removed: the `disk.freed` records. |
 | `src/files.rs` | The files the operator attaches (#1713): the kinds taken, the `[file "name" af:<ulid>.<ext>]` reference a text carries and its swap for a local path, a copy's bring, and the 7-day cleanup. Hub side `src/hub/files.rs`, host side `src/host/files.rs`. |
+| `src/did.rs` | `stats --did` and `GET /did` (#2008): PRs merged and sent back, READY to merged, the questions to leads and to the operator; pure, a tally that only grows. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
 | `src/scorecard.rs` | `stats`: the per-profile scorecard (speed, quality, predictability), pure over the event log. |
 | `build.rs` | Embeds the commit the binary is built from. |

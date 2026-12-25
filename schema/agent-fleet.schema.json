@@ -1550,6 +1550,16 @@
                 "boolean",
                 "null"
               ]
+            },
+            "with_cleanup": {
+              "description": "The connected repositories whose default branch has cleanup scripts of its own, so the\nboard offers none (#1902). None: this report did not look, and the last answer stands.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
             }
           },
           "required": [
@@ -7399,6 +7409,13 @@
             "ts": {
               "format": "date-time",
               "type": "string"
+            },
+            "with_cleanup": {
+              "description": "The repositories that have cleanup scripts of their own, as last looked (#1902).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             }
           },
           "required": [
