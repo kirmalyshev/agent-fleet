@@ -5,8 +5,10 @@ const POLL_MS = 3000;
 const ANSWER_MS = 30_000;
 
 /** `askedAt` is when the last answered poll began; `isHeld`, that the hub keeps the next one until there is news; `skew` is the hub's clock less this one's, for the deadlines it names. */
-export type Live = {data: Board | null; path: string; loadedAt: number; askedAt: number; isHeld: boolean; error: string | null; skew: number};
-const NOTHING: Live = {data: null, path: '/board', loadedAt: 0, askedAt: 0, isHeld: false, error: null, skew: 0};
+export type Live = {data: Board | null; path: string; loadedAt: number; askedAt: number; isHeld: boolean; error: string | null; skew: number;
+  /** The name of the page the hub serves now; `null` from a hub that names none. */
+  page: string | null};
+const NOTHING: Live = {data: null, path: '/board', loadedAt: 0, askedAt: 0, isHeld: false, error: null, skew: 0, page: null};
 
 /** The first `/board` request, which `index.html` sends before this script has loaded. */
 type Early = {token: string; askedAt: number; answeredAt: number; reply: Promise<Response>};
@@ -80,6 +82,7 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
         if (reply.status !== 304) [body, etag] = [text, reply.headers.get('ETag')];
         holds = Number(reply.headers.get('Board-Wait')) || 0;
         const isHeld = holds > 0;
+        const page = reply.headers.get('Board-Page');
         // The reply's own date, not the body's `now`: the hub caches a body for up to a minute.
         // An early answer may have waited for this script: its date is compared with when it came.
         const sent = Date.parse(reply.headers.get('Date') ?? '');
@@ -87,7 +90,7 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
         setLive(was => {
           const skew = Number.isNaN(sent) ? was.skew : sent - answeredAt;
           // The date has no fraction of a second: a small difference is none.
-          return {data: fresh ?? was.data, path, loadedAt: answeredAt, askedAt, isHeld, error: null, skew: Math.abs(skew) < 2000 ? 0 : skew};
+          return {data: fresh ?? was.data, path, loadedAt: answeredAt, askedAt, isHeld, error: null, skew: Math.abs(skew) < 2000 ? 0 : skew, page};
         });
         if (isHeld && isVisible()) {
           if (fresh) await painted();

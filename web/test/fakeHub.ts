@@ -80,6 +80,9 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   let items = inbox();
   let version = 0;
   let isUnreachable = false;
+  /** The page's name and the one the hub says it serves; `null` is a hub from before names. */
+  let loads: string | null = null;
+  let serves: string | null = null;
   let isReplyLost = false;
   const posts: Record<string, unknown>[] = [];
   const delivered: {ask: string; answer: string}[] = [];
@@ -108,7 +111,10 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     reply.sendDate = false;
     const json = (status: number, body: object, headers: Record<string, string> = {}) =>
       reply.writeHead(status, {'content-type': 'application/json', ...headers}).end(JSON.stringify(body));
-    if (path === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(read('../../src/board-next.html'));
+    if (path === '/') {
+      const page = read('../../src/board-next.html');
+      return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(loads ? page.replace('__BOARD_PAGE__', loads) : page);
+    }
     if (path === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(read('../../src/board-term.js'));
     if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
     if (path.startsWith('/asks/')) return reply.writeHead(200, {'content-type': 'image/svg+xml'}).end(PICTURE);
@@ -116,7 +122,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       if (isDown) return request.socket.destroy();
       const {search, searchParams} = new URL(request.url!, 'http://hub');
       asked.push(search);
-      const waits: Record<string, string> = keeps ? {'board-wait': '20'} : {};
+      const waits: Record<string, string> = {...(keeps && {'board-wait': '20'}), ...(serves && {'board-page': serves})};
       const held = request.headers['if-none-match'];
       const until = Date.now() + (keeps ? Number(searchParams.get('wait')) * 1000 : 0);
       while (held === `"${version}"` && Date.now() < until && !isDown && !reply.destroyed) await new Promise(done => setTimeout(done, 20));
@@ -127,6 +133,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       return json(200, board, {etag, ...waits});
     }
     if (request.method !== 'POST') return reply.writeHead(404).end();
+    // An upload that never ends: its body is read, and nothing answers.
+    if (path === '/files') return void request.resume();
     let text = '';
     for await (const chunk of request) text += chunk;
     const body = JSON.parse(text);
@@ -180,6 +188,12 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       deliver(id, find(id).pending!.held);
     },
     tasks,
+    /** The hub serves page `name` from now on; `copy` is what a load then gets, if not that. */
+    page(name: string | null, copy = name) {
+      serves = name;
+      loads = copy;
+      version += 1;
+    },
     freeze(at: number) {
       timers.forEach(clearTimeout);
       frozen = at;
