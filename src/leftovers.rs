@@ -1014,6 +1014,8 @@ mod tests {
     fn the_merge_gates_own_trees_are_not_asked_about() {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path().join("co").display().to_string();
+        // It exists, as a checkout does: on macOS it and its trees then resolve alike.
+        std::fs::create_dir(d.path().join("co")).unwrap();
         let mut s = State::default();
         let trees = [
             "merge-gate.result",
