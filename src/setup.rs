@@ -1243,6 +1243,8 @@ digest_sec = 0
         }
         assert_eq!(cfg.profiles["agy"].fallback, None);
         assert_eq!(cfg.profiles["opus"].fallback, None);
+        // Grok's own review stops what looks dangerous to it.
+        assert_eq!(cfg.profiles["grok"].args, ["--permission-mode", "auto"]);
         // Caps seat the implementers, in chain order; opus stands uncapped.
         for (p, cap) in [
             ("devin", 5),
