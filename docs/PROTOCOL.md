@@ -558,16 +558,19 @@ says whether the person pressed it, it was said in chat, or it is an agent's, an
 an agent's. `corrects` and `changes` are event ids, in the one spelling the log writes.
 
 An answer is a decision until `answer.marked` says it is a comment, and back. Once the person has
-marked it, only they do. An answer the operator changes is corrected by the newer one, which takes
-over its line: when a standing note had changed the old answer, the newer one changes what holds in
-that line now, as the newest word of the person wins. Such an answer is made a decision again only
-while what it changes still holds.
+marked it, only they do. An answer the operator changes is corrected by the newer one.
 
-A decision **holds** when it stands, is a decision, and no standing one names it in `changes`. Only
-one that holds can be changed, corrected or struck out, `changes` names one of the same project,
-and a strike is taken back only while what the note changes still holds. So one decision of a line
-of changes holds at most. A note that corrects another takes its place: it changes what that one
-changed. A retry writes nothing: the same words, question, goal or project, `said` and writer as a
+A **line** is an answer with the newer answers of its question, and every note that names one of
+the line in `changes`. A decision **holds** when it stands, is a decision, and is the newest of its
+line that does. So one of a line holds at most, in whatever order the events came: when the newest
+is struck out or marked a comment, the one before it holds again. A newer answer of the operator
+takes over the line, and its `changes` names what held in it, else what the old answer stood on.
+
+Only one that holds can be changed, corrected or struck out, and `changes` names one of the same
+project. A strike is taken back, and an answer made a decision again, only while what it changes
+still holds. A note that corrects another takes its place: it changes what that one changed, and is
+of its line; one that names another in `changes` moves to that line and lets the old one go.
+A retry writes nothing: the same words, question, goal or project, `said` and writer as a
 standing note, the one named in `corrects` aside. Struck words are refused from every agent for the
 same goal or project when the question is the same, or one of the two has none. A goal's decisions
 are of the project the goal is in now.

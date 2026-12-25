@@ -129,6 +129,11 @@ pub struct Entry {
     pub changes: Option<String>,
     pub standing: Standing,
     pub mark: Mark,
+    /// What it is one line with, named by the first of it: an answer with the newer answers of
+    /// its question, and every note that names one of the line in `changes`.
+    line: String,
+    /// Its place among the entries, as the log has them.
+    order: usize,
 }
 
 impl Entry {
@@ -143,16 +148,6 @@ impl Entry {
             Kind::ChatAnswer | Kind::Note => Whose::Chat,
             Kind::Answer if self.by == BOARD_ACTOR => Whose::Person,
             Kind::Answer => Whose::Agent,
-        }
-    }
-
-    /// The newer answer that took its place.
-    fn replaced_by(&self) -> Option<&str> {
-        match &self.standing {
-            Standing::Corrected { by } if self.kind == Kind::Answer && self.mark.is_decision() => {
-                Some(by)
-            }
-            _ => None,
         }
     }
 }
@@ -174,63 +169,20 @@ impl Book {
         (s, book)
     }
 
-    /// Whether `id` is a decision in force: it stands, it is a decision, and nothing in its line
-    /// changes it. So there is never more than one that holds in a line of changes.
+    /// Whether `id` is the decision in force of its line: the newest of it that stands and is a
+    /// decision. So never more than one of a line holds, whatever came in which order.
     pub fn holds(&self, id: &str) -> bool {
-        self.holds_without(id, None)
+        self.entries
+            .get(id)
+            .is_some_and(|e| self.in_force(&e.line, None) == Some(id))
     }
 
-    /// `holds`, as if the entry `without` were not there.
-    fn holds_without(&self, id: &str, without: Option<&str>) -> bool {
-        self.entries.get(id).is_some_and(Entry::counts) && !self.changed(id, without)
-    }
-
-    fn changed(&self, id: &str, without: Option<&str>) -> bool {
-        self.changers(id, without).next().is_some()
-    }
-
-    /// The entries that change `id` now: the ones that count, and a replaced answer whose line
-    /// goes on, through the answer that took its place or through what changed it.
-    fn changers<'a>(
-        &'a self,
-        id: &'a str,
-        without: Option<&'a str>,
-    ) -> impl Iterator<Item = &'a String> {
+    /// The entry of `line` that holds, as if the entry `without` were not there.
+    fn in_force(&self, line: &str, without: Option<&str>) -> Option<&str> {
         (self.entries.iter())
-            .filter(move |(other, e)| {
-                Some(other.as_str()) != without
-                    && e.changes.as_deref() == Some(id)
-                    && self.in_line(other, e, without)
-            })
-            .map(|(other, _)| other)
-    }
-
-    // Every step goes to a later entry, so it ends.
-    fn in_line(&self, id: &str, e: &Entry, without: Option<&str>) -> bool {
-        if e.counts() {
-            return true;
-        }
-        let Some(by) = e.replaced_by() else {
-            return false;
-        };
-        let next = self.entries.get(by);
-        next.is_some_and(|n| self.in_line(by, n, without)) || self.changed(id, without)
-    }
-
-    /// The newest of the line that starts at `id`; `id` itself when nothing changed it.
-    fn newest(&self, id: &str) -> String {
-        let mut at = id.to_string();
-        loop {
-            let changer = self.changers(&at, None).next().cloned();
-            let on = || {
-                let e = self.entries.get(&at)?;
-                e.replaced_by().map(str::to_string)
-            };
-            match changer.or_else(on) {
-                Some(next) => at = next,
-                None => return at,
-            }
-        }
+            .filter(|(id, e)| e.line == line && e.counts() && Some(id.as_str()) != without)
+            .max_by_key(|(_, e)| e.order)
+            .map(|(id, _)| id.as_str())
     }
 
     /// The project of an entry now: its goal can have moved to another since it was written.
@@ -330,21 +282,26 @@ impl Book {
     }
 
     fn answered(&mut self, e: &Event, kind: Kind, ask_id: &str, ask: &Ask, answer: &str) {
-        // A changed answer takes the place of the one before it, and its line: what changed the
-        // old one no longer holds.
-        let old = self
-            .entries
-            .iter()
-            .find(|(_, x)| x.ask.as_deref() == Some(ask_id) && x.standing == Standing::Stands);
-        let changes = old.and_then(|(id, _)| Some(self.newest(id)).filter(|newest| newest != id));
+        // A changed answer takes the place of the one before it, and its line.
+        let old = (self.entries.iter())
+            .find(|(_, x)| x.ask.as_deref() == Some(ask_id) && x.standing == Standing::Stands)
+            .map(|(id, x)| (id.clone(), x.line.clone(), x.changes.clone()));
         let correct = StandingEvent::Correct { by: &e.id };
-        for entry in self.entries.values_mut() {
-            if entry.ask.as_deref() == Some(ask_id)
-                && let Some(next) = entry.standing.next(correct, false, true)
-            {
-                entry.standing = next;
-            }
+        if let Some(entry) = old.as_ref().and_then(|(id, ..)| self.entries.get_mut(id))
+            && let Some(next) = entry.standing.next(correct, false, true)
+        {
+            entry.standing = next;
         }
+        // The newest word of the person takes over what holds in the line, else what the old
+        // answer stood on.
+        let (line, changes) = match old {
+            Some((_, line, stood_on)) => {
+                let holds = self.in_force(&line, None).map(str::to_string);
+                (line, holds.or(stood_on))
+            }
+            None => (e.id.clone(), None),
+        };
+        let order = self.entries.len();
         self.entries.insert(
             e.id.clone(),
             Entry {
@@ -362,6 +319,8 @@ impl Book {
                 changes,
                 standing: Standing::Stands,
                 mark: Mark::Decision,
+                line,
+                order,
             },
         );
     }
@@ -411,10 +370,9 @@ impl Book {
         if again {
             return;
         }
-        let mut changes = d.changes.clone();
-        let mut corrected = None;
-        if let Some(old) = &d.corrects {
-            let Some(entry) = self.entries.get(old).filter(|_| self.holds(old)) else {
+        let mut old = None;
+        if let Some(id) = &d.corrects {
+            let Some(entry) = self.entries.get(id).filter(|_| self.holds(id)) else {
                 return;
             };
             let correct = StandingEvent::Correct { by: &e.id };
@@ -422,23 +380,34 @@ impl Book {
             let (Some(next), false) = (next, entry.kind == Kind::Answer) else {
                 return;
             };
-            // The new one takes the place of the old: it changes what that one changed.
-            changes = changes.or_else(|| entry.changes.clone());
-            corrected = Some((old.clone(), next));
+            old = Some((id.clone(), next, entry.changes.clone(), entry.line.clone()));
         }
-        if let Some(target) = &d.changes
-            && !(self.holds_without(target, d.corrects.as_deref())
-                && self.entries[target].whose() != Whose::Agent
-                && self.project_of(s, &self.entries[target]) == project
-                && d.corrects.as_ref() != Some(target))
+        // The new one takes the place of the old: it changes what that one changed, unless it
+        // names another, and then it is of that one's line.
+        let kept = old.as_ref().and_then(|(_, _, changes, _)| changes.clone());
+        let changes = d.changes.clone().or_else(|| kept.clone());
+        let mut line = old.as_ref().map(|(.., line)| line.clone());
+        if let Some(target) = &changes
+            && changes != kept
         {
-            return;
+            let Some(to) = self.entries.get(target) else {
+                return;
+            };
+            if d.corrects.as_ref() == Some(target)
+                || self.in_force(&to.line, d.corrects.as_deref()) != Some(target.as_str())
+                || to.whose() == Whose::Agent
+                || self.project_of(s, to) != project
+            {
+                return;
+            }
+            line = Some(to.line.clone());
         }
-        if let Some((old, next)) = corrected
-            && let Some(entry) = self.entries.get_mut(&old)
+        if let Some((id, next, ..)) = old
+            && let Some(entry) = self.entries.get_mut(&id)
         {
             entry.standing = next;
         }
+        let order = self.entries.len();
         self.entries.insert(
             e.id.clone(),
             Entry {
@@ -456,6 +425,8 @@ impl Book {
                 changes,
                 standing: Standing::Stands,
                 mark: Mark::Decision,
+                line: line.unwrap_or_else(|| e.id.clone()),
+                order,
             },
         );
     }

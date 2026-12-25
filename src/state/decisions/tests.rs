@@ -526,3 +526,236 @@ fn an_agents_answer_is_no_decision_of_the_person_and_no_note_changes_it() {
     let chat = l.say(LEAD, noted("said"));
     assert_eq!(l.book.entries[&chat].whose(), Whose::Chat);
 }
+
+/// Every order of up to `left` more events on one line; a refused one changes nothing.
+fn every_order(l: &mut Log, ask: &str, left: usize, path: &mut Vec<String>) {
+    if let Some(held) = holding_twice(&l.book) {
+        panic!("{held:?} hold in one line after {path:?}");
+    }
+    if left == 0 {
+        return;
+    }
+    let ids: Vec<String> = l.book.entries.keys().cloned().collect();
+    let strikes: Vec<String> = (l.book.entries.values())
+        .filter_map(|e| match &e.standing {
+            Standing::Struck { strike, .. } => Some(strike.clone()),
+            _ => None,
+        })
+        .collect();
+    // The n-th event of an order has its own words and time, so a name of it reads well.
+    let n = path.len() + 1;
+    let mut moves = vec![(format!("answer {n}"), PERSON, None, None)];
+    for (i, id) in ids.iter().enumerate() {
+        let on = |what: &str, actor, body| (format!("{what} #{i}"), actor, Some(body), None);
+        moves.push(on("note on", LEAD, changing(&format!("n{n}"), id)));
+        moves.push(on("correct", LEAD, correcting(&format!("n{n}"), id)));
+        for (what, body) in [
+            ("strike", struck()),
+            ("comment", marked(false)),
+            ("decision", marked(true)),
+        ] {
+            moves.push((format!("{what} #{i}"), PERSON, Some(body), Some(id.clone())));
+        }
+    }
+    for s in strikes {
+        moves.push(("undo".into(), PERSON, Some(restored()), Some(s)));
+    }
+    for (name, actor, body, re) in moves {
+        let (before, at) = (l.book.clone(), l.at);
+        match body {
+            Some(body) => {
+                let e = l.event(actor, body, re.as_deref());
+                l.book.apply(&l.s, &e);
+            }
+            None => {
+                let e = l.event(actor, answer_of(&format!("a{n}")), Some(ask));
+                let Some(AskState::Open(a)) = l.s.asks.get(ask) else {
+                    panic!("the ask is open")
+                };
+                l.book.answered(&e, Kind::Answer, ask, a, &name);
+            }
+        }
+        if l.book != before {
+            path.push(name);
+            every_order(l, ask, left - 1, path);
+            path.pop();
+            l.book = before;
+        }
+        l.at = at;
+    }
+}
+
+#[test]
+fn no_order_of_events_lets_two_of_a_line_hold() {
+    let mut l = Log::new();
+    let ask = l.say(WORKER, raised());
+    every_order(&mut l, &ask, DEPTH, &mut vec![]);
+}
+
+const DEPTH: usize = 7;
+
+#[test]
+fn a_new_answer_takes_over_what_the_old_one_stood_on() {
+    let mut l = Log::new();
+    let (ask, a) = l.answered("A");
+    let b = l.say(LEAD, changing("B", &a));
+    l.re(PERSON, answer_of("A1"), ask.as_str());
+    let a2 = l.re(PERSON, answer_of("A2"), ask.as_str());
+    assert_eq!(l.book.entries[&a2].changes.as_ref(), Some(&b));
+    l.re(PERSON, marked(false), a2.as_str());
+    assert_eq!(l.holding(), ["B"]);
+    l.say(LEAD, changing("C", &b));
+    l.refused(PERSON, marked(true), a2.as_str());
+    assert_eq!(l.holding(), ["C"]);
+}
+
+/// A line as a reader of the entries sees it: joined by the same question, by `changes`, and by
+/// `corrects` where the new note changes what the old one did (one that names another moves to
+/// that line and lets the old one go). Returns a line that two or more hold in.
+fn holding_twice(book: &Book) -> Option<Vec<&str>> {
+    fn root<'a>(up: &BTreeMap<&'a str, &'a str>, mut id: &'a str) -> &'a str {
+        while let Some(next) = up.get(id) {
+            id = next;
+        }
+        id
+    }
+    let mut up = BTreeMap::new();
+    let mut join = |a, b| {
+        let (a, b) = (root(&up, a), root(&up, b));
+        if a != b {
+            up.insert(a, b);
+        }
+    };
+    let mut asks = BTreeMap::new();
+    for (id, e) in &book.entries {
+        match &e.standing {
+            Standing::Corrected { by } if e.kind == Kind::Note => {
+                if book.entries[by].changes == e.changes {
+                    join(id.as_str(), by.as_str());
+                }
+            }
+            _ => {
+                if let Some(target) = &e.changes {
+                    join(id, target);
+                }
+            }
+        }
+        if let Some(ask) = &e.ask {
+            join(id, asks.entry(ask.as_str()).or_insert(id.as_str()));
+        }
+    }
+    let mut lines: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (id, e) in &book.entries {
+        if book.holds(id) {
+            let line = lines.entry(root(&up, id)).or_default();
+            line.push(&e.words);
+        }
+    }
+    lines.into_values().find(|held| held.len() > 1)
+}
+
+/// xorshift64: the same seed gives the same order.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn of(&mut self, all: &[String]) -> Option<String> {
+        (!all.is_empty()).then(|| all[self.below(all.len())].clone())
+    }
+}
+
+fn random_order(seed: u64) {
+    let mut r = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut l = Log::new();
+    let asks: Vec<String> = (0..3).map(|_| l.say(WORKER, raised())).collect();
+    let mut order: Vec<String> = vec![];
+    for n in 0..40 {
+        let ids: Vec<String> = l.book.entries.keys().cloned().collect();
+        let holding: Vec<String> = ids.iter().filter(|i| l.book.holds(i)).cloned().collect();
+        let strikes: Vec<String> = (l.book.entries.values())
+            .filter_map(|e| match &e.standing {
+                Standing::Struck { strike, .. } => Some(strike.clone()),
+                _ => None,
+            })
+            .collect();
+        // Mostly what the book takes, sometimes anything.
+        let pick = |r: &mut Random| {
+            let from = if r.below(4) == 0 { &ids } else { &holding };
+            r.of(from)
+        };
+        let name = |id: &Option<String>| {
+            let at = |id| ids.iter().position(|i| i == id);
+            id.as_ref()
+                .and_then(at)
+                .map_or("-".into(), |n| n.to_string())
+        };
+        let words = format!("n{n}");
+        let kind = r.below(8);
+        if kind < 2 {
+            let ask = &asks[r.below(asks.len())];
+            let Some(AskState::Open(a)) = l.s.asks.get(ask) else {
+                panic!("the ask is open")
+            };
+            let a = a.clone();
+            let e = l.event(PERSON, answer_of(&words), Some(ask));
+            l.book.answered(&e, Kind::Answer, ask, &a, &words);
+            let q = asks.iter().position(|q| q == ask).unwrap();
+            order.push(format!("answer {words} of question {q}"));
+        } else {
+            let target = pick(&mut r);
+            let (actor, body, re, what) = match kind {
+                2 => {
+                    let mut d = note(&words);
+                    d.changes = target.filter(|_| r.below(5) > 0);
+                    let what = format!("note {words} changes {}", name(&d.changes));
+                    (LEAD, Known::DecisionNoted(d), None, what)
+                }
+                3 => {
+                    let mut d = note(&words);
+                    d.corrects = target;
+                    d.changes = pick(&mut r).filter(|_| r.below(2) == 0);
+                    let what = format!(
+                        "note {words} corrects {} changes {}",
+                        name(&d.corrects),
+                        name(&d.changes)
+                    );
+                    (LEAD, Known::DecisionNoted(d), None, what)
+                }
+                4 => {
+                    let what = format!("strike {}", name(&target));
+                    (PERSON, struck(), target, what)
+                }
+                5 => {
+                    let strike = r.of(&strikes);
+                    let at = strikes.iter().position(|s| Some(s) == strike.as_ref());
+                    (PERSON, restored(), strike, format!("undo strike {at:?}"))
+                }
+                k => {
+                    let id = r.of(&ids);
+                    let actor = [PERSON, LEAD, ROOT, WORKER, OTHER][r.below(5)];
+                    let what = format!("{actor} marks {} {}", name(&id), k == 6);
+                    (actor, marked(k == 6), id, what)
+                }
+            };
+            let e = l.event(actor, body, re.as_deref());
+            l.book.apply(&l.s, &e);
+            order.push(what);
+        }
+        if let Some(held) = holding_twice(&l.book) {
+            panic!("seed {seed}: {held:?} hold in one line after {order:#?}");
+        }
+    }
+}
+
+#[test]
+fn no_random_order_lets_two_of_a_line_hold() {
+    for seed in 1..=3000 {
+        random_order(seed);
+    }
+}
