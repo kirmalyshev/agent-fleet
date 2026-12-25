@@ -76,7 +76,7 @@ async function undo(ask: string, held: string): Promise<Undone> {
 export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), keep: unsaved => write(UNSAVED, unsaved)});
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
+export type Card = {draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
 /** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
 export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};

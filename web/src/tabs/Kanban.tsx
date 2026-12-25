@@ -171,11 +171,11 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
               {item && !item.answer && !going && (
                 <>
                   {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
-                  {(kept.note !== undefined || !!item.ask.options?.length) && <Tick item={item} kept={kept} />}
                   {kept.note === undefined ? (
                     <>
                       {!item.ask.options?.length && <Small>No options: write your answer in the Inbox.</Small>}
                       <Options item={item} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
+                      {!!item.ask.options?.length && <Tick item={item} kept={kept} />}
                       {kept.draft?.trim() && <Small>{`Your note goes with the pick: “${kept.draft.trim()}”`}</Small>}
                     </>
                   ) : (
