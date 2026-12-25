@@ -201,3 +201,230 @@ fn a_change_asked_for_shows_its_words_beside_the_old_ones() {
     );
     assert!(change["diff"].get("known").is_none());
 }
+
+impl Log {
+    fn owned(&mut self, id: &str, goal: &str, owner: &str) {
+        self.task(id, Some(goal));
+        let assigned = Known::TaskAssigned(TaskAssigned {
+            agent: owner.into(),
+            lead: None,
+            expect: None,
+        });
+        self.say(LEAD, assigned, Some(id));
+    }
+
+    fn asks(&mut self, task: &str) {
+        let ask = Known::AskRaised(AskRaised {
+            question: "which?".into(),
+            options: vec![],
+            recommendation: None,
+            context: None,
+            cause: None,
+            note_options: vec![],
+            not_urgent: false,
+            lead: None,
+            reference: None,
+            rule: None,
+            why: None,
+            addressee: None,
+            passes: vec![],
+        });
+        self.say(LEAD, ask, Some(task));
+    }
+
+    fn open_pr(&mut self, n: u64, implementer: &str) {
+        let open = crate::pr_lifecycle::OpenPr {
+            implementer: Some(implementer.into()),
+            ..Default::default()
+        };
+        let life = PrLifecycle::Open(Box::new(open));
+        self.s.prs.insert(State::verdict_key("o/r", n), life);
+    }
+
+    fn down(&mut self, agent: &str) {
+        let down = Known::AgentDown(AgentDown {
+            agent: agent.into(),
+            reason: None,
+            session: None,
+        });
+        self.say("host:h", down, None);
+    }
+
+    fn given(&mut self, goal: &str, lead: &str) {
+        let given = Known::GoalGiven(GoalGiven {
+            goal: goal.into(),
+            lead: lead.into(),
+        });
+        self.say(BOARD_ACTOR, given, None);
+    }
+
+    fn confirmed(&mut self, goal: &str) {
+        let d = GoalConfirmed {
+            goal: goal.into(),
+            version: self.s.goals[goal].words.version,
+        };
+        self.say(LEAD, Known::GoalConfirmed(d), None);
+    }
+}
+
+#[test]
+fn a_real_question_under_a_proposed_goal_counts_as_anywhere() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(ROOT, "goal:b", "B", true);
+    l.task("task:p/1", Some("goal:b"));
+    l.task("task:p/2", None);
+    l.asks("task:p/1");
+    l.asks("task:p/2");
+    let b = l.board();
+    assert_eq!(b["rows"][0]["id"], "goal:b");
+    assert_eq!(b["rows"][0]["waits"], json!({"n": 1, "ask": "accept"}));
+    assert_eq!(l.page("goal:b")["waits"], 1);
+    // With the question that has no goal, what waits on goals is the Inbox's number.
+    assert_eq!(b["counts"]["waits"], 1);
+    assert_eq!(b["inbox"], 2);
+}
+
+#[test]
+fn a_gone_lead_is_said_with_its_time_only_where_the_log_has_one() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(BOARD_ACTOR, "goal:b", "B", false);
+    l.given("goal:b", "agent:h/s/ghost");
+    l.down(LEAD);
+    let went = l.at;
+    let lead_of = |b: &Value, id: &str| {
+        let rows = b["rows"].as_array().unwrap();
+        rows.iter().find(|r| r["id"] == id).unwrap()["lead"].clone()
+    };
+    // Not yet: it has not been down for `GONE_AFTER`.
+    assert!(lead_of(&l.board(), "goal:a").get("gone").is_none());
+    l.at += Duration::hours(1);
+    let b = l.board();
+    let a = lead_of(&b, "goal:a");
+    assert_eq!(a["gone"], true);
+    assert_eq!(a["goneSince"], serde_json::to_value(went).unwrap());
+    let ghost = json!({"agent": "agent:h/s/ghost", "gone": true});
+    assert_eq!(lead_of(&b, "goal:b"), ghost);
+    assert_eq!(b["counts"]["nobody"], 2);
+}
+
+#[test]
+fn a_goal_that_asks_to_be_closed_shows_what_is_left_and_why() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.confirmed("goal:a");
+    l.task("task:p/1", Some("goal:a"));
+    let proposed = Known::GoalCloseProposed(GoalCloseProposed {
+        goal: "goal:a".into(),
+        version: 1,
+        reached: vec!["it works".into()],
+        left: Some("one small thing".into()),
+    });
+    l.say(LEAD, proposed, None);
+    let b = l.board();
+    assert_eq!(b["rows"][0]["waits"], json!({"n": 1, "ask": "close"}));
+    assert_eq!(b["waiting"][0]["kind"], "close");
+    let closing = &l.page("goal:a")["closing"];
+    assert_eq!(closing["reached"], json!(["it works"]));
+    assert_eq!(closing["left"][0]["title"], "task:p/1");
+    assert_eq!(closing["why"], "one small thing");
+}
+
+#[test]
+fn a_wait_on_the_person_shows_its_pull_request_and_whether_its_agent_is_gone() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.open_pr(9, WORKER);
+    let wait = Known::GoalWaitAdded(GoalWaitAdded {
+        goal: "goal:a".into(),
+        what: "Look at it".into(),
+        on: "operator".into(),
+        pr: Some("o/r#9".into()),
+        since: None,
+    });
+    l.say(LEAD, wait, None);
+    let w = l.page("goal:a")["forYou"][0].clone();
+    assert_eq!(w["pr"]["url"], "https://github.com/o/r/pull/9");
+    assert!(w.get("agentGone").is_none());
+    l.down(WORKER);
+    // Down for a moment is not gone, as for a lead.
+    assert!(l.page("goal:a")["forYou"][0].get("agentGone").is_none());
+    l.at += Duration::hours(1);
+    assert_eq!(l.page("goal:a")["forYou"][0]["agentGone"], true);
+}
+
+#[test]
+fn a_reached_goal_leaves_the_rows_and_is_counted() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(LEAD, "goal:b", "B", false);
+    let closed = Known::GoalClosed(GoalClosed {
+        goal: "goal:a".into(),
+        outcome: GoalOutcome::Reached,
+        why: None,
+    });
+    l.say(BOARD_ACTOR, closed, None);
+    let b = l.board();
+    assert_eq!(b["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(b["projects"][0]["reached"], 1);
+}
+
+#[test]
+fn a_task_shows_a_pull_request_only_when_it_is_certain() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.owned("task:p/1", "goal:a", WORKER);
+    l.open_pr(9, WORKER);
+    assert_eq!(l.page("goal:a")["tasks"][0]["pr"]["number"], 9);
+    l.open_pr(10, WORKER);
+    assert!(l.page("goal:a")["tasks"][0].get("pr").is_none());
+    l.s.prs.remove(&State::verdict_key("o/r", 10));
+    l.owned("task:p/2", "goal:a", WORKER);
+    for task in l.page("goal:a")["tasks"].as_array().unwrap() {
+        assert!(task.get("pr").is_none(), "{task}");
+    }
+}
+
+#[test]
+fn the_card_says_what_the_lead_confirmed() {
+    let mut l = Log::new();
+    l.goal(BOARD_ACTOR, "goal:a", "A", false);
+    l.given("goal:a", LEAD);
+    assert_eq!(l.page("goal:a")["behind"], json!({"notLooked": 0}));
+    l.confirmed("goal:a");
+    assert!(l.page("goal:a").get("behind").is_none());
+}
+
+#[tokio::test]
+async fn the_goal_page_is_the_operators_and_a_paired_phones() {
+    let mut h = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    h.state = l.s;
+    let shared: Shared = std::sync::Arc::new(std::sync::Mutex::new(h));
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("tokens");
+    std::fs::write(&table, "host:h hosttok\n").unwrap();
+    let tokens = crate::hub::Tokens::load("tok".into(), &table).unwrap();
+    let (peer, _phones) = crate::hub::phones::test_peer(dir.path());
+    let operator = Scope::Shared(Default::default());
+    let phone = crate::hub::phones::phone_router(shared.clone(), operator)
+        .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let board = crate::hub::router_shared(shared.clone(), tokens);
+    let client = reqwest::Client::new();
+    for (app, token) in [(board, "tok"), (phone, "")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/board/goals/goal", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let get = async |id: &str, token: &str| {
+            let r = client.get(format!("{base}?id={id}")).bearer_auth(token);
+            r.send().await.unwrap().status().as_u16()
+        };
+        assert_eq!(get("goal:a", token).await, 200);
+        assert_eq!(get("goal:none", token).await, 404);
+        if !token.is_empty() {
+            assert_eq!(get("goal:a", "hosttok").await, 403);
+        }
+    }
+}

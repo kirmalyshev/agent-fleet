@@ -7,14 +7,17 @@ use std::collections::BTreeMap;
 
 use axum::Extension;
 use axum::extract::{Query, State as AxState};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{Reject, Scope, Shared, operator_only, reject};
+use super::{Scope, Shared, error, operator_only, reject};
 use crate::event::{BOARD_ACTOR, TaskState};
 use crate::pr_lifecycle::PrLifecycle;
-use crate::state::{Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level};
+use crate::state::{
+    Answers, Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level,
+};
 
 #[derive(Serialize)]
 pub(super) struct GoalsBoard {
@@ -43,6 +46,9 @@ struct BoardCounts {
 #[derive(Serialize, Clone)]
 struct Lead {
     agent: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    gone: bool,
+    /// How long, where the log says.
     #[serde(rename = "goneSince", skip_serializing_if = "Option::is_none")]
     gone_since: Option<DateTime<Utc>>,
 }
@@ -227,7 +233,7 @@ impl<'a> Index<'a> {
         }
         let marks = self.state.goal_marks(id, now);
         let proposed = *g.phase() == GoalPhase::Proposed;
-        let n = if proposed { 0 } else { self.waits(id, g) };
+        let n = self.waits(id, g);
         let ask = match g.phase() {
             GoalPhase::Proposed => Some("accept"),
             GoalPhase::Closing(_) => Some("close"),
@@ -282,9 +288,11 @@ impl<'a> Index<'a> {
 
 fn lead_of(state: &State, g: &Goal, now: DateTime<Utc>) -> Option<Lead> {
     let agent = state.current(g.answers().lead()?);
+    let gone = state.agent_gone(agent, now);
     Some(Lead {
         agent: agent.into(),
-        gone_since: state.goal_lead_gone_since(g, now),
+        gone: gone.is_some(),
+        gone_since: gone.flatten(),
     })
 }
 
@@ -300,7 +308,8 @@ fn who(by: &str) -> String {
     if by == BOARD_ACTOR { "you" } else { by }.into()
 }
 
-/// `owner/repo#n` of a wait.
+/// `owner/repo#n` of a wait. GitHub's addresses only, here and in `reference`: another forge
+/// (#2171) needs the address from the pull request's record.
 fn pull(reference: &str) -> Option<Pull> {
     let (repo, n) = reference.split_once('#')?;
     let number = n.parse().ok()?;
@@ -331,16 +340,21 @@ pub(super) fn board(state: &State, now: DateTime<Utc>) -> Option<GoalsBoard> {
     };
     let mut waiting = Vec::new();
     let mut fresh = Vec::new();
-    for (id, g) in open() {
-        if *g.phase() == GoalPhase::Proposed {
-            counts.proposed += 1;
-            continue;
-        }
-        let marks = state.goal_marks(id, now);
-        counts.goals += 1;
+    // Ended goals too: a question of a finished task of one is still under it, and the Inbox
+    // counts it.
+    for (id, g) in &state.goals {
         counts.waits += index.waits(id, g);
-        counts.still += usize::from(marks.does_not_move);
-        counts.nobody += usize::from(marks.no_lead.is_some());
+    }
+    for (id, g) in open() {
+        let proposed = *g.phase() == GoalPhase::Proposed;
+        if proposed {
+            counts.proposed += 1;
+        } else {
+            let marks = state.goal_marks(id, now);
+            counts.goals += 1;
+            counts.still += usize::from(marks.does_not_move);
+            counts.nobody += usize::from(marks.no_lead.is_some());
+        }
         let mut wait = |kind| {
             waiting.push(InboxWait {
                 goal: name(id, g),
@@ -360,7 +374,7 @@ pub(super) fn board(state: &State, now: DateTime<Utc>) -> Option<GoalsBoard> {
                 since: w.since,
             });
         }
-        if !g.words.persons {
+        if !proposed && !g.words.persons {
             fresh.push(Fresh {
                 id: id.clone(),
                 project: g.project.clone(),
@@ -444,7 +458,7 @@ fn by_lead(state: &State, rows: &[Row], now: DateTime<Utc>) -> Vec<ByLead> {
             continue;
         };
         let rank = match row.rank {
-            _ if lead.gone_since.is_some() => 0,
+            _ if lead.gone => 0,
             0 => 1,
             2 => 2,
             _ => 3,
@@ -458,6 +472,7 @@ fn by_lead(state: &State, rows: &[Row], now: DateTime<Utc>) -> Vec<ByLead> {
                 group.goals.push(row.id.clone());
                 // Gone for one goal is gone.
                 if let Some(held) = group.lead.as_mut() {
+                    held.gone |= lead.gone;
                     held.gone_since = held.gone_since.or(lead.gone_since);
                 }
             }
@@ -475,6 +490,7 @@ fn by_lead(state: &State, rows: &[Row], now: DateTime<Utc>) -> Vec<ByLead> {
         if state.lead_without_goal(agent, now) {
             let lead = Lead {
                 agent: agent.clone(),
+                gone: false,
                 gone_since: None,
             };
             let group = ByLead {
@@ -692,13 +708,26 @@ fn reference(url: &str) -> Option<String> {
     numbered.then(|| format!("{owner}/{repo}#{n}"))
 }
 
-/// The open pull request whose implementer owns the task.
+/// The task's open pull request, only where it is certain: the task's own address is one, or
+/// its owner has this one open task and one open pull request.
 fn open_pull(state: &State, task: &Task) -> Option<Pull> {
+    let own = task.url.as_deref().filter(|u| u.contains("/pull/"));
+    if let Some(own) = own.and_then(reference) {
+        let (repo, n) = own.split_once('#')?;
+        let key = State::verdict_key(repo, n.parse().ok()?);
+        let open = matches!(state.prs.get(&key), Some(PrLifecycle::Open(_)));
+        return open.then(|| pull(&key)).flatten();
+    }
     let owner = task.owner()?;
-    state.prs.iter().find_map(|(key, life)| match life {
-        PrLifecycle::Open(o) if o.implementer.as_deref() == Some(owner) => pull(key),
-        _ => None,
-    })
+    let tasks = state.tasks.values();
+    if tasks.filter(|t| t.owner() == Some(owner)).count() != 1 {
+        return None;
+    }
+    let mut theirs = state.prs.iter().filter(
+        |(_, life)| matches!(life, PrLifecycle::Open(o) if o.implementer.as_deref() == Some(owner)),
+    );
+    let (key, _) = theirs.next()?;
+    theirs.next().is_none().then(|| pull(key)).flatten()
 }
 
 fn link(state: &State, task: &Task) -> Link {
@@ -887,11 +916,11 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
             what: w.what.clone(),
             pr: w.pr.as_deref().and_then(pull),
             since: w.since,
-            agent_gone: implementer.is_some_and(|a| !state.agents.contains_key(state.current(a))),
+            agent_gone: implementer.is_some_and(|a| state.agent_gone(a, now).is_some()),
         }
     });
     let lead = lead_of(state, g, now);
-    let followed = lead.as_ref().is_some_and(|l| l.gone_since.is_none());
+    let followed = lead.as_ref().is_some_and(|l| !l.gone);
     let others = g.waits.iter().filter(|(_, w)| w.on != OPERATOR);
     let others = others.map(|(wait, w)| Other {
         id: wait.clone(),
@@ -900,9 +929,16 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
         since: w.since,
         followed: (!followed).then_some(false),
     });
-    let works = state.goal_works_to(id);
+    // The card says it where a lead has not confirmed the words, works to older ones, or has
+    // tasks to look at. `works` is what it confirmed, the current version too.
+    let works = match g.answers() {
+        Answers::Confirmed { version, .. } => Some(*version),
+        _ => None,
+    };
     let not_looked = state.goal_not_looked(id).len();
-    let behind = (works.is_some() || not_looked > 0).then_some(PageBehind { works, not_looked });
+    let worked = matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_));
+    let unsaid = worked && g.answers().lead().is_some() && works != Some(g.words.version);
+    let behind = (unsaid || not_looked > 0).then_some(PageBehind { works, not_looked });
     Some(GoalPage {
         id: id.into(),
         project: g.project.clone(),
@@ -916,11 +952,7 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
             can_accept: !ended && (!g.words.persons || phase == "proposed"),
         },
         versions: g.words.version,
-        waits: if phase == "proposed" {
-            0
-        } else {
-            index.waits(id, g)
-        },
+        waits: index.waits(id, g),
         asks: asks.collect(),
         closing,
         change,
@@ -976,7 +1008,7 @@ pub(super) async fn get_goal(
     let page = page(&hub.lock().unwrap().state, &q.id, now);
     match page {
         Some(page) => axum::Json(page).into_response(),
-        None => reject(Reject::BadRequest(format!("no goal {}", q.id))),
+        None => error(StatusCode::NOT_FOUND, &format!("no goal {}", q.id)),
     }
 }
 

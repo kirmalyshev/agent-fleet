@@ -162,22 +162,24 @@ impl State {
             .collect()
     }
 
-    /// Since when `lead` answers for nothing; `None`: it does.
-    pub fn goal_lead_gone_since(&self, g: &Goal, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    /// Whether `agent` is gone: retired, or down `GONE_AFTER` with nobody in its place. The one
+    /// meaning for a lead and for who else had work on a goal. `None`: it is not. Gone holds
+    /// the time it went, or nothing where the log has none.
+    pub fn agent_gone(&self, agent: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
         use crate::presence::Life;
-        let lead = self.current(g.answers.lead()?);
-        match self.life(lead, now) {
+        let agent = self.current(agent);
+        match self.life(agent, now) {
             Life::Up | Life::Retiring | Life::Requested { .. } => None,
             Life::Retired => {
                 let retires = self.retires.values();
-                let retired = retires.filter(|r| r.request.agent == lead && r.removed());
-                Some(retired.map(|r| r.since).max().unwrap_or(g.moved))
+                let retired = retires.filter(|r| r.request.agent == agent && r.removed());
+                Some(retired.map(|r| r.since).max())
             }
             Life::Down { since } | Life::Gone { since } => {
-                (now - since >= GONE_AFTER).then_some(since)
+                (now - since >= GONE_AFTER).then_some(Some(since))
             }
             // Booting, or nothing remembers it.
-            Life::Unknown => self.spawn_of(lead).is_none().then_some(g.moved),
+            Life::Unknown => self.spawn_of(agent).is_none().then_some(None),
         }
     }
 
@@ -192,7 +194,7 @@ impl State {
         };
         let no_lead = match g.answers.lead() {
             None => Some(NoLead::Nobody),
-            Some(_) => self.goal_lead_gone_since(g, now).map(|_| NoLead::Gone),
+            Some(lead) => self.agent_gone(lead, now).map(|_| NoLead::Gone),
         };
         Marks {
             no_lead,
