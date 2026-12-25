@@ -73,3 +73,16 @@ CI (`.github/workflows/mobile.yml`) tests `core/` on Linux, lints it for Android
 builds both apps and drives them on an emulator and a simulator against scratch hubs
 (`app/e2e/`). Not run anywhere: a real phone, and so its camera, hardware-backed keys, backups and
 a restore.
+
+## TestFlight, for your own iPhones
+
+On a Mac, with your own Apple developer team:
+
+```sh
+mobile/app/platform/testflight.sh                    # later uploads: --build-number <n>
+```
+
+It builds, signs with the distribution certificate already in the keychain and uploads for
+internal testers only; signing is manual, so it makes no certificate. The App ID, the app record,
+the testers and the export compliance answer are made in Apple's pages by the owner. What it
+needs, and where the API key goes, is in the script's first lines.
