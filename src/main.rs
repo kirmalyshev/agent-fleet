@@ -1186,6 +1186,13 @@ async fn main() -> Result<()> {
                     Some(&d),
                 ));
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                let installed = std::env::var_os("BUN_INSTALL")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".bun"))
+                    })
+                    .map(|d| d.join("bin"));
+                f.extend(doctor::bun_findings(&c, &path, installed.as_deref()));
                 for repo in c.keys() {
                     if let Ok((rc, _)) = crate::fleet_config::find_for(&ctx.cli.instance, repo) {
                         f.extend(doctor::review_capacity(&state, repo, &rc, Utc::now()));
