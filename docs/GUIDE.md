@@ -1232,7 +1232,7 @@ to its field. The Inbox lists the last three tasks sent, each with a mark and a 
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
 Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
-browser; the work goes on. One not delivered in 10 minutes says so. With no coordinator up the
+browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and

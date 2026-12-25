@@ -631,6 +631,33 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         {width},
       ));
 
+    test(`#1971: a double click clears one task, and the keyboard keeps its place, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          const task = (n: number) => ({id: `t${n}`, press: `p${n}`, text: `Task ${n}`, since: new Date().toISOString(), state: 'read' as const, outcome: 'unlinked' as const, agents: []});
+          hub.given(g => void g.sent.push(task(1), task(2), task(3)));
+          const clear = (n: number) => page.getByRole('button', {name: `Clear from the list: Task ${n}`});
+          await soon(page, clear(3).waitFor());
+          await clear(1).dblclick();
+          await clear(1).waitFor({state: 'detached'});
+          await polled(page);
+          assert.deepEqual([await clear(2).count(), await clear(3).count()], [1, 1]);
+          // The next line's button, and with none below, the one above.
+          await settle(page);
+          hub.given(g => void g.sent.push(task(4)));
+          await soon(page, clear(4).waitFor());
+          await clear(3).focus();
+          await page.keyboard.press('Enter');
+          await clear(3).waitFor({state: 'detached'});
+          assert.ok(await clear(4).evaluate(b => b === document.activeElement), 'the next one');
+          await settle(page);
+          await page.keyboard.press('Enter');
+          await clear(4).waitFor({state: 'detached'});
+          assert.ok(await clear(2).evaluate(b => b === document.activeElement), 'the one before');
+        },
+        {width},
+      ));
+
     test(`#1535: under a sent task its agents stand as a tree, each with its machine and state, at ${width} px`, () =>
       open(
         async (page, hub) => {

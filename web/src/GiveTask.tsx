@@ -17,7 +17,7 @@ import {pressId} from './answers.ts';
 import {Composer, FIELD, ROUND_SEND, SentFiles} from './Attach.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
-import type {Item} from './inbox.ts';
+import {settling, type Item} from './inbox.ts';
 import {NEW_TASK, answers, dismissTask, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {ArrowRight, X} from 'lucide-react';
 import {useKeptInSight, useSeen} from './seen.ts';
@@ -80,7 +80,7 @@ function AgentRow({agent, depth}: {agent: Started; depth: number}) {
   );
 }
 
-function Sent({state, says, text, said, more, agents = [], onClear}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]; onClear?: () => void}) {
+function Sent({state, says, text, said, more, agents = [], onClear}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]; onClear?: (button: HTMLElement, isKeys: boolean) => void}) {
   // A phone's line has no room for both: what came of the task stands under its words.
   const {isMobile} = useAppShellMobile();
   const came = (
@@ -101,7 +101,7 @@ function Sent({state, says, text, said, more, agents = [], onClear}: {state: Giv
         </StackItem>
         {/* One line: the task's text is what gives way, with its ellipsis. */}
         {!isMobile && came}
-        {onClear && <IconButton label={`Clear from the list: ${plain(text)}`} tooltip="Clear from the list; the work goes on" size="sm" variant="ghost" icon={<Icon icon={X} />} onClick={onClear} />}
+        {onClear && <IconButton label={`Clear from the list: ${plain(text)}`} tooltip="Clear from the list; the work goes on" size="sm" variant="ghost" icon={<Icon icon={X} />} data-clear="" onClick={event => onClear(event.currentTarget, event.detail === 0)} />}
       </HStack>
       {more && (
         <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
@@ -180,7 +180,15 @@ export function GiveTask({
   // Cleared here: the line goes at the press. A reason: the hub did not take it, and it is back.
   const [cleared, setCleared] = useState<Readonly<Record<string, string | null>>>({});
   const listed = given.sent.filter(g => cleared[g.id] !== null);
-  const clear = (id: string) => {
+  const clearedAt = useRef(0);
+  const clear = (id: string, button: HTMLElement, isKeys: boolean) => {
+    // The next line comes up under the pointer: the second click of a double one must not clear it.
+    if (settling(Date.now(), clearedAt.current, false)) return;
+    clearedAt.current = Date.now();
+    // The focus would fall to the page with the line.
+    const line = button.closest('[data-given]');
+    const near = [line?.nextElementSibling, line?.previousElementSibling].map(l => l?.querySelector<HTMLElement>('[data-clear]'));
+    if (isKeys) near.find(Boolean)?.focus();
     setCleared(was => ({...was, [id]: null}));
     dismissTask(id).catch((error: Error) => setCleared(was => ({...was, [id]: error.message})));
   };
@@ -322,7 +330,7 @@ export function GiveTask({
               said={`${taskSays(g).word} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
               agents={g.agents}
               more={cleared[g.id] ? `Not cleared: ${cleared[g.id]}` : g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
-              onClear={() => clear(g.id)}
+              onClear={(button, isKeys) => clear(g.id, button, isKeys)}
             />
           ))}
         </VStack>
