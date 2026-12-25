@@ -13,6 +13,9 @@ if [ "${1:-}" = --list ]; then
     exit 0
 fi
 cd web
+# Where Bun's installer puts it: a host service that merges has a PATH without it. After the
+# PATH's own, so that a Bun found there wins.
+PATH="$PATH:${BUN_INSTALL:-$HOME/.bun}/bin"
 # Another Bun may print another page, so only the pinned one builds (#1989).
 want=$(sed -n 's/.*"packageManager": "bun@\([^"]*\)".*/\1/p' package.json)
 have=$(bun --version 2>/dev/null) || have=

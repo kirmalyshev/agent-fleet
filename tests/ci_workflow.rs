@@ -858,6 +858,8 @@ fn the_rebuild_script_builds_with_the_pinned_bun_only() {
             .arg(&script)
             .args(args)
             .env("PATH", &bin)
+            .env("HOME", dir.path())
+            .env_remove("BUN_INSTALL")
             .current_dir(dir.path())
             .output()
             .unwrap();
@@ -889,5 +891,10 @@ fn the_rebuild_script_builds_with_the_pinned_bun_only() {
     fake("1.0.0");
     assert_eq!(run(&[]), (false, line("1.0.0")));
     fake("1.2.3");
+    assert_eq!(run(&[]), (true, String::new()));
+    // A host service's PATH does not hold the place Bun's installer uses.
+    let installed = dir.path().join(".bun/bin");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::rename(bin.join("bun"), installed.join("bun")).unwrap();
     assert_eq!(run(&[]), (true, String::new()));
 }
