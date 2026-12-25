@@ -10,11 +10,13 @@ use crate::fleet_config::MuxKind;
 use crate::mux::{Mux, herdr_call};
 use crate::state::State;
 
-/// The session `setup` works in: the one asked for, else the one on record, else for a named
-/// fleet on herdr one of its own name, else the one this command runs in.
+/// The session `setup` works in: the one asked for, else the one on record, else the one the
+/// fleet's coordinator runs in (a fleet built by hand has no record), else for a named fleet on
+/// herdr one of its own name, else the one this command runs in.
 pub(super) fn of(
     asked: Option<&str>,
     record: &str,
+    running: Option<&str>,
     kind: MuxKind,
     instance: &str,
     here: Option<String>,
@@ -23,6 +25,7 @@ pub(super) fn of(
     asked
         .map(str::to_string)
         .or_else(|| Some(record.to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| running.map(str::to_string))
         .or(own)
         .or(here)
         .unwrap_or_else(|| match kind {
@@ -107,13 +110,30 @@ mod tests {
     #[test]
     fn a_named_fleet_gets_a_session_of_its_own_and_a_made_one_keeps_its_record() {
         let here = || Some("work".to_string());
-        let herdr = |asked, record, instance| of(asked, record, MuxKind::Herdr, instance, here());
+        let herdr =
+            |asked, record, instance| of(asked, record, None, MuxKind::Herdr, instance, here());
         assert_eq!(herdr(None, "", "garden"), "garden");
         assert_eq!(herdr(None, "default", "garden"), "default");
         assert_eq!(herdr(Some("tea"), "default", "garden"), "tea");
         assert_eq!(herdr(None, "", "default"), "work");
-        assert_eq!(of(None, "", MuxKind::Herdr, "default", None), "default");
-        assert_eq!(of(None, "", MuxKind::Tmux, "garden", None), "fleet");
+        assert_eq!(
+            of(None, "", None, MuxKind::Herdr, "default", None),
+            "default"
+        );
+        assert_eq!(of(None, "", None, MuxKind::Tmux, "garden", None), "fleet");
+        let running = |asked, record| {
+            of(
+                asked,
+                record,
+                Some("walk"),
+                MuxKind::Herdr,
+                "garden",
+                here(),
+            )
+        };
+        assert_eq!(running(None, ""), "walk");
+        assert_eq!(running(None, "tea"), "tea");
+        assert_eq!(running(Some("tea"), ""), "tea");
     }
 
     fn fleet_of(coordinator: &str) -> (String, State) {

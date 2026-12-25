@@ -83,6 +83,7 @@ end() {
   run herdr server stop >/dev/null 2>&1 || true
   run herdr --session garden server stop >/dev/null 2>&1 || true
   run herdr --session spare server stop >/dev/null 2>&1 || true
+  run herdr --session walk server stop >/dev/null 2>&1 || true
   rm -rf "$t"
   exit $status
 }
@@ -207,14 +208,31 @@ if grep -qF "$(cat "$data/instances/garden/token")" "$t/out"; then echo "setup-e
 [ "$(panes)" -eq "$before" ]
 
 # Taking the second away leaves the first running.
-own=$(run herdr workspace create --label mine --no-focus)
-own_ws=$(echo "$own" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
-own_pane=$(echo "$own" | grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
-run herdr pane run "$own_pane" "agent-fleet --instance garden setup --remove" >/dev/null
-run herdr pane wait-output "$own_pane" --match "(yes/no)" --timeout 30000 >/dev/null
-run herdr pane run "$own_pane" yes >/dev/null
-run herdr pane wait-output "$own_pane" --match "every worktree" --timeout 60000 >/dev/null
-run herdr workspace close "$own_ws" >/dev/null
+take_away() {
+  own=$(run herdr workspace create --label mine --no-focus)
+  own_ws=$(echo "$own" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+  own_pane=$(echo "$own" | grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+  run herdr pane run "$own_pane" "agent-fleet --instance $1 setup --remove" >/dev/null
+  run herdr pane wait-output "$own_pane" --match "(yes/no)" --timeout 30000 >/dev/null
+  run herdr pane run "$own_pane" yes >/dev/null
+  run herdr pane wait-output "$own_pane" --match "every worktree" --timeout 60000 >/dev/null
+  run herdr workspace close "$own_ws" >/dev/null
+}
+take_away garden
+
+# A fleet with a coordinator up and no record, as one built by hand: it stays in its session.
+port4=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+show --instance shed --session walk --port "$port4"
+exits 0
+opens 3
+mv "$data/instances/shed/setup.json" "$t/shed-setup.json"
+all=$(panes)
+show --instance shed
+exits 0
+said "/walk/coordinator)"
+[ "$(panes)" -eq "$all" ]
+mv "$t/shed-setup.json" "$data/instances/shed/setup.json"
+take_away shed
 show --check
 exits 0
 said "Nothing to fix."

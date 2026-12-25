@@ -368,7 +368,13 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
     })
 }
 
-fn session_of(answers: &Answers, made: &Made, kind: MuxKind, instance: &str) -> String {
+fn session_of(
+    answers: &Answers,
+    made: &Made,
+    running: Option<&str>,
+    kind: MuxKind,
+    instance: &str,
+) -> String {
     let here = match kind {
         MuxKind::Herdr => agent_id::session_here(|k| std::env::var(k).ok()),
         _ => None,
@@ -376,6 +382,7 @@ fn session_of(answers: &Answers, made: &Made, kind: MuxKind, instance: &str) -> 
     session::of(
         answers.session.as_deref(),
         &made.session,
+        running,
         kind,
         instance,
         here,
@@ -854,7 +861,14 @@ pub(crate) async fn run(
     ctx.cli.hub = Some(hub_url(&ctx, answers.port));
     let url = ctx.cli.hub.clone().unwrap_or_default();
     let mut made = Made::load(&ctx.paths.dir)?;
-    let session = session_of(&answers, &made, kind, &ctx.cli.instance);
+    // The session of this machine's coordinator, when the hub answers and knows one.
+    let state = state(&ctx).await;
+    let running = state
+        .as_ref()
+        .and_then(|s| agent_id::agent_place(s.coordinator()?))
+        .filter(|(host, _)| *host == ctx.host_name())
+        .map(|(_, session)| session);
+    let session = session_of(&answers, &made, running, kind, &ctx.cli.instance);
     check_session(&ctx, kind, &session, &made).await?;
     made.session = session.clone();
     made.mux = Some(kind);
