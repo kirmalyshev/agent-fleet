@@ -141,7 +141,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `merge.started` | — the gate of the asked merge started, so it waits no more. The host writes it when it sees the gate start, and no `job.started` is written for one; a gate that ends within a second may have none, and its result clears the wait. Read by every reader | re = the request | host |
 | | `merge.result` | ok, text | re = the request | host |
 | | `merge.done` | repo, pr, sha, commit?, skip_review? — a PR `merge` merged or found it no longer open; it ends the PR lifecycle attempt that existed when it was written. One with no `commit` is of a PR found closed: its end is a close, not a merge, and `flow` counts no lead time for it (#1223). The terminal value keeps the `<repo>#<pr>` key, so an open ask naming it can be shown likely moot and spooled READY, review or verdict events of the ended attempt fold to no change. A merge is for good: a READY after it changes nothing | | agent, host |
-| | `merge.batch` | step, and by it: `started` {repo, members: [{pr, sha}]}, `left_out` {pr, why}, `checking` {round, prs, tree}, `checked` {round, ok}, `merged` {pr, commit?}, `broke` {pr, report}, `stopped` {why}, `done` — one step of a batch merge ([Batches](#batches)). Folded into `State.batches`. No writer yet | re = the `started` (none on `started` itself) | agent, host |
+| | `merge.batch` | step, and by it: `started` {repo, members: [{pr, sha}]}, `left_out` {pr, why}, `checking` {round, prs, tree}, `checked` {round, ok}, `merged` {pr, commit?}, `broke` {pr, report}, `stopped` {why}, `done` — one step of a batch merge ([Batches](#batches)). Folded into `State.batches`. Written by `agent-fleet merge --batch`; `stopped` also by the runner's host | re = the `started` (none on `started` itself) | agent, host |
 | | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`), at_head? — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment (it names the writer and, when the verdict rests on another agent's review logged at that sha, that reviewer, #1268); `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included) while the PR's author is known, the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule, or the reviewer a lead or root named before it (`review.named`); the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work. While no implementer is bound, each lead or root that sent a READY tell on the PR is its author (`lead_authors`; not an agent spawned as its reviewer), so is whoever a successful handoff put in its place, and their verdicts are refused; once a worker's READY binds it as the implementer, a lead's READY tell only passes it on. A PR nobody sent a READY tell on has no known author: a lead's or root's rank does not count there, only the reviewer spawned or named for it, and the refusal says how to get one (#1265). Known limit: tells are the only evidence, so when another lead or a worker sends the READY tell, an author that sent none is not seen. A refused verdict is kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. The newest accepted verdict at the PR's live head decides. The hub reads that head with `gh` as it takes the event and writes `at_head` (true or false) itself, dropping any value the writer sent. When the lookup fails the hub refuses the verdict (409, `hub could not read the PR head: <cause>`); it is absent only on events logged before the field. A verdict at the live head replaces a kept one at another sha, and a verdict the hub saw was not at the live head never does. An unobserved one does not erase a kept verdict at the live head or at the newest READY's sha unless it names the sha of a newer READY. A `changes` at a sha is replaced by a `ready` at that sha only from the same writer, the root, or a reviewer spawned or named for the PR. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The hub refuses (409) a `completed` `task.state` on the task of a requested or running review attempt until this event moved it on (a post of that reviewer kept pending until its spawn result lands counts), so a reviewer stopped on its account, or one that ends without posting, is never done (#460); `canceled` and `failed` stay the lead's call, and an older log replays as written. The PR lifecycle counts it from the reviewer a lead or root named (`review.named`), else only from the reviewer it names for the PR at that sha, and only once that reviewer spawn has answered ok; because replica order is not causal, the fold keeps a post that arrives before that proof and promotes it when the proof lands; `review-posted` then says the post is pending until the spawn result lands and exits 0, and exits non-zero only when the post does not count. That refusal names the reviewer the lifecycle names at the sha, or the sha that reviewer is really reviewing when one exists and the sha moved; when no reviewer exists and the command's fleet.toml for the repository proves the READY writer's profile has no `review`, it says none is owed for that profile, and it says a lead or the root may give the verdict. A fresh READY starts a new attempt, which a prior attempt's post cannot satisfy. The comment remains the human-readable trail. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `review.named` | repo, pr, reviewer — a lead or the root names the PR's reviewer (`agent-fleet reviewer`, #1265). The fold keeps it only from a lead or the root, never naming the PR's author (its implementer, a predecessor of it, another worker that wrote a READY for it or, with no implementer bound, any READY writer and the replacement of a lead that is one) or the namer itself; a later naming replaces an earlier one. It holds for every later head until the PR ends: that agent's `review.posted` at the sha of the newest READY, written after it, settles a review that is due, requested, running or gone — and on a PR a lead wrote (no implementer, so no attempt), one at the sha of its author's newest READY (#1451); named after another's review settled that sha, its post there written after the naming replaces that review (#1493) — and its `review.verdict`, written after the naming, counts as a reviewer's, unless it has since become the PR's author. A refused verdict or review names the command (#1268). A hub older than the event refuses it at write time, and does not start on a log that holds it | | agent |
@@ -3865,7 +3865,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
 ### Batches
 
 A batch merge (#2006) stacks several approved PRs of one repository in merge order and checks
-them together. `merge.batch` records it; nothing writes one yet. `State.batches` holds each by
+them together. `merge.batch` records it. `State.batches` holds each by
 the id of its `started`: the members with their state (`queued`, `merged`, `broke`, `left_out`),
 the phase, `round` (the newest check), `proven` (how many queued PRs from the front a green check
 covers), `red` (the shortest queued stack that was red twice) and `flakes`. A repository keeps
@@ -3886,6 +3886,34 @@ a step it does not list changes nothing.
 | any but `done`, `stopped` | `stopped`, from anyone | `stopped` |
 
 Every step but `stopped` is taken only from the writer of the `started`.
+
+`agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
+the repository's connected checkout.
+
+- **Gathered:** open PRs of the repository with a kept `ready` that pass every rule of a single
+  merge that needs no gate, with green required checks, no draft, and not already blamed by a
+  batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
+  `up_to_date`.
+- **Order:** `Fixes-main` first, then the oldest READY. While the base is red only its fix, alone.
+  A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or
+  `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
+- **One PR** is the plain merge, with no batch.
+- **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`, built
+  files rebuilt). A PR that conflicts is left out. The gate gets the tip and
+  `AGENT_FLEET_MERGE_STACK="<pr>:<head> ..."`, and must print `passed tree <tree>` of that tip,
+  so a gate that does not know stacks merges nothing.
+- **Merging** goes through the single merge's rules again for each PR. Before `gh pr merge` the
+  base must have the tree of the stack under the PR and the merge must give the tree with it;
+  after it the base must have that tree. Else the batch stops: a merge that is not the batch's
+  voids the proof.
+- **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
+  parts merging at once; that PR's implementer is told `CHANGES` with the end of the gate's
+  output (4 KiB). No verdict is written. A gate that did not fail a step (a timeout, a fetch, a
+  script that does not know stacks) stops the batch and blames nobody.
+- **A dead runner:** it holds a lock on `agent-fleet-batch.lock` in the checkout's git common dir
+  while it lives. Its host ends an open batch of its own runners whose lock is free
+  (`stopped`), and so does the next batch of the repository. A batch leaves nothing else on disk:
+  the stack's commits are loose objects for `git gc`.
 
 ## Self-update
 

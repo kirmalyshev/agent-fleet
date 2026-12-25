@@ -296,3 +296,61 @@ fn a_pr_that_trips_an_agents_rule_is_refused() {
     let (ok, err) = gate(t.path(), &work, &head, &tip);
     assert!(!ok && err.contains("lint-agents tripped"), "{err}");
 }
+
+/// #2006: a batch's stack is tested as it is, after every PR head in it was checked, and the
+/// gate says which tree that was.
+#[test]
+fn the_gate_tests_a_stack_as_it_is_and_says_its_tree() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    git(&work, &["checkout", "-q", "-b", "other"]);
+    let other = commit(&work, "other.txt", "2");
+    git(&work, &["push", "-q", "origin", "other:refs/pull/8/head"]);
+    git(&work, &["checkout", "-q", "main"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
+    let squash = |head: &str, on: &str| {
+        let tree = git(&work, &["merge-tree", "--write-tree", on, head]);
+        git(&work, &["commit-tree", &tree, "-p", on, "-m", "batch"])
+    };
+    let tip = squash(&other, &squash(&head, &base));
+    let tree = git(&work, &["rev-parse", &format!("{tip}^{{tree}}")]);
+    let heads = format!("7:{head} 8:{other}");
+    let env = [("AGENT_FLEET_MERGE_STACK", heads.as_str())];
+
+    let path = format!(
+        "{}:{}",
+        t.path().join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let out = Command::new("sh")
+        .args(["scripts/merge-gate.sh", &tip])
+        .current_dir(&work)
+        .env("PATH", path)
+        .env("AGENT_FLEET_MERGE_PR", "o/r#8")
+        .env("AGENT_FLEET_MERGE_BASE", &base)
+        .env("FAKE_CARGO_LOG", t.path().join("cargo.log"))
+        .envs(env)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(said.contains(&format!("passed tree {tree}")), "{said}");
+    let seen = std::fs::read_to_string(t.path().join("cargo.log")).unwrap();
+    assert!(
+        seen.contains("pr.txt") && seen.contains("other.txt"),
+        "{seen}"
+    );
+
+    // A head that moved since the stack was built refuses before anything is built.
+    let stale = format!("7:{base} 8:{other}");
+    let (ok, err) = gate_with(
+        t.path(),
+        &work,
+        &tip,
+        &base,
+        &[("AGENT_FLEET_MERGE_STACK", stale.as_str())],
+    );
+    assert!(!ok && err.contains("the head of #7 is not"), "{err}");
+}

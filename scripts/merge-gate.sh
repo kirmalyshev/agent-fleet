@@ -15,6 +15,9 @@
 # (#1052), it also folds that log with the base tip's build and with the merge result's
 # (`agent-fleet api replay`) and refuses on a difference unless the PR body has a line
 # `replay: expected`. Only state paths and counts print; the log stays on this host.
+# With AGENT_FLEET_MERGE_STACK="<pr>:<head> ..." (`agent-fleet merge --batch`, #2006), $1 is not a
+# PR head but the tip of the batch's stack on the base tip, one commit per PR in that order: the
+# gate fetches and checks every head, tests the tip as it is and prints `passed tree <tree>`.
 set -eu
 
 head=${1:?usage: merge-gate.sh <head sha>}
@@ -111,11 +114,20 @@ trim() {
 # Build the merge here, not from GitHub's refs/pull/N/merge: that ref goes stale after a base push
 # and stays so until something touches the PR (#1084). The result is the fetched base tip plus this
 # head, which is what the squash merge will hold.
-step "fetching the head of #$n"
-git fetch -q origin "+refs/pull/$n/head:refs/merge-gate/$n" ||
-    fail "cannot fetch the head of #$n"
-[ "$(git rev-parse "refs/merge-gate/$n")" = "$head" ] ||
-    fail "the head of #$n is not $head any more; retry with the new head"
+# The PR $1 is at the head $2 on GitHub.
+fetch_head() {
+    step "fetching the head of #$1"
+    git fetch -q origin "+refs/pull/$1/head:refs/merge-gate/$1" ||
+        fail "cannot fetch the head of #$1"
+    [ "$(git rev-parse "refs/merge-gate/$1")" = "$2" ] ||
+        fail "the head of #$1 is not $2 any more; retry with the new head"
+}
+stack=${AGENT_FLEET_MERGE_STACK:-}
+if [ -n "$stack" ]; then
+    for m in $stack; do fetch_head "${m%%:*}" "${m#*:}"; done
+else
+    fetch_head "$n" "$head"
+fi
 
 if [ ! -e "$tree/.git" ]; then
     git worktree prune
@@ -125,10 +137,17 @@ cd "$tree"
 git checkout -q -f --detach "$base_tip"
 git clean -qfd
 trim "$tree"
-step "merging $head into $base_tip"
-git -c user.name=merge-gate -c user.email=merge-gate@localhost \
-    merge -q --no-ff --no-edit "$head" >/dev/null ||
-    fail "#$n does not merge cleanly into $base_tip"
+if [ -n "$stack" ]; then
+    step "testing the stack $head on $base_tip"
+    git merge-base --is-ancestor "$base_tip" "$head" ||
+        fail "the stack $head is not on $base_tip"
+    git checkout -q -f --detach "$head"
+else
+    step "merging $head into $base_tip"
+    git -c user.name=merge-gate -c user.email=merge-gate@localhost \
+        merge -q --no-ff --no-edit "$head" >/dev/null ||
+        fail "#$n does not merge cleanly into $base_tip"
+fi
 
 skip=
 while IFS= read -r t; do
@@ -149,9 +168,22 @@ run_tests
 rm -f "$log"
 
 # The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
+reducer='^src/(state\.rs|state/|event\.rs|idle_state\.rs)'
+# The PRs whose own change touches them: in a stack, each must name the difference.
+touching() {
+    if [ -z "$stack" ]; then
+        echo "$n"
+        return
+    fi
+    commits=$(git rev-list --reverse --first-parent "$base_tip..$head")
+    for m in $stack; do
+        c=$(echo "$commits" | head -n 1)
+        commits=$(echo "$commits" | tail -n +2)
+        if git diff --name-only "$c^" "$c" | grep -Eq "$reducer"; then echo "${m%%:*}"; fi
+    done
+}
 if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
-    git diff --name-only "$base_tip" HEAD |
-        grep -Eq '^src/(state\.rs|state/|event\.rs|idle_state\.rs)'; then
+    git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"; then
     step "reducer touched: replaying the event log against the base tip"
     from=$(now)
     old="$(dirname "$tree")/merge-gate.replay"
@@ -175,9 +207,13 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     else
         echo "$out" | grep -Eq '^replay: [0-9]+ places differ' ||
             fail "the replay did not run to the end (exit $rc)"
-        gh pr view "$n" --repo "${pr%#*}" --json body --jq .body | grep -Eq '^replay: expected' ||
-            fail "the fold of the event log changed (paths above); name it with a 'replay: expected' line in the PR body if intended"
+        for p in $(touching); do
+            gh pr view "$p" --repo "${pr%#*}" --json body --jq .body |
+                grep -Eq '^replay: expected' ||
+                fail "the fold of the event log changed (paths above); name it with a 'replay: expected' line in the body of PR #$p if intended"
+        done
         step "replay: the difference is named as expected"
     fi
 fi
+[ -z "$stack" ] || step "passed tree $(git rev-parse 'HEAD^{tree}')"
 step "passed at $(git rev-parse --short HEAD)"

@@ -707,3 +707,335 @@ async fn dead(co: &Path) -> bool {
         Err(_) => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::BatchPhase;
+    use crate::event::{Actor, ActorKind, AgentRole, Level, ReviewVerdict, ReviewerNamed, Verdict};
+
+    const ME: &str = "agent:h/s/lead";
+    const ROOT: &str = "agent:h/s/root";
+
+    fn apply(state: &mut State, by: &str, re: Option<&str>, body: Known) -> String {
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: by.into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        e.re = re.map(Into::into);
+        let e = e.into_event();
+        state.apply(&e);
+        e.id
+    }
+
+    #[derive(Default)]
+    struct Memory(std::sync::Mutex<(State, Vec<Known>)>);
+
+    impl Hub for Memory {
+        async fn state(&self) -> Result<State> {
+            Ok(self.0.lock().unwrap().0.clone())
+        }
+        async fn write(&self, re: Option<&str>, body: Known) -> Result<String> {
+            let mut hub = self.0.lock().unwrap();
+            hub.1.push(body.clone());
+            Ok(apply(&mut hub.0, ME, re, body))
+        }
+    }
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let out = std::process::Command::new("git")
+            .args(id)
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A bare origin, a checkout on main with a gate that fails on a tree with a file `broken`,
+    /// and a `gh` that squash-merges into the origin.
+    struct Fleet {
+        dir: tempfile::TempDir,
+        gh: String,
+        work: PathBuf,
+        hub: Memory,
+    }
+
+    impl Fleet {
+        /// PR `n` of `prs` adds the file named beside it.
+        fn new(prs: &[(u64, &str)]) -> Self {
+            Self::with(prs, false)
+        }
+
+        /// `built`: main commits `built`, the list of the PRs' files, which every PR rewrites
+        /// and `.agent-fleet/rebuild.sh` builds.
+        fn with(prs: &[(u64, &str)], built: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path().to_path_buf();
+            let work = d.join("work");
+            sh(&d, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+            sh(&d, &["clone", "-q", "origin.git", "work"]);
+            sh(&work, &["checkout", "-q", "-b", "main"]);
+            crate::write_script(
+                &work.join("gate.sh"),
+                &format!(
+                    "#!/bin/sh\necho \"$AGENT_FLEET_MERGE_STACK\" >> {d}/gated\n\
+                     if git cat-file -e \"$1:broken\" 2>/dev/null; then\n\
+                     echo 'MERGE GATE: cargo test failed on the merge result' >&2; exit 1; fi\n\
+                     echo \"merge gate: passed tree $(git rev-parse \"$1^{{tree}}\")\"\n",
+                    d = d.display()
+                ),
+            );
+            const BUILD: &str = "ls src > built\n";
+            if built {
+                std::fs::create_dir_all(work.join("src")).unwrap();
+                std::fs::create_dir_all(work.join(".agent-fleet")).unwrap();
+                std::fs::write(work.join("src/z"), "z\n").unwrap();
+                std::fs::write(work.join("built"), "z\n").unwrap();
+                let script =
+                    format!("if [ \"${{1:-}}\" = --list ]; then echo built; exit 0; fi\n{BUILD}");
+                std::fs::write(work.join(".agent-fleet/rebuild.sh"), script).unwrap();
+            }
+            sh(&work, &["add", "-A"]);
+            sh(&work, &["commit", "-qm", "gate"]);
+            sh(&work, &["push", "-q", "origin", "main"]);
+            let hub = Memory::default();
+            {
+                let mut h = hub.0.lock().unwrap();
+                let role = |agent: &str, level| {
+                    Known::AgentRole(AgentRole {
+                        agent: agent.into(),
+                        level: Some(level),
+                        lead: None,
+                        domain: None,
+                    })
+                };
+                apply(&mut h.0, ROOT, None, role(ROOT, Level::RootCoordinator));
+                apply(&mut h.0, ME, None, role(ME, Level::DomainLead));
+            }
+            for &(n, file) in prs {
+                sh(&work, &["checkout", "-q", "-b", &format!("pr{n}"), "main"]);
+                if built {
+                    std::fs::write(work.join("src").join(file), format!("{n}\n")).unwrap();
+                    std::process::Command::new("sh")
+                        .args(["-c", BUILD])
+                        .current_dir(&work)
+                        .status()
+                        .unwrap();
+                } else {
+                    std::fs::write(work.join(file), format!("{n}\n")).unwrap();
+                }
+                sh(&work, &["add", "-A"]);
+                sh(&work, &["commit", "-qm", file]);
+                let head = sh(&work, &["rev-parse", "HEAD"]);
+                sh(
+                    &work,
+                    &["push", "-q", "origin", &format!("HEAD:refs/pull/{n}/head")],
+                );
+                std::fs::write(d.join(format!("head{n}")), &head).unwrap();
+                sh(
+                    &work,
+                    &["push", "-q", "origin", &format!("HEAD:refs/heads/pr{n}")],
+                );
+                sh(&work, &["checkout", "-q", "main"]);
+                let mut h = hub.0.lock().unwrap();
+                let named = ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: n,
+                    reviewer: ME.into(),
+                };
+                apply(&mut h.0, ROOT, None, Known::ReviewerNamed(named));
+                let ready = ReviewVerdict {
+                    repo: "o/r".into(),
+                    pr: n,
+                    sha: head,
+                    verdict: Verdict::Ready,
+                    at_head: None,
+                };
+                apply(&mut h.0, ME, None, Known::ReviewVerdict(ready));
+            }
+            let gh = d.join("gh");
+            let script = r#"#!/bin/sh
+d=@D@
+g="git -C $d/origin.git -c user.name=t -c user.email=t@example.com"
+case "$*" in
+  "pr view "*" --json headRefName,isCrossRepository")
+    echo "{\"headRefName\":\"pr$3\",\"isCrossRepository\":false}" ;;
+  "pr view "*" --json state,headRefOid,"*)
+    # A push to the PR's branch moves its head.
+    h=$($g rev-parse -q --verify refs/heads/pr$3) && { echo $h > $d/head$3; $g update-ref refs/pull/$3/head $h; }
+    st=OPEN; mc=null; [ -f $d/merged$3 ] && { st=MERGED; mc="{\"oid\":\"$(cat $d/merged$3)\"}"; }
+    echo "{\"state\":\"$st\",\"headRefOid\":\"$(cat $d/head$3)\",\"baseRefName\":\"main\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc}" ;;
+  "pr view "*" --json isDraft") echo '{"isDraft":false}' ;;
+  "pr checks "*) echo '[{"name":"build","bucket":"pass"}]' ;;
+  "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml"*)
+    echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api --paginate repos/o/r/pulls/"*) cat $d/files 2>/dev/null; true ;;
+  "api repos/o/r/branches/main") echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["build"]}}}' ;;
+  "api repos/o/r/rules/branches/main") echo '[]' ;;
+  "run list -R o/r --limit 50 --event push "*) echo '[]' ;;
+  "run list -R o/r --limit 50 --event pull_request "*) echo '[{"workflowName":"ci"}]' ;;
+  "pr merge "*)
+    tree=$($g merge-tree --write-tree main $(cat $d/head$3)) || exit 1
+    c=$($g commit-tree $tree -p main -m "squash $3") || exit 1
+    $g update-ref refs/heads/main $c; echo $c > $d/merged$3
+    # Somebody else's push lands right after the merge named in `elsewhere`.
+    if [ "$(cat $d/elsewhere 2>/dev/null)" = "$3" ]; then
+      blob=$(echo x | $g hash-object -w --stdin)
+      tree=$( { $g ls-tree main; printf '100644 blob %s\tother\n' $blob; } | $g mktree )
+      $g update-ref refs/heads/main $($g commit-tree $tree -p main -m other)
+    fi ;;
+  *) echo "fake gh: unexpected $*" >&2; exit 3 ;;
+esac
+"#;
+            crate::write_script(&gh, &script.replace("@D@", &d.display().to_string()));
+            Self {
+                gh: gh.display().to_string(),
+                dir,
+                work,
+                hub,
+            }
+        }
+
+        async fn run(&self) -> (Result<Ran>, Vec<String>) {
+            let machine = Config {
+                gate: Some("gate.sh".into()),
+                ..Config::default()
+            };
+            let work = self.work.clone();
+            let co = move || Ok(work.clone());
+            let now = self.hub.0.lock().unwrap().0.clone();
+            let hub_now = move || {
+                let now = now.clone();
+                Box::pin(async move { Some(now) })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
+            };
+            let setup = Setup {
+                gh: &self.gh,
+                repo: "o/r",
+                caller: ME,
+                project: "p",
+                machine: &machine,
+                checkout: &co,
+                hub_now: &hub_now,
+                tick: std::time::Duration::ZERO,
+            };
+            let said = std::sync::Mutex::new(Vec::new());
+            let say = |l| said.lock().unwrap().push(l);
+            let state = self.hub.state().await.unwrap();
+            let members = gather(&setup, &state, 4, &say).await.unwrap();
+            let ran = run(&setup, &self.hub, &members, &say).await;
+            (ran, said.into_inner().unwrap())
+        }
+
+        fn main_files(&self) -> String {
+            let origin = self.dir.path().join("origin.git");
+            sh(&origin, &["ls-tree", "--name-only", "main"])
+        }
+
+        fn phase(&self) -> BatchPhase {
+            let h = self.hub.0.lock().unwrap();
+            h.0.batches.values().next().unwrap().phase.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_green_batch_merges_every_pr_after_one_check() {
+        let f = Fleet::new(&[(1, "a"), (2, "b"), (3, "c")]);
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.checks, ran.merged), (1, vec![1, 2, 3]), "{said:?}");
+        assert_eq!(f.main_files(), "a\nb\nc\ngate.sh");
+        assert_eq!(f.phase(), BatchPhase::Done);
+        let written = &f.hub.0.lock().unwrap().1;
+        let done = written.iter().filter(|k| matches!(k, Known::MergeDone(_)));
+        assert_eq!(done.count(), 3);
+    }
+
+    /// Two PRs that change what a built file is made of always conflict in it (#1459): the
+    /// stack builds it, and the second is pushed rebuilt once the first is in.
+    #[tokio::test]
+    async fn a_batch_rebuilds_the_built_files_and_merges_both() {
+        let f = Fleet::with(&[(1, "a"), (2, "b")], true);
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.checks, ran.merged), (1, vec![1, 2]), "{said:?}");
+        let origin = f.dir.path().join("origin.git");
+        assert_eq!(sh(&origin, &["show", "main:built"]), "a\nb\nz");
+    }
+
+    #[tokio::test]
+    async fn a_red_batch_blames_the_broken_pr_and_merges_the_rest() {
+        let f = Fleet::new(&[(1, "a"), (2, "broken"), (3, "c")]);
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.merged, ran.broke), (vec![1, 3], vec![2]), "{said:?}");
+        assert_eq!(f.main_files(), "a\nc\ngate.sh");
+        // [1,2,3] twice, [1] once, merge it; 2 is red twice already; then [3].
+        assert_eq!(ran.checks, 6, "{said:?}");
+        let h = f.hub.0.lock().unwrap();
+        let b = h.0.batches.values().next().unwrap();
+        let MemberState::Broke { report } = &b.members[1].state else {
+            panic!("{b:?}");
+        };
+        assert!(report.contains("cargo test failed"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_is_not_the_batchs_stops_it() {
+        let f = Fleet::new(&[(1, "a"), (2, "b")]);
+        std::fs::write(f.dir.path().join("elsewhere"), "1").unwrap();
+        let (ran, _) = f.run().await;
+        let e = format!("{:#}", ran.unwrap_err());
+        assert!(e.contains("is not the tree the check ran"), "{e}");
+        assert!(!f.dir.path().join("merged2").exists(), "2 merged");
+        assert!(matches!(f.phase(), BatchPhase::Stopped { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_open_batch_is_dead_only_once_its_lock_is_free() {
+        let f = Fleet::new(&[]);
+        assert!(!dead(&f.work).await, "no batch ever ran from here");
+        let lock = batch_lock(&f.work).await.unwrap();
+        let held = crate::lock::try_lock(&lock).unwrap().unwrap();
+        assert!(!dead(&f.work).await, "its runner lives");
+        drop(held);
+        assert!(dead(&f.work).await);
+    }
+
+    #[test]
+    fn the_order_is_the_fix_then_the_oldest_and_some_prs_go_alone() {
+        let c = |pr, ago: i64, fixes_main, alone| Candidate {
+            pr,
+            sha: String::new(),
+            base: "main".into(),
+            ready: Utc::now() - chrono::Duration::minutes(ago),
+            fixes_main,
+            alone,
+        };
+        let prs = |v: Vec<Candidate>| v.iter().map(|c| c.pr).collect::<Vec<_>>();
+        let quiet = |_| {};
+        let all = || {
+            vec![
+                c(1, 1, false, false),
+                c(2, 9, false, false),
+                c(3, 5, false, true),
+            ]
+        };
+        assert_eq!(prs(order(all(), false, 4, &quiet)), [2, 1]);
+        assert_eq!(prs(order(all(), false, 1, &quiet)), [2]);
+        let mut first_alone = all();
+        first_alone[2].ready = Utc::now() - chrono::Duration::hours(1);
+        assert_eq!(prs(order(first_alone, false, 4, &quiet)), [3]);
+        assert!(order(all(), true, 4, &quiet).is_empty());
+        let mut fix = all();
+        fix[0].fixes_main = true;
+        assert_eq!(prs(order(fix, true, 4, &quiet)), [1]);
+    }
+}
