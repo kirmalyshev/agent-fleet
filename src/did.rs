@@ -75,6 +75,10 @@ pub struct Tally {
     /// By `owner/repo` in lower case and number.
     prs: BTreeMap<(String, u64), Pr>,
     asked: Vec<Asked>,
+    /// The operator's questions not closed yet, by their `ask.raised` ids.
+    open: BTreeSet<String>,
+    /// The operator's closed ones, by the day they closed: answered, and taken back unanswered.
+    closed: BTreeMap<NaiveDate, (u64, u64)>,
     /// The agents declared of a lead level, now or before, under the name they have now.
     leads: BTreeSet<String>,
     /// Whom each agent reports to; one named there is not a lead by that alone.
@@ -156,6 +160,9 @@ impl Tally {
             }
             Known::AskRaised(a) if e.actor.kind == ActorKind::Agent => {
                 let operator = a.addressee.is_none();
+                if operator {
+                    self.open.insert(e.id.clone());
+                }
                 self.waiting.asked(&e.id, &e.actor.id, operator, e.ts);
                 self.asked.push(Asked {
                     day: e.ts.date_naive(),
@@ -164,6 +171,7 @@ impl Tally {
             }
             Known::AskAnswered(_) | Known::AskWithdrawn(_) => {
                 if let Some(re) = &e.re {
+                    self.close(re, k, e.ts);
                     self.waiting.closed(re, e.ts);
                 }
             }
@@ -220,6 +228,30 @@ impl Tally {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// One of the operator's questions is closed. One raised again in place of another is
+    /// counted as the new one only, where the withdrawal says it was replaced.
+    fn close(&mut self, ask: &str, how: &Known, at: DateTime<Utc>) {
+        if !self.open.remove(ask) {
+            return;
+        }
+        let answered = match how {
+            Known::AskWithdrawn(d) => {
+                let answered = crate::asklog::chat_answer(d).is_some();
+                if !answered && d.reason.to_lowercase().contains("replace") {
+                    return;
+                }
+                answered
+            }
+            _ => true,
+        };
+        let day = self.closed.entry(at.date_naive()).or_default();
+        if answered {
+            day.0 += 1;
+        } else {
+            day.1 += 1;
         }
     }
 
@@ -325,6 +357,18 @@ impl Tally {
                 asked_leads: first(true),
                 waiting: waits.iter().map(|w| w.day).min(),
             },
+            answers: Some(Answers {
+                open: self.open.len() as u64,
+                days: self
+                    .closed
+                    .iter()
+                    .map(|(&day, &(answered, back))| AnswerDay {
+                        day,
+                        answered,
+                        back,
+                    })
+                    .collect(),
+            }),
             prs,
             questions: asked
                 .into_iter()
@@ -352,6 +396,27 @@ pub struct Report {
     /// By day and whom the agents waited for. Absent from a hub from before.
     #[serde(default)]
     pub waits: Vec<Wait>,
+    /// What became of the operator's questions. Absent from a hub from before, whose
+    /// `questions` for the operator are every card raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Answers>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Answers {
+    /// Raised and not closed now.
+    pub open: u64,
+    pub days: Vec<AnswerDay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnswerDay {
+    /// The day the questions were closed.
+    pub day: NaiveDate,
+    /// On the card, or in chat with the answer on record.
+    pub answered: u64,
+    /// Withdrawn before an answer.
+    pub back: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -442,9 +507,18 @@ pub fn render(r: &Report) -> String {
     });
     row("READY to merged, p50 min", &|w| ready(w).p50.to_string());
     row("READY to merged, p90 min", &|w| ready(w).p90.to_string());
-    row("questions to you", &|w| {
-        asked(w, &|l| l.is_none()).to_string()
-    });
+    match &r.answers {
+        Some(a) => {
+            let of = |w: Within, back: bool| -> String {
+                let days = a.days.iter().filter(|d| w(d.day));
+                let n: u64 = days.map(|d| if back { d.back } else { d.answered }).sum();
+                n.to_string()
+            };
+            row("questions you answered", &|w| of(w, false));
+            row("  taken back unanswered", &|w| of(w, true));
+        }
+        None => row("cards raised", &|w| asked(w, &|l| l.is_none()).to_string()),
+    }
     row("questions to a lead", &|w| {
         asked(w, &|l| l.is_some()).to_string()
     });
@@ -484,6 +558,9 @@ pub fn render(r: &Report) -> String {
     out.push_str("recorded since:\n");
     out.push_str(&since("merges", r.since.merges));
     out.push_str(&since("reviews", r.since.reviews));
+    if let Some(a) = &r.answers {
+        out.push_str(&format!("open now: {}\n", a.open));
+    }
     out.push_str(&since("questions to you", r.since.asked_operator));
     out.push_str(&since("questions to a lead", r.since.asked_leads));
     out.push_str(&since("waiting", r.since.waiting));
@@ -629,7 +706,15 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("questions to you                     0         1         1\n"),
+            text.contains("questions you answered               0         0         0\n")
+                && text.contains("open now: 1\n"),
+            "{text}"
+        );
+        let mut old = r.clone();
+        old.answers = None;
+        let text = render(&old);
+        assert!(
+            text.contains("cards raised                         0         1         1\n"),
             "{text}"
         );
         let mut before = r.clone();
@@ -724,6 +809,75 @@ mod tests {
             [2.0, 4.0, 4.0, 3.0]
         );
         assert!(render(&r).contains("hours waiting for CI"));
+    }
+
+    /// The operator's questions by what became of them: an answer on the card or in chat, taken
+    /// back without one, or open. A replaced card is its successor, and no other's is counted.
+    #[test]
+    fn what_became_of_the_operators_questions() {
+        let ask = |n, addressee: Option<&str>| {
+            let mut data = serde_json::json!({"question": "?"});
+            if let Some(a) = addressee {
+                data["addressee"] = a.into();
+            }
+            event(
+                n,
+                1,
+                "agent",
+                WORKER,
+                serde_json::json!({"type": "ask.raised", "data": data}),
+            )
+        };
+        let close = |n, of: u32, actor: &str, kind: &str, data: serde_json::Value| {
+            let body = serde_json::json!({"type": kind, "data": data});
+            let mut e = event(n, 3, actor, WORKER, body);
+            e.re = Some(format!("01J{of:023}"));
+            e
+        };
+        let back = |n, of, data| close(n, of, "agent", "ask.withdrawn", data);
+        let r = tally(vec![
+            ask(1, None),
+            ask(2, None),
+            ask(3, None),
+            ask(4, None),
+            ask(5, None),
+            ask(6, None),
+            ask(7, Some(LEAD)),
+            close(
+                11,
+                1,
+                "human",
+                "ask.answered",
+                serde_json::json!({"answer": "yes", "msg": "m"}),
+            ),
+            back(
+                12,
+                2,
+                serde_json::json!({"reason": "Answered in chat: yes"}),
+            ),
+            back(
+                13,
+                3,
+                serde_json::json!({"reason": "settled", "answer": "no"}),
+            ),
+            back(14, 4, serde_json::json!({"reason": "no longer needed"})),
+            back(
+                15,
+                5,
+                serde_json::json!({"reason": "replaced by a better card"}),
+            ),
+            // One for a lead, and a second close, count nothing.
+            back(16, 7, serde_json::json!({"reason": "no longer needed"})),
+            back(17, 4, serde_json::json!({"reason": "again"})),
+        ]);
+        let a = r.answers.unwrap();
+        assert_eq!(a.open, 1);
+        let got: Vec<_> = a
+            .days
+            .iter()
+            .map(|d| (d.day.to_string(), d.answered, d.back))
+            .collect();
+        assert_eq!(got, [("2026-03-03".to_string(), 3, 1)]);
     }
 
     /// An implementer that another reports to is no lead: a question to it counts under its own
