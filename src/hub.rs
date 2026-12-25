@@ -2365,8 +2365,9 @@ async fn board_term(headers: HeaderMap) -> Response {
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
-/// framed by another page. Its fonts are inlined, hence `font-src data:`.
-const BOARD_CSP: &str = "default-src 'self'; font-src data:; img-src 'self' blob: data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// framed by another page. Its fonts are inlined, hence `font-src data:`. A file of its own, with
+/// no newline at its end (a header value with one is refused): the web tests read it too.
+const BOARD_CSP: &str = include_str!("board-csp.txt");
 
 /// One state of the board, built for whoever asks for it.
 struct Built {
@@ -3313,6 +3314,15 @@ const BOARD_TERM: &str = include_str!("board-term.js");
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pages_policy_file_is_one_line_with_no_newline() {
+        assert!(!super::BOARD_CSP.is_empty());
+        assert!(
+            !super::BOARD_CSP.contains(['\r', '\n']),
+            "src/board-csp.txt is sent as a header value: take the newline out"
+        );
+    }
+
     use crate::follow::{Follow, FollowEvent, Now};
     #[tokio::test]
     async fn a_file_replaced_again_while_it_was_being_checked_is_checked_again_before_the_exec() {
