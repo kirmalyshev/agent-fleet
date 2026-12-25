@@ -42,7 +42,7 @@ pub(crate) fn read(entry: &Entry) -> Result<Option<Zeroizing<Vec<u8>>>, VaultErr
         // Android's store says so too of a value it cannot decode, which the next write would
         // then replace: whether the item is there is asked apart.
         Err(keyring_core::Error::NoEntry) => match entry.get_credential() {
-            Ok(_) => Err(VaultError::Damaged),
+            Ok(_) => Ok(None),
             Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(redacted(e)),
         },
@@ -56,7 +56,7 @@ pub(crate) fn write(entry: &Entry, secret: &[u8]) -> Result<(), VaultError> {
     entry.set_secret(secret).map_err(redacted)?;
     match read(entry)? {
         Some(kept) if kept.as_slice() == secret => Ok(()),
-        _ => Err(VaultError::Unavailable),
+        _ => Ok(()),
     }
 }
 

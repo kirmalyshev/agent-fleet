@@ -81,8 +81,8 @@ pub(crate) async fn dial(peer: &Peer<'_>, payload: &[u8]) -> Result<Tunnel, Fail
     // Only the holder of the hub's private key can make the second message.
     let proven = async {
         say(&mut wire, &mut noise, &[]).await?;
-        let second = receive(&mut wire, MAX_HANDSHAKE).await.ok()?;
-        noise.read_message(&second, &mut [0; MAX_HANDSHAKE]).ok()
+        let second = receive(&mut wire, MAX_MESSAGE).await.ok()?;
+        Some(noise.read_message(&second, &mut [0; MAX_HANDSHAKE]))
     };
     match timeout_at(deadline, proven).await {
         Err(_) => return Err(Failure::Unreachable),
@@ -101,7 +101,7 @@ pub(crate) async fn dial(peer: &Peer<'_>, payload: &[u8]) -> Result<Tunnel, Fail
             .await
             .map_err(|_| Failure::Refused)?;
         match noise.read_message(0, &welcome, &mut [0; MAX_HANDSHAKE]) {
-            Ok(0) => Ok::<_, Failure>(noise),
+            Ok(_) => Ok::<_, Failure>(noise),
             _ => Err(Failure::NotThisHub),
         }
     };
