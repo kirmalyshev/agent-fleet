@@ -68,3 +68,42 @@ fn only_tests_that_ran_and_did_not_pass_open_or_update_the_issue() {
         "issue list\nissue comment\n"
     );
 }
+
+/// Every file that says tmux must be there for its tests is run by the script.
+#[test]
+fn the_script_runs_every_file_with_a_live_tmux_test() {
+    let script = std::fs::read_to_string(root().join("scripts/mac-tmux-tests.sh")).unwrap();
+    let out = Command::new("git")
+        .args([
+            "grep",
+            "-l",
+            "AGENT_FLEET_REQUIRE_TMUX",
+            "--",
+            "src",
+            "tests/*.rs",
+        ])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    // How the script names each; a new file takes a line here and a place in the script.
+    let named = [
+        ("src/host/delivery.rs", "a_turn_shorter_than_a_read"),
+        ("src/hub/panes/tests/tmux.rs", " tmux "),
+        ("src/mux/tmux.rs", " tmux "),
+        ("src/standin.rs", " standin::"),
+        ("tests/dev_env.rs", "--test dev_env"),
+        ("tests/two_hosts.rs", "--test two_hosts"),
+    ];
+    for file in String::from_utf8(out.stdout).unwrap().lines() {
+        // These two only read the workflows.
+        if ["tests/ci_workflow.rs", "tests/mac_tmux_workflow.rs"].contains(&file) {
+            continue;
+        }
+        let (_, how) = named
+            .iter()
+            .find(|(f, _)| *f == file)
+            .unwrap_or_else(|| panic!("{file}: name its tests in scripts/mac-tmux-tests.sh"));
+        assert!(script.contains(how), "{file}: {how}");
+    }
+}
