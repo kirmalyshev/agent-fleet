@@ -61,7 +61,8 @@ fn may(from: Option<&Stage>, to: &Stage) -> bool {
             | (Some(Maker { .. }), Lead { .. } | Card { asked: true })
             | (Some(Lead { .. }), Card { asked: true })
             | (Some(Card { asked: false }), Maker { .. } | Lead { .. })
-            | (Some(Card { .. }), Kept | GivenUp { .. })
+            // An answer wins over an asking begun since the card that lists the tree.
+            | (Some(Maker { .. } | Lead { .. } | Card { .. }), Kept | GivenUp { .. })
             | (Some(GivenUp { .. }), Card { asked: true })
     )
 }
@@ -723,6 +724,69 @@ mod tests {
         // A card entry written before this field is one nobody was asked about.
         let old: Stage = serde_json::from_str(r#"{"stage":"card"}"#).unwrap();
         assert_eq!(old, Stage::Card { asked: false });
+    }
+
+    #[test]
+    fn an_answer_on_the_card_wins_over_an_asking_begun_since() {
+        let now = Utc::now();
+        let nobody = [tree("/w/a", None, None), tree("/w/b", None, None)];
+        let (_, l) = plan(&nobody, Ledger::default(), None, now);
+        let found = [tree("/w/a", None, Some("l")), tree("/w/b", Some("m"), None)];
+        let open = card("c1", &["/w/a", "/w/b"], None);
+        // Within the hour the card is still open, or its answer is held.
+        let pending = Card {
+            pending: true,
+            open: false,
+            ..open.clone()
+        };
+        let (steps, l) = plan(&found, l, Some(&pending), now);
+        assert_eq!(steps, [ask("l", "/w/a", true), ask("m", "/w/b", false)]);
+        let answered = card("c1", &["/w/a", "/w/b"], Some("keep 1; give up 2"));
+        let (_, l) = plan(&found, l, Some(&answered), now);
+        assert_eq!(l.trees["/w/a"], Stage::Kept);
+        assert_eq!(l.trees["/w/b"], Stage::GivenUp { at: now });
+    }
+
+    #[test]
+    fn the_makers_own_lead_comes_before_the_domain_lead_unless_it_is_the_root() {
+        const MAKER: &str = "agent:h/s/dv-1";
+        const OWN: &str = "agent:h/s/own";
+        const DOMAIN: &str = "agent:h/s/domain";
+        const ROOT: &str = "agent:h/s/root";
+        let role = |agent: &str, level, lead: Option<&str>, domain: Option<&str>| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: domain.map(Into::into),
+            })
+        };
+        let lead_of_maker = |own: &str| {
+            let mut log: Vec<Known> = [MAKER, OWN, DOMAIN, ROOT]
+                .map(|agent| {
+                    Known::AgentUp(AgentUp {
+                        agent: agent.into(),
+                        host: "h".into(),
+                        kind: None,
+                        state: AgentState::Working,
+                        pane: None,
+                    })
+                })
+                .into();
+            log.extend([
+                role(ROOT, Level::RootCoordinator, None, None),
+                role(DOMAIN, Level::DomainLead, None, Some("o/r")),
+                role(MAKER, Level::Implementer, Some(own), None),
+            ]);
+            let mut s = State::default();
+            for (i, body) in log.into_iter().enumerate() {
+                s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
+            }
+            assert_eq!(s.coordinator(), Some(ROOT));
+            who(&s, "/w/dv-1", "/src/r", Utc::now()).1
+        };
+        assert_eq!(lead_of_maker(OWN).as_deref(), Some(OWN));
+        assert_eq!(lead_of_maker(ROOT).as_deref(), Some(DOMAIN));
     }
 
     #[test]
