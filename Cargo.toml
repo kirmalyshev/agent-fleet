@@ -1,6 +1,6 @@
 [package]
 name = "agent-fleet"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Run several AI coding agents at once: start them on GitHub issues, see what each one does, give each task one owner, message them, and find stuck or forgotten work."
@@ -42,8 +42,3 @@ qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 tokio-tungstenite = "0.29"
 # Paused-clock tests (`start_paused`, `time::advance`): exact on a loaded machine (#1246).
 tokio = { version = "1", features = ["test-util"] }
-
-# The dependencies are optimised, also for the tests, which inherit this: built once and cached,
-# they ran CI's tests about 10 s sooner (#1563). Our own crate compiles as before.
-[profile.dev.package."*"]
-opt-level = 2
