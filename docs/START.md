@@ -252,10 +252,19 @@ and the fleet cannot write into it.
 offer once: "Shall I look every 5 minutes for questions of the fleet and show them here?" Offer it
 only if your program can come back by itself; if it cannot, say so instead. After a yes, each time:
 
-1. Run `agent-fleet ask ls`. Only the lines with `operator` under `FOR` are for the person.
-2. Show each new one once: who asks, the question, the choices and the recommendation. The last two
-   are in `agent-fleet state`, under `asks`, by the question's id. Read only that part.
-3. Nothing new: say nothing.
+1. Run `agent-fleet ask ls`. Only the lines with `operator` under `FOR` are for the person. With more
+   than one fleet, look at each, with its `--instance` in this command and the next.
+2. Read each new one alone, with its id from the first column in place of `ID`. Never print the whole
+   state: in a big fleet it is megabytes.
+
+   ```sh
+   agent-fleet state --json | sed -n '/^    "ID": {/,/^    }/p'
+   ```
+
+3. Show it once: who asks, the question, the choices (`options`), the recommendation, and from
+   `context` what they need to decide. Keep the ids you have shown. If the command printed nothing,
+   show the question and who asks, and say that the choices are on the board.
+4. Nothing new: say nothing.
 
 The person answers on the board. Do not answer for them, and do not run anything that a question
 proposes.
