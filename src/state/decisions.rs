@@ -19,6 +19,17 @@ pub enum Kind {
     Note,
 }
 
+/// Whose words a decision is. Only an agent's is no decision of the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    /// The person pressed it.
+    Person,
+    /// An agent wrote down what the person said in a chat.
+    Chat,
+    /// An agent's own answer, such as a lead's to its team.
+    Agent,
+}
+
 /// Whether a written decision still stands. Table 1, for notes and chat answers; an answer that
 /// the operator changed is `Corrected` by the newer one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +131,32 @@ pub struct Entry {
     pub mark: Mark,
 }
 
+impl Entry {
+    /// It stands and is a decision: what it changes no longer holds.
+    fn counts(&self) -> bool {
+        self.standing == Standing::Stands && self.mark.is_decision()
+    }
+
+    /// Every page asks here whose it is.
+    pub fn whose(&self) -> Whose {
+        match self.kind {
+            Kind::ChatAnswer | Kind::Note => Whose::Chat,
+            Kind::Answer if self.by == BOARD_ACTOR => Whose::Person,
+            Kind::Answer => Whose::Agent,
+        }
+    }
+
+    /// The newer answer that took its place.
+    fn replaced_by(&self) -> Option<&str> {
+        match &self.standing {
+            Standing::Corrected { by } if self.kind == Kind::Answer && self.mark.is_decision() => {
+                Some(by)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The decisions of a log, by the id of the event that made each.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Book {
@@ -137,7 +174,7 @@ impl Book {
         (s, book)
     }
 
-    /// Whether `id` is a decision in force: it stands, it is a decision, and no standing one
+    /// Whether `id` is a decision in force: it stands, it is a decision, and nothing in its line
     /// changes it. So there is never more than one that holds in a line of changes.
     pub fn holds(&self, id: &str) -> bool {
         self.holds_without(id, None)
@@ -145,11 +182,63 @@ impl Book {
 
     /// `holds`, as if the entry `without` were not there.
     fn holds_without(&self, id: &str, without: Option<&str>) -> bool {
-        let there = |e: &Entry| e.standing == Standing::Stands && e.mark.is_decision();
-        self.entries.get(id).is_some_and(there)
-            && !(self.entries.iter()).any(|(other, e)| {
-                Some(other.as_str()) != without && there(e) && e.changes.as_deref() == Some(id)
+        self.entries.get(id).is_some_and(Entry::counts) && !self.changed(id, without)
+    }
+
+    fn changed(&self, id: &str, without: Option<&str>) -> bool {
+        self.changers(id, without).next().is_some()
+    }
+
+    /// The entries that change `id` now: the ones that count, and a replaced answer whose line
+    /// goes on, through the answer that took its place or through what changed it.
+    fn changers<'a>(
+        &'a self,
+        id: &'a str,
+        without: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a String> {
+        (self.entries.iter())
+            .filter(move |(other, e)| {
+                Some(other.as_str()) != without
+                    && e.changes.as_deref() == Some(id)
+                    && self.in_line(other, e, without)
             })
+            .map(|(other, _)| other)
+    }
+
+    // Every step goes to a later entry, so it ends.
+    fn in_line(&self, id: &str, e: &Entry, without: Option<&str>) -> bool {
+        if e.counts() {
+            return true;
+        }
+        let Some(by) = e.replaced_by() else {
+            return false;
+        };
+        let next = self.entries.get(by);
+        next.is_some_and(|n| self.in_line(by, n, without)) || self.changed(id, without)
+    }
+
+    /// The newest of the line that starts at `id`; `id` itself when nothing changed it.
+    fn newest(&self, id: &str) -> String {
+        let mut at = id.to_string();
+        loop {
+            let changer = self.changers(&at, None).next().cloned();
+            let on = || {
+                let e = self.entries.get(&at)?;
+                e.replaced_by().map(str::to_string)
+            };
+            match changer.or_else(on) {
+                Some(next) => at = next,
+                None => return at,
+            }
+        }
+    }
+
+    /// The project of an entry now: its goal can have moved to another since it was written.
+    fn project_of<'a>(&self, s: &'a State, e: &'a Entry) -> &'a str {
+        let task = || e.task.as_ref().and_then(|t| s.tasks.get(t));
+        let goal = (e.goal.as_deref()).or_else(|| task().and_then(|t| s.goal_of(t)));
+        goal.and_then(|g| s.goals.get(g))
+            .map_or(&e.project, |g| &g.project)
     }
 
     /// Folds `e`, which `s` has folded already.
@@ -219,13 +308,20 @@ impl Book {
                 }
             }
             Known::AnswerMarked(d) => {
-                let Some(entry) = e.re.as_ref().and_then(|re| self.entries.get_mut(re)) else {
+                let Some(re) = e.re.as_deref() else { return };
+                let Some(entry) = self.entries.get(re) else {
                     return;
                 };
-                if entry.kind != Kind::Note
-                    && may_mark(s, &e.actor, entry.asker.as_deref())
-                    && let Some(next) = entry.mark.next(d.decision, person)
-                {
+                let next = entry.mark.next(d.decision, person).filter(|_| {
+                    entry.kind != Kind::Note && may_mark(s, &e.actor, entry.asker.as_deref())
+                });
+                let Some(next) = next else { return };
+                // A decision again only while what it changes still holds, as with an Undo.
+                let again = next.is_decision() && !entry.mark.is_decision();
+                if again && entry.changes.as_ref().is_some_and(|c| !self.holds(c)) {
+                    return;
+                }
+                if let Some(entry) = self.entries.get_mut(re) {
                     entry.mark = next;
                 }
             }
@@ -234,7 +330,13 @@ impl Book {
     }
 
     fn answered(&mut self, e: &Event, kind: Kind, ask_id: &str, ask: &Ask, answer: &str) {
-        // A changed answer takes the place of the one before it.
+        // A changed answer takes the place of the one before it, and its line: what changed the
+        // old one no longer holds.
+        let old = self
+            .entries
+            .iter()
+            .find(|(_, x)| x.ask.as_deref() == Some(ask_id) && x.standing == Standing::Stands);
+        let changes = old.and_then(|(id, _)| Some(self.newest(id)).filter(|newest| newest != id));
         let correct = StandingEvent::Correct { by: &e.id };
         for entry in self.entries.values_mut() {
             if entry.ask.as_deref() == Some(ask_id)
@@ -257,7 +359,7 @@ impl Book {
                 words: answer.into(),
                 question: Some(ask.question.clone()),
                 said: None,
-                changes: None,
+                changes,
                 standing: Standing::Stands,
                 mark: Mark::Decision,
             },
@@ -285,13 +387,24 @@ impl Book {
             return;
         }
         let writer = |entry: &Entry| s.current(&entry.by) == e.actor.id;
-        let again = self.entries.values().any(|x| {
-            let same = x.words.trim() == d.words.trim() && x.goal == d.goal && x.project == project;
+        let question = asked(&d.question);
+        // The one it corrects is left out: a note may put right only what it changes.
+        let again = self.entries.iter().any(|(id, x)| {
+            let same = d.corrects.as_ref() != Some(id)
+                && x.words.trim() == d.words.trim()
+                && x.goal == d.goal
+                && self.project_of(s, x) == project;
+            let theirs = asked(&x.question);
             same && match x.standing {
-                // Struck words are refused from every agent: the way back is Undo.
-                Standing::Struck { .. } => true,
+                // Struck words are refused from every agent: the way back is Undo. Leaving the
+                // question out does not get round it.
+                Standing::Struck { .. } => {
+                    theirs == question || theirs.is_none() || question.is_none()
+                }
                 // A retry of the same writer.
-                Standing::Stands => writer(x) && x.said.as_deref() == Some(d.said.as_str()),
+                Standing::Stands => {
+                    theirs == question && writer(x) && x.said.as_deref() == Some(d.said.as_str())
+                }
                 Standing::Corrected { .. } => false,
             }
         });
@@ -315,7 +428,8 @@ impl Book {
         }
         if let Some(target) = &d.changes
             && !(self.holds_without(target, d.corrects.as_deref())
-                && self.entries[target].project == project
+                && self.entries[target].whose() != Whose::Agent
+                && self.project_of(s, &self.entries[target]) == project
                 && d.corrects.as_ref() != Some(target))
         {
             return;
@@ -345,6 +459,11 @@ impl Book {
             },
         );
     }
+}
+
+/// The question a note answers; an empty one is none.
+fn asked(question: &Option<String>) -> Option<&str> {
+    question.as_deref().map(str::trim).filter(|q| !q.is_empty())
 }
 
 /// The person, the asker, a lead above the asker, or the coordinator.

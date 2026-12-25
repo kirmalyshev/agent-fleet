@@ -405,6 +405,124 @@ fn every_decision_event_is_written_only_as_the_protocol_says() {
         assert!(!parse(PERSON, body.clone(), None), "needs re");
         assert!(!parse(LEAD, body, re), "the person's");
     }
+    for bad in ["", "x", &new_id().to_lowercase(), &"1".repeat(1000)] {
+        assert!(!parse(LEAD, changing("a", bad), None), "{bad}");
+        assert!(!parse(LEAD, correcting("a", bad), None), "{bad}");
+    }
+    assert!(parse(LEAD, changing("a", &new_id()), None));
     assert!(parse(LEAD, marked(true), re));
     assert!(!parse(LEAD, marked(true), None));
+}
+
+fn asking(words: &str, question: Option<&str>) -> Known {
+    Known::DecisionNoted(DecisionNoted {
+        question: question.map(str::to_string),
+        ..note(words)
+    })
+}
+
+#[test]
+fn a_changed_answer_takes_over_the_line_of_the_old_one() {
+    for chain in [false, true] {
+        let mut l = Log::new();
+        let (ask, a1) = l.answered("A1");
+        let mut newest = l.say(LEAD, changing("B", &a1));
+        if chain {
+            newest = l.say(LEAD, changing("C", &newest));
+        }
+        let a2 = l.re(PERSON, answer_of("A2"), ask.as_str());
+        assert_eq!(l.holding(), ["A2"], "{chain}");
+        assert_eq!(l.book.entries[&a2].changes.as_ref(), Some(&newest));
+        // Only a comment: what it changed holds again, and only that.
+        l.re(PERSON, marked(false), a2.as_str());
+        assert_eq!(l.holding(), [if chain { "C" } else { "B" }]);
+        l.re(PERSON, marked(true), a2.as_str());
+        assert_eq!(l.holding(), ["A2"]);
+        // Changed once more while it is a comment: it does not come back beside that.
+        l.re(PERSON, marked(false), a2.as_str());
+        l.say(LEAD, changing("D", &newest));
+        l.refused(PERSON, marked(true), a2.as_str());
+        assert_eq!(l.holding(), ["D"]);
+    }
+}
+
+#[test]
+fn an_answer_changed_twice_keeps_one_of_its_line_holding() {
+    let mut l = Log::new();
+    let (_, a0) = l.answered("A0");
+    // A second question whose answer a note turns into the line of the first.
+    let (ask, a1) = l.answered("A1");
+    let b = l.say(LEAD, changing("B", &a1));
+    l.re(PERSON, answer_of("A2"), ask.as_str());
+    l.re(PERSON, answer_of("A3"), ask.as_str());
+    assert_eq!(l.holding(), ["A0", "A3"]);
+    l.refused(LEAD, changing("X", &b), None);
+    l.refused(LEAD, changing("X", &a1), None);
+    l.say(LEAD, changing("E", &a0));
+    assert_eq!(l.holding(), ["A3", "E"]);
+}
+
+#[test]
+fn the_question_is_part_of_what_makes_two_notes_the_same() {
+    let mut l = Log::new();
+    let first = l.say(LEAD, asking("Yes.", Some("Ship it?")));
+    l.say(LEAD, asking("Yes.", Some("And the docs?")));
+    l.refused(LEAD, asking("Yes.", Some("Ship it?")), None);
+    assert_eq!(l.holding(), ["Yes.", "Yes."]);
+    l.re(PERSON, struck(), first.as_str());
+    // The struck question, or none at all.
+    l.refused(ROOT, asking("Yes.", Some("Ship it?")), None);
+    l.refused(ROOT, asking("Yes.", None), None);
+    l.say(ROOT, asking("Yes.", Some("Another one?")));
+    assert_eq!(l.holding(), ["Yes.", "Yes."]);
+
+    let mut l = Log::new();
+    let bare = l.say(LEAD, asking("No.", None));
+    l.re(PERSON, struck(), bare.as_str());
+    l.refused(LEAD, asking("No.", Some("Now?")), None);
+}
+
+#[test]
+fn a_note_may_put_right_only_what_it_changes() {
+    let mut l = Log::new();
+    let a = l.say(LEAD, noted("A"));
+    let c = l.say(LEAD, noted("C"));
+    let b = l.say(LEAD, changing("B", &a));
+    let again = Known::DecisionNoted(DecisionNoted {
+        corrects: Some(b),
+        changes: Some(c),
+        ..note("B")
+    });
+    l.say(LEAD, again);
+    assert_eq!(l.holding(), ["A", "B"]);
+}
+
+#[test]
+fn a_goal_that_moved_to_another_project_takes_its_decisions_along() {
+    let mut l = Log::new();
+    let a = l.say(LEAD, noted("A"));
+    let moved = Known::GoalMoved(GoalMoved {
+        goal: G.into(),
+        project: "q".into(),
+    });
+    l.say(ROOT, moved);
+    l.say(LEAD, changing("B", &a));
+    assert_eq!(l.holding(), ["B"]);
+}
+
+#[test]
+fn an_agents_answer_is_no_decision_of_the_person_and_no_note_changes_it() {
+    let mut l = Log::new();
+    let Known::AskRaised(mut to_lead) = raised() else {
+        unreachable!()
+    };
+    to_lead.addressee = Some(LEAD.into());
+    let ask = l.say(WORKER, Known::AskRaised(to_lead));
+    let by_lead = l.re(LEAD, answer_of("rebase"), ask.as_str());
+    assert_eq!(l.book.entries[&by_lead].whose(), Whose::Agent);
+    l.refused(LEAD, changing("B", &by_lead), None);
+    let (_, pressed) = l.answered("yes");
+    assert_eq!(l.book.entries[&pressed].whose(), Whose::Person);
+    let chat = l.say(LEAD, noted("said"));
+    assert_eq!(l.book.entries[&chat].whose(), Whose::Chat);
 }

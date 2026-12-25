@@ -3601,6 +3601,17 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "{goal:?} is not a goal id (goal:<slug> of a-z, 0-9 and -)"
         )));
     }
+    if let Known::DecisionNoted(d) = &e.body {
+        for (field, id) in [("corrects", &d.corrects), ("changes", &d.changes)] {
+            if let Some(id) = id
+                && !is_canonical_ulid(id)
+            {
+                return Err(Reject::BadRequest(format!(
+                    "{field} {id:?} is not an event id"
+                )));
+            }
+        }
+    }
     if let Some((field, max)) = over_goal_limit(&e.body) {
         let what = if field == "reached" && max == MAX_REACHED {
             "lines"

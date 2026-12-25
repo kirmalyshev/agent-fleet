@@ -553,15 +553,24 @@ A note (`decision.noted`) and an answer told in chat (`ask.withdrawn` with `answ
 | stands | `decision.struck` | the person | struck |
 | struck | `decision.restored` that names this strike | the person | stands |
 
+An answer of an agent, such as a lead's to its team, is no decision of the person: `Entry::whose`
+says whether the person pressed it, it was said in chat, or it is an agent's, and no note changes
+an agent's. `corrects` and `changes` are event ids, in the one spelling the log writes.
+
 An answer is a decision until `answer.marked` says it is a comment, and back. Once the person has
-marked it, only they do. An answer the operator changes is corrected by the newer one.
+marked it, only they do. An answer the operator changes is corrected by the newer one, which takes
+over its line: when a standing note had changed the old answer, the newer one changes what holds in
+that line now, as the newest word of the person wins. Such an answer is made a decision again only
+while what it changes still holds.
 
 A decision **holds** when it stands, is a decision, and no standing one names it in `changes`. Only
 one that holds can be changed, corrected or struck out, `changes` names one of the same project,
 and a strike is taken back only while what the note changes still holds. So one decision of a line
 of changes holds at most. A note that corrects another takes its place: it changes what that one
-changed. The same words for the same goal or project write nothing while the writer's note stands,
-and struck words are refused from every agent.
+changed. A retry writes nothing: the same words, question, goal or project, `said` and writer as a
+standing note, the one named in `corrects` aside. Struck words are refused from every agent for the
+same goal or project when the question is the same, or one of the two has none. A goal's decisions
+are of the project the goal is in now.
 
 ## Rules the hub enforces
 
