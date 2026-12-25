@@ -3,17 +3,18 @@
 //! marks the tree, a lead removes what nothing needs, and the operator's answer on the card goes
 //! to the root coordinator.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration as Wait, Instant, SystemTime};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{AskRaised, AskWithdrawn, Known, MsgSent};
+use crate::event::{ActorKind, AskRaised, AskWithdrawn, GiveupResult, Known, MsgSent};
 use crate::host::Host;
-use crate::state::{AskState, State, Worktree};
+use crate::mux::Mux;
+use crate::state::{AskState, Giveup, State, Worktree};
 
 /// How long the one asked has before the next is.
 const ANSWER_IN: Duration = Duration::minutes(30);
@@ -283,6 +284,99 @@ pub fn may_give_up(
         return Err(format!("{tree} has an owner now, or is not in the scan"));
     }
     clean_and_pushed(Path::new(&tree))
+}
+
+/// How old a `giveup.requested` may be and still be carried out: one that waited for its host
+/// longer is asked again by whoever still means it.
+const GIVEUP_WAIT: Duration = Duration::minutes(10);
+
+/// `retire --worktree <path> --give-up` on this host: `may_give_up`, the idle shells' panes, then
+/// the retire. Whether the tree went, and what to print.
+pub async fn give_up(
+    s: &State,
+    host: &str,
+    data_dir: &Path,
+    machine: Option<PathBuf>,
+    mux: Option<&Mux>,
+    path: &str,
+    caller: Option<&str>,
+) -> (bool, String) {
+    let tree = crate::scan::real(path);
+    let cleared = match may_give_up(s, host, data_dir, &tree, caller) {
+        Ok(()) => crate::retire::close_idle_shells(mux, &tree).await,
+        Err(why) => Err(why),
+    };
+    let left = match cleared {
+        Ok(left) => left,
+        Err(why) => return (false, format!("{why}; nothing removed")),
+    };
+    let done = crate::retire::run_path(&crate::retire::PathArgs {
+        state: s,
+        wt: &tree,
+        host,
+        decide: None,
+        machine,
+        data_dir,
+        rule: false,
+        given_up: Some(&left),
+        prs: &crate::retire::gh_prs,
+    })
+    .await;
+    let mut text = done.text;
+    for pid in left.iter().filter(|_| done.ok) {
+        text += &format!("\nleft running: an idle shell outside every herdr pane (pid {pid})");
+    }
+    (done.ok, text)
+}
+
+/// The answer to one `giveup.requested` of this host.
+async fn answer_giveup(
+    s: &State,
+    g: &Giveup,
+    data_dir: &Path,
+    machine: Option<PathBuf>,
+    mux: Option<&Mux>,
+    now: DateTime<Utc>,
+) -> (bool, String) {
+    let path = g.request.path.as_str();
+    if now - g.since > GIVEUP_WAIT {
+        return (
+            false,
+            format!("{path}: asked too long ago; nothing removed"),
+        );
+    }
+    // A host that restarted between the removal and its answer.
+    if !Path::new(path).exists() {
+        return (true, format!("{path} is gone"));
+    }
+    // A person at a shell writes as their host: only the operator's give up lets them.
+    let caller = (g.by_kind == ActorKind::Agent).then_some(g.by.as_str());
+    give_up(s, &g.request.host, data_dir, machine, mux, path, caller).await
+}
+
+/// The host's side of `giveup.requested`: each asked of this host and unanswered, once.
+pub async fn serve_giveups(host: &Host, seen: &mut BTreeSet<String>) {
+    let Ok(view) = host.view() else { return };
+    let due = view.state.giveups.iter().filter(|(id, g)| {
+        g.request.host == host.cfg.host && g.result.is_none() && !seen.contains(*id)
+    });
+    for (id, g) in due.collect::<Vec<_>>() {
+        let Some(_busy) = host.busy_guard(format!("give-up of {}", g.request.path)) else {
+            continue;
+        };
+        seen.insert(id.clone());
+        let (ok, text) = answer_giveup(
+            &view.state,
+            g,
+            &host.cfg.data_dir,
+            host.cfg.config_dir.clone(),
+            Some(&host.cfg.mux),
+            Utc::now(),
+        )
+        .await;
+        let result = Known::GiveupResult(GiveupResult { ok, text });
+        host.publish(host.presence(result).re(id)).await;
+    }
 }
 
 /// Nothing is lost with the tree: no change and no commit that no remote has.
@@ -992,8 +1086,8 @@ mod tests {
         assert!(clean_and_pushed(&tree).is_err(), "an untracked file");
     }
 
-    #[test]
-    fn a_give_up_needs_the_record_and_a_tree_that_still_has_no_owner() {
+    /// A clean, pushed, detached tree nobody owns, and the state host `h` scanned it into.
+    fn nobodys_tree() -> (tempfile::TempDir, PathBuf, String, State) {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let co = root.join("co");
@@ -1022,6 +1116,12 @@ mod tests {
         let body = Known::WorktreeState(serde_json::from_value(body).unwrap());
         let mut s = State::default();
         s.apply(&event("t", 0, ActorKind::Host, body, None));
+        (d, root, tree, s)
+    }
+
+    #[test]
+    fn a_give_up_needs_the_record_and_a_tree_that_still_has_no_owner() {
+        let (_d, root, tree, s) = nobodys_tree();
         let may = || may_give_up(&s, "h", &root, &tree, None);
         let why = may().unwrap_err();
         assert!(why.contains("ownerless.json"), "{why}");
@@ -1036,6 +1136,49 @@ mod tests {
         std::fs::write(gitdir.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-1").unwrap();
         let why = may().unwrap_err();
         assert!(why.contains("has an owner now"), "{why}");
+    }
+
+    /// #1830: a request from another host is carried out on the same record, for the asker the
+    /// event names, and not once it is old.
+    #[tokio::test]
+    async fn a_give_up_asked_through_the_hub_is_checked_against_the_asker() {
+        let (_d, root, tree, s) = nobodys_tree();
+        let mut ledger = Ledger::default();
+        let asked = Stage::Lead {
+            to: "agent:other/s/lead".into(),
+            at: Utc::now(),
+        };
+        ledger.trees.insert(tree.clone(), asked);
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        let now = Utc::now();
+        let ask = |by: &str, since| Giveup {
+            request: crate::event::GiveupRequested {
+                host: "h".into(),
+                path: tree.clone(),
+            },
+            by: by.into(),
+            by_kind: ActorKind::Agent,
+            since,
+            result: None,
+        };
+        for (g, why) in [
+            (ask("agent:other/s/dv-1", now), "only the one asked"),
+            (
+                ask("agent:other/s/lead", now - GIVEUP_WAIT * 2),
+                "too long ago",
+            ),
+        ] {
+            let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+            assert!(!ok && text.contains(why), "{text}");
+            assert!(Path::new(&tree).exists());
+        }
+        let g = ask("agent:other/s/lead", now);
+        let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+        assert!(ok, "{text}");
+        assert!(!Path::new(&tree).exists(), "{text}");
+        let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+        assert!(ok && text.ends_with("is gone"), "{text}");
     }
 
     #[test]

@@ -321,6 +321,10 @@ pub enum Known {
     RestartRequested(RestartRequested),
     #[serde(rename = "restart.result")]
     RestartResult(RestartResult),
+    #[serde(rename = "giveup.requested")]
+    GiveupRequested(GiveupRequested),
+    #[serde(rename = "giveup.result")]
+    GiveupResult(GiveupResult),
     #[serde(rename = "trees.requested")]
     TreesRequested(TreesRequested),
     #[serde(rename = "trees.result")]
@@ -2142,6 +2146,26 @@ pub struct RetireResult {
     pub text: String,
 }
 
+/// A give-up of a tree nobody owns (#1830), asked of the host the tree is on. That host checks
+/// the event's actor against its own record, as for `retire --worktree --give-up` run there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GiveupRequested {
+    pub host: String,
+    /// The tree, as that host spells it.
+    pub path: String,
+}
+
+/// The `giveup.requested` named by `re`, answered by the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GiveupResult {
+    /// Whether the tree is gone.
+    pub ok: bool,
+    /// What `retire` prints on that host.
+    pub text: String,
+}
+
 /// `agent-fleet restart` asks the agent's host to end its program and resume the same session
 /// in the same pane.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2745,6 +2769,8 @@ impl Known {
             Self::RetireResult(_) => "retire.result",
             Self::RestartRequested(_) => "restart.requested",
             Self::RestartResult(_) => "restart.result",
+            Self::GiveupRequested(_) => "giveup.requested",
+            Self::GiveupResult(_) => "giveup.result",
             Self::TreesRequested(_) => "trees.requested",
             Self::TreesResult(_) => "trees.result",
             Self::MergeRequested(_) => "merge.requested",
@@ -2835,13 +2861,14 @@ impl Known {
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_)
             | Self::SweepResult(_)
+            | Self::GiveupResult(_)
             | Self::SweepKept(_)
             | Self::DiskFreed(_)
             | Self::TokensUsed(_)
             | Self::JobStarted(_)
             | Self::JobEnded(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
-            Self::RestartRequested(_) => &[Agent, Host],
+            Self::RestartRequested(_) | Self::GiveupRequested(_) => &[Agent, Host],
             Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
@@ -2901,6 +2928,7 @@ impl Known {
                 | Self::SpawnUnqueued(_)
                 | Self::SpawnRetry(_)
                 | Self::RetireResult(_)
+                | Self::GiveupResult(_)
                 | Self::TreesResult(_)
                 | Self::MergeWaiting(_)
                 | Self::MergeStarted(_)

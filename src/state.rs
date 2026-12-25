@@ -24,6 +24,7 @@ use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
 pub use given::{BOARD_TASK, GivenWork, Outcome};
+pub use giveups::Giveup;
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -36,6 +37,7 @@ mod episodes;
 mod first_steps;
 mod gates;
 mod given;
+mod giveups;
 mod jobs;
 mod leads;
 mod mail;
@@ -277,6 +279,9 @@ pub struct State {
     /// `restart.requested` and its answer, keyed by the request's event id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restarts: BTreeMap<String, Restart>,
+    /// `giveup.requested` and its answer, keyed by the request's event id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub giveups: BTreeMap<String, Giveup>,
     /// Each up agent's stall push/escalation ladder (`Classified -> Pushed -> Escalated`),
     /// keyed by full agent id and guarded by its `agent.up` session; absent is `Ladder::None`.
     /// `crate::stall::next_ladder` is its only transition table (#659).
@@ -2280,6 +2285,7 @@ impl State {
                 self.fold_jobs(e, k)
             }
             Known::RestartRequested(_) | Known::RestartResult(_) => self.fold_restarts(e, k),
+            Known::GiveupRequested(_) | Known::GiveupResult(_) => self.fold_giveups(e, k),
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
                 if let Some(q) = Quota::next(self.quotas.get(&key), d, ts) {
@@ -8063,6 +8069,7 @@ mod tests {
             include_str!("state/batches.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
+            include_str!("state/giveups.rs"),
             include_str!("state/jobs.rs"),
             include_str!("state/leads.rs"),
             include_str!("state/org.rs"),
