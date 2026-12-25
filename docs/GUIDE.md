@@ -116,8 +116,14 @@ is not a working default, and whether Orca detects it is untested. Cursor's CLI,
 `cursor-agent`, gets a `cursor` profile in the same way ([Cursor agents](#cursor-agents)). It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
-into each other's panes. Edit the two files, then start the hub and the host
-([step 3](START.md#step-3-start-the-hub-and-the-host)).
+into each other's panes. Edit the two files if you want other rules.
+
+`agent-fleet setup` does `init` and the rest
+([step 3](START.md#step-3-set-the-fleet-up)): the hub and the host in panes of a `fleet hub` and a
+`fleet host` workspace, the repository, the coordinator, the board. Run it again after a restart of
+the machine: it starts what is down. `--check` only looks. `--remove` closes the panes `setup` made,
+each only while the process it started is proven to be in it (pid and start time), and the
+coordinator only after a yes typed in a terminal; the settings, log, token and worktrees stay.
 
 Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
 `coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
@@ -415,9 +421,10 @@ without it. The scripts get the host process's `PATH`.
 Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
 decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
 work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
-found by its place it also refuses a locked worktree and commits on no branch. The script has to
-see to the rest itself: stop the processes it started, drop its databases and containers, and
-remove the worktree.
+found by its place it also refuses a locked worktree, commits on no branch, and a tree an agent
+or a shell stands in (a login shell, or one started with no arguments). The script has to see to
+the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
+stop the processes it started, drop its databases and containers, and remove the worktree.
 
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
@@ -1738,7 +1745,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
-| `setup` | Look at this machine and its fleet: each thing in one line, with a check mark or what fixes it. Changes nothing; exits 1 while something is to fix |
+| `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--check` only looks; `--remove` takes away what it started |
 | `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
@@ -1760,6 +1767,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it) |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
+| `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |
 | `claim-tree` | Claim a worktree you made on another host (over ssh) as yours: `retire` names it in its answer, and removes nothing on the claim. Only an agent may claim, for itself |
 | `rename` | Rename a live agent in the hub and in herdr together: `ps`, doorbells and `tell` use the new name, the old one still reaches it, and its task, roles, keeps and PR stay with it. Its worktree and branch keep their names. The agent itself, its lead chain, its own domain's lead or the root coordinator may; a name already up or still named by a record, one herdr refuses, or an agent on a host too old to follow renames is refused. A name only earlier sessions of the same job left is taken over with its records. So is one only this same session's own tells name, from a time its herdr pane alone was called so |

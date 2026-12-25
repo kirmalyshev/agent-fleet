@@ -171,7 +171,6 @@ herdr session list
 ```sh
 brew install kirmalyshev/tap/agent-fleet
 agent-fleet --version
-agent-fleet init
 ```
 
 Give the full name: Homebrew trusts a third-party formula asked for that way. An update is
@@ -187,104 +186,42 @@ git clone https://github.com/kirmalyshev/agent-fleet ~/fleet/agent-fleet
 cd ~/fleet/agent-fleet
 cargo install --locked --path .
 agent-fleet --version
-agent-fleet init
 ```
 
 The build takes some minutes; if your program limits how long a command may run, run it in the
 background. Any folder that stays will do; keep the clone, updates are built from it. If `agent-fleet` is not found, add
 `~/.cargo/bin` to `PATH`.
 
-Either way:
+### Step 3. Set the fleet up
 
-`init` ends with a list of next steps. Follow this page instead; it does the same in more detail.
-
-### Step 3. Start the hub and the host
-
-The **hub** keeps the fleet's log. The **host** watches this machine's agents. Both run in herdr
-panes, so they stay when you or the person leave.
-
-If `herdr session list` shows no running session, start one:
+Tell the person first: if the program is Claude Code and the folder is new to it, it asks whether to
+trust the folder, and that answer is theirs. Then, with `<program>` the agent program they have and
+are signed in to (`claude`, `omp`, `codex`, `devin` or `agy`):
 
 ```sh
-nohup herdr server > /dev/null 2>&1 &
+agent-fleet setup --repo OWNER/NAME --checkout <checkout of OWNER/NAME> --program <program>
 ```
 
-Make a workspace. The answer is JSON; the pane is `result.root_pane.pane_id`, such as `w1:p1`:
+No checkout yet: `gh repo clone OWNER/NAME`, in a folder the person agrees to.
 
-```sh
-herdr workspace create --label fleet --no-focus
-herdr pane run <pane> "agent-fleet hub"
-herdr pane read <pane>
-```
+`setup` writes the settings, starts the **hub** (it keeps the fleet's log) and the **host** (it
+watches this machine's agents) in herdr panes, connects the repository and starts the
+**coordinator**. It proves each step before the next, installs nothing and signs in nowhere. With
+no terminal of the person's own it asks nothing.
 
-- It must say `listening on` and an address.
-- `command not found`, or another copy of the program answers: use the full path in the panes,
-  `~/.cargo/bin/agent-fleet` for a build from source, `$(brew --prefix)/bin/agent-fleet` with
-  Homebrew.
-- `Address already in use`: another program has port 7710. Leave it alone, and take another port:
-  `agent-fleet hub --listen 127.0.0.1:7711`. The other commands find it by themselves.
+- Each line must have a `✓`. A `✗` says what fixes it: do that, and run the command again. What
+  is done stays.
+- The coordinator has not taken its role: ask the person to run `herdr`, open the workspace
+  `coordinator` and answer what it asks. Do not answer it yourself. Then run `setup` again.
+- Port 7710 is taken by another program: add `--port 7711`.
+- `agent-fleet setup --check` only looks, and changes nothing.
 
-Then the host, in a second pane (`result.pane.pane_id`):
+After a restart of the machine, run `agent-fleet setup` again: it brings the fleet back. If the
+person wants that by itself, ask, then follow
+[Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services). What `setup` started,
+`agent-fleet setup --remove` takes away.
 
-```sh
-herdr pane split <pane> --direction right --no-focus
-herdr pane run <second pane> "agent-fleet host"
-agent-fleet ps
-```
-
-`agent-fleet ps` must list this machine under `HOSTS`. If not, read the second pane.
-
-After a restart of the machine, both must be started again. If the person wants that by itself, ask,
-then follow [Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services).
-
-### Step 4. Connect the repository
-
-```sh
-cd <checkout of OWNER/NAME>
-agent-fleet repo add OWNER/NAME
-agent-fleet repo ls
-```
-
-No checkout yet: `gh repo clone OWNER/NAME`, in a folder the person agrees to. `repo add` refuses a
-folder whose `origin` is another repository: find the right checkout, do not change `origin`.
-
-### Step 5. Start the coordinator
-
-If `agent-fleet ps` already shows a `coordinator`, go to step 6. Otherwise take the first program
-on this list that the person has and is signed in to.
-
-**Claude Code.** In a folder that is new to it, Claude Code first asks whether to trust the folder,
-and the coordinator waits for the answer. Tell the person now that this question comes and that the
-answer is theirs. Then make a pane in the repository and start it there (for several repositories,
-`[coordinator] cwd` in [GUIDE.md](GUIDE.md) names one folder above them):
-
-```sh
-herdr workspace create --label coordinator --cwd <checkout> --no-focus
-agent-fleet coordinator claude --pane <pane>
-herdr pane read <pane>
-```
-
-If the pane shows the question, ask them to run `herdr`, open the workspace `coordinator` and
-answer. Do not answer it yourself.
-
-**Oh My Pi.** The same, but run the command in the pane:
-
-```sh
-herdr workspace create --label coordinator --cwd <checkout> --no-focus
-herdr pane run <pane> "agent-fleet coordinator omp"
-```
-
-**Codex, Devin or Antigravity.** The fleet starts it, and it gets the coordinator's text as its
-first message. `--profile` is `codex`, `devin` or `agy`:
-
-```sh
-agent-fleet spawn OWNER/NAME --title coordinator --name coordinator --level root-coordinator --profile codex --as agent:<hostname>/default/me
-```
-
-Check: `agent-fleet ps` shows `coordinator` with the role `root-coordinator`. That can take a
-minute.
-
-### Step 6. Give the person the board
+### Step 4. Give the person the board
 
 ```sh
 agent-fleet ui --url
@@ -296,7 +233,8 @@ This prints the address without the token. Tell the person:
 2. The coordinator is on the board. Tell it what you want.
 3. Questions for you come to **Inbox**.
 4. What still waits for them, such as a sign-in or the question about the folder.
-5. What you started and in which herdr workspaces, and that workers run without asking (`fleet.toml`).
+5. What you started and in which herdr workspaces, that `agent-fleet setup` brings it back after a
+   restart, and that workers run without asking (`fleet.toml`).
 
 If this machine is a server they reach over ssh, give them the steps in
 [The hub on your own server](../README.md#the-hub-on-your-own-server). They run them, not you.
@@ -344,7 +282,7 @@ other in its place, in quotes. All of this is for the default instance.
 
 ### B. Install
 
-Do [step 2](#step-2-install) here. `init` writes this machine's own `fleet.toml`, with the
+Do [step 2](#step-2-install) here, then `agent-fleet init`. It writes this machine's own `fleet.toml`, with the
 programs found here. If `agent-fleet --version` differs much from the first machine's, tell the
 person. Do not start a hub here.
 
@@ -352,8 +290,8 @@ person. Do not start a hub here.
 
 The hub listens on loopback and speaks plain HTTP. Keep it so, and take an SSH tunnel. If
 `SESSION` is not `default`, start herdr here as `nohup herdr --session SESSION server > /dev/null
-2>&1 &`, and give every `herdr` command `--session SESSION`. If it is `default`, start it as in
-[step 3](#step-3-start-the-hub-and-the-host).
+2>&1 &`, and give every `herdr` command `--session SESSION`. If it is `default`, the same without
+`--session`. Do not run `agent-fleet setup` here: it is for the machine of the hub.
 
 ```sh
 herdr workspace create --label fleet --no-focus
@@ -457,8 +395,9 @@ run too after a restart of this machine.
 
 ### F. Connect the repository
 
-Do [step 4](#step-4-connect-the-repository) here. A host runs spawns only in the checkouts
-connected on its own machine.
+Here, run `agent-fleet repo add OWNER/NAME` in the checkout, then `agent-fleet repo ls`. `repo add`
+refuses a folder whose `origin` is another repository: find the right checkout, do not change
+`origin`. A host runs spawns only in the checkouts connected on its own machine.
 
 ### G. The person signs in
 

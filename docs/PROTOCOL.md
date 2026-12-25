@@ -3404,7 +3404,12 @@ create that fails on an existing branch is retried once after reclaiming it, and
 holds no work — no commit the remotes lack, a clean tree. A new worktree also gets the spawn's
 marker (`agent-fleet`, naming the agent) in its git admin dir — `…/.git/worktrees/<name>/`,
 where `git status` never looks: the durable proof the fleet made the tree, which outlives the
-spawn record's day and even an `rm -rf` of the tree itself. With `worktree` set on the request (a
+spawn record's day and even an `rm -rf` of the tree itself. A tree with no mark can be claimed
+(`agent-fleet worktree claim <path>`, in the agent's pane): the mark is written only when the
+asking Claude session's transcript has a shell command that adds or creates a worktree, run just
+before the tree was made — within 15 minutes when it names the tree's path, within 1 when its
+path cannot be read from the text (a variable, herdr choosing it), and never when every path it
+names is another (#1830). With `worktree` set on the request (a
 handoff), it opens a `workspace.create` there instead and never removes the worktree. A
 handoff checks its tree before `spawn.requested` (#779): on the agent's host the disk says
 whether the recorded tree is live, elsewhere the host's scan in the fold does (once two scans ran

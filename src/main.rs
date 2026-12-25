@@ -112,6 +112,7 @@ use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
     ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
+    WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;
@@ -190,6 +191,17 @@ async fn main() -> Result<()> {
             ApiCmd::Fold { db, since_ms } => println!("{}", replay::fold(db, *since_ms)?),
             ApiCmd::Replay { db, days, against } => replay::run_replay(db, *days, against)?,
         }
+        return Ok(());
+    }
+    if let Cmd::Worktree {
+        cmd: WorktreeCmd::Claim { path },
+    } = &cli.cmd
+    {
+        let paths = Paths::from_env(&cli.instance)?;
+        let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+        let path = path.to_string_lossy();
+        let said = born::claim(&paths, hub, token, &host_name(&cli), &path).await?;
+        println!("{said}");
         return Ok(());
     }
     if let Cmd::Hook { cmd } = &cli.cmd {
@@ -381,10 +393,31 @@ async fn main() -> Result<()> {
         let paths = Paths::resolve(&cli.instance)?;
         return cli::coordinator::repo_check(&Ctx { cli, paths }, repo).await;
     }
-    // Before the context: `--check` only looks, and makes no data dir.
-    if let Cmd::Setup { .. } = cli.cmd {
+    // Before the context: no data dir is made before `setup` changes something.
+    if let Cmd::Setup {
+        check,
+        remove,
+        repo,
+        checkout,
+        program,
+        session,
+        port,
+    } = &cli.cmd
+    {
+        let answers = cli::onboard::Answers {
+            repo: repo.clone(),
+            checkout: checkout.clone(),
+            program: program.clone(),
+            session: session.clone(),
+            port: *port,
+        };
+        let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
-        return cli::onboard::check(&Ctx { cli, paths }).await;
+        let ctx = Ctx { cli, paths };
+        if check {
+            return cli::onboard::check(&ctx).await;
+        }
+        return cli::onboard::setup_fleet(ctx, remove, answers).await;
     }
     let mut ctx = Ctx {
         paths: Paths::from_env(&cli.instance)?,
@@ -1263,7 +1296,7 @@ async fn main() -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
-        Cmd::Hook { .. } => unreachable!("handled before the context"),
+        Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,

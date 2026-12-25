@@ -990,6 +990,15 @@ pub async fn run_hook(
             if let Some(why) = refused {
                 return Err(Keep::work(format!("{why}; nothing removed")).into());
             }
+            if script == REPO_RETIRE {
+                let why = match table_or_why(crate::scan::table_wait().await) {
+                    Ok(procs) => stands_in(&procs, wt, &BTreeSet::new()),
+                    Err(why) => Some(why),
+                };
+                if let Some(why) = why {
+                    return Err(Keep::plain(format!("{why}; nothing removed")).into());
+                }
+            }
             let path = checkout.join(script);
             if !path.is_file() {
                 bail!("retire script {script:?} is not in {}", checkout.display());
@@ -1716,6 +1725,31 @@ fn work_refuses(tree: &Path, reviewer: bool) -> Option<String> {
         .then(|| format!("{wt} has a submodule with work removing it would delete"))
 }
 
+/// Who stands in `wt`, for a script found by its place (#1929): an agent, or a shell somebody
+/// sits in. Not the tree's own services, which the script is there to stop; not this process's
+/// line, nor what is under `closing`, the shells of the panes this retire closes.
+fn stands_in(procs: &crate::scan::Procs, wt: &str, closing: &BTreeSet<u32>) -> Option<String> {
+    let dir = crate::scan::real(wt);
+    let me = crate::scan::lineage(procs, std::process::id());
+    let goes: BTreeSet<u32> = closing.iter().flat_map(|&s| procs.tree(s)).collect();
+    procs.0.iter().find_map(|(pid, p)| {
+        let inside = !p.zombie
+            && !p.deleted
+            && p.cwd
+                .as_deref()
+                .is_some_and(|c| crate::scan::inside(c, &dir));
+        if !inside || me.contains(pid) || goes.contains(pid) {
+            return None;
+        }
+        let who = match crate::program::Program::of_process(&p.name) {
+            Some(_) => "another agent",
+            None if crate::sweep::bare_shell(p) => "a shell",
+            None => return None,
+        };
+        Some(format!("{who} stands in {wt}: {} (pid {pid})", p.name))
+    })
+}
+
 /// Reads who is in the tree before any pane closes (#1444). Ok: the bare panes to close with
 /// the agent's, usually none. Err: someone stays in the tree after the close, so nothing
 /// closes. A tree with a `retire` hook is the hook's to judge.
@@ -1730,6 +1764,18 @@ async fn clear_to_close(
         Some(_) => work_refuses(Path::new(wt), plan.reviewer),
         None => removal_refuses(wt, plan.reviewer),
     };
+    if plan.script == Some(REPO_RETIRE) && refused.is_none() {
+        let procs = table_or_why(crate::scan::table_wait().await)?;
+        let mut closing = BTreeSet::new();
+        if let Some(mux) = c.sock {
+            for pane in &c.panes {
+                closing.extend(shell_of(mux, pane).await);
+            }
+        }
+        if let Some(why) = stands_in(&procs, wt, &closing) {
+            return Err(format!("{why}; nothing closed or removed"));
+        }
+    }
     if plan.script.is_some() {
         return match refused {
             Some(why) => Err(format!("{why}; nothing closed or removed")),
@@ -4611,6 +4657,28 @@ mod tests {
             let d = run_here(&lead_here(&state, &sp, Some("broken pane"), &data)).await;
             assert!(d.ok, "{level:?}: {}", d.text);
         }
+    }
+
+    #[test]
+    fn an_agent_or_a_shell_stands_in_a_tree_and_its_own_services_do_not() {
+        let proc = |name: &str, args: &str, cwd: &str| crate::platform::Proc {
+            name: name.into(),
+            args: Some(args.into()),
+            cwd: Some(cwd.into()),
+            ..Default::default()
+        };
+        let table = |p| crate::scan::Procs([(900_001, p)].into());
+        let none = BTreeSet::new();
+        let who = |p| stands_in(&table(p), "/nowhere/t", &none);
+        assert!(who(proc("claude", "claude", "/nowhere/t")).is_some());
+        assert!(who(proc("zsh", "-zsh", "/nowhere/t/src")).is_some());
+        assert!(who(proc("bash", "bash", "/nowhere/t")).is_some());
+        assert_eq!(who(proc("bash", "bash serve.sh", "/nowhere/t")), None);
+        assert_eq!(who(proc("node", "node server.js", "/nowhere/t")), None);
+        assert_eq!(who(proc("zsh", "-zsh", "/nowhere/other")), None);
+        let pane = BTreeSet::from([900_001]);
+        let shell = table(proc("zsh", "-zsh", "/nowhere/t"));
+        assert_eq!(stands_in(&shell, "/nowhere/t", &pane), None, "it closes");
     }
 
     #[test]
