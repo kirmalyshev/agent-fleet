@@ -967,6 +967,14 @@
     min-height: 44px;
   }
 
+    .astryx-checkbox-label {
+    display: flex;
+    align-items: center;
+    min-height: var(--size-element-md);
+    font-size: var(--text-supporting-size);
+    font-weight: var(--font-weight-normal);
+  }
+
     .astryx-tab {
     flex-direction: column;
     justify-content: center;

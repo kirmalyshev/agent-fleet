@@ -1203,14 +1203,14 @@ lead when the card names one and else the asker, has a terminal in Panes, **Open
 the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
---why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
+--why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
 and a host's own escalation has none. It changes nothing in who decides what. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
-`Approve…` signs off on the exact question text, never an option. A question whose asker is down,
+A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
 most 300 characters: put the facts in `--context` and the choices in `--option`. It refuses a

@@ -936,6 +936,15 @@ export const fleetTheme = {
                 "minHeight": "44px"
               }
             },
+            "checkbox-label": {
+              "base": {
+                "display": "flex",
+                "alignItems": "center",
+                "minHeight": "var(--size-element-md)",
+                "fontSize": "var(--text-supporting-size)",
+                "fontWeight": "var(--font-weight-normal)"
+              }
+            },
             "tab": {
               "base": {
                 "flexDirection": "column",
