@@ -232,7 +232,17 @@ impl Host {
             }
         }
         self.note_session(&agent, pane, info, asked);
-        let state = agent_state(&info["agent_status"]);
+        let mut state = agent_state(&info["agent_status"]);
+        // herdr's word does not follow a notice the screen shows (#310, #335): a pane held
+        // `blocked` stays so while it does, or every listing would undo `program_screens`.
+        if matches!(state, AgentState::Done | AgentState::Idle)
+            && write
+                .running(pane)
+                .is_some_and(|l| l.state == AgentState::Blocked)
+            && self.notice_stands(pane, info["agent"].as_str()).await
+        {
+            state = AgentState::Blocked;
+        }
         // The same agent re-detected keeps its counter, so a delivery in flight still sees it.
         let held = write
             .running(pane)
@@ -307,9 +317,22 @@ impl Host {
         epoch
     }
 
+    /// Whether `pane`'s screen still shows a notice that blocks its `kind` of program.
+    async fn notice_stands(&self, pane: &str, kind: Option<&str>) -> bool {
+        let Some(read) = kind.and_then(crate::program::screen::screen_reader) else {
+            return false;
+        };
+        let tz = *chrono::Local::now().offset();
+        crate::stuck::screen_of(self, pane)
+            .await
+            .filter(|t| !crate::program::screen::dialog_open(t))
+            .and_then(|t| read(&t, chrono::Utc::now(), tz))
+            .is_some_and(|s| s.state == AgentState::Blocked)
+    }
+
     /// Tests relist a pane without opening an inventory.
     #[cfg(test)]
-    async fn agent_listed(
+    pub(super) async fn agent_listed(
         &self,
         pane: &str,
         info: &Value,

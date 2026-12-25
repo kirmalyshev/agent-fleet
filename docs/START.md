@@ -74,7 +74,7 @@ agent program there yourself.
 | Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | no | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
 | Cursor (`cursor`) | not tried | yes by the code, no full live run | yes by the code, no full live run | not seen to work | no |
-| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | no | yes, the fleet sets them | no |
+| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | no | yes, the fleet sets them | yes, once reached |
 | Gemini CLI | not tried | no | no | no | no |
 | Copilot | not tried | no | no | no | no |
 | OpenCode | not tried | no | no | no | no |

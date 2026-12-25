@@ -1144,6 +1144,15 @@ the sentence, and `doctor` lists it as a `host` finding; nothing is told and no 
   screen too, worked or not (#381): that notice on it is the quota cause, with its reset, even
   before the signal lands; a `done` agent without it is not stuck. Each program's reader is one entry of the
   host's per-kind screen classifier.
+- A Grok pane's screen is read for its usage limit only, which herdr calls `done` (Grok Build
+  2.0.25): the box in the input box's place (`You've hit your usage limit` on a line of its own,
+  numbered `View Usage` and `Try Again` under it, no input box below), or the refused turn's `┃`
+  line naming the limit as the last thing above the input box. Either is `blocked` with a
+  `quota` `agent.signal` and no reset, so it stands 30 min and is read again. It acts without the
+  stall grace; with no reset the lead is told `QUOTA` and nothing is handed off. Any other screen
+  leaves herdr's status.
+- A listing does not undo such a block: where herdr says `done` or `idle` of a pane held
+  `blocked` and its program's reader still sees the notice, the `agent.seen` says `blocked`.
 
 If any of the host agent's loops stops (a panic, a poisoned lock), the process exits, so a
 supervisor restarts it rather than leaving a host that looks healthy and no longer delivers.

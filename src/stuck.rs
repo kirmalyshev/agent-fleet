@@ -4585,7 +4585,29 @@ profile = "work"
         .await;
     }
 
+    #[tokio::test]
+    async fn a_grok_at_its_usage_limit_is_told_to_its_lead_without_the_stall_grace() {
+        // #1693: its screen names no reset, so nothing is moved on a guess.
+        let (handoffs, told) = quota_acts(
+            "grok",
+            AgentState::Blocked,
+            "usage limit reached; no reset time on screen",
+        )
+        .await;
+        assert_eq!((handoffs, told.as_slice()), (0, &["QUOTA".to_string()][..]));
+    }
+
     async fn quota_hands_off(kind: &str, state: AgentState, detail: &str) {
+        let (handoffs, _) = quota_acts(kind, state, detail).await;
+        assert_eq!(
+            handoffs, 1,
+            "a far {kind} quota reset hands off immediately"
+        );
+    }
+
+    /// One stuck pass over a `kind` agent just stopped at `detail`: the handoffs it asks for and
+    /// the kinds it tells.
+    async fn quota_acts(kind: &str, state: AgentState, detail: &str) -> (usize, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         std::fs::write(
@@ -4616,21 +4638,21 @@ profile = "work"
         r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
-        let handoffs = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
+        let written = host.replica.lock().unwrap().all().unwrap();
+        let handoffs = written
             .iter()
             .filter(
                 |e| matches!(&e.body, Body::Known(Known::SpawnRequested(sp)) if sp.profile == "dv"),
             )
             .count();
-        assert_eq!(
-            handoffs, 1,
-            "a far {kind} quota reset hands off immediately"
-        );
+        let told = written
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.kind.clone()),
+                _ => None,
+            })
+            .collect();
+        (handoffs, told)
     }
 
     #[tokio::test]
