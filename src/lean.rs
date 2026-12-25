@@ -14,6 +14,17 @@ use crate::program::start::{Setup, claude_setup, setup_of};
 /// `browser_off_args` every spawned claude uses: the fleet's hooks and status line in
 /// `<scratch>/fleet-settings.json`, no user plugins, skills, MCP servers, CLAUDE.md or browser server.
 pub(crate) fn root_args(scratch: &std::path::Path, keep: &Keep<'_>) -> anyhow::Result<Vec<String>> {
+    lean_claude_args(&root_config()?, scratch, keep)
+}
+
+/// Whether the root coordinator's claude would ask "Is this a project you trust?" in `dir`
+/// (#1828). `false` when its config cannot be read: nothing is known then.
+pub(crate) fn root_would_ask_trust(dir: &Path) -> bool {
+    root_config().is_ok_and(|config| claude_trusts_tree(&config, dir, dir) == Some(false))
+}
+
+/// The config file the root coordinator's claude reads, started from here.
+fn root_config() -> Result<PathBuf> {
     // A test never reads the operator's own configs.
     let home = if cfg!(test) {
         crate::tmpdir::base()
@@ -21,12 +32,12 @@ pub(crate) fn root_args(scratch: &std::path::Path, keep: &Keep<'_>) -> anyhow::R
         crate::tmpdir::home()
     }
     .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))?;
-    let config = agent_config("claude", &[], &Default::default(), &home, |v| {
+    agent_config("claude", &[], &Default::default(), &home, |v| {
         std::env::var_os(v).filter(|_| !cfg!(test))
     })
-    .ok_or_else(|| anyhow::anyhow!("lean start: no claude config"))?;
-    lean_claude_args(&config, scratch, keep)
+    .ok_or_else(|| anyhow::anyhow!("lean start: no claude config"))
 }
+
 /// An MCP server whose name, command, args or url holds one of these (any case) is a browser.
 const BROWSER_MCP: &[&str] = &[
     "chrome-devtools",

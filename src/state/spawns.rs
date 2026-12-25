@@ -1312,6 +1312,26 @@ impl State {
             .collect()
     }
 
+    /// Whether `agent` is a root coordinator whose first folder is above this host's trees
+    /// (#1828): it holds them and is in none. It works in no tree, so it claims none, or every
+    /// tree below would read as the coordinator's.
+    fn above_the_trees(&self, agent: &str, host: &str, cwd: &str) -> bool {
+        use std::path::Path;
+        let root = self
+            .roles
+            .get(agent)
+            .is_some_and(|r| r.level == crate::event::Level::RootCoordinator);
+        let trees = || {
+            self.worktrees
+                .values()
+                .map(|w| &w.state)
+                .filter(|w| w.host == host)
+                .map(|w| Path::new(&w.path))
+        };
+        root && !trees().any(|t| Path::new(cwd).starts_with(t))
+            && trees().any(|t| t.starts_with(cwd))
+    }
+
     /// `assigned_worktrees`, with whether the assigning spawn was `--in-place` or inherited that
     /// home through a handoff chain: that checkout is the agent's home, where a spawn into an
     /// existing checkout is not.
@@ -1361,7 +1381,9 @@ impl State {
             }
         }
         for (id, a) in &self.agents {
-            if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id)) {
+            if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id))
+                && !self.above_the_trees(id, host, cwd)
+            {
                 out.entry(id)
                     .or_insert((a.since, Some(cwd.clone()), false, false));
             }
@@ -1649,6 +1671,52 @@ mod tests {
     }
 
     /// #1430: adopted without a worktree, it keeps the root its first cwd gave it.
+    #[test]
+    fn a_root_coordinator_above_the_trees_claims_none_of_them() {
+        const ROOT: &str = "agent:h/s/coordinator";
+        let mut s = State::default();
+        for (path, repo) in [("/w/repos/a", "/w/repos/a"), ("/w/trees/x", "/w/repos/a")] {
+            let w = serde_json::from_value(serde_json::json!(
+                {"state": {"host": "h", "path": path, "repo": repo, "head": "h", "unpushed": 0,
+                  "dirty": 0, "files": [], "last_commit": Utc::now()},
+                 "since": Utc::now()}
+            ))
+            .unwrap();
+            s.worktrees.insert(path.into(), w);
+        }
+        for agent in [ROOT, "agent:h/s/hand"] {
+            s.agents.insert(
+                agent.into(),
+                serde_json::from_value(
+                    serde_json::json!({"host": "h", "state": "idle", "since": Utc::now()}),
+                )
+                .unwrap(),
+            );
+            s.first_cwd.insert(agent.into(), "/w/repos".into());
+        }
+        let claim = |s: &State, who: &str| {
+            s.assigned_worktrees("h")
+                .into_iter()
+                .find(|(a, _)| a == who)
+                .and_then(|(_, t)| t)
+        };
+        assert_eq!(claim(&s, ROOT).as_deref(), Some("/w/repos"), "no role yet");
+        s.roles.insert(
+            ROOT.into(),
+            serde_json::from_value(serde_json::json!(
+                {"level": "root-coordinator", "by": "x", "since": Utc::now()}
+            ))
+            .unwrap(),
+        );
+        assert_eq!(claim(&s, ROOT), None);
+        assert_eq!(claim(&s, "agent:h/s/hand").as_deref(), Some("/w/repos"));
+        // In a checkout, or in a folder with no tree below, it stays the record.
+        for at in ["/w/repos/a", "/w/repos/a/sub", "/elsewhere"] {
+            s.first_cwd.insert(ROOT.into(), at.into());
+            assert_eq!(claim(&s, ROOT).as_deref(), Some(at));
+        }
+    }
+
     #[test]
     fn an_adoption_without_a_worktree_keeps_the_agents_first_cwd() {
         let mut s = started_by_hand();

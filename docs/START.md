@@ -233,7 +233,8 @@ on this list that the person has and is signed in to.
 
 **Claude Code.** In a folder that is new to it, Claude Code first asks whether to trust the folder,
 and the coordinator waits for the answer. Tell the person now that this question comes and that the
-answer is theirs. Then make a pane in the repository and start it there:
+answer is theirs. Then make a pane in the repository and start it there (for several repositories,
+`[coordinator] cwd` in [GUIDE.md](GUIDE.md) names one folder above them):
 
 ```sh
 herdr workspace create --label coordinator --cwd <checkout> --no-focus

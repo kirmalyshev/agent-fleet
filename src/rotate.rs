@@ -997,9 +997,14 @@ pub async fn finish(
         start,
         backup,
         w,
-        FinishWatch { late, steps: None },
+        FinishWatch {
+            late,
+            steps: None,
+            folder: None,
+        },
     )
     .await
+    .map(|_| ())
 }
 
 /// What the swap reports while it runs: stalls for the fleet, steps for the rotation file.
@@ -1007,6 +1012,8 @@ pub async fn finish(
 pub struct FinishWatch<'a> {
     pub late: Option<&'a tokio::sync::mpsc::UnboundedSender<String>>,
     pub steps: Option<&'a tokio::sync::mpsc::UnboundedSender<StepWrite>>,
+    /// `[coordinator] cwd`: the replacement starts there.
+    pub folder: Option<Folder<'a>>,
 }
 
 /// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
@@ -1027,10 +1034,10 @@ pub async fn finish_watched(
     backup: &Path,
     w: &Waits,
     watch: FinishWatch<'_>,
-) -> Result<()> {
-    let done = swap(sock, pane, name, start, w, watch.late, watch.steps).await;
+) -> Result<Option<String>> {
+    let done = swap(sock, pane, name, start, w, watch).await;
     match &done {
-        Ok(()) if backup.exists() => {
+        Ok(_) if backup.exists() => {
             let back = backup.with_extension("used");
             if let Err(e) = std::fs::rename(backup, &back) {
                 eprintln!(
@@ -1040,7 +1047,7 @@ pub async fn finish_watched(
                 );
             }
         }
-        Ok(()) => {}
+        Ok(_) => {}
         Err(_) => {
             // Restore without clobbering: the old session can rewrite its handover during the
             // swap's long waits, and that fresher text is the one a retry must use.
@@ -1237,9 +1244,13 @@ async fn swap(
     name: &str,
     start: &[String],
     w: &Waits,
-    late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
-    steps: Option<&tokio::sync::mpsc::UnboundedSender<StepWrite>>,
-) -> Result<()> {
+    watch: FinishWatch<'_>,
+) -> Result<Option<String>> {
+    let FinishWatch {
+        late,
+        steps,
+        folder,
+    } = watch;
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
@@ -1260,6 +1271,12 @@ async fn swap(
     }
     if !resting {
         bail!("the old session in {pane} never stayed at rest; it is still the coordinator");
+    }
+    // The turn's end may be an hour after the first check.
+    if let Some(folder) = folder {
+        folder_reachable(sock, pane, folder.path)
+            .await
+            .context("the old session was not told to exit; it is still the coordinator")?;
     }
     herdr_call(
         sock,
@@ -1307,6 +1324,10 @@ async fn swap(
     // Only before the first try: after a try herdr timed out on, the new session holds the
     // foreground, and the busy path below names it.
     shell_back(sock, pane, w.shell).await;
+    let elsewhere = match folder {
+        Some(folder) => move_or_say(sock, pane, folder, CD_WAIT.min(w.shell)).await,
+        None => None,
+    };
     for try_n in 1..=START_TRIES {
         tell_step(
             steps,
@@ -1319,7 +1340,10 @@ async fn swap(
             .output()
             .await
         {
-            Ok(out) if out.status.success() => return named(sock, pane, name).await,
+            Ok(out) if out.status.success() => {
+                named(sock, pane, name).await?;
+                return Ok(elsewhere);
+            }
             Ok(out) => {
                 // herdr's CLI may answer its error on stdout.
                 let said = match String::from_utf8_lossy(&out.stderr).trim() {
@@ -1341,7 +1365,8 @@ async fn swap(
                 eprintln!(
                     "agent-fleet: rotate: the start answered {last}, but {pane} holds the new session"
                 );
-                return named(sock, pane, name).await;
+                named(sock, pane, name).await?;
+                return Ok(elsewhere);
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
@@ -1357,7 +1382,15 @@ async fn swap(
             )));
         }
     }
-    let cmd: Vec<_> = start.iter().map(|a| crate::cmdline::sh_quote(a)).collect();
+    let mut cmd: Vec<_> = start.iter().map(|a| crate::cmdline::sh_quote(a)).collect();
+    if let Some(folder) = folder {
+        let cd = format!(
+            "herdr pane run {} {} &&",
+            crate::cmdline::sh_quote(pane),
+            crate::cmdline::sh_quote(&cd_line(folder.path))
+        );
+        cmd.insert(0, cd);
+    }
     let state = match &probe {
         Ok(_) => format!("{pane} is at its shell with no coordinator"),
         Err(_) => format!("{pane}'s state is unknown{}", unread(&probe)),
@@ -1399,6 +1432,135 @@ pub(crate) async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
         }
         tokio::time::sleep((wait / 10).min(Duration::from_millis(500))).await;
     }
+}
+
+/// `[coordinator] cwd` as both coordinator starts use it (#1828): resolved, a folder this user
+/// can enter. `None` when the key is not set.
+pub fn coordinator_folder(cfg_dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(dir) = crate::fleet_config::coordinator_config(cfg_dir)?.cwd else {
+        return Ok(None);
+    };
+    let what = || format!("coordinator.cwd {}", dir.display());
+    let real = std::fs::canonicalize(&dir).with_context(what)?;
+    if !real.is_dir() {
+        bail!("{}: not a folder", what());
+    }
+    rustix::fs::access(&real, rustix::fs::Access::EXEC_OK)
+        .map_err(std::io::Error::from)
+        .with_context(|| format!("{}: cannot be entered", what()))?;
+    Ok(Some(real))
+}
+
+/// Where `pane`'s shell stands, as the OS says, and whether it is what runs in the foreground.
+async fn pane_shell(sock: &Mux, pane: &str) -> Result<(PathBuf, bool)> {
+    let got = herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await?;
+    let info = &got["process_info"];
+    let pid = info["shell_pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .with_context(|| format!("no shell pid for {pane} in {got}"))?;
+    let cwd = crate::scan::cwd_of(pid)
+        .with_context(|| format!("where {pane}'s shell (pid {pid}) stands cannot be read"))?;
+    Ok((
+        cwd.into(),
+        info["foreground_process_group_id"].as_u64() == Some(u64::from(pid)),
+    ))
+}
+
+/// Brings `pane`'s shell into `folder` (resolved) and confirms it. Types only into a shell that
+/// is in the pane's foreground, so nothing running there is sent the line.
+pub(crate) async fn enter_folder(
+    sock: &Mux,
+    pane: &str,
+    folder: &Path,
+    wait: Duration,
+) -> Result<()> {
+    let (at, at_prompt) = pane_shell(sock, pane).await?;
+    if at == folder {
+        return Ok(());
+    }
+    if !at_prompt {
+        bail!("{pane} is not at a shell prompt; nothing was typed there");
+    }
+    let line = cd_line(folder);
+    let typed = json!({ "pane_id": pane, "text": line, "keys": ["enter"] });
+    herdr_call(sock, "pane.send_input", typed)
+        .await
+        .with_context(|| format!("type `{line}` into {pane}"))?;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        tokio::time::sleep((wait / 20).min(Duration::from_millis(200))).await;
+        let (at, at_prompt) = pane_shell(sock, pane).await?;
+        if at == folder && at_prompt {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "{pane}'s shell did not get to {} within {}s of `{line}`; it stands in {}",
+                folder.display(),
+                wait.as_secs(),
+                at.display()
+            );
+        }
+    }
+}
+
+fn cd_line(folder: &Path) -> String {
+    format!(
+        "cd -- {}",
+        crate::cmdline::sh_quote(&folder.to_string_lossy())
+    )
+}
+
+/// How long a typed `cd` has to take effect.
+pub const CD_WAIT: Duration = Duration::from_secs(30);
+
+/// Everything that can be proved while the old session still holds `pane`: it is refused here,
+/// before the session is told to exit, so no coordinator is lost.
+pub async fn folder_reachable(sock: &Mux, pane: &str, folder: &Path) -> Result<()> {
+    if !folder.is_dir() {
+        bail!("coordinator.cwd {} is no folder any more", folder.display());
+    }
+    if crate::lean::root_would_ask_trust(folder) {
+        bail!(
+            "claude does not trust {}: run `claude` there once and accept, then try again",
+            folder.display()
+        );
+    }
+    pane_shell(sock, pane)
+        .await
+        .with_context(|| format!("coordinator.cwd: cannot confirm a move of {pane}'s shell"))?;
+    Ok(())
+}
+
+/// The folder a rotation puts the new session in, and the prompt file it starts from.
+#[derive(Clone, Copy)]
+pub struct Folder<'a> {
+    pub path: &'a Path,
+    pub prompt: &'a Path,
+}
+
+/// The replacement starts where the shell stands when the `cd` fails: a coordinator in the old
+/// folder beats none (#1828). Its prompt says so; the answer is the text of the one BLOCKED.
+async fn move_or_say(sock: &Mux, pane: &str, folder: Folder<'_>, wait: Duration) -> Option<String> {
+    let why = enter_folder(sock, pane, folder.path, wait).await.err()?;
+    let stands = match pane_shell(sock, pane).await {
+        Ok((at, _)) => at.display().to_string(),
+        Err(_) => "a folder that cannot be read".into(),
+    };
+    let said = format!(
+        "the coordinator stands in {stands}, not in {} as `[coordinator] cwd` asks: {why:#}",
+        folder.path.display()
+    );
+    let note = format!("\n\n## Your folder\n\nRotation note: {said}.\n");
+    let appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(folder.prompt)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, note.as_bytes()));
+    if let Err(e) = appended {
+        eprintln!("agent-fleet: rotate: add the folder note to the prompt: {e}");
+    }
+    Some(said)
 }
 
 /// Whether herdr describes an agent in `pane`; a pane at its shell is `agent_not_found` or, when
@@ -2469,6 +2631,7 @@ mod tests {
             FinishWatch {
                 late: None,
                 steps: Some(&step_tx),
+                folder: None,
             },
         )
         .await
@@ -2794,6 +2957,33 @@ mod tests {
         winding_down: Mutex<usize>,
         /// Created once the pane's foreground is its shell: the start script refuses before.
         shell_back: Mutex<Option<PathBuf>>,
+        /// A real shell stands for the pane's: `pane.process_info` names its pid and
+        /// `pane.send_input` types into it, so a `cd` moves it as the OS sees it.
+        shell: Option<Shell>,
+        /// What was typed into the shell.
+        typed: Mutex<Vec<String>>,
+        /// The shell never gets what is typed.
+        cd_lost: bool,
+    }
+
+    struct Shell(std::process::Child);
+
+    impl Shell {
+        fn at(dir: &Path) -> Self {
+            let child = std::process::Command::new("sh")
+                .current_dir(dir)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Shell(child)
+        }
+    }
+
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
     }
 
     impl Pane {
@@ -2915,6 +3105,133 @@ mod tests {
         assert!(err.downcast_ref::<AtShell>().is_none(), "{err:#}");
     }
 
+    /// A pane whose real shell stands in `old`, and the folder `[coordinator] cwd` names.
+    fn folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let [old, new] = ["old", "it's new"].map(|n| {
+            let p = d.path().join(n);
+            std::fs::create_dir(&p).unwrap();
+            std::fs::canonicalize(p).unwrap()
+        });
+        (d, old, new)
+    }
+
+    async fn swap_to(
+        fake: Pane,
+        folder: &Path,
+    ) -> (tempfile::TempDir, Arc<Pane>, Result<Option<String>>) {
+        let (d, fake, sock, start) = rig(fake, 0).await;
+        let prompt = d.path().join("prompt.md");
+        std::fs::write(&prompt, "RULES").unwrap();
+        let watch = FinishWatch {
+            folder: Some(Folder {
+                path: folder,
+                prompt: &prompt,
+            }),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        (d, fake, done)
+    }
+
+    #[tokio::test]
+    async fn the_new_session_starts_after_the_panes_shell_is_in_the_folder() {
+        let (_keep, old, new) = folders();
+        let pane = Pane {
+            shell: Some(Shell::at(&old)),
+            ..Pane::default()
+        };
+        let (d, fake, done) = swap_to(pane, &new).await;
+        assert_eq!(done.unwrap(), None);
+        let shell = fake.shell.as_ref().unwrap().0.id();
+        assert_eq!(crate::scan::cwd_of(shell), Some(new.display().to_string()));
+        assert_eq!(starts(d.path()), 1);
+        let prompt = std::fs::read_to_string(d.path().join("prompt.md")).unwrap();
+        assert_eq!(prompt, "RULES");
+    }
+
+    #[tokio::test]
+    async fn a_cd_that_fails_after_exit_leaves_one_coordinator_in_the_old_folder() {
+        let (_keep, old, new) = folders();
+        let pane = Pane {
+            shell: Some(Shell::at(&old)),
+            cd_lost: true,
+            ..Pane::default()
+        };
+        let (d, fake, done) = swap_to(pane, &new).await;
+        let said = done.unwrap().expect("says where it stands");
+        let (old, new) = (old.display().to_string(), new.display().to_string());
+        assert!(
+            said.contains(&format!("stands in {old}, not in {new}")),
+            "{said}"
+        );
+        assert!(said.contains("did not get to"), "why: {said}");
+        assert_eq!(starts(d.path()), 1);
+        assert_eq!(fake.typed.lock().unwrap().len(), 1);
+        let prompt = std::fs::read_to_string(d.path().join("prompt.md")).unwrap();
+        assert!(
+            prompt.starts_with("RULES") && prompt.contains(&said),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_is_refused_and_the_old_session_is_not_told_to_exit() {
+        let (keep, old, _) = folders();
+        let pane = Pane {
+            shell: Some(Shell::at(&old)),
+            ..Pane::default()
+        };
+        let (d, fake, done) = swap_to(pane, &keep.path().join("gone")).await;
+        let err = format!("{:#}", done.unwrap_err());
+        assert!(err.contains("still the coordinator"), "{err}");
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_cannot_be_read_is_refused_before_exit() {
+        let (_keep, _, new) = folders();
+        // shell pid 1: its cwd is not this user's to read.
+        let (_d, fake, done) = swap_to(Pane::default(), &new).await;
+        if crate::scan::cwd_of(1).is_none() {
+            assert!(done.is_err());
+            assert!(fake.prompts.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_typed_into_a_pane_that_is_not_at_its_shell() {
+        let (_keep, old, new) = folders();
+        let pane = Pane {
+            shell: Some(Shell::at(&old)),
+            winding_down: Mutex::new(usize::MAX),
+            ..Pane::default()
+        };
+        let (_d, fake, sock, _) = rig(pane, 0).await;
+        let err = enter_folder(&sock, "w:1", &new, FAST.shell)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not at a shell prompt"), "{err:#}");
+        assert!(fake.typed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_configured_folder_must_be_a_folder() {
+        let (d, _, new) = folders();
+        let set = |cwd: &Path| {
+            let toml = format!("[coordinator]\ncwd = {:?}\n", cwd.display().to_string());
+            std::fs::write(d.path().join("fleet.toml"), toml).unwrap();
+            coordinator_folder(d.path())
+        };
+        assert_eq!(coordinator_folder(d.path()).unwrap(), None, "no file");
+        assert_eq!(set(&new).unwrap(), Some(new.clone()));
+        assert!(set(&d.path().join("gone")).is_err());
+        assert!(set(&d.path().join("fleet.toml")).is_err());
+        assert!(set(Path::new("relative")).is_err());
+    }
+
     #[test]
     fn the_standing_leads_are_the_domain_leads_that_are_up() {
         let id = |n: &str| format!("agent:h/s/{n}");
@@ -3014,7 +3331,20 @@ mod tests {
                             }
                             1
                         };
-                        json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg, "pane_id": "w:1" } })
+                        // The default pid is 1, and `fg` is 1 while the shell is in front.
+                        let pid = fake.shell.as_ref().map_or(1, |s| s.0.id());
+                        let fg = if fg == 1 { pid } else { fg };
+                        json!({ "process_info": { "shell_pid": pid, "foreground_process_group_id": fg, "pane_id": "w:1" } })
+                    }
+                    "pane.send_input" => {
+                        let text = req["params"]["text"].as_str().unwrap();
+                        fake.typed.lock().unwrap().push(text.to_string());
+                        if let Some(s) = fake.shell.as_ref().filter(|_| !fake.cd_lost) {
+                            let mut to = s.0.stdin.as_ref().unwrap();
+                            std::io::Write::write_all(&mut to, format!("{text}\n").as_bytes())
+                                .unwrap();
+                        }
+                        json!({})
                     }
                     "agent.get" if fake.bad_shape => json!({ "pane": "w:1" }),
                     "agent.get" => fake.get(),
