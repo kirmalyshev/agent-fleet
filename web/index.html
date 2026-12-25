@@ -17,6 +17,19 @@
       } catch {
         // No storage: the script below asks as usual.
       }
+      // An address that names a tab of the page's late part asks for that part now, too (#2090):
+      // `loadLate` takes the answer. The names are `TABS` of address.ts without inbox and more.
+      try {
+        const raw = location.hash.slice(1);
+        const named = /(^|&)(token|tab)=/.test(raw) ? new URLSearchParams(raw).get('tab') : raw.split('/')[0];
+        const tab = named || localStorage.getItem('agent-fleet-token-tab');
+        if (/^(panes|kanban|tree|agents|worktrees|tasks|resources|findings|flow|doorbells|hosts)$/.test(tab)) {
+          window.earlyLate = fetch('/board/late.js', {signal: AbortSignal.timeout(30000)});
+          window.earlyLate.catch(() => {});
+        }
+      } catch {
+        // No storage: the script below asks as usual.
+      }
     </script>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>agent-fleet board</title>
