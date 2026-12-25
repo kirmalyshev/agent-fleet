@@ -222,6 +222,7 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
         println!("{repo} {}", co.display());
         let scripts = crate::repo_scripts::check_all(&co, Some(&dir)).await;
         print!("{}", crate::repo_scripts::report(&scripts));
+        print!("{}", crate::repo_scripts::long_scripts(&co));
     }
     Ok(())
 }

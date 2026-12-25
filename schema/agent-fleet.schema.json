@@ -7394,6 +7394,10 @@
                 "null"
               ]
             },
+            "session": {
+              "description": "The herdr session the host runs agents in: the project of its report. It runs no other\nsession's requests (#1902).",
+              "type": "string"
+            },
             "started": {
               "description": "When the host process started: that report's time less its `uptime_s`.",
               "format": "date-time",
@@ -7887,6 +7891,36 @@
               "type": "string"
             }
           ]
+        },
+        "LeadLoad": {
+          "properties": {
+            "active": {
+              "additionalProperties": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "default": {},
+              "description": "By lead id: when a report of its last did anything.",
+              "type": "object"
+            },
+            "trees": {
+              "additionalProperties": {
+                "$ref": "#/$defs/TreeAreas"
+              },
+              "default": {},
+              "description": "By worktree key.",
+              "type": "object"
+            },
+            "waits": {
+              "default": [],
+              "description": "Open ones, and those that ended within `ANSWERS_KEPT`.",
+              "items": {
+                "$ref": "#/$defs/Wait"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
         },
         "LeadPhase": {
           "description": "What a declared lead is now. Data of one phase lives on that phase.",
@@ -12230,6 +12264,36 @@
           },
           "type": "object"
         },
+        "TreeAreas": {
+          "description": "What one report's tree changes.",
+          "properties": {
+            "areas": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "lead": {
+              "type": "string"
+            },
+            "repo": {
+              "description": "`owner/name`, as its spawn named it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "lead",
+            "repo",
+            "areas",
+            "at"
+          ],
+          "type": "object"
+        },
         "TreeClaimed": {
           "description": "A `tree.claim` fold: the agent that said a tree is its own.",
           "properties": {
@@ -12581,6 +12645,73 @@
               "type": "object"
             }
           ]
+        },
+        "Wait": {
+          "description": "One report waiting on its lead.",
+          "properties": {
+            "busy": {
+              "default": [],
+              "description": "The stretches in which the waiter worked: it was not held up then. The last one is open\nwhile it works.",
+              "items": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "card": {
+              "description": "The `ask.raised` of a card.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ended": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "lead": {
+              "type": "string"
+            },
+            "ref": {
+              "default": "",
+              "description": "The tell's `ref`, or the card's.",
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "who": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "lead",
+            "who",
+            "kind",
+            "since"
+          ],
+          "type": "object"
         },
         "Waiting": {
           "description": "An agent's last `BLOCKED` or `QUESTION`, open until the lead tells it anything or it works.",
@@ -13241,6 +13372,15 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "lead_load": {
+          "$ref": "#/$defs/LeadLoad",
+          "default": {
+            "active": {},
+            "trees": {},
+            "waits": []
+          },
+          "description": "What waits on each lead, and where its reports' trees change files (#2009)."
         },
         "left_pane": {
           "additionalProperties": {
