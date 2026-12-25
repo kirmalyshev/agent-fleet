@@ -298,6 +298,10 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
   serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
   components and theme tokens, no CSS of our own; `bun run --bun astryx component <Name>` prints a
   component's props.
+- **WebKit on a Linux machine without its libraries** runs in Playwright's own image, whose tag is
+  the `playwright` version of `web/package.json`. After `bun install` in `web/`, from the checkout:
+  `docker run --rm --init --ipc=host --network none -u $(id -u):$(id -g) -e HOME=/tmp -e AGENT_FLEET_REQUIRE_WEBKIT=1 -v "$PWD":/work -w /work/web mcr.microsoft.com/playwright:v1.64.1-noble node test/shards.ts webkit`.
+  Without `AGENT_FLEET_REQUIRE_WEBKIT` a WebKit that cannot start is skipped, which looks green.
 - **This repo is public.** No hostnames, user names, home paths, tokens, or private project names
   in code, docs, tests, commit messages or PR text. Use `owner/repo`, `/path/to/checkout`,
   `laptop`, `/Users/you`.

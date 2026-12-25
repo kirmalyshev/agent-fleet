@@ -1105,12 +1105,16 @@ close (the agent's scratch dir goes with a close, #726, #730). A method with no 
 equivalent fails as `unknown_method`. On T3 Code (`src/mux/t3code.rs`, [docs/mux-t3code.md](mux-t3code.md))
 the host answers through T3 Code's MCP endpoint: a pane is a T3 thread (its id the host's ledger key,
 which is the launch's `clientRequestId`), its name the `fleet:<name>` title, its `agent_status` the
-run's (`idle` before a run, `working` while one runs, `blocked` while a question waits, `done` after one),
+run's (`idle` before a run, `working` while one runs, `blocked` while a question waits, `done` after one that ended, `idle` after one that failed),
 `pane.read` the thread's transcript, `pane.close` an interrupt with `stop` and an archive. The ledger
 (`t3code-ledger.json` in the host's data dir) is the only proof a thread is the fleet's: no other thread
 is read, prompted, stopped or archived. No pid, no screen and no key but an interrupt exist, so
 `pane.process_info` and any other key fail as `unknown_method`, and the spawn sends no shell setup
 line (the agent's fleet identity goes in its brief). Events are the same 2 s poll's diffs.
+T3 Code accepts a brief before the provider is asked, so after sending it the spawn watches the first
+run: one that fails within 15 s fails the spawn with T3 Code's reason (the `error` item of the
+thread's `activity` view). A run that fails later is an `agent.signal` `error` from the host, its
+`detail` that reason, once while it stands (one thread list for all agents in a pass, which ends early when T3 Code does not answer); `resumed` follows when the latest run is no failed one.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence
@@ -1486,7 +1490,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   admitted while the machine is under the memory floor — less available than the report's floor,
   or, on Linux, swap 90% full or more while less than a quarter of the total is available (old,
   idle pages stay in swap; a machine that cannot say its total counts full swap alone; macOS makes
-  swap as it needs it, so swap does not count there) — except that a ticket
+  swap as it needs it, so swap does not count there), or, on macOS, the system's own memory
+  pressure level (`kern.memorystatus_vm_pressure_level`) at warn or critical — except that a ticket
   15 minutes old goes while no heavy job runs, and says so. A waiter says on stderr once why it
   waits. A job beyond the first also needs the 1-minute load per core under
   `[heavy] max_load_per_core` (default 0: one job at a time) and the last admission 60 s old (the
@@ -3945,7 +3950,7 @@ a step it does not list changes nothing.
 
 Every step but `stopped` is taken only from the writer of the `started`.
 
-`agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
+`agent-fleet merge --batch <owner/repo> [--only <pr>,<pr>] [--max 4] [--dry-run]` runs one, on the merge host, from
 a checkout the host serves (`[repos]`, or its `--repo` flag, which the host notes in its data
 dir).
 
@@ -3954,10 +3959,15 @@ dir).
 - **Gathered:** open PRs of the repository with a kept `ready` that pass every rule of a single
   merge that needs no gate, with green required checks, no draft, and not already blamed by a
   batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
-  `up_to_date`.
-- **Order:** `Fixes-main` first, then the oldest READY. While the base is red only its fix, alone.
+  `up_to_date`. With `--only`, the PRs it names and no other, under the same rules.
+- **Order:** `Fixes-main` first, then as `--only` names them, else the oldest READY. While the base
+  is red only its fix, alone.
   A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or
   `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
+- **One owner:** at most one PR of a batch changes a file the base's `rebuild.sh --list` names
+  (two built files that merge without a conflict may match no source, and the stack builds only
+  on a conflict), and, under `merge-gate.sh`, at most one changes the reducer's paths, so a replay
+  difference is one PR's. The others are said and wait.
 - **One PR** is the plain merge, with no batch.
 - **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`, built
   files rebuilt). A PR that conflicts is left out. The gate gets the tip and

@@ -1,6 +1,7 @@
 import react from '@vitejs/plugin-react';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {transform} from 'lightningcss';
 import {build, defineConfig, type Plugin, type UserConfig} from 'vite';
 
 const LICENSES = 'board-next.licenses.md';
@@ -59,6 +60,16 @@ const REGISTRY = 'const __defined={},__ran={};function __require(name){let m=__r
 /** Stands for the late file's first line until its bytes are known. */
 const LATE_MARK = '__agent_fleet_late_mark__';
 
+/**
+ * Astryx ships the styles of every component in one sheet. A generated (StyleX) class that the
+ * script never names can be on no element, so its rules go (#2090).
+ */
+function used(css: string, script: string) {
+  const named = new Set(script.match(/[\w-]+/g));
+  const unused = [...new Set(Array.from(css.matchAll(/\.(x[0-9a-z]{4,})(?![\w-])/g), ([, name]) => name))].filter(name => !named.has(name));
+  return transform({filename: 'page.css', code: Buffer.from(css), minify: true, unusedSymbols: unused}).code.toString();
+}
+
 /** The page is one file the binary embeds, so its script and styles go into the HTML itself. */
 function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>, first: Set<string>): Plugin {
   return {
@@ -96,6 +107,7 @@ function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>, first
         if (!pageCode.includes(LATE_MARK)) throw new Error('the page does not ask for its late part');
         const code = pageCode.replaceAll(LATE_MARK, mark).replaceAll('</script', '<\\/script').replaceAll('<!--', '\\x3C!--');
         inline(/<script type="module"[^>]*src="[^"]*"[^>]*><\/script>/, `<script type="module">${code}</script>`);
+        const script = code + lateCode;
         for (const [file, out] of Object.entries(bundle)) {
           if (out === page) continue;
           if (file === LICENSES) {
@@ -106,7 +118,7 @@ function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>, first
           }
           if (out.type === 'asset') {
             if (!file.endsWith('.css')) throw new Error(`${file} would be another file`);
-            inline(/<link rel="stylesheet"[^>]*>/, `<style>${out.source}</style>`);
+            inline(/<link rel="stylesheet"[^>]*>/, `<style>${used(String(out.source), script)}</style>`);
           }
           delete bundle[file];
         }
