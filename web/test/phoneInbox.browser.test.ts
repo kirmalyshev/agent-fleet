@@ -168,19 +168,15 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       assert.equal(hub.posts[0].answer, 'Something else — say what to change — show both side by side');
     }));
 
-  test('an answer of one’s own, and Approve as written', () =>
+  test('an answer of one’s own', () =>
     open(async (page, hub) => {
       await openRow(page, 'third');
       await screen(page).getByRole('textbox').fill('publish on Tuesday');
       await button(page, 'Send').click();
       await said(page, 'third').waitFor();
-      await openRow(page, 'second');
-      await button(page, 'Approve as written…').click();
-      await screen(page).getByText('Approve exactly: “Delete the 2024 import files?”').waitFor();
-      await button(page, 'Confirm approval').click();
-      await said(page, 'second').waitFor();
-      await arrived(hub.posts, 2);
-      assert.deepEqual(hub.posts.map(p => [p.answer, p.approve]), [['publish on Tuesday', false], ['approved', true]]);
+      assert.equal(await button(page, /Approv/).count(), 0);
+      await arrived(hub.posts, 1);
+      assert.deepEqual(hub.posts.map(p => [p.answer, p.approve]), [['publish on Tuesday', false]]);
     }));
 
   test('the keys of a card: a digit chooses the option of that number', () =>
