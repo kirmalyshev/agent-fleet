@@ -158,7 +158,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/hog.rs` | Process-group CPU hogs: sampling, ownership, the three-sample watch. |
 | `src/watch.rs` | The watch tick: classifies agent-started processes as working, waiting, idle, hung or orphan. |
 | `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
-| `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle` and `still_waiting` passes. |
+| `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle`, `still_waiting` and `tell_unblocked` passes. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
 | `src/stuck.rs` | Why a stuck agent is stuck, read off its screen (and, for agy and devin, off the program's own log: `agy_logs`, `devin_logs`), and the once-per-episode actions. The host's `stuck` pass (stall pushes and escalations, worn-out and lead handoffs) and its never-started pass `handoffs`. |

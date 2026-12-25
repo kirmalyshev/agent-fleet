@@ -1633,6 +1633,14 @@ any tell written after it, or the agent works again. Past `--waiting-min` (defau
 host re-rings the lead once with `STILL-WAITING <agent>: <original text>` (`re` = the ask), and
 `doctor` lists the agent as `unanswered` once that ring is out, until the lead answers. A `msg.read` ack is not an answer.
 
+A task may wait on others (`task add --after`, `dep add`). When every one of them has ended, the
+owner's host tells the owner `UNBLOCKED <task>: what it waited for has ended: <task> completed`
+(or `failed`, `canceled`; `completed` is `task done`, which says nothing of a merge). Only an owner
+that is up and in the fleet tree is told, one that is down when it comes up again. The event id is
+built from the waiting assignment and the events that ended the others, so the log takes each news
+once, also from a restarted host. Its lead gets no `IDLE` ring for it until `stale_min` after the
+last of them ended. A free-text blocker (`block`) is not covered.
+
 ## Idle agents
 
 What keeps an agent from being retired is one list (`recommend::keeps`, #1221): it works; an
