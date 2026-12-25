@@ -418,9 +418,14 @@ It also takes the checkout you stand in, so a repository a host serves through `
 checked from its checkout.
 Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
 such a script likely repeats that tool. The scripts only wrap the repository's own tools.
-`agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
-there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
-the agent opens a draft pull request it never merges. A second call names the agent that is at it.
+`agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
+analyses, read-only: what the repository already has for a worktree, what is particular there, what
+it tried on a throwaway tree, and what is missing, measured. Then it proposes changes to the
+repository's own tools and waits: it builds only what the owner accepts, in one draft pull request
+it never merges. A new file is the last resort and needs a yes for exactly that file; `repo check`
+reports a `.agent-fleet/*.sh` that the default branch lacks and that carries no
+`# agent-fleet:accepted <where>` line. The command says which program and profile it starts and asks
+once (`--yes` without a terminal); a second call names the agent that is at it.
 
 With no agent, `agent-fleet repo sample --write` puts the missing ones into the checkout you stand in, as
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
@@ -480,7 +485,7 @@ minutes, by host and repository, and none starts while an agent is being started
 It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
 (`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
 keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
-on the Inbox, "Have an agent write the cleanup" or "No"; on a yes the coordinator starts that
+on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 

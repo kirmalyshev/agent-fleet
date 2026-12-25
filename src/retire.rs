@@ -1081,6 +1081,8 @@ pub async fn run_hook(
 
 /// A repository's own retire script, used when no `retire` key applies (#1897).
 pub const REPO_RETIRE: &str = ".agent-fleet/retire.sh";
+/// The script of a removal that stays its caller's own (`hold`).
+const CALLER_HOOK: &str = ".agent-fleet/hook";
 
 /// The script that retires a tree of `checkout`: the `retire` key that applies, else the
 /// checkout's own `REPO_RETIRE` as soon as one is in sight. `run_hook` proves that one before it
@@ -1481,7 +1483,10 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
     if tree.join(".git").exists() {
         // A `retire` key's hook judges its own trees; `git worktree remove` keeps only what a
         // branch holds, and so does a script found by its place.
-        if plan.script.is_none_or(|s| s == REPO_RETIRE)
+        // So does the `hook` of the TUI `x` and `dev clean` (#2027).
+        if plan
+            .script
+            .is_none_or(|s| s == REPO_RETIRE || s == CALLER_HOOK)
             && git(
                 tree,
                 &[
@@ -2973,7 +2978,7 @@ pub async fn hold(
     let patches = PathBuf::new(); // unused: no decision is made here
     let plan = Plan {
         checkout,
-        script: hook.then_some(".agent-fleet/hook"),
+        script: hook.then_some(CALLER_HOOK),
         base,
         patches: &patches,
         decide_cmd: "agent-fleet retire --worktree <path>",

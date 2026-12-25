@@ -202,6 +202,7 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
         let top = PathBuf::from(top);
         Some((crate::fleet_config::slug_of(&top)?, top))
     });
+    let stands = here.clone();
     let repos = crate::repo_scripts::to_check(registered, here, one.as_deref());
     if let Some(one) = one.as_deref().filter(|_| repos.is_empty()) {
         // Asked only now: a hub that does not answer says nothing of who serves it.
@@ -223,6 +224,11 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
         let scripts = crate::repo_scripts::check_all(&co, Some(&dir)).await;
         print!("{}", crate::repo_scripts::report(&scripts));
         print!("{}", crate::repo_scripts::long_scripts(&co));
+        print!("{}", crate::repo_scripts::new_scripts(&co));
+        // A pull request's scripts are in the worktree one stands in, not the connected checkout.
+        if let Some((_, top)) = stands.as_ref().filter(|(r, top)| *r == repo && *top != co) {
+            print!("{}", crate::repo_scripts::new_scripts(top));
+        }
     }
     Ok(())
 }
