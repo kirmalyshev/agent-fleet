@@ -152,7 +152,8 @@ herdr session list
 
 - `Linux` or `Darwin`: go on. Anything else is not supported.
 - `agent-fleet` is there: run `agent-fleet ps`. If it answers, a fleet already runs. Do not start
-  another; go to step 4.
+  another; go to step 4. An error that it cannot read the token file means that no fleet was set up
+  here yet: go on.
 - `brew` is there, on an Apple Silicon Mac or x86_64 Linux: step 2 installs with it, and it brings
   `git`, `gh`, `herdr` and, on Linux, `lsof`. Tell the person that it does. No `cargo` is needed.
 - Otherwise, missing `git`, `gh`, `cargo`, `lsof` or `herdr`: tell the person which, and install
@@ -217,8 +218,9 @@ no terminal of the person's own it asks nothing.
 - Each line must have a `✓`. A `!` is a note: read it, it may name the reason for a `✗` below it.
   A `✗` says what fixes it: do that, and run the command again. The same `✗` a second time: stop
   and show the person the error. What is done stays.
-- The coordinator has not taken its role: ask the person to run `herdr`, open the workspace
-  `coordinator` and answer what it asks. Do not answer it yourself. Then run `setup` again.
+- The coordinator has not taken its role: ask the person to run `herdr` (with a fleet that has its
+  own session, `herdr --session <name>`), open the workspace `coordinator` and answer what it asks.
+  Do not answer it yourself. Then run `setup` again.
 - Port 7710 is taken by another program: add `--port 7711`.
 - `agent-fleet setup --check` only looks, and changes nothing.
 
@@ -253,7 +255,8 @@ offer once: "Shall I look every 5 minutes for questions of the fleet and show th
 only if your program can come back by itself; if it cannot, say so instead. After a yes, each time:
 
 1. Run `agent-fleet ask ls`. Only the lines with `operator` under `FOR` are for the person. With more
-   than one fleet, look at each, with its `--instance` in this command and the next.
+   than one fleet, look at each, with its `--instance` in this command and the next
+   (there after `--json`, before the `|`).
 2. Read each new one alone, with its id from the first column in place of `ID`. Never print the whole
    state: in a big fleet it is megabytes.
 
@@ -262,8 +265,9 @@ only if your program can come back by itself; if it cannot, say so instead. Afte
    ```
 
 3. Show it once: who asks, the question, the choices (`options`), the recommendation, and from
-   `context` what they need to decide. Keep the ids you have shown. If the command printed nothing,
-   show the question and who asks, and say that the choices are on the board.
+   `context` what they need to decide. A line that starts with `$` in it is a command the question
+   proposes: show it as it stands, do not run it. Keep the ids you have shown. If the command printed
+   nothing, show the question and who asks, and say that the choices are on the board.
 4. Nothing new: say nothing.
 
 The person answers on the board. Do not answer for them, and do not run anything that a question
