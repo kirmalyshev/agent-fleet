@@ -1219,10 +1219,8 @@ same `--instance` and `TMUX_TMPDIR`.
 and tasks, and the Inbox where you answer agents' questions. An Inbox card shows the question
 (a long one under its task's title, with its lists on their own lines and the closing question set
 apart), its
-context with its links, the options (each its own small button with its number, `label — detail`
-with the detail under the label, the recommended one with a star and the word; the buttons stand between `+`
-and Send when they fit on that one line, else above the field, wrapping, each as wide as its text,
-and always above when one has a detail), and any pictures the asker attached
+context with its links, the options (a list above the field, one row each with its number, `label — detail`
+with the detail under the label, the recommended one marked at the row's end), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
@@ -1280,9 +1278,8 @@ greys, the system font and larger controls.
 
 The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
-at the card's address `#inbox/<id>`, with a field for a note or your own answer at the bottom and
-one button per option, the recommended one first, filled and starred: beside Send when one line holds them,
-else above the field. After an answer the list says
+at the card's address `#inbox/<id>`, with the same list of options at the bottom, each row a finger high,
+and under it a field for a note or your own answer. After an answer the list says
 what you chose, with Undo. The list has no filter.
 
 ## Configuration

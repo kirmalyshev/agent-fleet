@@ -93,15 +93,14 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByRole('img', {name: /pricing-pages/}).waitFor();
       assert.equal(await screen(page).getByRole('link', {name: /#88/}).getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/88');
       await screen(page).getByText('Blocks work ·', {exact: false}).waitFor();
-      // The recommended option first and filled, each a finger high, all on the screen.
-      const options = await screen(page).getByRole('button', {name: /first|Something/}).all();
-      assert.match((await options[0].getAttribute('aria-label'))!, /^Yearly first, recommended/);
-      assert.equal(await options[0].locator('svg[aria-hidden="true"]').count(), 1);
+      // The recommended option says so, each row is a finger high, all on the screen.
+      await button(page, /^Yearly first\s*, recommended/).waitFor();
+      const options = await screen(page).getByRole('listitem').filter({hasText: /first|Something/}).all();
+      assert.equal(options.length, 3);
       for (const o of options) {
         assert.ok((await box(o)).height >= 44);
         await onScreen(page, o);
       }
-      assert.notEqual(await options[0].evaluate(b => getComputedStyle(b).backgroundColor), await options[1].evaluate(b => getComputedStyle(b).backgroundColor));
       for (const name of ['Back', 'Send']) assert.ok((await box(button(page, name))).height >= 44, name);
       await noOverflow(page);
       const name = await box(screen(page).getByText('pricing-page-and-plan-comparison-lead').first());

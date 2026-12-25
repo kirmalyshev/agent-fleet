@@ -2,3 +2,5 @@
 /gen/
 # The agent-fleet a bundle carries, built before it.
 /binaries/
+# The workspace's own build output: the root .gitignore matches its own target/ only.
+/target/

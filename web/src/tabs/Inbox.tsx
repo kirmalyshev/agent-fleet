@@ -1,4 +1,4 @@
-import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
+import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -8,15 +8,18 @@ import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Code} from '@astryxdesign/core/CodeBlock';
 import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Lightbox} from '@astryxdesign/core/Lightbox';
 import {Link} from '@astryxdesign/core/Link';
+import {List, ListItem} from '@astryxdesign/core/List';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {Star} from 'lucide-react';
+import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
+import {PencilLine} from 'lucide-react';
 import {AnswerCard} from '../AnswerCard.tsx';
 import {Composer, SentFiles} from '../Attach.tsx';
 import {isUploading, plain} from '../attach.ts';
@@ -43,7 +46,7 @@ import {PhoneList} from '../PhoneInbox.tsx';
 import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
-import {Caps} from '../KeyHint.tsx';
+import {Caps, Quiet} from '../KeyHint.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -293,114 +296,69 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
 }
 
 /**
- * A label's box from its capitals' middle outwards, so that the button centres what is seen: some
- * fonts put their letters high in the line. The trimmed box and its padding are as high as the lines
- * were, and the padding holds what goes below the baseline, which the button would cut off. A
- * browser that cannot trim keeps the plain lines.
+ * A question's options as a list above the field (#1991): the key in front, the detail under the
+ * label, the marks at the end. A phone has no key and rows a finger high.
  */
-const CAPS_MIDDLE = CSS.supports('text-box', 'trim-both cap alphabetic') ? ({textBox: 'trim-both cap alphabetic', paddingBlock: 'calc((1lh - 1cap) / 2)'} as CSSProperties) : undefined;
-
-type Choice = {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean; isFinger?: boolean};
-
-/**
- * One small button for each option, each as wide as its words. For a finger the recommended one is
- * first and filled, and no key is shown; each keeps its number, so a digit key means the same.
- */
-export function optionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) {
-  const options = item.ask.options ?? [];
-  if (!options.length) return null;
-  return <OptionButtons item={item} current={current} onChoose={onChoose} isDisabled={isDisabled} isFinger={isFinger} />;
-}
-
-function OptionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) {
+export function Options({item, current, onChoose, isDisabled}: {item: Item; current?: string; onChoose: (option: string) => void; isDisabled: boolean}) {
   const options = item.ask.options ?? [];
   const many = useContext(ManyRepos);
+  const {isMobile} = useAppShellMobile();
   const shown = (text: string) => shortText(deurl(text), many);
   const recommended = recommendedIndex(options, item.ask.recommendation);
   const at = currentIndex(options, current);
-  const order = options.map((option, i) => ({option, i}));
-  if (isFinger) order.sort((a, b) => Number(b.i === recommended) - Number(a.i === recommended));
-  return order.map(({option, i}) => {
-    const {label, detail} = optParts(option);
-    const isRecommended = i === recommended;
-    const words = [i === at && 'current', needsNote(option, item.ask) && 'write a note'].filter(Boolean);
-    const marks = [isRecommended && 'recommended', ...words].filter(Boolean).join(' · ');
-    return (
-      <Button
-        key={i}
-        size="sm"
-        isDisabled={isDisabled}
-        variant={isFinger && i === recommended ? 'primary' : 'secondary'}
-        label={[shown(label), marks, detail && shown(detail)].filter(Boolean).join(', ')}
-        aria-keyshortcuts={isFinger || i > 8 ? undefined : String(i + 1)}
-        style={{height: 'auto', minHeight: 'var(--size-element-sm)', minWidth: 'var(--size-element-sm)', maxWidth: '100%', paddingBlock: detail ? 'var(--spacing-2)' : 'var(--spacing-1)', borderRadius: 16, whiteSpace: 'normal', textAlign: 'start'}}
-        onClick={() => onChoose(option)}>
-        {/* By the baseline: the number stands on the first line of a long label. */}
-        <HStack gap={1.5} style={{alignItems: 'baseline'}}>
-          {!isFinger && (
-            <span aria-hidden="true" style={{display: 'inline-flex', flexShrink: 0}}>
-              <Caps keys={String(i + 1)} />
-            </span>
-          )}
-          <VStack gap={0} style={{minWidth: 0}}>
-            <Text display="block" color="inherit" wordBreak="break-word" style={detail ? undefined : CAPS_MIDDLE}>
-              <Text color="inherit" weight="semibold">{shown(label)}</Text>
-              {/* A star, which costs a finger's row less than the word; the button's name says it. */}
-              {isRecommended && (
-                <>
-                  {isFinger ? '\u00a0' : ' · '}
-                  <span style={{whiteSpace: 'nowrap'}}>
-                    <Star size={14} fill="currentColor" aria-hidden="true" style={{display: 'inline-block', verticalAlign: '-2px'}} />
-                    {!isFinger && '\u00a0recommended'}
-                  </span>
-                </>
-              )}
-              {words.map(word => ` · ${word}`).join('')}
-            </Text>
-            {detail && (
-              <Text type="supporting" color="inherit" display="block" wordBreak="break-word">
-                <PlainWords text={shown(detail)} />
-              </Text>
-            )}
-          </VStack>
-        </HStack>
-      </Button>
-    );
-  });
-}
-
-/** Whether the options stand above the field however short they are. */
-export const hasDetail = (item: Item) => !!item.ask.options?.some(option => optParts(option).detail);
-
-/** What no button holds: the options' links, and a recommendation that is none of them. */
-export function OptionNotes({item, isFinger}: {item: Item; isFinger?: boolean}) {
-  const options = item.ask.options ?? [];
-  const many = useContext(ManyRepos);
-  const recommended = recommendedIndex(options, item.ask.recommendation);
-  const links = options.flatMap((option, i) => urlsIn(option).map(url => ({url, number: i + 1})));
-  const other = item.ask.recommendation && recommended < 0;
-  if (!links.length && !other) return null;
+  const links = options.flatMap((option, i) => urlsIn(option).map(url => ({url, name: isMobile ? shown(optParts(option).label) : String(i + 1)})));
   return (
     <VStack gap={2}>
-      {links.map(({url, number}) => (
-        <Text key={`${number} ${url}`} type="supporting" color="secondary" wordBreak="break-word">
-          {`${isFinger ? shortText(deurl(optParts(options[number - 1]).label), many) : number}: `}
+      {options.length > 0 && (
+        <List density="compact" edge="flush" hasDividers>
+          {options.map((option, i) => {
+            const {label, detail} = optParts(option);
+            const isNote = needsNote(option, item.ask);
+            // The button's name has them too: its row's end is outside it.
+            const said = [i === recommended && 'recommended', i === at && 'current', isNote && 'write a note'].filter(Boolean);
+            const marks = [
+              i === recommended && <Token key="rec" size="sm" color="green" label="Recommended" />,
+              i === at && <Token key="current" size="sm" color="blue" label="current" />,
+              isNote && <Token key="note" size="sm" label="Write a note" icon={<Icon icon={PencilLine} size="xsm" />} />,
+            ].filter(Boolean);
+            return (
+              <ListItem
+                key={i}
+                align="first-line"
+                isDisabled={isDisabled}
+                onClick={() => onChoose(option)}
+                style={isMobile ? {minHeight: 44, alignItems: detail ? undefined : 'center'} : undefined}
+                startContent={
+                  isMobile ? undefined : (
+                    <Quiet>
+                      <Caps keys={String(i + 1)} />
+                    </Quiet>
+                  )
+                }
+                label={
+                  <>
+                    <Text display="block" textWrap="wrap" wordBreak="break-word">{shown(label)}</Text>
+                    {said.length > 0 && <VisuallyHidden>{`, ${said.join(', ')}`}</VisuallyHidden>}
+                  </>
+                }
+                description={detail ? <Text type="supporting" color="secondary" display="block" wordBreak="break-word"><PlainWords text={shown(detail)} /></Text> : undefined}
+                endContent={marks.length ? <VStack gap={1} hAlign="end" aria-hidden="true">{marks}</VStack> : undefined}
+              />
+            );
+          })}
+        </List>
+      )}
+      {links.map(({url, name}) => (
+        <Text key={`${name} ${url}`} type="supporting" color="secondary" wordBreak="break-word">
+          {`${name}: `}
           <ExtLink type="supporting" href={url} tooltip={url}>
             {shortUrl(url, many)}
           </ExtLink>
         </Text>
       ))}
-      {other && <Text type="supporting" color="secondary" wordBreak="break-word">{`Recommended: ${item.ask.recommendation}`}</Text>}
-    </VStack>
-  );
-}
-
-/** The options where no field stands under them: a Kanban card. */
-export function Options(props: Choice) {
-  return (
-    <VStack gap={2}>
-      <HStack gap={2} wrap="wrap">{optionButtons(props)}</HStack>
-      <OptionNotes item={props.item} />
+      {item.ask.recommendation && recommended < 0 && (
+        <Text type="supporting" color="secondary" wordBreak="break-word">{`Recommended: ${item.ask.recommendation}`}</Text>
+      )}
     </VStack>
   );
 }
@@ -438,19 +396,12 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
   );
 }
 
-function Reply({item, current, kept, actions}: {item: Item; current?: string; kept: Kept; actions: Actions}) {
+function Reply({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
   const hasOptions = (item.ask.options?.length ?? 0) > 0;
   const label = hasOptions ? 'A note with your pick, or a free answer' : 'Reply';
   return (
     <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))}>
-      <OptionNotes item={item} />
-      <Composer
-        field={item.id}
-        onSend={() => actions.send(item)}
-        choices={optionButtons({item, current, isDisabled: isUploading(kept.files), onChoose: option => actions.choose(item, option)})}
-        isChoicesAbove={hasDetail(item)}
-        text={{'aria-label': label, placeholder: label, rows: 2, onChange: event => setCard(item.id, {draft: event.target.value})}}
-      />
+      <Composer field={item.id} onSend={() => actions.send(item)} text={{'aria-label': label, placeholder: label, rows: 2, onChange: event => setCard(item.id, {draft: event.target.value})}} />
       <Tick item={item} kept={kept} />
     </VStack>
   );
@@ -661,7 +612,10 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           {isPhone ? (
             <AnswerCard item={item} kept={kept} actions={actions} />
           ) : kept.note === undefined ? (
-            <Reply item={item} current={answer?.answer} kept={kept} actions={actions} />
+            <>
+              <Options item={item} current={answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
+              <Reply item={item} kept={kept} actions={actions} />
+            </>
           ) : (
             <NoteBox item={item} kept={kept} actions={actions} />
           )}
