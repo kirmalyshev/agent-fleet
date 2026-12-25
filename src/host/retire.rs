@@ -1110,11 +1110,15 @@ impl Host {
         // An idle shell counts only in a pane tied to a dead owner — the pane-name
         // memory, or the worktree's label on the workspace it sits in. A shell in any
         // other pane is a stranger's: the tree stays. So does one a person typed into
-        // after the owner ended.
-        let ended = match &claim.tree {
-            crate::tree::Tree::Dead { since } => Some(*since),
-            _ => None,
-        };
+        // after the owners ended. An owner whose down the log no longer holds went down
+        // over `AWAY_KEPT` ago: that is the bound, never the tree's birth.
+        let forgotten = cx.now - crate::presence::AWAY_KEPT;
+        let ended = claim
+            .os
+            .iter()
+            .map(|o| cx.state.agents.away_since(o).unwrap_or(forgotten))
+            .max()
+            .unwrap_or(forgotten);
         let tied: HashMap<u32, &str> = cx
             .shells
             .iter()
@@ -1125,9 +1129,7 @@ impl Host {
                     || owned_ws.is_some_and(|ws| !p.workspace.is_empty() && ws == p.workspace)
             })
             .filter(|(pid, _)| {
-                ended.is_none_or(|since| {
-                    crate::sweep::untyped_since(crate::platform::terminal_input(**pid), since)
-                })
+                crate::sweep::untyped_since(crate::platform::terminal_input(**pid), ended)
             })
             .map(|(pid, p)| (*pid, p.pane.as_str()))
             .collect();
@@ -3543,6 +3545,20 @@ mod tests {
         let (co4, wt4) = repo_tree(&root, "foreign");
         let (_co5, wt5) = repo_tree(&root, "live");
         let (co6, wt6) = repo_tree(&root, "typed");
+        // Forgotten by the log: the spawn mark, three days old, is all that is left of its
+        // agent. Its shell was read after the mark was written, over a day ago.
+        let (co7, wt7) = repo_tree(&root, "forgot");
+        let mark = scan::worktree_gitdir(&wt7.to_string_lossy())
+            .unwrap()
+            .join(scan::SPAWN_MARK);
+        std::fs::write(&mark, "agent:h/s/gone").unwrap();
+        let days = |n: u64| std::time::SystemTime::now() - Duration::from_secs(n * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&mark)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(days(3)))
+            .unwrap();
         spawned("agent:h/s/dv", "dv", &wt1, false, false);
         down("agent:h/s/dv");
         spawned("agent:h/s/ty", "ty", &wt6, false, false);
@@ -3597,6 +3613,9 @@ mod tests {
         let sh1 = shell(&wt1, &quiet.path);
         let sh4 = shell(&wt4, Path::new("/dev/null"));
         let sh6 = shell(&wt6, &used.path);
+        let left = crate::platform::pty::Pty::open();
+        let sh7 = shell(&wt7, &left.path);
+        left.read_at(days(2));
         quiet.read_at(std::time::SystemTime::from(old) - Duration::from_secs(60));
         used.read_at(std::time::SystemTime::now());
         *fake.bare.lock().unwrap() = vec![
@@ -3606,22 +3625,26 @@ mod tests {
                 "agent_status": "unknown" }),
             json!({ "pane_id": "w11b", "workspace_id": "w11bws", "agent": null,
                 "agent_status": "unknown" }),
+            json!({ "pane_id": "w12", "workspace_id": "w12ws", "agent": null,
+                "agent_status": "unknown" }),
         ];
         *fake.shell_pids.lock().unwrap() = HashMap::from([
             ("w9".into(), sh1 as u64),
             ("w10".into(), sh4 as u64),
             ("w11b".into(), sh6 as u64),
+            ("w12".into(), sh7 as u64),
         ]);
         // Neither label is one a spawn record gives (`dv #1`, `ty #1`): the windows are tied by
         // the tree's own directory, as once that record is pruned.
         *fake.worktrees.lock().unwrap() = vec![
             json!({ "path": wt1, "label": "ret-wt", "open_workspace_id": "w9ws" }),
             json!({ "path": wt6, "label": "typed-wt", "open_workspace_id": "w11bws" }),
+            json!({ "path": wt7, "label": "forgot-wt", "open_workspace_id": "w12ws" }),
         ];
         host.panes.lock().unwrap().set_name("w10", "someone-else");
-        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5, &wt6]
+        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5, &wt6, &wt7]
             .into_iter()
-            .zip([&co1, &_co2, &_co3, &co4, &_co5, &co6])
+            .zip([&co1, &_co2, &_co3, &co4, &_co5, &co6, &co7])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
         // A close that lands during a drain retires nothing; the dead-tree sweep below takes
@@ -3666,6 +3689,14 @@ mod tests {
         unsafe {
             libc::kill(sh4 as i32, libc::SIGKILL);
             libc::kill(sh6 as i32, libc::SIGKILL);
+            libc::kill(sh7 as i32, libc::SIGKILL);
+        }
+        // Taken; or, where this machine hides a process younger than the tree, kept for that
+        // and never for its shell.
+        let why = rep.kept.iter().find(|(p, ..)| p.contains("forgot-wt"));
+        match why {
+            None => assert!(!wt7.exists(), "{rep:?}"),
+            Some((.., why)) => assert!(why.contains("unreadable"), "{why}"),
         }
         assert!(wt6.exists(), "typed into after its agent ended: {rep:?}");
         assert!(
@@ -3699,7 +3730,7 @@ mod tests {
                 "{:?}",
                 rep
             );
-            assert_eq!(*fake.closed.lock().unwrap(), vec!["w9".to_string()]);
+            assert!(fake.closed.lock().unwrap().contains(&"w9".to_string()));
         }
         for keep in [&wt2, &wt3, &wt4, &wt5] {
             assert!(keep.exists(), "{keep:?}");
