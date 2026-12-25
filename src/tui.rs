@@ -1312,8 +1312,8 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
 }
 
 /// Removes the worktree at `path` of the checkout `repo`: the repo's `.agent-fleet/hook retire`,
-/// else `git worktree remove` (which refuses uncommitted or untracked files). `Err` is the line
-/// to show.
+/// else `sweep::remove_tree`, which refuses uncommitted or untracked files and takes a tree with
+/// clean, pushed submodules. `Err` is the line to show.
 pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
     // Locked, and refused over real uncommitted changes, as every other removal (#120).
     let hook = hook(repo);
@@ -1331,21 +1331,20 @@ pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let _lock = crate::treelock::lift(Path::new(path));
-    let out = match hook {
-        Some(h) => {
-            tokio::process::Command::new(h)
-                .args(["retire", path])
-                .output()
-                .await
-        }
-        None => {
-            tokio::process::Command::new("git")
-                .args(["-C", repo, "worktree", "remove", path])
-                .output()
-                .await
-        }
+    let Some(hook) = hook else {
+        let tree = Path::new(path);
+        let head = crate::sweep::git(tree, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|why| format!("refused: {why}"))?;
+        return crate::sweep::remove_tree(tree, head.trim())
+            .await
+            .map_err(|why| format!("refused: {why}"));
     };
+    let _lock = crate::treelock::lift(Path::new(path));
+    let out = tokio::process::Command::new(hook)
+        .args(["retire", path])
+        .output()
+        .await;
     match out {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
@@ -2759,6 +2758,19 @@ mod tests {
         let e = retire(r, w).await.unwrap_err();
         assert!(e.starts_with("refused") && wt.exists(), "{e}");
         std::fs::remove_file(wt.join("work.txt")).unwrap();
+        // A clean, pushed submodule is no reason to keep it, though plain git wants `--force`.
+        let up = dir.path().join("up");
+        std::fs::create_dir(&up).unwrap();
+        g(&up, &["init", "-q", "-b", "main"]);
+        g(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        let allow = "protocol.file.allow=always";
+        let url = up.to_str().unwrap();
+        g(&wt, &["-c", allow, "submodule", "add", "-q", url, "s"]);
+        g(&wt, &["commit", "-q", "-m", "sub"]);
+        std::fs::write(wt.join("s/work.txt"), "x").unwrap();
+        let e = retire(r, w).await.unwrap_err();
+        assert!(e.starts_with("refused") && wt.exists(), "{e}");
+        std::fs::remove_file(wt.join("s/work.txt")).unwrap();
         retire(r, w).await.unwrap();
         assert!(!wt.exists());
     }
