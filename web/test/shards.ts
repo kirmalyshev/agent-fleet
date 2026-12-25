@@ -15,7 +15,7 @@ export const WEBKIT = ['startNew.webkit.browser.test.ts'];
  * so a new one runs.
  */
 export const SECOND = ['addresses.browser.test.ts', 'browser.test.ts', 'composer.browser.test.ts', 'growing.browser.test.ts', 'kanban.browser.test.ts', 'wait.browser.test.ts'];
-export const THIRD = ['command.browser.test.ts', 'inbox.browser.test.ts', 'keys.browser.test.ts', 'oldAddressesMore.browser.test.ts', 'paneSocket.browser.test.ts', 'step4.browser.test.ts', 'tree.browser.test.ts'];
+export const THIRD = ['command.browser.test.ts', 'inbox.browser.test.ts', 'keys.browser.test.ts', 'oldAddressesMore.browser.test.ts', 'paneSocket.browser.test.ts', 'step4.browser.test.ts', 'options.browser.test.ts', 'tree.browser.test.ts'];
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 export const testFiles = () => readdirSync(here).filter(name => name.endsWith('.test.ts')).sort();
