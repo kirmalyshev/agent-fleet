@@ -218,13 +218,21 @@ pub fn same(a: &Path, b: &Path) -> bool {
 struct Installed {
     binary: PathBuf,
     version: String,
+    /// It was replaced, and the services still run the old one.
+    #[serde(default)]
+    restart: bool,
 }
 
 pub fn remember(record: &Path, binary: &Path) -> Result<(), String> {
+    note(record, binary, false)
+}
+
+fn note(record: &Path, binary: &Path, restart: bool) -> Result<(), String> {
     let say = |e: std::io::Error| format!("{}: {e}", record.display());
     let noted = Installed {
         binary: binary.to_path_buf(),
         version: version_of(binary)?,
+        restart,
     };
     let json = serde_json::to_vec_pretty(&noted).map_err(|e| e.to_string())?;
     if let Some(dir) = record.parent() {
@@ -248,6 +256,7 @@ pub fn upgrade(record: &Path) -> Result<(), String> {
     let package = same(&noted.binary, &from);
     match local::follow(
         package,
+        noted.restart,
         &noted.version,
         &version_of(&noted.binary)?,
         &version_of(&from)?,
@@ -256,7 +265,7 @@ pub fn upgrade(record: &Path) -> Result<(), String> {
         Follow::Restart => {}
         Follow::Replace => {
             replace(&from, &noted.binary)?;
-            remember(record, &noted.binary)?;
+            note(record, &noted.binary, true)?;
         }
     }
     let os = if cfg!(target_os = "macos") {
@@ -268,7 +277,7 @@ pub fn upgrade(record: &Path) -> Result<(), String> {
     for name in local::names(os) {
         manager.restart(name)?;
     }
-    // Noted last, so that a restart that failed is tried at the next start.
+    // Cleared last, so that a restart that failed is tried at the next start.
     remember(record, &noted.binary)
 }
 

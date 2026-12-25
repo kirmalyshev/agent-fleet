@@ -219,8 +219,9 @@ pub enum Follow {
 
 /// `package`: the services run the binary that came with the app, where the package put it.
 /// Else it is the copy the app made, replaced only while unchanged since (`noted` is what it
-/// printed then), and only by a higher version.
-pub fn follow(package: bool, noted: &str, installed: &str, carried: &str) -> Follow {
+/// printed then), and only by a higher version. `pending`: it was replaced, and the services
+/// were not restarted yet.
+pub fn follow(package: bool, pending: bool, noted: &str, installed: &str, carried: &str) -> Follow {
     if package {
         return if noted == installed {
             Follow::Leave
@@ -228,8 +229,17 @@ pub fn follow(package: bool, noted: &str, installed: &str, carried: &str) -> Fol
             Follow::Restart
         };
     }
+    if noted != installed {
+        // What the app carries, but not noted: a replacement that was cut off before the note.
+        return if installed == carried {
+            Follow::Restart
+        } else {
+            Follow::Leave
+        };
+    }
     match (version(installed), version(carried)) {
-        (Some(i), Some(c)) if noted == installed && c > i => Follow::Replace,
+        (Some(i), Some(c)) if c > i => Follow::Replace,
+        _ if pending => Follow::Restart,
         _ => Follow::Leave,
     }
 }
@@ -454,15 +464,19 @@ mod tests {
     fn only_the_apps_own_unchanged_copy_is_replaced_and_only_by_a_newer_one() {
         let old = "agent-fleet 0.1.0 aaaa\n";
         for carried in ["agent-fleet 0.2.0 bbbb", "agent-fleet 0.1.10"] {
-            assert_eq!(follow(false, old, old, carried), Follow::Replace);
+            assert_eq!(follow(false, false, old, old, carried), Follow::Replace);
         }
         for carried in ["agent-fleet 0.1.0 bbbb", "agent-fleet 0.0.9", "something"] {
-            assert_eq!(follow(false, old, old, carried), Follow::Leave, "{carried}");
+            assert_eq!(
+                follow(false, false, old, old, carried),
+                Follow::Leave,
+                "{carried}"
+            );
         }
         // Someone else put another one there since.
         let theirs = "agent-fleet 0.1.0 cccc\n";
         assert_eq!(
-            follow(false, old, theirs, "agent-fleet 0.2.0"),
+            follow(false, false, old, theirs, "agent-fleet 0.2.0"),
             Follow::Leave
         );
     }
@@ -470,8 +484,23 @@ mod tests {
     #[test]
     fn a_package_upgrade_restarts_the_services_that_run_its_binary() {
         let (old, new) = ("agent-fleet 0.1.0 aaaa", "agent-fleet 0.2.0 bbbb");
-        assert_eq!(follow(true, old, new, new), Follow::Restart);
-        assert_eq!(follow(true, old, old, old), Follow::Leave);
+        assert_eq!(follow(true, false, old, new, new), Follow::Restart);
+        assert_eq!(follow(true, false, old, old, old), Follow::Leave);
+    }
+
+    #[test]
+    fn a_restart_that_did_not_happen_is_tried_again() {
+        let (old, new) = ("agent-fleet 0.1.0 aaaa", "agent-fleet 0.2.0 bbbb");
+        // Replaced and noted so, the restart failed.
+        assert_eq!(follow(false, true, new, new, new), Follow::Restart);
+        assert_eq!(follow(false, false, new, new, new), Follow::Leave);
+        // Cut off between the replacement and its note.
+        assert_eq!(follow(false, false, old, new, new), Follow::Restart);
+        // The app was updated once more meanwhile.
+        let newer = "agent-fleet 0.3.0 cccc";
+        assert_eq!(follow(false, true, new, new, newer), Follow::Replace);
+        // Someone else's binary since: left, pending or not.
+        assert_eq!(follow(false, true, new, old, newer), Follow::Leave);
     }
 
     #[test]
