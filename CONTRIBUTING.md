@@ -341,6 +341,11 @@ only ship in a release after the one with its reader. A PR's `By hand:` lines he
 5. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md).
 
+**A release did not come:** look at the run of `Release` first (nothing to release, a build already
+under way, or the build was not started; its summary says which), then at the run of `Release
+build` on `release-candidate/<version>`, which builds and publishes. Once the release is out,
+`Homebrew` and `Desktop app` are runs of their own on the tag, and each can fail by itself.
+
 A job that failed for no fault of the commit (a flaky test, a runner) is run again with
 `gh run rerun <run> --failed`, or the button is pressed again while nothing is published. Without
 the tap's key, or when the `homebrew` job cannot do it, do its work by hand from a checkout of the

@@ -211,6 +211,22 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.guard.outputs.version }}
     steps:
+    # GitHub refuses the workflow's token a tag on a commit whose workflow files differ from
+    # main's, and they may have changed since `pick` looked.
+    - name: Main still has this commit's workflow files
+      timeout-minutes: 3
+      run: |
+        workflows() {
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
+        }
+        ours=$(workflows "$GITHUB_SHA")
+        theirs=$(workflows main)
+        if [ "$ours" != "$theirs" ]; then
+          said="The workflow files of main changed while this release was built: it cannot be tagged, so nothing was released. Pressing again is safe."
+          echo "$said" >>"$GITHUB_STEP_SUMMARY"
+          echo "::error::$said"
+          exit 1
+        fi
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       timeout-minutes: 3
       with:

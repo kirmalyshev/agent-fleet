@@ -205,6 +205,23 @@ fn only_what_started_on_both_systems_is_published_under_the_commit_it_names() {
 }
 
 #[test]
+fn workflow_files_changed_since_the_pick_are_said_before_anything_is_signed() {
+    let text = workflow("release-build");
+    let publish = job(&text, "publish");
+    let name = "Main still has this commit's workflow files";
+    assert!(publish.find(name).unwrap() < publish.find("uses: ").unwrap());
+    let gh = r#"gh() { case "$2" in *ref=main) echo "$MAIN" ;; *) echo ours ;; esac; }"#;
+    let run = |main: &str| step(publish, name, gh, &[("MAIN", main)], &[]);
+    assert_eq!(run("ours").0, 0);
+    let (code, _, summary) = run("other");
+    assert_eq!(code, 1);
+    assert!(
+        summary.contains("nothing was released. Pressing again is safe."),
+        "{summary}"
+    );
+}
+
+#[test]
 fn no_runner_is_said_as_no_runner_and_releases_nothing() {
     let text = workflow("release-build");
     let started = job(&text, "mac-started");
