@@ -80,12 +80,20 @@ fn wait_for(address: &str) {
 }
 
 fn scratch() -> Scratch {
+    scratch_named(None)
+}
+
+/// A scratch hub whose pairing links name `address` instead of where it listens.
+fn scratch_named(address: Option<&str>) -> Scratch {
     let home = tempfile::tempdir().unwrap();
     let (board, phones) = (free_address(), free_address());
     std::fs::create_dir_all(home.path().join("machine")).unwrap();
     std::fs::write(
         home.path().join("machine/fleet.toml"),
-        format!("[phones]\nlisten = \"{phones}\"\n"),
+        format!(
+            "[phones]\nlisten = \"{phones}\"\n{}",
+            address.map_or(String::new(), |a| format!("address = \"{a}\"\n"))
+        ),
     )
     .unwrap();
     let child = start(home.path(), &board);
@@ -265,4 +273,100 @@ async fn a_used_code_a_removed_phone_and_a_stopped_hub_are_each_refused() {
     );
     let said = through(&forwarder, "/board");
     assert!(said.starts_with("HTTP/1.1 503"), "{said:.300}");
+}
+
+/// A relay to `to` that passes the hub's bytes on at `rate` bytes a second, as a far phone's
+/// link does, in pieces the size a tunnel's packets have.
+fn slow_link(listener: TcpListener, to: String, rate: u64) {
+    std::thread::spawn(move || {
+        for near in listener.incoming().flatten() {
+            let far = TcpStream::connect(&to).unwrap();
+            let (mut near_in, mut far_out) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut near_in, &mut far_out);
+                let _ = far_out.shutdown(std::net::Shutdown::Write);
+            });
+            let (mut far_in, mut near_out) = (far, near);
+            std::thread::spawn(move || {
+                let mut piece = [0; 1200];
+                while let Ok(n @ 1..) = far_in.read(&mut piece) {
+                    std::thread::sleep(Duration::from_micros(n as u64 * 1_000_000 / rate));
+                    if near_out.write_all(&piece[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = near_out.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+}
+
+/// One response off a connection that stays open: its head and its whole body.
+fn response(conn: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut got = Vec::new();
+    let mut some = [0; 65536];
+    loop {
+        if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&got[..end]).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .map_or(0, |n| n.parse().unwrap());
+            if got.len() >= end + 4 + length {
+                return (head, got.split_off(end + 4));
+            }
+        }
+        let n = conn.read(&mut some).unwrap();
+        assert!(n > 0, "the connection ended after {} bytes", got.len());
+        got.extend_from_slice(&some[..n]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_whole_page_arrives_over_a_slow_link() {
+    let front = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = front.local_addr().unwrap().to_string();
+    let hub = scratch_named(Some(&address));
+    slow_link(front, hub.phones.clone(), 400_000);
+    let phone = phone();
+    let paired = phone.pair(&read_link(&hub.link()), "pocket").await.unwrap();
+    let forwarder = phone.forward(&paired.id).await.unwrap().unwrap();
+    let origin = forwarder.origin();
+    let host = origin.strip_prefix("http://").unwrap().to_owned();
+    let url = forwarder.launch_url();
+    let connect = || {
+        let conn = TcpStream::connect(&host).unwrap();
+        conn.set_read_timeout(Some(PATIENCE)).unwrap();
+        conn
+    };
+    let mut launch = connect();
+    let path = url.strip_prefix(&origin).unwrap();
+    write!(launch, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let (head, _) = response(&mut launch);
+    let cookie = head
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: "))
+        .and_then(|l| l.split(';').next())
+        .unwrap()
+        .to_owned();
+    // As a web view asks: the connection stays open, for the next request too.
+    for gzip in ["gzip", "identity"] {
+        let mut conn = connect();
+        for path in ["/", "/board", "/board/term.js"] {
+            let began = Instant::now();
+            write!(
+                conn,
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\
+                 Accept-Encoding: {gzip}\r\n\r\n"
+            )
+            .unwrap();
+            let (head, body) = response(&mut conn);
+            assert!(head.starts_with("http/1.1 200"), "{path}: {head}");
+            println!(
+                "{path} {gzip}: {} bytes in {:?}",
+                body.len(),
+                began.elapsed()
+            );
+        }
+    }
 }
