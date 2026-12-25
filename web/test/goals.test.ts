@@ -38,3 +38,9 @@ test('a hub that sends goals counts them beside the tab; one that sends none has
   assert.equal(tabCounts(withGoals()).goals, 12);
   assert.equal('goals' in tabCounts(BOARD), false);
 });
+
+// By lead draws the hub's groups and nothing else: a goal in none of them would not be seen there.
+test('every goal of the fixture is in one group of By lead', () => {
+  const {rows, byLead} = withGoals().goals!;
+  assert.deepEqual(byLead.flatMap(g => g.goals).sort(), rows.map(r => r.id).sort());
+});

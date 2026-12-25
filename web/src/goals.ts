@@ -13,7 +13,8 @@ export type GoalsBoard = {
   rows: GoalRow[];
   /** In the order of the page's sections. */
   projects: GoalProject[];
-  /** "By lead", in order: goals with nobody (no `lead`, or a gone one), then the leads. */
+  /** "By lead", in order: goals with nobody (no `lead`, or a gone one), then the leads. Every
+   *  id of `rows` stands in exactly one group: that view draws the groups and nothing else. */
   byLead: {lead?: Lead; goals: string[]; noGoalSince?: string}[];
   /** Who a goal can be given to: the leads that are up, as agent ids. */
   leads: string[];
@@ -84,7 +85,8 @@ export const GOAL_PATHS = {
   reached: (project: string) => `/board/goals/reached?project=${encodeURIComponent(project)}`,
 } as const;
 
-/** A run of words; `gone` is crossed out, `new` is bold and underlined. */
+/** A run of words; `gone` is crossed out, `new` is bold and underlined. The page puts a space
+ *  between two runs, so a run has none at its ends. */
 export type Run = {text: string; mark?: 'gone' | 'new'};
 /** A field before and after; absent where it says "not changed". */
 export type Compare = {text?: {was: Run[]; now: Run[]}; known?: {was: Run[]; now: Run[]}};

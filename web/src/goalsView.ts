@@ -1,10 +1,13 @@
 // The Goals tab's own reading of its address and of times. No DOM here.
 
 /** What `#goals/<card>` shows. */
-export type Route = {page: 'projects'} | {page: 'leads'} | {page: 'goal'; id: string};
+export type Route = {page: 'projects'} | {page: 'leads'} | {page: 'goal'; id: string} | {page: 'history'; id: string} | {page: 'none'; project: string};
 export function route(card: string | null): Route {
   if (card === 'leads') return {page: 'leads'};
-  return card?.startsWith('goal:') ? {page: 'goal', id: card} : {page: 'projects'};
+  if (card?.startsWith('none/')) return {page: 'none', project: card.slice(5)};
+  if (!card?.startsWith('goal:')) return {page: 'projects'};
+  const id = card.replace(/\/history$/, '');
+  return id === card ? {page: 'goal', id} : {page: 'history', id};
 }
 
 export const goalAddress = (id: string) => `#goals/${id}`;

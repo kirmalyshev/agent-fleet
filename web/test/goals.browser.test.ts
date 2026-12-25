@@ -48,6 +48,7 @@ for (const options of WIDTHS) {
       await tab.getByRole('radio', {name: 'By lead'}).click();
       await tab.getByText('No goal, started 3h ago').waitFor();
       assert.match(tab.url(), /#goals\/leads$/);
+      for (const {id} of withGoals().goals!.rows) await tab.locator(`[role=main] a[href="#goals/${id}"]`).first().waitFor();
       // A phone: the two that nobody answers for stand together, and a lead's row opens its pane.
       if (width === 390) {
         await tab.getByRole('heading', {name: 'Nobody answers for 2 goals'}).waitFor();

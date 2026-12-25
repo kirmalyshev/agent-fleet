@@ -12,6 +12,8 @@ export type TabProps = {
   token: string;
   /** The hub's clock less this one's. */
   skew: number;
+  /** When the board's last answered poll began. */
+  askedAt: number;
   /** What the address says after the tab's name. */
   card: string | null;
 };

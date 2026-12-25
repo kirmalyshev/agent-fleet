@@ -1,6 +1,6 @@
 // Invented data: the goals of one invented shop, with the hard cases of the approved pictures.
 import type {Board} from '../src/board.ts';
-import type {GoalPage, GoalRow, GoalsBoard, GoalTask} from '../src/goals.ts';
+import type {History, NoGoal, Reached, GoalPage, GoalRow, GoalsBoard, GoalTask} from '../src/goals.ts';
 import {BOARD} from './fixture.ts';
 
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
@@ -46,13 +46,17 @@ export function goalsBoard(): GoalsBoard {
   const group = (name: string) => ({lead: lead(name), goals: of(name)});
   return {
     rows,
-    projects: ['storefront', 'search', 'shop-app'].map(name => ({name, decisions: {open: 1, made: 2}, noGoal: {open: 0, working: 0}, reached: 0})),
+    projects: [
+      {name: 'storefront', decisions: {open: 2, made: 13}, noGoal: {open: 5, working: 2}, reached: 2},
+      {name: 'search', decisions: {open: 1, made: 1}, noGoal: {open: 1, working: 0}, reached: 0},
+      {name: 'shop-app', decisions: {open: 1, made: 1}, noGoal: {open: 0, working: 0}, reached: 0},
+    ],
     byLead: [
       {goals: ['goal:returns']},
       {lead: {...lead('release-lead'), goneSince: ago(6 * H)}, goals: ['goal:no-downtime']},
       ...['store-app-lead', 'checkout-lead', 'page-speed-lead', 'search-lead', 'accessibility-lead'].map(group),
       {lead: lead('stock-lead'), goals: [], noGoalSince: ago(3 * H)},
-      group('prices-lead'),
+      ...['support-tools-lead', 'prices-lead', 'old-shop-move-lead'].map(group),
     ],
     leads: [agent('checkout-lead'), agent('search-lead')],
     counts: {goals: rows.length, waits: 5, still: 1, nobody: 2},
@@ -127,3 +131,44 @@ export function goalPage(): GoalPage {
     decisionsAll: 7,
   };
 }
+
+const run = (text: string, mark?: 'gone' | 'new') => ({text, mark});
+
+export const history = (): History => ({
+  text: WORDS,
+  versions: [
+    {
+      version: 3, text: WORDS, known: 'An order goes through on a phone in under a minute.', how: 'changed', by: 'you', at: ago(45), done: 0, why: 'Two minutes is what the old shop takes.',
+      diff: {known: {was: [run('under'), run('two minutes.', 'gone')], now: [run('under'), run('a minute.', 'new')]}},
+    },
+    {
+      version: 2, text: WORDS, known: 'An order goes through on a phone in under two minutes.', how: 'changed', by: agent('checkout-lead'), accepted: true, at: ago(5 * D), done: 6,
+      diff: {text: {was: [run('A customer can pay on one page.')], now: [run('A customer can pay on one page,'), run('without an account.', 'new')]}},
+      again: {known: {was: [run('under'), run('a minute.', 'gone')], now: [run('under'), run('two minutes.', 'new')]}},
+    },
+    {version: 1, text: 'A customer can pay on one page.', how: 'written', by: 'you', at: ago(21 * D), done: 3},
+  ],
+});
+
+export const noGoal = (): NoGoal => ({
+  tasks: [
+    task(640, 'working', 'Footer: the year is still last year’s', H),
+    task(633, 'todo', 'Update the payment library', 2 * D),
+  ],
+  goals: [
+    {id: CHECKOUT, text: WORDS, project: 'storefront'},
+    {id: 'goal:app-in-stores', text: 'The app is in both app stores.', project: 'shop-app'},
+  ],
+});
+
+export const reached = (): Reached => ({goals: [{id: 'goal:one-address', text: 'One address form is enough.', outcome: 'reached', at: ago(9 * D), lead: agent('checkout-lead')}]});
+
+export const closing = (): NonNullable<GoalPage['closing']> => ({
+  proposal: 'pc1', by: agent('checkout-lead'), version: 3, at: ago(5 * H), reached: ['An order goes through in 48 seconds.', 'No sign-in in all five countries.'],
+  left: [{title: 'The size guide opens without a new page', ...issue(500)}], why: 'It is nicer to have, and the goal holds without it.',
+});
+
+export const change = (): NonNullable<GoalPage['change']> => ({
+  proposal: 'pp1', by: agent('checkout-lead'), at: ago(H), why: 'The bank takes six weeks to check a new shop.', on: 3,
+  diff: {text: {was: [run('A customer can pay on one page,'), run('without an account.', 'gone')], now: [run('A customer can pay on one page,'), run('with or without an account.', 'new')]}},
+});

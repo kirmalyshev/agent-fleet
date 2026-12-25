@@ -168,7 +168,7 @@ function View({
   if (tab === 'panes') return <late.PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
   if (tab === 'kanban') return <late.KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
   const TabView = TAB_VIEWS[tab].View(late);
-  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} />;
+  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} askedAt={askedAt} />;
 }
 
 /** The column each tab's content is held to. */
@@ -221,6 +221,8 @@ function Body({
       </HStack>
     </div>
   );
+  // A goal's own page has Change in that place, as drawn (#2166); its lists keep the corner.
+  const hasCorner = !(tab === 'goals' && card?.startsWith('goal:'));
   // Panes fills the window; a phone's agent screen has no bar under it, as a question has none.
   if (tab === 'panes') {
     return (
@@ -260,7 +262,7 @@ function Body({
             {/* One element at every width, so a turned phone keeps what a tab holds. */}
             <div style={{position: 'relative'}}>
               {children}
-              {corner}
+              {hasCorner && corner}
             </div>
           </VStack>
         </LayoutContent>
