@@ -80,6 +80,8 @@ pub struct Hub {
     /// The freed-space tally and the log position it has read to (#1715): each `/disk` answer
     /// adds only what the log got since.
     freed: Arc<tokio::sync::Mutex<(crate::freed::Tally, i64)>>,
+    /// The same for what the fleet did (#2008), which `GET /did` answers from.
+    did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
     /// What this machine can show of the leads' panes (#1397).
@@ -355,6 +357,7 @@ impl Hub {
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
             freed: Default::default(),
+            did: Default::default(),
             stats_folds: 0,
             local: panes::Local::default(),
             instance: None,
@@ -2156,6 +2159,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
         .route("/disk", get(get_disk))
+        .route("/did", get(get_did))
         .route("/kept", get(get_kept))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
@@ -3095,6 +3099,45 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
         for (seq, e) in new {
             tally.add(&e);
             *read = seq;
+        }
+        Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// How many events `/did` decodes before it folds them and reads on: every tell of the log is
+/// among them.
+const DID_PAGE: usize = 20_000;
+
+/// What the fleet did (#2008). Like `/disk`: the first answer reads the event types it counts,
+/// by the type index and off the runtime, each later one only what was appended since.
+async fn get_did(AxState(hub): AxState<Shared>) -> Response {
+    let kept = hub.lock().unwrap().did.clone();
+    let mut kept = kept.lock_owned().await;
+    let r = tokio::task::spawn_blocking(move || {
+        let (tally, read) = &mut *kept;
+        let db = hub.lock().unwrap().db.clone();
+        let own = db.as_deref().map(Store::open_readonly).transpose()?;
+        loop {
+            let types = crate::did::TYPES;
+            let page = |s: &Store| s.of_types(&types, *read, "", DID_PAGE);
+            let new = match &own {
+                Some(s) => page(s)?,
+                None => page(&hub.lock().unwrap().store)?,
+            };
+            let last = new.len() < DID_PAGE;
+            for (seq, e) in new {
+                tally.add(&e);
+                *read = seq;
+            }
+            if last {
+                break;
+            }
         }
         Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
     })
@@ -5174,6 +5217,46 @@ mod tests {
         let got = disk().await;
         assert_eq!((got.total, got.cleanups), (4_000_000_000, 2));
         assert_eq!(disk().await.total, 4_000_000_000);
+    }
+
+    /// #2008: `/did` keeps its tally too: a merge appended after an answer is in the next one.
+    #[tokio::test]
+    async fn did_adds_what_the_log_got_since_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let merged = |n: u32| {
+            let e = serde_json::from_value(json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+                "type": "pr.state", "data": {"repo": "o/r", "pr": n, "state": "merged"}
+            }))
+            .unwrap();
+            shared.lock().unwrap().store.append(&e).unwrap();
+        };
+        let did = async || {
+            http.get(format!("{base}/did"))
+                .bearer_auth("tok")
+                .send()
+                .await
+                .unwrap()
+                .json::<crate::did::Report>()
+                .await
+                .unwrap()
+                .prs
+                .len()
+        };
+        assert_eq!(did().await, 0);
+        merged(1);
+        assert_eq!(did().await, 1);
+        merged(2);
+        assert_eq!(did().await, 2);
     }
 
     /// #1716: `/kept` answers what the state holds of sweeps' kept items.
@@ -7973,6 +8056,11 @@ console.log("ok");
         assert!(listed["devices"][0].get("key").is_none(), "{listed}");
         assert_eq!(ask("remove", Some("shared")).await.1["removed"], true);
         assert_eq!(ask("remove", Some("shared")).await.1["removed"], false);
+        let door = hub.lock().unwrap().phones.clone().unwrap();
+        phones::test_pause(door.phones());
+        let (status, said) = ask("pair", Some("shared")).await;
+        assert_eq!(status, 409, "{said}");
+        assert!(said["error"].as_str().unwrap().contains("paused"), "{said}");
     }
 
     /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes

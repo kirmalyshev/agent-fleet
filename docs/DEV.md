@@ -149,6 +149,17 @@ The loader rejects:
 A shell's `${VAR}` is left as is, so `run = "serve --port ${PORT}"` with
 `env = { PORT = "{port.api}" }` works.
 
+## Retiring a worktree
+
+`agent-fleet retire`, by name or by path, and the host's cleanup of a dead agent's tree stop the
+services of the tree they remove, so nobody has to run `dev down` first. A service is stopped
+only if that tree's own dev state records it and its leader still runs with the recorded start
+time, and only once every other check of the retire has passed: a refused retire stops nothing.
+The report says `stopped dev services: …`. Anything else (a leaderless group, a process that left
+the group, a service somebody keeps) stays, and the refusal names `./dev down --release`. With a
+`retire` script, the script judges the tree first and what still runs is stopped after the tree
+is gone.
+
 ## Slots
 
 - The main checkout is slot 0. A linked worktree claims the lowest free slot ≥ 1 on first use

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::event::Behind;
-use crate::program::{PROGRAMS, Program};
+use crate::program::{self, Program};
 use crate::scan::Procs;
 use crate::state::State;
 
@@ -44,7 +44,7 @@ struct Versioned {
 fn versioned(pid: u32) -> Option<(&'static Program, PathBuf)> {
     let running = crate::platform::program_path(pid)?;
     let tells = |p: &&Program| p.version_of.is_some_and(|f| f(&running).is_some());
-    Some((PROGRAMS.iter().copied().find(tells)?, running))
+    Some((program::all().iter().copied().find(tells)?, running))
 }
 
 /// Looks at the processes of this machine: for each agent of `host` whose program's process it

@@ -1199,6 +1199,11 @@ impl Client {
         Ok(self.get("/disk").await?.json().await?)
     }
 
+    /// `GET /did` (#2008).
+    pub async fn did(&self) -> Result<crate::did::Report> {
+        Ok(self.get("/did").await?.json().await?)
+    }
+
     /// `GET /phones/devices` (#1853).
     pub async fn phones(&self) -> Result<Value> {
         Ok(self.get("/phones/devices").await?.json().await?)

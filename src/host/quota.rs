@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::program::account::{Quota, QuotaProbe, own_account};
-use crate::program::{PROGRAMS, Program};
+use crate::program::{self, Program};
 use crate::provider::Provider;
 
 /// How often a key's balance is asked for.
@@ -517,7 +517,7 @@ impl Host {
     /// skipped; each is logged as missing at most once per host start.
     pub(super) async fn quota_once(&self, q: &mut Quotas) {
         let host = &self.cfg.host;
-        for p in PROGRAMS {
+        for p in program::all() {
             let Quota::File(file) = &p.account.quota else {
                 continue;
             };
@@ -585,7 +585,7 @@ impl Host {
                 self.publish_quota(q, &kind, read.ok(), true).await;
             }
         }
-        for p in PROGRAMS {
+        for p in program::all() {
             let Quota::Probe(probe) = &p.account.quota else {
                 continue;
             };
