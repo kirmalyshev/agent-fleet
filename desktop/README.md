@@ -12,6 +12,31 @@ Linux needs WebKitGTK to build: on Ubuntu, `libwebkit2gtk-4.1-dev libayatana-app
 librsvg2-dev libxdo-dev`. It is a workspace of its own, so the fleet's `cargo` commands never
 build it.
 
+## Run the fleet on this computer
+
+macOS and Linux. The app shows what it will do, and one yes does it: it uses the `agent-fleet`
+that is installed (Homebrew's first), else installs the one it carries as
+`~/.local/bin/agent-fleet`; writes the settings `agent-fleet init` writes, where there are none;
+and starts the hub and the host as your own services (systemd `--user`, or LaunchAgents, as in
+[the guide](../docs/GUIDE.md)). The agents run in herdr, or in tmux where herdr is not installed.
+
+It takes over nothing: with a hub already answering it only connects, and with a service file
+already there, or a remote hub recorded for this computer, it changes nothing and says so. A
+start that fails takes back the program and service files it wrote; settings templates stay.
+
+To stop the fleet and remove the services, on Linux:
+
+```sh
+systemctl --user disable --now agent-fleet-hub agent-fleet-host
+rm ~/.config/systemd/user/agent-fleet-{hub,host}.service
+```
+
+On macOS, for `hub` and `host` each: `launchctl bootout gui/$(id -u)/agent-fleet.hub`, then delete
+`~/Library/LaunchAgents/agent-fleet.hub.plist`.
+
+No build carries an `agent-fleet` yet: in a checkout, `cargo build` at the root puts one beside
+the app.
+
 ## Connect to my fleet
 
 - **Address**: what `agent-fleet ui` prints, or `host:port`; empty is `127.0.0.1:7710`. The board
@@ -20,7 +45,7 @@ build it.
   `ssh://you@server:2222`). The address is then the hub's on that machine. Signing in must need no
   password prompt. The tunnel ends with the app.
 
-The next start connects by itself. `Fleet > Change connection…` goes back. The app keeps the
+After either, the next start connects by itself. `Fleet > Change connection…` goes back. The app keeps the
 address and the ssh destination in `connection.json` in its config folder, and no token.
 
 The window shows only the connect screen and that hub; other links open in your browser. The
