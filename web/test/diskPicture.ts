@@ -32,7 +32,7 @@ try {
   await page.goto(`${HUB}#tab=hosts&token=picture`);
   // The smallest element that holds both the card's heading and its footnote.
   const card = page.locator('div').filter({has: page.getByRole('heading', {name: 'Disk space cleared'})}).filter({hasText: "Counted from the fleet's own log"}).filter({has: page.locator('table')}).last();
-  await card.locator('[data-square]').first().waitFor();
+  await card.getByRole('button', {name: /^recipes-app/}).waitFor();
   await page.evaluate(() => document.fonts.ready);
   await card.screenshot({path: shot, animations: 'disabled'});
   assert.deepEqual(errors, []);
