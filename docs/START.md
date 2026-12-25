@@ -218,9 +218,9 @@ no terminal of the person's own it asks nothing.
 - Each line must have a `✓`. A `!` is a note: read it, it may name the reason for a `✗` below it.
   A `✗` says what fixes it: do that, and run the command again. The same `✗` a second time: stop
   and show the person the error. What is done stays.
-- The coordinator has not taken its role: ask the person to run `herdr` (with a fleet that has its
-  own session, `herdr --session <name>`), open the workspace `coordinator` and answer what it asks.
-  Do not answer it yourself. Then run `setup` again.
+- The coordinator has not taken its role: ask the person to run the command that line names
+  (`herdr`, or `herdr --session <name>` where the fleet has a session of its own), open the workspace
+  `coordinator` there and answer what it asks. Do not answer it yourself. Then run `setup` again.
 - Port 7710 is taken by another program: add `--port 7711`.
 - `agent-fleet setup --check` only looks, and changes nothing.
 
