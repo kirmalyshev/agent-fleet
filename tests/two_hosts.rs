@@ -122,7 +122,7 @@ impl Fleet {
 
     fn env(&self, host: &str) -> Vec<(&'static str, String)> {
         let at = |p: &str| self.path(p).display().to_string();
-        vec![
+        let mut env = vec![
             (
                 "PATH",
                 format!("{}:/usr/local/bin:/usr/bin:/bin", at("bin")),
@@ -134,7 +134,12 @@ impl Fleet {
             ("AGENT_FLEET_CONFIG_DIR", at(&format!("{host}/cfg"))),
             ("TMUX_TMPDIR", at("t")),
             ("GIT_CONFIG_NOSYSTEM", "1".into()),
-        ]
+        ];
+        // The hub's token is read by the test: named here, for each system keeps data elsewhere.
+        if host == "hub" {
+            env.push(("AGENT_FLEET_HOME", at("hub/data")));
+        }
+        env
     }
 
     /// Its panes start in the temp dir: a host takes the folder of an agent's pane for its tree.
@@ -190,8 +195,7 @@ impl Fleet {
     }
 
     fn token_file(&self) -> PathBuf {
-        let data = self.path("hub/.local/share/agent-fleet/instances");
-        data.join(self.instance("hub")).join("token")
+        self.path("hub/data/token")
     }
 
     fn token(&self) -> String {
