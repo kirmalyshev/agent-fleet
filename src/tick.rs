@@ -144,6 +144,33 @@ impl Snapshot {
         );
     }
 
+    /// A repository's open PRs. `unsure`: an agent whose branch is unknown may hold one of
+    /// them, so a PR on no live branch keeps what was last said of it being unowned, listed
+    /// or not: neither is news (#2097).
+    pub fn add_listed(
+        &mut self,
+        slug: &str,
+        prs: &[crate::prs::OpenPr],
+        before: &Snapshot,
+        live: &std::collections::BTreeSet<String>,
+        unsure: bool,
+    ) {
+        for pr in prs {
+            let held = live.contains(&pr.branch);
+            self.add_pr_of(slug, pr, Some(before), held || unsure);
+            let key = format!("pr.{slug}#{}", pr.number);
+            if unsure
+                && !held
+                && !pr.draft
+                && !self.entries.contains_key(&key)
+                && let Some(old) = before.entries.get(&key)
+                && old.contains(" health=unowned ")
+            {
+                self.entries.insert(key, old.clone());
+            }
+        }
+    }
+
     /// PR collection failed. Keep what was last known and add one stable marker, so the outage
     /// wakes once instead of silently freezing every PR in its old state.
     pub fn prs_unavailable(&mut self, slug: &str, before: &Snapshot) {
@@ -2963,5 +2990,56 @@ printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"headRefOid\"
         // So does a failed lookup of one of our PRs.
         std::fs::remove_file(dir.path().join("view")).unwrap();
         assert!(list("").results[0].1.is_err());
+    }
+}
+
+#[cfg(test)]
+mod unsure_tests {
+    use super::*;
+
+    fn open(number: u64, branch: &str) -> crate::prs::OpenPr {
+        serde_json::from_value(serde_json::json!({
+            "number": number, "title": "t", "headRefName": branch, "headRefOid": "abc",
+            "isDraft": false, "mergeable": "MERGEABLE", "url": "u",
+        }))
+        .unwrap()
+    }
+
+    /// One tick as `coordinator tick` runs it: what it would say, then the new baseline.
+    fn tick(
+        before: &mut Snapshot,
+        memory: &mut Continuity,
+        now: u64,
+        prs: &[crate::prs::OpenPr],
+        live: &[&str],
+        unsure: bool,
+    ) -> usize {
+        let live = live.iter().map(|b| b.to_string()).collect();
+        let mut snap = Snapshot::default();
+        snap.add_listed("o/r", prs, before, &live, unsure);
+        damp(&mut snap, before, memory, now);
+        let said = snap.diff(before).len();
+        if said > 0 {
+            *before = snap;
+        }
+        said
+    }
+
+    #[test]
+    fn an_unknown_branch_neither_drops_nor_repeats_the_unowned_list() {
+        let (mut before, mut memory) = (Snapshot::default(), Continuity::default());
+        let prs = [open(1, "a"), open(2, "b")];
+        let mut at = |now, prs: &[_], live: &[&str], unsure| {
+            tick(&mut before, &mut memory, now, prs, live, unsure)
+        };
+        assert_eq!(at(0, &prs, &[], false), 0, "not yet past the dwell");
+        assert_eq!(at(1800, &prs, &[], false), 2);
+        assert_eq!(at(2100, &prs, &[], true), 0);
+        assert_eq!(at(9000, &prs, &[], true), 0, "an unsure spell says nothing");
+        assert_eq!(at(9300, &prs, &[], false), 0);
+        assert_eq!(at(20000, &prs, &[], false), 0, "nothing is said again");
+        // Still unsure, one PR gets an agent and the other is closed: both leave.
+        assert_eq!(at(21000, &prs[..1], &["a"], true), 0);
+        assert_eq!(at(22800, &prs[..1], &["a"], true), 2);
     }
 }
