@@ -4,8 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::AGENTS;
-use crate::program::{OneShot, PROGRAMS, Program};
+use super::agents;
+use crate::program::{self, OneShot, Program};
 
 /// The words of each simple command in a shell line, roughly: quotes group words, separators
 /// (`;` `&` `|` newline, parentheses, backticks) split commands.
@@ -343,7 +343,9 @@ fn agent_pkg(w: &[String]) -> bool {
                 Some(i) if i > 0 => &p[..i],
                 _ => p.as_str(),
             };
-            PROGRAMS.iter().any(|p| p.commands.package == Some(name))
+            program::all()
+                .iter()
+                .any(|p| p.commands.package == Some(name))
         })
     };
     match base(&w[0]) {
@@ -360,13 +362,13 @@ fn first_arg(w: &[String]) -> Option<&String> {
     w.iter().find(|a| !a.starts_with('-'))
 }
 
-/// A command that starts an agent program outside herdr — one of `AGENTS` run for a session, or
+/// A command that starts an agent program outside herdr — one of `agents()` run for a session, or
 /// an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
 /// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
 pub(super) fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
     scan_cmds(line, 0, false, &|w: &[String], _| {
         let program =
-            AGENTS.contains(&base(&w[0])) && !agent_admin(w) && !(in_herdr && agent_oneshot(w));
+            agents().contains(&base(&w[0])) && !agent_admin(w) && !(in_herdr && agent_oneshot(w));
         (program || agent_pkg(w)).then(|| w.join(" "))
     })
 }

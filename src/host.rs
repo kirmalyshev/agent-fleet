@@ -1895,13 +1895,13 @@ impl Host {
         let infra: HashSet<u32> = procs
             .0
             .iter()
-            .filter(|(_, p)| crate::kill::AGENTS.contains(&p.name.as_str()))
+            .filter(|(_, p)| crate::kill::agents().contains(&p.name.as_str()))
             .filter(|&(&pid, _)| crate::scan::daemonish(pid))
             .map(|(&pid, _)| pid)
             .collect();
         let mut seen = HashSet::new();
         for (&pid, p) in &procs.0 {
-            if !crate::kill::AGENTS.contains(&p.name.as_str())
+            if !crate::kill::agents().contains(&p.name.as_str())
                 || own.contains(&pid)
                 || procs.under(pid, "herdr")
                 || self.cfg.mux.holds(procs, pid)

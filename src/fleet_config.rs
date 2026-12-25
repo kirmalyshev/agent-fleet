@@ -1155,11 +1155,11 @@ pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathB
 /// outright, else the platform's user config dir for agent-fleet for the default instance and
 /// `instances/<name>` under it for every other one, as with the data dirs (`client::Paths`).
 pub fn machine_dir(instance: &str) -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("AGENT_FLEET_CONFIG_DIR") {
-        return Some(PathBuf::from(d));
+    let dir = crate::tmpdir::config_dir()?;
+    if std::env::var_os("AGENT_FLEET_CONFIG_DIR").is_some() {
+        return Some(dir);
     }
-    directories::ProjectDirs::from("", "", "agent-fleet")
-        .map(|p| crate::client::instance_dir(p.config_dir(), instance))
+    Some(crate::client::instance_dir(&dir, instance))
 }
 
 /// The top of the git checkout holding the current directory.
