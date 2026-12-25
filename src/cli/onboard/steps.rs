@@ -289,10 +289,35 @@ fn herdr_cli(session: &str) -> Command {
     c.env_remove("HERDR_SOCKET_PATH")
         .env_remove("HERDR_SESSION")
         .stdin(Stdio::null());
-    if session != "default" {
-        c.args(["--session", session]);
-    }
+    c.args(session_flag(session));
     c
+}
+
+/// What names `session` to herdr: nothing for its default one.
+fn session_flag(session: &str) -> Vec<&str> {
+    match session {
+        "default" => Vec::new(),
+        name => vec!["--session", name],
+    }
+}
+
+/// herdr on `session`, as a line tells a person to type it.
+fn herdr_command(session: &str) -> String {
+    let words = session_flag(session).into_iter().map(sh_quote);
+    std::iter::once("herdr".to_string())
+        .chain(words)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The command that opens the session `setup` works in, and what that program calls the place
+/// an agent runs in.
+fn to_open(mux: &Mux, session: &str) -> (String, &'static str) {
+    match mux {
+        Mux::Tmux(tmux) => (tmux.attach_command(), "window"),
+        // `setup` starts panes in no other multiplexer than these two.
+        Mux::Herdr(_) | Mux::Orca(_) | Mux::T3Code(_) => (herdr_command(session), "workspace"),
+    }
 }
 
 /// The socket of `session`'s server; `None` only when herdr says it does not run. A server that
@@ -334,7 +359,10 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
     })
     .await;
     say(good("started the herdr server"));
-    socket.context("the herdr server did not come up: run `herdr` and look")
+    socket.with_context(|| {
+        let open = herdr_command(session);
+        format!("the herdr server did not come up: run `{open}` and look")
+    })
 }
 
 fn session_of(answers: &Answers, made: &Made, kind: MuxKind) -> String {
@@ -611,11 +639,12 @@ async fn coordinator(
     let (slug, checkout) = repos.iter().next().context("no repository is connected")?;
     let folder = rotate::coordinator_folder(dir)?.unwrap_or_else(|| checkout.clone());
     let how = Program::of(program).map(|p| p.start.coordinator);
+    let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
             say(note(format!(
-                "{program} will ask whether to trust {}: the answer is yours. Run `herdr`, open \
-                 the workspace `coordinator` and answer",
+                "{program} will ask whether to trust {}: the answer is yours. Run `{open}`, open \
+                 the {place} `coordinator` and answer",
                 folder.display()
             )));
         }
@@ -678,10 +707,10 @@ async fn coordinator(
     let wait = if person { ROLE_WAIT_PERSON } else { ROLE_WAIT };
     match until(wait, up).await {
         Some(id) => say(good(format!("the coordinator is up ({id})"))),
-        None => stop(
-            "the coordinator has not taken its role: look at its pane (`herdr`, workspace \
-             `coordinator`). A sign-in or a question about the folder is yours to answer",
-        ),
+        None => stop(format!(
+            "the coordinator has not taken its role: look at its pane (`{open}`, {place} \
+             `coordinator`). A sign-in or a question about the folder is yours to answer"
+        )),
     }
     Ok(())
 }
@@ -894,7 +923,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                         println!(
                             "herdr would close agents' worktree workspaces with the {name}'s pane, \
                              so it stays. Retire those agents (`agent-fleet retire <name>`) or \
-                             close their workspaces in herdr, and run this again."
+                             close their workspaces in herdr (`{}`), and run this again.",
+                            herdr_command(&session)
                         );
                         std::process::exit(1);
                     }
@@ -928,9 +958,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             made.server = None;
         } else {
             say(note(format!(
-                "left the herdr server (pid {}): it holds other workspaces; `herdr server stop` \
+                "left the herdr server (pid {}): it holds other workspaces; `{} server stop` \
                  ends it",
-                server.pid
+                server.pid,
+                herdr_command(&session)
             )));
         }
     } else {
@@ -944,6 +975,23 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_command_a_person_is_told_opens_the_session_setup_uses() {
+        let herdr = Mux::herdr("/s");
+        let open = |session| to_open(&herdr, session).0;
+        assert_eq!(open("default"), "herdr");
+        assert_eq!(open("walk"), "herdr --session walk");
+        assert_eq!(open("a walk"), "herdr --session 'a walk'");
+        let tmux = mux::for_host(MuxKind::Tmux, None, "i", "fleet", None).unwrap();
+        assert_eq!(
+            to_open(&tmux, "fleet"),
+            (
+                "tmux -L agent-fleet-i attach -t fleet".to_string(),
+                "window"
+            )
+        );
+    }
 
     #[test]
     fn only_a_clear_answer_says_that_the_server_is_down() {
