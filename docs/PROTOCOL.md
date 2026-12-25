@@ -3969,8 +3969,10 @@ build; one a killed update left goes once it is 45 min old. The build is told th
 variable is not built this way. A clone that is dirty, off `main` or holds commits `origin/main`
 does not have refuses as above: a person may be holding the host back. When the pulled head is the commit it already runs — or the request's
 `target` is — it answers `current` with that commit and does nothing else. Otherwise it compares the
-commit its binary reports with that head. When every changed path is outside `src/`, is not a
-root `Cargo.*` file and is not `rust-toolchain.toml` or `build.rs`, the update ends there: the clone has fast-forwarded, but the
+commit its binary reports with that head. What the binary is built from is `src/`, a root
+`Cargo.*` file, `rust-toolchain.toml`, `build.rs`, and what is compiled in from elsewhere:
+`agents/coordinator.md`, `docs/brief.example.md`, `docs/fleet.example.toml`, `docs/shipped/` and
+`programs/`. When no changed path is one of those, the update ends there: the clone has fast-forwarded, but the
 host does not build, replace its binary or restart, and its `skipped` answer names the commit it still
 runs and the `target` it pulled. Anything not proved to be outside those paths rebuilds. The comparison starts at the
 binary's own commit, not merely at the clone's `HEAD`, because a failed or skipped update can
@@ -4025,7 +4027,7 @@ its repositories also writes what the agent program keeps in `HOME` (folder trus
 
 **Automatic trigger.** Every 5 minutes a host fetches `origin/main` of its clone. When the commit
 its binary was built from is an ancestor of `origin/main`, not equal to it, and the difference
-touches `src/`, a root `Cargo.*` file, `rust-toolchain.toml` or `build.rs`, it writes `update.requested` with `host`
+touches what the binary is built from (above), it writes `update.requested` with `host`
 set to itself and `target` to that `origin/main` head, so no other host runs it; it runs like
 any other request. A target without such a
 change is not behind and does not start `behind_since`. It asks once per `origin/main` commit,
