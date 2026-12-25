@@ -125,6 +125,8 @@ test('on a phone the buttons are 44 px high and nothing runs off the side', () =
     });
     const name = await tab.getByText(REPO).first().boundingBox();
     assert.ok(Math.abs(words - name!.x) <= 1, `the words at ${words}, the row's at ${name!.x}`);
+    const cut = await button(tab, 'Set up cleanup…').evaluate(node => [...node.querySelectorAll('*')].some(n => n.scrollWidth > n.clientWidth + 1 && getComputedStyle(n).textOverflow === 'ellipsis'));
+    assert.equal(cut, false, 'the label is whole');
     await button(tab, 'Set up cleanup…').tap();
     await tab.getByText(WARN).waitFor();
     for (const name of ['Start it', 'Cancel']) assert.ok((await button(tab, name).boundingBox())!.height >= 44, name);

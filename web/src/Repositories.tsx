@@ -79,9 +79,9 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
     if (waits || mine?.phase === 'sent') return <Text type="supporting" color="secondary">Cleanup scripts: with the coordinator</Text>;
     if (isAsking) return null;
     return (
-      <HStack gap={2} vAlign="center" wrap="wrap">
-        {/* On a phone its words start where the repository's do, its own padding left of them. */}
-        <Button label="Set up cleanup…" variant="ghost" size="sm" style={isMobile ? {...TOUCH, marginInlineStart: 'calc(-1 * var(--spacing-3))'} : undefined} isDisabled={!isUp} onClick={open} />
+      // On a phone its words start where the repository's do, the button's padding left of them.
+      <HStack gap={2} vAlign="center" wrap="wrap" style={isMobile ? {marginInlineStart: 'calc(-1 * var(--spacing-3))'} : undefined}>
+        <Button label="Set up cleanup…" variant="ghost" size="sm" style={size} isDisabled={!isUp} onClick={open} />
         {!isUp && <Text type="supporting" color="secondary">No coordinator is up</Text>}
       </HStack>
     );
