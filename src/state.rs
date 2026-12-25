@@ -281,6 +281,10 @@ pub struct State {
     /// session. `crate::stall::next_never_started` is its only transition table (#659).
     #[serde(default)]
     pub never_started: BTreeMap<String, crate::stall::NeverStarted>,
+    /// Whether each profile's agents start work, keyed `host:profile` (#1881). Absent is closed
+    /// with no failure. `crate::stall::next_breaker` is its only transition table.
+    #[serde(default)]
+    pub breakers: BTreeMap<String, crate::stall::Breaker>,
     /// `episodes` in the shape served before it, so an older `ps`, `tui` or board still reads
     /// this hub. Written by `episode_move` only; nothing here reads them.
     #[serde(default)]
@@ -1611,13 +1615,15 @@ impl State {
             self.wake_move(WakeEvent::Turn { agent });
             self.episode_move(agent, EpisodeInput::Working);
             let cur_session = self.agents.get(agent).map(|a| a.session.clone());
-            self.never_started_move(
+            if self.never_started_move(
                 agent,
                 Some(was_started),
                 crate::stall::NeverStartedInput::Worked {
                     session: cur_session,
                 },
-            );
+            ) {
+                self.profile_worked(agent, ts);
+            }
         }
         if was != Some(state) {
             reset_ring(&mut self.idle, agent);
@@ -1843,14 +1849,16 @@ impl State {
                     self.drop_context(&d.agent, ts);
                     self.idle.remove(&d.agent);
                     self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
-                    self.never_started_move(
+                    if self.never_started_move(
                         &d.agent,
                         None,
                         crate::stall::NeverStartedInput::Up {
                             session: e.id.clone(),
                             working: d.state == AgentState::Working,
                         },
-                    );
+                    ) {
+                        self.profile_worked(&d.agent, ts);
+                    }
                 } else {
                     if old.as_ref().is_some_and(|a| a.state != d.state) {
                         reset_ring(&mut self.idle, &d.agent);
@@ -1865,14 +1873,16 @@ impl State {
                     {
                         self.stall_move(&d.agent, crate::stall::LadderInput::Reset { at: ts });
                     }
-                    self.never_started_move(
+                    if self.never_started_move(
                         &d.agent,
                         None,
                         crate::stall::NeverStartedInput::ReUp {
                             session: e.id.clone(),
                             working: d.state == AgentState::Working,
                         },
-                    );
+                    ) {
+                        self.profile_worked(&d.agent, ts);
+                    }
                 }
                 // Another pane or program: the previous one's stopped episode ends with it
                 // (#455). A host restart re-ups the same program in the same pane, whose

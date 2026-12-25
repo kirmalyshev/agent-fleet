@@ -5978,6 +5978,86 @@
           ],
           "type": "object"
         },
+        "Breaker": {
+          "description": "Whether the profile's agents on one host start work, keyed `host:profile` in `State`.",
+          "oneOf": [
+            {
+              "description": "Spawns pass. `since` is the last start of work; an agent asked for before it no longer\ncounts.",
+              "properties": {
+                "fails": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "closed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "fails",
+                "since"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "No spawn until `since` + `BREAKER_WAIT`. `opened` names this outage.",
+              "properties": {
+                "opened": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "open",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "opened",
+                "since"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "One spawn went through to try the profile; the rest wait as for `Open`.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "opened": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "probing",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "opened",
+                "since",
+                "agent"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Compactions": {
           "description": "An agent's automatic context compactions (#457).",
           "properties": {
@@ -12270,6 +12350,14 @@
             "$ref": "#/$defs/Blocker"
           },
           "description": "Open blockers by the id of their `blocker.raised`.",
+          "type": "object"
+        },
+        "breakers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Breaker"
+          },
+          "default": {},
+          "description": "Whether each profile's agents start work, keyed `host:profile` (#1881). Absent is closed\nwith no failure. `crate::stall::next_breaker` is its only transition table.",
           "type": "object"
         },
         "carded_for": {

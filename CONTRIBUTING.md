@@ -163,7 +163,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
 | `src/stuck.rs` | Why a stuck agent is stuck, read off its screen (and, for agy and devin, off the program's own log: `agy_logs`, `devin_logs`), and the once-per-episode actions. The host's `stuck` pass (stall pushes and escalations, worn-out and lead handoffs) and its never-started pass `handoffs`. |
 | `src/standing.rs` | The host's pass over its fleet.toml `[leads]` (#1265): declare the set, start a missing lead, stop one that keeps going down, tell the root; `doctor`'s `lead` findings. Tests in `src/standing/tests.rs`. |
-| `src/stall.rs` | One up agent's folded stall push/escalation ladder (`Classified -> Pushed -> Escalated`) and never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or `Started`), keyed by full agent id and session. |
+| `src/stall.rs` | One up agent's folded stall push/escalation ladder (`Classified -> Pushed -> Escalated`) and never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or `Started`), keyed by full agent id and session; the breaker of a profile whose agents never start (`Closed -> Open -> Probing`), keyed `host:profile`. |
 | `src/cache.rs` | Legacy agent-named cache dirs under `~/.cache`: spawn-proof attribution, sizing and removal only when no process has one open. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/sweep/keep.rs` | Why a sweep keeps something, as a value: its class (who hears of it), the reason its dedupe key names, and the text. |
@@ -302,6 +302,17 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    `Cargo.toml` or is not on `main`.
 4. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
+5. When the release is out, fill the formula from its sums and push it to the tap
+   (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`):
+
+   ```sh
+   gh release download v<version> -p SHA256SUMS
+   scripts/homebrew-formula.sh <version> SHA256SUMS > agent-fleet.rb
+   ```
+
+To try the formula before a release, give the script a `file://` folder that holds the two
+programs and their sums as a third argument, and install the result from a local tap
+(`brew tap-new`).
 
 ## CI
 

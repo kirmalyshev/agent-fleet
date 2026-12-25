@@ -33,6 +33,8 @@ codex --sandbox workspace-write -c sandbox_workspace_write.network_access=true \
 ```
 
 - The network is for the download, the build and the hub's own address.
+- With Homebrew there is no build and no copy of the source, but `brew` writes into its own folder:
+  Codex asks you then.
 - `~/fleet`, where you start it, takes the copy of agent-fleet's source.
 - `~/.cargo` is for the build. This includes the programs in `~/.cargo/bin`, so Codex can change
   those too.
@@ -141,7 +143,7 @@ you need it. Do not look for a way round it.
 
 ```sh
 uname -s
-for p in git gh cargo lsof herdr agent-fleet claude codex devin agy omp cursor-agent; do
+for p in brew git gh cargo lsof herdr agent-fleet claude codex devin agy omp cursor-agent; do
   command -v "$p" || echo "missing: $p"
 done
 gh auth status
@@ -151,15 +153,33 @@ herdr session list
 - `Linux` or `Darwin`: go on. Anything else is not supported.
 - `agent-fleet` is there: run `agent-fleet ps`. If it answers, a fleet already runs. Do not start
   another; go to step 5.
-- Missing `git`, `gh`, `cargo`, `lsof` or `herdr`: tell the person which, and install them after a
-  yes. [Prerequisites](GUIDE.md#prerequisites) says what each is for. herdr's own guide for you is
-  https://herdr.dev/agent-guide.md. `cargo` comes from https://rustup.rs.
+- `brew` is there, on an Apple Silicon Mac or x86_64 Linux: step 2 installs with it, and it brings
+  `git`, `gh`, `herdr` and, on Linux, `lsof`. Tell the person that it does. No `cargo` is needed.
+- Otherwise, missing `git`, `gh`, `cargo`, `lsof` or `herdr`: tell the person which, and install
+  them after a yes. `cargo` comes from https://rustup.rs.
+- [Prerequisites](GUIDE.md#prerequisites) says what each is for. herdr's own guide for you is
+  https://herdr.dev/agent-guide.md.
 - `gh` is not signed in: ask the person to run `gh auth login`. You can go on without it, but the
   fleet cannot read issues or open pull requests until then.
 - None of the agent programs is there: the fleet has nothing to start. Ask which one they have an
   account for.
 
 ### Step 2. Install
+
+**With Homebrew:**
+
+```sh
+brew install kirmalyshev/tap/agent-fleet
+agent-fleet --version
+agent-fleet init
+```
+
+Give the full name: Homebrew trusts a third-party formula asked for that way. An update is
+`brew upgrade agent-fleet`, run by hand on every machine of the fleet, so that all run one release.
+A running hub and host go on to the new version by themselves.
+
+**From source**, on a machine without Homebrew or one no release is built for (Intel Macs, ARM
+Linux, Linux with a glibc older than 2.39). It updates itself from the clone:
 
 ```sh
 mkdir -p ~/fleet
@@ -173,6 +193,8 @@ agent-fleet init
 The build takes some minutes; if your program limits how long a command may run, run it in the
 background. Any folder that stays will do; keep the clone, updates are built from it. If `agent-fleet` is not found, add
 `~/.cargo/bin` to `PATH`.
+
+Either way:
 
 `init` ends with a list of next steps. Follow this page instead; it does the same in more detail.
 
@@ -196,8 +218,9 @@ herdr pane read <pane>
 ```
 
 - It must say `listening on` and an address.
-- `command not found`, or another copy of the program answers: use the full path,
-  `~/.cargo/bin/agent-fleet`, in the panes.
+- `command not found`, or another copy of the program answers: use the full path in the panes,
+  `~/.cargo/bin/agent-fleet` for a build from source, `$(brew --prefix)/bin/agent-fleet` with
+  Homebrew.
 - `Address already in use`: another program has port 7710. Leave it alone, and take another port:
   `agent-fleet hub --listen 127.0.0.1:7711`. The other commands find it by themselves.
 

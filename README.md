@@ -57,14 +57,24 @@ The terminal version is `agent-fleet tui`
 
 ## Install
 
-Paste the text from [Start with the fleet](docs/START.md) into Claude Code, Codex or another agent
+On an Apple Silicon Mac or x86_64 Linux, with [Homebrew](https://brew.sh):
+
+```sh
+brew install kirmalyshev/tap/agent-fleet
+agent-fleet init
+```
+
+Update it with `brew upgrade agent-fleet`. Anywhere else, or to follow `main` with automatic
+updates, [build it from source](docs/START.md#step-2-install).
+
+To have the whole fleet set up for you, paste the text from [Start with the fleet](docs/START.md) into Claude Code, Codex or another agent
 program. The same page has a table of what works with which program, and
 [the steps](docs/START.md#steps-for-the-agent) one by one, if you want to do them yourself.
 
 Does a fleet already run, here or on a server? [Use it from Cursor or any other program](docs/USE.md).
 
-It needs Linux or macOS, Rust, [herdr](https://herdr.dev), git, a signed-in
-[gh](https://cli.github.com) and lsof. The **hub** keeps the fleet's log, and a **host** on each
+It needs Linux or macOS, [herdr](https://herdr.dev), git, a signed-in
+[gh](https://cli.github.com), lsof and, to build from source, Rust. The **hub** keeps the fleet's log, and a **host** on each
 machine watches that machine's agents.
 
 ## Quick start

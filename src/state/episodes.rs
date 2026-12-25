@@ -882,6 +882,47 @@ impl State {
         }
     }
 
+    /// The breaker `agent`'s spawn counts for, and when it was asked for. An agent the fleet
+    /// did not spawn, or adopted, has no profile to hold anything against.
+    fn breaker_of(&self, agent: &str) -> Option<(String, DateTime<Utc>)> {
+        let sp = self.spawn_of(agent).filter(|sp| !sp.adopted)?;
+        let key = format!("{}:{}", sp.request.host, sp.request.profile);
+        Some((key, sp.since))
+    }
+
+    /// `agent` reached work for the first time: its profile starts agents there.
+    pub(super) fn profile_worked(&mut self, agent: &str, at: DateTime<Utc>) {
+        if let Some((key, _)) = self.breaker_of(agent) {
+            self.breaker_step(key, &crate::stall::BreakerInput::Worked { at });
+        }
+    }
+
+    pub(super) fn breaker_step(&mut self, key: String, input: &crate::stall::BreakerInput) {
+        if let Some(to) = crate::stall::next_breaker(self.breakers.get(&key), input) {
+            self.breakers.insert(key, to);
+        }
+    }
+
+    /// Why no agent of `profile` may be spawned on `host` now: its last ones never started.
+    pub(crate) fn profile_held(
+        &self,
+        host: &str,
+        profile: &str,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let until = self
+            .breakers
+            .get(&format!("{host}:{profile}"))?
+            .held_until()?;
+        (now < until).then(|| {
+            format!(
+                "the last agents of profile {profile} never started work; one spawn is tried \
+                 again after {}",
+                until.format("%H:%M UTC")
+            )
+        })
+    }
+
     /// Move one agent's never-started lifecycle through `stall::next_never_started`; a refused
     /// move changes nothing. When an up agent has no row yet (a pre-upgrade `/state` or
     /// synthetic test), seed from `Agent` (or `was_started`, captured before `Agent` mutated on
@@ -891,7 +932,7 @@ impl State {
         agent: &str,
         was_started: Option<bool>,
         input: crate::stall::NeverStartedInput,
-    ) {
+    ) -> bool {
         use crate::stall::{NeverStarted, NeverStartedInput};
         let seeded = !self.never_started.contains_key(agent);
         let from = self.never_started.get(agent).cloned().or_else(|| {
@@ -916,7 +957,9 @@ impl State {
         });
         match crate::stall::next_never_started(from.as_ref(), &input) {
             Some(Some(to)) => {
+                let started = to.has_started() && from.as_ref().is_none_or(|f| !f.has_started());
                 self.never_started.insert(agent.to_string(), to);
+                return started;
             }
             Some(None) => {
                 self.never_started.remove(agent);
@@ -932,6 +975,7 @@ impl State {
                 }
             }
         }
+        false
     }
 
     /// Whether `agent` is a non-queuing pane with an unread tell rung at least twice: a ring's
@@ -1002,6 +1046,12 @@ impl State {
         };
         let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
         let session = re.map(str::to_string);
+        let told = |s: &Self| {
+            s.never_started
+                .get(&agent)
+                .is_some_and(|n| n.requester_told() || n.lead_told())
+        };
+        let was_told = told(self);
         match d.kind.as_str() {
             "HUNG" | "STALLED" => self.stall_move(
                 &agent,
@@ -1021,43 +1071,62 @@ impl State {
                     msg_id: msg_id.to_string(),
                 },
             ),
-            "QUOTA" => self.never_started_move(
-                &agent,
-                None,
-                crate::stall::NeverStartedInput::QuotaTold {
-                    session,
-                    notice: crate::stall::Notice {
-                        to,
-                        at: ts,
-                        msg_id: msg_id.to_string(),
+            "QUOTA" => {
+                self.never_started_move(
+                    &agent,
+                    None,
+                    crate::stall::NeverStartedInput::QuotaTold {
+                        session,
+                        notice: crate::stall::Notice {
+                            to,
+                            at: ts,
+                            msg_id: msg_id.to_string(),
+                        },
                     },
-                },
-            ),
-            "SPAWN-FAILED" => self.never_started_move(
-                &agent,
-                None,
-                crate::stall::NeverStartedInput::RequesterTold {
-                    session,
-                    notice: crate::stall::Notice {
-                        to,
-                        at: ts,
-                        msg_id: msg_id.to_string(),
+                );
+            }
+            "SPAWN-FAILED" => {
+                self.never_started_move(
+                    &agent,
+                    None,
+                    crate::stall::NeverStartedInput::RequesterTold {
+                        session,
+                        notice: crate::stall::Notice {
+                            to,
+                            at: ts,
+                            msg_id: msg_id.to_string(),
+                        },
                     },
-                },
-            ),
-            "NEVER_STARTED" => self.never_started_move(
-                &agent,
-                None,
-                crate::stall::NeverStartedInput::LeadTold {
-                    session,
-                    notice: crate::stall::Notice {
-                        to,
-                        at: ts,
-                        msg_id: msg_id.to_string(),
+                );
+            }
+            "NEVER_STARTED" => {
+                self.never_started_move(
+                    &agent,
+                    None,
+                    crate::stall::NeverStartedInput::LeadTold {
+                        session,
+                        notice: crate::stall::Notice {
+                            to,
+                            at: ts,
+                            msg_id: msg_id.to_string(),
+                        },
                     },
-                },
-            ),
+                );
+            }
             _ => {}
+        }
+        // The first notice of a never-start counts against its profile, unless quota explains it.
+        if !was_told
+            && told(self)
+            && d.text.contains(crate::stall::NEVER_WORKED)
+            && let Some((key, asked)) = self.breaker_of(&agent)
+        {
+            let input = crate::stall::BreakerInput::NeverStarted {
+                agent: &agent,
+                asked,
+                at: ts,
+            };
+            self.breaker_step(key, &input);
         }
     }
 
@@ -3735,5 +3804,100 @@ mod tests {
         p.detail = String::new();
         s.episodes.insert("agent:h/s/c-1".into(), sig);
         assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
+    }
+
+    /// #1881: the breaker is folded from the notices the log already has.
+    #[test]
+    fn three_never_starts_in_a_row_hold_a_profile_and_one_start_of_work_frees_it() {
+        use crate::event::{Actor, ActorKind, AgentUp, Envelope, Known, MsgSent, SpawnRequested};
+        use crate::stall::Breaker;
+        let t0: DateTime<Utc> = "2026-11-22T10:00:00Z".parse().unwrap();
+        let at = |min: i64| t0 + chrono::Duration::minutes(min);
+        let ev = |min: i64, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut e = Envelope::new(actor, "p", body).into_event();
+            e.ts = at(min);
+            e
+        };
+        let agent = |n: u8| format!("agent:h/s/a{n}");
+        let spawn = |s: &mut State, n: u8, min: i64| {
+            let request = SpawnRequested {
+                name: format!("a{n}"),
+                agent: agent(n),
+                ..crate::spawn::tests::req(None)
+            };
+            s.apply(&ev(min, Known::SpawnRequested(Box::new(request))));
+        };
+        let up = |s: &mut State, n: u8, min: i64, state: AgentState| {
+            let body = Known::AgentUp(AgentUp {
+                agent: agent(n),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: Some(format!("w:{n}")),
+                state,
+            });
+            s.apply(&ev(min, body));
+        };
+        let told = |s: &mut State, n: u8, min: i64, kind: &str, text: &str| {
+            let body = Known::MsgSent(MsgSent {
+                to: "agent:h/s/me".into(),
+                kind: kind.into(),
+                reference: agent(n),
+                text: text.into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            s.apply(&ev(min, body));
+        };
+        // One agent asked for, up, and reported to both as never started.
+        let dead = |s: &mut State, n: u8, min: i64, text: &str| {
+            spawn(s, n, min);
+            up(s, n, min + 1, AgentState::Idle);
+            told(s, n, min + 6, "SPAWN-FAILED", text);
+            told(s, n, min + 6, "NEVER_STARTED", text);
+        };
+        let never = "a never reached working within 5m";
+        let key = "h:devin";
+        let held = |s: &State, min: i64| s.profile_held("h", "devin", at(min)).is_some();
+
+        let mut s = State::default();
+        dead(&mut s, 1, 0, never);
+        dead(&mut s, 2, 10, never);
+        // Both notices of one agent count once.
+        assert!(matches!(
+            s.breakers.get(key),
+            Some(Breaker::Closed { fails: 2, .. })
+        ));
+        dead(&mut s, 3, 20, "a3 is out of quota until 12:00");
+        assert!(matches!(
+            s.breakers.get(key),
+            Some(Breaker::Closed { fails: 2, .. })
+        ));
+
+        // A start of work between them begins the count again.
+        spawn(&mut s, 4, 30);
+        up(&mut s, 4, 31, AgentState::Working);
+        dead(&mut s, 5, 40, never);
+        dead(&mut s, 6, 50, never);
+        assert!(!held(&s, 57));
+        dead(&mut s, 7, 60, never);
+        assert!(held(&s, 67));
+        assert!(!held(&s, 96), "30 min later one may try");
+
+        // The probe never starts: held again, the same outage.
+        dead(&mut s, 8, 100, never);
+        assert!(held(&s, 110));
+        assert_eq!(s.breakers[key].opened(), Some(at(66)));
+        // A late notice about an agent of before changes nothing.
+        let before = s.breakers[key].clone();
+        told(&mut s, 3, 111, "NEVER_STARTED", never);
+        assert_eq!(s.breakers[key], before);
+
+        // Any of them reaching work frees the profile.
+        up(&mut s, 1, 120, AgentState::Working);
+        assert!(!held(&s, 121));
     }
 }
