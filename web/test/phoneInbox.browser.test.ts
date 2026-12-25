@@ -370,6 +370,15 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       assert.equal(await dialog.getByRole('textbox').inputValue(), 'Build an iOS app for my recipes');
     }));
 
+  test('with reduced motion Start new only fades in', () =>
+    open(async page => {
+      await page.emulateMedia({reducedMotion: 'reduce'});
+      await page.getByRole('button', {name: 'Start new'}).tap();
+      const moves = await page.getByRole('dialog').evaluate(el => el.getAnimations().flatMap(a => (a.effect as KeyframeEffect).getKeyframes().flatMap(k => Object.keys(k))));
+      assert.ok(moves.includes('opacity'), `no fade: ${moves}`);
+      assert.deepEqual(moves.filter(k => /transform|translate|scale|rotate/.test(k)), []);
+    }));
+
   test('the toast after Send comes once the window has gone, and a moment later (#1683)', () =>
     open(async page => {
       await page.getByRole('button', {name: 'Start new'}).click();
