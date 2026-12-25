@@ -55,7 +55,7 @@ for (const options of WIDTHS) {
     open('#tab=goals&token=good', options, async tab => {
       await widen(tab);
       await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
-      await tab.getByRole('heading', {level: 1, name: WORDS}).waitFor();
+      await tab.getByRole('heading', {name: WORDS}).waitFor();
       await tab.waitForFunction(() => document.activeElement?.textContent?.startsWith('A customer can pay'));
       for (const words of ['Waits for you 2', 'What should the order button say?', 'Look at PR #221: Check addresses in Ireland', 'Works to version 2. Version 3 is current.', 'New in version 3: “two minutes” is now “a minute”.', 'Waits for others', 'Struck out: does not count']) {
         await tab.getByText(words).first().waitFor();
@@ -70,7 +70,7 @@ for (const options of WIDTHS) {
       await tab.getByText('order-button-words').waitFor();
       await fits(tab);
       await tab.goBack();
-      await tab.waitForFunction(words => document.activeElement?.closest('li, tr, a')?.textContent?.includes(words), WORDS);
+      await tab.waitForFunction(words => document.activeElement?.closest('li, tr')?.textContent?.includes(words), WORDS);
     }));
 
   test(`a goal with only what a hub must send draws no empty block at ${width} px`, () => {

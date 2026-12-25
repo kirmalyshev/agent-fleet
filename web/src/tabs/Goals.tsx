@@ -71,7 +71,7 @@ function GoalLink({row}: {row: Pick<GoalRow, 'id' | 'text' | 'mark'>}) {
     <HStack gap={2} vAlign="start">
       <span style={{paddingTop: 2}}><StateMark state={row.mark} label={SAYS[row.mark]} /></span>
       <StackItem size="fill" style={{minWidth: 0}}>
-        <Link href={goalAddress(row.id)} color="primary" data-goal={row.id} onClick={() => (opened = row.id)}>
+        <Link href={goalAddress(row.id)} color="primary" onClick={() => (opened = row.id)}>
           <Text display="block" maxLines={2} wordBreak="break-word">{row.text}</Text>
         </Link>
       </StackItem>
@@ -98,7 +98,7 @@ function PhoneGoal({row, lead, now, isLeadNamed = true}: {row: GoalRow; lead?: L
       startContent={<StateMark state={row.mark} label={SAYS[row.mark]} />}
       href={goalAddress(row.id)}
       onClick={() => (opened = row.id)}
-      data-goal={row.id}
+     
       label={<Text display="block" weight="medium" maxLines={3} textWrap="wrap" wordBreak="break-word">{row.text}</Text>}
       description={
         <VStack gap={0.5}>
@@ -150,7 +150,7 @@ function ByProject({goals, filter, paneOf, now}: ListProps) {
                 isWhole={isWhole}
                 rows={rows}
                 columns={[
-                  {key: 'goal', header: 'Goal', width: 390, cell: r => <GoalLink row={r} />},
+                  {key: 'goal', header: 'Goal', width: 370, cell: r => <GoalLink row={r} />},
                   {key: 'lead', header: 'Lead', width: 250, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} />},
                   ...numbers<GoalRow & {key: string}>(r => r, now),
                 ]}
@@ -252,8 +252,8 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now}: {board: B
   // Back from a goal: to the row it was opened from.
   useEffect(() => {
     if (!opened) return;
-    const row = document.querySelector<HTMLElement>(`[data-goal="${CSS.escape(opened)}"]`);
-    if (row) (row.matches('a') ? row : (row.querySelector<HTMLElement>('a') ?? row)).focus();
+    // By the address: a table's cell and a phone's row both hold that link.
+    document.querySelector<HTMLElement>(`[role=main] a[href="${CSS.escape(goalAddress(opened))}"]`)?.focus();
     opened = null;
   }, []);
   if (!goals.rows.length && !goals.byLead.length) {

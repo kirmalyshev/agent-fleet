@@ -72,6 +72,7 @@ export function withGoals(): Board {
     },
     inbox: [{id: 'q1', blocks: true, ask: {by: agent('checkout-lead'), question: 'What should the order button say?', since: ago(2 * H)}}],
     goals: goalsBoard(),
+    given: {coordinator: agent('coordinator'), sent: []},
   };
 }
 
