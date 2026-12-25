@@ -124,6 +124,8 @@ into each other's panes. Edit the two files if you want other rules.
 the machine: it starts what is down. `--check` only looks. `--remove` closes the panes `setup` made,
 each only while the process it started is proven to be in it (pid and start time), and the
 coordinator only after a yes typed in a terminal; the settings, log, token and worktrees stay.
+`--guide` prints the steps for an agent that does this for a person, as the installed version does
+it: [SETUP-GUIDE.md](SETUP-GUIDE.md).
 
 Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
 `coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
@@ -232,6 +234,8 @@ The phone app is not released yet (#1853); this is the hub's side of it.
    ```toml
    [phones]
    listen = "192.168.1.20:7443"
+   # name = "home-server"   # what the app calls this hub; else the host name, which the
+   #                        # pairing link then shows
    ```
 
    Add it only once every `agent-fleet` on that machine knows the section: an older one refuses the
@@ -561,12 +565,13 @@ the total, the days and the averages in a terminal.
 Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
 picked in the browser; the command prints the three side by side.
 
-A record from before files held by a hard link elsewhere were left out counts those files too, so
-less was really freed than it says. Such space is never added to the measured one without saying
-so: a period that has any reads "up to …, … of it exact", the card draws it pale, and every
-average is of the exact part only.
+Only measured sizes are on them (#2102): the disk blocks that came free. A Mac's sizes cannot be
+measured honestly yet, since a clone shares blocks, and most cleanups from before the fleet
+measured this way were not measured exactly. One line says how many cleanups there were in all,
+how many of them have a measured size, how many were on a Mac and how many were not measured
+exactly. Only the first are counted.
 
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: for all time, up to 357.3 GB cleared on 2 machines since 1 March, 319.8 GB of it exact, a split by repository with recipes-app the largest at up to 177.1 GB beside a column a day with the part counted with shared files pale, and an exact part of 28 cleanups at 11.4 GB each and 15.2 GB a day" src="images/disk-card.png">
+<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 320 GB cleared on 2 machines, measured since 2 March, a split by repository with recipes-app the largest at 161 GB beside a column a day, 28 cleanups at 11 GB each and 15 GB a day, and a line that of 30 cleanups since 1 March 28 have a measured size and are the ones counted" src="images/disk-card.png">
 
 The card splits the period three ways:
 
@@ -1845,7 +1850,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
-| `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--check` only looks; `--remove` takes away what it started |
+| `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--guide` prints the steps for the agent that does this for a person; `--check` only looks; `--remove` takes away what it started |
 | `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
@@ -1853,7 +1858,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `task` | Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename` changes the slug or title |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
-| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills nothing and is logged |
+| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills nothing and is logged |
 | `keep` | Declare a process on this host intentional: it — and each descendant of it, whatever the descendant's working directory — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. The keeper may be an agent of another host (a job it started here over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it kept, with `--why` |
 | `run` | Run a command detached, in its own process group, recorded as this agent's job: the `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the group id; its start time pins the record against pid reuse) attribute it and its whole subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers it, and your retire stops the group. For long jobs — dev stacks, release gates — that must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log. With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue, then runs in the foreground with inherited stdio and its exit code |
 | `hook` | Hooks for agent harnesses |

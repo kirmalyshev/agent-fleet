@@ -75,6 +75,11 @@ fn setup(t: &Path) -> (PathBuf, String) {
         work.join("scripts/lint-agents.sh"),
     )
     .unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/webkit-gate.sh"),
+        work.join("scripts/webkit-gate.sh"),
+    )
+    .unwrap();
     std::fs::write(work.join("scripts/merge-gate.known-failures"), "").unwrap();
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/gate-report.sh"),
@@ -527,4 +532,83 @@ fn script(path: &Path, body: &str) {
         .unwrap()
         .success();
     assert!(ok);
+}
+
+/// PR #7 with `file` written on top, checked out back on main.
+fn pr_that_writes(work: &Path, file: &str) -> String {
+    git(work, &["checkout", "-q", "-B", "page", "pr"]);
+    std::fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
+    let head = commit(work, file, "x");
+    git(
+        work,
+        &["push", "-q", "-f", "origin", "page:refs/pull/7/head"],
+    );
+    git(work, &["checkout", "-q", "main"]);
+    head
+}
+
+/// A change of the page runs WebKit in the container, five times for a change of the web
+/// packages or the theme; a red run or a missing image refuses, and only a red run blames the PR.
+#[test]
+fn a_change_of_the_board_page_runs_webkit_before_it_passes() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    let package = r#"{"packageManager": "bun@0.0.0", "playwright": "1.2.3"}"#;
+    std::fs::write(work.join("web/package.json"), package).unwrap();
+    git(&work, &["add", "web"]);
+    git(&work, &["commit", "-q", "-m", "web"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
+    for (name, body) in [
+        ("bun", "[ \"$1\" != --version ] || echo 0.0.0"),
+        (
+            "docker",
+            "echo \"$*\" >> \"$FAKE_CARGO_LOG.docker\"\n\
+             [ \"$1\" != image ] || exit \"${FAKE_NO_IMAGE:-0}\"\n\
+             [ \"$1\" != run ] || { echo \"ℹ pass ${FAKE_PASSES:-3}\"; printf 'test at test/a.ts:359:3\\n✖ a tap (7.5ms)\\n'; exit \"${FAKE_WEBKIT_EXIT:-0}\"; }",
+        ),
+    ] {
+        let ok = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .arg(t.path().join("bin").join(name))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    let runs = || {
+        let log = std::fs::read_to_string(t.path().join("cargo.log.docker")).unwrap_or_default();
+        std::fs::remove_file(t.path().join("cargo.log.docker")).ok();
+        log.lines().filter(|l| l.starts_with("run ")).count()
+    };
+    let gate = |head: &str, env: &[(&str, &str)]| gate_output(t.path(), &work, head, &base, env);
+
+    let (ok, _, err) = gate(&head, &[]);
+    assert!(ok && runs() == 0, "no page in it: {err}");
+
+    let head = pr_that_writes(&work, "web/src/a.ts");
+    let (ok, out, err) = gate(&head, &[]);
+    assert!(ok && out.contains("WebKit passed 1 of 1"), "{out}{err}");
+    assert_eq!(runs(), 1);
+    for red in [("FAKE_WEBKIT_EXIT", "1"), ("FAKE_PASSES", "0")] {
+        let (ok, _, err) = gate(&head, &[red]);
+        assert!(!ok && err.contains("failed on the merge result"), "{err}");
+        assert!(err.contains("s: test/a.ts:359 a tap\n"), "{err}");
+        runs();
+    }
+    let (ok, _, err) = gate(&head, &[("FAKE_NO_IMAGE", "1")]);
+    assert!(!ok && err.contains("image is missing"), "{err}");
+    assert!(
+        !err.contains("failed on the merge result") && runs() == 0,
+        "{err}"
+    );
+
+    for big in ["web/bun.lock", "web/src/theme/fleetTheme.ts"] {
+        let head = pr_that_writes(&work, big);
+        let (ok, out, err) = gate(&head, &[]);
+        assert!(ok && out.contains("passed 5 of 5"), "{big}: {out}{err}");
+        assert_eq!(runs(), 5, "{big}");
+    }
 }

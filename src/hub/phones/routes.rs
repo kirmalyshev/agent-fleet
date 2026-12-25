@@ -64,6 +64,8 @@ async fn grant(
 pub(in crate::hub) struct Door {
     pub(super) phones: Arc<Phones>,
     pub(super) address: String,
+    /// What the app calls this hub.
+    pub(super) name: String,
 }
 
 #[cfg(test)]
@@ -113,7 +115,7 @@ async fn pair(AxState(hub): AxState<Shared>, Extension(scope): Extension<Scope>)
     let phones = door.phones.clone();
     match off(move || phones.offer(Moment::now())).await {
         Ok(Offered::Code(code)) => {
-            let link = door.phones.link(&door.address, &code);
+            let link = door.phones.link(&door.address, &door.name, &code);
             Json(json!({ "link": link, "minutes": 10 })).into_response()
         }
         Ok(Offered::Paused) => error(

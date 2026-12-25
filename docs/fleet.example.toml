@@ -95,6 +95,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # listen = "192.168.1.20:7443"   # one address of this machine, never 0.0.0.0 or ::
 # address = "hub.example:7443"   # what `agent-fleet pair` names instead, if phones use another
 #                                # (an older binary refuses this table: remove it before a rollback)
+# name = "home-server"           # what the app calls this hub: 1-32 of A-Za-z0-9 . _ -
+#                                # [default: the host name up to its first dot]
 
 # [hub]                          # the hub on this machine; only this machine file sets it
 # open_asks = false              # open the board's Inbox in this machine's browser when an ask lands there

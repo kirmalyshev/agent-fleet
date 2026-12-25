@@ -211,8 +211,8 @@ no terminal of the person's own it asks nothing.
 
 - Each line must have a `✓`. A `✗` says what fixes it: do that, and run the command again. What
   is done stays.
-- The coordinator has not taken its role: ask the person to run `herdr`, open the workspace
-  `coordinator` and answer what it asks. Do not answer it yourself. Then run `setup` again.
+- The coordinator has not taken its role: ask the person to run the command that line names, open
+  `coordinator` there and answer what it asks. Do not answer it yourself. Then run `setup` again.
 - Port 7710 is taken by another program: add `--port 7711`.
 - `agent-fleet setup --check` only looks, and changes nothing.
 

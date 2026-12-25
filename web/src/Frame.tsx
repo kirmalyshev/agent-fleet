@@ -361,7 +361,7 @@ export function Frame({
                     icon={VIEWS[id].icon}
                     href={`#${tabAddress(id)}`}
                     isSelected={id === tab}
-                    endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'warning' : 'neutral'} />}
+                    endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'error' : 'neutral'} />}
                   />
                 </Hinted>
               );

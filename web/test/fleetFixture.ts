@@ -1,4 +1,4 @@
-import type {Disk} from '../src/freed.ts';
+import type {Told, Disk} from '../src/freed.ts';
 import type {Fleet} from '../src/fleet.ts';
 import type {Flow, Rest, Stats} from '../src/rest.ts';
 
@@ -97,7 +97,10 @@ const FREED = [9, 0, 0, 0, 4, 0, 21, 38, 17, 92, 6, 29, 11, 24, 33, 12, 16].flat
 });
 const total = FREED.reduce((n, c) => n + c.bytes, 0);
 const cleanups = FREED.reduce((n, c) => n + c.cleanups, 0);
-export const DISK: Disk = {
-  since: new Date(Date.now() - 16 * 86_400_000).toISOString(),
-  total, high: 61e9, cleanups, per_cleanup: total / cleanups, days: 17, per_day: total / 17, cuts: FREED,
+const since = new Date(Date.now() - 16 * 86_400_000).toISOString();
+const byDay: Record<string, {cleanups: number}> = {};
+for (const c of FREED) byDay[c.day] = {cleanups: (byDay[c.day]?.cleanups ?? 0) + c.cleanups};
+export const DISK: Told & {measured: Disk} = {
+  since, cleanups,
+  measured: {since, total, cleanups, per_cleanup: total / cleanups, days: 17, per_day: total / 17, cuts: FREED, by_day: byDay},
 };

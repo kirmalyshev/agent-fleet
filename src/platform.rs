@@ -174,6 +174,10 @@ pub(crate) use os::mounts;
 /// Whether `path` is on a filesystem in memory.
 pub(crate) use os::in_memory;
 
+/// Whether removing a file under a path frees the blocks it is counted with: false where a
+/// filesystem lets two files share them without a hard link, a clone or a reflink (#2102).
+pub(crate) use os::frees_its_blocks;
+
 /// The fleet's data folder as a process with this environment spells it. A relative path in it
 /// proves nothing.
 pub(crate) use os::data_dir;

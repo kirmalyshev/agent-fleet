@@ -29,7 +29,7 @@ const CAP: CSSProperties = {
   minWidth: 22,
   height: 20,
   paddingInline: 3,
-  borderRadius: 5,
+  borderRadius: 'var(--radius-inner)',
   border: '1px solid color-mix(in srgb, currentColor 22%, transparent)',
   background: 'color-mix(in srgb, currentColor 6%, transparent)',
   fontFamily: 'var(--font-family-body)',

@@ -403,15 +403,21 @@ impl merge::stack::Hub for BatchHub<'_> {
     }
 }
 
-async fn merge_batch(ctx: &Ctx, repo: &str, max: usize, dry_run: bool) -> Result<()> {
+async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: bool) -> Result<()> {
+    if let Some(n) = (1..only.len()).find(|&i| only[..i].contains(&only[i])) {
+        bail!("--only names #{} twice", only[n]);
+    }
     let gh = crate::gh::bin();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), repo)?;
     if let Some(there) = machine_cfg.host.as_ref().filter(|h| **h != ctx.host_name()) {
         bail!("a batch runs on the merge host: run it on {there}");
     }
-    // The connected checkout only: the host that ends a dead batch finds its lock there.
-    let co = || merge::checkout(repo, machine.as_deref(), None);
+    // A checkout the host serves, never the current directory: the host that ends a dead batch
+    // finds its lock there. Asked before any PR is looked at, so a dry run refuses as a run does.
+    let mut served = crate::fleet_config::served(&ctx.paths.dir, machine.as_deref())?;
+    let checkout = crate::retire::checkout_for(repo, served.remove(repo), None)?;
+    let co = || Ok(checkout.clone());
     let caller = ctx.me().await?.id;
     let hub_now = {
         let client = ctx.client().ok();
@@ -440,7 +446,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, max: usize, dry_run: bool) -> Result
     };
     let say = |l: String| eprintln!("{l}");
     let state = brake_state(ctx).await?;
-    let members = merge::stack::gather(&setup, &state, max, &say).await?;
+    let members = merge::stack::gather(&setup, &state, only, max, &say).await?;
     let listed: Vec<String> = members
         .iter()
         .map(|m| format!("#{} {}", m.pr, m.sha))
@@ -476,6 +482,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         sha,
         batch,
         max,
+        only,
         dry_run,
         allow_pin_rewind,
         skip_review,
@@ -487,7 +494,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         let (repo, None) = spawn::parse_target(target)? else {
             bail!("--batch takes <owner/repo>, not one PR: {target}");
         };
-        return merge_batch(ctx, &repo, *max, *dry_run).await;
+        return merge_batch(ctx, &repo, only, *max, *dry_run).await;
     }
     let (repo, Some(pr)) = spawn::parse_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");

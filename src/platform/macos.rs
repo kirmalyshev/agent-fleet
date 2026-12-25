@@ -244,6 +244,11 @@ pub fn mounts() -> HashSet<PathBuf> {
         .collect()
 }
 
+/// APFS clones share blocks, and `uv` and `bun` clone by default (#2102).
+pub fn frees_its_blocks(_: &Path) -> bool {
+    false
+}
+
 /// macOS keeps no temp dir in memory.
 pub fn in_memory(_: &Path) -> bool {
     false
