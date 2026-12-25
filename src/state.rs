@@ -3284,10 +3284,6 @@ mod tests {
         e.into_event()
     }
 
-    /// #458: `agent.usage` `context_tokens` folds into `State.context`, an old-shape usage still
-    /// reads and folds nothing there; a same-life re-up keeps the size, a new incarnation, a
-    /// `/clear` and a down drop it, and the dropped program session re-sent is not taken; `ps`
-    /// and `doctor` show it.
     #[test]
     fn a_usage_sample_reads_with_and_without_what_it_is_behind() {
         let a = "agent:h/s/a";
@@ -3319,6 +3315,10 @@ mod tests {
         );
     }
 
+    /// #458: `agent.usage` `context_tokens` folds into `State.context`, an old-shape usage still
+    /// reads and folds nothing there; a same-life re-up keeps the size, a new incarnation, a
+    /// `/clear` and a down drop it, and the dropped program session re-sent is not taken; `ps`
+    /// and `doctor` show it.
     #[test]
     fn a_usage_context_size_folds_and_ps_and_doctor_show_it() {
         let a = "agent:h/s/lead";
