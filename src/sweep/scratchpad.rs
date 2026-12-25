@@ -503,7 +503,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn a_copy_with_anything_of_its_own_keeps_the_scratchpad_and_names_it() {
-        let changes: [(fn(&Path), &str); 5] = [
+        type Change = (fn(&Path), &'static str);
+        let changes: [Change; 5] = [
             (
                 |c| std::fs::write(c.join("probe.py"), "x").unwrap(),
                 "probe.py",
