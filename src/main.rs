@@ -100,6 +100,7 @@ mod treelock;
 mod tui;
 mod ui;
 mod update;
+mod update_restart;
 mod version;
 mod wakes;
 mod watch;
@@ -1097,6 +1098,7 @@ async fn main() -> Result<()> {
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
             f.extend(doctor::behind_findings(&state, &looked));
+            update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
