@@ -285,8 +285,9 @@ visible delay; whether a program takes Enter right after a paste.
 
 **Step 4 as built** differs from the text above:
 
-- **Open pane** is offered where the asker itself has a seat with a terminal, not for an
-  implementer whose card names its lead. A Kanban card has the link for the agent it is about.
+- **Open pane** goes to the agent the card names, the lead when there is one and else the asker,
+  where that agent has a seat with a terminal. It is a link on the row of the name and age, or
+  under a Kanban question's, which are inside the button that opens it.
 - The state mark is `StateMark`. Stuck is a red triangle and down a grey struck circle. Task
   states, and the status list under a sent task, keep their dots.
 - The title counts the open questions as the menu does, and the icon gets an orange dot. There are

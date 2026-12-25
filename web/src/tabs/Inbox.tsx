@@ -237,7 +237,7 @@ export function AskerMark({item, board}: {item: Item; board: Board}) {
 }
 
 /** Who leads the work, how old the question is, and the work itself. */
-function Who({item, board, heading}: {item: Item; board: Board; heading: string}) {
+function Who({item, board, heading, pane}: {item: Item; board: Board; heading: string; pane?: string | null}) {
   const {lead} = item;
   // With no lead named, the asker and the asker's task are what is known.
   const task = item.ask.task ? (board.state.tasks[item.ask.task] as {title?: string; url?: string | null} | undefined) : undefined;
@@ -262,6 +262,7 @@ function Who({item, board, heading}: {item: Item; board: Board; heading: string}
           </StackItem>
         </HStack>
         {item.blocks && !item.answer && <Token size="sm" color="red" label="Blocks work" />}
+        <OpenPane to={pane ?? null} />
       </HStack>
       {(title || link) && (
         <Text type="supporting" color="secondary" wordBreak="break-word">
@@ -570,8 +571,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
                 <PlainWords text={heading} />
               </Link>
             </Heading>
-            <Who item={item} board={board} heading={heading} />
-            <OpenPane to={pane ?? null} />
+            <Who item={item} board={board} heading={heading} pane={pane} />
           </VStack>
           {late && <Text wordBreak="break-word">{late}</Text>}
           {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
@@ -781,7 +781,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   };
   const cards = (items: Item[]) =>
     items.map(item => (
-      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} pane={paneOf(item.ask.by)} />
+      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} pane={paneOf(item.lead?.agent ?? item.ask.by)} />
     ));
   const section = (title: string, items: Item[]) =>
     items.length > 0 && (

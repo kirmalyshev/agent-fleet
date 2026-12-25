@@ -196,7 +196,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
   const kept = useKept().cards[id] ?? {};
   const mine = useAnswers()[id];
   const actions = useActions(toList);
-  const pane = usePanes(token, true)(ask.by);
+  const pane = usePanes(token, true)(lead?.agent ?? ask.by);
   useBoardTruth(board, askedAt);
   useCardGuards();
   const root = useRef<HTMLDivElement>(null);

@@ -1,8 +1,7 @@
 // "Open pane" (#1465): from a question or a card to the Panes tab, where the hub has a terminal
 // for that agent.
 import {useCallback} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
 import {paneAddress, type Seat} from './panes.ts';
 import {useAsked} from './useAsked.ts';
 
@@ -15,11 +14,12 @@ export function usePanes(token: string, isWanted: boolean): (agent: string) => s
   return useCallback((agent: string) => paneAddress(answer?.panes ?? [], agent), [answer]);
 }
 
+/** A link and not a button: its words stand where the card's text does, with no padding of its own. */
 export function OpenPane({to, isFinger}: {to: string | null; isFinger?: boolean}) {
   if (!to) return null;
   return (
-    <HStack>
-      <Button size="sm" variant="ghost" label="Open pane" href={to} style={isFinger ? {height: 44} : undefined} />
-    </HStack>
+    <Link href={to} type="supporting" style={{alignSelf: 'flex-start', whiteSpace: 'nowrap', ...(isFinger && {display: 'inline-flex', alignItems: 'center', minHeight: 44})}}>
+      Open pane
+    </Link>
   );
 }

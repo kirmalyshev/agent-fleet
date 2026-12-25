@@ -15,7 +15,7 @@ const PANES = {panes: [seat(coordinator), seat(lead), seat(far, 'it is on anothe
 
 const since = '2026-01-01T00:00:00Z';
 const ask = (id: string, by: string, question: string) => ({id, ask: {by, question, since, options: ['Yes', 'No']}});
-const ASKS = [ask('q1', coordinator, 'Ship the cart?'), ask('q2', lead, 'Keep the export?'), ask('q3', builder, 'Which format?'), ask('q4', far, 'Move the import?')];
+const ASKS = [ask('q1', coordinator, 'Ship the cart?'), ask('q2', lead, 'Keep the export?'), {...ask('q3', builder, 'Which format?'), lead: {agent: lead, title: 'Payments'}}, ask('q4', far, 'Move the import?')];
 const owned = (owner: string, title: string) => ({phase: {kind: 'owned', owner, sub: 'working'}, since, title});
 const BOARD = {
   state: {
@@ -55,8 +55,14 @@ const sockets = (page: Page) =>
 run('a question of an agent with a pane opens it, by button and by Alt+O', 'inbox', DESK, async page => {
   await sockets(page);
   await card(page, 'q1').getByRole('link', {name: 'Open pane'}).waitFor();
-  assert.equal(await open(page).count(), 2, 'not for one with no seat or no terminal');
-  for (const id of ['q3', 'q4']) {
+  assert.equal(await open(page).count(), 3, 'not for one with no seat or no terminal');
+  // One an implementer asked opens the pane of the lead it names.
+  await card(page, 'q3').focus();
+  await page.keyboard.press('Alt+o');
+  assert.equal(await hash(page), `#panes/${lead}`);
+  await page.goBack();
+  await card(page, 'q3').getByRole('link', {name: 'Open pane'}).waitFor();
+  for (const id of ['q4']) {
     await card(page, id).focus();
     await page.keyboard.press('Alt+o');
     assert.ok(!(await hash(page)).startsWith('#panes'));
@@ -90,7 +96,7 @@ for (const [size, width] of [[DESK, 1440], [PHONE, 390]] as const) {
     const row = (text: string) => page.locator('[data-row]').filter({hasText: text});
     await row('Cart totals').getByRole('link', {name: 'Open pane'}).waitFor();
     assert.equal(await row('Export per month').getByRole('link', {name: 'Open pane'}).count(), 0);
-    assert.equal(await row('Which format?').getByRole('link', {name: 'Open pane'}).count(), 0);
+    assert.equal(await row('Which format?').getByRole('link', {name: 'Open pane'}).getAttribute('href'), `#panes/${encodeURIComponent(lead)}`);
     await row('Ship the cart?').getByRole('link', {name: 'Open pane'}).click();
     assert.equal(await hash(page), '#panes/coordinator');
   });
@@ -119,7 +125,8 @@ run('the Inbox asks for the seats rarely, and not at all with nothing to ask abo
 run('an Inbox card shows its asker’s state by the panes’ mark', 'inbox', DESK, async page => {
   await card(page, 'q1').locator('[data-mark="working"]').waitFor();
   assert.equal(await card(page, 'q2').locator('[data-mark="asking"]').getAttribute('aria-label'), 'blocked');
-  await card(page, 'q3').locator('[data-mark="idle"]').waitFor();
+  // The mark is of the agent the card names: q3's is its lead.
+  await card(page, 'q3').locator('[data-mark="asking"]').waitFor();
   await card(page, 'q4').locator('[data-mark="done"]').waitFor();
 });
 
@@ -135,7 +142,7 @@ run('a phone’s Inbox list and question screen use them too', 'inbox', PHONE, a
   assert.ok((await page.locator('[data-mark="asking"]').count()) >= 4);
   await page.locator('[data-mark="working"]').waitFor();
   await page.evaluate(() => void (location.hash = 'inbox/q3'));
-  await card(page, 'q3').locator('[data-mark="idle"]').waitFor();
+  await card(page, 'q3').locator('[data-mark="asking"]').waitFor();
 });
 
 const icon = (page: Page) => page.evaluate(() => document.querySelector<HTMLLinkElement>('link[rel="icon"]')!.getAttribute('href')!);
@@ -153,3 +160,36 @@ for (const [size, width] of [[DESK, 1440], [PHONE, 390]] as const) {
     assert.ok(marked.startsWith(plain.replace('%3C/svg%3E', '')), 'the same icon, with more on it');
   });
 }
+
+const box = async (locator: ReturnType<Page['locator']>) => (await locator.boundingBox())!;
+const middle = (b: {y: number; height: number}) => b.y + b.height / 2;
+/** On the row of `text`, or under it with its words starting where the text does. */
+const onTheRow = async (link: ReturnType<Page['locator']>, text: ReturnType<Page['locator']>) => assert.ok(Math.abs(middle(await box(link)) - middle(await box(text))) <= 4, 'on one row');
+/** Where the words of an element start, whatever padding its box has. */
+const wordsAt = (locator: ReturnType<Page['locator']>) =>
+  locator.evaluate(node => {
+    const words = document.createTreeWalker(node, NodeFilter.SHOW_TEXT).nextNode()!;
+    const range = document.createRange();
+    range.selectNodeContents(words);
+    return range.getBoundingClientRect().x;
+  });
+const linedUp = async (link: ReturnType<Page['locator']>, text: ReturnType<Page['locator']>) => assert.ok(Math.abs((await wordsAt(link)) - (await wordsAt(text))) <= 1, `${await wordsAt(link)} under ${await wordsAt(text)}`);
+
+run('Open pane stands on the asker’s row, or lined up with the card’s text', 'inbox', DESK, async page => {
+  const q = card(page, 'q1');
+  await onTheRow(q.getByRole('link', {name: 'Open pane'}), q.getByText(/· .* ago/));
+  await page.evaluate(() => void (location.hash = 'kanban'));
+  const row = (text: string) => page.locator('[data-row]').filter({hasText: text});
+  await onTheRow(row('Cart totals').getByRole('link', {name: 'Open pane'}), row('Cart totals').getByText('· studio'));
+  await linedUp(row('Ship the cart?').getByRole('link', {name: 'Open pane'}), row('Ship the cart?').getByText('Ship the cart?'));
+});
+
+run('on a phone it is lined up with the text and high enough for a finger', 'inbox', PHONE, async page => {
+  await page.evaluate(() => void (location.hash = 'inbox/q2'));
+  await linedUp(open(page), page.getByRole('heading', {name: 'Keep the export?'}));
+  assert.ok((await box(open(page))).height >= 44);
+  await page.evaluate(() => void (location.hash = 'kanban'));
+  const link = page.locator('[data-row]').filter({hasText: 'Cart totals'}).getByRole('link', {name: 'Open pane'});
+  await link.waitFor();
+  assert.ok((await box(link)).height >= 44);
+});

@@ -47,7 +47,7 @@ export const KEYS: Key[] = [
   {place: 'question', press: ['1'], to: '9', label: 'Choose an option', group: 'On a question'},
   {place: 'question', press: ['enter'], label: 'Write a note or an answer', group: 'On a question'},
   {place: 'question', press: ['y'], label: 'Copy the command', group: 'On a question'},
-  {place: 'question', press: ['alt+o'], label: 'Open the asker’s pane, from the Inbox', group: 'On a question'},
+  {place: 'question', press: ['alt+o'], label: 'Open the pane of the agent the card names', group: 'On a question'},
   {place: 'question', press: ['mod+enter'], label: 'Send', group: 'On a question'},
   {place: 'terminal', press: ['ctrl+shift+.'], label: 'Leave the terminal', group: 'In a terminal', does: {kind: 'leave'}},
   {place: 'talk', press: ['alt+1'], to: '9', label: 'Agent by row', group: 'In Panes'},

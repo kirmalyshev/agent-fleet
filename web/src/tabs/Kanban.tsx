@@ -1,3 +1,4 @@
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {useMemo, type ReactNode} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
@@ -62,6 +63,7 @@ function Head({name, url, at}: {name: string; url?: string | null; at: string}) 
 }
 
 function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet: Fleet; pane: string | null}) {
+  const isPhone = useAppShellMobile().isMobile;
   const {task, spawn} = card;
   const {head: who, member} = card.who ? named(board as never, card.who, task?.lead) : {head: null, member: undefined};
   const agent = card.who ? fleet.agents[card.who] : undefined;
@@ -93,6 +95,9 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
               <Small>{task ? `· ${where}` : where}</Small>
             </StackItem>
           )}
+          <StackItem style={{flexShrink: 0, marginInlineStart: 'var(--spacing-2)'}}>
+            <OpenPane to={pane} isFinger={isPhone} />
+          </StackItem>
         </HStack>
         {member && <Members id={card.id ?? card.agent!} names={[member]} />}
         {outcome && outcome !== 'completed' && (
@@ -101,7 +106,6 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
           </HStack>
         )}
         <Reason text={card.reason} />
-        <OpenPane to={pane} />
       </VStack>
     </Card>
   );
@@ -111,6 +115,7 @@ type Asked = {board: Board; fleet: Fleet; skew: number};
 
 /** A question opens in place. The Inbox's own rows and rules answer it; an implementer's is its lead's. */
 function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: KCard; isOpen: boolean; pane: string | null}) {
+  const isPhone = useAppShellMobile().isMobile;
   const id = card.askId!;
   const ask = card.ask!;
   const item = board.inbox?.find(i => i.id === id);
@@ -183,7 +188,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
             </VStack>
           )}
         </Collapsible>
-        <OpenPane to={pane} />
+        <OpenPane to={pane} isFinger={isPhone} />
       </Card>
     </ManyRepos>
   );
