@@ -588,7 +588,8 @@ supervisor starts the new binary.
 A macOS host takes only a commit that CI published a build of, so no Mac runs code that no Mac
 has tested: it follows a merge later than a Linux host (CI publishes about one build in five
 merges on a busy day, typically more than an hour after the merge, so wait for that too between the
-two steps of a wire change), and `doctor` names it after 2 hours with no
+two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
+`doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
