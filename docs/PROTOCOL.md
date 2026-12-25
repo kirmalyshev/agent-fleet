@@ -1102,12 +1102,16 @@ close (the agent's scratch dir goes with a close, #726, #730). A method with no 
 equivalent fails as `unknown_method`. On T3 Code (`src/mux/t3code.rs`, [docs/mux-t3code.md](mux-t3code.md))
 the host answers through T3 Code's MCP endpoint: a pane is a T3 thread (its id the host's ledger key,
 which is the launch's `clientRequestId`), its name the `fleet:<name>` title, its `agent_status` the
-run's (`idle` before a run, `working` while one runs, `blocked` while a question waits, `done` after one),
+run's (`idle` before a run, `working` while one runs, `blocked` while a question waits, `done` after one that ended, `idle` after one that failed),
 `pane.read` the thread's transcript, `pane.close` an interrupt with `stop` and an archive. The ledger
 (`t3code-ledger.json` in the host's data dir) is the only proof a thread is the fleet's: no other thread
 is read, prompted, stopped or archived. No pid, no screen and no key but an interrupt exist, so
 `pane.process_info` and any other key fail as `unknown_method`, and the spawn sends no shell setup
 line (the agent's fleet identity goes in its brief). Events are the same 2 s poll's diffs.
+T3 Code accepts a brief before the provider is asked, so after sending it the spawn watches the first
+run: one that fails within 15 s fails the spawn with T3 Code's reason (the `error` item of the
+thread's `activity` view). A run that fails later is an `agent.signal` `error` from the host, its
+`detail` that reason, once while it stands (one thread list for all agents in a pass, which ends early when T3 Code does not answer); `resumed` follows when the latest run is no failed one.
 
 The host agent talks to herdr over its socket API (newline-delimited JSON, herdr protocol 22).
 It checks the protocol at connect. On a mismatch, or when herdr is down or restarts, presence

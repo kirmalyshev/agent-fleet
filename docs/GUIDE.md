@@ -1521,6 +1521,11 @@ instance), and its fleet identity is in its brief. One project is one repository
 another repository is refused by T3 Code. The token's access is `approval-required`, so an agent
 asks before it acts. `pane.read` is the transcript, and there is no pid, key or screen.
 
+A run can fail with T3 Code running well, for one when the provider is signed out. A spawn whose
+first run fails ends with exit code 1 and T3 Code's reason. An agent whose run fails later shows as
+`idle` with `error` under STUCK; the reason is in `agent-fleet tui` on that agent and in the tell
+its lead gets. Sign the provider in, then send the agent a message to start a new run.
+
 `npm install` puts `t3` in the npm prefix's `bin` directory (`npm config get prefix`, then `bin/`),
 which a user prefix does not put on `PATH`: run it by that path or add the directory to `PATH`.
 
