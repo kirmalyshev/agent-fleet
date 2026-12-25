@@ -123,7 +123,7 @@ fn code_of(hub: &Hub, now: Moment) -> [u8; store::CODE_LEN] {
 
 /// A payload that pairs: a fresh code and a name.
 fn invite(hub: &Hub, name: &str) -> Vec<u8> {
-    let code = code_of(&hub, Moment::now());
+    let code = code_of(hub, Moment::now());
     [&code[..], name.as_bytes()].concat()
 }
 
