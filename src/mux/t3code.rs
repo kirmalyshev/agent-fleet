@@ -388,7 +388,7 @@ impl T3Code {
                 None,
                 &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                     "protocolVersion": MCP_VERSION, "capabilities": {},
-                    "clientInfo": {"name": "agent-fleet", "version": env!("CARGO_PKG_VERSION")}}}),
+                    "clientInfo": {"name": "agent-fleet", "version": crate::cmdline::VERSION}}}),
             )
             .await?;
         if v.get("error").is_some() {

@@ -481,10 +481,15 @@ async fn update_waiting(
         },
         Takes::Release { .. } => true,
     };
+    // The version the build is told, when it is a release's.
+    let mut release = None;
     if picks {
         target = match takes {
             Takes::Release { built } => match newest_release(clone, running, built).await? {
-                Some(release) => release,
+                Some((version, commit)) => {
+                    release = Some(version);
+                    commit
+                }
                 // Nothing to take, and nothing to go back to.
                 None => match running {
                     Some(running) => return Ok(Outcome::Current(running.to_string())),
@@ -540,7 +545,14 @@ async fn update_waiting(
     let cargo = Some(dir.join("cargo"))
         .filter(|c| c.exists())
         .unwrap_or_else(|| PathBuf::from("cargo"));
-    let built = build(&cargo, clone, &root, own.then_some(head.as_str())).await;
+    let built = build(
+        &cargo,
+        clone,
+        &root,
+        own.then_some(head.as_str()),
+        release.as_deref(),
+    )
+    .await;
     let new = root.join("bin/agent-fleet");
     let built = match built {
         Ok(()) => reports(&new, &head).await,
@@ -562,9 +574,19 @@ async fn update_waiting(
 }
 
 /// `cargo install` into `root`: of the clone as it stands, or, with `own`, of that commit in a
-/// tree of the update's own under `root`.
-async fn build(cargo: &Path, clone: &Path, root: &Path, own: Option<&str>) -> Result<()> {
+/// tree of the update's own under `root`. `release` is the version it is to carry.
+async fn build(
+    cargo: &Path,
+    clone: &Path,
+    root: &Path,
+    own: Option<&str>,
+    release: Option<&str>,
+) -> Result<()> {
     let mut build = tokio::process::Command::new(cargo);
+    match release {
+        Some(version) => build.env("AGENT_FLEET_RELEASE", version),
+        None => build.env_remove("AGENT_FLEET_RELEASE"),
+    };
     let src = match own {
         Some(commit) => {
             let src = own_tree(clone, root, commit).await?;
@@ -1169,7 +1191,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
                 let says = binary_says(&exe)
                     .await
                     .map_err(|e| Refusal::Retry(format!("{e:#}")))?;
-                crate::follow::version_follows(env!("CARGO_PKG_VERSION"), COMMIT, &says)
+                crate::follow::version_follows(crate::cmdline::VERSION, COMMIT, &says)
             }
         },
         move || {
@@ -1402,20 +1424,17 @@ async fn newest_published(clone: &Path, running: Option<&str>) -> Result<Option<
     })
 }
 
-/// The commit of the release with the highest version among those of `origin/main` that come
-/// after `running`. A release is a tag named by a version, `0.1.2` or `v0.1.2`.
+/// The version and commit of the release with the highest version among those of `origin/main`
+/// that come after `running`. A release is a tag named by a version, `0.1.2` or `v0.1.2`.
 async fn newest_release(
     clone: &Path,
     running: Option<&str>,
     built: bool,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, String)>> {
     let mut releases: Vec<_> = remote_tags(clone, "refs/tags/*")
         .await?
         .into_iter()
-        .filter_map(|(name, commit)| {
-            let version = name.strip_prefix('v').unwrap_or(&name);
-            Some((crate::follow::triple(version)?, commit))
-        })
+        .filter_map(|(name, commit)| Some((crate::version::triple(&name)?, commit)))
         .collect();
     releases.sort_by(|a, b| b.cmp(a));
     if built {
@@ -1424,13 +1443,13 @@ async fn newest_release(
     }
     let main = main_commits(clone).await?;
     let main: HashSet<&str> = main.lines().collect();
-    for (_, commit) in releases {
+    for ((a, b, c), commit) in releases {
         if !main.contains(commit.as_str()) || running == Some(commit.as_str()) {
             continue;
         }
         match running {
             Some(running) if !ancestor(clone, running, &commit).await? => {}
-            _ => return Ok(Some(commit)),
+            _ => return Ok(Some((format!("{a}.{b}.{c}"), commit))),
         }
     }
     Ok(None)
@@ -1445,7 +1464,7 @@ async fn behind(clone: &Path, running: Option<&str>, takes: Takes) -> Result<Opt
     fetch_main(clone).await?;
     let target = match takes {
         Takes::Release { built } => match newest_release(clone, Some(running), built).await? {
-            Some(release) => release,
+            Some((_, commit)) => commit,
             None => return Ok(None),
         },
         _ => git_in(clone, &["rev-parse", "origin/main"], GIT).await?,
@@ -2503,7 +2522,8 @@ chmod +x "$root/bin/agent-fleet"
     /// A fake `cargo` that notes what it was asked to build, and how.
     fn noting() -> String {
         format!(
-            "echo \"$AGENT_FLEET_CLONE $*\" > \"$(dirname \"$0\")/asked\"\n{}",
+            "echo \"$AGENT_FLEET_CLONE $*\" > \"$(dirname \"$0\")/asked\"\n\
+             echo \"$AGENT_FLEET_RELEASE\" > \"$(dirname \"$0\")/release\"\n{}",
             builds(r#""$(git -C "$src" rev-parse HEAD)""#)
         )
     }
@@ -2645,7 +2665,7 @@ chmod +x "$root/bin/agent-fleet"
         fetch_main(&clone).await.unwrap();
         for (only_built, want) in [(true, &built), (false, &pushed)] {
             let got = newest_release(&clone, Some(&a), only_built).await.unwrap();
-            assert_eq!(got.as_ref(), Some(want), "{only_built}");
+            assert_eq!(got.map(|(_, c)| c).as_ref(), Some(want), "{only_built}");
         }
     }
 
@@ -2733,7 +2753,7 @@ chmod +x "$root/bin/agent-fleet"
         let (_t, clone, exe, [a, b, c]) = pulled_past(true);
         sh(
             &clone,
-            &["push", "-q", "origin", &format!("{b}:refs/tags/0.1.2")],
+            &["push", "-q", "origin", &format!("{b}:refs/tags/v0.1.2")],
         );
         assert_eq!(
             update_waiting(&clone, &exe, Some(&a), LOCK_WAIT, RELEASE)
@@ -2742,6 +2762,8 @@ chmod +x "$root/bin/agent-fleet"
             Outcome::Replaced(b)
         );
         assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), c, "the clone stays");
+        let told = std::fs::read_to_string(exe.with_file_name("release")).unwrap();
+        assert_eq!(told, "0.1.2\n");
     }
 
     #[test]
