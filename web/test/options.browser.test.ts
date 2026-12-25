@@ -146,7 +146,10 @@ suite('the options of a question', {concurrency: availableParallelism()}, () => 
           assert.ok(Math.abs((await middle(merge)) - (await middle(send(card)))) <= 2, 'on Send’s row');
           assert.equal(await merge.locator('svg[aria-hidden="true"]').count(), 1);
           assert.equal(/recommended/.test(await merge.innerText()), !isPhone(width));
-          assert.equal(await card.getByRole('button', {name: 'Wait'}).locator('svg').count(), 0);
+          const wait = card.getByRole('button', {name: 'Wait'});
+          assert.equal(await wait.locator('svg').count(), 0);
+          const label = merge.getByText('Merge', {exact: true});
+          assert.ok(Math.abs((await middle(merge.locator('svg'))) - (await middle(label))) <= 5, 'the star on the label’s line');
         },
         'Merge',
       ));

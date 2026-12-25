@@ -328,7 +328,7 @@ function OptionButtons({item, current, onChoose, isDisabled, isFinger}: Choice) 
                 <>
                   {isFinger ? '\u00a0' : ' · '}
                   <span style={{whiteSpace: 'nowrap'}}>
-                    <Star size={14} fill="currentColor" aria-hidden="true" style={{verticalAlign: '-2px'}} />
+                    <Star size={14} fill="currentColor" aria-hidden="true" style={{display: 'inline-block', verticalAlign: '-2px'}} />
                     {!isFinger && '\u00a0recommended'}
                   </span>
                 </>
