@@ -133,15 +133,23 @@ pub(crate) async fn sample_agent(
     // One file for a repository, written anew each time.
     let brief = ctx.paths.dir.join(format!("{name}.md"));
     std::fs::create_dir_all(&ctx.paths.dir)?;
-    std::fs::write(
-        &brief,
-        format!("Repository: {repo}\n\n{}", crate::repo_scripts::BRIEF),
-    )
-    .with_context(|| format!("write {}", brief.display()))?;
+    let me = ctx.me().await?.id;
+    std::fs::write(&brief, sample_brief(&repo, &me))
+        .with_context(|| format!("write {}", brief.display()))?;
     let brief = brief.to_string_lossy().into_owned();
     Ok(Some(sample_spawn(
         &repo, &name, &brief, &d.profile, &d.host,
     )?))
+}
+
+/// The brief that goes to the agent: the one in the binary, for `repo`, reporting to `lead`. A
+/// result left on the agent's own screen reaches nobody.
+fn sample_brief(repo: &str, lead: &str) -> String {
+    format!(
+        "Repository: {repo}\n\n{}\nWhen you are done, send the result (the pull request's link, or in \
+         one line why there is none):\n`agent-fleet tell {lead} DONE {repo} \"<result>\"`\n",
+        crate::repo_scripts::BRIEF
+    )
 }
 
 /// The `spawn` that `repo sample` runs.
@@ -1115,6 +1123,15 @@ mod sample_tests {
         assert_eq!(brief, Some("/b.md".into()));
         assert_eq!(host.as_deref(), Some("h"));
         assert!(no_queue);
+    }
+
+    #[test]
+    fn its_brief_says_whom_to_send_the_result_to() {
+        let brief = sample_brief("o/demo", "agent:h/s/lead");
+        assert!(
+            brief.contains("agent-fleet tell agent:h/s/lead DONE o/demo"),
+            "{brief}"
+        );
     }
 
     #[test]
