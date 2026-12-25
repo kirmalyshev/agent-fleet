@@ -1645,6 +1645,122 @@ async fn at_empty_prompt(mux: &Mux, pane: &str) -> bool {
     })
 }
 
+/// How long after a `worktree.create` went unanswered the mux may still make its tree.
+pub(crate) const LATE_CREATE: chrono::Duration = chrono::Duration::minutes(10);
+
+/// When the dead `agent` ended, as far as the log tells: its down, or the last its spawn
+/// records say where that is later — an agent that never came up has no down, and the create
+/// of a lost tree on `branch` may land `LATE_CREATE` after its answer (#1390). With neither,
+/// the log has forgotten it, so it went down over `AWAY_KEPT` ago: that is the bound, never
+/// the tree's birth.
+pub(crate) fn ended_at(
+    state: &crate::state::State,
+    agent: &str,
+    branch: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    let spawns = state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == agent)
+        .map(|s| {
+            let last = s
+                .answered()
+                .or_else(|| s.start().map(|x| x.at))
+                .unwrap_or(s.since);
+            match branch.is_some_and(|b| s.lost_tree(b)) {
+                true => last + LATE_CREATE,
+                false => last,
+            }
+        });
+    spawns
+        .chain(state.agents.away_since(agent))
+        .max()
+        .unwrap_or(now - crate::presence::AWAY_KEPT)
+}
+
+/// The bare shells a down agent left standing in its own tree — herdr brings a pane back as one
+/// after a restart — on the sweep's proof (#1955): no agent in the pane, the window the tree is
+/// open in named for the owner or the tree, the shell idle, and nothing typed into it since the
+/// agent ended (a time that cannot be told keeps it). Nothing for an agent that is up or due
+/// back, or while anything cannot be read.
+async fn dead_owner_panes(
+    mux: &Mux,
+    procs: &crate::scan::Procs,
+    plan: &Plan<'_>,
+    wt: &str,
+    state: &crate::state::State,
+    agent: &str,
+) -> Vec<(u32, String)> {
+    if state.agents.contains_key(agent) || state.agents.returning(agent) {
+        return Vec::new();
+    }
+    let tree = crate::scan::real(wt);
+    // No mux is asked unless a shell stands in the tree.
+    let stands = procs.0.values().any(|p| {
+        !p.zombie
+            && crate::sweep::bare_shell(p)
+            && p.cwd
+                .as_deref()
+                .is_some_and(|c| crate::scan::inside(c, &tree))
+    });
+    if !stands {
+        return Vec::new();
+    }
+    let repo = serde_json::json!({ "cwd": plan.checkout });
+    let Ok(list) = crate::mux::herdr_call(mux, "worktree.list", repo).await else {
+        return Vec::new();
+    };
+    let Some(row) = list["worktrees"].as_array().and_then(|l| {
+        l.iter().find(|w| {
+            w["path"]
+                .as_str()
+                .is_some_and(|p| crate::scan::real(p) == tree)
+        })
+    }) else {
+        return Vec::new();
+    };
+    let Some(window) = row["open_workspace_id"].as_str() else {
+        return Vec::new();
+    };
+    let windows = crate::mux::herdr_call(mux, "workspace.list", serde_json::json!({})).await;
+    let label = windows.ok().and_then(|l| {
+        l["workspaces"]
+            .as_array()?
+            .iter()
+            .find(|w| w["workspace_id"].as_str() == Some(window))?["label"]
+            .as_str()
+            .map(str::to_string)
+    });
+    let owner = std::collections::HashSet::from([crate::agent_id::short(agent)]);
+    let named = [row["label"].as_str(), label.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|l| crate::sweep::owner_window(l, &owner, Path::new(wt)));
+    if !named {
+        return Vec::new();
+    }
+    let branch = branch_of(Path::new(wt));
+    let branch = (!branch.is_empty()).then_some(branch.as_str());
+    let ended = ended_at(state, agent, branch, chrono::Utc::now());
+    let mut out = Vec::new();
+    for r in pane_rows(mux).await.into_iter().flatten() {
+        let bare = r["agent"].is_null() && r["workspace_id"].as_str() == Some(window);
+        let Some(pane) = r["pane_id"].as_str().filter(|_| bare) else {
+            continue;
+        };
+        let Some(pid) = shell_of(mux, pane).await else {
+            continue;
+        };
+        if crate::sweep::idle_shell(procs, pid, &BTreeSet::from([pid]))
+            && crate::sweep::untyped_since(crate::platform::terminal_input(pid), ended)
+        {
+            out.push((pid, pane.to_string()));
+        }
+    }
+    out
+}
+
 /// The bare panes that hold every process of `left`: each a pane no agent runs in, in the
 /// workspace of a pane this retire closes, its shell idle (`sweep::idle_shell`, the sweep's
 /// proof) and at an empty prompt. `None` when one process is anything else.
@@ -1789,6 +1905,15 @@ async fn clear_to_close(
     loop {
         let procs = table_or_why(crate::scan::table_wait().await)?;
         let mut left = unstoppable_in(&procs, plan, wt, c);
+        let dead = match (c.sock, c.agents.first()) {
+            (Some(mux), Some(agent)) => {
+                dead_owner_panes(mux, &procs, plan, wt, c.state, agent).await
+            }
+            _ => Vec::new(),
+        };
+        for (shell, _) in &dead {
+            left.remove(shell);
+        }
         if let Some(mux) = c.sock
             && !left.is_empty()
         {
@@ -1801,13 +1926,14 @@ async fn clear_to_close(
             }
             if c.rule
                 && !left.is_empty()
-                && let Some(panes) = bare_holders(mux, &procs, &left, &c.panes).await
+                && let Some(mut panes) = bare_holders(mux, &procs, &left, &c.panes).await
             {
+                panes.extend(dead.into_iter().map(|(_, pane)| pane));
                 return Ok(panes);
             }
         }
         if left.is_empty() {
-            return Ok(Vec::new());
+            return Ok(dead.into_iter().map(|(_, pane)| pane).collect());
         }
         // A short-lived one (a status line, a scan's `git`) is gone by the next look.
         if tokio::time::Instant::now() >= end {
@@ -6556,6 +6682,121 @@ profile = "p"
             }
         });
         (Mux::herdr(sock), calls)
+    }
+
+    /// A herdr after a restart: the down agent's tree open in window `w1`, labelled `label`,
+    /// with one bare pane `p2` whose shell is `bare`'s.
+    fn herdr_restored(dir: &Path, wt: &Path, label: &'static str, bare: Shell) -> (Mux, Calls) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = dir.join("restored.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        let calls = Calls::default();
+        let log = calls.clone();
+        let shell = bare.lock().unwrap().as_ref().map(std::process::Child::id);
+        let wt = wt.to_path_buf();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let (rd, mut wr) = c.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    continue;
+                };
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let m = v["method"].as_str().unwrap().to_string();
+                let pane = v["params"]["pane_id"].as_str().unwrap_or_default();
+                log.lock()
+                    .unwrap()
+                    .push(format!("{m} {pane}").trim().to_string());
+                let result = match m.as_str() {
+                    "worktree.list" => serde_json::json!({ "worktrees": [
+                        { "path": wt, "label": "repo", "open_workspace_id": "w1" },
+                    ]}),
+                    "workspace.list" => serde_json::json!({ "workspaces": [
+                        { "workspace_id": "w1", "label": label },
+                    ]}),
+                    "pane.list" => serde_json::json!({ "panes": [
+                        { "pane_id": "p2", "workspace_id": "w1", "agent": null },
+                    ]}),
+                    "pane.process_info" if pane == "p2" => {
+                        serde_json::json!({ "process_info": { "shell_pid": shell } })
+                    }
+                    "pane.close" => {
+                        if pane == "p2"
+                            && let Some(c) = bare.lock().unwrap().take()
+                        {
+                            end(c);
+                        }
+                        serde_json::json!({})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let reply = serde_json::json!({ "id": "fleet", "result": result });
+                let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        (Mux::herdr(sock), calls)
+    }
+
+    /// #1955: after a restart the down agent's pane is a bare shell in its tree. It goes on the
+    /// sweep's proof alone: the agent's window, and nothing typed since the agent ended, which
+    /// a shell with no terminal to ask cannot show.
+    #[tokio::test]
+    async fn a_down_agents_restored_shell_goes_only_on_the_sweeps_proof() {
+        let hour = Duration::from_secs(3600);
+        SHORT_LINGER.set(Some(Duration::from_millis(200)));
+        for (label, read_at, goes) in [
+            ("t-1", Some(std::time::SystemTime::UNIX_EPOCH + hour), true),
+            ("t-1", Some(std::time::SystemTime::now() + hour), false),
+            ("t-1", None, false),
+            (
+                "mine",
+                Some(std::time::SystemTime::UNIX_EPOCH + hour),
+                false,
+            ),
+        ] {
+            let f = fx();
+            let (mut s, sp) = no_hook_spawn(&f);
+            s.apply(
+                &crate::event::Envelope::new(
+                    crate::event::Actor {
+                        kind: crate::event::ActorKind::Host,
+                        id: "host:h".into(),
+                    },
+                    "p",
+                    crate::event::Known::AgentDown(crate::event::AgentDown {
+                        agent: sp.request.agent.clone(),
+                        reason: Some("herdr server restarted".into()),
+                        session: None,
+                    }),
+                )
+                .into_event(),
+            );
+            let pty = crate::platform::pty::Pty::open();
+            let child = match read_at {
+                Some(at) => {
+                    let child = std::process::Command::new("sh")
+                        .current_dir(&f.wt)
+                        .stdin(pty.side())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    pty.read_at(at);
+                    child
+                }
+                None => standing_in(&f.wt),
+            };
+            let bare: Shell = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+            let (sock, calls) = herdr_restored(f.co.parent().unwrap(), &f.wt, label, bare.clone());
+            let nothing = || None;
+            let d = run_here(&here_with(&f, &s, &sp, sock, &nothing)).await;
+            if let Some(c) = bare.lock().unwrap().take() {
+                end(c);
+            }
+            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p2");
+            assert_eq!(closed, goes, "{label} {read_at:?}: {}", d.text);
+            assert_eq!(!f.wt.exists(), goes, "{label} {read_at:?}: {}", d.text);
+        }
     }
 
     /// A tree with no `retire` hook, the checkout being `o/r`'s.
