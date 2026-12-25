@@ -137,7 +137,14 @@ function useHeldFocus() {
  * whose reply was lost is on the board all the same.
  */
 export function useTaskTruth(board: Board | null, askedAt: number) {
-  const mine = useAnswers()[NEW_TASK];
+  const all = useAnswers();
+  const mine = all[NEW_TASK];
+  // A repository row's presses (#1902) are tasks too: the board settles them the same way.
+  useEffect(() => {
+    if (!board) return;
+    const rows = Object.values(all).filter(a => a.ask.startsWith('setup:'));
+    answers.seen(rows.map(a => ({id: a.ask, answer: board.given?.sent.some(g => g.press === a.press) ? {answer: a.answer} : undefined}) as Item), askedAt);
+  }, [board, all, askedAt]);
   useEffect(() => {
     if (!board) return;
     const arrived = mine && board.given?.sent.some(g => g.press === mine.press) ? {answer: mine.answer} : undefined;

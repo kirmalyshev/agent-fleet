@@ -52,7 +52,7 @@ async function give({press, answer}: Press): Promise<Reply> {
 }
 
 async function post(press: Press): Promise<Reply> {
-  if (press.ask === NEW_TASK) return give(press);
+  if (press.ask === NEW_TASK || press.ask.startsWith('setup:')) return give(press);
   // The hub holds it for Undo; one that does not (a rollback past #1276) sends it at once.
   const {status, said} = await call('/board/answer', {...press, hold: true});
   if (status === 409 && said.pending) return {kind: 'other', pending: said.pending};
