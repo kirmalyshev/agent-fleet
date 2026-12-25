@@ -598,6 +598,28 @@ pub(crate) enum PublishOutcome {
     Unwritten(String),
 }
 
+/// The trees `treelock::keep` locks, each with its agent: the assigned ones, and every one an
+/// owner or a mark names, save a tree an agent made with its own command (#1830), which that
+/// agent removes itself.
+fn locked_trees(
+    assigned: Vec<(String, Option<String>)>,
+    all: &[(String, bool)],
+    owners: &HashMap<String, Vec<String>>,
+) -> Vec<(String, String)> {
+    let mut named: Vec<(String, String)> = Vec::new();
+    for (path, agents) in owners {
+        named.extend(agents.iter().map(|a| (a.clone(), path.clone())));
+    }
+    for (path, _) in all.iter().filter(|(_, linked)| *linked) {
+        named.extend(scan::marked_agent(path).map(|a| (a, path.clone())));
+    }
+    named.retain(|(_, path)| !crate::born::by_command(path));
+    let assigned = assigned
+        .into_iter()
+        .filter_map(|(agent, t)| Some((agent, scan::real(&t?))));
+    assigned.chain(named).collect()
+}
+
 impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
@@ -1353,18 +1375,7 @@ impl Host {
         owners: &HashMap<String, Vec<String>>,
     ) {
         let host = self.cfg.host.clone();
-        let mut trees: Vec<(String, String)> = view
-            .state
-            .assigned_worktrees(&host)
-            .into_iter()
-            .filter_map(|(agent, t)| Some((agent, scan::real(&t?))))
-            .collect();
-        for (path, agents) in owners {
-            trees.extend(agents.iter().map(|a| (a.clone(), path.clone())));
-        }
-        for (path, _) in all.iter().filter(|(_, linked)| *linked) {
-            trees.extend(scan::marked_agent(path).map(|a| (a, path.clone())));
-        }
+        let trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
         let (view, repos) = (view.clone(), repos.to_vec());
         let done = tokio::task::spawn_blocking(move || {
             crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
@@ -3345,6 +3356,37 @@ impl<T> Job<T> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_tree_an_agent_made_itself_is_not_locked_by_its_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = |name: &str, command: Option<&str>| {
+            let gd = tmp.path().join(format!("{name}.git"));
+            let wt = tmp.path().join(name);
+            std::fs::create_dir_all(&gd).unwrap();
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+            let path = wt.to_string_lossy().into_owned();
+            assert!(crate::born::record(&crate::born::Birth {
+                path: path.clone(),
+                agent: "a".into(),
+                session: None,
+                task: None,
+                at: chrono::Utc::now(),
+                command: command.map(str::to_string),
+            }));
+            path
+        };
+        let spawned = tree("spawned", None);
+        let own = tree("own", Some("git worktree add ../own"));
+        let all = [(spawned.clone(), true), (own.clone(), true)];
+        let owners = std::collections::HashMap::from([(own.clone(), vec!["a".to_string()])]);
+        let locked = super::locked_trees(vec![], &all, &owners);
+        assert_eq!(locked, [("a".to_string(), spawned)]);
+        // Assigned to an agent, it is that agent's tree like any other.
+        let locked = super::locked_trees(vec![("b".into(), Some(own.clone()))], &[], &owners);
+        assert_eq!(locked, [("b".to_string(), crate::scan::real(&own))]);
+    }
+
     #[test]
     fn an_event_the_hub_cannot_read_is_told_apart_from_one_it_refuses() {
         let good = serde_json::json!({

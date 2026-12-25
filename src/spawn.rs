@@ -2742,6 +2742,33 @@ async fn grok_prepare(
 #[cfg(test)]
 pub(crate) mod tests {
     #[test]
+    fn a_tree_the_agent_made_itself_is_not_its_spawns_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let since = chrono::Utc::now() - chrono::Duration::seconds(5);
+        for (name, command, own) in [
+            ("spawned", None, true),
+            ("extra", Some("git worktree add ../extra"), false),
+        ] {
+            let gd = tmp.path().join(format!("{name}.git"));
+            let wt = tmp.path().join(name);
+            std::fs::create_dir_all(&gd).unwrap();
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+            let path = wt.to_string_lossy().into_owned();
+            assert!(crate::born::record(&crate::born::Birth {
+                path: path.clone(),
+                agent: "agent:h/s/a".into(),
+                session: None,
+                task: None,
+                at: chrono::Utc::now(),
+                command: command.map(str::to_string),
+            }));
+            let marked = super::marked_since(&path, "agent:h/s/a", since);
+            assert_eq!(marked, own, "{name}");
+        }
+    }
+
+    #[test]
     fn a_pane_without_a_shell_gets_its_identity_and_project_in_the_brief() {
         let vars = vec![
             ("AGENT_FLEET_AGENT".to_string(), "w-1".to_string()),
