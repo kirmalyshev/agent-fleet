@@ -9,6 +9,8 @@ import {askBoard} from './useBoard.ts';
 
 /** The task field's place among the presses and the drafts (#1496); an ask's id is never this. */
 export const NEW_TASK = 'new-task';
+/** A repository row's place among the presses (#1902); `Start new`'s text stays its own. */
+export const SETUP = 'setup:';
 
 const DRAFTS = 'agent-fleet-inbox-cards';
 const UNSAVED = 'agent-fleet-inbox-presses';
@@ -58,7 +60,7 @@ export async function dismissTask(id: string) {
 }
 
 async function post(press: Press): Promise<Reply> {
-  if (press.ask === NEW_TASK) return give(press);
+  if (press.ask === NEW_TASK || press.ask.startsWith(SETUP)) return give(press);
   // The hub holds it for Undo; one that does not (a rollback past #1276) sends it at once.
   const {status, said} = await call('/board/answer', {...press, hold: true});
   if (status === 409 && said.pending) return {kind: 'other', pending: said.pending};

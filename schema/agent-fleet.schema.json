@@ -6445,6 +6445,31 @@
             }
           ]
         },
+        "FirstSteps": {
+          "properties": {
+            "agent": {
+              "default": false,
+              "description": "The fleet has started an agent that is not the coordinator.",
+              "type": "boolean"
+            },
+            "coordinator": {
+              "default": false,
+              "description": "An agent has held the root-coordinator role while up.",
+              "type": "boolean"
+            },
+            "machine": {
+              "default": false,
+              "description": "A host has reported.",
+              "type": "boolean"
+            },
+            "repository": {
+              "default": false,
+              "description": "A host serves a repository.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
         "GateRun": {
           "description": "A gate run, keyed in `State.gates` by its `gate.started` event id.",
           "oneOf": [
@@ -12475,6 +12500,16 @@
           "default": {},
           "description": "The cwd an agent's own host first reported for its pane (`agent.usage`), by agent id; fixed\nuntil `agent.down`, so a later `cd` does not move it. The root of an agent nobody spawned.",
           "type": "object"
+        },
+        "first_steps": {
+          "$ref": "#/$defs/FirstSteps",
+          "default": {
+            "agent": false,
+            "coordinator": false,
+            "machine": false,
+            "repository": false
+          },
+          "description": "The *First steps* of an empty board (#1899)."
         },
         "gates": {
           "additionalProperties": {

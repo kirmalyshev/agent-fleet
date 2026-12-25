@@ -402,6 +402,10 @@ With no agent, `agent-fleet repo sample --write` puts the missing ones into the 
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
 and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
 
+On the board, the Hosts tab lists the repositories the hosts serve, each with **Set up cleanup…**:
+it asks first, then sends the coordinator one task to start such an agent. The line names the agent
+while it is there, and offers again when it is gone.
+
 | Script | Without it |
 |---|---|
 | `ready.sh` | a new worktree gets nothing prepared (dependencies, env files) |
@@ -1234,6 +1238,10 @@ Tree; with all their tasks done it says so, and 10 minutes later it leaves the l
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
+
+A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
+the coordinator is up, the first agent has been started. The first open step shows the command for it.
+A step stays ticked once the log has it, and the list is gone for good when all four are.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or

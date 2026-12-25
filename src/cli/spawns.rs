@@ -55,24 +55,6 @@ fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
     })
 }
 
-/// The name of the agent that writes a repository's scripts.
-fn sample_name(repo: &str) -> String {
-    let words = repo.replace('/', " ");
-    format!("scripts-{}", crate::brief::title_slug(&words, 24))
-}
-
-/// The agent already at `repo`'s scripts, up or being started: there is one at a time. By the
-/// repository of its spawn, so two names cut to the same words are not taken for one.
-fn sample_open(state: &State, repo: &str, name: &str, now: DateTime<Utc>) -> Option<String> {
-    let suffix = format!("/{name}");
-    state
-        .spawns
-        .values()
-        .filter(|s| s.request.repo == repo && s.request.agent.ends_with(&suffix))
-        .find(|s| state.agents.contains_key(&s.request.agent) || state.spawn_pending(s, now))
-        .map(|s| s.request.agent.clone())
-}
-
 /// `repo sample [owner/repo]` (#1902): the spawn that has one of the person's agents write or
 /// improve the repository's scripts, after saying what it starts. `None`: nothing to start.
 pub(crate) async fn sample_agent(
@@ -91,13 +73,13 @@ pub(crate) async fn sample_agent(
                 .context("not in a checkout with an origin remote: name the repository")?
         }
     };
-    let name = sample_name(&repo);
+    let name = crate::repo_scripts::sample_name(&repo);
     let (cfg, _) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
     let (state, note) = caps_state(ctx).await?;
     if let Some(n) = note {
         eprintln!("agent-fleet: {n}");
     }
-    if let Some(agent) = sample_open(&state, &repo, &name, Utc::now()) {
+    if let Some(agent) = crate::repo_scripts::sample_open(&state, &repo, Utc::now()) {
         println!("{agent} is already on {repo}'s scripts");
         return Ok(None);
     }
@@ -133,15 +115,23 @@ pub(crate) async fn sample_agent(
     // One file for a repository, written anew each time.
     let brief = ctx.paths.dir.join(format!("{name}.md"));
     std::fs::create_dir_all(&ctx.paths.dir)?;
-    std::fs::write(
-        &brief,
-        format!("Repository: {repo}\n\n{}", crate::repo_scripts::BRIEF),
-    )
-    .with_context(|| format!("write {}", brief.display()))?;
+    let me = ctx.me().await?.id;
+    std::fs::write(&brief, sample_brief(&repo, &me))
+        .with_context(|| format!("write {}", brief.display()))?;
     let brief = brief.to_string_lossy().into_owned();
     Ok(Some(sample_spawn(
         &repo, &name, &brief, &d.profile, &d.host,
     )?))
+}
+
+/// The brief that goes to the agent: the one in the binary, for `repo`, reporting to `lead`. A
+/// result left on the agent's own screen reaches nobody.
+fn sample_brief(repo: &str, lead: &str) -> String {
+    format!(
+        "Repository: {repo}\n\n{}\nWhen you are done, send the result (the pull request's link, or in \
+         one line why there is none):\n`agent-fleet tell {lead} DONE {repo} \"<result>\"`\n",
+        crate::repo_scripts::BRIEF
+    )
 }
 
 /// The `spawn` that `repo sample` runs.
@@ -1084,19 +1074,6 @@ mod tests {
 #[cfg(test)]
 mod sample_tests {
     use super::*;
-    use crate::event::{Actor, ActorKind, Envelope};
-
-    #[test]
-    fn a_repository_has_one_scripts_agent_name_a_spawn_takes() {
-        for repo in [
-            "o/demo",
-            "o/A.Very_long repository-name that goes on and on",
-        ] {
-            let name = sample_name(repo);
-            assert_eq!(crate::state::name_problem(&name), None, "{name}");
-        }
-        assert_ne!(sample_name("o1/app"), sample_name("o2/app"));
-    }
 
     #[test]
     fn the_spawn_it_runs_parses_and_is_never_queued() {
@@ -1118,23 +1095,11 @@ mod sample_tests {
     }
 
     #[test]
-    fn a_pending_spawn_of_that_repository_is_the_open_one() {
-        let name = sample_name("o/demo");
-        let agent = format!("agent:h/s/{name}");
-        let request: SpawnRequested = serde_json::from_value(json!({
-            "host": "h", "repo": "o/demo", "issue": null,
-            "agent": agent, "name": name, "session": "s", "branch": name, "profile": "p",
-            "brief": "b", "why": "",
-        }))
-        .unwrap();
-        let actor = Actor {
-            kind: ActorKind::Agent,
-            id: "agent:h/s/root".into(),
-        };
-        let e = Envelope::new(actor, "demo", Known::SpawnRequested(Box::new(request))).into_event();
-        let state = State::fold(std::slice::from_ref(&e));
-        let now = Utc::now();
-        assert_eq!(sample_open(&state, "o/demo", &name, now), Some(agent));
-        assert_eq!(sample_open(&state, "o/other", &name, now), None);
+    fn its_brief_says_whom_to_send_the_result_to() {
+        let brief = sample_brief("o/demo", "agent:h/s/lead");
+        assert!(
+            brief.contains("agent-fleet tell agent:h/s/lead DONE o/demo"),
+            "{brief}"
+        );
     }
 }

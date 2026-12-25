@@ -887,6 +887,8 @@ impl Hub {
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
+        // Of every task: one cleared from the list still counts as asked.
+        let repos = self.cleanup_repos(&ids, now);
         let dismissed = self.dismissed();
         let is_over = |id: &String| {
             let finished = self.state.given_work.get(id).and_then(|w| w.finished_at);
@@ -922,7 +924,59 @@ impl Hub {
                 })
             })
             .collect();
-        json!({ "coordinator": self.state.coordinator(), "sent": sent })
+        json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos })
+    }
+
+    /// Each repository a host serves, for the board's offer to have its cleanup scripts written
+    /// (#1902): the agent on them, else the press of the board's task that still waits for one.
+    /// `ids` is every board task, newest first: the one asked for is found however many came
+    /// after it.
+    fn cleanup_repos(
+        &self,
+        ids: &[(chrono::DateTime<chrono::Utc>, &String)],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<Value> {
+        let mut repos: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+        for (host, h) in &self.state.hosts {
+            for repo in &h.repos {
+                repos.entry(repo).or_default().push(host);
+            }
+        }
+        repos
+            .into_iter()
+            .map(|(repo, hosts)| {
+                let agent = crate::repo_scripts::sample_open(&self.state, repo, now);
+                let waits = ids.iter().find_map(|&(since, id)| {
+                    let mail = self.state.mail.get(id);
+                    let work = self.state.given_work.get(id);
+                    let text = mail
+                        .map(|m| m.msg.text.as_str())
+                        .or_else(|| work.map(|w| w.text.as_str()))?;
+                    if !crate::repo_scripts::asks_for_scripts(text, repo) {
+                        return None;
+                    }
+                    let is_dead = mail.is_some_and(|m| {
+                        matches!(m.state(), crate::tell::MailState::DeadLettered { .. })
+                    });
+                    let has_ended = work.is_some_and(|w| {
+                        use crate::state::Outcome;
+                        matches!(self.state.outcome_of(w), Outcome::Done | Outcome::Failed)
+                    });
+                    // An agent started for the repository since: the task has been acted on,
+                    // and what became of it is that agent's to say.
+                    let was_started = self.state.spawns.values().any(|s| {
+                        s.since >= since
+                            && s.request.repo == *repo
+                            && s.request
+                                .agent
+                                .ends_with(&format!("/{}", crate::repo_scripts::sample_name(repo)))
+                    });
+                    let press = mail.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF));
+                    (!is_dead && !has_ended && !was_started).then(|| press.unwrap_or(id))
+                });
+                json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits })
+            })
+            .collect()
     }
 
     fn dismissed(&self) -> BTreeSet<String> {
@@ -7442,6 +7496,61 @@ console.log("ok");
         let (status, late) = post("tok", "fix the login", "p1").await;
         assert_eq!((status, &late["duplicate"]), (200, &json!(true)));
         assert_eq!(events(), before);
+    }
+
+    /// #1902: the board's offer for a repository follows the press, then the agent `repo sample`
+    /// would find, however many tasks came after, and comes back when that agent is gone.
+    #[test]
+    fn a_repository_on_the_board_names_its_scripts_agent() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let health = serde_json::from_value(json!({
+            "host": "h", "disk_free": 1, "disk_total": 1, "agents": 1, "repos": ["o/shop"] }))
+        .unwrap();
+        let health = Envelope::new(host, "p", Known::HostHealth(health));
+        h.submit(&serde_json::to_value(health).unwrap()).unwrap();
+        let t0 = chrono::Utc::now();
+        let row = |h: &Hub| h.given(chrono::Utc::now())["repos"][0].clone();
+        assert_eq!(row(&h)["hosts"], json!(["h"]));
+        assert_eq!(
+            (&row(&h)["agent"], &row(&h)["waits"]),
+            (&Value::Null, &Value::Null)
+        );
+        let text = "Set up cleanup for o/shop on h: start one agent";
+        h.give(text, "p1", t0).unwrap();
+        for n in 2..6 {
+            h.give("other work", &format!("p{n}"), t0 + secs(n))
+                .unwrap();
+        }
+        assert_eq!(row(&h)["waits"], "p1");
+
+        let name = crate::repo_scripts::sample_name("o/shop");
+        let worker = format!("agent:h/s/{name}");
+        let request = serde_json::from_value(json!({
+            "host": "h", "repo": "o/shop", "issue": null, "agent": worker, "name": name,
+            "session": "s", "branch": name, "profile": "p", "brief": "b", "why": "",
+        }))
+        .unwrap();
+        let spawn = Envelope::new(agent(root), "p", Known::SpawnRequested(Box::new(request)));
+        h.submit(&serde_json::to_value(spawn).unwrap()).unwrap();
+        presence(&mut h, &worker, Some(AgentState::Working));
+        assert_eq!(row(&h)["agent"], json!(worker));
+        assert_eq!(row(&h)["waits"], Value::Null);
+
+        presence(&mut h, &worker, None);
+        let gone = chrono::Utc::now() + chrono::Duration::hours(1);
+        let after = h.given(gone)["repos"][0].clone();
+        assert_eq!(
+            (&after["agent"], &after["waits"]),
+            (&Value::Null, &Value::Null)
+        );
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.

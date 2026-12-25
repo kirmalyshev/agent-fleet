@@ -36,6 +36,8 @@ import {keepPictures, usePicture} from '../pictures.ts';
 import {OpenPane, usePanes} from '../OpenPane.tsx';
 import {PlainWords} from '../PlainWords.tsx';
 import {markOf, StateMark} from '../StateMark.tsx';
+import {FirstSteps} from '../FirstSteps.tsx';
+import {firstSteps} from '../firstSteps.ts';
 import {PhoneList} from '../PhoneInbox.tsx';
 import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
@@ -857,9 +859,10 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
       {board.given && (
         <div style={{width: '100%', maxWidth: isEmpty ? 680 : 'none', marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
-          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} />
+          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
         </div>
       )}
+      <FirstSteps board={board} hasField={isEmpty} />
       {isEmpty ? (
         <Text type="supporting" color="secondary" display="block" justify="center">
           No questions for you right now.
