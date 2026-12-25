@@ -1884,6 +1884,9 @@ fn scratch_clones(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The directory names of build output and packages: made again from what is committed.
+const REGENERABLE: [&str; 3] = ["target", "node_modules", ".venv"];
+
 /// Ignored files can be the only copy of a `.env` or review notes: a clean tree may hold only
 /// regenerable build output among them. `changed` words any other change.
 async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Keep> {
@@ -1900,7 +1903,7 @@ async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Ke
             .strip_prefix("!! ")
             .and_then(|p| p.strip_suffix('/'))
             .and_then(|p| p.rsplit('/').next())
-            .is_some_and(|d| ["target", "node_modules", ".venv"].contains(&d));
+            .is_some_and(|d| REGENERABLE.contains(&d));
         if !regenerable {
             return Err(if l.starts_with("!! ") {
                 Keep::work("has ignored files")

@@ -8,9 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::{Keep, ask};
+use super::{Keep, REGENERABLE, ask};
 
-const REGENERABLE: [&str; 3] = ["target", "node_modules", ".venv"];
 /// How many of the newest remote commits a copy is compared with, after the ones named.
 const RECENT: &str = "200";
 /// How many added or changed files a keep names.
