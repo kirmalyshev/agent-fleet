@@ -100,6 +100,16 @@ pub const BEHIND: Duration = Duration::minutes(15);
 /// merged change from being rolled out (#1468).
 const HELD_BY_MERGE: Duration = Duration::minutes(10);
 
+/// Why the newest update `host` answered failed: it says what clears it.
+fn last_failure<'s>(s: &'s State, host: &str) -> Option<&'s str> {
+    let newest = s
+        .updates
+        .values()
+        .filter_map(|u| Some((u.since, u.results.get(host)?)))
+        .max_by_key(|(since, _)| *since)?;
+    newest.1.error()
+}
+
 /// `update waits for a merge since …`, in place of `name`'s other `build` line, once it has been
 /// behind for `HELD_BY_MERGE`. The caller saw a merge on it.
 pub fn waits_for_merge(out: &mut Vec<Finding>, s: &State, name: &str, now: DateTime<Utc>) {
@@ -2552,13 +2562,16 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ),
             _ if h.homebrew => continue,
             Some(since) => format!(
-                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build)",
+                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build){}",
                 ago(now, since),
                 if differ {
                     format!("; {}", others())
                 } else {
                     String::new()
-                }
+                },
+                last_failure(s, name)
+                    .map(|why| format!("; its last update failed: {why}"))
+                    .unwrap_or_default()
             ),
             // No commit: nothing tells what it runs, so nothing would ever call it behind.
             None if differ && h.commit.is_none() => {
@@ -4650,6 +4663,37 @@ mod tests {
             f[0].detail,
             "runs 1111111, behind origin/main for 2h00m; linux 2222222 (agent-fleet self-update; a macOS host takes only a published build)"
         );
+        // Why it did not take the last one; an answer since then that is no failure ends that.
+        let answered = |s: &mut State, id: &str, ago: i64, result| {
+            let u = crate::state::Update {
+                by: "host:mac".into(),
+                since: now - Duration::minutes(ago),
+                host: Some("mac".into()),
+                target: None,
+                results: [("mac".to_string(), result)].into(),
+            };
+            s.updates.insert(id.into(), u);
+        };
+        let failed = crate::state::HostUpdate::Failed {
+            commit: Some("1111111aaaa".into()),
+            error: Some("the clone is on a branch: check main out".into()),
+        };
+        answered(&mut s, "old", 30, failed);
+        let behind = |s: &State| {
+            let f = findings(s, now);
+            let build = f.into_iter().find(|f| f.kind == "build").unwrap();
+            build.detail
+        };
+        assert!(
+            behind(&s)
+                .ends_with("; its last update failed: the clone is on a branch: check main out"),
+            "{}",
+            behind(&s)
+        );
+        let current = crate::state::HostUpdate::Current { commit: None };
+        answered(&mut s, "new", 1, current);
+        assert!(!behind(&s).contains("failed"), "{}", behind(&s));
+        s.updates.clear();
         // A host that does not say what it runs can never be called behind.
         host(&mut s, "mac", None, None);
         let f = findings(&s, now);
