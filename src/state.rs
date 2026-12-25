@@ -30,7 +30,6 @@ pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
 pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
-#[cfg(test)]
 pub use load::area;
 // For the time lost waiting (#2045).
 #[cfg(test)]
