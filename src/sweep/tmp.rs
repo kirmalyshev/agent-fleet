@@ -148,7 +148,7 @@ pub async fn sweep_tmp(
             Ok(()) => judge(&path, is_dir, &found, &clones, probe, pr_head).await,
         };
         let size = super::measured_sizes(&path).await;
-        let bytes = size.freed;
+        let bytes = size.disk;
         if let Some(why) = why {
             rep.keep(path.display().to_string(), size.held, why);
             continue;
@@ -156,6 +156,7 @@ pub async fn sweep_tmp(
         match remove(&path, is_dir, uid, probe, pr_head).await {
             Ok(()) => {
                 rep.freed += bytes;
+                rep.measured += size.measured();
                 rep.cleared.add(None, crate::cleared::TEMPORARY, bytes);
                 rep.removed
                     .push(format!("{} ({:.1} GB)", path.display(), bytes as f64 / 1e9));
