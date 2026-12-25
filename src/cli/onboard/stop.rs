@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::made::{Made, Proven, Role};
 use super::run::Journal;
-use super::{Fleet, Hub, look_at_fleet};
+use super::{Fleet, Hub, look_at_fleet, named};
 use crate::cli::ctx::Ctx;
 
 /// Why a run cannot go on, carried up as its error.
@@ -160,7 +160,8 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
         Ok(fleet) => here(dir, &fleet, &Ended::look(&ctx.paths.dir)),
         Err(e) => vec![format!("could not be looked at: {e:#}")],
     };
-    print!("{}", clean(render(&halt, &here)));
+    let said = render(&halt, &here);
+    print!("{}", clean(named(&said, &ctx.cli.instance)));
 }
 
 #[cfg(test)]
@@ -202,6 +203,28 @@ mod tests {
         let up = here(d.path(), &fleet(Hub::Up), &ended).join("\n");
         assert_eq!(up.matches("has ended").count(), 2, "{up}");
         assert!(up.contains("o/r connected"), "{up}");
+    }
+
+    #[test]
+    fn every_command_of_a_stop_names_a_named_fleet_and_no_other() {
+        let halt = Halt {
+            person: false,
+            what: "w".into(),
+            next: "run `agent-fleet setup --remove` first".into(),
+        };
+        let said = render(&halt, &[]);
+        let tea = named(&said, "tea");
+        assert!(
+            tea.contains("run `agent-fleet --instance tea setup --remove` first"),
+            "{tea}"
+        );
+        assert!(
+            tea.contains("Then run `agent-fleet --instance tea setup` again"),
+            "{tea}"
+        );
+        assert_eq!(tea.matches("`agent-fleet ").count(), 2, "{tea}");
+        assert_eq!(tea.matches("--instance tea").count(), 2, "{tea}");
+        assert_eq!(named(&said, crate::client::DEFAULT_INSTANCE), said);
     }
 
     #[test]

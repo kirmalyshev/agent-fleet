@@ -467,7 +467,7 @@ async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
         HubSays::Foreign => {
             return Err(Halt::failed(
                 format!("something else answers at {url}, not this instance's hub"),
-                "free that port, or give `--port <another port>`",
+                "free that port, or run `agent-fleet setup --port <another port>`",
             ));
         }
         HubSays::Down => {}

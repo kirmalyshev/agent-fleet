@@ -13,6 +13,7 @@ use chrono::Utc;
 
 use super::ctx::Ctx;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
+use crate::cmdline::sh_quote;
 use crate::program::Program;
 use crate::{doctor, fleet_config, kill, platform, setup, ui};
 
@@ -270,6 +271,16 @@ fn health(findings: &[doctor::Finding]) -> Vec<Line> {
         n => format!("and {n} lines more: run `agent-fleet doctor`"),
     }));
     out
+}
+
+/// `text` with each `agent-fleet` command in backticks naming this fleet: typed as printed, one
+/// without `--instance` is about the default fleet.
+pub(super) fn named(text: &str, instance: &str) -> String {
+    if instance == DEFAULT_INSTANCE {
+        return text.to_string();
+    }
+    let flag = format!("`agent-fleet --instance {} ", sh_quote(instance));
+    text.replace("`agent-fleet ", &flag)
 }
 
 /// Whether `url` names this machine.
