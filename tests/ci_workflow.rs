@@ -1,6 +1,10 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "common/mod.rs"]
+#[allow(dead_code)]
+mod common;
+
 fn workflow() -> String {
     std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/rust.yml"),
@@ -339,23 +343,85 @@ fn the_required_rust_jobs_run_on_every_pr() {
             .contains("run: find target/debug -type f -executable -size +50M -delete\n"),
         "the cache keeps no linked binary"
     );
-    let script =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
-            .unwrap();
-    for part in [
-        "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
-        "cargo test --no-fail-fast --bins || failed=1\n",
-        "wait \"$others\" || failed=1\n",
-        "exit \"$failed\"\n",
-    ] {
-        assert!(script.contains(part), "ci-test.sh lacks {part}");
-    }
-    // `--bins` and `--test '*'` are all the tests only while the crate has no other target.
+    // `--bins` and the files of tests/ are all the tests only while the crate has no other target.
     for other in ["src/lib.rs", "examples", "benches"] {
         assert!(
             !Path::new(env!("CARGO_MANIFEST_DIR")).join(other).exists(),
             "scripts/ci-test.sh does not run the tests of {other}"
         );
+    }
+}
+
+/// scripts/ci-test.sh in this checkout, with a `cargo` that records each call, says so, and fails
+/// the call that has `fail` among its arguments. Returns whether it passed, its output, the calls.
+fn ci_test(fail: &str) -> (bool, String, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    common::write_script(
+        &dir.path().join("cargo"),
+        "#!/bin/sh\necho \"$*\" >>\"$CALLS\"\necho \"said by: $*\"\n\
+         case \" $* \" in *\" $FAIL \"*) exit 101 ;; esac\n",
+    );
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let calls = dir.path().join("calls");
+    let out = Command::new("sh")
+        .arg("scripts/ci-test.sh")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("PATH", path)
+        .env("CALLS", &calls)
+        .env("FAIL", fail)
+        .output()
+        .unwrap();
+    let calls = std::fs::read_to_string(calls).unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        calls.lines().map(String::from).collect(),
+    )
+}
+
+/// The test binaries of tests/, as cargo finds them.
+fn test_files() -> Vec<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.unwrap().path();
+            let test =
+                path.extension().is_some_and(|x| x == "rs") || path.join("main.rs").is_file();
+            test.then(|| path.file_stem().unwrap().to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn ci_test_runs_every_file_of_tests_once_and_prints_each_runs_output() {
+    let (passed, said, calls) = ci_test("nothing");
+    assert!(passed, "{said}");
+    assert_eq!(calls[0], "test --no-run");
+    let mut ran: Vec<&str> = calls
+        .iter()
+        .flat_map(|c| c.split(" --test ").skip(1))
+        .collect();
+    ran.sort_unstable();
+    assert_eq!(ran, test_files());
+    assert!(calls.contains(&"test --no-fail-fast --bins".to_string()));
+    for call in &calls {
+        assert!(said.contains(&format!("said by: {call}\n")), "{said}");
+    }
+}
+
+#[test]
+fn ci_test_fails_when_any_one_run_of_it_fails() {
+    // The crate's tests, a binary run by itself, and one of those that share a run.
+    for fail in ["--bins", "dev_env", "peek", "--no-run"] {
+        let (passed, said, _) = ci_test(fail);
+        assert!(!passed, "{fail} failed and the script passed: {said}");
     }
 }
 
