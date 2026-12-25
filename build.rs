@@ -29,12 +29,10 @@ fn main() {
     println!("cargo:rustc-env=AGENT_FLEET_COMMIT={sha}");
     println!("cargo:rustc-env=AGENT_FLEET_VERSION={version} {sha}");
     // HEAD moves on checkout; logs/HEAD on every commit, pull and reset.
-    // The tags, for a release tag put on a commit already built. A path that is not there would
-    // have this run at every build.
-    for p in ["HEAD", "logs/HEAD", "refs/tags", "packed-refs"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", p])
-            && std::path::Path::new(&path).exists()
-        {
+    // Not the tags: all worktrees of a clone share them, and each published build adds one, which
+    // would compile the crate again in every tree. A release's number is passed in instead.
+    for p in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", p]) {
             println!("cargo:rerun-if-changed={path}");
         }
     }

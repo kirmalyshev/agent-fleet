@@ -34,7 +34,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 #[test]
-fn the_version_follows_the_tag_on_head_and_a_quiet_tree_is_not_rebuilt() {
+fn the_version_is_the_tag_on_head_and_a_new_tag_alone_compiles_nothing() {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path();
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -60,23 +60,24 @@ fn the_version_follows_the_tag_on_head_and_a_quiet_tree_is_not_rebuilt() {
     git(dir, &["add", "."]);
     git(dir, &["commit", "-qm", "one"]);
     // A checkout from here on: what was built before there was one watches nothing of git's.
-    std::fs::remove_dir_all(dir.join("target")).unwrap();
+    let clean = || std::fs::remove_dir_all(dir.join("target")).unwrap();
+    clean();
     // No tags.
     assert_eq!(build(dir, None).0, "0.0.1");
     assert!(!build(dir, None).1, "nothing changed: nothing compiled");
 
-    git(dir, &["tag", "v0.1.2"]);
+    // A published build's tag, or any other, costs a warm tree nothing.
     git(dir, &["tag", "build-abc"]);
-    assert_eq!(build(dir, None).0, "0.1.2", "a tag over a warm target");
+    assert_eq!(build(dir, None), ("0.0.1".into(), false), "build-* tag");
+
+    git(dir, &["tag", "v0.1.2"]);
+    clean();
+    assert_eq!(build(dir, None).0, "0.1.2");
     git(dir, &["tag", "-a", "0.1.10", "-m", "r"]);
-    assert_eq!(build(dir, None).0, "0.1.10", "the highest");
-    assert!(!build(dir, None).1, "nothing changed: nothing compiled");
     git(dir, &["pack-refs", "--all"]);
-    build(dir, None);
-    assert_eq!(build(dir, None), ("0.1.10".into(), false), "packed refs");
-    git(dir, &["tag", "0.2.0"]);
-    assert_eq!(build(dir, None).0, "0.2.0", "a tag beside packed ones");
+    clean();
+    assert_eq!(build(dir, None).0, "0.1.10", "the highest, packed or not");
 
     assert_eq!(build(dir, Some("0.3.0")).0, "0.3.0", "the one given wins");
-    assert_eq!(build(dir, None).0, "0.2.0");
+    assert_eq!(build(dir, None).0, "0.1.10");
 }
