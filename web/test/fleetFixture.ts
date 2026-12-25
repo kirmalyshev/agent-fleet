@@ -79,7 +79,7 @@ export const STATS: Stats = {
 export const FLOW: Flow = {
   'storefront-checkout-and-payments-service': {
     lead_min: {n: 12, p50: 34, p90: 180}, lead_kept_min: {n: 3, p50: 50}, fix_rounds: 5, idle_seat_s: 9000,
-    waiting: [{pr: 431, state: 'ready', age_s: 4000, why: 'every reviewer seat of the plan is taken until the quota window resets'}],
+    waiting: [{pr: 13867, state: 'ready', age_s: 4000, why: 'every reviewer seat of the plan is taken until the quota window resets'}],
   },
 };
 
