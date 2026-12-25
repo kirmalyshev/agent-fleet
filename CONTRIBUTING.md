@@ -35,6 +35,9 @@ A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in
 `.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
 
 `scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902); CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
+On a PR it also asks for the label `mac` when `src/platform/macos.rs` changes: without the label
+nothing of that file runs on a Mac before it is on `main`. A test elsewhere that behaves
+differently on a Mac (an empty folder's size, say) is not caught.
 
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each
 worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DEV.md#this-repositorys-own-devtoml)):
