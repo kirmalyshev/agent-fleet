@@ -485,7 +485,7 @@ minutes, by host and repository, and none starts while an agent is being started
 It offers a cleanup only on proof: `clean` fails (`fails`), `left` still lists something after it
 (`leftovers`), or there is neither `clean` nor `retire` and `left` lists something or the sweep
 keeps a finished tree for files it cannot read (`missing`). Two daily runs in a row raise one card
-on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
+on the Inbox, "Have an agent write the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 
