@@ -27,6 +27,7 @@ use crate::scan;
 use crate::state::State;
 use crate::store::{Standing, Store, UnknownCursor};
 
+mod behind_restart;
 mod delivery;
 mod disk;
 mod failures;
@@ -1487,6 +1488,7 @@ impl Host {
         let (repos, agent_pids, tops, listed) = self
             .scan_agents(&list, &panes, &procs, &before, gap, prev)
             .await;
+        self.restart_dry(&procs).await;
         // Hogs are judged by ownership, never command names: every descendant of a herdr pane
         // shell is an agent's work; a merge/build gate is the tree of the lock holder. An
         // `agent-fleet` process itself holds the merge gate lock, so its tree is owned too.
@@ -4898,6 +4900,34 @@ pub(crate) mod tests {
             installed: "2.0.0".into(),
         };
         assert_eq!(behind, Some(want));
+    }
+
+    /// #1968: an agent behind gets a line that says why it is not restarted; nothing is asked.
+    #[tokio::test]
+    async fn a_scan_says_why_an_agent_behind_is_not_restarted() {
+        let root = tempfile::tempdir().unwrap();
+        let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let env = [
+            ("HERDR_SESSION", "s"),
+            ("HERDR_PANE_ID", "w:1"),
+            ("PATH", bin.as_str()),
+        ];
+        let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let mut procs = scan::Procs::default();
+        let p = crate::platform::Proc {
+            ppid: 1,
+            ..Default::default()
+        };
+        procs.0.insert(program.0.id(), p);
+        host.restart_dry(&procs).await;
+        let lines = crate::update_restart::read(dir.path());
+        assert_eq!(
+            lines["agent:h/s/a"],
+            "no restart: the installed version is under 4 h old"
+        );
+        assert!(host.view().unwrap().state.restarts.is_empty());
     }
 
     /// #801: a scan that every repository answered leaves its start time for `host.health`.
