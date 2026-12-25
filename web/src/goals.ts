@@ -195,11 +195,11 @@ export type Reached = {goals: (GoalName & {outcome: 'reached' | 'dropped'; at: s
 export type GivenGoal = GoalName & {project: string; isNew: boolean; version: number; known?: string};
 
 // ---- A press: POST /board/goals, one body, taken once by its `press`. ----
-// reword: a missing `known` stays as it is, an empty one takes it away. `text` and `known` are
-// at most `MAX_WORDS` characters each, counted in the field.
+// reword: a missing `known` stays as it is, an empty one takes it away. Each field is counted
+// against `MAX_CHARS`.
 
-/** `MAX_GOAL_WORDS` of `src/event.rs`. */
-export const MAX_WORDS = 500;
+/** `over_goal_limit` of `src/event.rs`, in characters; its `reached` is 10 lines of 200. */
+export const MAX_CHARS = {text: 500, known: 500, why: 500, what: 500, left: 500, words: 500, said: 300, name: 100} as const;
 
 /** 200. `said` 'coordinator': "The coordinator was asked", after a give without a lead. */
 export type GoalDone = {now: string; duplicate?: boolean; said?: 'coordinator'};

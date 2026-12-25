@@ -63,7 +63,7 @@ function LeadCell({lead, noteLine, paneOf, now}: {lead?: Lead; noteLine: string 
 }
 
 const Moved = ({row, now}: {row: GoalRow; now: number}) =>
-  row.stillDays ? <Token size="sm" color="yellow" label={`${row.stillDays} days ago`} /> : <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{ago(row.moved, now)}</Text>;
+  row.stillDays ? <Token size="sm" color="yellow" label={`${row.stillDays} days ago`} /> : <Text color="secondary" hasTabularNumbers textWrap="nowrap">{ago(row.moved, now)}</Text>;
 
 /** A goal's words, the link to it, cut after two lines in a table. */
 function GoalLink({row}: {row: Pick<GoalRow, 'id' | 'text' | 'mark'>}) {
@@ -71,7 +71,7 @@ function GoalLink({row}: {row: Pick<GoalRow, 'id' | 'text' | 'mark'>}) {
     <HStack gap={2} vAlign="start">
       <span style={{paddingTop: 2}}><StateMark state={row.mark} label={SAYS[row.mark]} /></span>
       <StackItem size="fill" style={{minWidth: 0}}>
-        <Link href={goalAddress(row.id)} color="primary" onClick={() => (opened = row.id)}>
+        <Link href={goalAddress(row.id)} color="primary">
           <Text display="block" maxLines={2} wordBreak="break-word">{row.text}</Text>
         </Link>
       </StackItem>
@@ -80,12 +80,12 @@ function GoalLink({row}: {row: Pick<GoalRow, 'id' | 'text' | 'mark'>}) {
 }
 
 const numbers = <T,>(row: (item: T) => GoalRow | undefined, now: number): Column<T & {key: string}>[] => [
-  {key: 'waits', header: 'Waits for you', width: 120, end: true, cell: item => <Text type="supporting" weight="semibold"><span style={{color: 'var(--color-text-orange)'}}>{row(item) ? waitsSays(row(item)!) : ''}</span></Text>},
+  {key: 'waits', header: 'Waits for you', width: 120, end: true, cell: item => <Text weight="semibold"><span style={{color: 'var(--color-text-orange)'}}>{row(item) ? waitsSays(row(item)!) : ''}</span></Text>},
   {key: 'done', header: 'Tasks done', width: 110, end: true, cell: item => {
     const r = row(item);
-    return r && (r.tasks.all ? <Text type="supporting" hasTabularNumbers>{`${r.tasks.done} of ${r.tasks.all}`}</Text> : <Dim>No task yet</Dim>);
+    return r && (r.tasks.all ? <Text hasTabularNumbers>{`${r.tasks.done} of ${r.tasks.all}`}</Text> : <Text color="secondary">No task yet</Text>);
   }},
-  {key: 'blocked', header: 'Blocked', width: 90, end: true, cell: item => <Text type="supporting" hasTabularNumbers>{row(item)?.tasks.blocked || ''}</Text>},
+  {key: 'blocked', header: 'Blocked', width: 90, end: true, cell: item => <Text hasTabularNumbers>{row(item)?.tasks.blocked || ''}</Text>},
   {key: 'moved', header: 'Last moved', width: 110, end: true, cell: item => row(item) && <Moved row={row(item)!} now={now} />},
 ];
 
@@ -97,7 +97,7 @@ function PhoneGoal({row, lead, now, isLeadNamed = true}: {row: GoalRow; lead?: L
       align="first-line"
       startContent={<StateMark state={row.mark} label={SAYS[row.mark]} />}
       href={goalAddress(row.id)}
-      onClick={() => (opened = row.id)}
+     
      
       label={<Text display="block" weight="medium" maxLines={3} textWrap="wrap" wordBreak="break-word">{row.text}</Text>}
       description={
@@ -259,7 +259,10 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now}: {board: B
   if (!goals.rows.length && !goals.byLead.length) {
     return (
       <VStack gap={6}>
-        <Heading level={1}>Goals</Heading>
+        <HStack gap={3} hAlign="between" vAlign="center">
+          <Heading level={1}>Goals</Heading>
+          <TitleStart />
+        </HStack>
         <EmptyState headingLevel={2} title="No goals yet" description="Say in your own words what should be true in the end. The coordinator writes it down as a goal, splits it into tasks and starts the work. You can change the words at any time." actions={<Button label="Start new" variant="primary" icon={<Icon icon={Plus} />} onClick={openStartNew} />} />
       </VStack>
     );
@@ -539,6 +542,7 @@ function OneGoal({id, board, token, now}: {id: string; board: Board; token: stri
   const paneOf = usePanes(token, goal !== null);
   const top = useRef<HTMLDivElement>(null);
   const isDrawn = goal !== null;
+  useEffect(() => void (opened = id), [id]);
   // The page opens at its top, and a screen reader at its name.
   useEffect(() => {
     if (isDrawn) top.current?.focus();
@@ -615,7 +619,10 @@ export function GoalsTab({board, filter, onFilter, token, card, skew}: TabProps)
   if (!goals) {
     return (
       <VStack gap={6}>
-        <Heading level={1}>Goals</Heading>
+        <HStack gap={3} hAlign="between" vAlign="center">
+          <Heading level={1}>Goals</Heading>
+          <TitleStart />
+        </HStack>
         <EmptyState headingLevel={2} title="This hub sends no goals" description="Update the hub to see them." />
       </VStack>
     );
