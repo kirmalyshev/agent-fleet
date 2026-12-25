@@ -934,7 +934,7 @@ impl ReviewHub {
             .map(|(i, (ty, data))| {
                 let id = format!("01J000000000000000000000{i:02}");
                 let json = format!(
-                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"p","data":{data}}}"#
+                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"s","data":{data}}}"#
                 );
                 (id, *ty, json)
             })

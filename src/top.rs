@@ -38,7 +38,7 @@ impl Kind {
 pub fn kind(name: &str, args: Option<&str>) -> Kind {
     let line = args.unwrap_or(name).to_lowercase();
     let has = |ws: &[&str]| ws.iter().any(|w| line.contains(w));
-    if crate::kill::AGENTS.contains(&name) {
+    if crate::kill::agents().contains(&name) {
         return Kind::Agent;
     }
     // A flag such as `--mcp-config` names no server.

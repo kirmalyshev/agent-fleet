@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use super::{IdleConfig, IdleRepos, LeadDecl, WatchPrs};
+use super::{IdleConfig, IdleRepos, LeadDecl, LeadLimits, WatchPrs};
 
 /// `[tells]` in the machine's fleet.toml: host-wide doorbell delivery. The coordinator digest
 /// is fleet-wide, not per project, so only the machine's file sets it.
@@ -424,6 +424,9 @@ struct Machine {
     locks: Vec<LockEntry>,
     #[serde(default)]
     leads: BTreeMap<String, LeadDecl>,
+    /// Raw for the same reason as `watch_prs` (`lead_limits`).
+    #[serde(default)]
+    lead_limits: Option<toml::Value>,
     /// `retire` as a raw value: the scalar hook path or the `[retire]` table. Kept loose so a
     /// shape `FleetConfig` would reject does not break the machine-only readers.
     #[serde(default)]
@@ -525,6 +528,14 @@ pub(crate) fn coordinator_config(dir: &Path) -> Result<CoordinatorConfig> {
 /// The standing leads the machine's `[leads]` declares (#1265), none when there is no fleet.toml.
 pub fn leads(dir: &Path) -> Result<BTreeMap<String, LeadDecl>> {
     Ok(machine(dir)?.map(|m| m.leads).unwrap_or_default())
+}
+
+/// The machine's `[lead_limits]`, none when there is no fleet.toml.
+pub fn lead_limits(dir: &Path) -> Result<BTreeMap<String, LeadLimits>> {
+    match machine(dir)?.and_then(|m| m.lead_limits) {
+        Some(v) => v.try_into().context("lead_limits"),
+        None => Ok(BTreeMap::new()),
+    }
 }
 
 /// The smallest temp folder `doctor` lists, in bytes: `[doctor] temp_min_mb`, else the default.

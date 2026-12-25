@@ -167,7 +167,7 @@ pub(crate) fn readable() -> impl Iterator<Item = &'static str> {
             StateReader::Unread | StateReader::LimitOnly(_)
         )
     };
-    super::PROGRAMS.iter().copied().filter(read).map(|p| p.kind)
+    super::all().iter().copied().filter(read).map(|p| p.kind)
 }
 
 /// Whether the composer of a `kind` agent shows on `screen`: the only place a brief can land. It

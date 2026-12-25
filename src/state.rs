@@ -29,6 +29,12 @@ pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
 pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
+#[cfg(test)]
+pub use load::area;
+// For the time lost waiting (#2045).
+pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
+#[allow(unused_imports)]
+pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
 pub use restarts::Restart;
 
 mod asks;
@@ -40,6 +46,7 @@ mod given;
 mod giveups;
 mod jobs;
 mod leads;
+mod load;
 mod mail;
 mod org;
 pub(crate) mod pr;
@@ -165,6 +172,9 @@ pub struct State {
     /// each one's holder, its last starts and its phase (`leads::LeadPhase`).
     #[serde(default)]
     pub standing_leads: BTreeMap<String, LeadSlot>,
+    /// What waits on each lead, and where its reports' trees change files (#2009).
+    #[serde(default)]
+    pub lead_load: LeadLoad,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -425,6 +435,10 @@ pub struct Host {
     /// The repositories that have cleanup scripts of their own, as last looked (#1902).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with_cleanup: Vec<String>,
+    /// The herdr session the host runs agents in: the project of its report. It runs no other
+    /// session's requests (#1902).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
     pub ts: DateTime<Utc>,
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1755,10 +1769,10 @@ impl State {
             self.canonical(&mut c);
             let c = c.into_event();
             if c != *e {
-                return self.fold_one(&c);
+                return self.fold_counted(&c);
             }
         }
-        self.fold_one(e)
+        self.fold_counted(e)
     }
 
     /// Moves the merge request `e` answers.
@@ -2337,6 +2351,7 @@ impl State {
                         scanned_at: d.scanned_at,
                         heavy_running: d.heavy_running,
                         homebrew: d.homebrew == Some(true),
+                        session: e.project.clone(),
                         with_cleanup: d
                             .with_cleanup
                             .clone()
@@ -7242,6 +7257,7 @@ mod tests {
         .into_event();
         let now = trigger.ts;
         let host = |commit: &str| Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,

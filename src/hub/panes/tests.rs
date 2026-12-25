@@ -365,6 +365,19 @@ async fn a_paired_phone_has_the_board_and_its_panes_until_it_is_removed() {
     }
 
     let url = format!("ws://{addr}/board/pane?agent={LEAD}");
+    // Only the page this port served: not another site's, and not a program that names none.
+    for origin in [Some("http://evil.example"), None] {
+        let mut req = url.clone().into_client_request().unwrap();
+        if let Some(o) = origin {
+            req.headers_mut().insert("origin", o.parse().unwrap());
+        }
+        req.headers_mut()
+            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+        match tokio_tungstenite::connect_async(req).await {
+            Err(WsError::Http(r)) => assert_eq!(r.status(), 403, "{origin:?}"),
+            other => panic!("{origin:?}: {other:?}"),
+        }
+    }
     let mut req = url.into_client_request().unwrap();
     let own = format!("http://{addr}");
     req.headers_mut().insert("origin", own.parse().unwrap());

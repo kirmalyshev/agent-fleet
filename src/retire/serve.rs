@@ -2101,6 +2101,7 @@ mod tests {
             s.hosts.insert(
                 h.into(),
                 crate::state::Host {
+                    session: String::new(),
                     with_cleanup: Vec::new(),
                     disk_free: 0,
                     disk_total: 0,
