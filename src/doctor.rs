@@ -939,7 +939,7 @@ pub fn bun_findings(
                 |d| d.display().to_string(),
             );
             Some(finding(
-                "bun",
+                "missing",
                 repo,
                 format!(
                     "agent-fleet merge on this machine cannot rebuild the built files of {repo}: \
@@ -6275,7 +6275,7 @@ mod tests {
         let look = || bun_findings(&repos, on_path.as_os_str(), Some(&installed));
 
         let f = look();
-        assert_eq!(kinds(&f), vec![("bun", "o/r")], "{f:#?}");
+        assert_eq!(kinds(&f), vec![("missing", "o/r")], "{f:#?}");
         let said = &f[0].detail;
         assert!(
             said.contains("needs Bun 1.2.3, found none on PATH and none in"),
