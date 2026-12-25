@@ -151,6 +151,15 @@ impl State {
         self.load_after(e, k);
     }
 
+    /// A pull request that is merged or closed is waited on no more.
+    fn end_waits_of(&mut self, ts: DateTime<Utc>, repo: &str, pr: u64) {
+        let who = self.implementer_of(repo, pr).map(str::to_string);
+        let pr = format!("{repo}#{pr}");
+        self.end_waits(ts, |w| {
+            who.as_deref() == Some(&w.who) || w.reference.eq_ignore_ascii_case(&pr)
+        });
+    }
+
     /// Before the event's own fold: who was whose report, and whose PR it was, are still as the
     /// event found them.
     fn load_before(&mut self, e: &Event, k: &Known) {
@@ -199,20 +208,19 @@ impl State {
                     self.end_waits(ts, |w| w.card.as_ref() == Some(re));
                 }
             }
+            // A wait names its pull request by its `ref` too: one with no implementer bound,
+            // or bound to another agent, ends all the same.
             Known::ReviewVerdict(d) if matches!(d.verdict, Verdict::Ready | Verdict::Changes) => {
-                if let Some(who) = self.implementer_of(&d.repo, d.pr).map(str::to_string) {
-                    self.end_waits(ts, |w| w.who == who && w.lead == actor);
-                }
+                let who = self.implementer_of(&d.repo, d.pr).map(str::to_string);
+                let pr = format!("{}#{}", d.repo, d.pr);
+                self.end_waits(ts, |w| {
+                    w.lead == actor
+                        && (who.as_deref() == Some(&w.who) || w.reference.eq_ignore_ascii_case(&pr))
+                });
             }
-            Known::MergeDone(d) => {
-                if let Some(who) = self.implementer_of(&d.repo, d.pr).map(str::to_string) {
-                    self.end_waits(ts, |w| w.who == who);
-                }
-            }
+            Known::MergeDone(d) => self.end_waits_of(ts, &d.repo, d.pr),
             Known::PrState(d) if matches!(d.state, PrPhase::Merged | PrPhase::Closed) => {
-                if let Some(who) = self.implementer_of(&d.repo, d.pr).map(str::to_string) {
-                    self.end_waits(ts, |w| w.who == who);
-                }
+                self.end_waits_of(ts, &d.repo, d.pr);
             }
             Known::AgentDown(d) if self.same_session(&d.agent, d.session.as_deref()) => {
                 self.end_waits(ts, |w| w.who == d.agent);

@@ -685,8 +685,29 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> SlowConfig) -
     o.trim_end().to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The headline of each advice on a lead (`lead_watch::advised`).
+pub fn lead_lines(s: &State, config_dir: Option<&std::path::Path>) -> Vec<String> {
+    let advice = crate::lead_watch::advised(s, config_dir);
+    advice.into_iter().map(|a| a.headline).collect()
+}
+
+/// `digest` with a line for each lead that is over its limits (#2009).
+pub fn with_leads(mut digest: String, leads: &[String]) -> String {
+    if !leads.is_empty() {
+        if !digest.is_empty() {
+            digest.push('\n');
+        }
+        digest.push_str("Leads over their limits:");
+        for line in leads {
+            digest.push_str("\n  ");
+            digest.push_str(line);
+        }
+    }
+    digest
+}
+
 /// `DIGEST` to the root once a day, at or after `digest_at` in the host's local time.
+#[allow(clippy::too_many_arguments)]
 pub fn digest_due(
     s: &State,
     events: &[crate::event::Event],
@@ -696,6 +717,7 @@ pub fn digest_due(
     local: NaiveTime,
     cfg: &SlowConfig,
     project: &dyn Fn(&str) -> SlowConfig,
+    leads: &dyn Fn() -> Vec<String>,
 ) -> Option<Notice> {
     let root = root_here(s, host)?;
     if local < cfg.digest_time()? {
@@ -713,7 +735,7 @@ pub fn digest_due(
     {
         return None;
     }
-    let text = digest(s, now, project);
+    let text = with_leads(digest(s, now, project), &leads());
     // Nothing slow, blocked or asked: the coordinator cannot act on an empty digest, so
     // none is sent — the reference stays unsent and the next pass checks again (#456).
     if text.is_empty() {
@@ -1201,6 +1223,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
         local.time(),
         &fleet,
         &cfg,
+        &|| lead_lines(state, host.cfg.config_dir.as_deref()),
     ));
     for n in due {
         host.publish(host.presence(Known::MsgSent(MsgSent {
@@ -2255,14 +2278,30 @@ mod tests {
         let t = |hm: &str| NaiveTime::parse_from_str(hm, "%H:%M").unwrap();
         let c = SlowConfig::default();
         assert!(
-            digest_due(&s, &log, "h", at(90), day, t("07:59"), &c, &|_| {
-                SlowConfig::default()
-            })
+            digest_due(
+                &s,
+                &log,
+                "h",
+                at(90),
+                day,
+                t("07:59"),
+                &c,
+                &|_| { SlowConfig::default() },
+                &Vec::new
+            )
             .is_none()
         );
-        let n = digest_due(&s, &log, "h", at(130), day, t("08:00"), &c, &|_| {
-            SlowConfig::default()
-        })
+        let n = digest_due(
+            &s,
+            &log,
+            "h",
+            at(130),
+            day,
+            t("08:00"),
+            &c,
+            &|_| SlowConfig::default(),
+            &Vec::new,
+        )
         .unwrap();
         assert_eq!(
             (n.to.as_str(), n.kind, n.reference.as_str()),
@@ -2293,9 +2332,17 @@ mod tests {
             }),
         ));
         assert!(
-            digest_due(&s, &sent, "h", at(600), day, t("18:00"), &c, &|_| {
-                SlowConfig::default()
-            })
+            digest_due(
+                &s,
+                &sent,
+                "h",
+                at(600),
+                day,
+                t("18:00"),
+                &c,
+                &|_| { SlowConfig::default() },
+                &Vec::new
+            )
             .is_none(),
             "once a day"
         );
@@ -2308,7 +2355,8 @@ mod tests {
                 day.succ_opt().unwrap(),
                 t("08:00"),
                 &c,
-                &|_| SlowConfig::default()
+                &|_| SlowConfig::default(),
+                &Vec::new
             )
             .is_some()
         );
@@ -2596,9 +2644,17 @@ mod tests {
         let t = |hm: &str| NaiveTime::parse_from_str(hm, "%H:%M").unwrap();
         let c = SlowConfig::default();
         assert!(
-            digest_due(&s, &log, "h", at(30), day, t("08:00"), &c, &|_| {
-                SlowConfig::default()
-            })
+            digest_due(
+                &s,
+                &log,
+                "h",
+                at(30),
+                day,
+                t("08:00"),
+                &c,
+                &|_| { SlowConfig::default() },
+                &Vec::new
+            )
             .is_none(),
             "a digest with nothing to act on is not sent"
         );
@@ -3413,6 +3469,7 @@ mod tests {
                     checks: None,
                     review: None,
                     mergeable: None,
+                    ci: None,
                 }),
             ));
             assert_eq!(!fold(&l).review_trust.is_empty(), open, "{phase:?}");

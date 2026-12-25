@@ -41,6 +41,7 @@ mod idle_state;
 mod job;
 mod kill;
 mod lead_advice;
+mod lead_watch;
 mod lean;
 mod leftovers;
 mod lock;
@@ -863,12 +864,12 @@ async fn main() -> Result<()> {
         }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
-            println!(
-                "{}",
-                crate::slow::digest(&state, chrono::Utc::now(), &|_| {
-                    crate::fleet_config::SlowConfig::default()
-                })
-            );
+            let digest = crate::slow::digest(&state, chrono::Utc::now(), &|_| {
+                crate::fleet_config::SlowConfig::default()
+            });
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            let leads = crate::slow::lead_lines(&state, dir.as_deref());
+            println!("{}", crate::slow::with_leads(digest, &leads));
         }
         Cmd::Stats {
             wakes: Some(db),
