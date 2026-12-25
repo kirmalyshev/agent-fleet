@@ -1,0 +1,15 @@
+# OpenCode. The screen words below are not read off a real pane: no signed-in OpenCode was there to
+# show one. Until they are, trust none of them further than "it starts".
+
+# A phrase set matches when one of the last lines holds every phrase of it, case ignored.
+[screen.state]
+working = [["esc interrupt"]]
+asking = [["permission required"]]
+limited = [["rate limit exceeded"]]
+idle = [["ctrl+p commands"]]
+
+# A screen that holds the agent before its brief: each of `lines` shows on a line. The fleet never
+# answers one.
+[[screen.blocking]]
+cause = "opencode is not signed in on this host: the operator runs `opencode auth login` there"
+lines = ["add credential", "select provider"]
