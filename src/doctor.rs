@@ -2505,15 +2505,18 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     }
     for sp in s.spawns.values() {
         match sp.result() {
-            None if now - sp.since >= SPAWN_UNANSWERED => out.push(finding(
-                "spawn",
-                &sp.request.agent,
-                format!(
+            None if now - sp.since >= SPAWN_UNANSWERED => {
+                let r = &sp.request;
+                let mut why = format!(
                     "host {} has not picked it up ({} ago)",
-                    sp.request.host,
+                    r.host,
                     ago(now, sp.since)
-                ),
-            )),
+                );
+                if let Some(w) = crate::spawn::session_refused(s, &r.host, &r.session) {
+                    why = format!("{why}: {w}");
+                }
+                out.push(finding("spawn", &r.agent, why));
+            }
             Some(r)
                 if !r.ok
                     && sp.answered().is_some_and(|t| now - t < SPAWN_FAILED)
@@ -3683,6 +3686,7 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -3741,6 +3745,7 @@ mod tests {
         use crate::state::HostUpdate;
         let now = Utc::now();
         let host = |ago_min: i64| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -3819,6 +3824,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |commit: &str| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -3882,6 +3888,7 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -3962,6 +3969,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |reported_ago: Duration| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -4023,6 +4031,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |started_min_ago: i64| crate::state::Host {
+            session: String::new(),
             with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
@@ -4639,6 +4648,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, commit: Option<&str>, since: Option<i64>| {
             let h = crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -4717,6 +4727,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, commit: Option<&str>, age: i64| {
             let h = crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -4801,6 +4812,7 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, behind_min: Option<i64>| {
             let h = crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
@@ -6399,6 +6411,7 @@ mod tests {
         s.hosts.insert(
             "h".into(),
             crate::state::Host {
+                session: String::new(),
                 with_cleanup: Vec::new(),
                 disk_free: 1_000_000_000,
                 disk_total: 100_000_000_000,
