@@ -3930,8 +3930,24 @@ first-parent commit of `origin/main` that has a `build-<commit>` tag on the remo
 release CI publishes once every check is green, the macOS one too. With no such commit after its
 own it answers `failed` and says so. Linux hosts take the head of `origin/main`.
 
+**Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read
+again each few seconds; `main`, the default, is what the paragraph above says), a host takes the
+release with the highest version whose commit is on `origin/main` and comes after the one it runs,
+and never an older one; `origin/main` moving alone changes nothing, `behind_since` is measured
+against that release, and with none after its commit an update answers `current`. A release is a
+tag of the remote named by a version, `0.1.2` or `v0.1.2`. A macOS host takes only a release that
+also has its `build-<commit>` tag: a tag pushed by hand exists before CI has tested the commit.
+Only the `[update]` table is read, so a mistake in another does not stop updates. With a wrong
+one, or a file that is no TOML, the host takes nothing: once per reason it writes an
+`update.requested` for itself and answers it, as every request, `failed` with the reason, which
+`doctor` shows as `update` from any machine; `agent-fleet self-update` after the fix clears it.
+Until a release workflow tags only what passed (#2003), a Linux host on releases takes a tag pushed
+by hand before CI has finished, also one whose release then fails. An older binary
+refuses a fleet.toml with `[update]`, so take the table out before rolling a machine back past
+this.
+
 The running commit decides, not the clone's (#1993). A clone on `main`, clean, already pulled
-past a macOS host's published commit along `origin/main` stays where it is: the host clones it
+along `origin/main` past the published commit or release a host is to take stays where it is: the host clones it
 (`git clone --shared`, so its branch, files and worktrees are untouched) into the update's
 `.agent-fleet-update-<pid>` directory beside the binary, checks that commit out there and builds it
 with its own `--target-dir` in the same directory, a cold build. The directory goes after the
