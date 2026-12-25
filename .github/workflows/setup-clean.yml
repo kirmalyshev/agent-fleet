@@ -1,0 +1,65 @@
+# A new person's way on a clean machine (#1899): `brew install` of the formula made from this
+# commit, then `agent-fleet setup`, until every First step of the board is ticked
+# (scripts/setup-brew.sh). Its own workflow, so that no publish waits for Homebrew, and no
+# push to main runs it.
+name: setup on a clean machine
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+    - .github/workflows/setup-clean.yml
+    - packaging/**
+    - scripts/homebrew-formula.sh
+    - scripts/setup-brew.sh
+    - scripts/setup-e2e.sh
+    - src/cli/onboard.rs
+    - src/cli/onboard/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: setup-clean-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: ./.github/actions/rust-cache
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Build
+      timeout-minutes: 20
+      run: cargo build
+    # Homebrew's own image, as old as it comes: it updates itself first. `;`, not `&&`: a
+    # third-party list in it fails `apt-get update`.
+    - name: brew install and setup
+      timeout-minutes: 12
+      run: |
+        docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" homebrew/ubuntu24.04:latest sh -c '
+          sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq python3 >/dev/null
+          brew update -q >/dev/null && /src/scripts/setup-brew.sh /src/target/debug/agent-fleet'
+
+  # By hand only: GitHub often has no Apple Silicon runner to give (twice in a row for #1953),
+  # and a check that waits for one fails with no step run.
+  apple-silicon:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: ./.github/actions/rust-cache
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Build
+      timeout-minutes: 20
+      run: cargo build
+    - name: brew install and setup
+      timeout-minutes: 12
+      run: scripts/setup-brew.sh target/debug/agent-fleet

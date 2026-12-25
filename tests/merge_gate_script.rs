@@ -108,6 +108,18 @@ fn gate_with(
     base: &str,
     env: &[(&str, &str)],
 ) -> (bool, String) {
+    let (ok, _, err) = gate_output(t, work, head, base, env);
+    (ok, err)
+}
+
+/// As `gate_with`, with stdout too.
+fn gate_output(
+    t: &Path,
+    work: &Path,
+    head: &str,
+    base: &str,
+    env: &[(&str, &str)],
+) -> (bool, String, String) {
     let path = format!(
         "{}:{}",
         t.join("bin").display(),
@@ -128,6 +140,7 @@ fn gate_with(
         .unwrap();
     (
         out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
 }
@@ -210,6 +223,44 @@ fn the_gates_own_target_is_removed_when_over_the_limit_and_only_then() {
     let tree = t.path().canonicalize().unwrap().join("merge-gate.result");
     let want = format!("clean -q --target-dir {}/target", tree.display());
     assert_eq!(cleaned(), [want]);
+}
+
+#[test]
+fn an_unformatted_merge_result_is_refused_before_anything_is_built() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    let env = [("FAKE_CARGO_FAIL", "fmt --check")];
+    let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+    assert!(!ok && err.contains("cargo fmt failed"), "{err}");
+    let args = std::fs::read_to_string(t.path().join("cargo.log.args")).unwrap();
+    assert_eq!(args, "fmt --check\n");
+}
+
+#[test]
+fn a_host_without_tmux_passes_and_says_that_the_live_tests_are_skipped() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    // What the gate says on stdout, with a `tmux` that ends with `exit`.
+    let said = |exit: u8| {
+        let ok = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(format!("#!/bin/sh\nexit {exit}\n"))
+            .arg(t.path().join("bin/tmux"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let (ok, out, err) = gate_output(t.path(), &work, &head, &tip, &[]);
+        assert!(ok, "{err}");
+        out
+    };
+    let line = "tmux is missing on this host";
+    let without = said(127);
+    assert!(without.contains(line), "{without}");
+    let with = said(0);
+    assert!(!with.contains(line), "{with}");
 }
 
 #[test]

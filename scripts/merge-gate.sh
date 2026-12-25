@@ -5,7 +5,7 @@
 # AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>. Use it as `[merge] gate = "scripts/merge-gate.sh"` in
 # the machine fleet.toml of the merging host (the repository has no fleet.toml gate of its own).
 # It builds in one warm worktree, `merge-gate.result` next to the checkout, with its own target/.
-# It first runs scripts/lint-agents.sh (#1053) on the merge result.
+# It first runs scripts/lint-agents.sh (#1053) and `cargo fmt --check` on the merge result.
 # Tests named in merge-gate.known-failures (this script's own directory, so base branch content)
 # are skipped: host-specific failures that pass in CI.
 # What cargo prints goes to `merge-gate.logs/<pr>.log` next to the checkout; a failed step prints
@@ -64,6 +64,8 @@ slow() {
 run_tests() {
     # The machine's load before the tests add to it: two gates' times compare only at like load.
     step "load at the start of the test step: $(uptime | sed 's/.*load average[s]*: *//')"
+    # Not refused: a host without tmux could merge nothing, and the PR's CI runs those tests.
+    tmux -V >/dev/null 2>&1 || step "tmux is missing on this host: the live tmux tests are skipped here"
     build test --no-run
     slow "$log"
     others=--bins
@@ -161,6 +163,7 @@ AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents trip
 
 mkdir -p "$logs"
 find "$logs" -type f -name '*.log' -mtime +7 -delete
+build fmt --check
 # No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
 # compiles the tests.
 build clippy --all-targets -- -D warnings
