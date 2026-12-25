@@ -1605,7 +1605,9 @@ impl Host {
                 let cause = cause(reason, &seen.repo, host);
                 let (to, act) = next(schedule.offer(&cause), verdict(reason, &seen));
                 let is_done = match act {
-                    Some(Act::Raise) if !is_asked => {
+                    // Another reason's card is open: this one waits as a suspect for its turn.
+                    Some(Act::Raise) if is_asked => false,
+                    Some(Act::Raise) => {
                         let (question, context) = card(reason, &seen, host);
                         is_asked = self
                             .publish(self.presence(Known::AskRaised(crate::event::AskRaised {
@@ -1952,6 +1954,18 @@ mod tests {
             })
             .collect();
         assert_eq!(cards, [cause]);
+        // With that card open, a second reason waits and raises nothing.
+        let mut open = State::default();
+        for e in &host.replica.lock().unwrap().all().unwrap() {
+            open.apply(e);
+        }
+        let mut failing = done.seen.clone();
+        failing[0].clean = Clean::Failed("exit 1".into());
+        for _ in 0..2 {
+            host.offer_cleanups(&open, &mut schedule, failing.clone())
+                .await;
+        }
+        assert_eq!(schedule.offer("cleanup:fails:o/r@h"), Some(Offer::Suspect));
     }
 
     #[tokio::test]

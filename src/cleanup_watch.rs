@@ -133,6 +133,19 @@ pub fn about(repo: &str, host: &str) -> String {
 
 pub const WRITE: &str = "Have an agent write the cleanup";
 
+/// What the coordinator is told to do when this card is answered with a yes: it reads the
+/// question and not the card's context, so the command has to be in what it is sent.
+pub fn order(cause: &str, answer: &str) -> Option<String> {
+    let (_, about) = cause.strip_prefix("cleanup:")?.split_once(':')?;
+    let (repo, _) = about.split_once('@')?;
+    (answer == WRITE).then(|| {
+        format!(
+            "Run `agent-fleet repo sample {repo} --yes`; if it refuses, tell the operator why. \
+             Do not start another agent for this."
+        )
+    })
+}
+
 /// The card's question and its context: what was seen, and what a yes starts.
 pub fn card(reason: Reason, seen: &Seen, host: &str) -> (String, String) {
     let repo = &seen.repo;
@@ -248,5 +261,9 @@ mod tests {
         let cause = cause(Reason::Leftovers, "o/r", "h");
         assert_eq!(cause, "cleanup:leftovers:o/r@h");
         assert!(cause.ends_with(&about("o/r", "h")));
+        let said = order(&cause, WRITE).unwrap();
+        assert!(said.starts_with("Run `agent-fleet repo sample o/r --yes`"));
+        assert_eq!(order(&cause, "No"), None);
+        assert_eq!(order("sweep:full", WRITE), None);
     }
 }
