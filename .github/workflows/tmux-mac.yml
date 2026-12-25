@@ -1,0 +1,75 @@
+name: tmux on macOS
+
+# The live tmux tests on a Mac (#1528): another `sh`, `ps` and tmux than Linux. On Apple Silicon,
+# where Homebrew has tmux ready: on Intel it builds it and what it needs from source, 40 minutes.
+# A workflow of its own, never part of a run of `main`: GitHub often has no Apple Silicon runner,
+# and a check that is red for want of a machine teaches everybody to ignore red.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  push:
+    tags: [ "v*" ]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 40
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps:
+    - id: started
+      timeout-minutes: 1
+      run: echo started=true >>"$GITHUB_OUTPUT"
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - name: The live tmux tests
+      timeout-minutes: 30
+      run: scripts/mac-tmux-tests.sh
+
+  # The one retry, when no machine took the first.
+  again:
+    needs: [test]
+    if: ${{ !cancelled() && needs.test.outputs.started != 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 40
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps:
+    - id: started
+      timeout-minutes: 1
+      run: echo started=true >>"$GITHUB_OUTPUT"
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - name: The live tmux tests
+      timeout-minutes: 30
+      run: scripts/mac-tmux-tests.sh
+
+  # A failure of the tests opens or updates one issue; no machine is said as no machine.
+  report:
+    needs: [test, again]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - name: Report
+      timeout-minutes: 2
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FIRST_STARTED: ${{ needs.test.outputs.started }}
+        FIRST_RESULT: ${{ needs.test.result }}
+        AGAIN_STARTED: ${{ needs.again.outputs.started }}
+        AGAIN_RESULT: ${{ needs.again.result }}
+      run: scripts/mac-tmux-report.sh
