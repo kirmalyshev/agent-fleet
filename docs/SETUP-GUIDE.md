@@ -101,6 +101,15 @@ Other flags:
 - `--session <name>`: the herdr session (a named group of its windows) to use. For the only fleet
   on this computer, leave it out unless the person has one they want.
 
+## To have it start with the computer
+
+Only for a new fleet on Linux, and only if the person wants it. Tell them what becomes a service (a
+program that starts by itself, also after a restart): the hub, the host and, with tmux, tmux itself.
+After their yes, add `--service --agreed services` to the setup command of step 2. With herdr the
+agents come back when they open herdr, not before.
+
+A fleet that already runs cannot be moved to services yet: setup says so and changes nothing.
+
 ## A second fleet, or a fleet with a name
 
 Agree a short name with the person, then run setup with it:

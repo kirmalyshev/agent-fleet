@@ -23,6 +23,7 @@ mod made;
 mod run;
 mod steps;
 mod stop;
+mod units;
 
 pub(crate) use run::Agreed;
 pub(crate) use steps::Answers;
@@ -332,15 +333,12 @@ fn signed_in(path: &std::ffi::OsStr, kind: &str) -> Option<bool> {
 }
 
 fn service(role: &str, instance: &str) -> Option<String> {
-    // The guide's service files are the default instance's.
-    if instance != DEFAULT_INSTANCE {
-        return None;
-    }
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    platform::service_files(&home, config, role)
+    let role = units::role_name(instance, role);
+    platform::service_files(&home, config, &role)
         .into_iter()
         .find_map(|(file, start)| file.is_file().then_some(start))
 }
@@ -469,6 +467,10 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
         ("Settings", settings(&dir)),
         ("Fleet", fleet(&looked)),
     ]);
+    let stopped = units::failed(&ctx.cli.instance);
+    if !stopped.is_empty() {
+        report.0.push(("Services", stopped));
+    }
     // A missing script is a fact and nothing to fix (#1902).
     let mut scripts = Vec::new();
     for (slug, co) in looked.repos.iter().filter(|(_, co)| co.is_dir()) {

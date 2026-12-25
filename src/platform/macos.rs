@@ -187,6 +187,10 @@ pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::NotYet
+}
+
 pub fn service_files(home: &Path, _config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
     let file = home.join(format!("Library/LaunchAgents/agent-fleet.{role}.plist"));
     let start = format!("launchctl load '{}'", file.display());

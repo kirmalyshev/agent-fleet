@@ -287,6 +287,11 @@ impl Tmux {
         })
     }
 
+    /// The name of its server, as `-L` takes it.
+    pub(crate) fn server_name(&self) -> &str {
+        &self.socket
+    }
+
     /// The command that shows a person the fleet's session, for a shell.
     pub(crate) fn attach_command(&self) -> String {
         let (server, session) = (sh_quote(&self.socket), sh_quote(&self.session));

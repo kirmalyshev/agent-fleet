@@ -1,0 +1,392 @@
+//! `setup --service` (#1901): the hub, the host and, with tmux, its server as systemd user
+//! services. What was made is in the run's record, and `--remove` takes away only that. herdr's
+//! server is not one yet: it resumes agents by itself, without the fleet's settings (#2215).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+
+use super::run::{self, Wrote};
+use super::{Line, fix, good, note};
+use crate::client::DEFAULT_INSTANCE;
+use crate::{kill, platform, setup};
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// The services, in the order `--remove` takes them: the host reports its end to the hub, and
+/// tmux's end takes its panes.
+const ROLES: [&str; 3] = ["host", "hub", "tmux"];
+
+/// `hub` for the default fleet, `tea-hub` for the fleet `tea`: the unit is `agent-fleet-<this>`.
+pub(super) fn role_name(instance: &str, role: &str) -> String {
+    match instance {
+        DEFAULT_INSTANCE => role.into(),
+        name => format!("{name}-{role}"),
+    }
+}
+
+fn unit(instance: &str, role: &str) -> String {
+    format!("agent-fleet-{}.service", role_name(instance, role))
+}
+
+fn units_dir() -> Result<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let config = match config {
+        Some(c) => c,
+        None => PathBuf::from(std::env::var_os("HOME").context("no HOME")?).join(".config"),
+    };
+    Ok(config.join("systemd/user"))
+}
+
+/// `text` as one word of a unit file. `exec`: in a command line `$` is a variable's start.
+fn word(text: &str, exec: bool) -> Result<String> {
+    if text.chars().any(char::is_control) {
+        bail!("{text:?} has a control character: it cannot go in a unit file");
+    }
+    let text = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    let text = if exec { text.replace('$', "$$") } else { text };
+    Ok(format!("\"{text}\""))
+}
+
+/// What one unit runs.
+pub(super) struct Unit<'a> {
+    pub role: &'a str,
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// The unit file. A fault starts it again after a pause, five times in five minutes and no more.
+/// `OOMPolicy=continue`: one process ended for memory ends no other of the unit.
+fn text(instance: &str, u: &Unit) -> Result<String> {
+    let words = |args: &[String]| -> Result<String> {
+        let words: Result<Vec<String>> = args.iter().map(|a| word(a, true)).collect();
+        Ok(words?.join(" "))
+    };
+    let mut after = String::new();
+    if u.role == "host" {
+        // tmux's is not there on a herdr fleet, where the line says nothing.
+        let (hub, tmux) = (unit(instance, "hub"), unit(instance, "tmux"));
+        after = format!("After={hub} {tmux}\nWants={tmux}\n");
+    }
+    let mut service = format!("ExecStart={}\n", words(&u.command)?);
+    for (key, value) in &u.env {
+        service += &format!("Environment={}\n", word(&format!("{key}={value}"), false)?);
+    }
+    match u.role {
+        // A host that started a server, or an agent's program, does not end it on its own stop.
+        "host" => service += "KillMode=process\n",
+        // Started means answering: the host must not start a server of its own meanwhile.
+        "tmux" => {
+            let ready = "i=0; until \"$0\" \"$1\" \"$2\" list-sessions >/dev/null 2>&1; do \
+                         i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done";
+            let mut post: Vec<String> = vec!["/bin/sh".into(), "-c".into(), ready.into()];
+            post.extend(u.command.iter().take(3).cloned());
+            service += &format!("ExecStartPost={}\n", words(&post)?);
+        }
+        _ => {}
+    }
+    Ok(format!(
+        "# Made by `agent-fleet setup --service`.\n[Unit]\nDescription=agent-fleet {role}\n\
+         {after}StartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\n{service}\
+         Restart=on-failure\nRestartSec=5\nOOMPolicy=continue\n\n[Install]\n\
+         WantedBy=default.target\n",
+        role = u.role,
+    ))
+}
+
+fn systemctl(args: &[&str]) -> Result<()> {
+    let mut c = Command::new("systemctl");
+    c.arg("--user").args(args);
+    let out = kill::limited_sync(c, LIMIT).context("systemctl --user")?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        bail!("systemctl --user {}: {}", args.join(" "), why.trim());
+    }
+    Ok(())
+}
+
+/// Writes `u`'s unit and starts it, now and with the computer. It is on record before it starts,
+/// so `--remove` finds it whatever happens next. A file `setup` did not write is never written
+/// over, and one changed since is left as it is.
+pub(super) fn start(data_dir: &Path, instance: &str, u: &Unit) -> Result<()> {
+    let name = unit(instance, u.role);
+    let file = units_dir()?.join(&name);
+    let recorded = run::services(data_dir)?.units;
+    let ours = recorded.iter().find(|w| w.file == file);
+    let there = file.exists();
+    if there && ours.is_none() {
+        bail!(
+            "{} is there and setup did not write it: it is left as it is",
+            file.display()
+        );
+    }
+    if !there || ours.is_some_and(Wrote::unchanged) {
+        let dir = file.parent().context("no folder")?;
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        std::fs::write(&file, text(instance, u)?)
+            .with_context(|| format!("write {}", file.display()))?;
+        let wrote = Wrote::of(&file)?;
+        run::change_services(data_dir, |s| {
+            s.units.retain(|w| w.file != file);
+            s.units.push(wrote);
+        })?;
+    }
+    systemctl(&["daemon-reload"])?;
+    // One that gave up after repeated faults starts again only after this.
+    let _ = systemctl(&["reset-failed", &name]);
+    systemctl(&["enable", "--now", &name])
+}
+
+/// A line for each of `instance`'s services that stopped after repeated faults.
+pub(super) fn failed(instance: &str) -> Vec<Line> {
+    let Ok(dir) = units_dir() else {
+        return Vec::new();
+    };
+    ROLES
+        .iter()
+        .map(|role| unit(instance, role))
+        .filter(|name| dir.join(name).is_file() && systemctl(&["is-failed", "-q", name]).is_ok())
+        .map(|name| {
+            fix(format!(
+                "the service {name} stopped after repeated faults: `journalctl --user -u {name}` \
+                 says why; then run `systemctl --user reset-failed {name}` and `systemctl --user \
+                 start {name}`"
+            ))
+        })
+        .collect()
+}
+
+/// Whether the tmux server `label` holds a pane.
+fn holds_panes(label: &str) -> bool {
+    let mut c = Command::new("tmux");
+    c.args(["-L", label, "list-panes", "-a"]);
+    kill::limited_sync(c, LIMIT).is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+}
+
+/// Takes away the services on record that are still as `setup` wrote them; says what stays.
+pub(super) fn remove(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> Result<()> {
+    let made = run::services(data_dir)?;
+    let mut gone = Vec::new();
+    for role in ROLES {
+        let name = unit(instance, role);
+        let named = |w: &&Wrote| w.file.file_name().is_some_and(|f| f == name.as_str());
+        let Some(wrote) = made.units.iter().find(named) else {
+            continue;
+        };
+        if !wrote.file.exists() {
+            gone.push(wrote.file.clone());
+        } else if !wrote.unchanged() {
+            say(note(format!(
+                "left {}: it was changed since setup wrote it",
+                wrote.file.display()
+            )));
+        } else if role == "tmux" && holds_panes(&format!("agent-fleet-{instance}")) {
+            say(note(format!(
+                "left the service {name}: tmux still has windows, which would end with it; close \
+                 them and run this again"
+            )));
+        } else {
+            systemctl(&["disable", "--now", &name])?;
+            std::fs::remove_file(&wrote.file)
+                .with_context(|| format!("delete {}", wrote.file.display()))?;
+            say(good(format!("removed the service {name}")));
+            gone.push(wrote.file.clone());
+        }
+    }
+    if !gone.is_empty() {
+        systemctl(&["daemon-reload"])?;
+        run::change_services(data_dir, |s| s.units.retain(|w| !gone.contains(&w.file)))?;
+    }
+    if made.linger {
+        say(note(format!(
+            "your services still start with the computer (other ones may need that): `loginctl \
+             disable-linger {}` turns it off",
+            user()
+        )));
+    }
+    Ok(())
+}
+
+fn user() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "$USER".into())
+}
+
+fn loginctl(args: &[&str]) -> Option<std::process::Output> {
+    let mut c = Command::new("loginctl");
+    c.arg("--no-ask-password").args(args);
+    kill::limited_sync(c, LIMIT).ok()
+}
+
+/// Has this user's services start with the computer. `false`: the computer refused, and the line
+/// says what a person types.
+pub(super) fn linger(data_dir: &Path, say: impl Fn(Line)) -> Result<bool> {
+    let user = user();
+    let on = loginctl(&["show-user", &user, "-p", "Linger", "--value"])
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes");
+    if on {
+        return Ok(true);
+    }
+    if loginctl(&["enable-linger", &user]).is_some_and(|o| o.status.success()) {
+        run::change_services(data_dir, |s| s.linger = true)?;
+        say(good("your services start with the computer"));
+        return Ok(true);
+    }
+    say(note(format!(
+        "the services start only when you sign in: run `sudo loginctl enable-linger {user}` to \
+         have them start with the computer"
+    )));
+    Ok(false)
+}
+
+/// The folders of `path` that are there and are not temporary, each once.
+fn lasting(path: &str, temporary: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dir in path.split(':') {
+        let p = Path::new(dir);
+        let temp = temporary.iter().any(|t| p.starts_with(t));
+        if p.is_absolute() && p.is_dir() && !temp && !out.iter().any(|d| d == dir) {
+            out.push(dir.into());
+        }
+    }
+    out
+}
+
+fn temporary() -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = ["/tmp", "/var/tmp", "/dev/shm", "/run/user"]
+        .map(PathBuf::from)
+        .into();
+    all.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
+    all
+}
+
+const MARK: &str = "__agent_fleet_path__";
+
+/// The `PATH` of the person's login shell, asked with nothing of the caller's own: `setup` is
+/// mostly run by an agent, whose `PATH` has folders of its own. `false`: the shell gave no answer
+/// and this is a fixed list.
+pub(super) fn login_path() -> (String, bool) {
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+    // `setsid`: an interactive shell with a terminal it is not the foreground of would stop.
+    let mut c = Command::new("setsid");
+    c.args(["-w", "timeout", "-s", "KILL", "5"])
+        .arg(&shell)
+        .args([
+            "-l",
+            "-i",
+            "-c",
+            &format!("printf '\\n{MARK}%s\\n' \"$PATH\""),
+        ])
+        .env_clear()
+        .env("SHELL", &shell)
+        .env("TERM", "dumb");
+    for key in ["HOME", "USER", "LOGNAME", "LANG"] {
+        if let Some(v) = std::env::var_os(key) {
+            c.env(key, v);
+        }
+    }
+    let said = kill::limited_sync(c, Duration::from_secs(10)).ok();
+    let said = said.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let asked = said
+        .iter()
+        .flat_map(|s| s.lines())
+        .filter_map(|l| l.strip_prefix(MARK))
+        .next_back()
+        .map(|p| lasting(p, &temporary()))
+        .filter(|dirs| !dirs.is_empty());
+    if let Some(dirs) = asked {
+        return (dirs.join(":"), true);
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let fixed = format!(
+        "/home/linuxbrew/.linuxbrew/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:\
+         /usr/local/sbin:/usr/sbin:/sbin"
+    );
+    (lasting(&fixed, &temporary()).join(":"), false)
+}
+
+/// `name` on the services' `PATH`, by the path that stays across an upgrade: the link a package
+/// manager keeps there, never what it points at.
+pub(super) fn program(path: &str, name: &str) -> Result<String> {
+    let found = setup::on(path.as_ref(), name)
+        .with_context(|| format!("{name} is not on your login shell's PATH"))?;
+    Ok(found.to_string_lossy().into_owned())
+}
+
+/// Whether this machine can have them: the platform's answer, and then whether a user manager
+/// answers, which a container has none of.
+pub(super) fn here() -> platform::UserServices {
+    use platform::UserServices;
+    match platform::user_services() {
+        UserServices::Here if systemctl(&["show-environment"]).is_err() => UserServices::Absent,
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(role: &'static str, command: &[&str]) -> String {
+        let u = Unit {
+            role,
+            command: command.iter().map(|s| s.to_string()).collect(),
+            env: vec![("PATH".into(), "/a b:/$x%".into())],
+        };
+        text("tea", &u).unwrap()
+    }
+
+    #[test]
+    fn each_unit_stops_starting_again_and_survives_one_process_ended_for_memory() {
+        for role in ["hub", "host", "tmux"] {
+            let t = of(role, &["/bin/x", "-L", "s", "-D"]);
+            for line in [
+                "StartLimitIntervalSec=300",
+                "StartLimitBurst=5",
+                "Restart=on-failure",
+                "RestartSec=5",
+                "OOMPolicy=continue",
+                "Environment=\"PATH=/a b:/$x%%\"",
+            ] {
+                assert!(t.lines().any(|l| l == line), "{role}: no {line} in\n{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_host_keeps_what_it_started_and_tmux_is_up_once_it_answers() {
+        let host = of("host", &["/bin/x", "host"]);
+        assert!(host.contains("\nKillMode=process\n"), "{host}");
+        assert!(
+            host.contains("\nWants=agent-fleet-tea-tmux.service\n"),
+            "{host}"
+        );
+        let tmux = of("tmux", &["/bin/tmux", "-L", "s", "-D"]);
+        assert!(!tmux.contains("KillMode"), "{tmux}");
+        let post = tmux
+            .lines()
+            .find(|l| l.starts_with("ExecStartPost="))
+            .unwrap();
+        assert!(post.contains("until \\\"$$0\\\""), "{post}");
+        assert!(post.ends_with("\"/bin/tmux\" \"-L\" \"s\""), "{post}");
+        assert_eq!(role_name(DEFAULT_INSTANCE, "hub"), "hub");
+    }
+
+    #[test]
+    fn temporary_and_missing_folders_are_no_part_of_a_services_path() {
+        let d = tempfile::tempdir().unwrap();
+        let keep = d.path().join("keep");
+        let scratch = d.path().join("scratch");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(scratch.join("bin")).unwrap();
+        let (k, s) = (keep.display(), scratch.join("bin"));
+        let path = format!("{k}:{}:{k}:/no/such/dir:relative", s.display());
+        assert_eq!(lasting(&path, &[scratch]), [k.to_string()]);
+    }
+}

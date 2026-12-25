@@ -180,6 +180,11 @@ pub fn program_files() -> Vec<PathBuf> {
         .collect()
 }
 
+/// systemd's: whether its user manager answers is asked where programs are run.
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::Here
+}
+
 pub fn service_files(home: &Path, config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
     let unit = format!("agent-fleet-{role}");
     let user = config.unwrap_or_else(|| home.join(".config"));

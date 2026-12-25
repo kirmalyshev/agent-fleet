@@ -426,6 +426,7 @@ async fn main() -> Result<()> {
         session,
         port,
         agreed,
+        service,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
@@ -435,6 +436,7 @@ async fn main() -> Result<()> {
             session: session.clone(),
             port: *port,
             agreed: agreed.clone(),
+            service: *service,
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
