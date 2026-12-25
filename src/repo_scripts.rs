@@ -224,7 +224,7 @@ fn dev_cleans(checkout: &Path) -> bool {
 }
 
 /// The warnings of `repo check`: each `.agent-fleet/*.sh` of `checkout` that is long while its
-/// `./dev` has `clean`.
+/// `./dev` has `clean`, and that carries no `ACCEPTED`.
 pub fn long_scripts(checkout: &Path) -> String {
     if !dev_cleans(checkout) {
         return String::new();
@@ -235,8 +235,12 @@ pub fn long_scripts(checkout: &Path) -> String {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let lines = std::fs::read_to_string(e.path()).ok()?.lines().count();
-            (name.ends_with(".sh") && lines > LONG_SCRIPT_LINES).then_some((name, lines))
+            let text = std::fs::read_to_string(e.path()).ok()?;
+            let lines = text.lines().count();
+            // One its owner accepted is theirs to judge, however long.
+            let is_accepted = text.lines().any(|l| l.starts_with(ACCEPTED));
+            (name.ends_with(".sh") && lines > LONG_SCRIPT_LINES && !is_accepted)
+                .then_some((name, lines))
         })
         .collect();
     long.sort();
