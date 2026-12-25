@@ -245,6 +245,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
 | `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
+| `src/release.rs` | What the next release is: its commit, number and notes (`release --plan`). |
 | `src/version.rs` | The version a binary carries and how versions compare; `build.rs` compiles it too. |
 | `src/ui.rs` | Text views. |
 | `web/`, `src/board-next.html`, `src/board-term.js` | The browser board (#1253), served at `/`: React and Astryx sources, and the files built from them: the page, and the terminal code (xterm, `src/term.ts`) that the hub serves at `/board/term.js` and `src/loadTerm.ts` gets when a pane is first shown (#1767). `src/address.ts` reads the page's address, `src/taskView.ts` the Tasks tab's filters and order in it, `src/useGrowing.ts` draws a long list a screen at a time, `src/newVersion.tsx` the line that says a new version of the page is ready (#1963), `src/useBoard.ts` asks the hub for the board, waiting for news where the hub keeps a request (its first request is sent by `index.html` before the script loads), `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` an agent's state mark, `src/OpenPane.tsx` the way from a card to its agent's pane), `src/CommandBlock.tsx` a command the operator is to run and its Copy button (#1641), `src/seen.ts` the part of the page a phone's keyboard leaves seen (#1659), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/keys.ts` the one table of keys (`src/BoardKeys.tsx` handles them, `src/CommandMenu.tsx` with `src/commands.ts` is Cmd/Ctrl+K, `src/KeyList.tsx` the `?` list, `src/mark.ts` the mark J and K move), `src/tabs/DiskCard.tsx` the Hosts tab's card of the disk space cleared (#1715), its split, days and exact-only figures in `src/freed.ts`, `src/tabs/DidCard.tsx` the Flow tab's card of what the fleet did (#2008), its periods and figures in `src/did.ts`, what both cards of numbers share in `src/tabs/chart.tsx`, `src/tabs/Kept.tsx` the Worktrees tab's list of what the disk sweeps kept (#1716), its rules in `src/kept.ts`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the prompt for a new task and the tasks sent (#1496), `src/StartNew.tsx` the button on every tab's title line and the window it opens (#1535), `src/inbox.ts` its pure logic, `src/started.ts` the agents under a sent task, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. Files in a field (#1713): `src/attach.ts` each file's states and the references a send puts after the text, `src/upload.ts` its way to the hub, `src/Attach.tsx` the composer every field is, its tiles and the drop on the page, `src/opener.ts` who opens Start new. The Kanban: `src/kanban.ts` which column each card goes in. Panes: `src/team.ts` a lead's team summed up, and whom a card or row names, on the tabs that fold teams (#1718), `src/talk.ts` its agents' order, unread and chords, `src/splits.ts` which panes are split, `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket, `src/PaneField.tsx` the field an Android touch screen types through (#1853), `src/PaneComposer.tsx` the composer beside it (its keys in `src/composing.ts`) and `src/ReadBack.tsx` its recent output (#1465), `src/paneSocket.ts` that socket's life: retries, the probe of a silent network and the input not confirmed (#1855), `src/termColors.ts` the light theme's colours. |
@@ -314,35 +315,43 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 ## Releases
 
-A version tag, `0.1.2` with no `v`, makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
-and the attestation on the GitHub release of that tag. Only a maintainer pushes a tag.
+A release is one press: the workflow `Release` (`.github/workflows/release.yml`), started by hand
+on `main`. Its number is in its tag, `0.1.2` with no `v`: major and minor from `Cargo.toml` (raise
+them in a PR), the patch one above the last release. Nothing pushes a tag by hand: a pushed tag
+releases nothing.
 
-1. Raise `version` in `Cargo.toml` and `desktop/Cargo.toml` (and both `Cargo.lock`) in a PR. A
-   Homebrew install follows only a higher version.
-2. List the wire changes of which `main` holds only the first phase (`AGENTS.md`, the wire rule;
-   such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a release
-   does not carry half of one unnoticed. Machines on a release update by hand: a writer may only
-   ship in a release after the one with its reader.
-3. Tag a commit of `main` `<version>` and push the tag. CI refuses a tag that differs from
-   `Cargo.toml` or is not on `main`.
-4. The desktop app's installers are signed and added to that release on a Mac:
-   [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
-5. CI then fills the Homebrew formula from the sums, pushes it to the tap
-   (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and installs it by its full name on
-   Linux and Apple Silicon (jobs `homebrew` and `homebrew-proof`). It needs a deploy key with
-   write access to the tap, the secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment
-   `homebrew-tap`, which must admit the tag pattern `[0-9]*.[0-9]*.[0-9]*`.
+Before pressing, list the wire changes of which `main` holds only the first phase (`AGENTS.md`, the
+wire rule; such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a
+release does not carry half of one unnoticed. Machines on a release update by hand: a writer may
+only ship in a release after the one with its reader. A PR's `By hand:` lines head the notes.
 
-   A job of the tag's run that failed for no fault of the commit (a flaky test stops the release
-   too) is run again with `gh run rerun <run> --failed`: the tag stays. Without the key, or when
-   the `homebrew` job cannot do it, do its work by hand from a checkout of the tag, then push:
+1. `pick` takes the newest commit of `main` after the last release whose push runs passed and whose
+   workflow files equal `main`'s. `agent-fleet release --plan` in a whole clone shows the same.
+   With nothing binary-affecting since the last release, the run ends green and says so.
+2. `start` makes the branch `release-candidate/<version>` at that commit and starts
+   `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
+3. `Release build` builds both programs and starts each (the Mac one on Apple Silicon; with no
+   runner, nothing is released and pressing again is safe), then publishes `SHA256SUMS`, the
+   programs and their attestation, which creates the tag. A failure before that leaves no tag.
+4. It starts `homebrew.yml` and `desktop.yml` on the tag. `homebrew` fills the formula from the
+   sums, pushes it to the tap (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and
+   installs it on Linux and Apple Silicon. It needs a deploy key with write access to the tap, the
+   secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment `homebrew-tap`, which must admit the tag
+   pattern `[0-9]*.[0-9]*.[0-9]*`.
+5. The desktop app's installers are signed and added to that release on a Mac:
+   [scripts/sign/README.md](scripts/sign/README.md).
 
-   ```sh
-   gh release download <version> -p SHA256SUMS
-   git clone https://github.com/kirmalyshev/homebrew-tap ../homebrew-tap
-   scripts/homebrew-tap-update.sh <version> SHA256SUMS ../homebrew-tap
-   git -C ../homebrew-tap push
-   ```
+A job that failed for no fault of the commit (a flaky test, a runner) is run again with
+`gh run rerun <run> --failed`, or the button is pressed again while nothing is published. Without
+the tap's key, or when the `homebrew` job cannot do it, do its work by hand from a checkout of the
+tag, then push:
+
+```sh
+gh release download <version> -p SHA256SUMS
+git clone https://github.com/kirmalyshev/homebrew-tap ../homebrew-tap
+scripts/homebrew-tap-update.sh <version> SHA256SUMS ../homebrew-tap
+git -C ../homebrew-tap push
+```
 
 To try the formula before a release, give the script a `file://` folder that holds the two
 programs and their sums as a third argument, and install the result from a local tap
@@ -353,7 +362,7 @@ programs and their sums as a third argument, and install the result from a local
 `.github/workflows/rust.yml` runs on every push to `main` and every PR against it. On Linux it
 checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
 (`test`), both required of a PR; on macOS it runs
-the tests (and, for a version tag, clippy) on the Intel macOS runner image, without debug info, with the whole job bounded at
+the tests on the Intel macOS runner image, without debug info, with the whole job bounded at
 44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
@@ -366,7 +375,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
-by hand and on a release tag, on Apple Silicon. A failure there opens or updates one issue; a day
+and by hand, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
 A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
 finds what a Mac would not compile or lint, not what it would do differently.

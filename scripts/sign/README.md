@@ -1,6 +1,6 @@
 # Signing and releasing the desktop app
 
-For a version tag CI builds the installers unsigned and attests them. One person with a Mac
+For a release CI builds the installers unsigned and attests them. One person with a Mac
 signs the `.dmg`, has Apple notarize it, and adds all installers to the GitHub release of the
 tag. The certificate, the passwords and the Apple account stay in that Mac's keychain: never in
 the repository, CI, an issue, a log or a message.
@@ -30,8 +30,8 @@ is unsigned for now.
 
 ## Each release
 
-The release itself is CI's: a maintainer pushes the tag `<version>` ([CONTRIBUTING.md](../../CONTRIBUTING.md#releases)).
-The version in `desktop/Cargo.toml` is raised with the fleet's (a test says so). CI keeps the
+The release itself is CI's, by one press ([CONTRIBUTING.md](../../CONTRIBUTING.md#releases)), and the
+installers of its commit carry its number. CI keeps the
 installers 7 days; after that `gh run rerun <run>` builds them again.
 
 In a checkout of the tagged commit:
