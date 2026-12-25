@@ -1,7 +1,8 @@
 // One pane as a terminal: xterm.js over the hub's WebSocket (#1397).
 import type {Terminal} from '@xterm/xterm';
 import {useEffect, useRef, useState, type ReactNode} from 'react';
-import {ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, History as HistoryIcon, Scaling} from 'lucide-react';
+import {createPortal} from 'react-dom';
+import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp, History as HistoryIcon, Scaling} from 'lucide-react';
 import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
@@ -12,11 +13,19 @@ import {moved, type Attached, type Move} from './attach.ts';
 import {keyFor, spoken} from './keys.ts';
 import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
 import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
-import {answerMs, described, paneSocket, type Typed} from './paneSocket.ts';
+import {answerMs, described, paneSocket, type Outcome, type Typed} from './paneSocket.ts';
+import {PaneComposer} from './PaneComposer.tsx';
+import {History, ReadBar, type Find} from './ReadBack.tsx';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
 import {attached, forgetFile, upload} from './upload.ts';
 
 const RETRY_MS = 2000;
+/** A phone's Read view asks for the output no more often than this. */
+const READ_MS = 2000;
+/** Read-back text on a narrow screen: wrapped to its width, at this size. */
+const WRAPPED_FONT = 13;
+/** While the pane waits at a prompt, a phone's key row has its menu's keys too. */
+const PROMPT_KEYS: [name: string, input: Input][] = [['1', typed('1')], ['2', typed('2')], ['3', typed('3')], ['Enter', typed('\r')]];
 const FITS = 'Fitting also changes the pane’s size on the machine.';
 const HELD = 'The pane has this size on the machine too, until you release it.';
 const FONT = "'JetBrains Mono Variable', monospace";
@@ -78,24 +87,6 @@ function answerNothing({parser}: Terminal) {
   parser.registerCsiHandler({prefix: '?', final: 'h'}, onlyReports);
 }
 
-/** The recent output, read once and scrolled here; the live screen has no scrollback of its own. */
-function History({code, text, cols, rows, fontSize, mode}: {code: TermCode; text: string; cols: number; rows: number; fontSize: number; mode: Mode}) {
-  const host = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const term = new code.Terminal({...LOOKS[mode], cols, rows, fontSize, scrollback: 5000, convertEol: true, disableStdin: true});
-    prepare(term, code);
-    term.open(host.current!);
-    term.write(mode === 'light' ? new LightColours().write(text) : text, () => {
-      // As tall as what it holds, so the box around it scrolls it: xterm 6 does not scroll by finger.
-      term.resize(cols, term.buffer.active.length);
-      const box = host.current!.parentElement!;
-      box.scrollTop = box.scrollHeight;
-    });
-    return () => term.dispose();
-  }, [code, text, cols, rows, fontSize, mode]);
-  return <div ref={host} />;
-}
-
 type Props = {
   agent: string;
   token: string;
@@ -105,16 +96,28 @@ type Props = {
   about?: ReactNode;
   /** Between the terminal and a phone's keys. */
   below?: ReactNode;
+  /** The phone's layout: Read and Screen, and Enter in the composer is a new line. */
+  isPhone?: boolean;
+  isBlocked?: boolean;
+  /** Where the composer goes on a computer: under all the panes and their question. */
+  composerSlot?: HTMLElement | null;
 };
 
-export function PaneTerm({agent, token, split, about, below}: Props) {
+export function PaneTerm({agent, token, split, about, below, isPhone = false, isBlocked = false, composerSlot}: Props) {
   const host = useRef<HTMLDivElement>(null);
-  const send = useRef<(input: Input, name?: string) => boolean>(() => false);
+  const send = useRef<(input: Input, name?: string, settle?: (outcome: Outcome) => void) => boolean>(() => false);
   // Typed here and not confirmed by the hub: it may not have reached the pane.
   const [unsent, setUnsent] = useState<Typed[]>([]);
   const [link, setLink] = useState<Link>({state: 'connecting'});
   const [refused, setRefused] = useState<string | null>(null);
   const [history, setHistory] = useState<string | null>(null);
+  // The hub takes a composed message.
+  const [composes, setComposes] = useState(false);
+  // What a phone's person chose; before that, Read where there is a composer to type into.
+  const [chosen, setChosen] = useState<'read' | 'screen' | null>(null);
+  const [hasNew, setNew] = useState(false);
+  const [isFinding, setFinding] = useState(false);
+  const find = useRef<Find | null>(null);
   const [size, setSize] = useState({cols: 80, rows: 24, fontSize: 12});
   const [isFocused, setFocused] = useState(false);
   const [isFitted, setFitted] = useState(false);
@@ -128,6 +131,17 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
   const isTouch = useMediaQuery('(any-pointer: coarse)');
   const mode: Mode = useTheme().mode === 'light' ? 'light' : 'dark';
   const {code, hasFailed} = useTermCode();
+  // Read is for a hub with a composer, which is what a phone types into there.
+  const hasViews = isPhone && composes && !onlyReads;
+  const isRead = hasViews && (chosen ?? 'read') === 'read';
+  const isBack = !isRead && history !== null;
+  const isShowingHistory = history !== null;
+  // For what the socket's own effect hears.
+  const reading = useRef({isRead, isBack, onlyReads});
+  reading.current = {isRead, isBack, onlyReads};
+  /** Asks for the output: at once, or for a phone's Read as soon as its turn comes. */
+  const refresh = useRef<() => void>(() => {});
+  const jump = useRef<() => void>(() => {});
 
   const show = (next: Attached[]) => {
     waiting.current = next;
@@ -198,6 +212,21 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
     };
     // A new socket's first frame draws a new screen.
     let isNew = false;
+    let askedAt = 0;
+    let saidComposes = false;
+    let turn: ReturnType<typeof setTimeout> | undefined;
+    const ask = () => {
+      turn = undefined;
+      askedAt = Date.now();
+      socket.send({type: 'history'});
+    };
+    refresh.current = () => void (turn ??= setTimeout(ask, Math.max(0, askedAt + READ_MS - Date.now())));
+    jump.current = () => {
+      setHistory(null);
+      setNew(false);
+      setFinding(false);
+      term.focus();
+    };
     const socket = paneSocket({
       open: () => new WebSocket(paneUrl(location, agent), protocols(token)),
       answerMs: answerMs(location.hostname),
@@ -206,6 +235,7 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
         setLink(next);
         if (next.state === 'live') return;
         isNew = true;
+        if (next.state === 'connecting') saidComposes = false;
         // The hub releases a held size with its socket.
         setFitted(false);
       },
@@ -214,6 +244,8 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
           const isResized = message.cols !== term.cols || message.rows !== term.rows;
           if (isResized) term.resize(message.cols, message.rows);
           if (isResized || isNew) {
+            // The next hub says for itself, before its first screen: one rolled back has no composer.
+            if (isNew) setComposes(saidComposes);
             isNew = false;
             // xterm 6 without scrollback can keep the screen scrolled by one row over a resize. The
             // reset is queued like a write, so it follows what is still unwritten; the frame redraws.
@@ -222,15 +254,27 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
             fit();
           }
           term.write(colours ? colours.write(message.bytes) : message.bytes, moved);
+          if (reading.current.isRead) refresh.current();
+          else if (reading.current.isBack) setNew(true);
         } else if (message.type === 'reads') setOnlyReads(true);
-        else if (message.type === 'history') setHistory(message.text);
+        else if (message.type === 'composes') {
+          saidComposes = true;
+          setComposes(true);
+        }
+        else if (message.type === 'history') {
+          const view = box.current!;
+          // Read further up, the view stays as it is and says there is more.
+          if (reading.current.isRead && view.querySelector('[data-read]') && view.scrollHeight - view.scrollTop - view.clientHeight > 8) return setNew(true);
+          setNew(false);
+          setHistory(message.text);
+        }
         else if (message.type === 'fit') setFitted(message.on);
         else if (message.type === 'refused') setRefused(message.why);
       },
       onUnsent: more => setUnsent(before => [...before, ...more]),
     });
-    send.current = (input, name) => {
-      const isSent = socket.send(input, name);
+    send.current = (input, name, settle) => {
+      const isSent = socket.send(input, name, settle);
       if (isSent) setRefused(null);
       return isSent;
     };
@@ -256,6 +300,22 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
     };
     const element = host.current!;
     element.addEventListener('paste', paste, true);
+    // Scrolling up at the top of the live screen reads back.
+    const view = box.current!;
+    const up = (event: Event) => {
+      const {isRead, isBack, onlyReads} = reading.current;
+      if (isRead || isBack || onlyReads || view.scrollTop > 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      refresh.current();
+    };
+    let from = 0;
+    const wheel = (event: WheelEvent) => event.deltaY < 0 && !event.ctrlKey && up(event);
+    const touch = (event: TouchEvent) => void (from = event.touches[0].clientY);
+    const drag = (event: TouchEvent) => event.touches.length === 1 && event.touches[0].clientY - from > 60 && up(event);
+    element.addEventListener('wheel', wheel, {capture: true, passive: false});
+    element.addEventListener('touchstart', touch, {capture: true, passive: true});
+    element.addEventListener('touchmove', drag, {capture: true, passive: false});
     const watch = new ResizeObserver(fit);
     watch.observe(box.current!);
     return () => {
@@ -264,10 +324,40 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
       window.removeEventListener('online', seen);
       watch.disconnect();
       element.removeEventListener('paste', paste, true);
+      element.removeEventListener('wheel', wheel, true);
+      element.removeEventListener('touchstart', touch, true);
+      element.removeEventListener('touchmove', drag, true);
+      clearTimeout(turn);
       socket.close();
       term.dispose();
     };
   }, [code, agent, token, mode]);
+
+  // A phone's Read comes up with the output; leaving it leaves none of it behind.
+  useEffect(() => {
+    if (isRead && link.state === 'live') refresh.current();
+  }, [isRead, link.state]);
+  const view = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const pane = view.current!;
+    const toggle = () => (reading.current.isBack ? jump.current() : refresh.current());
+    pane.addEventListener('toggle-read', toggle);
+    return () => pane.removeEventListener('toggle-read', toggle);
+  }, []);
+  // Mod+F finds in what is read back, not in the page around it.
+  const isMine = !split || split.isFocused;
+  useEffect(() => {
+    if (!isBack || !isMine) return;
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.code !== 'KeyF' || event.altKey || event.shiftKey || !(isMac ? event.metaKey : event.ctrlKey) || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setFinding(true);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [isBack, isMine]);
 
   const note = !code && hasFailed ? 'The terminal did not load. Trying again; reload the page if this stays.' : said(link);
   const fit = () => {
@@ -275,17 +365,37 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
     // Less the box's padding, on both sides.
     send.current(isFitted ? {type: 'release'} : {type: 'fit', ...sizeFor({width: width - 8, height: height - 8})});
   };
+  // Narrow, what is read back wraps to the screen; else it keeps the pane's columns.
+  const wrapped = isNarrow && box.current ? {cols: Math.max(20, Math.floor((box.current.clientWidth - 8) / (WRAPPED_FONT * 0.61))), fontSize: WRAPPED_FONT} : size;
+  const composer = composes && isMine && (
+    <PaneComposer agent={agent} isPhone={isPhone} isTouch={isTouch} isLive={link.state === 'live'} isBlocked={isBlocked} send={(input, settle) => send.current(input, undefined, settle)} />
+  );
   return (
-    <VStack gap={1} height="100%">
+    <VStack gap={1} height="100%" ref={view} data-pane-view="" {...(!onlyReads && {'data-can-read': ''})}>
       <HStack gap={split ? 1 : 2} vAlign="center" wrap={split ? 'nowrap' : 'wrap'}>
         {split?.name}
         {/* Before the words: they change as focus leaves the terminal, and a button after them would move from under the pointer. */}
         {onlyReads ? (
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
-        ) : history === null ? (
-          <Button size="sm" variant="ghost" label="History" {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => send.current({type: 'history'})} />
+        ) : hasViews ? (
+          <HStack gap={0} role="group" aria-label="View">
+            {(['read', 'screen'] as const).map(one => (
+              <Button
+                key={one}
+                size="sm"
+                variant={isRead === (one === 'read') ? 'secondary' : 'ghost'}
+                aria-pressed={isRead === (one === 'read')}
+                label={one === 'read' ? 'Read' : 'Screen'}
+                onClick={() => {
+                  setChosen(one);
+                  setHistory(null);
+                  setNew(false);
+                }}
+              />
+            ))}
+          </HStack>
         ) : (
-          <Button size="sm" variant="secondary" label="Back to live" {...(split && {icon: <ArrowDownToLine size={16} />, isIconOnly: true, tooltip: 'Back to live'})} onClick={() => setHistory(null)} />
+          !isBack && <Button size="sm" variant="ghost" label="History" {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => refresh.current()} />
         )}
         {/* In a split it is offered in the focused pane, its warning in the tooltip; a held size keeps its release. */}
         {!onlyReads && (!split || split.isFocused || isFitted) && (
@@ -325,20 +435,37 @@ export function PaneTerm({agent, token, split, about, below}: Props) {
           <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
         </HStack>
       )}
+      {isBack && <ReadBar find={find} isFinding={isFinding} setFinding={setFinding} onLive={() => jump.current()} />}
       {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={remove} />}
       <div
         ref={box}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused && !split ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
-        <div ref={host} data-pane={agent} style={{display: history === null ? 'block' : 'none'}} />
-        {code && history !== null && <History code={code} text={history} {...size} mode={mode} />}
+        <div ref={host} data-pane={agent} style={{display: isShowingHistory ? 'none' : 'block'}} />
+        {code && history !== null && <History code={code} text={history} {...wrapped} look={LOOKS[mode]} isLight={mode === 'light'} prepare={prepare} find={find} />}
       </div>
+      {hasNew && isShowingHistory && (
+        <HStack hAlign="center">
+          <Button
+            size="sm"
+            variant="primary"
+            label="New output"
+            onClick={() => {
+              if (!isRead) return jump.current();
+              box.current!.scrollTop = box.current!.scrollHeight;
+              setNew(false);
+              refresh.current();
+            }}
+          />
+        </HStack>
+      )}
       {below}
-      {isTouch && history === null && (
+      {composer && (composerSlot ? createPortal(composer, composerSlot) : composer)}
+      {isTouch && !isBack && (
         // No press takes the focus from the terminal, so the on-screen keyboard stays open.
         <HStack gap={1} wrap="wrap" onMouseDown={event => event.preventDefault()}>
-          {PHONE_KEYS.map(([name, input]) => {
+          {[...(composes && isBlocked ? PROMPT_KEYS : []), ...PHONE_KEYS].map(([name, input]) => {
             const Icon = ARROW_ICONS[name];
             return (
               <Button

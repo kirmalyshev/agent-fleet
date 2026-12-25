@@ -73,7 +73,7 @@ fn drawn(rows: &str) -> String {
 async fn open(rig: &Rig) -> Socket {
     let mut socket = rig.open(LEAD, Some("shared"), None).await.unwrap();
     assert_eq!(next(&mut socket).await, json!({ "type": "reads" }));
-    assert_eq!(next(&mut socket).await, json!({ "type": "answers" }));
+    hello(&mut socket).await;
     socket
 }
 

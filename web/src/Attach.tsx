@@ -225,7 +225,9 @@ export function useDropTarget(box: RefObject<HTMLElement | null>, add: (files: F
 function drop(under: Node, files: File[]) {
   const dialog = document.querySelector('dialog[open]');
   const open = [...targets].filter(target => target.box.current && (!dialog || dialog.contains(target.box.current)));
-  const holding = (node: Node | null) => open.find(({box}) => (box.current!.closest('[data-card], [data-split], [data-give-task]') ?? box.current!).contains(node));
+  // A field's own box first: a pane's terminal and its composer share one card.
+  const holding = (node: Node | null) =>
+    open.find(({box}) => box.current!.contains(node)) ?? open.find(({box}) => (box.current!.closest('[data-card], [data-split], [data-give-task]') ?? box.current!).contains(node));
   const hit = (dialog && open[0]) || holding(under) || holding(document.activeElement);
   if (hit) return hit.add(files);
   if (dialog) return;

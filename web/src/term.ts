@@ -2,6 +2,7 @@
 // pane is first shown (#1767): `loadTerm.ts`. Nothing else imports a value from xterm.
 import styles from '@xterm/xterm/css/xterm.css?inline';
 
+export {SearchAddon} from '@xterm/addon-search';
 export {Unicode11Addon} from '@xterm/addon-unicode11';
 export {Terminal} from '@xterm/xterm';
 

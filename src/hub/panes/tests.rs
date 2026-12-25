@@ -228,7 +228,7 @@ impl Rig {
 
     async fn pane(&self, agent: &str) -> Socket {
         let mut socket = self.open(agent, Some("shared"), None).await.unwrap();
-        assert_eq!(next(&mut socket).await, json!({"type": "answers"}));
+        hello(&mut socket).await;
         assert_eq!(next(&mut socket).await["type"], "terminal.frame");
         socket
     }
@@ -240,6 +240,12 @@ impl Rig {
     fn calls(&self) -> Vec<(String, Value)> {
         self.mux.lock().unwrap().calls.clone()
     }
+}
+
+/// What a hub says first on every socket.
+async fn hello(socket: &mut Socket) {
+    assert_eq!(next(socket).await, json!({"type": "answers"}));
+    assert_eq!(next(socket).await, json!({"type": "composes"}));
 }
 
 /// The next message; `Null` once the hub closed the socket.
@@ -572,6 +578,78 @@ async fn a_probe_does_not_wait_for_a_slow_pane_call() {
     assert_eq!(next(&mut socket).await, json!({"type": "probed", "n": 2}));
     assert!(rig.calls().is_empty(), "the pane call is still running");
     assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+}
+
+/// #1465: the composer's message is one paste and then Enter.
+#[tokio::test]
+async fn a_composed_message_is_pasted_once_and_entered() {
+    let rig = rig().await;
+    let files = rig.dir.path().join("files");
+    let file = crate::files::new_name("png");
+    crate::files::write_private(&files, &file, b"x").unwrap();
+    rig.hub.lock().unwrap().files = Some(files.clone());
+    let mut socket = rig.pane(LEAD).await;
+    let send = json!({"type": "send", "text": "one\r\ntwo\u{1b}[201~\n", "files": [file], "n": 1});
+    say(&mut socket, send).await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+    let calls = rig.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let path = crate::files::dropped(&files.join(&file));
+    assert_eq!(calls[0].0, "pane.send_input");
+    assert_eq!(calls[0].1["text"], format!("one\rtwo[201~\r{path} "));
+    assert_eq!(calls[1].0, "pane.send_text");
+    assert_eq!(calls[1].1["text"], "\r");
+}
+
+#[tokio::test]
+async fn a_refused_paste_is_not_followed_by_enter() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    for bad in [
+        json!({"type": "send", "text": "x", "files": ["01ARZ3NDEKTSV4RRFFQ69G5FAV.png"], "n": 1}),
+        json!({"type": "send", "text": " \n", "n": 2}),
+    ] {
+        let n = bad["n"].clone();
+        say(&mut socket, bad).await;
+        let said = next(&mut socket).await;
+        assert_eq!((said["type"].as_str(), &said["n"]), (Some("refused"), &n));
+    }
+    rig.mux.lock().unwrap().agent = None;
+    say(&mut socket, json!({"type": "send", "text": "x", "n": 3})).await;
+    assert_eq!(next(&mut socket).await["type"], "refused");
+    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+}
+
+/// The page may not know yet that the pane waits at a prompt.
+#[tokio::test]
+async fn a_blocked_pane_takes_a_message_only_when_the_person_says_so() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    let body = Known::AgentUp(AgentUp {
+        agent: LEAD.into(),
+        host: "h".into(),
+        kind: Some("claude".into()),
+        state: AgentState::Blocked,
+        pane: Some("w1:p2".into()),
+    });
+    post(&rig.hub, "host:h", ActorKind::Host, body);
+    say(&mut socket, json!({"type": "send", "text": "x", "n": 1})).await;
+    let said = next(&mut socket).await;
+    assert_eq!(
+        (said["blocked"].as_bool(), said["n"].as_u64()),
+        (Some(true), Some(1))
+    );
+    assert!(rig.calls().is_empty());
+    // Its menu's keys pass.
+    say(&mut socket, json!({"type": "text", "text": "1", "n": 2})).await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 2}));
+    say(
+        &mut socket,
+        json!({"type": "send", "text": "x", "anyway": true, "n": 3}),
+    )
+    .await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 3}));
+    assert_eq!(rig.calls().len(), 3);
 }
 
 mod orca;

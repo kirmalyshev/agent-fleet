@@ -283,6 +283,17 @@ enum Input {
     File {
         file: String,
     },
+    /// The composer's message (#1465): the text and the files as one bracketed paste, then
+    /// Enter, typed only once the paste was written. One message, so a refused paste is never
+    /// followed by an Enter.
+    Send {
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
+        /// The person chose to send text to a pane that waits at a prompt.
+        #[serde(default)]
+        anyway: bool,
+    },
     /// Encoded for the pane's cursor-key mode.
     Key {
         key: Arrow,
@@ -402,9 +413,12 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         let said = json!({ "type": "reads" }).to_string();
         let _ = out.send(Message::Text(said.into())).await;
     }
-    // Before any frame: from a hub that says so, silence means the socket is dead.
-    let said = json!({ "type": "answers" }).to_string();
-    let _ = out.send(Message::Text(said.into())).await;
+    // Before any frame: from a hub that says so, silence means the socket is dead, and the page
+    // may offer its composer.
+    for said in ["answers", "composes"] {
+        let said = json!({ "type": said }).to_string();
+        let _ = out.send(Message::Text(said.into())).await;
+    }
     let heard = Arc::new(Mutex::new(Instant::now()));
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
@@ -557,6 +571,57 @@ fn uploaded(hub: &Shared, file: &str) -> Option<String> {
     crate::files::here(&dir, file).then(|| format!("{} ", crate::files::dropped(&dir.join(file))))
 }
 
+/// The pane waits at a prompt, where a paste and an Enter would pick what is highlighted.
+fn at_prompt() -> String {
+    json!({ "type": "refused", "reason": "the agent waits at a prompt", "blocked": true })
+        .to_string()
+}
+
+/// The composer's message as one paste: the words, then each file's path. A line ends as the
+/// Enter key does, and no other control is let in, so nothing can end the bracket early.
+fn message(hub: &Shared, text: &str, files: &[String]) -> Result<String, String> {
+    let text = text.replace("\r\n", "\n");
+    let text: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\r'),
+            '\t' => Some(c),
+            c => (!c.is_control()).then_some(c),
+        })
+        .collect();
+    let mut out = text.trim().to_string();
+    if !files.is_empty() {
+        if !out.is_empty() {
+            out.push('\r');
+        }
+        for file in files {
+            out.push_str(&uploaded(hub, file).ok_or("the hub no longer has a file of it")?);
+        }
+    }
+    if out.is_empty() {
+        return Err("there is nothing to send".into());
+    }
+    Ok(out)
+}
+
+/// Pastes the message, then types Enter. The occupant is asked again between the two: an agent
+/// that left after the paste must not leave an Enter to a shell.
+async fn compose(
+    hub: &Shared,
+    seat: &Seat,
+    target: &View,
+    text: &str,
+    files: &[String],
+) -> Result<(), String> {
+    still_there(hub, seat, target).await?;
+    target.paste(&message(hub, text, files)?).await?;
+    let entered = match still_there(hub, seat, target).await {
+        Ok(()) => target.text("\r").await,
+        Err(why) => Err(why),
+    };
+    entered.map_err(|why| format!("it was pasted into the pane, but Enter was not typed: {why}"))
+}
+
 /// One message from the browser, typed into the pane; `Some` is what to answer.
 async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<String> {
     let typed = match input {
@@ -565,6 +630,19 @@ async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),
                 Err(why) => refused(&why),
             });
+        }
+        Input::Send {
+            text,
+            files,
+            anyway,
+        } => {
+            // The page's state is seconds old: the hub asks its own, now.
+            let now = seat_of(hub, &seat.agent).2;
+            if !anyway && now.is_some_and(|s| s.state == AgentState::Blocked) {
+                return Some(at_prompt());
+            }
+            let sent = compose(hub, seat, target, &text, &files).await;
+            return sent.err().map(|why| refused(&why));
         }
         // Sizes are the pane's processes' owner's, not typing.
         Input::Fit { .. } | Input::Release | Input::Probe => return None,
@@ -579,7 +657,11 @@ async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<
                 None => Err("the hub no longer has that file".into()),
             },
             Input::Key { key } => target.key(key.name()).await,
-            Input::History | Input::Fit { .. } | Input::Release | Input::Probe => Ok(()),
+            Input::Send { .. }
+            | Input::History
+            | Input::Fit { .. }
+            | Input::Release
+            | Input::Probe => Ok(()),
         },
         Err(why) => Err(why),
     };

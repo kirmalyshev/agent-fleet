@@ -37,7 +37,11 @@ type Env = {
   onUnsent: (typed: Typed[]) => void;
 };
 
-const isTyping = ({type}: Input) => type === 'text' || type === 'paste' || type === 'key' || type === 'file';
+const isTyping = ({type}: Input) => type === 'text' || type === 'paste' || type === 'key' || type === 'file' || type === 'send';
+
+/** How a composed message ended. `unconfirmed`: it may or may not have reached the pane. */
+export type Outcome = {how: 'typed'} | {how: 'refused'; why: string; isBlocked: boolean} | {how: 'unconfirmed'};
+type Settle = (outcome: Outcome) => void;
 
 export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}: Env) {
   let link: Link = {state: 'connecting'};
@@ -47,7 +51,10 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
   /** This socket's hub answers probes and confirms input. From one that does not, silence says nothing. */
   let answers = false;
   let hasAnswered = false;
-  let pending: (Typed & {n: number; at: number})[] = [];
+  /** One with `settle` is told of its own end, and is not in `onUnsent`. */
+  let pending: (Typed & {n: number; at: number; settle?: Settle})[] = [];
+  /** Closed by the page with a message still on its way: the socket stays for its answer. */
+  let closing: ReturnType<typeof setTimeout> | undefined;
   let count = 0;
   let probe: {n: number; due: number; wait: number} | null = null;
   let born = 0;
@@ -70,9 +77,12 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
     answers = false;
     probe = null;
     old?.close();
+    clearTimeout(closing);
     const lost = pending;
     pending = [];
-    if (lost.length) onUnsent(lost.map(({input, name}) => ({input, name})));
+    lost.forEach(p => p.settle?.({how: 'unconfirmed'}));
+    const typed = lost.filter(p => !p.settle);
+    if (typed.length) onUnsent(typed.map(({input, name}) => ({input, name})));
   };
 
   const connect = () => {
@@ -86,6 +96,12 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
       if (made !== socket) return;
       const message = heard(event.data);
       if (!message) return;
+      // Closed: only the fate of what was sent is still listened for.
+      if (isOver) {
+        if (message.type === 'typed' || message.type === 'refused') take(message);
+        if (!pending.some(p => p.settle)) drop();
+        return;
+      }
       spoke = true;
       // The network carries: a probe on its way has its whole wait again.
       if (probe) probe.due = Date.now() + probe.wait;
@@ -94,6 +110,7 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
     };
     made.onclose = () => {
       if (made !== socket) return;
+      if (isOver) return drop();
       move(closed(link));
       drop();
       later();
@@ -113,8 +130,11 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
       if (message.n !== probe?.n) return;
       probe = null;
       proved = Date.now();
-    } else if (message.type === 'typed') pending = pending.filter(p => p.n > message.n);
-    else {
+    } else if (message.type === 'typed') {
+      const done = pending.filter(p => p.n <= message.n);
+      pending = pending.filter(p => p.n > message.n);
+      done.forEach(p => p.settle?.({how: 'typed'}));
+    } else {
       if (message.type === 'frame') {
         retries = 0;
         onHeard(message);
@@ -122,10 +142,12 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
       }
       // Said in the hub's own words, so none of it is unconfirmed. All up to the number: letters
       // joined into one write are refused under the last one's, and what was written was said first.
-      const {type} = message;
-      if (type === 'refused' && message.n !== undefined) {
+      if (message.type === 'refused' && message.n !== undefined) {
         const upTo = message.n;
+        const own = pending.find(p => p.n === upTo)?.settle;
         pending = pending.filter(p => p.n > upTo);
+        // The composer says it where the message is.
+        if (own) return own({how: 'refused', why: message.why, isBlocked: !!message.blocked});
       }
       if (message.type === 'gone') move({state: 'gone', why: message.why});
       onHeard(message);
@@ -140,7 +162,7 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
   /** Sets the one timer to what is next waited for. */
   function arm() {
     clearTimeout(check);
-    if (!socket || isHidden()) return;
+    if (!socket || isOver || isHidden()) return;
     // Input unconfirmed for half the time is asked about, which leaves the answer the other half.
     const due = !spoke ? born + CONNECT_MS : probe ? probe.due : pending.length && link.state === 'live' ? Math.max(pending[0].at, proved) + answerMs / 2 : null;
     if (due !== null) check = setTimeout(expired, Math.max(0, due - Date.now()));
@@ -163,10 +185,10 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
   connect();
   return {
     /** `false`: the pane is not live, and nothing is kept to send later. */
-    send(input: Input, name?: string) {
+    send(input: Input, name?: string, settle?: Settle) {
       if (link.state !== 'live') {
-        // A file that was not pasted says so on its own tile.
-        if (hasAnswered && isTyping(input) && input.type !== 'file') onUnsent([{input}]);
+        // A file that was not pasted says so on its own tile, a composed message in its field.
+        if (hasAnswered && isTyping(input) && input.type !== 'file' && !settle) onUnsent([{input}]);
         return false;
       }
       if (!answers || !isTyping(input)) {
@@ -174,7 +196,7 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
         return true;
       }
       const n = ++count;
-      pending.push({input, name, n, at: Date.now()});
+      pending.push({input, name, settle, n, at: Date.now()});
       socket!.send(JSON.stringify({...input, n}));
       arm();
       return true;
@@ -200,7 +222,10 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
     close() {
       isOver = true;
       clearTimeout(retry);
-      drop();
+      clearTimeout(check);
+      // A message sent a moment before the pane was left: its answer is on the way.
+      if (socket && pending.some(p => p.settle)) closing = setTimeout(drop, answerMs);
+      else drop();
     },
   };
 }

@@ -1,0 +1,306 @@
+// A pane's composer and read-back (#1465) in a real browser, against a fake hub whose pane socket is
+// played here. Invented content.
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import type {Page, WebSocketRoute} from 'playwright';
+import {arrived} from './fakeHub.ts';
+import {BOARD} from './fixture.ts';
+import {fakeHub} from './harness.ts';
+
+const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
+let panes = [seat];
+const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes} : undefined));
+
+const DESK = {viewport: {width: 1440, height: 900}};
+const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
+const HISTORY = Array.from({length: 200}, (_, i) => `history line ${i + 1}`).join('\n');
+const LONG = `${'wide '.repeat(40)}end`;
+
+const frame = (words: string) => JSON.stringify({type: 'terminal.frame', width: 120, height: 30, bytes: Buffer.from(`\x1b[1;1H\x1b[2K${words}`).toString('base64')});
+
+type Said = {type: string; n?: number; text?: string; files?: string[]; anyway?: boolean; key?: string};
+type Answer = 'typed' | 'refused' | 'blocked' | 'silent';
+
+/** The panes, with each socket played here. `answer` is what the hub does with a composed message. */
+async function open(page: Page, options: {composes?: boolean; isReadOnly?: boolean; history?: () => string} = {}) {
+  const pane = {
+    said: [] as Said[],
+    answer: 'typed' as Answer,
+    sockets: 0,
+    send: (_: object | string) => {},
+    close: () => {},
+    sent: () => pane.said.filter(m => m.type === 'send'),
+    asked: () => pane.said.filter(m => m.type === 'history').length,
+  };
+  await page.routeWebSocket(/\/board\/pane\?/, (route: WebSocketRoute) => {
+    pane.sockets++;
+    pane.send = message => route.send(typeof message === 'string' ? message : JSON.stringify(message));
+    pane.close = () => void route.close();
+    route.onMessage(data => {
+      const message = JSON.parse(String(data)) as Said;
+      pane.said.push(message);
+      if (message.type === 'probe') return pane.send({type: 'probed', n: message.n});
+      if (message.type === 'history') return pane.send({type: 'history', text: (options.history ?? (() => `${HISTORY}\n${LONG}`))()});
+      if (message.type === 'send' && pane.answer !== 'typed') {
+        if (pane.answer !== 'silent') pane.send({type: 'refused', n: message.n, reason: pane.answer === 'blocked' ? 'the agent waits at a prompt' : 'the agent left the pane', ...(pane.answer === 'blocked' && {blocked: true})});
+        return;
+      }
+      if (message.n) pane.send({type: 'typed', n: message.n});
+    });
+    if (options.isReadOnly) pane.send({type: 'reads'});
+    pane.send({type: 'answers'});
+    if (options.composes !== false) pane.send({type: 'composes'});
+    pane.send(frame('live screen'));
+  });
+  await page.reload();
+  await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+  // A phone's Read view hides it.
+  await page.getByText('live screen').waitFor({state: 'attached'});
+  return pane;
+}
+
+const field = (page: Page) => page.getByRole('textbox', {name: 'Message to the agent'});
+const send = (page: Page) => page.getByRole('button', {name: 'Send', exact: true});
+const emptied = (page: Page) => page.waitForFunction(() => (document.querySelector('[data-composer] textarea') as HTMLTextAreaElement).value === '');
+const test1440 = (name: string, run: (page: Page) => Promise<void>) => test(name, () => hub.open('#tab=kanban&token=good', DESK, run));
+const test390 = (name: string, run: (page: Page) => Promise<void>) => test(name, () => hub.open('#tab=kanban&token=good', PHONE, run));
+
+test1440('Enter sends one message, Shift+Enter is a new line, a composing Enter sends nothing', async page => {
+  const pane = await open(page);
+  await field(page).click();
+  await page.keyboard.type('first');
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.type('second');
+  await field(page).dispatchEvent('keydown', {key: 'Enter', isComposing: true});
+  await field(page).dispatchEvent('keydown', {key: 'Enter', keyCode: 229});
+  assert.deepEqual(pane.sent(), []);
+  await page.keyboard.press('Enter');
+  await emptied(page);
+  assert.deepEqual(pane.said.filter(m => m.type !== 'probe').map(({n, ...rest}) => rest), [{type: 'send', text: 'first\nsecond', files: []}]);
+  // ↑ brings it back, ↓ leaves the field empty again.
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await field(page).inputValue(), 'first\nsecond');
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await field(page).inputValue(), '');
+});
+
+test1440('a refused or unconfirmed message stays with its reason, over a lost socket and a reload', async page => {
+  const pane = await open(page);
+  pane.answer = 'refused';
+  await field(page).fill('keep me');
+  await field(page).press('Enter');
+  await page.getByText('Not sent: the agent left the pane.').waitFor();
+  assert.equal(await field(page).inputValue(), 'keep me');
+
+  pane.answer = 'silent';
+  await field(page).press('Enter');
+  await arrived(pane.said, 2);
+  assert.ok(await send(page).isDisabled(), 'one at a time');
+  pane.close();
+  await page.getByText('Not confirmed as sent').waitFor();
+  assert.equal(await field(page).inputValue(), 'keep me');
+  await page.clock.runFor(2000);
+  await page.waitForFunction(() => !document.querySelector('[aria-label="Send"]')?.hasAttribute('disabled'));
+  assert.equal(pane.sockets, 2);
+  assert.equal(pane.sent().length, 2, 'nothing is sent again by itself');
+
+  // A reload with one on its way does not know how it ended.
+  await field(page).press('Enter');
+  await arrived(pane.said, 3);
+  const after = await open(page);
+  await page.getByText('Not confirmed as sent').waitFor();
+  assert.equal(await field(page).inputValue(), 'keep me');
+  assert.deepEqual(after.sent(), []);
+});
+
+test1440('while the agent waits at a prompt Enter does not send, its keys do, and the person may send anyway', async page => {
+  panes = [{...seat, state: 'blocked'}];
+  try {
+    const pane = await open(page);
+    await field(page).fill('later');
+    await field(page).press('Enter');
+    await page.getByText('The agent waits at a prompt').waitFor();
+    assert.deepEqual(pane.sent(), []);
+    for (const name of ['1', '2', '3', '↑', '↓', 'Enter', 'Esc']) await page.locator('[data-at-prompt]').getByRole('button', {name, exact: true}).click();
+    await arrived(pane.said, 7);
+    assert.deepEqual(pane.said.map(m => m.key ?? m.text), ['1', '2', '3', 'up', 'down', '\r', '\x1b']);
+    await page.getByRole('button', {name: 'Send text anyway'}).click();
+    await emptied(page);
+    assert.equal(pane.sent()[0].anyway, true);
+  } finally {
+    panes = [seat];
+  }
+});
+
+test1440('the hub may know of a prompt before the page does', async page => {
+  const pane = await open(page);
+  pane.answer = 'blocked';
+  await field(page).fill('later');
+  await field(page).press('Enter');
+  await page.getByRole('button', {name: 'Send text anyway'}).waitFor();
+  assert.equal(await field(page).inputValue(), 'later');
+  pane.answer = 'typed';
+  await page.getByRole('button', {name: 'Send text anyway'}).click();
+  await emptied(page);
+  assert.deepEqual(pane.sent().map(m => m.anyway), [undefined, true]);
+});
+
+test1440('a file goes with the message, not into the terminal', async page => {
+  await page.route('**/files?name=*', route => route.fulfill({json: {file: 'f.png', marker: '[file "n.png" af:f.png]'}}));
+  const pane = await open(page);
+  await field(page).evaluate(area => {
+    const data = new DataTransfer();
+    data.items.add(new File(['bytes'], 'n.png', {type: 'text/plain'}));
+    area.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+  });
+  await page.locator('[data-composer] [data-attached="done"]').waitFor();
+  await field(page).fill('see this');
+  await field(page).press('Enter');
+  await emptied(page);
+  assert.deepEqual(pane.said.map(({n, ...rest}) => rest), [{type: 'send', text: 'see this', files: ['f.png']}]);
+  assert.equal(await page.locator('[data-composer] [data-attached]').count(), 0);
+});
+
+test1440('the terminal keeps its keys and the focus; Alt+I goes to the composer', async page => {
+  const pane = await open(page);
+  await page.locator('[data-pane]').click();
+  await page.keyboard.type('ab');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('Control+c');
+  await arrived(pane.said, 5);
+  assert.deepEqual(pane.said.map(m => m.key ?? m.text), ['a', 'b', '\r', 'up', '\x03']);
+  await page.keyboard.press('Alt+i');
+  await page.keyboard.type('x');
+  assert.equal(await field(page).inputValue(), 'x');
+  assert.equal(pane.said.length, 5, 'nothing of it went to the pane');
+});
+
+test1440('a hub that does not take a composed message gets no composer, and Alt+I stays the program’s', async page => {
+  const pane = await open(page, {composes: false});
+  assert.equal(await page.locator('[data-composer]').count(), 0);
+  await page.locator('[data-pane]').click();
+  await page.keyboard.press('Alt+i');
+  await arrived(pane.said, 1);
+  assert.equal(pane.said[0].text, '\x1bi');
+});
+
+test1440('scrolling up at the top reads back; new output is said and the view stays; find, and back', async page => {
+  const pane = await open(page);
+  await page.locator('[data-pane]').hover();
+  await page.mouse.wheel(0, -200);
+  await page.getByText('Reading back').waitFor();
+  await page.getByText('history line 200').waitFor();
+  const top = () => page.locator('[data-read]').evaluate(node => node.parentElement!.scrollTop);
+  await page.locator('[data-read]').hover();
+  await page.mouse.wheel(0, -600);
+  await page.waitForTimeout(200);
+  const at = await top();
+  pane.send(frame('more'));
+  await page.getByRole('button', {name: 'New output'}).waitFor();
+  assert.equal(await top(), at);
+  assert.equal(pane.asked(), 1, 'read once');
+
+  await page.keyboard.press('Control+f');
+  await page.getByRole('textbox', {name: 'Find'}).fill('history line 7');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(was => document.querySelector('[data-read]')!.parentElement!.scrollTop !== was, at);
+  await page.keyboard.press('Escape');
+  await page.getByRole('textbox', {name: 'Find'}).waitFor({state: 'detached'});
+
+  await page.getByRole('button', {name: 'Jump to live'}).click();
+  await page.getByText('Reading back').waitFor({state: 'detached'});
+  await page.getByText('more').waitFor();
+  // By key too, from the terminal.
+  await page.keyboard.press('Alt+u');
+  await page.getByText('Reading back').waitFor();
+  await page.keyboard.press('Alt+u');
+  await page.getByText('Reading back').waitFor({state: 'detached'});
+  assert.ok(!pane.said.some(m => m.type === 'text'), 'nothing of it went to the pane');
+});
+
+test1440('a pane that is only read has a composer and nothing to read back', async page => {
+  const pane = await open(page, {isReadOnly: true});
+  await field(page).waitFor();
+  await page.locator('[data-pane]').hover();
+  await page.mouse.wheel(0, -200);
+  await page.waitForTimeout(300);
+  assert.equal(pane.asked(), 0);
+  await page.getByText('Orca: the screen is read about once a second.').waitFor();
+});
+
+test390('a phone reads the output wrapped, brought up to date no more often than its limit, and can see the screen', async page => {
+  let lines = `${HISTORY}\n${LONG}`;
+  const pane = await open(page, {history: () => lines});
+  await page.getByText('history line 200').waitFor();
+  const read = page.locator('[data-read]');
+  assert.equal(await read.locator('.xterm-rows').evaluate(node => getComputedStyle(node).fontSize), '13px');
+  assert.ok(await read.evaluate(node => node.parentElement!.scrollWidth <= node.parentElement!.clientWidth + 1), 'wrapped');
+  const from = pane.asked();
+  lines += '\nfresh';
+  for (let i = 0; i < 20; i++) pane.send(frame(`tick ${i}`));
+  await page.clock.runFor(2500);
+  await read.getByText('fresh').waitFor();
+  assert.ok(pane.asked() - from <= 2, `${pane.asked() - from} reads for 20 frames`);
+  // Enter is a new line here; the button sends.
+  await field(page).fill('one');
+  await field(page).press('Enter');
+  assert.deepEqual(pane.sent(), []);
+  await send(page).tap();
+  await emptied(page);
+  assert.equal(pane.sent()[0].text, 'one');
+  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await read.waitFor({state: 'detached'});
+  await page.getByText('tick 19').waitFor();
+});
+
+test390('a phone’s key row has the digits and Enter while the agent waits at a prompt', async page => {
+  panes = [{...seat, state: 'blocked'}];
+  try {
+    const pane = await open(page);
+    for (const name of ['1', '2', '3', 'Enter']) await page.getByRole('button', {name, exact: true}).tap();
+    await arrived(pane.said.filter(m => m.type === 'text') as unknown[], 0);
+    await page.waitForTimeout(200);
+    assert.deepEqual(pane.said.filter(m => m.type === 'text').map(m => m.text), ['1', '2', '3', '\r']);
+  } finally {
+    panes = [seat];
+  }
+});
+
+test1440('each agent has its own draft, and a split has one composer, of the focused pane', async page => {
+  panes = [seat, {...seat, agent: 'agent:studio/acme/a-lead', role: 'domain-lead'}];
+  try {
+    const sockets = new Map<string, Said[]>();
+    await open(page);
+    await page.unrouteAll();
+    await page.routeWebSocket(/\/board\/pane\?/, (route: WebSocketRoute) => {
+      const name = new URL(route.url()).searchParams.get('agent')!.split('/').at(-1)!;
+      const said: Said[] = [];
+      sockets.set(name, said);
+      route.onMessage(data => {
+        const message = JSON.parse(String(data)) as Said;
+        said.push(message);
+        if (message.n) route.send(JSON.stringify({type: 'typed', n: message.n}));
+      });
+      for (const type of ['answers', 'composes']) route.send(JSON.stringify({type}));
+      route.send(frame(`screen of ${name}`));
+    });
+    await page.reload();
+    await page.getByText('screen of coordinator').waitFor();
+    await field(page).fill('for the coordinator');
+    await page.getByRole('link', {name: /a-lead/}).click();
+    await page.getByText('screen of a-lead').waitFor();
+    assert.equal(await field(page).inputValue(), '');
+    await page.locator('[data-pane]').click();
+    await page.keyboard.press('Alt+d');
+    await page.getByText('screen of coordinator').waitFor();
+    assert.equal(await page.locator('[data-composer]').count(), 1);
+    await page.waitForFunction(() => (document.querySelector('[data-composer] textarea') as HTMLTextAreaElement | null)?.value === 'for the coordinator');
+    await field(page).press('Enter');
+    await emptied(page);
+    assert.equal(sockets.get('coordinator')!.filter(m => m.type === 'send').length, 1);
+    assert.equal(sockets.get('a-lead')!.filter(m => m.type === 'send').length, 0);
+  } finally {
+    panes = [seat];
+  }
+});

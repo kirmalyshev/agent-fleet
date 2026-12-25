@@ -165,7 +165,7 @@ impl Fleet {
         })
         .await;
         let mut socket = self.rig.open(LEAD, Some("shared"), None).await.unwrap();
-        assert_eq!(next(&mut socket).await, json!({"type": "answers"}));
+        hello(&mut socket).await;
         let first = screen(&mut socket, "ready").await;
         (socket, first)
     }
@@ -415,7 +415,7 @@ async fn a_tmux_window_is_resized_only_on_a_press_and_gets_its_size_back() {
     until("fitted", || fleet.tmux.size(&fleet.lead) == "90x40").await;
 
     let mut second = fleet.rig.open(LEAD, Some("shared"), None).await.unwrap();
-    assert_eq!(next(&mut second).await, json!({"type": "answers"}));
+    hello(&mut second).await;
     say(&mut second, press.clone()).await;
     let got = word(&mut second).await;
     assert_eq!(got["on"], true, "{got}");
