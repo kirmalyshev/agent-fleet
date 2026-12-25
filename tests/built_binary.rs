@@ -2250,3 +2250,14 @@ fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
     let _ = child.wait();
     assert!(said);
 }
+
+/// The test's own pipes are no person's terminal: no code is asked for, so none is printed.
+#[test]
+fn pair_prints_no_code_without_a_persons_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["pair"]);
+    assert!(!out.status.success());
+    assert_eq!(out.stdout, b"");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("in a terminal of your own"), "{said}");
+}

@@ -356,6 +356,15 @@ pub(super) fn test_peer(dir: &Path) -> (Peer, Arc<Phones>) {
     (peer, phones)
 }
 
+/// What a listening hub holds, for the hub's own tests of the operator's routes.
+#[cfg(test)]
+pub(super) fn test_door(phones: Arc<Phones>) -> Door {
+    Door {
+        phones,
+        address: "hub.example:7443".into(),
+    }
+}
+
 #[cfg(test)]
 pub(super) use routes::phone_router;
 
