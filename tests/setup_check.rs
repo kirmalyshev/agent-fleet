@@ -99,3 +99,44 @@ fn the_setup_test_waits_for_the_old_hub_and_host_and_names_what_stayed() {
     let (ok, said) = await_gone(refused, &[pid]);
     assert!(ok, "{said}");
 }
+
+/// The host is found by its command line, as `setup` types it: not by what another fleet runs.
+#[test]
+fn the_setup_test_finds_the_hosts_that_run_its_own_program_only() {
+    let script = include_str!("../scripts/setup-e2e.sh");
+    let (_, rest) = script.split_once("\nhosts() {\n").expect("hosts");
+    let (body, _) = rest.split_once("\n}\n").expect("its end");
+    let t = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    // `sh` under the program's name, running a file called as the command is: it waits on stdin.
+    let start = |dir: &std::path::Path, command: &str| {
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let program = dir.join("bin/agent-fleet");
+        if !program.exists() {
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        }
+        std::fs::write(dir.join(command), "read x\n").unwrap();
+        Command::new(program)
+            .args([command, "--session", "default"])
+            .current_dir(dir)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut running = [
+        start(t.path(), "host"),
+        start(t.path(), "hub"),
+        start(other.path(), "host"),
+    ];
+    let out = Command::new("sh")
+        .args(["-c", &format!("set -eu\nhosts() {{\n{body}\n}}\nhosts")])
+        .env("t", t.path())
+        .output()
+        .unwrap();
+    let found = String::from_utf8(out.stdout).unwrap();
+    for child in &mut running {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert_eq!(found, format!("{}\n", running[0].id()));
+}

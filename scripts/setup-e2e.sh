@@ -142,11 +142,10 @@ said "The fleet runs agents, so nothing was taken away"
 said "s-first-agent"
 [ "$(panes)" -eq "$before" ]
 
-# The host's processes, by what they run and that they run in this test's folders.
+# The host's processes, by their command line: it runs this test's own `agent-fleet`. Not by
+# their folder, which nothing can read: the host is not dumpable.
 hosts() {
-  for p in $(lsof -a -d cwd -t +D "$(cd "$t" && pwd -P)" 2>/dev/null); do
-    case "$(ps -o args= -p "$p")" in *"agent-fleet host "*) echo "$p" ;; esac
-  done
+  ps -A -ww -o pid=,args= | awk -v f="$t/bin/agent-fleet" '$2 == f && $3 == "host" { print $1 }'
 }
 # Waits until the hub's port refuses and each process given has ended, and says which did not.
 # `agent-fleet ps` cannot tell: with the hub gone it answers from the replica and succeeds.
