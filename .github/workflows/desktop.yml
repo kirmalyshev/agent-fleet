@@ -6,7 +6,7 @@ on:
   push:
     branches: [ "main" ]
     # A version tag (#1834) builds the installers of its commit; `paths` does not apply to tags.
-    tags: [ "v*" ]
+    tags: [ "[0-9]+.[0-9]+.[0-9]+" ]
     paths: &paths
       - 'desktop/**'
       - 'web/index.html'
@@ -59,6 +59,8 @@ jobs:
     timeout-minutes: 45
     env:
       TARGET: x86_64-unknown-linux-gnu
+      # On a release tag, the number the carried agent-fleet is built with (`build.rs`).
+      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
       # linuxdeploy is an AppImage itself, and the runner has no FUSE for it.
       APPIMAGE_EXTRACT_AND_RUN: "1"
     defaults:
@@ -100,13 +102,14 @@ jobs:
   # On a version tag, and on a PR with the label `mac`. Not on every push to main: the Macs are
   # few, and nothing takes an unsigned .dmg from main.
   bundle-macos:
-    if: startsWith(github.ref, 'refs/tags/v') || contains(github.event.pull_request.labels.*.name, 'mac')
+    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')
     runs-on: macos-26-intel
     # Built cold, on Intel (Dec 2026, four runs): the carried agent-fleet 9 to 20 min, the bundle
     # 4 to 7. The limits are about 1.4x the slowest. No cache: main builds none to read.
     timeout-minutes: 50
     env:
       TARGET: aarch64-apple-darwin
+      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
     defaults:
       run:
         working-directory: desktop
@@ -171,7 +174,7 @@ jobs:
   # What the signing kit checks before it takes an installer (scripts/sign/fetch.sh): their
   # SHA-256 and the build attestation. It may sign statements and runs no code of the repository.
   attest:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/')
     needs: [bundle-linux, bundle-macos, bundle-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -30,6 +30,13 @@ test('a period counts its own days, and a lead is its name', () => {
   assert.deepEqual(all.repos, [{name: 'app', n: 2}, {name: 'web', n: 1}]);
 });
 
+test('the questions the hub put under Others are one row with the small ones, and last', () => {
+  const asked = (lead: string, n: number) => ({day: '2026-03-22', lead, n});
+  const questions = [...'abcdefg'].map((name, i) => asked(`agent:h/s/${name}`, 10 - i)).concat(asked('Others', 50));
+  assert.deepEqual(didOf({...did, questions}, 'all').leads.map(l => [l.name, l.n]), [['a', 10], ['b', 9], ['c', 8], ['d', 7], ['e', 6], ['Others', 59]]);
+  assert.deepEqual(didOf({...did, questions: [asked('Others', 2)]}, 'all').leads, [{name: 'Others', n: 2}]);
+});
+
 test('the hours are of everyone, the unexplained ones not of a lead, and none from an older hub', () => {
   assert.deepEqual(didOf(did, 'all').waiting, {you: 2, lead: 0, ci: 1, unknown: 2});
   assert.equal(didOf({...did, since: {merges: '2026-03-01'}, waits: undefined}, 'all').waiting, null);
@@ -40,4 +47,10 @@ test('past sixty days the columns are weeks, and every merge is in one', () => {
   assert.ok(all.columns[0].weekly && all.columns.length <= 14);
   assert.equal(all.columns.reduce((n, c) => n + c.total, 0), all.merged);
   assert.deepEqual([48, 360].map(minutes), ['48 min', '6 h']);
+});
+
+test("the operator's questions are those answered and taken back, and this week is set against the one before", () => {
+  const all = didOf(didOfDays(90), '7').answers!;
+  assert.deepEqual([all.answered, all.back, all.open, all.week, all.before], [21, 3, 2, 3, 2]);
+  assert.equal(didOf({...did, answers: undefined}, 'all').answers, null);
 });

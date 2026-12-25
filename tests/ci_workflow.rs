@@ -76,7 +76,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 34"),
+            .any(|line| line == "    timeout-minutes: 44"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -85,8 +85,9 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the Intel times without a cache measured in #1519; together they fit the job's 34.
-    for (name, limit) in [("Clippy", 10), ("Run tests", 22)] {
+    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 25 Dec); together
+    // they fit the job's 44.
+    for (name, limit) in [("Clippy", 10), ("Run tests", 32)] {
         assert!(
             step(macos, name)
                 .lines()
@@ -98,7 +99,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         step(macos, "Clippy")
             .lines()
-            .any(|line| line.trim() == "if: startsWith(github.ref, 'refs/tags/v')")
+            .any(|line| line.trim() == "if: startsWith(github.ref, 'refs/tags/')")
     );
 }
 
@@ -126,6 +127,25 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
+}
+
+/// #2003: a release tag is `0.1.2`. The three workflows a tag starts take the same pattern, which
+/// no `build-…` tag matches, so a condition only asks whether it was a tag.
+#[test]
+fn the_workflows_a_release_tag_starts_take_one_pattern_and_no_v() {
+    for name in ["rust", "desktop", "tmux-mac"] {
+        let path = format!(
+            "{}/.github/workflows/{name}.yml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let tags: Vec<&str> = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("tags:"))
+            .collect();
+        assert_eq!(tags, ["    tags: [ \"[0-9]+.[0-9]+.[0-9]+\" ]"], "{name}");
+        assert!(!text.contains("refs/tags/v"), "{name}");
+    }
 }
 
 /// #2003: the programs Homebrew gets carry the number of the release, not `Cargo.toml`'s.
@@ -573,11 +593,10 @@ fn release_step(name: &str, gh: &str, env: &[(&str, &str)]) -> (i32, String) {
 #[test]
 fn a_tag_is_released_only_when_it_is_the_crates_version_on_main() {
     let text = workflow();
-    assert!(text.contains("    tags: [ \"v*\" ]\n"));
     let release = job(&text, "release");
     assert!(
         release
-            .contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&\n")
+            .contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&\n")
     );
     for need in [
         "clippy",
@@ -604,12 +623,14 @@ fn a_tag_is_released_only_when_it_is_the_crates_version_on_main() {
         ];
         release_step("The tag is the crate's version, on main", gh, &env).0
     };
-    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let tag = env!("CARGO_PKG_VERSION");
     assert_eq!(check(tag, "behind"), 0);
     assert_eq!(check(tag, "identical"), 0);
     assert_eq!(check(tag, "ahead"), 1, "not merged");
     assert_eq!(check(tag, "diverged"), 1, "not merged");
-    assert_eq!(check("v999.0.0", "behind"), 1, "another version");
+    assert_eq!(check("999.0.0", "behind"), 1, "another version");
+    let v = concat!("v", env!("CARGO_PKG_VERSION"));
+    assert_eq!(check(v, "behind"), 1, "a release tag has no v");
 }
 
 #[test]
@@ -776,7 +797,9 @@ setsid sh -c "sleep 4; : >'$d/done'" & exec sleep 60"#;
 fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
     let text = workflow();
     let homebrew = job(&text, "homebrew");
-    assert!(homebrew.contains("startsWith(github.ref, 'refs/tags/v')"));
+    assert!(homebrew.contains("startsWith(github.ref, 'refs/tags/')"));
+    // `current`, which the proof waits for: the address the formula script writes.
+    assert!(homebrew.contains("/releases/download/$version/"));
     assert!(homebrew.contains("\n    environment: homebrew-tap\n"));
     let (before, push) = homebrew
         .split_once("    - name: Push it to the tap\n")
@@ -938,4 +961,147 @@ fn the_rebuild_script_builds_with_the_pinned_bun_only() {
     fake(&bin, "1.2.3");
     fake(&installed, "1.0.0");
     assert_eq!(run(&[]), (true, String::new()));
+}
+
+/// What `scripts/web-shard-skip.sh` says of a pull request whose merge commit adds `change`
+/// (path, new content; `None` removes it) to its base: whether it skips, and what it printed.
+fn web_skip(event: &str, change: &[(&str, Option<&str>)]) -> (bool, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    let write = |path: &str, content: &str| {
+        let file = repo.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    };
+    git(&["init", "-q", "-b", "main"]);
+    write("web/src/a.ts", "export const a = 1;\n");
+    write("src/hub.rs", "// hub\n");
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "base"]);
+    git(&["checkout", "-qb", "change"]);
+    for (path, content) in change {
+        match content {
+            Some(content) => write(path, content),
+            None => std::fs::remove_file(repo.join(path)).unwrap(),
+        }
+    }
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "change", "--allow-empty"]);
+    git(&["checkout", "-q", "main"]);
+    git(&["merge", "-q", "--no-ff", "-m", "merge", "change"]);
+    web_skip_in(&repo, event)
+}
+
+fn web_skip_in(at: &Path, event: &str) -> (bool, String) {
+    let output = at.parent().unwrap().join("output");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/web-shard-skip.sh");
+    let out = Command::new("sh")
+        .arg(script)
+        .current_dir(at)
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_OUTPUT", &output)
+        .env("GIT_CEILING_DIRECTORIES", at.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8(out.stdout).unwrap();
+    let skip = std::fs::read_to_string(&output).unwrap_or_default() == "skip=true\n";
+    (skip, said)
+}
+
+#[test]
+fn the_web_shards_skip_only_a_change_of_files_they_are_known_not_to_read() {
+    let unread = [
+        ("src/hub.rs", Some("// other\n")),
+        ("src/cli/new.rs", Some("x")),
+        ("tests/x.rs", Some("x")),
+        ("docs/GUIDE.md", Some("x")),
+        ("Cargo.lock", Some("x")),
+        ("README.md", Some("x")),
+    ];
+    let (skip, said) = web_skip("pull_request", &unread);
+    assert!(skip && said.contains("skipped"), "{said}");
+    for path in [
+        "web/src/a.ts",
+        "web/new",
+        "src/board-next.html",
+        "src/board-term.js",
+        "src/board-next.licenses.md",
+        "src/board-csp.txt",
+        ".github/workflows/rust.yml",
+        "scripts/web-shard-skip.sh",
+        ".gitattributes",
+        "package.json",
+        "newdir/README.md",
+        "src/two\nlines",
+    ] {
+        // One file they read, or do not know of, among ones they do not.
+        let mut change = unread.to_vec();
+        change.push((path, Some("x")));
+        let (skip, said) = web_skip("pull_request", &change);
+        assert!(!skip, "{path:?}: {said}");
+    }
+    // A file moved out of web/ is still a change of web/.
+    let moved = [
+        ("web/src/a.ts", None),
+        ("src/a.ts", Some("export const a = 1;\n")),
+    ];
+    let (skip, said) = web_skip("pull_request", &moved);
+    assert!(!skip && said.contains("web/src/a.ts"), "{said}");
+}
+
+#[test]
+fn the_web_shards_run_when_the_change_cannot_be_read() {
+    let change = [("tests/x.rs", Some("x"))];
+    for event in ["push", "workflow_dispatch", ""] {
+        let (skip, said) = web_skip(event, &change);
+        assert!(!skip && said.contains("not a pull request"), "{said}");
+    }
+    let (skip, said) = web_skip("pull_request", &[]);
+    assert!(!skip && said.contains("no changed file"), "{said}");
+    // Not a repository at all, and a commit with one parent.
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("nothing");
+    std::fs::create_dir(&bare).unwrap();
+    let (skip, said) = web_skip_in(&bare, "pull_request");
+    assert!(!skip && said.contains("not a merge commit"), "{said}");
+}
+
+/// Every step of a shard after the question leaves itself out on a skip, and the checkout holds
+/// each file the script calls read.
+#[test]
+fn a_skipping_shard_runs_no_later_step_and_checks_out_what_the_script_calls_read() {
+    let text = workflow();
+    let shards = job(&text, "web-shard");
+    let (before, after) = shards
+        .split_once("run: ../scripts/web-shard-skip.sh\n")
+        .expect("the question");
+    for step in after
+        .split("\n    - ")
+        .filter(|s| s.contains("timeout-minutes"))
+    {
+        assert!(
+            step.contains("steps.change.outputs.skip != 'true'"),
+            "{step}"
+        );
+    }
+    let script = include_str!("../scripts/web-shard-skip.sh");
+    let (_, read) = script
+        .split_once("shards' sparse checkout has the same.\n")
+        .expect("the list");
+    let (read, _) = read.split_once(')').expect("its end");
+    for file in read.split('|').map(str::trim) {
+        assert!(before.contains(&format!("          /{file}\n")), "{file}");
+    }
 }

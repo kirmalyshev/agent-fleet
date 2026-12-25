@@ -29,11 +29,16 @@ that accepts it. No reply is no.
 **After the yes:** build only what was accepted, in one DRAFT pull request. Never merge it and
 never mark it ready.
 
-- The fleet reaches the repository's own commands by configuration: `ready` and `retire` (the
-  path of a script in the repository) and `[sweep] clean` and `left` (a command line, read from a
-  `.agent-fleet/fleet.toml` committed on the default branch). Where a key cannot reach a command
-  without a new file, say so instead of working round it. Never add a `.agent-fleet/fleet.toml`
-  (it replaces the person's own).
+- The fleet reaches the repository's own commands by configuration, so a repository that has
+  them needs no new script: `ready` and `retire` take a program of the repository and arguments
+  (`"./dev retire"`; no shell; the worktree's path comes after them), `[sweep] clean` and `left` a
+  list (`["./dev", "clean"]`). They go in `.agent-fleet/fleet.toml`, committed on the default
+  branch. Holding only `ready`, `retire`, `[sweep]` and `[heavy]`, it adds to the machine's file;
+  with any other key it replaces that file, so add none. It is a file too: a proposal of its own
+  unless the repository has one.
+- Before a `retire` command the fleet refuses uncommitted changes, unpushed work in a repository
+  or submodule inside the tree, and a tree an agent or a shell stands in. A locked tree and commits
+  on no branch are the command's to refuse.
 - A script found by its place is `.agent-fleet/ready.sh`, `retire.sh`, `clean.sh` or `left.sh`;
   `agent-fleet repo sample --print <ready|retire|clean|left>` says what the fleet passes each and
   what it must still refuse. It only calls the repository's tools, in under 30 lines.

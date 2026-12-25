@@ -52,7 +52,8 @@ test('the title is the second column, and each header sorts, again the other way
       await tab.keyboard.press('Enter');
       await reads(tab, down);
       assert.equal(await header(tab, name).getAttribute('aria-sort'), 'descending');
-      assert.equal(await button.getAttribute('aria-label'), `Sort by ${name}, sorted descending`);
+      // Astryx 0.7.36 names the button by its column; the direction is the header's `aria-sort`.
+      await header(tab, name).getByRole('button', {name, exact: true}).waitFor();
       await addressed(tab, `#tasks/sort=-${key}`);
     };
     await press('Title', 'alpha beta gamma', 'gamma beta alpha', 'title');

@@ -5,7 +5,7 @@ on:
     branches: [ "main" ]
     # A version tag makes a release (#1834): the same jobs build its programs, `release` puts
     # them out.
-    tags: [ "v*" ]
+    tags: [ "[0-9]+.[0-9]+.[0-9]+" ]
   pull_request:
     branches: [ "main" ]
     # `labeled`: so that adding `mac` starts the run that has the macOS job.
@@ -138,8 +138,9 @@ jobs:
     # 432 s and tests 954 s, 24 min for the job. The limits are about 1.4x those times, and the
     # job's covers both steps and the setup: 1.4x those 24 min. A frozen machine runs past a
     # step's limit and only this one ends it, holding one of the few Macs until then: 15 of 381
-    # jobs did in 2 days (#1563).
-    timeout-minutes: 34
+    # jobs did in 2 days (#1563). Since then the test step alone outgrew its 22 min on a slow
+    # machine; see at the step. The job's covers it, a tag's Clippy and the setup.
+    timeout-minutes: 44
     # No incremental results: they make each cache several times larger, the 10 GB are shared,
     # and this job comes after the merge (#1525).
     env:
@@ -163,11 +164,14 @@ jobs:
     # For a version tag only (#2003): it was 4 to 9 of the job's minutes on main, and
     # `clippy-mac` lints the same target on Linux, on every PR and every merge.
     - name: Clippy
-      if: startsWith(github.ref, 'refs/tags/v')
+      if: startsWith(github.ref, 'refs/tags/')
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
+    # 25 Dec, seven runs of this step: 885, 980, 1128, 1204 and 1289 s, then 1325 and 1333 s cut
+    # off at 22 min with no test failed. Compile (449 to 729 s) and unit tests (343 to 491 s)
+    # move together: the machine's speed. About 1.4 times the slowest.
     - name: Run tests
-      timeout-minutes: 22
+      timeout-minutes: 32
       run: cargo test --verbose
     # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
     # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.
@@ -215,19 +219,43 @@ jobs:
       run:
         working-directory: web
     steps:
+    # Only what the shards read and what this job runs (#1563), so a test that starts to read
+    # anything else fails in its own pull request. Two commits deep: the change is what the merge
+    # commit adds to its first parent.
     - uses: actions/checkout@v4
       timeout-minutes: 3
+      with:
+        fetch-depth: 2
+        sparse-checkout-cone-mode: false
+        sparse-checkout: |
+          /web/
+          /.github/
+          /.gitattributes
+          /scripts/playwright-install.sh
+          /scripts/web-shard-skip.sh
+          /src/board-next.html
+          /src/board-term.js
+          /src/board-next.licenses.md
+          /src/board-csp.txt
+    # A change they cannot see leaves the other steps out. A skipped step, not a skipped job:
+    # `web` counts the job.
+    - id: change
+      timeout-minutes: 1
+      run: ../scripts/web-shard-skip.sh
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
     # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
       with:
         node-version: 22
     # The installed packages as they are, for one lock file: restored, there is nothing to install.
     - id: modules
+      if: steps.change.outputs.skip != 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       timeout-minutes: 3
       continue-on-error: true
@@ -235,26 +263,29 @@ jobs:
         path: web/node_modules
         key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/bun.lock') }}
     - name: Install the web packages
-      if: steps.modules.outputs.cache-hit != 'true'
+      if: steps.change.outputs.skip != 'true' && steps.modules.outputs.cache-hit != 'true'
       timeout-minutes: 5
       run: bun install --frozen-lockfile
     # The committed page is what `web/` builds, so `cargo build` needs no Bun or Node (#1253).
     - name: Build
-      if: matrix.shard == 3
+      if: steps.change.outputs.skip != 'true' && matrix.shard == 3
       timeout-minutes: 3
       run: bun run build
     - name: The committed page is fresh
-      if: matrix.shard == 3
+      if: steps.change.outputs.skip != 'true' && matrix.shard == 3
       timeout-minutes: 1
       run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md
     - uses: ./.github/actions/playwright-cache
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
       continue-on-error: true
     # No `--with-deps`: the runner has the browser's libraries; it would add only fonts.
     - name: Install the test browser
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
       run: ../scripts/playwright-install.sh
     - name: Tests
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
       run: bun run test:shard -- ${{ matrix.shard }}
 
@@ -572,7 +603,7 @@ jobs:
   # only. Like `publish`, it may write and runs no code of the crate or its dependencies.
   release:
     if: >-
-      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
       needs.clippy.result == 'success' &&
       needs.test.result == 'success' &&
       needs.build-macos.result == 'success' &&
@@ -601,7 +632,7 @@ jobs:
       run: |
         version=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$GITHUB_SHA" |
           sed -n '/^\[package\]/,/^$/s/^version = "\(.*\)"$/\1/p')
-        if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+        if [ "$GITHUB_REF_NAME" != "$version" ]; then
           echo "::error::the tag is $GITHUB_REF_NAME and Cargo.toml says version $version"
           exit 1
         fi
@@ -640,7 +671,7 @@ jobs:
   # Without the key the job says so and the hand steps in CONTRIBUTING.md stand.
   homebrew:
     if: >-
-      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
       needs.release.result == 'success'
     needs: [release]
     runs-on: ubuntu-24.04
@@ -673,14 +704,14 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        version=${GITHUB_REF_NAME#v}
+        version=$GITHUB_REF_NAME
         tap="$RUNNER_TEMP/tap"
         gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -D "$RUNNER_TEMP/release"
         git clone -q "https://github.com/$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" "$tap"
         git -C "$tap" config user.name 'github-actions[bot]'
         git -C "$tap" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         scripts/homebrew-tap-update.sh "$version" "$RUNNER_TEMP/release/SHA256SUMS" "$tap"
-        if grep -q "/releases/download/v$version/" "$tap/Formula/agent-fleet.rb"; then
+        if grep -q "/releases/download/$version/" "$tap/Formula/agent-fleet.rb"; then
           echo "current=true" >>"$GITHUB_OUTPUT"
         fi
     - name: Push it to the tap
@@ -716,7 +747,7 @@ jobs:
         if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"; fi
         brew install kirmalyshev/tap/agent-fleet
         brew test kirmalyshev/tap/agent-fleet
-        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet ${GITHUB_REF_NAME#v} "
+        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet $GITHUB_REF_NAME "
 
   # Each push to main saves a full set of Rust caches, so a few merges fill the 10 GB and the one
   # read least, the Mac's, is dropped (#1563). Only the newest 2 of each job stay. It may delete,

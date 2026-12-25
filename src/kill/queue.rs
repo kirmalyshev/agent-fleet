@@ -336,8 +336,11 @@ mod tests {
         let idle = || crate::heavy::Measure {
             load_per_core: 0.0,
             memory_free: None,
+            memory_total: 0,
             swap_used: 0,
             swap_total: 0,
+            swap_counts: true,
+            pressed: false,
         };
         let mut register = || Ok(std::process::id());
         crate::heavy::take(&root, &rule, &me, &idle, &mut register, &chrono::Utc::now).unwrap();

@@ -30,7 +30,7 @@ is unsigned for now.
 
 ## Each release
 
-The release itself is CI's: a maintainer pushes the tag `v<version>` ([CONTRIBUTING.md](../../CONTRIBUTING.md#releases)).
+The release itself is CI's: a maintainer pushes the tag `<version>` ([CONTRIBUTING.md](../../CONTRIBUTING.md#releases)).
 The version in `desktop/Cargo.toml` is raised with the fleet's (a test says so). CI keeps the
 installers 7 days; after that `gh run rerun <run>` builds them again.
 
@@ -57,7 +57,7 @@ connect to yours.
 Then:
 
 ```sh
-scripts/sign/publish.sh ~/agent-fleet-release v<version>
+scripts/sign/publish.sh ~/agent-fleet-release <version>
 ```
 
 and the folder can be deleted.

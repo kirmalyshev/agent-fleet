@@ -124,6 +124,14 @@ pub(crate) use os::{started, started_exact};
 /// `pid`'s start as a stepped clock leaves it alone.
 pub(crate) use os::boot_start;
 
+/// Whether swap that is nearly full says the machine is short of memory: no where the system
+/// makes swap as it needs it, so that it always looks nearly full.
+pub(crate) use os::full_swap_is_a_shortage;
+
+/// Whether the system itself says right now that memory is short. No where it says no such
+/// thing, or cannot be asked.
+pub(crate) use os::memory_pressed;
+
 /// One look at `pid`, for the price of a small file: `None` also where there is no such file.
 pub(crate) use os::glance;
 
@@ -169,6 +177,10 @@ pub(crate) use os::mounts;
 
 /// Whether `path` is on a filesystem in memory.
 pub(crate) use os::in_memory;
+
+/// Whether removing a file under a path frees the blocks it is counted with: false where a
+/// filesystem lets two files share them without a hard link, a clone or a reflink (#2102).
+pub(crate) use os::frees_its_blocks;
 
 /// The fleet's data folder as a process with this environment spells it. A relative path in it
 /// proves nothing.

@@ -13,24 +13,7 @@ import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {useTheme} from '@astryxdesign/core/theme';
 import {
-  Activity,
-  Bell,
-  Bot,
-  Boxes,
-  CircleAlert,
-  Ellipsis,
-  FolderGit2,
-  Inbox,
-  KanbanSquare,
-  ListChecks,
-  ListTree,
-  LogOut,
-  Moon,
-  Server,
-  Ship,
-  SquareTerminal,
-  Sun,
-  type LucideIcon,
+  Activity, Bell, Bot, Boxes, ChartColumn, CircleAlert, Ellipsis, FolderGit2, Inbox, KanbanSquare, ListChecks, ListTree, LogOut, Moon, Server, Ship, SquareTerminal, Sun, type LucideIcon,
 } from 'lucide-react';
 import {TABS, type Address, type Tab} from './address.ts';
 import {Alerts} from './Alerts.tsx';
@@ -44,6 +27,7 @@ import {DoorbellsTab} from './tabs/Doorbells.tsx';
 import {FlowTab} from './tabs/Flow.tsx';
 import {HostsTab} from './tabs/Hosts.tsx';
 import {ResourcesTab} from './tabs/Resources.tsx';
+import {StatsTab} from './tabs/Stats.tsx';
 import {TreeTab} from './tabs/Tree.tsx';
 import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
@@ -73,6 +57,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   tasks: {label: 'Tasks', icon: ListChecks},
   resources: {label: 'Resources', icon: Boxes},
   findings: {label: 'Findings', icon: CircleAlert},
+  stats: {label: 'Stats', icon: ChartColumn},
   flow: {label: 'Flow', icon: Activity},
   doorbells: {label: 'Doorbells', icon: Bell},
   hosts: {label: 'Hosts', icon: Server},
@@ -88,6 +73,7 @@ const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {Vi
   tasks: {View: Tasks},
   findings: {View: Findings, width: 1000},
   resources: {View: ResourcesTab},
+  stats: {View: StatsTab},
   flow: {View: FlowTab},
   doorbells: {View: DoorbellsTab},
   hosts: {View: HostsTab},
@@ -361,7 +347,7 @@ export function Frame({
                     icon={VIEWS[id].icon}
                     href={`#${tabAddress(id)}`}
                     isSelected={id === tab}
-                    endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'warning' : 'neutral'} />}
+                    endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'error' : 'neutral'} />}
                   />
                 </Hinted>
               );

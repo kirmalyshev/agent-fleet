@@ -6,6 +6,7 @@ import {after, before, suite, test} from 'node:test';
 import {type Browser, type Locator, type Page} from 'playwright';
 import {arrived, fakeHub} from './fakeHub.ts';
 import {engine} from './engine.ts';
+import {still} from './still.ts';
 
 let browser: Browser;
 before(async () => {
@@ -51,7 +52,7 @@ async function open(width: number, options: string[], run: (page: Page, hub: Hub
   }
 }
 
-const box = async (l: Locator) => (await l.boundingBox())!;
+const box = async (l: Locator) => (await still(l.page()), (await l.boundingBox())!);
 const options = (card: Locator, of: string[]) => of.map(o => card.getByRole('listitem').filter({has: card.page().getByText(o.split(' — ')[0], {exact: true})}));
 const send = (card: Locator) => card.getByRole('button', {name: 'Send', exact: true});
 

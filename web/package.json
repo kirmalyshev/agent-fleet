@@ -12,8 +12,8 @@
     "picture:disk": "bun test/diskPicture.ts"
   },
   "dependencies": {
-    "@astryxdesign/core": "0.7.5",
-    "@astryxdesign/theme-stone": "0.7.5",
+    "@astryxdesign/core": "0.7.36",
+    "@astryxdesign/theme-stone": "0.7.36",
     "@fontsource-variable/figtree": "5.3.1",
     "@fontsource-variable/jetbrains-mono": "5.3.1",
     "@stylexjs/stylex": "0.19.1",
@@ -25,11 +25,12 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@astryxdesign/cli": "0.7.5",
+    "@astryxdesign/cli": "0.7.36",
     "@types/node": "24.19.2",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.2.1",
+    "lightningcss": "1.33.0",
     "playwright": "1.64.1",
     "typescript": "7.0.2",
     "vite": "8.3.5"

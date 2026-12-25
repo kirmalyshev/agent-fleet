@@ -1554,6 +1554,21 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
     assert_eq!(spools(home.path()), Vec::<std::path::PathBuf>::new());
 }
 
+/// `agent-fleet` whose ticket has stood in the queue under `root` for years, so that it goes
+/// while no heavy job runs, however short of memory this machine is: a waiter keeps the ticket it
+/// finds, and `exec` keeps the pid the ticket names.
+fn waited(root: &Path) -> Command {
+    let mut c = Command::new("sh");
+    c.args([
+        "-c",
+        r#"mkdir -p "$1" && echo $$ >"$1/1.$$" && shift && exec "$@""#,
+        "sh",
+    ])
+    .arg(root.join("heavy.waiting"))
+    .arg(env!("CARGO_BIN_EXE_agent-fleet"));
+    c
+}
+
 /// `run --heavy` with no `[heavy]` section in the machine's fleet.toml runs at once, in the
 /// foreground: the command's stdout and exit code pass straight through. `AGENT_FLEET_HOME`
 /// and `AGENT_FLEET_CONFIG_DIR` name the data and config dirs on every platform (XDG paths
@@ -1590,7 +1605,7 @@ fn run_heavy_queues_on_the_machine_dir() {
     let cfg = home.path().join("config");
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = waited(&home.path().join("data"))
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
         .env("HOME", home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
@@ -1632,7 +1647,7 @@ fn a_nested_run_heavy_runs_inside_its_parents_admission() {
     let cfg = home.path().join("config");
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let mut child = waited(&home.path().join("data"))
         .args(["run", "--heavy", "--", "sh", "-c"])
         .arg(r#""$BIN" run --heavy -- sh -c 'exit 7'"#)
         .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
@@ -1667,7 +1682,7 @@ fn a_nested_run_heavy_detach_is_refused() {
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
     let errf = home.path().join("stderr");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let mut child = waited(&home.path().join("data"))
         .args(["run", "--heavy", "--", "sh", "-c"])
         .arg(r#""$BIN" run --heavy --detach -- sleep 30"#)
         .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
@@ -1715,7 +1730,7 @@ fn run_heavy_reads_the_machines_root_config_for_a_named_instance() {
         )
         .unwrap();
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = waited(&home.path().join("data"))
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
         .env("HOME", home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data/instances/inst"))
@@ -2260,4 +2275,41 @@ fn pair_prints_no_code_without_a_persons_terminal() {
     assert_eq!(out.stdout, b"");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("in a terminal of your own"), "{said}");
+}
+
+/// `merge --batch` takes the checkout a host serves by `--repo`, and without one refuses before
+/// it looks at any PR, in a dry run too.
+#[test]
+fn a_batch_finds_a_checkout_known_only_by_the_hosts_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let dry = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args([
+                "--as",
+                "agent:h/s/a",
+                "merge",
+                "--batch",
+                "o/r",
+                "--dry-run",
+            ])
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
+            .env("AGENT_FLEET_HOME", &data)
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
+            .env_remove("AGENT_FLEET_TOKEN_FILE")
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "there is no hub: {out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let refused = "not in a checkout of o/r, and o/r is not connected";
+    let err = dry();
+    assert!(err.contains(refused), "{err}");
+    let served = format!("{{\"o/r\":\"{}\"}}", home.path().display());
+    std::fs::write(data.join("served-repos.json"), served).unwrap();
+    let err = dry();
+    assert!(!err.contains(refused), "{err}");
 }

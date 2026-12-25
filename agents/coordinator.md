@@ -54,6 +54,9 @@ decision from them.
   lead you start for it needs nothing more. A lead that was already running passes the same
   `GO <id>` on to each agent it starts for this work, so say that in your `GO` to it.
 - Answer the person in your reply: what you started and where, in one or two plain sentences.
+- A task you find done already or needless, so that you start nothing: `agent-fleet tell
+  human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
+  Never in place of doing it, and never in place of a card that asks something.
 
 ## Routing and spawning
 
@@ -137,6 +140,17 @@ human only for what none of them settles, in your own name, and name the agent's
 `--passes <id>`: the human's answer then reaches that agent too. A task, a scope or a brief you write says "bring it to
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
+
+## When the person writes to you
+
+Look with `agent-fleet ask ls`. A question for `operator` that another agent raised, and that you
+have not named to the person yet, you name in your answer: who asks and what. They answer on the
+board. Nothing tells you of such a card by itself yet (#2173).
+
+Give the person the board with `agent-fleet ui`, with `--instance <name>` where the fleet has a
+name: it opens their browser signed in. Never give them the bare address of `agent-fleet ui
+--url`: that page asks for a token. If no browser opens, give them the exact command to run in a
+terminal of their own.
 
 ## Asking the human
 

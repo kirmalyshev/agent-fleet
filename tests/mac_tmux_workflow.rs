@@ -15,7 +15,7 @@ fn it_runs_daily_by_hand_and_on_a_release_never_on_main_or_a_pr() {
     for trigger in [
         "  schedule:\n",
         "  workflow_dispatch:\n",
-        "    tags: [ \"v*\" ]\n",
+        "    tags: [ \"[0-9]+.[0-9]+.[0-9]+\" ]\n",
     ] {
         assert!(on.contains(trigger), "{trigger}");
     }
