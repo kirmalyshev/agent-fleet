@@ -1696,15 +1696,17 @@ async fn dead_owner_panes(
         return Vec::new();
     }
     let tree = crate::scan::real(wt);
+    let stands = |p: &crate::platform::Proc| {
+        p.cwd
+            .as_deref()
+            .is_some_and(|c| crate::scan::inside(c, &tree))
+    };
     // No mux is asked unless a shell stands in the tree.
-    let stands = procs.0.values().any(|p| {
-        !p.zombie
-            && crate::sweep::bare_shell(p)
-            && p.cwd
-                .as_deref()
-                .is_some_and(|c| crate::scan::inside(c, &tree))
-    });
-    if !stands {
+    if !procs
+        .0
+        .values()
+        .any(|p| !p.zombie && crate::sweep::bare_shell(p) && stands(p))
+    {
         return Vec::new();
     }
     let repo = serde_json::json!({ "cwd": plan.checkout });
@@ -1752,7 +1754,9 @@ async fn dead_owner_panes(
         let Some(pid) = shell_of(mux, pane).await else {
             continue;
         };
-        if crate::sweep::idle_shell(procs, pid, &BTreeSet::from([pid]))
+        // Only a shell that stands in the tree holds it: a second pane may be elsewhere.
+        if procs.0.get(&pid).is_some_and(&stands)
+            && crate::sweep::idle_shell(procs, pid, &BTreeSet::from([pid]))
             && crate::sweep::untyped_since(crate::platform::terminal_input(pid), ended)
         {
             out.push((pid, pane.to_string()));
@@ -6685,8 +6689,14 @@ profile = "p"
     }
 
     /// A herdr after a restart: the down agent's tree open in window `w1`, labelled `label`,
-    /// with one bare pane `p2` whose shell is `bare`'s.
-    fn herdr_restored(dir: &Path, wt: &Path, label: &'static str, bare: Shell) -> (Mux, Calls) {
+    /// with a bare pane `p2` whose shell is `bare`'s and a bare pane `p3` whose shell is `aside`.
+    fn herdr_restored(
+        dir: &Path,
+        wt: &Path,
+        label: &'static str,
+        bare: Shell,
+        aside: u32,
+    ) -> (Mux, Calls) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let sock = dir.join("restored.sock");
         let l = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -6716,9 +6726,11 @@ profile = "p"
                     ]}),
                     "pane.list" => serde_json::json!({ "panes": [
                         { "pane_id": "p2", "workspace_id": "w1", "agent": null },
+                        { "pane_id": "p3", "workspace_id": "w1", "agent": null },
                     ]}),
-                    "pane.process_info" if pane == "p2" => {
-                        serde_json::json!({ "process_info": { "shell_pid": shell } })
+                    "pane.process_info" if pane == "p2" || pane == "p3" => {
+                        let pid = if pane == "p2" { shell } else { Some(aside) };
+                        serde_json::json!({ "process_info": { "shell_pid": pid } })
                     }
                     "pane.close" => {
                         if pane == "p2"
@@ -6771,29 +6783,42 @@ profile = "p"
                 )
                 .into_event(),
             );
+            let on = |pty: &crate::platform::pty::Pty, dir: &Path, at| {
+                let child = std::process::Command::new("sh")
+                    .current_dir(dir)
+                    .stdin(pty.side())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                pty.read_at(at);
+                child
+            };
             let pty = crate::platform::pty::Pty::open();
             let child = match read_at {
-                Some(at) => {
-                    let child = std::process::Command::new("sh")
-                        .current_dir(&f.wt)
-                        .stdin(pty.side())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                        .unwrap();
-                    pty.read_at(at);
-                    child
-                }
+                Some(at) => on(&pty, &f.wt, at),
                 None => standing_in(&f.wt),
             };
+            // Another shell of the window, never typed into, in a directory of its own.
+            let elsewhere = tempfile::tempdir().unwrap();
+            let other = crate::platform::pty::Pty::open();
+            let long_ago = std::time::SystemTime::UNIX_EPOCH + hour;
+            let aside = on(&other, elsewhere.path(), long_ago);
             let bare: Shell = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
-            let (sock, calls) = herdr_restored(f.co.parent().unwrap(), &f.wt, label, bare.clone());
+            let dir = f.co.parent().unwrap();
+            let (sock, calls) = herdr_restored(dir, &f.wt, label, bare.clone(), aside.id());
             let nothing = || None;
             let d = run_here(&here_with(&f, &s, &sp, sock, &nothing)).await;
             if let Some(c) = bare.lock().unwrap().take() {
                 end(c);
             }
-            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p2");
+            end(aside);
+            let closed = |pane| calls.lock().unwrap().iter().any(|c| c == pane);
+            assert!(
+                !closed("pane.close p3"),
+                "{label}: a shell elsewhere is not the tree's"
+            );
+            let closed = closed("pane.close p2");
             assert_eq!(closed, goes, "{label} {read_at:?}: {}", d.text);
             assert_eq!(!f.wt.exists(), goes, "{label} {read_at:?}: {}", d.text);
         }
