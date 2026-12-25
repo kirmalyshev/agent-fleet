@@ -160,6 +160,7 @@ await step('08b-temporary-many-opens', async () => {
     await onScreen('home');
     await openHub('demo-b');
     await onBoard(`no board at open ${i}`, 30000);
+    await until(`return !!document.querySelector('button[aria-label="Hubs"]')`, `no button at open ${i}`);
     await toHubs();
   }
   await openHub('demo-a');

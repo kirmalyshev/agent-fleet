@@ -25,4 +25,5 @@ if [ "$system" = ios ]; then
   cp "$HOME"/Library/Logs/DiagnosticReports/agent-fleet*.ips "$work/out/" 2>/dev/null || true
   xcrun simctl spawn "$UDID" log show --last 30m --style compact --predicate 'process == "agent-fleet"' 2>/dev/null | tail -3000 >"$work/out/app-log.txt" || true
 fi
+[ "$system" != ios ] || cp "$(xcrun simctl get_app_container "$UDID" io.github.kirmalyshev.agentfleet.phone data)/tmp/panic.txt" "$work/out/" || true
 exit $status
