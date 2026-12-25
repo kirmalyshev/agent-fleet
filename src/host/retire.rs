@@ -3542,8 +3542,11 @@ mod tests {
         let (_co3, wt3) = repo_tree(&root, "inplace");
         let (co4, wt4) = repo_tree(&root, "foreign");
         let (_co5, wt5) = repo_tree(&root, "live");
+        let (co6, wt6) = repo_tree(&root, "typed");
         spawned("agent:h/s/dv", "dv", &wt1, false, false);
         down("agent:h/s/dv");
+        spawned("agent:h/s/ty", "ty", &wt6, false, false);
+        down("agent:h/s/ty");
         spawned("agent:h/s/lead2", "lead2", &wt2, false, false);
         down("agent:h/s/lead2");
         host.replica
@@ -3564,12 +3567,13 @@ mod tests {
         .await;
         // A bare pane's shell: argv[0] `-<shell>`, no children, and reparented — its pane's
         // launcher gone — so `finish` counts it the dead agent's own and stops it.
-        let shell = |wt: &Path| -> u32 {
+        let shell = |wt: &Path, stdin: &Path| -> u32 {
             let out = std::process::Command::new("bash")
                 .args([
                     "-c",
-                    "bash -c 'exec -a -zsh sleep 600' </dev/null &>/dev/null & echo -n $!",
+                    "bash -c 'exec -a -zsh sleep 600' <\"$0\" &>/dev/null & echo -n $!",
                 ])
+                .arg(stdin)
                 .current_dir(wt)
                 .output()
                 .unwrap();
@@ -3585,22 +3589,39 @@ mod tests {
             }
             panic!("the fake pane shell {pid} never became -zsh");
         };
-        let sh1 = shell(&wt1);
-        let sh4 = shell(&wt4);
+        // Real terminals: one read last before its agent ended, one typed into since.
+        let (quiet, used) = (
+            crate::platform::pty::Pty::open(),
+            crate::platform::pty::Pty::open(),
+        );
+        let sh1 = shell(&wt1, &quiet.path);
+        let sh4 = shell(&wt4, Path::new("/dev/null"));
+        let sh6 = shell(&wt6, &used.path);
+        quiet.read_at(std::time::SystemTime::from(old) - Duration::from_secs(60));
+        used.read_at(std::time::SystemTime::now());
         *fake.bare.lock().unwrap() = vec![
             json!({ "pane_id": "w9", "workspace_id": "w9ws", "agent": null,
                 "agent_status": "unknown" }),
             json!({ "pane_id": "w10", "workspace_id": "w10ws", "agent": null,
                 "agent_status": "unknown" }),
+            json!({ "pane_id": "w11b", "workspace_id": "w11bws", "agent": null,
+                "agent_status": "unknown" }),
         ];
-        *fake.shell_pids.lock().unwrap() =
-            HashMap::from([("w9".into(), sh1 as u64), ("w10".into(), sh4 as u64)]);
-        *fake.worktrees.lock().unwrap() = vec![json!({
-            "path": wt1, "label": "dv #1", "open_workspace_id": "w9ws" })];
+        *fake.shell_pids.lock().unwrap() = HashMap::from([
+            ("w9".into(), sh1 as u64),
+            ("w10".into(), sh4 as u64),
+            ("w11b".into(), sh6 as u64),
+        ]);
+        // Neither label is one a spawn record gives (`dv #1`, `ty #1`): the windows are tied by
+        // the tree's own directory, as once that record is pruned.
+        *fake.worktrees.lock().unwrap() = vec![
+            json!({ "path": wt1, "label": "ret-wt", "open_workspace_id": "w9ws" }),
+            json!({ "path": wt6, "label": "typed-wt", "open_workspace_id": "w11bws" }),
+        ];
         host.panes.lock().unwrap().set_name("w10", "someone-else");
-        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5]
+        let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5, &wt6]
             .into_iter()
-            .zip([&co1, &_co2, &_co3, &co4, &_co5])
+            .zip([&co1, &_co2, &_co3, &co4, &_co5, &co6])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
         // A close that lands during a drain retires nothing; the dead-tree sweep below takes
@@ -3644,7 +3665,13 @@ mod tests {
         }
         unsafe {
             libc::kill(sh4 as i32, libc::SIGKILL);
+            libc::kill(sh6 as i32, libc::SIGKILL);
         }
+        assert!(wt6.exists(), "typed into after its agent ended: {rep:?}");
+        assert!(
+            !fake.closed.lock().unwrap().contains(&"w11b".to_string()),
+            "{rep:?}"
+        );
         // A same-uid process /proc hides keeps the tree only when it started after the
         // spawn landed: session daemons older than it cannot have entered it. The retire
         // case runs wherever nothing unreadable postdates it; the keep asserts either way.

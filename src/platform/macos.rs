@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 
 use super::tools::{
-    launchd_units, lsof_cwd, output, parse_lstart, parse_ps, parse_swapusage, parse_vm_stat,
-    ps_argv, ps_argvs,
+    launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
+    parse_vm_stat, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
@@ -98,22 +98,14 @@ pub fn cwd(pid: u32) -> Option<String> {
     lsof_cwd(pid)
 }
 
-/// When the terminal of `pid` was last read from, which is when something was last typed into
-/// it; `None` when it has no terminal or that cannot be told.
+/// When the terminal on the stdin of `pid` was last read from, which is when something was last
+/// typed into it; `None` when it has none or that cannot be told.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "tty=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    // `??` for no terminal: no such file.
-    let tty = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if tty.is_empty() {
+    let tty = lsof_stdin(pid)?;
+    if !tty.starts_with("/dev/tty") {
         return None;
     }
-    std::fs::metadata(Path::new("/dev").join(tty))
-        .ok()?
-        .accessed()
-        .ok()
+    std::fs::metadata(tty).ok()?.accessed().ok()
 }
 
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the

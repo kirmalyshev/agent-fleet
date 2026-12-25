@@ -139,8 +139,8 @@ pub fn cwd(pid: u32) -> Option<String> {
     Some(cwd.to_string_lossy().into_owned())
 }
 
-/// When the terminal of `pid` was last read from, which is when something was last typed into
-/// it; `None` when it has no terminal or that cannot be told.
+/// When the terminal on the stdin of `pid` was last read from, which is when something was last
+/// typed into it; `None` when it has none or that cannot be told.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
     let tty = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
     if !tty.starts_with("/dev/pts") {

@@ -2553,10 +2553,10 @@ pub fn idle_shell(procs: &crate::scan::Procs, pid: u32, shell_panes: &BTreeSet<u
 }
 
 /// What a shell may read from its terminal by itself, as it draws its prompt.
-const PROMPT_SLACK: chrono::Duration = chrono::Duration::seconds(60);
+const PROMPT_SLACK: chrono::Duration = chrono::Duration::seconds(5);
 
 /// Whether nothing was typed into a terminal after `since`; `input` is when it was last read
-/// (`platform::terminal_input`), `since` the end of the agent, or the start of the shell.
+/// (`platform::terminal_input`), `since` the end of the agent.
 pub fn untyped_since(
     input: Option<std::time::SystemTime>,
     since: chrono::DateTime<chrono::Utc>,
