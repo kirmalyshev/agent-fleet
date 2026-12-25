@@ -577,7 +577,7 @@ impl State {
                     && !self.stopped_on_account(l)
                     && !crate::state::limited(self, l, now)
             })
-            .map(str::to_string)
+            .cloned()
     }
 
     /// Whether `agent` is a domain lead that is known to work for `repo`.
