@@ -112,6 +112,7 @@ use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
     ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
+    WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;
@@ -190,6 +191,17 @@ async fn main() -> Result<()> {
             ApiCmd::Fold { db, since_ms } => println!("{}", replay::fold(db, *since_ms)?),
             ApiCmd::Replay { db, days, against } => replay::run_replay(db, *days, against)?,
         }
+        return Ok(());
+    }
+    if let Cmd::Worktree {
+        cmd: WorktreeCmd::Claim { path },
+    } = &cli.cmd
+    {
+        let paths = Paths::from_env(&cli.instance)?;
+        let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+        let path = path.to_string_lossy();
+        let said = born::claim(&paths, hub, token, &host_name(&cli), &path).await?;
+        println!("{said}");
         return Ok(());
     }
     if let Cmd::Hook { cmd } = &cli.cmd {
@@ -1262,7 +1274,7 @@ async fn main() -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
-        Cmd::Hook { .. } => unreachable!("handled before the context"),
+        Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,

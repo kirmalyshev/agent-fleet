@@ -273,6 +273,110 @@ pub async fn hook(
     }
 }
 
+/// How long after a command began its tree may appear, when the command does not name it in
+/// words this can read (a path in a variable, herdr choosing it).
+const UNNAMED: Duration = Duration::from_secs(60);
+
+/// Whether a simple command of `line` adds or creates a worktree.
+fn makes_a_tree(line: &str) -> bool {
+    commands(line).iter().any(|words| {
+        words
+            .iter()
+            .any(|w| matches!(w.rsplit('/').next(), Some("git" | "herdr")))
+            && words
+                .windows(2)
+                .any(|p| p[0] == "worktree" && matches!(p[1].as_str(), "add" | "create"))
+    })
+}
+
+/// The shell command of a Claude Code `transcript` that made the tree at `tree`, born at
+/// `made`: one that adds or creates a worktree, run just before — and either naming this path
+/// or run within `UNNAMED` of the birth.
+fn proof(transcript: &str, tree: &str, made: SystemTime, home: Option<&Path>) -> Option<String> {
+    let made = DateTime::<Utc>::from(made);
+    // The tree's time is coarser than the transcript's clock.
+    let early = chrono::Duration::seconds(5);
+    transcript.lines().find_map(|line| {
+        let line: Value = serde_json::from_str(line).ok()?;
+        let at = DateTime::parse_from_rfc3339(line["timestamp"].as_str()?)
+            .ok()?
+            .with_timezone(&Utc);
+        let after = (made - at + early).to_std().ok()?;
+        let cwd = Path::new(line["cwd"].as_str()?);
+        line["message"]["content"].as_array()?.iter().find_map(|c| {
+            let command = c["input"]["command"].as_str()?;
+            if c["type"] != "tool_use" || !makes_a_tree(command) {
+                return None;
+            }
+            let named = asked_paths(command, "", cwd, home)
+                .iter()
+                .any(|p| crate::scan::real(&p.to_string_lossy()) == tree);
+            let limit = if named { FRESH } else { UNNAMED };
+            (after <= limit + Duration::from_secs(5)).then(|| command.to_string())
+        })
+    })
+}
+
+/// The transcript of the Claude session `session` under the config dir `config`.
+fn transcript_of(config: &Path, session: &str) -> Option<String> {
+    std::fs::read_dir(config.join("projects"))
+        .ok()?
+        .flatten()
+        .find_map(|dir| std::fs::read_to_string(dir.path().join(format!("{session}.jsonl"))).ok())
+}
+
+/// `worktree claim <path>`: marks a tree with no owner for the agent that asks, once its own
+/// transcript shows the command that made it. The answer is checked, never taken on trust.
+pub async fn claim(
+    paths: &Paths,
+    hub: Option<&str>,
+    token_file: Option<&Path>,
+    host: &str,
+    path: &str,
+) -> anyhow::Result<String> {
+    use anyhow::{Context, bail};
+    let tree = crate::scan::real(path);
+    if crate::scan::worktree_gitdir(&tree).is_none() {
+        bail!("{tree} is no linked worktree");
+    }
+    if let Some(owner) = crate::scan::marked_agent(&tree) {
+        bail!("{tree} already has an owner: {owner}");
+    }
+    let (agent, _) = crate::signal::who(host)
+        .await
+        .context("run this in your agent's herdr pane")?;
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID")
+        .context("only a Claude Code session can be checked: CLAUDE_CODE_SESSION_ID is not set")?;
+    let home = crate::tmpdir::home();
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".claude")))
+        .context("no Claude config dir")?;
+    let transcript = transcript_of(&config, &session)
+        .with_context(|| format!("no transcript of session {session}"))?;
+    let made = crate::sweep::made_at(&tree).context("when the tree was made cannot be read")?;
+    let Some(command) = proof(&transcript, &tree, made, home.as_deref()) else {
+        bail!(
+            "your session's transcript has no `git worktree add` or `herdr worktree create` \
+             that made {tree}; nothing recorded"
+        );
+    };
+    let task = task_of(paths, hub, token_file, &agent).await;
+    let birth = Birth {
+        path: tree.clone(),
+        agent: agent.clone(),
+        session: Some(session),
+        task,
+        at: DateTime::<Utc>::from(made),
+        command: Some(command),
+    };
+    if !record(&birth) {
+        bail!("{tree} could not be marked");
+    }
+    Ok(format!("{tree} is recorded as made by {agent}"))
+}
+
 async fn task_of(
     paths: &Paths,
     hub: Option<&str>,
@@ -425,6 +529,40 @@ mod tests {
         assert_eq!(birth.session.as_deref(), Some("sid"));
         assert_eq!(birth.command.as_deref(), Some("git worktree add ../x"));
         assert_eq!(birth.task.as_deref(), Some("o/r#7"));
+    }
+
+    #[test]
+    fn a_claim_holds_only_for_the_command_that_made_the_tree() {
+        let (tmp, repo, tree) = fixture();
+        let made = crate::sweep::made_at(&tree).unwrap();
+        let line = |command: &str, before: i64| {
+            let at = DateTime::<Utc>::from(made) - chrono::Duration::seconds(before);
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": at.to_rfc3339(),
+                "cwd": repo,
+                "message": { "content": [
+                    { "type": "tool_use", "name": "Bash", "input": { "command": command } },
+                ] },
+            })
+            .to_string()
+        };
+        let holds = |command: &str, before: i64| {
+            proof(&line(command, before), &tree, made, Some(tmp.path())).is_some()
+        };
+        let named = "git worktree add ../trees/extra";
+        assert!(
+            holds(named, 300),
+            "it names the tree, then built for a while"
+        );
+        let unread = "git worktree add \"$DIR/x\"";
+        assert!(holds(unread, 2), "born as it ran");
+        assert!(holds("herdr worktree create --branch b", 2));
+        assert!(!holds(unread, 300), "another tree's time");
+        assert!(!holds(named, -60), "the tree was there before the command");
+        assert!(!holds("git worktree list", 2), "makes nothing");
+        assert!(!holds("echo worktree add", 2), "no program that makes one");
+        assert!(proof("not json\n", &tree, made, None).is_none());
     }
 
     #[test]
