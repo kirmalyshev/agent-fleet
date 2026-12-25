@@ -678,6 +678,16 @@ impl Hub {
                 _ => {}
             }
         }
+        // Another agent's word for the operator's does not close a card that needs a press
+        // (#2173). Without an answer a stale one is still withdrawn.
+        if let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re)
+            && d.answer.is_some()
+            && self.state.needs_press(&e.actor.id, ask)
+        {
+            return Err(Reject::Forbidden(format!(
+                "{ask} waits for a press on the board: a chat answer written by another agent does not close a card that has a command to run, comes from a host, or names a rule of merge approval, deploy, money, deleting, sending outside, access or login, an unknown rule or none"
+            )));
+        }
         // A card answered in chat: each question it passed on hears that answer (#1750).
         if let (Known::AskWithdrawn(d), Some(card)) = (&e.body, &e.re)
             && let Some(answer) = &d.answer
@@ -6811,6 +6821,103 @@ console.log("ok");
         });
         post(&mut h, lead, answer, Some(&q)).unwrap();
         assert!(told(&h, &q)[0].contains("(your lead, not the operator)"));
+    }
+
+    /// #2173: a chat answer the coordinator writes down closes no card that needs a press.
+    #[test]
+    fn a_chat_answer_closes_no_other_agents_card_that_needs_a_press() {
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        let mut h = hub();
+        for (who, level, under) in [
+            (root, Level::RootCoordinator, None),
+            (lead, Level::DomainLead, Some(root)),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: who.into(),
+                level: Some(level),
+                lead: under.map(Into::into),
+                domain: None,
+            });
+            h.submit(&serde_json::to_value(Envelope::new(agent(who), "p", role)).unwrap())
+                .unwrap();
+        }
+        let raise = |h: &mut Hub, who: &str, card: serde_json::Value| {
+            let body = Known::AskRaised(serde_json::from_value(card).unwrap());
+            let e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let close = |h: &mut Hub, who: &str, id: &str, answer: Option<&str>| {
+            let body = Known::AskWithdrawn(AskWithdrawn {
+                answer: answer.map(Into::into),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(who), "p", body).re(id);
+            h.submit(&serde_json::to_value(e).unwrap())
+        };
+        let card = |rule: Option<&str>, context: Option<&str>| serde_json::json!({ "question": "q", "rule": rule, "context": context });
+        for waits in [
+            card(Some("merge approval"), None),
+            card(Some("deploy or shared environment"), None),
+            card(Some("money"), None),
+            card(Some("deleting or irreversible"), None),
+            card(Some("sending or publishing outside"), None),
+            card(Some("access or login"), None),
+            card(Some("a rule of my own"), None),
+            card(None, None),
+            card(Some("product choice"), Some("facts\n$ h: rm x")),
+        ] {
+            let id = raise(&mut h, lead, waits.clone());
+            let Err(Reject::Forbidden(why)) = close(&mut h, root, &id, Some("yes")) else {
+                panic!("closed: {waits}");
+            };
+            assert!(why.contains("waits for a press on the board"), "{why}");
+            // A stale one is still withdrawn, with no answer.
+            close(&mut h, root, &id, None).unwrap();
+        }
+        // A card under another rule, an agent's own, and a question that waits on an agent.
+        let id = raise(&mut h, lead, card(Some("product choice"), None));
+        close(&mut h, root, &id, Some("yes")).unwrap();
+        let own = raise(&mut h, lead, card(Some("money"), None));
+        close(&mut h, lead, &own, Some("yes")).unwrap();
+        let worker = "agent:h/s/worker";
+        let q = serde_json::json!({ "question": "q", "addressee": root });
+        let id = raise(&mut h, worker, q);
+        let up = Known::AgentUp(event::AgentUp {
+            agent: root.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: None,
+        });
+        assert!(h.state.needs_press(root, &id), "nobody up: the operator's");
+        let host = || event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Envelope::new(host(), "p", up);
+        h.submit(&serde_json::to_value(up).unwrap()).unwrap();
+        close(&mut h, root, &id, Some("yes")).unwrap();
+        // A question passed on is judged by the card that carries it.
+        let q = serde_json::json!({ "question": "q", "addressee": lead });
+        let q = raise(&mut h, worker, q);
+        let carries = serde_json::json!({ "question": "q", "rule": "money", "passes": [&q] });
+        raise(&mut h, lead, carries);
+        assert!(matches!(
+            close(&mut h, root, &q, Some("yes")),
+            Err(Reject::Forbidden(_))
+        ));
+        // A host's card, whatever it names.
+        let e = Envelope::new(
+            host(),
+            "p",
+            Known::AskRaised(serde_json::from_value(card(Some("product choice"), None)).unwrap()),
+        )
+        .task("task:p/1");
+        let id = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+        assert!(matches!(
+            close(&mut h, root, &id, Some("yes")),
+            Err(Reject::Forbidden(_))
+        ));
     }
 
     /// An `ask.withdrawn` of `ask` written by `actor`.
