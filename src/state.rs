@@ -44,6 +44,7 @@ pub use restarts::Restart;
 mod asks;
 mod batches;
 mod ci;
+pub use ci::CI_TELL;
 mod episodes;
 mod first_steps;
 mod gates;
@@ -3146,6 +3147,7 @@ impl State {
         self.apply_pr_lifecycle(e, k, agent_down_counted);
         self.apply_leads(e, k, agent_down_counted, retire_was);
         self.follow_given(e, k);
+        self.ci_told(e, k);
         self.mark_finished(k, e.ts);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).

@@ -14,8 +14,8 @@ use crate::event::{ActorKind, Body, Event, FreedKinds, Known};
 pub const UNSHARED: &str = "unshared";
 
 /// Before a size, `measured=<bytes>` after it: that many bytes were counted as the disk blocks
-/// that came free, on a filesystem where no clone shares them (#2102). No writer yet.
-const MEASURED: &str = "measured=";
+/// that came free, on a filesystem where no clone shares them (#2102).
+pub const MEASURED: &str = "measured=";
 
 /// An answer to a retire from before `MEASURED` counted its tree's blocks too, off a Mac: it is
 /// measured until this day. From it on only a marked record is.
@@ -378,7 +378,7 @@ impl Tally {
             .collect();
         let mut mac_cleanups = BTreeMap::new();
         for r in &self.records {
-            if r.said.measured.is_none() && self.macs.contains(&r.host) {
+            if self.macs.contains(&r.host) && self.measured(r).is_none() {
                 *mac_cleanups.entry(r.at.date_naive()).or_default() += 1;
             }
         }
@@ -856,6 +856,39 @@ mod tests {
         );
     }
 
+    /// What this binary writes is read back: the measured bytes are the sweep's own, not its
+    /// total, and a retire's are the sum of its parts'.
+    #[test]
+    fn the_marker_this_binary_writes_is_read() {
+        let rep = crate::sweep::Report {
+            freed: 3_000_000_000,
+            measured: 1_234_567_891,
+            ..Default::default()
+        };
+        for text in [rep.notice("daily"), rep.text("daily")] {
+            assert_eq!(
+                said(&text, true).and_then(|s| s.measured),
+                Some(1_234_567_891),
+                "{text}"
+            );
+        }
+        let clean = crate::retire::Clean {
+            freed: Some(14_200_000_000),
+            measured: 14_213_456_789,
+            cache_freed: 2_000_000,
+            cache_measured: 0,
+            transcripts_freed: 5_000,
+            transcripts_measured: 4_096,
+            ..Default::default()
+        };
+        let text = format!("retired /w ({})", clean.text());
+        assert_eq!(
+            said(&text, false).and_then(|s| s.measured),
+            Some(14_213_460_885),
+            "{text}"
+        );
+    }
+
     /// #2102: measured is a marked record's own number, or the tree of an answer from before the
     /// last day, off a Mac; every other size is left out, and a Mac's cleanups are counted apart.
     #[test]
@@ -890,7 +923,7 @@ mod tests {
             (
                 "host:m",
                 "2026-12-24T12:00:00Z",
-                notice("disk sweep (daily): freed 4.0 GB unshared"),
+                notice("disk sweep (daily): freed 4.0 GB unshared measured=0"),
             ),
             // From the last day on, the answer must say so.
             (

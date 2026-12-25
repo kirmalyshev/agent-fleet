@@ -201,6 +201,8 @@ pub struct Sizes {
     pub disk: u64,
     /// False when something under the tree could not be read: the numbers are lower bounds.
     pub exact: bool,
+    /// `platform::frees_its_blocks` of the tree.
+    pub own_blocks: bool,
     /// Of `freed` and `disk`, what is under a cargo target dir.
     pub built: Part,
     /// Of `freed` and `disk`, what is under a `node_modules` or a Python virtualenv.
@@ -231,6 +233,15 @@ struct Linked {
 }
 
 impl Sizes {
+    /// Of `disk`, what comes free for sure: all of it, or nothing (#2102).
+    pub fn measured(&self) -> u64 {
+        if self.exact && self.own_blocks {
+            self.disk
+        } else {
+            0
+        }
+    }
+
     fn count(&mut self, within: Within, freed: u64, disk: u64) {
         self.freed += freed;
         self.disk += disk;
@@ -258,6 +269,7 @@ fn within(dir: &Path) -> Within {
 pub fn sizes(d: &Path) -> Sizes {
     let mut out = Sizes {
         exact: true,
+        own_blocks: crate::platform::frees_its_blocks(d),
         ..Sizes::default()
     };
     // Files with more than one link: (links seen under `d`, all links, length, blocks, where).

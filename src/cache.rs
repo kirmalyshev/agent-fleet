@@ -172,7 +172,10 @@ fn direct_dirs(root: &Path) -> Vec<PathBuf> {
 /// (`scan::Probe::unseen`), which a caller names in its note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Freed {
+    /// The disk blocks removing it frees.
     pub bytes: u64,
+    /// Of `bytes`, what `Sizes::measured` vouches for.
+    pub measured: u64,
     /// False when `bytes` is a lower bound (part of the tree could not be sized).
     pub exact: bool,
     pub unseen: Vec<u32>,
@@ -219,6 +222,7 @@ pub(crate) async fn remove_unused_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some(Freed {
                 bytes: 0,
+                measured: 0,
                 exact: true,
                 unseen: Vec::new(),
             }));
@@ -242,11 +246,8 @@ pub(crate) async fn remove_unused_with(
     else {
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
-    let crate::tmpdir::Sizes {
-        freed: bytes,
-        exact,
-        ..
-    } = crate::tmpdir::sizes(dir);
+    let sizes = crate::tmpdir::sizes(dir);
+    let (bytes, measured, exact) = (sizes.disk, sizes.measured(), sizes.exact);
     let first = probe(dir).await?;
     if !first.holders.is_empty() {
         return Ok(None);
@@ -259,6 +260,7 @@ pub(crate) async fn remove_unused_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some(Freed {
                 bytes,
+                measured,
                 exact,
                 unseen: first.unseen,
             }));
@@ -284,6 +286,7 @@ pub(crate) async fn remove_unused_with(
                 .map(|()| {
                     Some(Freed {
                         bytes,
+                        measured,
                         exact,
                         unseen,
                     })
@@ -604,9 +607,13 @@ pub(crate) mod tests {
         let cache = d.path().join("dv-1-shots");
         std::fs::create_dir_all(cache.join("deep")).unwrap();
         std::fs::write(cache.join("deep/x"), vec![0u8; 17]).unwrap();
+        // The blocks, not the 17 bytes of the file (#2102).
+        let held = crate::tmpdir::sizes(&cache);
         assert_eq!(
-            remove_unused(&cache).await.map(|f| f.map(|f| f.bytes)),
-            Ok(Some(17))
+            remove_unused(&cache)
+                .await
+                .map(|f| f.map(|f| (f.bytes, f.measured))),
+            Ok(Some((held.disk, held.measured())))
         );
         assert!(!cache.exists());
         assert_eq!(
