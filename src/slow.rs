@@ -891,33 +891,21 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             prs: prs_of(s, id, sp.map(|sp| sp.request.why.as_str())),
         });
     }
-    // #212: the root idle with work open has nobody above it but the principal. Its `since` is
-    // when it stopped working, so `escalate_min` counts the idle stretch; it clears on work.
-    if let Some(root) = s.coordinator()
-        && let Some(a) = s.agents.get(root)
+    // The root has nobody above it to ring (#212). The card is for a root that does not react:
+    // a `WAKE` reached it and no turn followed (#1852). What the tasks lack is the root's to
+    // settle, so they alone raise nothing.
+    if let crate::idle_state::Wake::Shown { agent, at } = &s.coordinator_wake
+        && s.coordinator() == Some(agent.as_str())
+        && let Some(a) = s.agents.get(agent)
         && a.state != crate::event::AgentState::Working
-        // Only what it can act on now (#1779).
-        && let open = s.coordinator_work()
-        && !open.is_empty()
-        // A root that delegated waits by design: hold only when none of those is moving.
-        && open.iter().all(|(_, t)| {
-            t.owner_or_finisher()
-                .and_then(|o| s.agents.get(o))
-                .is_none_or(|o| o.state != crate::event::AgentState::Working)
-        })
+        && !s.coordinator_work(now).is_empty()
     {
         out.entry(format!("root-idle@{}", a.host))
             .or_default()
             .held
             .push(Held {
-                agent: root,
-                // The stall began when the last of them stopped, so a long-idle root does not
-                // ask the moment an owner stops.
-                since: open
-                    .iter()
-                    .filter_map(|(_, t)| s.agents.get(t.owner_or_finisher()?))
-                    .map(|o| o.since)
-                    .fold(a.since, |m, x| m.max(x)),
+                agent,
+                since: *at,
                 repo: None,
                 prs: Vec::new(),
             });
@@ -961,8 +949,8 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             "root-idle" => (
                 "the coordinator is idle with tasks open".to_string(),
                 format!(
-                    "on {host}, tell the coordinator to continue, or close the tasks that are done: {}",
-                    crate::state::named_tasks(&s.coordinator_work())
+                    "on {host}, the coordinator took no turn on its WAKE: look at its pane and tell it to continue: {}",
+                    crate::state::named_tasks(&s.coordinator_work(now))
                 ),
             ),
             "login" => (
@@ -1120,7 +1108,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
         });
         // Tasks already put before the operator, or fewer of them, are no news (#1779).
         let carded =
-            key.starts_with("root-idle@") && s.coordinator_work_ids().is_subset(&s.carded_for);
+            key.starts_with("root-idle@") && s.coordinator_work_ids(now).is_subset(&s.carded_for);
         let resets_soon = key.starts_with("quota:") && card.until.is_some_and(|u| u - now <= min);
         if now - since < min || settled || carded || resets_soon {
             continue;
@@ -2986,7 +2974,51 @@ mod tests {
                 }),
             )),
         }
+        log.extend(woke("wake", 0, AgentState::Idle));
         log
+    }
+
+    /// The host's `WAKE` to the idle coordinator, and its delivery, after which it was seen
+    /// `observed`.
+    fn woke(id: &str, mins: i64, observed: AgentState) -> [Event; 2] {
+        let sent = MsgSent {
+            to: ROOT.into(),
+            kind: "WAKE".into(),
+            reference: ROOT.into(),
+            text: format!("{}1 open task(s)", crate::state::IDLE_WITH),
+            closes: Vec::new(),
+            group: None,
+        };
+        let body = serde_json::json!({ "to": ROOT, "observed": observed, "ack": true });
+        let mut shown = event(
+            &format!("{id}-shown"),
+            mins,
+            "s",
+            Known::MsgDelivered(serde_json::from_value(body).unwrap()),
+        );
+        shown.re = Some(id.into());
+        [event(id, mins, "s", Known::MsgSent(sent)), shown]
+    }
+
+    /// A host's `WAKE` to the coordinator is relayed in its digest.
+    #[test]
+    fn a_wake_delivered_in_a_digest_is_delivered() {
+        let cfg = SlowConfig::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let shown = log.pop().unwrap();
+        let digest = MsgSent {
+            to: ROOT.into(),
+            kind: crate::state::TELL_DIGEST.into(),
+            reference: "digest".into(),
+            text: "1 relayed tell".into(),
+            closes: vec!["wake".into()],
+            group: None,
+        };
+        log.push(event("digest", 0, "s", Known::MsgSent(digest)));
+        let mut of_digest = shown;
+        of_digest.re = Some("digest".into());
+        log.push(of_digest);
+        assert_eq!(escalations(&fold(&log), "h", at(16), &cfg).len(), 1);
     }
 
     #[test]
@@ -3009,21 +3041,80 @@ mod tests {
         }
     }
 
+    /// #1852: the card is for a coordinator that took no turn on a delivered `WAKE`.
     #[test]
-    fn the_root_idle_stall_counts_from_the_last_owner_to_stop() {
-        let s = fold(&root_idle_log_at(Some(AgentState::Idle), 10));
+    fn only_an_unanswered_wake_raises_the_coordinators_card() {
         let cfg = SlowConfig::default();
-        assert!(
-            escalations(&s, "h", at(16), &cfg).is_empty(),
-            "owner idle 6 min"
-        );
-        assert_eq!(escalations(&s, "h", at(26), &cfg).len(), 1);
+        let own = root_idle_log(Some(AgentState::Working));
+        assert_eq!(escalations(&fold(&own), "h", at(16), &cfg).len(), 1);
+        let turn = |id: &str, state| {
+            let body = AgentStateChanged {
+                agent: ROOT.into(),
+                state,
+                session: None,
+                bg_job: None,
+            };
+            event(id, 1, "s", Known::AgentState(body))
+        };
+        let mut reacted = own.clone();
+        reacted.extend([
+            turn("t1", AgentState::Working),
+            turn("t2", AgentState::Idle),
+        ]);
+        let mut unsent = own.clone();
+        unsent.retain(|e| e.id != "wake-shown");
+        let mut at_once = unsent.clone();
+        at_once.push(woke("wake", 0, AgentState::Working)[1].clone());
+        for (why, log) in [
+            ("a turn followed", reacted),
+            ("not delivered", unsent),
+            ("delivered into a turn", at_once),
+        ] {
+            let s = fold(&log);
+            assert!(!s.coordinator_work(at(60)).is_empty(), "{why}");
+            assert!(escalations(&s, "h", at(60), &cfg).is_empty(), "{why}");
+        }
     }
 
+    /// #1852: a task a lead creates and gives away seconds later is no news in between.
     #[test]
-    fn a_root_waiting_on_a_working_owner_raises_nothing() {
-        let s = fold(&root_idle_log(Some(AgentState::Working)));
-        assert!(escalations(&s, "h", at(60), &SlowConfig::default()).is_empty());
+    fn a_task_with_no_owner_yet_is_not_the_coordinators_for_a_moment() {
+        let cfg = SlowConfig::default();
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
+        log.push(raised("card", 30, &step));
+        let body = serde_json::json!({ "title": "next" });
+        let body = Known::TaskCreated(serde_json::from_value(body).unwrap());
+        let mut new = event("new", 40, "r", body);
+        new.task = Some("task:r/2".into());
+        log.push(new);
+        let s = fold(&log);
+        assert!(s.coordinator_work_ids(at(41)).is_subset(&s.carded_for));
+        assert!(!s.coordinator_work_ids(at(42)).is_subset(&s.carded_for));
+    }
+
+    /// #1852: the `WAKE` says what is wrong with each kind and what settles it.
+    #[test]
+    fn the_wake_names_each_kind_and_the_commands() {
+        let mut log = root_idle_log(Some(AgentState::Idle));
+        let body = serde_json::json!({ "title": "next" });
+        let body = Known::TaskCreated(serde_json::from_value(body).unwrap());
+        let mut new = event("new", 1, "r", body);
+        new.task = Some("task:r/2".into());
+        log.push(new);
+        let s = fold(&log);
+        let text = s.idle_wake(&s.coordinator_work(at(10)));
+        assert!(
+            text.starts_with("idle with 2 open task(s): no owner: task:r/2; yours"),
+            "{text}"
+        );
+        assert!(
+            text.contains("agent-fleet task add <task> --to <agent>"),
+            "{text}"
+        );
+        let gone = fold(&[log, vec![gone_down("gone", WORKER)]].concat());
+        let text = gone.idle_wake(&gone.coordinator_work(at(10)));
+        assert!(text.contains("its owner is gone: task:r/1"), "{text}");
     }
 
     fn gone_down(id: &str, agent: &str) -> Event {
@@ -3064,7 +3155,7 @@ mod tests {
     fn only_the_tasks_the_coordinator_can_act_on_raise_its_card() {
         let cfg = SlowConfig::default();
         let own = root_idle_log(Some(AgentState::Idle));
-        assert_eq!(fold(&own).coordinator_work().len(), 1);
+        assert_eq!(fold(&own).coordinator_work(at(30)).len(), 1);
         assert_eq!(escalations(&fold(&own), "h", at(30), &cfg).len(), 1);
         let mut led = own.clone();
         led.retain(|e| e.id != "lead-down");
@@ -3077,7 +3168,7 @@ mod tests {
             ("its owner waits", with(blocks("b2", WORKER, None))),
         ] {
             let s = fold(&log);
-            assert!(s.coordinator_work().is_empty(), "{why}");
+            assert!(s.coordinator_work(at(30)).is_empty(), "{why}");
             assert!(escalations(&s, "h", at(30), &cfg).is_empty(), "{why}");
         }
     }
@@ -3091,7 +3182,7 @@ mod tests {
         let body = Known::AskRaised(serde_json::from_value(body).unwrap());
         let mut log = root_idle_log(Some(AgentState::Idle));
         log.push(by("q", WORKER, Some(TASK), body));
-        assert_eq!(fold(&log).coordinator_work().len(), 1);
+        assert_eq!(fold(&log).coordinator_work(at(30)).len(), 1);
     }
 
     /// #1779: the card of one set of tasks is raised once; another set raises it again.
@@ -3113,9 +3204,9 @@ mod tests {
         let mut e = event("gone", 31, "p", gone);
         e.re = Some("card".into());
         log.push(e);
-        // Past the stall the withdraw answered for: the coordinator stopped again since.
+        // Past the stall the withdraw answered for: it was woken again since, and did nothing.
+        log.extend(woke("wake2", 40, AgentState::Idle));
         let mut s = fold(&log);
-        s.agents.get_mut(ROOT).unwrap().since = at(40);
         assert!(escalations(&s, "h", at(90), &cfg).is_empty(), "same set");
         s.carded_for.insert("task:r/done".into());
         assert!(
@@ -3172,7 +3263,7 @@ mod tests {
             assert!(fold(&log).carded_for.is_empty(), "{why}");
             log.push(freed);
             let s = fold(&log);
-            assert!(!s.coordinator_work().is_empty(), "{why}");
+            assert!(!s.coordinator_work(at(30)).is_empty(), "{why}");
             assert!(s.carded_for.is_empty(), "{why}: news again");
         }
         assert!(!fold(&log).carded_for.is_empty(), "nothing held it");
