@@ -704,7 +704,7 @@ pub(crate) enum Cmd {
         /// The findings count the review comment's last line carries.
         findings: u64,
     },
-    /// Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` READY at the
+    /// Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` READY at the
     /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
     /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
     /// still `sha`, a due independent reviewer has written `review.posted` (unless
@@ -714,10 +714,21 @@ pub(crate) enum Cmd {
     /// merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host`
     /// names the host it runs on, asked through the hub.
     Merge {
-        /// `<owner/repo>#<pr>`.
+        /// `<owner/repo>#<pr>`; with `--batch`, `<owner/repo>`.
         target: String,
         /// The approved head sha (7 to 40 hex digits).
-        sha: String,
+        #[arg(required_unless_present = "batch")]
+        sha: Option<String>,
+        /// Check the repository's approved PRs as one stack and merge those it covers, instead
+        /// of one PR.
+        #[arg(long, conflicts_with_all = ["sha", "allow_pin_rewind", "skip_review"])]
+        batch: bool,
+        /// The most PRs one batch takes.
+        #[arg(long, default_value_t = 4, requires = "batch")]
+        max: usize,
+        /// Print the batch this run would take, and do nothing.
+        #[arg(long, requires = "batch")]
+        dry_run: bool,
         /// Let a submodule pin move backwards, with the reason printed.
         #[arg(long, value_name = "REASON")]
         allow_pin_rewind: Option<String>,

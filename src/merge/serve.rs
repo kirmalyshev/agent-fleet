@@ -279,6 +279,7 @@ pub fn serve(
     terminal_seen: &mut std::collections::HashSet<String>,
 ) {
     let Ok(view) = host.view() else { return };
+    super::stack::end_dead(host, &view.state);
     for id in terminal_watch_due(&view.state, &host.cfg.host) {
         if terminal_seen.insert(id.clone())
             && let Some(m) = view.state.merges.get(&id).cloned()
@@ -432,7 +433,7 @@ pub fn serve(
             };
             let out = loop {
                 let say = |l| said.lock().unwrap().push(l);
-                let out = run_detaching(&ask, Some(&detach), &say).await;
+                let out = run_detaching(&ask, Some(&detach), None, &say).await;
                 match out {
                     // A due update goes before this gate (#1468): wait with no guard, so
                     // nothing waits for a merge that is not running.
