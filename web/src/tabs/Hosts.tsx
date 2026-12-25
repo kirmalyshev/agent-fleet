@@ -27,8 +27,20 @@ const Largest = ({all}: {all: string}) => (
   </Tooltip>
 );
 
+/** How many agent programs the host knows; which, and from where, in its Tooltip. */
+const Programs = ({all}: {all: string}) => (
+  <Tooltip content={all}>
+    <Dim>{`${all.split(' · ').length} programs`}</Dim>
+  </Tooltip>
+);
+
 const COLUMNS: Column<Row>[] = [
-  {key: 'host', header: 'Host', width: 110, phoneWidth: 105, cell: h => <Words>{h.key}</Words>},
+  {key: 'host', header: 'Host', width: 110, phoneWidth: 105, cell: h => (
+    <VStack gap={0.5} hAlign="start">
+      <Words>{h.key}</Words>
+      {h.programs && <Programs all={h.programs} />}
+    </VStack>
+  )},
   // Five columns do not fit a phone: what the tab is for stands in one, beside the name.
   {key: 'health', header: 'Load, disk, report', width: 240, isPhoneOnly: true, isFirstOnPhone: true, cell: h => (
     <VStack gap={0.5} hAlign="start">
@@ -36,7 +48,6 @@ const COLUMNS: Column<Row>[] = [
       <Value standsOut={h.isFull}>{`${h.disk} free`}</Value>
       {h.largest && <Largest all={h.largest} />}
       <Value standsOut={h.isLate}>{`reported ${ago(h.ts)} ago`}</Value>
-      {h.programs && <Dim>{h.programs}</Dim>}
     </VStack>
   )},
   {key: 'agents', header: 'Agents', width: 70, phoneWidth: 90, end: true, cell: h => <Plain>{h.agents}</Plain>},
@@ -49,7 +60,6 @@ const COLUMNS: Column<Row>[] = [
     </VStack>
   )},
   {key: 'report', header: 'Last report', width: 100, end: true, isWideOnly: true, cell: h => <Value standsOut={h.isLate}>{`${ago(h.ts)} ago`}</Value>},
-  {key: 'programs', header: 'Programs', width: 220, isWideOnly: true, cell: h => <Words>{h.programs}</Words>},
   {key: 'process', header: 'Up, memory', width: 110, phoneWidth: 140, end: true, cell: h => (
     <VStack gap={0.5} hAlign="end">
       <Plain>{h.up}</Plain>
