@@ -785,9 +785,35 @@ export const fleetTheme = {
         },
         "value": {
           "tokens": {
-            "--font-family-heading": "var(--font-family-code)"
+            "--font-family-heading": "var(--font-family-code)",
+            "--size-element-sm": "44px",
+            "--size-element-md": "44px",
+            "--size-element-lg": "44px"
           },
           "components": {
+            "token": {
+              "size:sm": {
+                "height": "1.25rem"
+              },
+              "size:md": {
+                "height": "1.5rem"
+              },
+              "size:lg": {
+                "height": "1.75rem"
+              }
+            },
+            "text-area-control": {
+              "base": {
+                "minHeight": "44px"
+              }
+            },
+            "checkbox-label": {
+              "base": {
+                "display": "flex",
+                "alignItems": "center",
+                "minHeight": "var(--size-element-md)"
+              }
+            },
             "tab": {
               "base": {
                 "flexDirection": "column",

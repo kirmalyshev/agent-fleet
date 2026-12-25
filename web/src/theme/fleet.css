@@ -1035,6 +1035,31 @@
   @scope ([data-astryx-theme="fleet"]) to ([data-astryx-theme]) {
     :scope:where([data-astryx-theme]) {
     --font-family-heading: var(--font-family-code);
+    --size-element-sm: 44px;
+    --size-element-md: 44px;
+    --size-element-lg: 44px;
+  }
+
+    .astryx-token[data-size="sm"] {
+    height: 1.25rem;
+  }
+
+    .astryx-token[data-size="md"] {
+    height: 1.5rem;
+  }
+
+    .astryx-token[data-size="lg"] {
+    height: 1.75rem;
+  }
+
+    .astryx-text-area-control {
+    min-height: 44px;
+  }
+
+    .astryx-checkbox-label {
+    display: flex;
+    align-items: center;
+    min-height: var(--size-element-md);
   }
 
     .astryx-tab {
