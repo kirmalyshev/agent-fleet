@@ -16,7 +16,7 @@ export const WEBKIT_TOO = ['command.browser.test.ts', 'options.browser.test.ts',
  * The second and third machines', balanced by time. The first takes every file named in no list,
  * so a new one runs.
  */
-export const SECOND = ['addresses.browser.test.ts', 'browser.test.ts', 'composer.browser.test.ts', 'growing.browser.test.ts', 'kanban.browser.test.ts', 'oldAddresses.browser.test.ts', 'rest.browser.test.ts', 'team.browser.test.ts', 'wait.browser.test.ts'];
+export const SECOND = ['addresses.browser.test.ts', 'browser.test.ts', 'composer.browser.test.ts', 'growing.browser.test.ts', 'kanban.browser.test.ts', 'oldAddresses.browser.test.ts', 'rest.browser.test.ts', 'wait.browser.test.ts'];
 export const THIRD = ['command.browser.test.ts', 'inbox.browser.test.ts', 'keys.browser.test.ts', 'oldAddressesMore.browser.test.ts', 'paneSocket.browser.test.ts', 'step4.browser.test.ts', 'options.browser.test.ts', 'setup.browser.test.ts', 'tree.browser.test.ts'];
 
 const here = fileURLToPath(new URL('.', import.meta.url));
