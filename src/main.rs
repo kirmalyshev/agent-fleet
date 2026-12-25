@@ -408,6 +408,16 @@ async fn main() -> Result<()> {
                     false
                 }
             };
+            let phones = match crate::fleet_config::machine_dir(&ctx.cli.instance)
+                .map(|d| crate::fleet_config::phones_config(&d))
+                .transpose()
+            {
+                Ok(c) => c.flatten().map(|c| c.listen),
+                Err(e) => {
+                    eprintln!("agent-fleet hub: [phones]: {e:#}; not listening for phones");
+                    None
+                }
+            };
             // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
             host::init_path().await;
             let host = ctx.host_name();
@@ -419,6 +429,7 @@ async fn main() -> Result<()> {
                 open_asks,
                 host,
                 ctx.cli.instance.clone(),
+                phones,
             )
             .await?;
         }
