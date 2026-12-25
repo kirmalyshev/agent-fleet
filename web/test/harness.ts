@@ -4,7 +4,8 @@ import {readFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before} from 'node:test';
-import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
+import type {Browser, BrowserContextOptions, Page} from 'playwright';
+import {engine} from './engine.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -18,6 +19,7 @@ export function fakeHub(answers: (path: string) => unknown) {
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
     asked.push(pathname);
     // The terminal's code, unless a test gives another.
+    if (pathname === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-late.js'));
     if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
     // A tab asks for it beside `/board`; a test that does not care gets an empty list.
     const body = answers(pathname) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : undefined);
@@ -29,7 +31,7 @@ export function fakeHub(answers: (path: string) => unknown) {
   before(async () => {
     await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-    browser = await chromium.launch();
+    browser = await engine.launch();
   });
   after(async () => {
     await browser.close();

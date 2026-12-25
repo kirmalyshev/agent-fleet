@@ -1,0 +1,137 @@
+// The part of the page the first screen does not need (#2090): when it is asked for, and what a
+// person sees and can do while it is on its way, fails to come, or is another build's.
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import type {Page, Route} from 'playwright';
+import {BOARD} from './fixture.ts';
+import {fakeHub} from './harness.ts';
+
+/** What the hub sends as the late part; `undefined`: the page's own. */
+let otherLate: string | undefined;
+const OTHER = '/* agent-fleet late 0000000000000000 */\n';
+const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/late.js' ? otherLate : undefined));
+
+const DESK = {viewport: {width: 1440, height: 900}};
+const LATE = '**/board/late.js';
+const heading = (page: Page, name: string) => page.getByRole('heading', {level: 1, name});
+/** Holds the late part back until it is let go. */
+async function held(page: Page) {
+  const waiting: Route[] = [];
+  let isGone = false;
+  await page.route(LATE, route => (isGone ? route.fallback() : void waiting.push(route)));
+  return () => ((isGone = true), Promise.all(waiting.map(route => route.fallback())));
+}
+/** Moves the page's clock on until `seen`, for what is asked again after a while. */
+async function until(page: Page, seen: () => Promise<boolean>) {
+  for (const end = Date.now() + 20_000; !(await seen()) && Date.now() < end; ) await page.clock.runFor(1000);
+  assert.ok(await seen());
+}
+
+test('the late part is asked for after the first board, and once', () => {
+  hub.asked.length = 0;
+  return hub.open('#tab=inbox&token=good', DESK, async page => {
+    await heading(page, 'Inbox').waitFor();
+    await until(page, async () => hub.asked.includes('/board/late.js'));
+    assert.ok(hub.asked.indexOf('/board') < hub.asked.indexOf('/board/late.js'), hub.asked.join(' '));
+    await page.getByRole('link', {name: /^Tree/}).click();
+    await heading(page, 'Tree').waitFor();
+    assert.equal(await page.locator('[data-late]').count(), 0);
+    assert.equal(hub.asked.filter(path => path === '/board/late.js').length, 1);
+  });
+});
+
+test('while it is on its way the frame says so, the last tab pressed wins, and Back works', () =>
+  hub.open(
+    '#tab=inbox&token=good',
+    DESK,
+    async page => {
+    const go = await held(page);
+    await page.evaluate(() => void (location.hash = 'flow'));
+    await page.reload();
+    await page.getByText('Loading Flow…').waitFor();
+    await heading(page, 'Flow').waitFor();
+    await page.getByRole('link', {name: /^Hosts/}).click();
+    await page.getByRole('link', {name: /^Tree/}).click();
+    await page.getByText('Loading Tree…').waitFor();
+    await go();
+    await page.locator('[data-late]').waitFor({state: 'detached'});
+    await heading(page, 'Tree').waitFor();
+    await page.goBack();
+    await heading(page, 'Hosts').waitFor();
+    await page.goBack();
+    await heading(page, 'Flow').waitFor();
+    },
+    // Flow and Hosts ask for numbers this hub has none of.
+    /status of 404/,
+  ));
+
+test('a load that fails or is cut says so and tries again, with no reload', () =>
+  hub.open(
+    '#tab=inbox&token=good',
+    DESK,
+    async page => {
+      // The network is gone for it after the first screen, then answers badly, then is back.
+      let how: 'cut' | 'bad' | 'ok' = 'cut';
+      await page.route(LATE, route => (how === 'cut' ? route.abort() : how === 'bad' ? route.fulfill({status: 503}) : route.fallback()));
+      await page.reload();
+      await heading(page, 'Inbox').waitFor();
+      let loads = 0;
+      page.on('load', () => loads++);
+      await page.getByRole('link', {name: /^Tree/}).click();
+      await page.getByText('Tree did not load. Trying again.').waitFor();
+      how = 'bad';
+      await page.clock.runFor(4000);
+      await page.getByText('Tree did not load. Trying again.').waitFor();
+      how = 'ok';
+      await until(page, async () => !(await page.locator('[data-late]').count()));
+      assert.equal(loads, 0);
+    },
+    /status of 503|ERR_FAILED|access control/,
+  ));
+
+for (const [name, sent] of [['a hub with another build', OTHER], ['a hub from before the late part', undefined]] as const) {
+  test(`${name} loads the page again, once, and then says so`, async () => {
+    try {
+      await hub.open(
+        '#tab=inbox&token=good',
+        DESK,
+        async page => {
+          if (sent) otherLate = sent;
+          else await page.route(LATE, route => route.fulfill({status: 404}));
+          let loads = 0;
+          page.on('load', () => loads++);
+          await page.getByRole('link', {name: /^Tree/}).click();
+          await page.reload();
+          await page.getByText('The hub serves a newer or older page.').waitFor();
+          await page.clock.runFor(10_000);
+          // The reload of this test, and the page's own, once.
+          assert.equal(loads, 2);
+          await page.getByRole('button', {name: 'Reload'}).waitFor();
+        },
+        /status of 404/,
+      );
+    } finally {
+      otherLate = undefined;
+    }
+  });
+}
+
+test('another build never loads the page again over typed text', async () => {
+  try {
+    await hub.open('#tab=inbox&token=good', DESK, async page => {
+      const go = await held(page);
+      await page.reload();
+      await page.getByRole('textbox').first().fill('half a thought');
+      let loads = 0;
+      page.on('load', () => loads++);
+      otherLate = OTHER;
+      await go();
+      await page.clock.runFor(10_000);
+      assert.equal(loads, 0);
+      await page.getByRole('link', {name: /^Tree/}).click();
+      await page.getByText('The hub serves a newer or older page.').waitFor();
+    });
+  } finally {
+    otherLate = undefined;
+  }
+});

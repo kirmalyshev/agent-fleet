@@ -11,6 +11,7 @@ import {widen} from './harness.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = read('../../src/board-next.html');
+const late = read('../../src/board-late.js');
 const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![1];
 const LABELS = ['Inbox', 'Kanban', 'Tree', 'Agents', 'Worktrees', 'Tasks', 'Resources', 'Findings', 'Flow', 'Doorbells', 'Hosts'];
 
@@ -42,6 +43,7 @@ const server = createServer((request, reply) => {
     reply.write(page.slice(0, cut));
     return void held.then(() => reply.end(page.slice(cut)));
   }
+  if (path === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(late);
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
   if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
