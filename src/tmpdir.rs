@@ -33,6 +33,15 @@ pub(crate) fn home() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
 
+/// The user config folder of agent-fleet: `AGENT_FLEET_CONFIG_DIR` outright, else the platform's.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    match std::env::var_os("AGENT_FLEET_CONFIG_DIR") {
+        Some(d) => Some(PathBuf::from(d)),
+        None => directories::ProjectDirs::from("", "", "agent-fleet")
+            .map(|p| p.config_dir().to_path_buf()),
+    }
+}
+
 /// `p` with a leading `~/` as the home directory; as it is without one.
 pub(crate) fn expand(p: &str) -> PathBuf {
     match (p.strip_prefix("~/"), home()) {

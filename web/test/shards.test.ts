@@ -2,10 +2,18 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
-import {filesOf, SHARDS, testFiles} from './shards.ts';
+import {filesOf, SHARDS, testFiles, WEBKIT, WEBKIT_TOO} from './shards.ts';
 
 test('the shards run every test file on disk, each once', () => {
-  assert.deepEqual(SHARDS.flatMap(filesOf).sort(), testFiles());
+  assert.deepEqual([...SHARDS.filter(shard => shard !== 'webkit').flatMap(filesOf), ...WEBKIT].sort(), testFiles());
+});
+
+test("WebKit's job runs its own file, and again the ones Safari must do too", () => {
+  assert.deepEqual(filesOf('webkit'), [...WEBKIT, ...WEBKIT_TOO]);
+  for (const name of WEBKIT_TOO) {
+    // Else the job would run it in Chromium once more.
+    assert.match(readFileSync(new URL(name, import.meta.url), 'utf8'), /await engine\.launch\(\)/, name);
+  }
 });
 
 test('the workflow runs every shard', () => {

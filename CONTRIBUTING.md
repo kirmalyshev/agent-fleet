@@ -73,7 +73,8 @@ for PR states.
 
 One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated JSON Schema.
 The desktop app is apart, in `desktop/` ([its README](desktop/README.md)): a Tauri window on the
-board, built and tested by `.github/workflows/desktop.yml`, not by the commands above.
+board, built and tested by `.github/workflows/desktop.yml`, not by the commands above. So is the
+phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobile.yml`).
 
 | File | What |
 |---|---|
@@ -93,7 +94,9 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/cli/tells.rs` | `tell`, `broadcast`, `read` and `sent`: who a tell may go to (`tell_to`), the text of a report-kind tell and its refusal while you have unread tells (`report_text`), and the `msg.read` acks of `read` (`read_acks`, also used by `coordinator rotate` and `hook unread`). |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
+| `src/batch.rs` | A batch merge (#2006): its phases, its PRs' states and the one table that moves them, pure. |
 | `src/agent_id.rs` | Agent ids, `agent:<host>/<session>/<name>`: `short` (the part after the last `/`, or the whole id when it has none), `agent_host` (the part between `agent:` and the first `/`; `None` without the `agent:` prefix) and `agent_prefix` (`agent:<host>/<session>/`, the prefix of one session's ids); `session_here`, the herdr session the environment puts us in. A leaf: pure fns that use no crate module. |
+| `src/state/batches.rs` | The reducer's batch merges: opens one, gives each later step to `batch.rs`, and keeps each repository's last 10 ended ones. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table (a held answer and its Undo too), its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
@@ -111,7 +114,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/state/succession.rs` | A successor takes its predecessor's name (`agent.renamed` rule `succeed`): the hub's check, the fold, and the one place that says which agent an id or a short name means now (`State::current`, `State::agents_named`). |
 | `src/state/tasks.rs` | The reducer's tasks: a task's phase and its ownership transition table, the legacy wire, who may write a task, blockers, the release of a gone owner's tasks, and the GitHub record a task names (`record_of`, `names_record`). |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
-| `src/program.rs` | The agent programs the fleet knows (#1823): `Program`, what is true of one (its names, whether `init` offers it, whether it queues typed input, what proves a compaction, its cache directory, the limit that ends its turn, how its screen is read, how it is started, where its quota is read, which of its command lines are no session), with no default, and the lists made of them. `src/program/<kind>.rs`: one program each. `src/program/screen.rs`: what the programs' screens share, and one function per question the fleet asks a screen (blocked at start, state, input box, typed text, notices), which asks the program's own file. Pure. `src/program/start.rs`: the same for the start: whose settings the fleet replaces, what must show before the brief, the arguments of a start, a resume and a coordinator. `src/program/account.rs`: the same for its account: where its quota is read (`Quota`), when that holds a spawn (`Gate`), which provider a profile is pointed at, whose session files it leaves. `src/program/template.rs`: the file to copy for a new program; its answers are those of an unknown kind, and only tests compile it. |
+| `src/program.rs` | The agent programs the fleet knows (#1823): `Program`, what is true of one (its names, whether `init` offers it, whether it queues typed input, what proves a compaction, its cache directory, the limit that ends its turn, how its screen is read, how it is started, where its quota is read, which of its command lines are no session), with no default, and the lists made of them. `src/program/<kind>.rs`: one program each, where a file cannot say it. `src/program/file.rs`: a program as a file, `programs/<kind>.toml`, shipped or in this machine's config folder; the list of all programs, and why a file was refused. `src/program/screen.rs`: what the programs' screens share, and one function per question the fleet asks a screen (blocked at start, state, input box, typed text, notices), which asks the program's own file. Pure. `src/program/start.rs`: the same for the start: whose settings the fleet replaces, what must show before the brief, the arguments of a start, a resume and a coordinator. `src/program/account.rs`: the same for its account: where its quota is read (`Quota`), when that holds a spawn (`Gate`), which provider a profile is pointed at, whose session files it leaves. `src/program/template.rs`: the file to copy for a new program; its answers are those of an unknown kind, and only tests compile it. |
 | `src/behind.rs` | Whether an agent's program runs an older version than the one installed for it (#1968): which paths tell a version is `Program::version_of`, the process's executable and `PATH` are asked of the platform, the agent is found by its herdr pane. `doctor` asks it for its own machine. |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
@@ -242,10 +245,11 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/freed.rs` | `stats --disk` and `GET /disk`: the space retires and sweeps freed, read off the text they logged; pure, a tally that only grows. |
 | `src/cleared.rs` | What one cleanup removed, by repository and kind, as measured where it was removed: the `disk.freed` records. |
 | `src/files.rs` | The files the operator attaches (#1713): the kinds taken, the `[file "name" af:<ulid>.<ext>]` reference a text carries and its swap for a local path, a copy's bring, and the 7-day cleanup. Hub side `src/hub/files.rs`, host side `src/host/files.rs`. |
+| `src/did.rs` | `stats --did` and `GET /did` (#2008): PRs merged and sent back, READY to merged, the questions to leads and to the operator; pure, a tally that only grows. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review, idle seat-hours per project; pure over the log and the PR lifecycles. |
 | `src/scorecard.rs` | `stats`: the per-profile scorecard (speed, quality, predictability), pure over the event log. |
 | `build.rs` | Embeds the commit the binary is built from. |
-| `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084); `merge-gate.known-failures` lists the #740 tests it skips. With `AGENT_FLEET_REPLAY_DB` set on the merging host, a PR touching the reducer or event types also gets `agent-fleet api replay` of that log against the base tip's build (#1052); a changed fold refuses unless the PR body has a `replay: expected` line. A failed cargo step prints `gate-report.sh`'s short account of it and keeps its whole output in `merge-gate.logs/<pr>.log` beside the checkout (#1760). |
+| `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084), with `cargo fmt --check`, Clippy and the tests; without tmux it says that the live tmux tests are skipped; `merge-gate.known-failures` lists the #740 tests it skips. With `AGENT_FLEET_REPLAY_DB` set on the merging host, a PR touching the reducer or event types also gets `agent-fleet api replay` of that log against the base tip's build (#1052); a changed fold refuses unless the PR body has a `replay: expected` line. A failed cargo step prints `gate-report.sh`'s short account of it and keeps its whole output in `merge-gate.logs/<pr>.log` beside the checkout (#1760). |
 | `tests/` | Tests that run the built binary, the README diagram check, the check that no new pair of modules uses each other (`module_pairs.rs`), the check that no module names an agent program more often (`program_names.rs`), and the [state machine example](docs/STATE-MACHINES.md). |
 | `docs/images/` | Screenshots, and the animated diagrams of the README and the guide: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. `disk-card.png` is the board's disk card with the invented data of `web/test/diskFixture.ts`: `npm run picture:disk` in `web/` takes it again (after `npm ci`; wants ffmpeg and `npx playwright install chromium`). `demo.gif` is a recording of a throwaway fleet, taken by hand (#1836): no script here renders it again, so take it anew when the board it shows has changed much. |
 
@@ -362,14 +366,15 @@ macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` th
 time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The web tests
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
-did. One of the three builds the page from `web/` and fails if the committed file differs.
+did, and `setup-e2e`, which runs `agent-fleet setup` on a clean machine beside them. One of the three builds the page from `web/` and fails if the committed file differs.
 A PR that changes `setup`, its scripts or the Homebrew formula also runs `setup-clean.yml`:
 `scripts/setup-brew.sh` in Homebrew's Linux container. Its Apple Silicon job runs only when the
 workflow is started by hand (`gh workflow run setup-clean.yml`). No publish waits for either.
 The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
 download two tries of 90 s each. A second try waits until what the first started has ended.
 On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same
-script, two tries of 150 s, not cached; without WebKit those tests are skipped), and `test` runs
+script, two tries of 150 s, not cached; without WebKit those tests are skipped) and, a second time,
+the files `WEBKIT_TOO` in `web/test/shards.ts` names; and `test` runs
 `tests/two_hosts.rs`.
 CI must be green before a PR merges.
 

@@ -242,6 +242,27 @@ The phone app is not released yet (#1853); this is the hub's side of it.
 4. `agent-fleet devices` lists the paired phones and when each was last seen. A lost one:
    `agent-fleet devices remove <name>`, which closes its connections at once.
 
+   **If somebody else had the phone, that is not enough.** They could type into your agents' panes,
+   so they could have read every token on the hub's machine, paired a phone of their own, copied
+   the hub's phone key, and started agents on any machine with a host. Do this in order: what they
+   left running can read every secret you make, so it goes first. The hub's data directory is
+   `~/.local/share/agent-fleet` on Linux and `~/Library/Application Support/agent-fleet` on a Mac
+   (its `instances/<name>` for `--instance <name>`).
+
+   1. Stop the hub.
+   2. On the hub's machine and on every machine with a host, look at what ran since the phone was
+      lost, and stop what you did not start: agents, other processes, services, cron jobs. If you
+      cannot tell what was left on a machine, the new secrets are not safe there either.
+   3. In the hub's data directory delete `token`, `phone-key` and `phones.json`. The hub makes a
+      new token and key when it starts, and no phone is paired any more.
+   4. If there is a `hub-tokens` file there, remove **every** line of it: the hub accepts each
+      token that has a line, so minting a new one does not end the old. Then, for each scope you
+      use, `agent-fleet mint-token <scope> --out <new file>` (`--out` refuses a file that exists;
+      for a named instance add `--instance <name>`).
+   5. Start the hub. Give each new token to the machines that used the old one, as you did the
+      first time, then restart `agent-fleet host` on every machine, the hub's own included: a host
+      reads its token only when it starts. Pair your own phones again with `agent-fleet pair`.
+
 The connection is encrypted end to end and the port answers nobody who does not have the hub's
 key. The board's own port stays as it was. A phone has the board and its panes, not the event log,
 the state or the numbers. [PROTOCOL.md](PROTOCOL.md#phones) has the wire and every refusal.
@@ -512,6 +533,13 @@ no live path still encodes to it, so a checkout's own folder is never taken. In 
 `fleet.toml` the switch also lets a due sweep take the dead folders left under its agent-tree
 roots; each reports the count and bytes freed.
 
+### What the fleet did
+
+`agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
+reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
+the questions to you and to each lead. It counts only what the log records and says from which day.
+A question told to a lead has no id of its own, so the number says where it went, not who answered.
+
 ### What the cleanups freed
 
 The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
@@ -595,6 +623,16 @@ merges on a busy day, typically more than an hour after the merge, so wait for t
 two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
 `doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
+A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
+
+```toml
+[update]
+follow = "releases"   # default: "main"
+```
+
+It then takes the newest release after the commit it runs, a merge alone changes nothing on it, and
+it never goes back to an older one ([details](PROTOCOL.md#self-update)). Remove the table before
+rolling the machine back to a binary from before this setting: that one refuses the file.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself

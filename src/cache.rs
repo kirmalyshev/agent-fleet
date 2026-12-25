@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::program::PROGRAMS;
 use crate::state::State;
 
 /// The legacy per-user cache root agents wrote beside their fleet scratch: `~/.cache` on
@@ -399,7 +398,7 @@ pub fn owned_in(s: &State, host: &str, root: &Path) -> Vec<Owned> {
         .filter(|path| {
             path.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
-                let programs = PROGRAMS.iter().filter_map(|p| p.cache_dir);
+                let programs = crate::program::all().iter().filter_map(|p| p.cache_dir);
                 let mut shared = NEVER_AN_AGENTS.iter().copied().chain(programs);
                 !shared.any(|d| n.starts_with(d))
             })

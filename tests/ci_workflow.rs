@@ -236,7 +236,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 6, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
@@ -374,8 +374,9 @@ fn only_a_push_to_main_saves_the_rust_cache() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
     )
     .unwrap();
-    let main = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
-    let other = "github.event_name != 'push' || github.ref != 'refs/heads/main'";
+    // Only main saves, and only a job's own cache.
+    let main = "github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.of == ''";
+    let other = "github.event_name != 'push' || github.ref != 'refs/heads/main' || inputs.of != ''";
     let all: Vec<&str> = action.split("\n  - ").skip(1).collect();
     assert_eq!(all.len(), 5);
     // The toolchain downloads beside the restore, and is waited for even when that failed.
@@ -461,13 +462,25 @@ fn web_passes_only_when_every_part_succeeded() {
     let text = workflow();
     let web = job(&text, "web");
     for line in [
-        "    needs: [web-shard, host-install]\n",
+        "    needs: [web-shard, host-install, setup-e2e]\n",
         "    if: always()\n",
         "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
-        "        [ \"$RESULTS\" = \"success success\" ]\n",
+        "        [ \"$RESULTS\" = \"success success success\" ]\n",
     ] {
         assert!(web.contains(line), "{line}");
     }
+}
+
+/// #1563: `setup` is proven beside the root install, not after it, and still blocks a merge
+/// through `web`. It borrows that job's cache, so the 10 GB hold no more.
+#[test]
+fn setup_runs_beside_the_host_install_on_its_cache() {
+    let text = workflow();
+    let setup = job(&text, "setup-e2e");
+    assert!(setup.contains("scripts/setup-e2e.sh target/debug/agent-fleet\n"));
+    assert!(setup.contains("      with:\n        of: host-install\n"));
+    assert!(!setup.contains("\n    needs:") && !setup.contains("\n    if:"));
+    assert!(!job(&text, "host-install").contains("setup-e2e"));
 }
 
 /// The script of `publish`'s `Publish` step, run with a `gh` that answers as told. `ours` and

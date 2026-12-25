@@ -1,6 +1,7 @@
 mod adopt;
 mod agent_id;
 mod asklog;
+mod batch;
 mod behind;
 mod bench;
 mod born;
@@ -17,6 +18,7 @@ mod cmdline;
 mod context_snapshot;
 mod dev;
 mod devin;
+mod did;
 mod doctor;
 mod event;
 mod files;
@@ -891,11 +893,19 @@ async fn main() -> Result<()> {
             log,
             flow,
             disk,
+            did,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *disk {
+            if *did {
+                let v = client.did().await?;
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", did::render(&v));
+                }
+            } else if *disk {
                 let v = client.disk().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1107,6 +1117,10 @@ async fn main() -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::program_findings(
+                program::local(),
+                program::refused(),
+            ));
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }

@@ -500,6 +500,7 @@ mod tests {
             "merge.started",
             "merge.result",
             "merge.done",
+            "merge.batch",
             "review.verdict",
             "review.posted",
             "review.named",

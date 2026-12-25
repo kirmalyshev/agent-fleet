@@ -1,4 +1,4 @@
-//! Devin's CLI.
+//! Devin's CLI. In code, not a file: its screen, its footer and its protobuf quota need parsing.
 
 use std::path::{Path, PathBuf};
 
