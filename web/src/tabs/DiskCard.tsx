@@ -124,7 +124,7 @@ export function DiskCard({told}: {told: Told}) {
               <VStack gap={0}>
                 {groups.map((group, i) => (
                   <button key={`${by} ${group.name}`} type="button" {...about(i)}
-                    style={{...BARE, display: 'grid', gridTemplateColumns: '10px minmax(0, 1.4fr) minmax(0, 1fr) 72px 34px', gap: 8, alignItems: 'center', textAlign: 'left', padding: '1px 4px', borderRadius: 6, background: tip?.group === i ? RAIL : 'none', opacity: dim(i)}}>
+                    style={{...BARE, display: 'grid', gridTemplateColumns: '10px minmax(0, 1.4fr) minmax(0, 1fr) 72px 34px', gap: 8, alignItems: 'center', textAlign: 'left', padding: '1px 4px', background: tip?.group === i ? RAIL : 'none', opacity: dim(i)}}>
                     <Swatch color={colorOf(groups, i)} />
                     <Text>{group.name}</Text>
                     <span aria-hidden="true" style={{display: 'flex', height: 6, background: RAIL}}>
