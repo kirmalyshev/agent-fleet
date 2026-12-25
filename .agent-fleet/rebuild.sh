@@ -7,7 +7,7 @@ set -eu
 
 if [ "${1:-}" = --list ]; then
     printf '%s\n' \
-        src/board-next.html src/board-next.licenses.md \
+        src/board-next.html src/board-term.js src/board-next.licenses.md \
         web/src/theme/fleet.css web/src/theme/fleet.js
     exit 0
 fi

@@ -258,7 +258,9 @@ it also opens the board on that tab in the machine's browser (`$BROWSER`, else `
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
 local user: the browser has it from `agent-fleet ui`, or the page asks for it. The board page is
 served with a Content-Security-Policy that allows only its own inline script and fonts and refuses framing
-(`frame-ancestors 'none'`); a picture is served with `default-src 'none'; sandbox`.
+(`frame-ancestors 'none'`). The terminal code is a second file, `/board/term.js`, open like the page:
+the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
+the build, and a page of another build loads again. A picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
 superseded the gate, the human answered in chat — without deciding anything, so it is not
@@ -1798,13 +1800,18 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
   while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
   `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
-  `quota:<program>`, and `root-idle`: the root coordinator not working while there is a task it
-  can act on and no owner of one is working, #212, the one stall nobody above it can ring). What it
+  `quota:<program>`, and `root-idle`: the root coordinator took no turn on a delivered `WAKE` while
+  there is still a task it can act on, #212, the one stall nobody above it can ring). What it
   can act on (#1779), for this card and for the `WAKE` it gets: every open task but one with an
   open question to a person by it or the owner; one of a domain lead that is up, or of an agent
-  under one; one whose owner declared `wait`; and one with an open blocker or an unfinished dep.
-  Both name only those, and neither speaks again unless one of them was not in the set it last
-  named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. A task that a blocker, a question, a dependency or a
+  under one; one whose owner declared `wait`; one with an open blocker or an unfinished dep; and
+  one that has had no owner for under 2 minutes (#1852: a lead creates a task and gives it away
+  seconds later). The `WAKE` lists the ids by kind, no owner, owner gone, and owned, with the
+  commands that settle the first two. `State.coordinator_wake` is `quiet` -> `sent` (the `WAKE` is
+  queued) -> `shown` (delivered, no turn seen); a turn, a delivery that found it `working`, or the
+  end of its life makes it `quiet`. Only `shown` raises the card.
+  Both name only those tasks, and neither speaks again unless one of them was not in the set it
+  last named (`State.woken_for`, `carded_for`): a set that only got smaller is no news. A task that a blocker, a question, a dependency or a
   wait took off the list is forgotten, so it is news once that ends. Once a card has held for `escalate_min` (default 15) the host writes one
   `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
   agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
@@ -2583,11 +2590,13 @@ answer `--version` with `grok …` (other programs use the name), else the spawn
 any tree and names the file. The pane gets a link to that file first on its `PATH`, and its shell
 must confirm that `grok` resolves to it.
 
-A profile of `kind = "grok"` is refused at spawn for now: no live run has shown that Grok honours
-the guard's `failClosed`, that the matcher catches its shell tool and that the hook runs before an
-allow rule or a prompt, and nothing lifts the refusal but a later build. What a spawn then does:
-the profile may pick the model and the reasoning effort only, and the fleet adds `--trust
---permission-mode default`. The agent's `HOME` is `home` inside its scratch folder, so it goes
+Before any tree is made the host also runs `grok models` (unless the profile sets `env_file`,
+whose keys only the pane gets) and refuses when the answer is `You are not authenticated`. On a
+herdr host, where `GROK_HOME` lacks herdr's integration it runs `herdr integration install grok`
+there, and refuses with that command when it fails. What a spawn then does:
+the profile may pick the model, the reasoning effort and `--permission-mode` `default` or `auto`
+only, and the fleet adds `--trust`, `--sandbox agent-fleet`, `--allow "Bash(agent-fleet *)"`
+and, when the profile picks none, `--permission-mode default`. The agent's `HOME` is `home` inside its scratch folder, so it goes
 when the scratch does, since Grok loads permission rules from `$HOME/.claude/settings.json`;
 `GROK_HOME`, the `XDG_*` folders, rustup's, gh's and git's stay where they were; `CARGO_HOME` is
 a folder of the agent's own, so it fetches its own crates. The
@@ -2618,7 +2627,10 @@ or tool from rewriting or removing the hook file, Grok's trust and settings file
 text match, not a full defence: a glob or a built-up name gets past it. The spawn fails unless `grok --trust
 inspect --json`, run with the agent's environment, shows no permission rule, the folder trusted
 and that hook on. It never works in place. Its signed-out screen is a blocking screen. The
-folder stays in Grok's `trusted_folders.toml`.
+folder stays in Grok's `trusted_folders.toml`. Grok's sandbox leaves an empty locked file and
+folder in `GROK_HOME` for each run (`sandbox-blocked[-dir].<pid>`, the pid of the `bwrap` that
+wraps Grok, in the host's pid namespace); the host removes those of
+ended processes when it removes an agent's scratch and before a grok spawn.
 
 `doctor` also reads the local disk for `tmp` findings: each agent scratch dir on this machine (see
 spawn below), in a session this host's agents or spawns use, that holds files gets one finding, subject `agent:<this host>/<session>/<name>`, with

@@ -34,7 +34,7 @@ fn version_of(program: &Path) -> std::process::Command {
 }
 
 /// `path`'s `name`, the one a shell would start.
-fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -56,7 +56,9 @@ async fn ask_version(program: &Path) -> Result<std::process::Output> {
 /// `path`'s `grok`, only when its `--version` proves it is Grok Build: other programs install
 /// themselves under that name.
 pub(crate) async fn grok_build(path: &std::ffi::OsStr) -> Result<PathBuf> {
-    let program = on(path, crate::kill::GROK).context("grok is not on PATH")?;
+    let program = on(path, crate::kill::GROK).context(
+        "grok is not on PATH: install Grok Build with `curl -fsSL https://x.ai/cli/install.sh | bash`",
+    )?;
     let out = ask_version(&program)
         .await
         .with_context(|| format!("ask {} for its version", program.display()))?;
@@ -72,11 +74,33 @@ pub(crate) async fn grok_build(path: &std::ffi::OsStr) -> Result<PathBuf> {
     Ok(program)
 }
 
+/// [`ask_version`] for a command a person runs and waits for, within `limit`. `None`: no answer.
+fn version_line_now(program: &Path, limit: std::time::Duration) -> Option<String> {
+    let out = crate::kill::limited_sync(version_of(program), limit).ok()?;
+    grok_line(&out.stdout)
+}
+
+const VERSION_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `path`'s `grok` and its `--version` line. The line is `None` for another program of that
+/// name, and for one that does not answer.
+pub(crate) fn grok_here(path: &std::ffi::OsStr) -> Option<(PathBuf, Option<String>)> {
+    grok_here_within(path, VERSION_LIMIT)
+}
+
+fn grok_here_within(
+    path: &std::ffi::OsStr,
+    limit: std::time::Duration,
+) -> Option<(PathBuf, Option<String>)> {
+    let program = on(path, crate::kill::GROK)?;
+    let line = version_line_now(&program, limit);
+    Some((program, line))
+}
+
 /// [`cursor_is_grok`] for a command a person runs and waits for.
 pub(crate) fn cursor_is_grok_now(path: &std::ffi::OsStr) -> Option<String> {
     let program = on(path, crate::kill::CURSOR)?;
-    let out = version_of(&program).output().ok()?;
-    grok_line(&out.stdout).map(|v| refuse_grok(&program, &v))
+    version_line_now(&program, VERSION_LIMIT).map(|v| refuse_grok(&program, &v))
 }
 
 fn refuse_grok(program: &Path, version: &str) -> String {
@@ -110,9 +134,17 @@ fn kinds_in(path: &std::ffi::OsStr) -> Vec<&'static str> {
     if let Some(why) = &grok {
         eprintln!("agent-fleet: no cursor profile: {why}");
     }
+    let not_build = grok_here(path).filter(|(_, line)| line.is_none());
+    if let Some((program, _)) = &not_build {
+        eprintln!(
+            "agent-fleet: no grok profile: {} does not answer as Grok Build",
+            program.display()
+        );
+    }
     crate::program::offered()
         .into_iter()
         .filter(|k| *k != "cursor" || grok.is_none())
+        .filter(|k| *k != crate::kill::GROK || not_build.is_none())
         .filter(|k| {
             std::env::split_paths(path).any(|d| {
                 std::fs::metadata(d.join(executable(k)))
@@ -153,7 +185,7 @@ fn blocks(src: &str) -> Vec<Vec<&str>> {
 /// there is dropped with its block, and every mention of it — a profile's `fallback`, a rule's
 /// `profile` — resolves down the fallback chain to the first program that is there. A mention
 /// with no installed substitute drops its rule; a fallback line with none is removed. If the
-/// whole default chain is missing, use a standalone profile (omp, else cursor). None found: ship
+/// whole default chain is missing, use a standalone profile (omp, else cursor, else grok). None found: ship
 /// verbatim.
 pub fn fleet_toml(found: &[&str]) -> String {
     // Pass 1: the profiles' kinds and the fallback chain, from the template's live blocks.
@@ -310,6 +342,21 @@ pub fn fleet_toml(found: &[&str]) -> String {
         }
     }
     out
+}
+
+/// The block to paste into a `fleet.toml` kept from before, when a program found here has no
+/// profile in it. Only for Grok Build, which `init` did not write until now.
+pub fn missing_grok_block(dir: &Path, found: &[&str]) -> Option<String> {
+    let has =
+        |line: &str| string_value(line.trim(), "kind").is_some_and(|k| k == crate::kill::GROK);
+    let there = std::fs::read_to_string(dir.join("fleet.toml")).ok()?;
+    if !found.contains(&crate::kill::GROK) || there.lines().any(has) {
+        return None;
+    }
+    let block = blocks(FLEET)
+        .into_iter()
+        .find(|b| b[0] == "[profiles.grok]")?;
+    Some(block.join("\n").trim_end().to_string())
 }
 
 /// Writes `fleet.toml`, `brief.md` and `coordinator.md` into `dir`, each only if it does not exist yet.
@@ -1180,6 +1227,7 @@ digest_sec = 0
             ("agy", "agy"),
             ("omp", "omp"),
             ("cursor", "cursor"),
+            ("grok", "grok"),
             ("opus", "claude"),
         ] {
             assert_eq!(cfg.profiles[p].kind, kind, "{p}");
@@ -2209,5 +2257,16 @@ digest_sec = 0
             // The host's `[repos]` does not depend on this setting.
             registered(dir.path()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_grok_that_never_answers_is_not_waited_for() {
+        let t = tempfile::tempdir().unwrap();
+        crate::write_script(&t.path().join("grok"), "#!/bin/sh\nsleep 60\n");
+        let path = std::env::join_paths([t.path(), Path::new("/usr/bin"), Path::new("/bin")]);
+        let started = std::time::Instant::now();
+        let got = grok_here_within(&path.unwrap(), std::time::Duration::from_millis(200));
+        assert!(matches!(got, Some((_, None))), "{got:?}");
+        assert!(started.elapsed().as_secs() < 30);
     }
 }

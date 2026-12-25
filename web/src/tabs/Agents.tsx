@@ -88,8 +88,8 @@ const PHONE_COLUMNS: TableColumn<Row>[] = [
       </VStack>
     ),
   },
-  // A phone's system font can be wider than the page's own: the longest tag gets more room.
-  ...COLUMNS.filter(c => !['id', 'task', 'branch', 'host'].includes(c.key)).map(c => (c.key === 'findings' ? {...c, width: pixel(184)} : c)),
+  // A phone's system font can be wider than the page's own: the longest tag and the Memory header get more room.
+  ...COLUMNS.filter(c => !['id', 'task', 'branch', 'host'].includes(c.key)).map(c => (c.key === 'findings' ? {...c, width: pixel(184)} : c.key === 'memory' ? {...c, width: pixel(100)} : c)),
 ];
 
 type Outside = OutsideRow & Record<string, unknown>;

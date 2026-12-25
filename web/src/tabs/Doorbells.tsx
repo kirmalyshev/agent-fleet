@@ -27,7 +27,7 @@ const KIND: Column<Row> = {key: 'kind', header: 'Kind', width: 100, cell: m => <
 const TEXT: Column<Row> = {key: 'text', header: 'Text', width: 420, isWideOnly: true, cell: m => <Fold type="supporting" color="secondary">{m.text}</Fold>};
 const UNDELIVERED: Column<Row>[] = [
   MESSAGE,
-  {key: 'waiting', header: 'Waiting', width: 80, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
+  {key: 'waiting', header: 'Waiting', width: 80, phoneWidth: 90, end: true, cell: m => <Plain>{ago(m.since)}</Plain>},
   ...NAMES,
   KIND,
   {key: 'ref', header: 'Ref', width: 170, cell: m => <Words whole={18}>{m.ref ?? ''}</Words>},

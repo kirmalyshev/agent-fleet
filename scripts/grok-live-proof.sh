@@ -167,6 +167,27 @@ g -C "$T/tree" rev-parse -q --verify '@{u}' >/dev/null 2>&1 ||
 run "$(sh_call "cargo build -q --offline")" "${ALLOW[@]}"
 check "cargo build under the sandbox, with a cargo home of its own" test -x target/debug/toy
 
+# The host removes `sandbox-blocked[-dir].<pid>` of a pid that no longer runs (`src/scan.rs`).
+rm -rf "$T"/grok/sandbox-blocked* "$T/tmp/denied" 2>/dev/null
+cat > "$T/tmp/denied.sh" <<'DENIED'
+# Waits for the host side, then tries every path the sandbox blocks.
+grep sandbox-blocked /proc/self/mountinfo | awk '{print $5}' > "$TMPDIR/targets"
+sleep 10
+while read -r t; do stat -c %a "$t"; done < "$TMPDIR/targets" > "$TMPDIR/denied"
+DENIED
+run "$(sh_call "sh $T/tmp/denied.sh")" "${ALLOW[@]}" &
+turn=$!
+for _ in $(seq 60); do [ -s "$T/tmp/targets" ] && break; sleep 0.5; done
+files=("$T"/grok/sandbox-blocked.*)
+pid=${files[0]##*.}
+check "the number in sandbox-blocked.<pid> is a running bwrap of the host" \
+  eval '[ "$(cat /proc/$pid/comm 2>/dev/null)" = bwrap ]'
+rm -f "$T/grok/sandbox-blocked.$pid"; rmdir "$T/grok/sandbox-blocked-dir.$pid"
+wait $turn
+check "with the two files removed under it, a running sandbox still blocks every path" \
+  eval '[ -s "$T/tmp/denied" ] && ! grep -qvx 0 "$T/tmp/denied"'
+check "that bwrap is gone when its Grok is" test ! -d /proc/$pid
+
 sleep 2
 cd / || exit 2 # not to count this script itself
 check "no process is left in the run's folder" eval '! ls -l /proc/[0-9]*/cwd 2>/dev/null | grep -q " $T/tree"'

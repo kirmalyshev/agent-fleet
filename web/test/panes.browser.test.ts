@@ -9,7 +9,9 @@ import {arrived} from './fakeHub.ts';
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let board = BOARD;
 let panes = [seat];
-const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : undefined));
+/** What a hub of another build sends as the terminal's code; `undefined`: this one's. */
+let otherTerm: string | undefined;
+const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : path === '/board/term.js' ? otherTerm : undefined));
 
 const HISTORY = Array.from({length: 200}, (_, line) => `history line ${line + 1}`).join('\n');
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -179,6 +181,38 @@ test('the light theme colours the terminal for a light screen, and the dark one 
     assert.equal(await back(), 'rgb(22, 22, 26)');
   }));
 
+/** One more write at the pane's own size. */
+const writes = (text: string) => JSON.stringify({type: 'terminal.frame', width: 223, height: 30, bytes: Buffer.from(text).toString('base64')});
+
+// A program that prints what its terminal answered a colour query sets that colour (#1850).
+test('a colour the program sets is not taken: the theme keeps both, so text stays readable', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    const colours = () =>
+      page.locator('[data-pane]').evaluate(node => [getComputedStyle(node.querySelector('.xterm-scrollable-element')!).backgroundColor, getComputedStyle(node.querySelector('.xterm-rows')!).color]);
+    for (const theme of ['light', 'dark']) {
+      const other = page.getByRole('button', {name: `Switch to ${theme} mode`});
+      await page.getByRole('button', {name: /^Switch to (light|dark) mode$/}).waitFor();
+      if (await other.count()) await other.click();
+      await shows(page, count => count === 30);
+      const before = await colours();
+      pane.send(writes('\x1b]11;rgb:0000/0000/0000\x07\x1b]10;#000000\x07\x1b]4;7;#000000\x1b\\\x1b[1;1Hset'));
+      await page.locator('[data-pane] .xterm-rows').getByText('set').waitFor();
+      assert.deepEqual(await colours(), before, theme);
+    }
+  }));
+
+test('an emoji takes the two cells the program counts for it', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    // Placed at the third column: right after an emoji of two cells, one space after one of one.
+    pane.send(writes('\x1b[1;1H\x1b[2K🚀\x1b[1;3Hz✅\x1b[1;6Hz'));
+    await page.waitForFunction(() => document.querySelector('[data-pane] .xterm-rows > div')!.textContent!.includes('z'));
+    assert.equal((await rows(page).first().textContent())!.trimEnd(), '🚀z✅z');
+  }));
+
 test('a phone opens Panes on the list, and a row opens that agent without the bar', () =>
   hub.open('#tab=panes&token=good', PHONE, async page => {
     await page.routeWebSocket(/\/board\/pane\?/, () => {});
@@ -189,6 +223,58 @@ test('a phone opens Panes on the list, and a row opens that agent without the ba
     await page.getByRole('button', {name: 'Back'}).click();
     await page.getByRole('link', {name: /^Agents/}).waitFor();
   }));
+
+const termAsked = () => hub.asked.filter(path => path === '/board/term.js').length;
+
+test('the terminal’s code is asked for when a pane is first shown, and once', () => {
+  hub.asked.length = 0;
+  return hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.getByRole('heading', {name: 'Kanban'}).waitFor();
+    assert.equal(termAsked(), 0);
+    await live(page);
+    await shows(page, count => count === 30);
+    await page.getByRole('button', {name: 'History'}).click();
+    await page.getByText('history line 200').waitFor();
+    assert.equal(termAsked(), 1);
+  });
+});
+
+test('a hub with another build loads the page again, once, and then the pane says so', async () => {
+  hub.asked.length = 0;
+  otherTerm = '/* agent-fleet terminal 0000000000000000 */\n';
+  try {
+    await hub.open('#tab=kanban&token=good', DESK, async page => {
+      let loads = 0;
+      page.on('load', () => loads++);
+      await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => socket.send(frame(223, 30)));
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await page.getByText('The terminal did not load.').waitFor();
+      // Asks go on, without another load.
+      for (const from = termAsked(); termAsked() < from + 2; ) await page.clock.runFor(2000);
+      assert.equal(loads, 1);
+      // The hub has the page's build again.
+      otherTerm = undefined;
+      for (const end = Date.now() + 10_000; !(await rows(page).count()) && Date.now() < end; ) await page.clock.runFor(2000);
+      await shows(page, count => count === 30);
+    });
+  } finally {
+    otherTerm = undefined;
+  }
+});
+
+test('a hub that does not answer for the code is asked again, with no reload', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    let isDown = true;
+    await page.route('**/board/term.js', route => (isDown ? route.fulfill({status: 503}) : route.fallback()));
+    await live(page);
+    let loads = 0;
+    page.on('load', () => loads++);
+    await page.getByText('The terminal did not load.').waitFor();
+    isDown = false;
+    for (const end = Date.now() + 10_000; !(await rows(page).count()) && Date.now() < end; ) await page.clock.runFor(2000);
+    await shows(page, count => count === 30);
+    assert.equal(loads, 0);
+  }, /status of 503/));
 
 const MOD_K = process.platform === 'darwin' ? 'Meta+k' : 'Control+k';
 const LONG_QUESTION = `The export has two formats and the invoices need one of them. ${'The finance team reads both today, and each has a cost. '.repeat(8)}`;
