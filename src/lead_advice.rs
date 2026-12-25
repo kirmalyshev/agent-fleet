@@ -1,11 +1,12 @@
-//! `agent-fleet leads` (#2009): who leads what and how loaded, which lead new work goes to, and
-//! which lead is no longer needed. A pure read of the folded state by rules; it starts and stops
-//! nobody.
+//! `agent-fleet leads` (#2009): who leads what and how loaded, which lead new work goes to,
+//! which lead is no longer needed, and what to do about one that is over its limits (`advice`).
+//! A pure read of the folded state by rules; it starts and stops nobody.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::event::Level;
 use crate::fleet_config::LeadLimits;
@@ -302,6 +303,189 @@ pub fn for_work(s: &State, leads: &[Lead], repo: Option<&str>, text: &str) -> Ve
         out.truncate(2);
     }
     out
+}
+
+/// Areas many changes pass through: they say nothing about who should own the work.
+const CATCH_ALLS: [&str; 3] = ["src/cli", "src/event", "src/state"];
+/// The share of the waited hours, and the reports, that make an area a proposed domain.
+const DOMAIN_SHARE: f64 = 0.4;
+const DOMAIN_REPORTS: usize = 3;
+/// Most open tasks an advice lists.
+const TASKS_LISTED: usize = 10;
+
+/// What to do about a lead that is over its limits. The advice is said again when this changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Verdict {
+    /// A second lead is worth it.
+    SecondLead,
+    /// Hold new starts: this free lead matches the work.
+    GiveTo(String),
+    /// Hold new starts: no host has room for another agent.
+    NoRoom,
+    /// The root's: what waits on it may wait for a person, so a second lead is never advised.
+    NoCard,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Advice {
+    pub lead: String,
+    pub verdict: Verdict,
+    /// One line: who is over, the numbers and what to do.
+    pub headline: String,
+    /// What the headline rests on, one line each.
+    pub lines: Vec<String>,
+}
+
+impl Advice {
+    pub fn text(&self) -> String {
+        std::iter::once(&self.headline)
+            .chain(&self.lines)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The hours `who` waited on `lead` without working, in the last `WINDOW`.
+fn hours_of(s: &State, lead: &str, who: &str, now: DateTime<Utc>) -> f64 {
+    let waits = s.lead_load.waits.iter();
+    let waited: Duration = waits
+        .filter(|w| w.lead == lead && w.who == who)
+        .map(|w| w.idle_within(now - WINDOW, now))
+        .sum();
+    waited.num_seconds() as f64 / 3600.0
+}
+
+/// The open tasks of `lead` and of its reports as `(waited hours, title)`, the most waited first.
+fn open_tasks(s: &State, lead: &str, now: DateTime<Utc>) -> Vec<(f64, String)> {
+    let team = reports(s, lead);
+    let mut out: Vec<(f64, String)> = s
+        .tasks
+        .values()
+        .filter(|t| {
+            !t.state().is_terminal()
+                && (t.lead.as_deref() == Some(lead) || t.owner().is_some_and(|o| team.contains(&o)))
+        })
+        .map(|t| {
+            let hours = t.owner().map_or(0.0, |o| hours_of(s, lead, o, now));
+            (hours, t.title.clone())
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out
+}
+
+/// The one area whose trees hold `DOMAIN_SHARE` of the waited hours across `DOMAIN_REPORTS`
+/// reports, as `(area, share, reports)`.
+fn domain_of(s: &State, lead: &str, now: DateTime<Utc>) -> Option<(String, f64, usize)> {
+    let mut per: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    let mut total = 0.0;
+    for who in reports(s, lead) {
+        let hours = hours_of(s, lead, who, now);
+        if hours <= 0.0 {
+            continue;
+        }
+        total += hours;
+        let tree = s
+            .agents
+            .get(who)
+            .and_then(|a| crate::state::worktree_of(s, a));
+        let areas: BTreeSet<String> = tree
+            .into_iter()
+            .flat_map(|(_, w)| w.state.files.iter().filter_map(|f| crate::state::area(f)))
+            .filter(|a| !CATCH_ALLS.contains(&a.as_str()))
+            .collect();
+        for a in areas {
+            let e = per.entry(a).or_default();
+            *e = (e.0 + hours, e.1 + 1);
+        }
+    }
+    per.into_iter()
+        .filter(|(_, (h, n))| *n >= DOMAIN_REPORTS && *h >= total * DOMAIN_SHARE)
+        .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
+        .map(|(a, (h, n))| (a, h / total, n))
+}
+
+/// One advice per overloaded lead. `room`: whether any host has room for another agent.
+pub fn advice(
+    s: &State,
+    limits: &dyn Fn(Option<&str>) -> LeadLimits,
+    room: bool,
+    now: DateTime<Utc>,
+) -> Vec<Advice> {
+    let all = leads(s, None, limits, now);
+    all.iter()
+        .filter(|l| l.status == Status::Overloaded)
+        .map(|l| {
+            let tasks = open_tasks(s, &l.id, now);
+            let root = s.is_root(&l.id);
+            let titles: Vec<&str> = tasks.iter().map(|t| t.1.as_str()).collect();
+            let free: Vec<Lead> = all
+                .iter()
+                .filter(|o| {
+                    o.id != l.id
+                        && o.status == Status::Free
+                        && !s.is_root(&o.id)
+                        && !o.repos.is_disjoint(&l.repos)
+                })
+                .cloned()
+                .collect();
+            let taker = for_work(s, &free, None, &titles.join("\n"))
+                .into_iter()
+                .next()
+                .map(|m| m.lead);
+            let verdict = match taker {
+                _ if root => Verdict::NoCard,
+                Some(t) => Verdict::GiveTo(t),
+                None if !room => Verdict::NoRoom,
+                None => Verdict::SecondLead,
+            };
+            let what = match &verdict {
+                Verdict::SecondLead => {
+                    "a second lead is worth it: name its domain from the open tasks".into()
+                }
+                Verdict::GiveTo(t) => format!(
+                    "hold new starts under it: {} is free and matches, give the work there",
+                    name(t)
+                ),
+                Verdict::NoRoom => {
+                    "hold new starts: no host has room for another agent".to_string()
+                }
+                Verdict::NoCard => "these wait, and no card says for whom".to_string(),
+            };
+            let mut lines = Vec::new();
+            if verdict == Verdict::NoCard {
+                for (kind, who, age) in &l.load.waiting {
+                    let kind = if kind == CARD { "card" } else { kind };
+                    lines.push(format!("  {} {kind} {}", name(who), span(*age)));
+                }
+            } else {
+                if verdict == Verdict::SecondLead
+                    && let Some((area, share, n)) = domain_of(s, &l.id, now)
+                {
+                    lines.push(format!(
+                        "Proposed domain: {area} ({:.0}% of the waiting, {n} reports)",
+                        share * 100.0
+                    ));
+                }
+                if !tasks.is_empty() {
+                    lines.push("Open tasks, by agent-hours waited in 4h:".into());
+                }
+                for (hours, title) in tasks.iter().take(TASKS_LISTED) {
+                    lines.push(format!("  {hours:.1}h {title}"));
+                }
+                if tasks.len() > TASKS_LISTED {
+                    lines.push(format!("  and {} more", tasks.len() - TASKS_LISTED));
+                }
+            }
+            Advice {
+                lead: l.id.clone(),
+                headline: format!("{} is over: {}. {what}.", name(&l.id), numbers(l)),
+                verdict,
+                lines,
+            }
+        })
+        .collect()
 }
 
 fn span(d: Duration) -> String {
