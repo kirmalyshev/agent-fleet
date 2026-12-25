@@ -873,6 +873,8 @@ test('on an Android touch screen an ordinary field types into the pane, and xter
     await shows(page, count => count === 30);
     assert.equal(await page.locator('.xterm-helper-textarea').getAttribute('readonly'), '');
     const field = page.getByRole('textbox', {name: 'Type into the pane'});
+    // Empty until it is in use, so that its words show.
+    assert.equal(await field.inputValue(), '');
     await field.tap();
     await field.pressSequentially('lss');
     await field.press('Backspace');

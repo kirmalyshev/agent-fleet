@@ -72,4 +72,6 @@ test("Android's field types what changed in it: what went from its end, then wha
   // In an empty field there is still the mark to take.
   assert.equal(edited(held(''), ''), '\x7f');
   assert.equal(edited(held(''), held('')), '');
+  // Typed with the cursor before the mark.
+  assert.equal(edited(held(''), `x${held('')}`), 'x');
 });

@@ -5,7 +5,11 @@ import {FIELD} from './Attach.tsx';
 import {FIELD_MARK, edited, pasted, typed, type Input} from './panes.ts';
 
 /** Forgets what the field holds, so that a later Backspace takes nothing typed some other way. */
-export const emptied = (field: HTMLInputElement) => void (field.value = field.dataset.held = FIELD_MARK);
+export const emptied = (field: HTMLInputElement) => {
+  field.dataset.held = FIELD_MARK;
+  // With the mark in it the field is not empty, and would not show what it is for.
+  field.value = field === document.activeElement ? FIELD_MARK : '';
+};
 
 type Props = {
   ref: Ref<HTMLInputElement>;
@@ -19,14 +23,17 @@ export function PaneField({ref, send}: Props) {
       ref={ref}
       data-pane-field=""
       aria-label="Type into the pane"
-      placeholder="Type here"
-      defaultValue={FIELD_MARK}
+      placeholder="Type into the terminal"
       autoCapitalize="off"
       autoCorrect="off"
       autoComplete="off"
       spellCheck={false}
       enterKeyHint="send"
       style={{...FIELD, minHeight: 44, paddingInline: 8, border: '1px solid var(--color-border)', borderRadius: 6}}
+      onFocus={event => void (event.currentTarget.value ||= FIELD_MARK)}
+      onBlur={event => {
+        if (event.currentTarget.value === FIELD_MARK) event.currentTarget.value = '';
+      }}
       onInput={event => {
         const field = event.currentTarget;
         const held = field.dataset.held ?? FIELD_MARK;
