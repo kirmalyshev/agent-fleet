@@ -2,7 +2,8 @@
 //! each, and the samples to start from. Whether one may run is `git::repo_script`'s to say, as
 //! it says it to the host; nothing here runs a script.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -160,6 +161,20 @@ pub fn report(found: &[(Script, Found)]) -> String {
     out
 }
 
+/// The repositories `repo check` looks at: the connected ones, and `here`, the slug and top of
+/// the checkout one stands in, when the file does not name it. With `one`, that one alone.
+pub fn to_check(
+    mut connected: BTreeMap<String, PathBuf>,
+    here: Option<(String, PathBuf)>,
+    one: Option<&str>,
+) -> BTreeMap<String, PathBuf> {
+    if let Some((slug, top)) = here {
+        connected.entry(slug).or_insert(top);
+    }
+    connected.retain(|r, _| one.is_none_or(|o| o == r));
+    connected
+}
+
 /// Puts the samples of the scripts that are not there into `checkout`, and names them. It
 /// overwrites, commits and pushes nothing.
 pub fn write(checkout: &Path) -> Result<Vec<&'static str>> {
@@ -255,6 +270,18 @@ mod tests {
         let said = report(&found);
         assert!(said.contains("fleet.toml cannot be read"), "{said}");
         assert_eq!(word(&found), "scripts: broken");
+    }
+
+    #[test]
+    fn the_checkout_one_stands_in_is_checked_and_the_file_wins_over_it() {
+        let file = BTreeMap::from([("o/a".to_string(), PathBuf::from("/a"))]);
+        let here = |slug: &str| Some((slug.to_string(), PathBuf::from("/here")));
+        let all = to_check(file.clone(), here("o/b"), None);
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["o/a", "o/b"]);
+        assert_eq!(to_check(file.clone(), here("o/b"), Some("o/b")).len(), 1);
+        let a = to_check(file.clone(), here("o/a"), Some("o/a"));
+        assert_eq!(a["o/a"], PathBuf::from("/a"));
+        assert!(to_check(file, here("o/b"), Some("o/c")).is_empty());
     }
 
     #[test]

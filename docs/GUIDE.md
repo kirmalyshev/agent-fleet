@@ -316,7 +316,7 @@ keys are explained in [docs/fleet.example.toml](fleet.example.toml).
 ```sh
 agent-fleet dev ls                        # every connected repo; --repo owner/repo for one
 agent-fleet dev clean                     # retires the finished worktrees and deletes their branches
-agent-fleet dev prune                     # free the slots of deleted worktrees
+agent-fleet dev prune                     # free the slots of deleted worktrees (the host's sweep does it too)
 ```
 
 ![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](images/cleanup.gif)
@@ -386,6 +386,8 @@ A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it 
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
+It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
+checked from its checkout.
 `agent-fleet repo sample [owner/repo]` has one of your agents write them, or improve the ones
 there: it says which program and profile it starts, asks once (`--yes` without a terminal), and
 the agent opens a draft pull request it never merges. A second call names the agent that is at it.

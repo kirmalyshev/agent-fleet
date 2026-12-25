@@ -1840,6 +1840,8 @@ pub struct Clean {
     pub left: Option<(String, Option<u64>)>,
     /// Bytes in agent-named cache dirs removed with the tree.
     pub cache_freed: u64,
+    /// The removed tree's dev slot, when it could not be freed: a service still runs on it.
+    pub slot: Option<String>,
     /// Cache dirs left behind and why (`in use`, or the removal error).
     pub cache_notes: Vec<String>,
     /// The agent's extra worktrees removed, and the bytes they held.
@@ -1871,6 +1873,12 @@ impl Clean {
             if let Some(b) = held {
                 out += &format!(" ({})", crate::scan::bytes(*b));
             }
+        }
+        if let Some(line) = &self.slot {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += line;
         }
         if self.cache_freed > 0 {
             if !out.is_empty() {
@@ -1925,6 +1933,7 @@ impl Clean {
         self.stopped.is_empty()
             && self.freed.is_none()
             && self.left.is_none()
+            && self.slot.is_none()
             && self.cache_freed == 0
             && self.cache_notes.is_empty()
             && self.extra_taken.is_empty()
@@ -2077,12 +2086,20 @@ pub async fn finish(
     }
     let before = crate::scan::freeable_wait(tree).await;
     let repo = repo_name(tree);
+    // The dev claim is keyed by the real path, which a gone tree no longer resolves to.
+    let real = crate::scan::real(wt);
     run_hook(plan.checkout, wt, plan.script, &extra, b, plan.reviewer).await?;
     // A `retire` hook can answer success and leave the tree (#1343): only a tree that is gone
     // freed anything.
     match tree.try_exists() {
         Ok(false) => {
             clean.freed = before.map(|s| s.disk);
+            match crate::dev::forget_gone(&real) {
+                Ok(Some(crate::dev::Gone::Kept(line))) => clean.slot = Some(line),
+                Ok(_) => {}
+                // The host's sweep prunes it later.
+                Err(e) => clean.slot = Some(format!("dev slot not freed yet: {e:#}")),
+            }
             if let Some(s) = before {
                 clean
                     .cleared
