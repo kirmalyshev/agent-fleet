@@ -2,6 +2,8 @@
 type Sum = {bytes: number; cleanups: number; largest: number};
 export type Cut = Sum & {
   day: string; host: string; repo: string | null; swept: boolean;
+  /** Counted with shared files, so less was really freed (#1895). Absent when exact. */
+  high?: boolean;
   /** Of `bytes`, what a `disk.freed` record names a kind for. */
   kinds?: Record<string, Sum>;
   /** Of `bytes`, what no `disk.freed` accounts for. Absent from a hub from before. */
@@ -13,8 +15,29 @@ export type Disk = {
   cleanups: number; per_cleanup: number; days: number; per_day: number;
   /** Absent from a hub from before. */
   cuts?: Cut[];
-  by_day?: Record<string, {cleanups?: number}>;
+  by_day?: Record<string, {cleanups?: number; high_cleanups?: number}>;
 };
+
+/**
+ * `disk` as measured exactly (#1895): the headline, the split, the days and the four numbers are
+ * of this, so they add up. `older` is what was left out, all of it before the day `before`.
+ */
+export function exactOf(disk: Disk): Disk & {older?: {bytes: number; before: string}} {
+  const last = (disk.cuts ?? []).filter(c => c.high).map(c => c.day).sort().at(-1);
+  if (!disk.since || !last) return disk;
+  const cuts = disk.cuts!.filter(c => !c.high);
+  const first = cuts.map(c => c.day).sort()[0];
+  const byDay = Object.fromEntries(Object.entries(disk.by_day ?? {}).map(([day, d]) => [day, {cleanups: (d.cleanups ?? 0) - (d.high_cleanups ?? 0)}]));
+  const total = cuts.reduce((n, c) => n + c.bytes, 0);
+  const cleanups = disk.cleanups - Object.values(disk.by_day ?? {}).reduce((n, d) => n + (d.high_cleanups ?? 0), 0);
+  const days = first ? disk.days - (Date.parse(first) - Date.parse(disk.since.slice(0, 10))) / DAY_MS : 0;
+  return {
+    since: first, total, high: disk.high, cuts, by_day: byDay,
+    cleanups, per_cleanup: cleanups ? Math.floor(total / cleanups) : 0,
+    days, per_day: days ? Math.floor(total / days) : 0,
+    older: {bytes: disk.high, before: new Date(Date.parse(last) + DAY_MS).toISOString().slice(0, 10)},
+  };
+}
 
 export type By = 'repo' | 'kind' | 'host';
 /** `short` for a phone, where three long labels do not fit. */
@@ -36,9 +59,6 @@ const KINDS: Record<string, string> = {
 };
 /** A column a day: more than this and a phone's columns are thinner than a hair. */
 const COLUMNS = 60;
-const SQUARE = 5e9;
-/** More squares than this and each one stands for more. */
-const SQUARES = 400;
 const DAY_MS = 86_400_000;
 
 export const size = (bytes: number) =>
@@ -102,22 +122,6 @@ export function groupsOf(cuts: Cut[], by: By): Group[] {
   const sorted = [...all.values()].sort((a, b) => b.bytes - a.bytes);
   const rest = sorted.length > NAMED ? [sum(sorted.splice(NAMED - 1), OTHER)] : [];
   return [...sorted, ...rest, ...(unknown ? [unknown] : [])];
-}
-
-/** Whole rows of 40, each square the group that holds its middle; `null` past the end. */
-export function squaresOf(groups: Group[]) {
-  const total = groups.reduce((n, g) => n + g.bytes, 0);
-  let unit = SQUARE;
-  while (total / unit > SQUARES) unit *= 2;
-  const cells: (number | null)[] = [];
-  let group = 0;
-  let end = groups[0]?.bytes ?? 0;
-  for (let i = 0; i < Math.ceil(total / unit / 40) * 40; i++) {
-    const middle = (i + 0.5) * unit;
-    while (group < groups.length && middle > end) end += groups[++group]?.bytes ?? 0;
-    cells.push(group < groups.length ? group : null);
-  }
-  return {unit, cells};
 }
 
 /** Every day from `since` to `now`, the last `COLUMNS` of them: a day with nothing freed is a gap. */

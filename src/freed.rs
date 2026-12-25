@@ -98,6 +98,14 @@ pub struct Day {
     /// The records that freed something; 0 from a hub from before.
     #[serde(default)]
     pub cleanups: u64,
+    /// Of `cleanups`, those counted with shared files. A count the cuts do not give: a cleanup
+    /// of two repositories is in two of them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub high_cleanups: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What a `disk.freed` says the bytes were.
@@ -150,6 +158,10 @@ pub struct Cut {
     pub repo: Option<String>,
     /// True for a disk sweep's notice, false for a retire.
     pub swept: bool,
+    /// True for what was counted with files a hard link elsewhere still held (no `unshared` in
+    /// the record): less was really freed. A cut of its own, so the exact ones add up alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub high: bool,
     // lint-allow(wire): `Report` is read without `deny_unknown_fields`, and the three fields
     // flattened here are the same names a hub from before wrote on the cut itself.
     #[serde(flatten)]
@@ -303,16 +315,19 @@ impl Tally {
                 &mut total.retired
             }) += record.said.bytes;
             total.cleanups += 1;
-            if !record.said.unshared {
+            let shared = !record.said.unshared;
+            if shared {
                 high += record.said.bytes;
+                total.high_cleanups += 1;
             }
             for (repo, part) in self.parts(record) {
-                let key = (day, record.host.clone(), repo.clone(), record.swept);
+                let key = (day, record.host.clone(), repo.clone(), record.swept, shared);
                 let cut = cuts.entry(key).or_insert_with(|| Cut {
                     day,
                     host: record.host.clone(),
                     repo,
                     swept: record.swept,
+                    high: shared,
                     sum: Sum::default(),
                     kinds: BTreeMap::new(),
                     unrecorded: Some(0),
@@ -373,10 +388,72 @@ pub struct Report {
     pub cuts: Vec<Cut>,
 }
 
+/// `r` as measured exactly (#1895): without what was counted with shared files, and the day
+/// after the last such record. None where nothing is to be left out, and for a hub from before,
+/// whose cuts do not say which they are.
+fn exact(r: &Report) -> Option<(Report, NaiveDate)> {
+    let before = r
+        .cuts
+        .iter()
+        .filter(|c| c.high)
+        .map(|c| c.day)
+        .max()?
+        .succ_opt()?;
+    let mut by_day: BTreeMap<NaiveDate, Day> = BTreeMap::new();
+    for c in r.cuts.iter().filter(|c| !c.high) {
+        let day = by_day.entry(c.day).or_default();
+        *(if c.swept {
+            &mut day.swept
+        } else {
+            &mut day.retired
+        }) += c.sum.bytes;
+    }
+    let first = by_day.keys().next().copied();
+    let cleanups = r.cleanups - r.by_day.values().map(|d| d.high_cleanups).sum::<u64>();
+    let retired: u64 = by_day.values().map(|d| d.retired).sum();
+    let swept: u64 = by_day.values().map(|d| d.swept).sum();
+    let total = retired + swept;
+    let days = first.zip(r.since).map_or(0, |(first, since)| {
+        r.days
+            .saturating_sub((first - since.date_naive()).num_days().max(0) as u64)
+    });
+    let exact = Report {
+        since: first.map(|d| d.and_time(Default::default()).and_utc()),
+        total,
+        retired,
+        swept,
+        high: r.high,
+        cleanups,
+        per_cleanup: total.checked_div(cleanups).unwrap_or(0),
+        days,
+        per_day: total.checked_div(days).unwrap_or(0),
+        by_day,
+        cuts: Vec::new(),
+    };
+    Some((exact, before))
+}
+
 pub fn render(r: &Report) -> String {
     let size = crate::scan::bytes;
-    let Some(since) = r.since else {
+    if r.since.is_none() {
         return "nothing on record: no retire or disk sweep has freed space yet\n".into();
+    }
+    let left_out = exact(r);
+    let (r, before) = match &left_out {
+        Some((r, before)) => (r, Some(*before)),
+        None => (r, None),
+    };
+    let older = before.map(|day| {
+        format!(
+            "and up to {} before {day}, counted with shared files\n",
+            size(r.high)
+        )
+    });
+    let Some(since) = r.since else {
+        return format!(
+            "nothing measured exactly yet\n{}",
+            older.unwrap_or_default()
+        );
     };
     let mut out = format!(
         "freed {} since {}\n  removed worktrees {}\n  disk sweeps {}\n{} cleanups, {} each; {} days, {} a day\n",
@@ -389,7 +466,9 @@ pub fn render(r: &Report) -> String {
         r.days,
         size(r.per_day),
     );
-    if r.high > 0 {
+    if let Some(older) = older {
+        out.push_str(&older);
+    } else if r.high > 0 {
         out.push_str(&format!(
             "{} of it was counted before files shared with a package cache were left out: it counts shared files too, so the real number is lower\n",
             size(r.high)
@@ -642,7 +721,17 @@ mod tests {
                 ("h", true, 1_000_000_000, 1, 1_000_000_000),
             ]
         );
-        let text = render(&r);
+        assert_eq!(
+            render(&r),
+            "freed 1.0 GB since 2026-03-04\n  removed worktrees 0 B\n  disk sweeps 1.0 GB\n\
+             1 cleanups, 1.0 GB each; 2 days, 500.0 MB a day\n\
+             and up to 2.0 GB before 2026-03-03, counted with shared files\n\
+             \nday         worktrees  sweeps\n2026-03-04        0 B  1.0 GB\n"
+        );
+        // A hub from before does not say which cuts are which: its total, and the warning.
+        let mut old = r.clone();
+        old.cuts.iter_mut().for_each(|c| c.high = false);
+        let text = render(&old);
         assert!(
             text.starts_with("freed 3.0 GB since 2026-03-02\n"),
             "{text}"
@@ -651,6 +740,58 @@ mod tests {
         assert_eq!(
             render(&Tally::default().report(Utc::now())),
             "nothing on record: no retire or disk sweep has freed space yet\n"
+        );
+    }
+
+    /// One day with a cut of each kind, exact and counted with shared files, by a retire and a
+    /// sweep: the exact cuts add up to the total less `high`, by day and by repository too, and a
+    /// cleanup of two repositories is left out once.
+    #[test]
+    fn what_was_counted_with_shared_files_is_in_cuts_of_its_own() {
+        let mut t = Tally::default();
+        for (id, body) in [
+            ("a", answer(true, "retired /w/a (freed 7.0 GB)")),
+            ("b", answer(true, "retired /w/a (freed 2.0 GB unshared)")),
+            ("c", notice("disk sweep (interval): freed 4.0 GB")),
+            ("d", notice("disk sweep (interval): freed 1.0 GB unshared")),
+        ] {
+            let mut e = event("host:h", "2026-03-02T10:00:00Z", body);
+            e.id = id.into();
+            t.add(&e);
+        }
+        // The first record freed in two repositories: two cuts, one cleanup.
+        let mut detail = event(
+            "host:h",
+            "2026-03-02T10:00:01Z",
+            serde_json::json!({ "type": "disk.freed",
+                "data": { "host": "h", "repo": "docs", "bytes": {"caches": 3_000_000_000u64} } }),
+        );
+        detail.re = Some("a".into());
+        t.add(&detail);
+        let r = t.report("2026-03-02T23:00:00Z".parse().unwrap());
+        let of = |high: bool, swept: bool| -> u64 {
+            r.cuts
+                .iter()
+                .filter(|c| c.high == high && c.swept == swept)
+                .map(|c| c.sum.bytes)
+                .sum()
+        };
+        assert_eq!(
+            [
+                of(false, false),
+                of(false, true),
+                of(true, false),
+                of(true, true)
+            ],
+            [2_000_000_000, 1_000_000_000, 7_000_000_000, 4_000_000_000]
+        );
+        assert_eq!(of(false, false) + of(false, true), r.total - r.high);
+        let day = r.by_day.values().next().unwrap();
+        assert_eq!((day.cleanups, day.high_cleanups), (4, 2));
+        let (exact, before) = exact(&r).unwrap();
+        assert_eq!(
+            (exact.total, exact.cleanups, exact.days, before.to_string()),
+            (3_000_000_000, 2, 1, "2026-03-03".to_string())
         );
     }
 
