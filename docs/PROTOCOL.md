@@ -2954,6 +2954,9 @@ seat released. Any actor may run the foreground mode — the job needs no agent 
 no `[heavy]` section the queue is off and `--heavy` runs at once. A binary from before
 `[heavy]` refuses a fleet.toml that has the section (`FleetConfig` refuses unknown fields):
 remove `[heavy]` from the machine's fleet.toml before rolling a host back.
+`[heavy] commands = [..]` lists the command lines a repository counts as heavy. It is read and
+nothing acts on it yet. A binary from before the key refuses the whole file, so no fleet.toml
+takes it until the hub and every host run one that knows it.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
 group between the scan's two samples; a group at or over 50% of one core in three scans whose
