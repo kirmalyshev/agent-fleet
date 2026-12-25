@@ -95,6 +95,8 @@ pub(crate) fn has_word(text: &str, word: &str) -> bool {
 
 /// The commit this binary was built from (`build.rs`); `None` outside a git checkout.
 pub const COMMIT: Option<&str> = option_env!("AGENT_FLEET_COMMIT");
+/// The version this binary carries (`version::named`, from `build.rs`).
+pub const VERSION: &str = env!("AGENT_FLEET_VERSION_NAME");
 
 #[cfg(test)]
 mod tests {

@@ -128,6 +128,20 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     assert!(!macos_job(&text).contains("tmux"));
 }
 
+/// #2003: the programs Homebrew gets carry the number of the release, not `Cargo.toml`'s.
+#[test]
+fn a_release_tags_number_is_built_into_both_programs() {
+    let text = workflow();
+    for name in ["binary", "binary-macos"] {
+        assert!(
+            job(&text, name).contains(
+                "      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}\n"
+            ),
+            "{name}"
+        );
+    }
+}
+
 /// #1370: a machine runs the published binary with its agents' rights.
 #[test]
 fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
