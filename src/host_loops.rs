@@ -44,6 +44,7 @@ async fn requests_loop(host: Arc<Host>) {
     let mut chores_seen = crate::chores::Seen::default();
     let mut leads_seen = crate::standing::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
+    let mut unblocked_told = HashSet::new();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         // A self-update restart is waiting for the work in flight: start none.
@@ -73,6 +74,7 @@ async fn requests_loop(host: Arc<Host>) {
         crate::stuck::handoffs(&host, state, events, &mut warned).await;
         crate::stuck::stuck(&host, state, events, &mut stuck_seen).await;
         crate::idle::still_waiting(&host, state).await;
+        crate::idle::tell_unblocked(&host, state, &mut unblocked_told).await;
         crate::idle::idle(&host, state).await;
         crate::slow::slow(&host, state, events).await;
         // A missing standing lead goes ahead of reviewers and the queue (#1265).

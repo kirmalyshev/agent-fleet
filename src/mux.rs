@@ -176,6 +176,19 @@ pub fn for_host(
     }
 }
 
+/// The `[t3code]` section of the machine's `config_dir` as the adapter takes it; `data_dir`
+/// holds its ledger of launched threads.
+pub(crate) fn t3_settings(config_dir: &Path, data_dir: &Path) -> Result<Option<T3Settings>> {
+    Ok(
+        crate::fleet_config::t3code_config(config_dir)?.map(|c| T3Settings {
+            url: c.url,
+            token_file: c.token_file,
+            project: c.project,
+            data_dir: data_dir.to_path_buf(),
+        }),
+    )
+}
+
 /// How often the shared poller reads the multiplexer's panes.
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 /// How often a wait re-reads a terminal or an agent's state.

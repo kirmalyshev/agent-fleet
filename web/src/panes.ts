@@ -18,6 +18,12 @@ export type Slot = {key: string; seat: Seat; isGone: boolean; replaced: string |
 /** The coordinator by its place, so a new holder takes it over; a lead by its own id: two can own one domain. */
 const keyOf = (seat: Seat) => (seat.role === 'root-coordinator' ? 'coordinator' : seat.agent);
 
+/** Where Panes shows `agent`, or `null`: it has no seat there, or a seat with no terminal. */
+export function paneAddress(roster: Seat[], agent: string): string | null {
+  const seat = roster.find(s => s.agent === agent && !s.reason);
+  return seat ? `#panes/${encodeURIComponent(keyOf(seat))}` : null;
+}
+
 /** The roster over what was shown: a seat that left stays, marked, and a new occupant is named. */
 export function fill(before: Slot[], roster: Seat[]): Slot[] {
   const next = new Map(roster.map(seat => [keyOf(seat), seat]));
@@ -43,7 +49,7 @@ export const heading = ({key, seat}: Slot) => (key === 'coordinator' ? 'Coordina
 
 export const stateOf = ({seat, isGone}: Slot) => (isGone ? 'gone' : seat.reason ? 'no terminal' : seat.state);
 
-export type Input = {type: 'text'; text: string} | {type: 'paste'; text: string} | {type: 'key'; key: 'up' | 'down' | 'left' | 'right'} | {type: 'history'} | {type: 'fit'; cols: number; rows: number} | {type: 'release'} | {type: 'file'; file: string};
+export type Input = {type: 'text'; text: string} | {type: 'paste'; text: string} | {type: 'key'; key: 'up' | 'down' | 'left' | 'right'} | {type: 'history'; lines?: number} | {type: 'fit'; cols: number; rows: number} | {type: 'release'} | {type: 'file'; file: string} | {type: 'send'; text: string; files: string[]; anyway?: boolean};
 
 const ARROWS = {A: 'up', B: 'down', C: 'right', D: 'left'} as const;
 
@@ -89,17 +95,17 @@ export const paneUrl = (page: {protocol: string; host: string}, agent: string) =
 /** One socket's state. */
 export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string} | {state: 'lost'};
 
-export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number} | {type: 'answers'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string} | {type: 'fit'; on: boolean} | {type: 'reads'};
+export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number; blocked?: boolean} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string} | {type: 'fit'; on: boolean} | {type: 'reads'};
 
 /** One message from the hub: a terminal frame, or the hub's word. */
 export function heard(text: string): Heard | null {
   const m = JSON.parse(text);
   if (m.type === 'terminal.frame') return {type: 'frame', bytes: Uint8Array.from(atob(m.bytes), c => c.charCodeAt(0)), cols: m.width, rows: m.height};
-  if (m.type === 'reads' || m.type === 'answers') return {type: m.type};
+  if (m.type === 'reads' || m.type === 'answers' || m.type === 'composes') return {type: m.type};
   if (m.type === 'probed' || m.type === 'typed') return {type: m.type, n: m.n};
   if (m.type === 'fit') return {type: 'fit', on: m.on};
   if (m.type === 'history') return {type: 'history', text: m.text ?? ''};
-  if (m.type === 'refused') return {type: m.type, why: m.reason, ...(m.n !== undefined && {n: m.n})};
+  if (m.type === 'refused') return {type: m.type, why: m.reason, ...(m.n !== undefined && {n: m.n}), ...(m.blocked && {blocked: true})};
   if (m.type === 'gone') return {type: m.type, why: m.reason};
   return null;
 }

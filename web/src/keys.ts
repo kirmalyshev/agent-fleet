@@ -2,8 +2,8 @@
 // hints are all drawn from it. No DOM here.
 import type {Tab} from './address.ts';
 
-/** Where a key counts. `list` is any tab that lists things, `question` a focused Inbox card, `terminal` a pane's terminal, `talk` the Panes tab, where a chord is taken before its terminal (`talk.ts`). */
-export type Place = 'anywhere' | 'list' | 'question' | 'terminal' | 'talk';
+/** Where a key counts. `list` is any tab that lists things, `question` a focused Inbox card, `terminal` a pane's terminal, `talk` the Panes tab, where a chord is taken before its terminal (`talk.ts`), `reading` a pane read back (`PaneTerm.tsx`). */
+export type Place = 'anywhere' | 'list' | 'question' | 'terminal' | 'talk' | 'reading';
 export type Does = {kind: 'menu'} | {kind: 'help'} | {kind: 'start'} | {kind: 'filter'} | {kind: 'escape'} | {kind: 'move'; step: 1 | -1} | {kind: 'open'} | {kind: 'leave'} | {kind: 'go'; tab: Tab};
 export type Key = {
   place: Place;
@@ -47,12 +47,16 @@ export const KEYS: Key[] = [
   {place: 'question', press: ['1'], to: '9', label: 'Choose an option', group: 'On a question'},
   {place: 'question', press: ['enter'], label: 'Write a note or an answer', group: 'On a question'},
   {place: 'question', press: ['y'], label: 'Copy the command', group: 'On a question'},
+  {place: 'question', press: ['alt+o'], label: 'Open the pane of the agent the card names', group: 'On a question'},
   {place: 'question', press: ['mod+enter'], label: 'Send', group: 'On a question'},
   {place: 'terminal', press: ['ctrl+shift+.'], label: 'Leave the terminal', group: 'In a terminal', does: {kind: 'leave'}},
   {place: 'talk', press: ['alt+1'], to: '9', label: 'Agent by row', group: 'In Panes'},
   {place: 'talk', press: ['alt+j'], label: 'Next agent that waits for you', group: 'In Panes'},
   {place: 'talk', press: ['alt+backquote'], label: 'Back to the previous agent', group: 'In Panes'},
   {place: 'talk', press: ['alt+t'], label: 'Focus the terminal', group: 'In Panes'},
+  {place: 'talk', press: ['alt+i'], label: 'Focus the composer', group: 'In Panes'},
+  {place: 'talk', press: ['alt+u'], label: 'Read back, or jump to live', group: 'In Panes'},
+  {place: 'reading', press: ['mod+f'], label: 'Find, while reading back', group: 'In Panes'},
   {place: 'talk', press: ['alt+/'], label: 'All keys, from the terminal too', group: 'In Panes'},
   {place: 'talk', press: ['alt+d'], label: 'Split right, on a wide screen', group: 'In Panes'},
   {place: 'talk', press: ['alt+shift+d'], label: 'Split down', group: 'In Panes'},

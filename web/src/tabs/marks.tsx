@@ -1,6 +1,5 @@
 // The small marks rows share: a state with its word, findings, a path cut to `~/`
 // and a long text folded.
-import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
@@ -14,7 +13,6 @@ import {findingPlain, home, matches} from '../findings.ts';
 import {setOpen, useKept} from '../inboxStore.ts';
 import type {Flag, TaskRef} from '../fleet.ts';
 import {webUrl} from '../inbox.ts';
-import {StateMark} from '../StateMark.tsx';
 
 const DOTS: Record<string, 'success' | 'warning' | 'neutral'> = {
   working: 'success',
@@ -24,12 +22,11 @@ const DOTS: Record<string, 'success' | 'warning' | 'neutral'> = {
   'input-required': 'warning',
 };
 
+/** A task's state, or a gate's; an agent's is `AgentState`. */
 export function State({state}: {state: string}) {
-  // Working is amber on a phone (#1504).
-  const isAmber = useAppShellMobile().isMobile && state === 'working';
   return (
     <HStack gap={1.5} vAlign="center">
-      {isAmber ? <StateMark state="working" label={state} /> : <StatusDot variant={DOTS[state] ?? 'neutral'} label={state} />}
+      <StatusDot variant={DOTS[state] ?? 'neutral'} label={state} />
       <Text type="supporting" color="secondary">{state}</Text>
     </HStack>
   );

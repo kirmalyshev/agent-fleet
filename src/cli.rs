@@ -6,6 +6,7 @@ pub(crate) mod ctx;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod merges;
+pub(crate) mod peek;
 pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -153,6 +154,12 @@ pub(crate) enum Cmd {
     Ps,
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
+    /// Print what is on an agent's screen, without opening its window. It only reads, and for
+    /// an agent of this machine only.
+    Peek {
+        /// The agent's short name or full id.
+        agent: String,
+    },
     /// How many more agents each host has room for, heavy and light, from its last health
     /// report and what its agents held in the last day; the line names what gave none. It
     /// changes nothing.

@@ -508,6 +508,7 @@ pub enum TellKind {
     Orphan,
     Unread,
     StillWaiting,
+    Unblocked,
     Deadletter,
     TellDigest,
     Tick,
@@ -538,7 +539,7 @@ pub enum TellKind {
 
 impl TellKind {
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 51] = [
+    pub const NAMED: [(TellKind, &'static str); 52] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -566,6 +567,7 @@ impl TellKind {
         (Self::Orphan, "ORPHAN"),
         (Self::Unread, "UNREAD"),
         (Self::StillWaiting, "STILL-WAITING"),
+        (Self::Unblocked, "UNBLOCKED"),
         (Self::Deadletter, "DEADLETTER"),
         (Self::TellDigest, "TELL-DIGEST"),
         (Self::Tick, "TICK"),

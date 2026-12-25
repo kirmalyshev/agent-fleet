@@ -57,7 +57,7 @@ test('the board takes its own chords and no other', () => {
   for (const other of [press('KeyK', {ctrlKey: true}), press('KeyB', {altKey: true}), press('Digit2', {altKey: true, ctrlKey: true}), press('KeyJ', {}), press('KeyW', {altKey: true, shiftKey: true})]) assert.equal(talkKey(other, true), null);
 });
 
-test('every chord of Talk in the table of keys is one Talk takes', () => {
+test('every chord of Panes in the table of keys is one Panes takes', () => {
   const code = (name: string) => (/^[0-9]$/.test(name) ? `Digit${name}` : /^[a-z]$/.test(name) ? `Key${name.toUpperCase()}` : ({'/': 'Slash', '[': 'BracketLeft', ']': 'BracketRight', backquote: 'Backquote'})[name]!);
   for (const {press: [chord]} of KEYS.filter(k => k.place === 'talk')) {
     const parts = chord.split('+');

@@ -1,4 +1,4 @@
-// The Talk tab's terminal in a real browser, against a fake hub whose pane socket is played here. Invented content.
+// The Panes tab's terminal in a real browser, against a fake hub whose pane socket is played here. Invented content.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
@@ -24,7 +24,7 @@ const frame = (cols: number, rows: number) => {
   return JSON.stringify({type: 'terminal.frame', width: cols, height: rows, bytes: bytes.toString('base64')});
 };
 
-/** Talk, on the coordinator, with one live pane of 223 × 30, whose size the buttons change as the hub does. A Fit gives it
+/** Panes, on the coordinator, with one live pane of 223 × 30, whose size the buttons change as the hub does. A Fit gives it
  * fewer columns and more rows, where xterm shifts the screen. */
 async function live(page: Page) {
   const pane = {said: [] as unknown[], send: (_: string) => {}, close: () => {}};

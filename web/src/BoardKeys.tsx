@@ -14,7 +14,7 @@ import {marker} from './mark.ts';
 import {openStartNew} from './StartNew.tsx';
 import {tabAddress} from './taskView.ts';
 
-/** What Talk offers the keys while it is on the page: its agents for the command menu. */
+/** What Panes offers the keys while it is on the page: its agents for the command menu. */
 export type Talk = {agents: {key: string; name: string; detail?: string}[]; go: (key: string) => void};
 let talk: Talk | null = null;
 export const offerTalk = (offered: Talk) => {
@@ -23,7 +23,7 @@ export const offerTalk = (offered: Talk) => {
 };
 
 let opener: ((panel: 'menu' | 'help') => void) | undefined;
-/** The command menu or the list of keys, for a chord Talk took before its terminal. */
+/** The command menu or the list of keys, for a chord Panes took before its terminal. */
 export const openPanel = (panel: 'menu' | 'help') => opener?.(panel);
 
 function focusOf(target: EventTarget | null): Focus {

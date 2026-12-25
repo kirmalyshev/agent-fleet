@@ -1,17 +1,19 @@
 //! Idle agents are rung, not just listed: `[idle]` in fleet.toml. The decisions are pure
 //! (`due`); the host's `idle` pass runs them against the log from `requests_loop`, and its
-//! `still_waiting` pass re-rings an ask left unanswered.
+//! `still_waiting` pass re-rings an ask left unanswered, and its `tell_unblocked` pass tells a
+//! waiting agent that what it waited for has ended.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 
 use crate::agent_id::{agent_prefix, short};
 use crate::doctor::{escalate, held};
-use crate::event::{AgentState, Envelope, Known, Level, MsgSent};
+use crate::event::{AgentState, Envelope, Known, Level, MsgSent, TaskState, TellKind};
 use crate::fleet_config::IdleConfig as Config;
 use crate::fleet_config::load_in;
 use crate::host::Host;
+use crate::hub::{FNV_START, fnv1a};
 use crate::idle_state::Ring;
 use crate::program::screen::{through_box, typed};
 use crate::quiet::Pane;
@@ -336,6 +338,9 @@ pub fn due(
         }
         let name = short(id);
         let held = held(s, id);
+        if held.is_none() && just_unblocked(s, id, now, stale) {
+            continue;
+        }
         // An IDLE nobody can act on is not sent: a lead whose report is working waits on it
         // (#239), and a pane the fleet neither spawned nor gave a role is a person's own session
         // (#229; UNMANAGED above names it once). A declared wait still rings HELD.
@@ -469,6 +474,87 @@ pub(crate) async fn still_waiting(host: &Host, state: &State) {
             .re(id),
         )
         .await;
+    }
+}
+
+/// The tells owed to agents of `prefix` whose open task waited on others (`task add --after`,
+/// `dep add`) that have now all ended (#1880), as `(event id, tell)`. The id is made of the
+/// waiting assignment and the events that ended the others, so the log takes each news once
+/// however often it is offered, also by a restarted host.
+fn unblocked(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
+    let mut out = Vec::new();
+    for (tid, t) in &s.tasks {
+        let Some(owner) = t.owner() else { continue };
+        if t.blocked_by.is_empty()
+            || !owner.starts_with(prefix)
+            || !s.agents.contains_key(owner)
+            || s.outside_tree(owner)
+        {
+            continue;
+        }
+        let mut hash = fnv1a(FNV_START, t.attempt().unwrap_or(owner).as_bytes());
+        let mut ended = Vec::new();
+        let mut last = t.since;
+        for on in &t.blocked_by {
+            let Some(dep) = s.tasks.get(on) else { break };
+            let how = match dep.state() {
+                TaskState::Completed => "completed",
+                TaskState::Failed => "failed",
+                TaskState::Canceled => "canceled",
+                _ => break,
+            };
+            // A state written before the closing event was recorded has only the time of the end.
+            let end = dep
+                .terminal()
+                .map_or_else(|| dep.since.to_rfc3339(), str::to_string);
+            hash = fnv1a(hash, end.as_bytes());
+            ended.push(format!("{on} {how}"));
+            last = last.max(dep.since);
+        }
+        if ended.len() < t.blocked_by.len() {
+            continue;
+        }
+        let at = u64::try_from(last.timestamp_millis()).unwrap_or_default();
+        out.push((
+            ulid::Ulid::from_parts(at, hash.into()).to_string(),
+            MsgSent {
+                to: owner.to_string(),
+                kind: TellKind::Unblocked.wire().into(),
+                reference: tid.clone(),
+                text: format!("what it waited for has ended: {}", ended.join(", ")),
+                closes: Vec::new(),
+                group: None,
+            },
+        ));
+    }
+    out
+}
+
+/// Whether a task of `id` waited on others and the last of them ended less than `within` ago:
+/// the news is the agent's to act on first, not yet its lead's to hear of an idle one.
+fn just_unblocked(s: &State, id: &str, now: DateTime<Utc>, within: Duration) -> bool {
+    s.tasks.values().any(|t| {
+        t.owner() == Some(id)
+            && t.blocked_by
+                .iter()
+                .filter_map(|on| s.tasks.get(on))
+                .any(|d| d.state().is_terminal() && now - d.since < within)
+    })
+}
+
+/// Tells each waiting agent of this host that what it waited for has ended (#1880). `told`
+/// holds what this run already wrote; after a restart the hub drops the repeat by its id.
+pub(crate) async fn tell_unblocked(host: &Host, state: &State, told: &mut HashSet<String>) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    for (id, msg) in unblocked(state, &prefix) {
+        if told.contains(&id) {
+            continue;
+        }
+        let mut env = host.presence(Known::MsgSent(msg));
+        env.id.clone_from(&id);
+        if host.publish(env).await {
+            told.insert(id);
+        }
     }
 }
 
@@ -725,7 +811,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Actor, ActorKind, AgentUp, Body};
+    use crate::event::{Actor, ActorKind, AgentUp, Body, Dep, TaskAssigned, TaskStateChanged};
     use crate::idle_state::RingEvent;
     use crate::quiet::QUIET_BEFORE_RETIRE;
     use crate::spawn::tests::{
@@ -3056,6 +3142,130 @@ mod tests {
         assert_eq!(got[0].to, "agent:h/s/lead");
         assert_eq!(got[0].reference, "a");
         assert_eq!(got[0].text, "which way?");
+    }
+
+    const A: &str = "agent:h/s/a";
+
+    /// `A` owns `task:p/2`, which waits on `task:p/0` and `task:p/1`; `ends` ends those in turn.
+    fn waits_on_two(ends: &[TaskState]) -> State {
+        let assign = |task: &str, agent: &str| {
+            let body = Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: agent.into(),
+                lead: None,
+            });
+            ev(agent, body).task(task)
+        };
+        let dep = |on: &str| ev(A, Known::DepAdded(Dep { on: on.into() })).task("task:p/2");
+        let mut events = vec![
+            assign("task:p/0", "agent:h/s/b"),
+            assign("task:p/1", "agent:h/s/b"),
+            assign("task:p/2", A),
+            dep("task:p/0"),
+            dep("task:p/1"),
+        ];
+        for (n, to) in ends.iter().enumerate() {
+            let body = Known::TaskState(TaskStateChanged { state: *to });
+            events.push(ev("agent:h/s/b", body).task(format!("task:p/{n}")));
+        }
+        let events: Vec<_> = events.into_iter().map(Envelope::into_event).collect();
+        let mut s = State::fold(&events);
+        s.agents.insert(A.into(), live_agent());
+        // In the fleet tree: a pane outside it is told nothing on the fleet's own initiative.
+        s.roles.insert(A.into(), state().roles[A].clone());
+        let mut root = state().roles[A].clone();
+        root.level = crate::event::Level::RootCoordinator;
+        root.lead = None;
+        s.roles.insert("agent:h/s/lead".into(), root);
+        s
+    }
+
+    #[test]
+    fn a_waiting_agent_is_told_once_all_it_waited_for_has_ended() {
+        use TaskState::{Completed, Failed};
+        let prefix = "agent:h/s/";
+        assert!(unblocked(&waits_on_two(&[]), prefix).is_empty());
+        assert!(unblocked(&waits_on_two(&[Completed]), prefix).is_empty());
+
+        let s = waits_on_two(&[Completed, Failed]);
+        let got = unblocked(&s, prefix);
+        let [(id, m)] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!((m.to.as_str(), m.kind.as_str()), (A, "UNBLOCKED"));
+        assert_eq!(m.reference, "task:p/2");
+        assert_eq!(
+            m.text,
+            "what it waited for has ended: task:p/0 completed, task:p/1 failed"
+        );
+        assert!(crate::event::is_canonical_ulid(id), "{id}");
+        assert_eq!(
+            &unblocked(&s, prefix)[0].0,
+            id,
+            "the same news, the same id"
+        );
+        assert!(unblocked(&s, "agent:other/s/").is_empty());
+
+        let mut stray = s.clone();
+        stray.roles.clear();
+        assert!(unblocked(&stray, prefix).is_empty());
+
+        let mut down = s.clone();
+        down.agents.remove(A);
+        assert!(unblocked(&down, prefix).is_empty());
+
+        let mut removed = s;
+        removed
+            .tasks
+            .get_mut("task:p/2")
+            .unwrap()
+            .blocked_by
+            .clear();
+        assert!(unblocked(&removed, prefix).is_empty());
+    }
+
+    #[test]
+    fn a_lead_is_not_rung_about_an_agent_just_unblocked() {
+        let s = waits_on_two(&[TaskState::Completed, TaskState::Completed]);
+        let ended = s.tasks["task:p/1"].since;
+        let within = Duration::minutes(10);
+        assert!(just_unblocked(&s, A, ended + Duration::minutes(9), within));
+        assert!(!just_unblocked(&s, A, ended + within, within));
+        let waiting = waits_on_two(&[]);
+        assert!(!just_unblocked(&waiting, A, ended, within));
+
+        // Long idle before the end: the lead hears nothing until the news had its time.
+        let mut s = s;
+        s.agents.get_mut(A).unwrap().since = ended - Duration::hours(1);
+        let rings = |mins| {
+            due(&s, "h", ended + Duration::minutes(mins), &|_: &str| {
+                Config::default()
+            })
+            .into_iter()
+            .filter(|(id, act)| id == A && matches!(act, Act::Ring { kind: "IDLE", .. }))
+            .count()
+        };
+        assert_eq!(rings(1), 0);
+        assert_eq!(rings(60), 1);
+    }
+
+    #[tokio::test]
+    async fn the_news_is_written_once_also_by_a_restarted_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let s = waits_on_two(&[TaskState::Completed, TaskState::Canceled]);
+        let mut told = HashSet::new();
+        tell_unblocked(&host, &s, &mut told).await;
+        tell_unblocked(&host, &s, &mut told).await;
+        // A restarted host remembers nothing: the log drops the id it has.
+        tell_unblocked(&host, &s, &mut HashSet::new()).await;
+        let got = msgs(&host);
+        assert_eq!(
+            got.iter().filter(|m| m.kind == "UNBLOCKED").count(),
+            1,
+            "{got:?}"
+        );
     }
 
     #[tokio::test]

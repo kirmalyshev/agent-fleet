@@ -86,6 +86,10 @@ protocol can still change without notice.
   `doctor` uses it to find open PRs no agent owns.
 - **lsof**: the host's watch tick uses it to tell hung processes from busy ones.
 
+`agent-fleet init` and `agent-fleet doctor` name what of these is missing (git, `gh` and its
+sign-in, the multiplexer `fleet.toml` names, `lsof`) and what fixes it; `doctor` does so with no
+hub up too. Neither installs or signs in anything.
+
 ## Install
 
 The commands are in [Start with the fleet, step 2](START.md#step-2-install): Homebrew, which
@@ -650,9 +654,12 @@ kernel sandbox. Where herdr's integration for grok is missing, the fleet install
 program of that name, or is signed out. A used-up account cannot be asked beforehand: the start
 fails and shows Grok's screen.
 
-The profile may pick the model, the reasoning effort and `--permission-mode` (`default` or
-`auto`). The fleet always allows `agent-fleet` commands, so a tell or `task done` waits for
-nobody.
+The profile may pick the model, the reasoning effort and `--permission-mode`. `init` writes
+`auto`: Grok's own review reads each command that needs one and stops what looks dangerous to
+it. `default`, also used when the profile names no mode, asks before most commands. A profile
+pasted without the line stays in `default`: add `args = ["--permission-mode", "auto"]`. The
+fleet's guard and sandbox hold in both, and the fleet always allows `agent-fleet` commands, so a
+tell or `task done` waits for nobody.
 
 Know before the first spawn:
 
@@ -661,7 +668,7 @@ Know before the first spawn:
 - `git push -u` pushes, but cannot record the upstream: the sandbox keeps `.git/config`.
 - No usage limit is reported, so nothing hands an agent off when the account runs out.
 - It needs herdr for its state; a tmux host does not read its screen.
-- The guard was proven on Grok Build 2.0.25, on Linux, with a stand-in model
+- The guard was proven on Grok Build 2.0.25, on Linux, in both modes with a stand-in model
   (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version
   `doctor` says so.
 
@@ -1005,6 +1012,9 @@ answer closes it; **Open in Inbox** goes to it.
 | Alt+Backquote | Back to the previous agent |
 | ⌘+K (Ctrl+K off a Mac) | The command menu: an agent's name and Enter open it here |
 | Alt+T | Focus the terminal |
+| Alt+I | Focus the composer |
+| Alt+U | Read back, or jump to live |
+| ⌘+F (Ctrl+F off a Mac) | Find, while reading back |
 | Alt+/ | Show every key |
 | Alt+D / Alt+Shift+D | Split right / down |
 | Alt+[ / Alt+] | Previous / next split |
@@ -1020,6 +1030,22 @@ shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pa
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
+**The composer** is the box under the focused pane, beside the terminal: typing into the terminal
+works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
+line and the button sends. A message goes whole, as one paste and then Enter, with the paths of its
+files. Each agent keeps its own draft, also over a reload, and the draft goes only once the hub says
+it was typed; a refused or unconfirmed one stays with the reason and is never sent again by itself.
+↑ in an empty composer brings back what you sent from here. While the agent waits at a prompt
+(`blocked`), where Enter would pick what is highlighted, the composer does not send: it offers the
+prompt's keys (`1` `2` `3`, the arrows, Enter, Esc) and **Send text anyway**.
+
+**Reading back:** scroll up at the top of the live screen, press **History** or Alt+U for the last
+2000 lines, with **Find** and **Jump to live**. New output is announced and the view stays; a key
+that types goes back to live and into the pane. A narrow screen wraps the lines to its width. On a
+phone the pane opens as **Read**, the last 200 lines brought up to date about every 2 s while the
+page is in sight; **Screen** is the exact terminal, and dragging up there reads back all 2000. An
+Orca pane has no read-back.
+
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 
@@ -1034,7 +1060,7 @@ over a pane another page or client holds.
 On herdr the hub reads the pane with `herdr terminal session observe`, types through herdr's
 socket, and fits with `herdr terminal session control`. On tmux it talks only to the fleet's own
 server (`agent-fleet-<instance>`), never your default one, and only to a pane in a window the fleet
-made that still carries the agent's name. It reads with a read-only control mode client, types
+made that still carries the agent's name. It reads with a control mode client it never writes to, types
 through a paste buffer, and fits with `resize-window`. Nothing is typed while the pane is in
 tmux's copy mode or its window has `synchronize-panes` on.
 
@@ -1051,12 +1077,12 @@ What differs from the terminal:
   has no stream. No colors, no cursor, no blank rows, no `History` and no `Fit to this screen`.
   What is typed in the agent's composer shows on its prompt line.
 - No mouse.
-- No live scrollback: `History` reads the last 2000 lines once, to scroll through, by wheel
+- No live scrollback: reading back reads the last 2000 lines once, to scroll through, by wheel
   or by finger.
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
 
 On a touch screen a row of keys under the terminal sends what a phone keyboard lacks: Esc,
-Ctrl+C, Tab and the arrows. On a phone the tab opens on the list, with what needs you and its
+Ctrl+C, Tab and the arrows, and `1` `2` `3` and Enter while the agent waits at a prompt. On a phone the tab opens on the list, with what needs you and its
 answer buttons first; a row opens that agent on a screen of its own, and the hint beside the
 buttons is left out, though a refusal and a lost connection still show.
 
@@ -1074,7 +1100,12 @@ the label, the recommended one highlighted), and any pictures the asker attached
 (`agent-fleet ask --image <file>`); a note typed in the box goes out with the option you pick, and
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
-when no lead is known it names the asker.
+when no lead is known it names the asker. A mark beside the name is that agent's state, the same
+shapes as in Panes and in the Agents and Tree tables: a spinner while it works, a question while it
+waits for a person, a check when done, a ring when idle, a triangle when stuck. Where that agent, the
+lead when the card names one and else the asker, has a terminal in Panes, **Open pane** (Alt+O on
+the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
+and its icon carries a dot.
 Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
 --why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
@@ -1612,6 +1643,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
 | `top` | What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last. The host line shows free disk; an agent with cached disk use (its worktree or an attributed cache) shows it and its share of the disk |
+| `peek` | Print what is on an agent's screen, without opening its window. It only reads, and for an agent of this machine only |
 | `room` | How many more agents each host has room for, heavy and light, from its last health report and what its agents held in the last day; the line names what gave none. It changes nothing |
 | `self-update` | Every host that is up pulls `main` in the clone its binary was built from, rebuilds and restarts when the pulled commits change the binary, and prints the commit each one then runs. A dirty clone or one not on `main` refuses. A host with a merge under way is skipped, and named |
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |

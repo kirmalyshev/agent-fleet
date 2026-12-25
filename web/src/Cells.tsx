@@ -1,20 +1,17 @@
-import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {HStack} from '@astryxdesign/core/Layout';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {StateMark} from './StateMark.tsx';
 
 // No state is red here: red is for what is broken now and needs a person.
 const TONES: Record<string, 'success' | 'warning'> = {working: 'success', blocked: 'warning', unknown: 'warning', failed: 'warning', 'input-required': 'warning'};
 
+/** A task's state, or a gate's; an agent's is `AgentState`. */
 export function State({state}: {state: string}) {
-  // Working is amber on a phone (#1504).
-  const isAmber = useAppShellMobile().isMobile && state === 'working';
   return (
     <HStack gap={1} vAlign="center">
-      {isAmber ? <StateMark state="working" label={state} /> : <StatusDot variant={TONES[state] ?? 'neutral'} label={state} />}
+      <StatusDot variant={TONES[state] ?? 'neutral'} label={state} />
       <Text>{state}</Text>
     </HStack>
   );

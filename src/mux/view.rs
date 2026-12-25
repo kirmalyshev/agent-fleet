@@ -200,10 +200,12 @@ impl View {
         }
     }
 
-    pub(crate) async fn history(&self) -> Result<String, String> {
+    /// The last `lines` of output, all that a request reads when none are named.
+    pub(crate) async fn history(&self, lines: Option<u32>) -> Result<String, String> {
+        let lines = lines.unwrap_or(HISTORY).clamp(1, HISTORY);
         match self {
-            View::Herdr(v) => v.history(HISTORY).await,
-            View::Tmux(v) => v.history(HISTORY).await,
+            View::Herdr(v) => v.history(lines).await,
+            View::Tmux(v) => v.history(lines).await,
             View::Orca(_) => Err("Orca gives no readable history".into()),
         }
     }

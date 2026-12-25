@@ -165,7 +165,7 @@ impl Fleet {
         })
         .await;
         let mut socket = self.rig.open(LEAD, Some("shared"), None).await.unwrap();
-        assert_eq!(next(&mut socket).await, json!({"type": "answers"}));
+        hello(&mut socket).await;
         let first = screen(&mut socket, "ready").await;
         (socket, first)
     }
@@ -221,12 +221,12 @@ async fn a_tmux_pane_is_shown_typed_into_and_read_back() {
         json!({"type": "text", "text": "ab;"}),
         json!({"type": "text", "text": "é\r"}),
         json!({"type": "text", "text": "\u{3}\u{1b}\t\u{7f}\u{0}\n"}),
-        json!({"type": "paste", "text": "x\ry"}),
+        json!({"type": "paste", "text": "x\r\u{3}\u{1b}\u{7f}y"}),
         json!({"type": "key", "key": "up"}),
     ] {
         say(&mut socket, input).await;
     }
-    let want = "ab;é\r\u{3}\u{1b}\t\u{7f}\u{0}\nx\ry\u{1b}[A";
+    let want = "ab;é\r\u{3}\u{1b}\t\u{7f}\u{0}\nx\r\u{3}\u{1b}\u{7f}y\u{1b}[A";
     until("every byte arrived", || fleet.rig.read("pay.got") == want).await;
     say(&mut socket, json!({"type": "text", "text": "live!"})).await;
     screen(&mut socket, "live!").await;
@@ -415,7 +415,7 @@ async fn a_tmux_window_is_resized_only_on_a_press_and_gets_its_size_back() {
     until("fitted", || fleet.tmux.size(&fleet.lead) == "90x40").await;
 
     let mut second = fleet.rig.open(LEAD, Some("shared"), None).await.unwrap();
-    assert_eq!(next(&mut second).await, json!({"type": "answers"}));
+    hello(&mut second).await;
     say(&mut second, press.clone()).await;
     let got = word(&mut second).await;
     assert_eq!(got["on"], true, "{got}");

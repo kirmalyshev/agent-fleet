@@ -201,6 +201,52 @@ test('a refusal covers every letter of the joined write it names', () => {
   assert.deepEqual(unsent, []);
 });
 
+const message = {type: 'send', text: 'm', files: [] as string[]} as const;
+
+test('a composed message is told its own end: typed, refused, or not confirmed', () => {
+  const {socket, last, up, said, unsent, heard} = view();
+  up();
+  const ends: string[] = [];
+  const send = () => socket.send(message, undefined, outcome => ends.push(outcome.how));
+  send();
+  last().hub({type: 'typed', n: said()[0].n});
+  send();
+  last().hub({type: 'refused', reason: 'at a prompt', blocked: true, n: said()[1].n});
+  send();
+  last().end();
+  assert.deepEqual(ends, ['typed', 'refused', 'unconfirmed']);
+  assert.deepEqual(unsent, [], 'its own field says it');
+  assert.ok(!heard.some(m => m.type === 'refused'));
+});
+
+test('a pane left a moment after a send still hears that it was typed', () => {
+  const {socket, sockets, last, up, said, heard} = view();
+  up();
+  const ends: string[] = [];
+  socket.send(message, undefined, outcome => ends.push(outcome.how));
+  socket.close();
+  assert.ok(!last().isClosed);
+  const from = heard.length;
+  last().hub(frame);
+  last().hub({type: 'typed', n: said()[0].n});
+  assert.deepEqual(ends, ['typed']);
+  assert.equal(heard.length, from, 'a pane left draws nothing');
+  assert.ok(last().isClosed);
+  pass(60_000);
+  assert.equal(sockets.length, 1);
+});
+
+test('a pane left with no answer in time closes and says not confirmed', () => {
+  const {socket, last, up} = view();
+  up();
+  const ends: string[] = [];
+  socket.send(message, undefined, outcome => ends.push(outcome.how));
+  socket.close();
+  pass(T);
+  assert.deepEqual(ends, ['unconfirmed']);
+  assert.ok(last().isClosed);
+});
+
 test('what is typed while the pane is not live is said unsent and kept for no later', () => {
   const {socket, last, up, said, unsent} = view();
   up();

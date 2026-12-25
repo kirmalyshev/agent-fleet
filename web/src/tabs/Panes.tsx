@@ -1,6 +1,6 @@
 // Panes (#1465, #1714): the coordinator and the leads as tabs, one of their panes under them or up to
 // three split, and the focused agent's question as one line. A phone has a list, and each agent a screen.
-import {Fragment, useEffect, useRef, useState, type ComponentProps, type ReactNode} from 'react';
+import {Fragment, useEffect, useRef, useState, type ComponentProps} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
@@ -10,11 +10,10 @@ import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {ResizeHandle, useResizable} from '@astryxdesign/core/Resizable';
-import {Spinner} from '@astryxdesign/core/Spinner';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Tab, TabList} from '@astryxdesign/core/TabList';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {ChevronLeft, Circle, CircleCheck, Columns2, Info, MessageCircleQuestion, Minus, Rows2, X} from 'lucide-react';
+import {ChevronLeft, CircleCheck, Columns2, Info, MessageCircleQuestion, Rows2, X} from 'lucide-react';
 import {folded} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {offerTalk, openPanel} from '../BoardKeys.tsx';
@@ -29,8 +28,9 @@ import {TitleStart} from '../StartNew.tsx';
 import {fill, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
 import {load, save, TALK_SEEN} from '../storage.ts';
 import {added, beside, MOST, shows, without} from '../splits.ts';
-import {nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen, type TalkState} from '../talk.ts';
-import {useAsked} from '../useAsked.ts';
+import {nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen} from '../talk.ts';
+import {StateMark} from '../StateMark.tsx';
+import {readAt, useAsked} from '../useAsked.ts';
 import {AskCard, markMoved, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
 
 /** Kept while the page lives: a phone draws its list and an agent's screen apart. */
@@ -63,24 +63,9 @@ const readSeen = (): Record<string, Seen> => {
   }
 };
 
-const MARKS: Record<Exclude<TalkState, 'working'>, {icon: typeof Circle; hue: string}> = {
-  asking: {icon: MessageCircleQuestion, hue: 'orange'},
-  done: {icon: CircleCheck, hue: 'green'},
-  read: {icon: CircleCheck, hue: 'gray'},
-  idle: {icon: Circle, hue: 'gray'},
-  none: {icon: Minus, hue: 'gray'},
-};
-
 /** The mark says the state by its shape, and the word says it to whoever cannot see the shape. */
 function TalkMark({row}: {row: Row}) {
-  const word = row.ask ? 'needs you' : row.word;
-  if (row.state === 'working') return <Spinner size="sm" aria-label={word} />;
-  const {icon: Shape, hue} = MARKS[row.state];
-  return (
-    <span role="img" aria-label={word} title={word} style={{display: 'inline-flex', color: `var(--color-icon-${hue})`}}>
-      <Shape size={16} />
-    </span>
-  );
+  return <StateMark state={row.state} label={row.ask ? 'needs you' : row.word} />;
 }
 
 const Unread = () => <StatusDot variant="neutral" label="Unread" style={{backgroundColor: 'var(--color-icon-blue)'}} />;
@@ -137,7 +122,7 @@ function AgentRow({row, isSelected}: {row: Row; isSelected: boolean}) {
 }
 
 /** One agent's terminal, or why there is none. */
-function Shown({slot, token, split, about, below}: {slot: Slot; token: string; split?: ComponentProps<typeof PaneTerm>['split']; about?: ReactNode; below?: ReactNode}) {
+function Shown({slot, token, split, about, below, isPhone, stateAt, composerSlot}: {slot: Slot; token: string} & Pick<ComponentProps<typeof PaneTerm>, 'split' | 'about' | 'below' | 'isPhone' | 'stateAt' | 'composerSlot'>) {
   const {seat, isGone, replaced} = slot;
   const why = isGone ? 'It is down or no longer a lead.' : seat.reason;
   return (
@@ -161,7 +146,7 @@ function Shown({slot, token, split, about, below}: {slot: Slot; token: string; s
         </>
       ) : (
         <div style={{flex: 1, minHeight: 0}}>
-          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} split={split} about={about} below={below} />
+          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} split={split} about={about} below={below} isPhone={isPhone} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
         </div>
       )}
     </VStack>
@@ -181,9 +166,13 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   useKeptInSight(question, room);
   const answer = useAsked<{panes: Seat[]}>('/board/panes', token, 3000);
   const [slots, setSlots] = useState(keptSlots);
+  // When the states in the slots were asked for.
+  const [stateAt, setStateAt] = useState(0);
   useEffect(() => {
-    if (answer) setSlots((keptSlots = fill(keptSlots, answer.panes)));
-  }, [answer]);
+    if (!answer) return;
+    setSlots((keptSlots = fill(keptSlots, answer.panes)));
+    setStateAt(readAt('/board/panes', token));
+  }, [answer, token]);
 
   const mine = useAnswers();
   const kept = useKept();
@@ -271,6 +260,8 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
     requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-talk] [data-answer]')?.focus());
   };
 
+  // Under the panes and their question on a computer: the focused pane puts its composer there.
+  const [composerSlot, setComposerSlot] = useState<HTMLDivElement | null>(null);
   const [isLimitsOpen, setLimitsOpen] = useState(false);
   const go = (key: string, to: 'shown' | 'terminal' = 'shown') => {
     // A pane already on the screen takes the focus at once, and the address follows it: the next key
@@ -336,6 +327,10 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       if (key.do === 'menu' && !(event.target as Element).closest('.xterm')) return;
       // Where nothing splits, its chords are the program's.
       if ((key.do === 'split' || key.do === 'beside' || key.do === 'close') && !canSplit) return;
+      // With no composer, or nothing to read back, the chord is the program's.
+      const mine = key.do === 'compose' ? '[data-composer] textarea' : key.do === 'read' ? '[data-can-read]' : null;
+      const target = mine && (document.querySelector<HTMLElement>(`[data-talk] [data-focused] ${mine}`) ?? document.querySelector<HTMLElement>(`[data-talk] ${mine}`));
+      if (mine && !target) return;
       // Before the terminal, which would send it on.
       event.preventDefault();
       event.stopPropagation();
@@ -348,6 +343,8 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       if (key.do === 'menu') openPanel('menu');
       if (key.do === 'terminal') focusTerminal();
       if (key.do === 'help') openPanel('help');
+      if (key.do === 'compose') target!.focus();
+      if (key.do === 'read') target!.dispatchEvent(new Event('toggle-read'));
       // A held key splits or closes once.
       if (key.do === 'split' && !event.repeat) splitOff(key.isStacked);
       const here = focusedSplit() ?? shownKey;
@@ -486,7 +483,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
                 }}>
                 {isPhone && header(r)}
                 <div style={{flex: 1, minHeight: 0, paddingInline: isSplit ? 'var(--spacing-1)' : 'var(--spacing-2)', ...(isHidden && {display: 'none'})}}>
-                  <Shown slot={r.slot} token={token} split={isSplit ? {name: named(r), tools: tools(r), isFocused} : undefined} about={isPhone || isSplit ? undefined : about(r)} below={isSplit ? undefined : line} />
+                  <Shown slot={r.slot} token={token} split={isSplit ? {name: named(r), tools: tools(r), isFocused} : undefined} about={isPhone || isSplit ? undefined : about(r)} below={isSplit ? undefined : line} isPhone={isPhone} stateAt={stateAt} composerSlot={!isPhone && isFocused ? composerSlot : undefined} />
                 </div>
               </div>
             </Fragment>
@@ -501,6 +498,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
           {answerFor(card)}
         </div>
       )}
+      {!isPhone && <div ref={setComposerSlot} style={{paddingInline: 'var(--spacing-2)'}} />}
     </VStack>
   );
 
