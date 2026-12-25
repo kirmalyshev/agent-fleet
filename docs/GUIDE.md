@@ -544,7 +544,8 @@ roots; each reports the count and bytes freed.
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
-the questions to you and to each lead. It counts only what the log records and says from which day.
+the questions to you and to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
+names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
 
 ### What the cleanups freed
