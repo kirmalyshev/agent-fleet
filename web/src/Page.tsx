@@ -18,8 +18,9 @@ export function Page({
 }: {
   title: string;
   summary: string;
-  filter: string;
-  onFilter: (filter: string) => void;
+  /** Left out, with `onFilter`, by a page with nothing to filter. */
+  filter?: string;
+  onFilter?: (filter: string) => void;
   children: ReactNode;
 }) {
   const {isMobile} = useAppShellMobile();
@@ -32,7 +33,7 @@ export function Page({
             <Text color="secondary">{summary}</Text>
           </VStack>
         </StackItem>
-        <Filter width={isMobile ? '100%' : 220} value={filter} onChange={onFilter} />
+        {onFilter && <Filter width={isMobile ? '100%' : 220} value={filter ?? ''} onChange={onFilter} />}
         <TitleStart />
       </HStack>
       {children}

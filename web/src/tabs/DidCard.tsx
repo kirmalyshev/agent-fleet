@@ -4,13 +4,11 @@
 import {Card} from '@astryxdesign/core/Card';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useState, type KeyboardEvent, type ReactNode} from 'react';
 import {didOf, minutes, OTHERS, type Did} from '../did.ts';
-import {dayName, PERIODS, type Period} from '../freed.ts';
-import {DID_PERIOD, load, save} from '../storage.ts';
+import {dayName, type Period} from '../freed.ts';
 import {BARE, COLORS, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
 type Shown = ReturnType<typeof didOf>;
@@ -49,10 +47,10 @@ function Columns({shown, point}: {shown: Shown; point: Point}) {
         {columns.map((c, i) => (
           <button key={c.day} type="button" tabIndex={i === Math.min(stop, columns.length - 1) ? 0 : -1}
             aria-label={`${name(c.day)}: ${prs(c.total)}`} onKeyDown={event => move(event, i)}
-            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column-reverse', gap: 2, borderRadius: 4}}
+            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column-reverse', gap: 2, borderRadius: 'var(--radius-inner)'}}
             {...point(`${name(c.day, false)}: ${prs(c.total)}`, c.parts.flatMap((n, r) => (n ? [[repos[r].name, String(n)] as [string, string]] : [])))}>
             {c.parts.map((n, r) => n > 0 && (
-              <span key={repos[r].name} style={{display: 'block', minHeight: 2, height: `${(100 * n) / top}%`, borderRadius: 3, background: colorOf(repos[r].name, r)}} />
+              <span key={repos[r].name} style={{display: 'block', minHeight: 2, height: `${(100 * n) / top}%`, borderRadius: 'var(--radius-inner)', background: colorOf(repos[r].name, r)}} />
             ))}
           </button>
         ))}
@@ -69,17 +67,16 @@ function Asked({name, n, top, color}: {name: string; n: number; top: number; col
   return (
     <div style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1.4fr) 44px', gap: 8, alignItems: 'center'}}>
       <Text wordBreak="break-word">{name}</Text>
-      <span aria-hidden="true" style={{display: 'block', height: 6, borderRadius: 3, background: RAIL, overflow: 'hidden'}}>
-        <span style={{display: 'block', height: '100%', borderRadius: 3, width: `${(100 * n) / top}%`, background: color}} />
+      <span aria-hidden="true" style={{display: 'block', height: 6, borderRadius: 'var(--radius-inner)', background: RAIL, overflow: 'hidden'}}>
+        <span style={{display: 'block', height: '100%', borderRadius: 'var(--radius-inner)', width: `${(100 * n) / top}%`, background: color}} />
       </span>
       <span style={{textAlign: 'right'}}><Text type="supporting" color="secondary" hasTabularNumbers>{n}</Text></span>
     </div>
   );
 }
 
-export function DidCard({did}: {did: Did}) {
-  const [period, setPeriod] = useState<Period>(() => PERIODS.find(p => p.period === load(DID_PERIOD))?.period ?? 'all');
-  const {tip, setTip, point} = useTip();
+export function DidCard({did, period}: {did: Did; period: Period}) {
+  const {tip, point} = useTip();
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const shown = didOf(did, period);
   const top = Math.max(1, ...shown.leads.map(l => l.n));
@@ -88,18 +85,13 @@ export function DidCard({did}: {did: Did}) {
     ['questions to leads', did.since.asked_leads], ['waiting', did.since.waiting]] as const)
     .flatMap(([label, day]) => (day ? [`${label} ${dayName(day, false)}`] : []));
   const grid = (columns: string) => ({display: 'grid', gridTemplateColumns: isNarrow ? 'minmax(0, 1fr)' : columns, gap: isNarrow ? 14 : 24});
-  const {waiting} = shown;
+  const {waiting, answers} = shown;
 
   return (
     <>
       <Card maxWidth={920} padding={4}>
         <VStack gap={3}>
-          <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
-            <Heading level={3}>What the fleet did</Heading>
-            <SegmentedControl label="Period" value={period} onChange={value => { setPeriod(value as Period); save(DID_PERIOD, value); setTip(null); }}>
-              {PERIODS.map(p => <SegmentedControlItem key={p.period} value={p.period} label={p.label} />)}
-            </SegmentedControl>
-          </HStack>
+          <Heading level={3}>What the fleet did</Heading>
 
           <div style={grid('minmax(0, 1.2fr) minmax(0, 1fr)')}>
             <VStack gap={1.5}>
@@ -117,10 +109,16 @@ export function DidCard({did}: {did: Did}) {
             </VStack>
             <VStack gap={1.5}>
               <Heading level={4}>Questions</Heading>
-              <HStack gap={3} wrap="wrap">
-                <Count n={shown.toLeads} said="from implementers to a lead" />
-                <Count n={shown.toYou} said="reached you, from leads and agents" />
-              </HStack>
+              {answers ? (
+                <VStack gap={0}>
+                  <HStack gap={3} vAlign="end" wrap="wrap">
+                    <Count n={answers.answered} said="you answered" />
+                    <Text type="supporting" color="secondary">{`${answers.back} taken back before an answer${answers.open ? ` · ${answers.open} open now` : ''}`}</Text>
+                  </HStack>
+                  <Text type="supporting" color="secondary">{`${answers.week.toFixed(1)} answered a day in the last 7 days, ${answers.before.toFixed(1)} in the 7 before`}</Text>
+                </VStack>
+              ) : <Count n={shown.toYou} said="cards raised" />}
+              <Count n={shown.toLeads} said="from implementers to a lead" />
               {shown.leads.map(l => <Asked key={l.name} name={l.name} n={l.n} top={top} color={l.name === OTHERS ? 'var(--color-data-neutral)' : COLORS[0]} />)}
             </VStack>
           </div>

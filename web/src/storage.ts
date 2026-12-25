@@ -7,11 +7,7 @@ export const MENU = 'agent-fleet-menu';
 /** The leads whose teams a person opened (#1718). */
 export const TEAMS = 'agent-fleet-teams';
 
-/** The disk card's filter by time (#1995). */
-export const DISK_PERIOD = 'agent-fleet-disk-period';
 
-/** The filter by time of what the fleet did (#2008). */
-export const DID_PERIOD = 'agent-fleet-did-period';
 
 /** localStorage, or nothing where the browser refuses it: a choice then lasts until a reload. */
 export function load(key: string): string | null {
@@ -30,3 +26,5 @@ export function save(key: string, value: string | null) {
     // As above.
   }
 }
+/** The period of the Stats tab, for both its cards. */
+export const STATS_PERIOD = 'agent-fleet-stats-period';

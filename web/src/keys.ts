@@ -29,6 +29,7 @@ const GO: [string, Tab, string][] = [
   ['t', 'tasks', 'Tasks'],
   ['s', 'resources', 'Resources'],
   ['f', 'findings', 'Findings'],
+  ['n', 'stats', 'Stats'],
   ['l', 'flow', 'Flow'],
   ['d', 'doorbells', 'Doorbells'],
   ['h', 'hosts', 'Hosts'],

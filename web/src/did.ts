@@ -1,4 +1,4 @@
-// What the fleet did (#2008), as `GET /did` answers it, made ready for the card on the Flow tab.
+// What the fleet did (#2008), as `GET /did` answers it, made ready for the card on the Stats tab.
 import type {Period} from './freed.ts';
 import {shortName} from './panes.ts';
 
@@ -9,6 +9,8 @@ export type Did = {
   questions: {day: string; lead: string | null; n: number}[];
   /** Absent from a hub from before. */
   waits?: {day: string; on: 'operator' | 'ci' | 'lead' | 'unknown'; lead: boolean; seconds: number}[];
+  /** What became of the operator's questions, by the day each closed. Absent from a hub from before. */
+  answers?: {open: number; days: {day: string; answered: number; back: number}[]};
 };
 
 export const DID_DAYS = 60;
@@ -60,6 +62,15 @@ export function didOf(did: Did, period: Period) {
   const asked = did.questions.filter(q => within(q.day));
   const leads = ranked(asked.reduce((m, q) => (q.lead ? add(m, shortName(q.lead), q.n) : m), new Map<string, number>()));
 
+  /** Of the days closed since `from` and before `to`, both days since 1970. */
+  const closed = (of: 'answered' | 'back', from: number, to = Infinity) =>
+    (did.answers?.days ?? []).filter(d => dayOf(d.day) >= from && dayOf(d.day) < to).reduce((n, d) => n + d[of], 0);
+  // The last seven days against the seven before, whatever the period.
+  const answers = did.answers ? {
+    answered: closed('answered', start), back: closed('back', start), open: did.answers.open,
+    week: closed('answered', today - 6) / 7, before: closed('answered', today - 13, today - 6) / 7,
+  } : null;
+
   const reviewed = did.prs.filter(p => within(p.reviewed));
   const ready = merged.flatMap(p => (p.ready_min === null ? [] : [p.ready_min])).sort((a, b) => a - b);
 
@@ -71,7 +82,9 @@ export function didOf(did: Did, period: Period) {
   return {
     merged: merged.length, repos, columns,
     toLeads: leads.reduce((n, l) => n + l.n, 0), leads,
+    /** Every card raised to the operator: all a hub from before says. */
     toYou: asked.reduce((n, q) => n + (q.lead ? 0 : q.n), 0),
+    answers,
     reviewed: reviewed.length, sentBack: reviewed.filter(p => p.sent_back).length,
     p50: at(ready, 0.5), p90: at(ready, 0.9),
     // A hub from before counts no waiting: no rows, not zeros.
