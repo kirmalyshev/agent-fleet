@@ -1,5 +1,6 @@
 //! The card check of `hook signal` on `Stop` (#1538): a coordinator or a lead whose last message
-//! asks a question, with no card of its own raised or named in the turn, is told to raise one and
+//! asks a question, with no card of its own raised or named in the turn and no open card on the
+//! operator's board named in the message, is told to raise one and
 //! the turn goes on. It rides the `Stop` hook every fleet claude already has, so an update of the
 //! binary reaches running agents. Once a turn: the retry carries `stop_hook_active`. Silent for
 //! implementers, other programs, subagents and on any error.
@@ -18,7 +19,7 @@ use crate::state::State;
 const BUDGET: Duration = Duration::from_secs(3);
 
 /// What the refused agent reads.
-const REASON: &str = "agent-fleet: your last message asks a question, and this turn raised or named no open card of yours. A question to the operator is a card in the same turn: raise it now with `agent-fleet ask <task> \"<question>\" --rule \"<rule>\" --why \"<one sentence>\" --option ... --rec ... --context ...`, then repeat it in chat and say it is on the board. If its card is already open, name the card id (`agent-fleet ask ls`). If your message asks the operator nothing, end the turn again: this check does not repeat.";
+const REASON: &str = "agent-fleet: your last message asks a question, and this turn raised no card and named no open one. A question to the operator is a card in the same turn: raise it now with `agent-fleet ask <task> \"<question>\" --rule \"<rule>\" --why \"<one sentence>\" --option ... --rec ... --context ...`, then repeat it in chat and say it is on the board. If its card is already open, name the card id (`agent-fleet ask ls`). If your message asks the operator nothing, end the turn again: this check does not repeat.";
 
 /// The hook's stdout for a `Stop` that must not end the turn, else `None`.
 pub async fn hook(
@@ -142,7 +143,9 @@ fn turn(transcript: &str) -> Option<Turn> {
 }
 
 /// Whether `agent`, a coordinator or a lead, raised no card in `turn` and named none of its open
-/// ones there or in `message`.
+/// ones there or in `message`. An open card of another agent on the operator's board counts when
+/// `message` names it, as a coordinator does who passes on a worker's question: the operator reads
+/// the id there (#1461).
 fn uncarded(state: &State, agent: &str, message: &str, turn: &Turn) -> bool {
     if state
         .roles
@@ -152,10 +155,13 @@ fn uncarded(state: &State, agent: &str, message: &str, turn: &Turn) -> bool {
         return false;
     }
     !state.asks.iter().any(|(id, a)| {
-        a.ask().by == agent
-            && (a.ask().since >= turn.start
-                || a.open().is_some()
-                    && (message.contains(id.as_str()) || turn.said.contains(id.as_str())))
+        let named = message.contains(id.as_str());
+        if a.ask().by == agent {
+            a.ask().since >= turn.start
+                || a.open().is_some() && (named || turn.said.contains(id.as_str()))
+        } else {
+            named && a.open().is_some_and(|ask| ask.addressee.is_none())
+        }
     })
 }
 

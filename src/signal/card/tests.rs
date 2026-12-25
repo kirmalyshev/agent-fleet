@@ -13,9 +13,13 @@ macro_rules! fixture {
 }
 
 fn apply(s: &mut State, at: &str, body: Known) -> String {
+    apply_as(ME, s, at, body)
+}
+
+fn apply_as(id: &str, s: &mut State, at: &str, body: Known) -> String {
     let actor = Actor {
         kind: ActorKind::Agent,
-        id: ME.into(),
+        id: id.into(),
     };
     let mut e = Envelope::new(actor, "p", body);
     e.ts = at.parse().unwrap();
@@ -109,6 +113,55 @@ fn an_open_card_named_in_the_turn_or_the_message_passes() {
         ..turn
     };
     assert!(!uncarded(&s, ME, &last_message(t), &called));
+}
+
+/// #1461: three of the first seven refusals named the worker's own card to the operator.
+#[test]
+fn another_agents_card_passes_when_the_message_names_it_to_the_operator() {
+    const WORKER: &str = "agent:h/s/worker";
+    let mut s = state(Level::RootCoordinator);
+    let mut raise = |ask: Value| {
+        let ask = serde_json::from_value(ask).unwrap();
+        apply_as(
+            WORKER,
+            &mut s,
+            "2026-12-23T23:59:00Z",
+            Known::AskRaised(ask),
+        )
+    };
+    let mine = raise(json!({ "question": "which?" }));
+    let for_agent = raise(json!({ "question": "which?", "addressee": "coordinator" }));
+    let t = fixture!("missed-limit");
+    let naming = |id: &str| format!("{} ({id})", last_message(t));
+    let turn = turn(t).unwrap();
+    assert!(!uncarded(&s, ME, &naming(&mine), &turn));
+    assert!(
+        uncarded(&s, ME, &naming(&for_agent), &turn),
+        "the operator is not asked by it"
+    );
+    let looked_up = Turn {
+        said: format!("agent-fleet ask show {mine}"),
+        ..turn
+    };
+    assert!(
+        uncarded(&s, ME, &last_message(t), &looked_up),
+        "the operator does not see the id"
+    );
+    let withdrawn = serde_json::from_value(json!({ "reason": "moot" })).unwrap();
+    let mut e = Envelope::new(
+        Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        },
+        "p",
+        Known::AskWithdrawn(withdrawn),
+    );
+    e.re = Some(mine.clone());
+    s.apply(&e.into_event());
+    assert!(
+        uncarded(&s, ME, &naming(&mine), &looked_up),
+        "a closed card asks nothing"
+    );
 }
 
 #[test]

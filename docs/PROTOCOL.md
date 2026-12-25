@@ -2157,8 +2157,9 @@ one. `compacted` stores nothing and clears only a stored `compacting`. An unknow
 `{"decision":"block","reason":…}` on stdout, when all of these hold: the program is `claude`; the
 agent's role is a coordinator or a lead (an implementer and an agent with no role pass);
 `last_assistant_message` holds a `?` outside code, quoted text, quote blocks and links; no ask of
-this agent was raised since the turn's last prompt in `transcript_path`; and no open ask of it is
-named, by id, in the message or in what the agent wrote in the turn. It refuses once
+this agent was raised since the turn's last prompt in `transcript_path`; no open ask of it is
+named, by id, in the message or in what the agent wrote in the turn; and the message names no open
+ask of another agent that has no `addressee`. It refuses once
 (`stop_hook_active` passes) and writes no `turn_end` for a refused end. Without the transcript or
 the hub, or past 3 s, the turn ends. It is on wherever this hook is wired, so an update of the
 binary reaches running agents. A question without a `?` passes. Whether a chat message answered an
