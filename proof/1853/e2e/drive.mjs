@@ -34,6 +34,14 @@ async function shot(name) {
 }
 async function step(name, run) {
   const started = Date.now();
+  // The emulator's "isn't responding" dialog over the app.
+  if (!isIos) {
+    const wait = await driver.$('//*[@resource-id="android:id/aerr_wait"]');
+    if (await wait.isExisting()) {
+      console.log(`${name}: closed an "isn't responding" dialog`);
+      await wait.click().catch(() => {});
+    }
+  }
   try {
     const note = await run();
     results.push({name, ok: true, note});

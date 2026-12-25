@@ -13,6 +13,9 @@ else
   appium driver install uiautomator2@10.12.0
   # A slow emulator's "isn't responding" dialog would cover the app.
   adb shell settings put global hide_error_dialogs 1
+  # One that is already up stays up until its app is stopped.
+  sleep 30
+  adb shell am force-stop com.google.android.apps.nexuslauncher
   app=$(find "$here/app/src-tauri/gen/android" -name '*.apk' | head -1)
   adb shell settings put secure show_ime_with_hard_keyboard 1
   echo "keyboards:" && adb shell ime list -a -s
