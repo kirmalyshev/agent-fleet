@@ -22,6 +22,8 @@ pub struct Hub {
     /// The hub's public key in hex: what the hub is known by.
     pub id: String,
     pub address: String,
+    /// What the link called the hub, if it did.
+    pub name: Option<String>,
 }
 
 /// What is kept for one hub.
@@ -30,6 +32,8 @@ pub(crate) struct Paired {
     pub address: String,
     pub hub_key: [u8; 32],
     pub private: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl Drop for Paired {
@@ -51,6 +55,7 @@ impl Paired {
         Hub {
             id: hex(&self.hub_key),
             address: self.address.clone(),
+            name: self.name.clone(),
         }
     }
 }
@@ -116,6 +121,7 @@ impl Hubs {
             address: link.address.clone(),
             hub_key: link.hub_key,
             private: *private,
+            name: link.name.clone(),
         };
         let name: String = name.chars().take(MAX_NAME).collect();
         let payload = Zeroizing::new([&link.code[..], name.as_bytes()].concat());

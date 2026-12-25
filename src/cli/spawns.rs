@@ -596,6 +596,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         "spawn {target_ref} → {} ({}) on {} as {name} · {}",
         d.profile, prof.kind, d.host, d.why
     );
+    if let Some(why) = crate::spawn::session_refused(&state, &d.host, &cfg.session) {
+        bail!(why);
+    }
     let me = me.map_err(|e| anyhow::anyhow!("{e:#}"))?;
     // A queue retry that runs twice (its claim went stale with the hub unreachable)
     // repeats the task writes below; only the first request counts.

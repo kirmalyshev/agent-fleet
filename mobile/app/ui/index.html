@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>agent-fleet</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<main id="home" hidden>
+  <h1>Hubs</h1>
+  <ul id="list"></ul>
+  <h2>Pair a hub</h2>
+  <p>On the computer of the hub, run <code>agent-fleet pair</code>.</p>
+  <button id="scan">Scan the QR code</button>
+  <label for="link">Or paste the link</label>
+  <input id="link" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">
+  <button id="read">Continue</button>
+</main>
+<main id="confirm" hidden>
+  <h1>Pair with this hub?</h1>
+  <p id="who"></p>
+  <p>A paired phone can type into that computer's terminals, and shows the pages it sends. Pair only with a hub of yours.</p>
+  <label for="device">The name of this phone</label>
+  <input id="device" autocomplete="off" maxlength="64">
+  <button id="pair">Pair</button>
+  <button id="cancel-pair" class="quiet">Cancel</button>
+</main>
+<main id="wait" hidden>
+  <h1 id="wait-title"></h1>
+  <button id="cancel-wait" class="quiet">Hubs</button>
+</main>
+<main id="damaged" hidden>
+  <h1>The paired hubs cannot be read</h1>
+  <p>This happens to a phone that got the app's files from another one. Starting over forgets every paired hub on this phone; pair them again.</p>
+  <button id="start-over">Start over</button>
+</main>
+<div id="scanning" hidden><button id="cancel-scan">Cancel</button></div>
+<p id="said" role="status"></p>
+<script src="app.js"></script>
+</body>
+</html>
