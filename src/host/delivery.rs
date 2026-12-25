@@ -2464,6 +2464,17 @@ mod tests {
             id: "host:h".into(),
         };
         e.ts -= chrono::Duration::minutes(ago_min);
+        // The log keeps an `UNREAD` letter only while the tell it names is queued: here one of
+        // `a`'s own, to an agent with no pane.
+        if kind == "UNREAD" {
+            let mut unread = tell("ASK").into_event();
+            unread.actor.id = "agent:h/s/a".into();
+            if let Body::Known(Known::MsgSent(d)) = &mut unread.body {
+                d.to = "agent:h/s/lead".into();
+            }
+            e.re = Some(unread.id.clone());
+            host.replica.lock().unwrap().append(&unread).unwrap();
+        }
         host.replica.lock().unwrap().append(&e).unwrap();
         host.wake.notify_one();
     }
