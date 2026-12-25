@@ -1893,9 +1893,13 @@ async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Ke
         "--ignored=matching",
     ];
     for l in ask(dir, &status).await?.lines() {
+        // A directory of one of these names, at any depth. A path git quotes ends in a quote
+        // and stays.
         let regenerable = l
             .strip_prefix("!! ")
-            .is_some_and(|p| ["target/", "node_modules/", ".venv/"].contains(&p));
+            .and_then(|p| p.strip_suffix('/'))
+            .and_then(|p| p.rsplit('/').next())
+            .is_some_and(|d| ["target", "node_modules", ".venv"].contains(&d));
         if !regenerable {
             return Err(if l.starts_with("!! ") {
                 Keep::work("has ignored files")
@@ -2560,12 +2564,13 @@ pub(crate) fn bare_shell(p: &crate::platform::Proc) -> bool {
 const PROMPT_SLACK: chrono::Duration = chrono::Duration::seconds(5);
 
 /// Whether nothing was typed into a terminal after `since`; `input` is when it was last read
-/// (`platform::terminal_input`), `since` the end of the agent.
+/// (`platform::terminal_input`), `since` the end of the agent. A time that cannot be told is no
+/// proof of that (#902): such a shell keeps its tree, until the shell is gone.
 pub fn untyped_since(
     input: Option<std::time::SystemTime>,
     since: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    input.is_none_or(|at| chrono::DateTime::<chrono::Utc>::from(at) <= since + PROMPT_SLACK)
+    input.is_some_and(|at| chrono::DateTime::<chrono::Utc>::from(at) <= since + PROMPT_SLACK)
 }
 
 /// Whether the window labelled `label` is the one the fleet opened on a tree at `tree`: named
@@ -3102,7 +3107,7 @@ mod tests {
         assert!(untyped_since(at(-3600), ended));
         assert!(untyped_since(at(5), ended), "the prompt's own query");
         assert!(!untyped_since(at(300), ended), "a person typed");
-        assert!(untyped_since(None, ended), "no terminal to type into");
+        assert!(!untyped_since(None, ended), "cannot be told keeps the tree");
     }
 
     #[test]
@@ -3251,6 +3256,35 @@ mod tests {
             sh(&tree, &["commit", "-q", "--allow-empty", "-m", "local"]);
         }
         (repo, tree)
+    }
+
+    #[tokio::test]
+    async fn build_output_at_any_depth_is_regenerable_and_nothing_else_ignored_is() {
+        let d = tmp("nested");
+        let (repo, tree) = repo_with_tree(&d, "wt", true);
+        std::fs::write(
+            repo.join(".git/info/exclude"),
+            "target\nnode_modules\n.venv\n.env\nmytarget/\n",
+        )
+        .unwrap();
+        let put = |file: &str| {
+            let f = tree.join(file);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        };
+        let judged = || only_build_output_ignored(&tree, Phrase::Dirty);
+        put("src/backend/node_modules/m");
+        put("a/b/target/t");
+        put("tools/.venv/v");
+        assert!(judged().await.is_ok());
+        // A file of that name, another name ending in it, and notes beside the build output.
+        for other in ["sub/target", "mytarget/x", "src/backend/.env"] {
+            put(other);
+            let why = judged().await.expect_err(other);
+            assert_eq!(why.to_string(), "has ignored files", "{other}");
+            std::fs::remove_file(tree.join(other)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A detached tree of a repo whose `main` (on `origin/main`) has the initialized submodules

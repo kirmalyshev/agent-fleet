@@ -70,7 +70,6 @@ export type Actions = {
   choose: (item: Item, option: string) => void;
   send: (item: Item) => void;
   sendNote: (item: Item) => void;
-  approve: (item: Item) => void;
   retry: (item: Item) => void;
 };
 
@@ -419,6 +418,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
         onSend={() => actions.sendNote(item)}
         text={{'aria-label': 'What should change?', rows: 3, onChange: event => setCard(item.id, {draft: event.target.value})}}
       />
+      <Tick item={item} kept={kept} />
       <HStack gap={2} wrap="wrap">
         <Button label="Back to the options" variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
       </HStack>
@@ -427,7 +427,6 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
 }
 
 function Reply({item, current, kept, actions}: {item: Item; current?: string; kept: Kept; actions: Actions}) {
-  const {isConfirming} = kept;
   const hasOptions = (item.ask.options?.length ?? 0) > 0;
   const label = hasOptions ? 'A note with your pick, or a free answer' : 'Reply';
   return (
@@ -440,20 +439,7 @@ function Reply({item, current, kept, actions}: {item: Item; current?: string; ke
         isChoicesAbove={hasDetail(item)}
         text={{'aria-label': label, placeholder: label, rows: 2, onChange: event => setCard(item.id, {draft: event.target.value})}}
       />
-      {!isConfirming && (
-        <HStack hAlign="end">
-          <Button label="Approve as written…" variant="ghost" tooltip="Signs off on the exact question text, not an option" onClick={() => setCard(item.id, {isConfirming: true})} />
-        </HStack>
-      )}
-      {isConfirming && (
-        <VStack gap={2}>
-          <Text type="supporting" color="secondary" wordBreak="break-word">{`Approve exactly: “${item.ask.question}”`}</Text>
-          <HStack gap={2} wrap="wrap">
-            <Button label="Confirm approval" variant="primary" onClick={() => actions.approve(item)} />
-            <Button label="Cancel" variant="ghost" onClick={() => setCard(item.id, {isConfirming: false})} />
-          </HStack>
-        </VStack>
-      )}
+      <Tick item={item} kept={kept} />
     </VStack>
   );
 }
@@ -467,11 +453,13 @@ export function WhyYou({ask}: {ask: Item['ask']}) {
   );
 }
 
-/** The tick saved with the answer (#1741): on until the operator takes it off. */
+/** The tick saved with the answer (#1741): on until the operator takes it off. It stands under
+ * the field, small: the theme gives its words the supporting size and a control's height. */
 export function Tick({item, kept}: {item: Item; kept: Kept}) {
   if (!takesTick(item.ask)) return null;
   return (
     <CheckboxInput
+      size="sm"
       label="The asker should have answered this without me"
       value={tickOf(item, kept.avoidable)}
       onChange={avoidable => setCard(item.id, {avoidable})}
@@ -658,7 +646,6 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
               <Button label="Keep it" size="sm" variant="ghost" onClick={() => setCard(id, {isChanging: false, note: undefined})} />
             </HStack>
           )}
-          {!isPhone && <Tick item={item} kept={kept} />}
           {isPhone ? (
             <AnswerCard item={item} kept={kept} actions={actions} />
           ) : kept.note === undefined ? (
@@ -704,7 +691,7 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
     if (!answers.press({ask: item.id, press: id, answer, approve, replaces, avoidable})) return;
     // The card folds and what is below moves under the pointer: the second click of a double one must not answer it.
     movedAt = Date.now();
-    setCard(item.id, {isConfirming: false, isChanging: false, note: undefined});
+    setCard(item.id, {isChanging: false, note: undefined});
     onPressed?.(item.id);
   };
   const unsettled = () => !settling(Date.now(), movedAt, false);
@@ -718,7 +705,7 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
       // An option that needs a note and has none opens the field instead of sending (#1239).
       if (needsNote(option, item.ask) && !note) {
         const host = document.activeElement?.closest('[data-card], .astryx-card');
-        setCard(item.id, {note: option, isConfirming: false});
+        setCard(item.id, {note: option});
         requestAnimationFrame(() => (cardElement(item.id) ?? host)?.querySelector('textarea')?.focus({preventScroll: true}));
         return;
       }
@@ -730,9 +717,6 @@ export function useActions(onPressed?: (ask: string) => void): Actions {
     sendNote(item) {
       const {note} = cardOf(item.id);
       if (unsettled() && ready(item) && note !== undefined && said(item)) press(item, `${note} — ${said(item)}`, false);
-    },
-    approve(item) {
-      if (unsettled() && ready(item)) press(item, said(item) || 'approved', true);
     },
     retry(item) {
       const failed = answers.get()[item.id];

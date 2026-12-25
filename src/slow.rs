@@ -491,7 +491,7 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
 
 /// A host's escalation (#567): rung at once, not after `ask_min`.
 fn escalation(a: &crate::state::Ask) -> bool {
-    a.by.starts_with("host:") && a.cause.is_some() && !a.cleanup_offer()
+    a.by.starts_with("host:") && a.cause.is_some() && !a.no_stall()
 }
 
 /// Who an ask the Inbox does not hold goes to at once: the asker's lead when it is up, else
@@ -1127,7 +1127,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
     {
         if let Some(key) = a.cause.as_deref()
             && a.by.starts_with("host:")
-            && !a.cleanup_offer()
+            && !a.no_stall()
             && !cards.contains_key(key)
         {
             out.push(Step::Withdraw {
@@ -3669,6 +3669,20 @@ mod tests {
         assert!(escalations(&s, "h", at(15), &cfg).is_empty());
         assert!(asks(&s, &log, "h", at(1), &cfg).is_empty());
         assert!(!s.ask_blocks(s.asks["c1"].ask()));
+        // The card of the worktrees nobody owns (#1830) is one more.
+        log.push(raised(
+            "c2",
+            0,
+            &Step::Raise {
+                to: ROOT.into(),
+                cause: "ownerless@h".into(),
+                question: "1. /w/a | 1 MB".into(),
+                action: "keep or give up".into(),
+            },
+        ));
+        let s = fold(&log);
+        assert!(escalations(&s, "h", at(15), &cfg).is_empty());
+        assert!(!s.ask_blocks(s.asks["c2"].ask()));
     }
 
     #[test]
