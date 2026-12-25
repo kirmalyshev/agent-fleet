@@ -31,7 +31,7 @@ test('/stats and /flow are asked only by the tabs that show them, and once', () 
     assert.equal(asked.filter(path => path === '/stats').length, 1);
     assert.equal(asked.includes('/flow'), false);
     await tab.getByRole('link', {name: /^Flow\b/}).click();
-    await tab.getByText('#431').waitFor();
+    await tab.getByText('#13867').waitFor();
     assert.equal(asked.filter(path => path === '/flow').length, 1);
   }));
 

@@ -5,6 +5,7 @@ import {after, before, suite, test} from 'node:test';
 import {chromium, type Browser, type BrowserContext, type Locator, type Page} from 'playwright';
 import {TABS} from '../src/address.ts';
 import {freeze, pass, polled, soon} from './clock.ts';
+import {still} from './still.ts';
 import {arrived, fakeHub} from './fakeHub.ts';
 
 let browser: Browser;
@@ -792,12 +793,12 @@ suite('the tick', {concurrency: availableParallelism()}, () => {
           await words.waitFor();
           const size = (text: Locator) => text.evaluate(e => getComputedStyle(e).fontSize);
           assert.equal(await size(words), await size(scope.getByText(/^Why you/).first()), 'the supporting size');
-          const gap = async () => (await words.boundingBox())!.y - (await field.boundingBox())!.y - (await field.boundingBox())!.height;
+          const gap = async () => (await still(page), (await words.boundingBox())!.y - (await field.boundingBox())!.y - (await field.boundingBox())!.height);
           const before = await gap();
           assert.ok(before > 0, `under the field: ${before}`);
           await field.fill('one\ntwo\nthree');
           assert.ok(Math.abs((await gap()) - before) < 2, 'only moves by what the field grew');
-          const line = (await words.boundingBox())!.height;
+          const line = (await scope.locator('label', {hasText: TICK}).boundingBox())!.height;
           if (width < 600) assert.ok(line >= 44, `a finger's line: ${line}`);
           await words.click();
           assert.ok(!(await tick.isChecked()));
@@ -806,6 +807,7 @@ suite('the tick', {concurrency: availableParallelism()}, () => {
           await settle(page);
           await scope.getByRole('button', {name: /Something else/}).first().click();
           await scope.getByText('What should change?').waitFor();
+          await still(page);
           assert.ok((await words.boundingBox())!.y > (await field.boundingBox())!.y);
         },
         {width, hash: width < 600 ? '#inbox/first' : ''},
