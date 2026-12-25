@@ -17,21 +17,29 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
   address, then an `HttpOnly`, `SameSite=Strict` cookie), with its own `Host` and no other
   `Origin`.
 - **The key**: one item in the platform's key store holds the paired hubs and their private keys.
-  There is no file and nothing in web storage.
+  The app writes no file of its own with them and nothing to web storage.
 
 | | Store | Kept from backups and other devices by |
 |---|---|---|
 | iOS | Keychain, data protection keychain, through `apple-native-keyring-store` | `WhenUnlockedThisDeviceOnly`: not synced, and a backup of it opens on no other device |
-| Android | encrypted by an Android Keystore key, through `android-native-keyring-store` | the Keystore key never leaves the device. The app must also keep the encrypted file out of backups (`allowBackup="false"`) |
+| Android | encrypted by an Android Keystore key, through `android-native-keyring-store` | the Keystore key never leaves the device. The app must also keep the encrypted file out of backups and device transfer (below) |
 
 ## What the app around it must do
 
 - Show the hub's address before it pairs: a link from a stranger pairs with a stranger's hub.
-- Hold one `Forwarder` at a time, and keep the web view on its origin. A web view sends a cookie
-  of `127.0.0.1` to every port of it.
-- Make a new `Forwarder` after the system suspended the app.
+- Hold one `Forwarder` at a time, and keep the web view on its origin, with a test of that rule:
+  `Host` and `Origin` are checked on a connection's first request only.
+- Before it opens a new `Forwarder` (another hub, or after the system suspended the app), unload
+  the old page (a blank page, or a new web view) and clear the web view's cookies and site data,
+  service workers included. A web view sends a cookie of `127.0.0.1` to every port of it, and
+  another app can take the port just freed: one request of the old page would hand it the new
+  launch secret.
 - Give the hub's page no Tauri capability.
-- Set `allowBackup="false"` on Android.
+- On Android, keep the store's file (the shared preferences `keyring-agent-fleet`) out of both:
+  `allowBackup="false"` for backups, and `dataExtractionRules` that exclude it from cloud backup
+  and device transfer, which from Android 12 that flag alone does not stop on every phone.
+- On `VaultError::Damaged`, offer to start over (`platform_start_over`) and pair again. A phone
+  that got the file without the Keystore key can get past it in no other way.
 
 ## Build and test
 

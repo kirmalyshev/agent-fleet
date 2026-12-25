@@ -262,15 +262,25 @@ async fn a_frame_that_does_not_decrypt_reaches_nobody() {
 }
 
 #[tokio::test]
-async fn connections_that_say_nothing_keep_the_web_view_out_of_nothing() {
+async fn one_connection_too_many_ends_the_oldest_and_no_other() {
     let stand = stand(Manner::Echo).await;
     let f = forwarder(&stand).await;
     let mut idle = Vec::new();
-    for _ in 0..2 * MAX_UNPROVEN {
+    for _ in 0..MAX_UNPROVEN {
         idle.push(TcpStream::connect(("127.0.0.1", f.port)).await.unwrap());
     }
+    // One more than there is room for, and it is served.
     let said = says(&f, request(&f, "/", "").as_bytes()).await;
     assert!(said.starts_with("HTTP/1.1 403 "), "{said}");
+    // Well before the time for a head runs out, which would end it too.
+    let mut byte = [0];
+    let oldest = tokio::time::timeout(HEAD_TIME / 2, idle[0].read(&mut byte)).await;
+    assert!(matches!(oldest, Ok(Ok(0) | Err(_))), "{oldest:?}");
+    for recent in [1, MAX_UNPROVEN - 1] {
+        let read = idle[recent].read(&mut byte);
+        let open = tokio::time::timeout(Duration::from_millis(200), read).await;
+        assert!(open.is_err(), "{recent}: {open:?}");
+    }
 }
 
 #[tokio::test]

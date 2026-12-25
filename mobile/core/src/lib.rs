@@ -14,4 +14,4 @@ pub use forwarder::Forwarder;
 pub use hubs::{ForwardError, Hub, Hubs, PairError};
 pub use link::{LinkError, PairLink};
 pub use noise::Failure;
-pub use vault::{VaultError, platform_entry};
+pub use vault::{VaultError, platform_entry, platform_start_over};
