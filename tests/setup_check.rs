@@ -53,3 +53,49 @@ fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
     assert!(!said.contains("example.com"), "{said}");
     assert!(!config.exists() && !data.exists(), "{said}");
 }
+
+/// `await_gone` of scripts/setup-e2e.sh, run alone against `port` and the processes `pids`, with
+/// one second to wait. Whether it returned success, and what it said.
+fn await_gone(port: u16, pids: &[u32]) -> (bool, String) {
+    let script = include_str!("../scripts/setup-e2e.sh");
+    let (_, rest) = script.split_once("\nawait_gone() {\n").expect("await_gone");
+    let (body, _) = rest.split_once("\n}\n").expect("its end");
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            &format!("set -eu\nport={port}\nawait_gone() {{\n{body}\n}}\nawait_gone \"$@\""),
+            "sh",
+        ])
+        .args(pids.iter().map(u32::to_string))
+        .env("SETUP_E2E_GONE_SECONDS", "1")
+        .output()
+        .unwrap();
+    (out.status.success(), String::from_utf8(out.stderr).unwrap())
+}
+
+/// #1563: the wait before the restart ends when the old fleet is gone, and fails by name when its
+/// time runs out.
+#[test]
+fn the_setup_test_waits_for_the_old_hub_and_host_and_names_what_stayed() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = held.local_addr().unwrap().port();
+    // Freed at once: it refuses.
+    let refused = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let mut old = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = old.id();
+
+    let (ok, said) = await_gone(up, &[]);
+    assert!(!ok && said.contains("still does not refuse"), "{said}");
+    let (ok, said) = await_gone(refused, &[pid]);
+    assert!(
+        !ok && said.contains(&format!("the old host still runs: {pid}")),
+        "{said}"
+    );
+    old.kill().unwrap();
+    old.wait().unwrap();
+    let (ok, said) = await_gone(refused, &[pid]);
+    assert!(ok, "{said}");
+}
