@@ -1145,6 +1145,7 @@ async fn run_spawn(
             bail!("{cause}{file}; the screen:\n{screen}")
         }
         Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
+        Ok(Brief::RunFailed { why }) => bail!("the agent's first run failed: {why}"),
         Ok(_) => bail!("the brief is undelivered; the screen:\n{screen}"),
         Err(e) => bail!("{e:#}; the screen:\n{screen}"),
     }
@@ -4703,6 +4704,43 @@ profile = "devin"
     }
     pub(crate) fn spawn_of(r: SpawnRequested) -> Spawn {
         crate::state::Spawn::requested(r, "agent:h/s/me".into(), "p".into(), Utc::now())
+    }
+
+    /// #2157: T3 Code accepts the brief and fails the run afterwards.
+    #[tokio::test]
+    async fn a_t3code_first_run_that_fails_fails_the_spawn_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = checkout(dir.path()).join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (t3, _, seen) = crate::mux::signed_out(dir.path()).await;
+        let mut cfg = host_cfg(dir.path(), dir.path().join("no.sock"), false);
+        cfg.mux = crate::mux::Mux::T3Code(t3);
+        let host = Arc::new(Host::new(
+            cfg,
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.profile = "sonnet".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let got = result(&host).unwrap();
+        assert!(!got.ok, "{got:?}");
+        let why = got.error.unwrap();
+        assert!(
+            why.contains("first run failed") && why.contains(crate::mux::SIGNED_OUT),
+            "{why}"
+        );
+        // The failed thread is not left behind.
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(n, _)| n == "t3_thread_organize")
+        );
     }
 
     /// The replacement's own request event, with the id the direct `execute` call uses.

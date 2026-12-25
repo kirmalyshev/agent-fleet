@@ -131,6 +131,7 @@ async fn emit(
     host: &str,
     signal: &str,
     detail: Option<String>,
+    transcript: &Path,
     spooled: &AtomicBool,
 ) {
     let Some((agent, program)) = who(host).await else {
@@ -142,6 +143,9 @@ async fn emit(
     // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
     // Only queued here; the signal's own flush sends them.
     queue_shown(paths, project, &agent);
+    if signal == "turn_end" {
+        queue_turn_read(paths, project, &agent, &program, transcript);
+    }
     send(
         paths, hub, token, project, agent, program, signal, detail, spooled,
     )
@@ -158,6 +162,23 @@ fn queue_shown(paths: &Paths, project: &str, agent: &str) {
     for id in crate::shown::take(&handed_file(paths, agent)) {
         let _ = client.queue(&crate::read_ack(&me, project, &id));
     }
+}
+
+/// Spools the `msg.read` of the tell that started the turn which just ended (#2160): its text
+/// was in the prompt, so an answer in words alone has read it too. Only a program with a
+/// `turn_prompt` says so: Claude Code, whose `Stop` is a turn that ran to its end (a failed one
+/// is `StopFailure`, an interrupted one says nothing).
+fn queue_turn_read(paths: &Paths, project: &str, agent: &str, program: &str, transcript: &Path) {
+    let prompted = crate::program::Program::of(program).and_then(|p| p.turn_prompt);
+    let Some(id) = prompted.and_then(|read| read(transcript)) else {
+        return;
+    };
+    let me = Actor {
+        kind: ActorKind::Agent,
+        id: agent.to_string(),
+    };
+    let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
+    let _ = client.queue(&crate::read_ack(&me, project, &id));
 }
 
 /// The `agent.signal` write itself: spooled first, so a hub that never answers inside the
@@ -257,12 +278,13 @@ pub async fn hook(
     host: &str,
     input: &str,
 ) {
-    let Some((sig, detail)) = serde_json::from_str::<Value>(input)
-        .ok()
-        .and_then(|v| map(&v))
-    else {
+    let Ok(input) = serde_json::from_str::<Value>(input) else {
         return;
     };
+    let Some((sig, detail)) = map(&input) else {
+        return;
+    };
+    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
     let _ = tokio::time::timeout(
         HOOK_BUDGET,
         emit(
@@ -273,6 +295,7 @@ pub async fn hook(
             host,
             &sig,
             detail,
+            transcript,
             &AtomicBool::new(false),
         ),
     )
@@ -623,6 +646,7 @@ pub async fn context_full(
             host,
             "context_full",
             Some(format!("context {:.0}% used", pct)),
+            Path::new(""),
             &spooled,
         ),
     )
@@ -1135,6 +1159,46 @@ mod tests {
         // Control: up 20 s ago, nothing since.
         let (s, b, sent) = rung_with(-10, 20, vec![up]);
         assert!(s.taken(&sent, &b.id));
+    }
+
+    /// #2160: the tell that started a turn is read when the turn ends without a tool call.
+    #[test]
+    fn a_turn_that_ends_reads_the_tell_that_started_it_and_no_queued_one() {
+        use crate::shown::tests::{assistant, queued, user};
+        let (_, b, mut es) = tell_to_b("do it");
+        let taken = es[0].id.clone();
+        let other = tell_to_b("and this").2.remove(0);
+        let waiting = other.id.clone();
+        es.push(other);
+        let bell = |id: &str| format!("[fleet a→b] GO r#1: do it (ack {id})");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().to_path_buf(),
+        };
+        let transcript = dir.path().join("t.jsonl");
+        let text =
+            user(json!(bell(&taken)), json!({})) + &queued(&bell(&waiting)) + &assistant("ok");
+        std::fs::write(&transcript, text).unwrap();
+        let spool = || std::fs::read_to_string(paths.spool()).unwrap_or_default();
+
+        queue_turn_read(&paths, "p", &b.id, "codex", &transcript);
+        assert!(spool().is_empty(), "no proof of how its turn ended");
+        queue_turn_read(&paths, "p", &b.id, "claude", &transcript);
+        let written = spool();
+        assert_eq!(written.matches("msg.read").count(), 1, "{written}");
+        assert!(
+            written.contains(&taken) && !written.contains(&waiting),
+            "{written}"
+        );
+
+        es.push(crate::read_ack(&b, "p", &taken));
+        let s = fold(&es);
+        let unread: Vec<&String> = s
+            .unread_for(&b.id, chrono::Utc::now())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(unread, [&waiting], "neither counted nor rung again");
     }
 
     #[test]

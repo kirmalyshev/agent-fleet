@@ -1404,6 +1404,7 @@ impl Host {
                 };
                 let freed = clean.freed.unwrap_or(0) + clean.extra_freed + clean.cache_freed;
                 rep.freed += freed;
+                rep.measured += clean.measured + clean.extra_measured + clean.cache_measured;
                 rep.cleared.absorb(&clean.cleared);
                 let tail = clean.text();
                 rep.removed.push(format!(

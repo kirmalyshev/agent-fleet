@@ -11,6 +11,8 @@ the others ask it and do not write it again. The file list is the
 | Review and merge | a PR's READY, review, verdict and merge | `pr_lifecycle::next`, `State::open_pr`; who wrote it `pr_lifecycle::author`; its worker's repository and profile `review::worker_repo`, `worker_profile`; a batch merge's moves `batch::Batch::apply` |
 | Tasks and asks | work and its owner, questions | `state/tasks.rs`, `state/asks.rs` |
 | Spawns and handoffs | a request and its one answer, the trees it names; a profile held back because its agents never start | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next`; `State::profile_held`, `stall::next_breaker` |
+| Goals | what the fleet works towards: a goal's phase, lead, words and versions, the change asked for, its tasks' numbers, what waits for the person and its marks. Other contexts tell it what happened through `State::goals_hear` | `state/goals.rs`: who may change the words `words_rule`; numbers and marks `state/goals/marks.rs` |
+| Decisions | which answers and notes are decisions, and which holds. Read off the log, never kept in `State` | `decisions::Book::holds` (`state/decisions.rs`) |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
 | Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` in the fold, `tokens.rs` on the host |
 | Lead load | what waits on a lead, when a reply settles it, when a lead is over its limits | `state/load.rs` in the fold, `lead_advice.rs` |
@@ -32,5 +34,6 @@ Name the meaning when the context does not.
 | keep | a tree or file the sweep leaves, and why (`sweep::Keep`); a person's `keep` file or directory; `agent-fleet keep`, which spares a process |
 | scratch host | for `kill`, a host whose database is in the caller's own worktree or fleet scratch dir (`kill::own_hidden_host`): it says whose the host is, so `/tmp` does not count. Not the same as a host whose data dir is disposable space, where `/tmp` counts and a worktree does not (`scratch_host::disposable`, #1559) |
 | hold, holder | a lead's CHANGES; who has a lock; an agent, or a process, in a tree |
+| confirmed | a goal's lead works to a version (`goal.confirmed`); a host saw a detached group's leader alive |
 | knows an agent | `State::knows_agent` is false while the agent boots; `worktree::knows` is true |
 | implementer, author | the implementer is the worker whose READY bound the PR; a PR a lead wrote has an author and no implementer |
