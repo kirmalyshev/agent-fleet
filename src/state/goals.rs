@@ -8,7 +8,7 @@
 use super::*;
 use crate::event::{
     Actor, BOARD_ACTOR, GoalChangeProposed, GoalChanged, GoalClosed, GoalCreated, GoalOutcome,
-    LookOutcome, MAX_GOAL_SAID, PrPhase, PrState, TaskLooked, is_goal_id, too_long_for_a_goal,
+    LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id, over_goal_limit,
 };
 
 mod marks;
@@ -277,6 +277,11 @@ pub enum AnswersEvent<'a> {
         version: u32,
         current: u32,
     },
+    /// `actor` wrote `version` of its own words, at once: it has read what it wrote.
+    Wrote {
+        actor: &'a str,
+        version: u32,
+    },
     /// A new session under `agent`: it has read nothing yet.
     NewSession {
         agent: &'a str,
@@ -312,6 +317,13 @@ impl Answers {
                     current,
                 },
             ) if actor == lead && version == current => Self::Confirmed {
+                lead: lead.clone(),
+                version,
+            },
+            (
+                Self::Unconfirmed { lead } | Self::Confirmed { lead, .. },
+                E::Wrote { actor, version },
+            ) if actor == lead => Self::Confirmed {
                 lead: lead.clone(),
                 version,
             },
@@ -400,9 +412,6 @@ fn new_words(
         Some(k) => Some(k.to_string()).filter(|k| !k.trim().is_empty()),
         None => now.known.clone(),
     };
-    if too_long_for_a_goal(&text) || known.as_deref().is_some_and(too_long_for_a_goal) {
-        return None;
-    }
     (text != now.text || known != now.known).then_some((text, known))
 }
 
@@ -476,9 +485,17 @@ impl Goal {
             persons: now.persons || by.person,
             ..now.clone()
         };
+        let own = !self.words.persons && by.lead;
         self.set_words(text, known, words);
         self.phase = phase;
         self.fall();
+        let wrote = AnswersEvent::Wrote {
+            actor: &e.actor.id,
+            version: self.words.version,
+        };
+        if let Some(next) = self.answers.next(wrote).filter(|_| own) {
+            self.answers = next;
+        }
     }
 
     fn propose(&mut self, e: &Event, d: &GoalChangeProposed, by: By) {
@@ -665,7 +682,8 @@ impl State {
     }
 
     /// A PR opened, merged or closed moves the goals of the tasks its implementer, or the lead
-    /// that wrote it, owns: a PR names no task.
+    /// that wrote it, owns or last owned: a PR names no task. Finished ones too, as a task is often
+    /// done before its merge.
     fn goals_pr(&mut self, d: &PrState, at: DateTime<Utc>) {
         let key = Self::verdict_key(&d.repo, d.pr);
         let was = self.pr_states.get(&key);
@@ -724,13 +742,7 @@ impl State {
 
     fn create_goal(&mut self, e: &Event, d: &GoalCreated) {
         // One name in the whole fleet: a second goal under it changes nothing.
-        let too_long =
-            too_long_for_a_goal(&d.text) || d.known.as_deref().is_some_and(too_long_for_a_goal);
-        if !is_goal_id(&d.goal)
-            || self.goals.contains_key(&d.goal)
-            || d.text.trim().is_empty()
-            || too_long
-        {
+        if !is_goal_id(&d.goal) || self.goals.contains_key(&d.goal) || d.text.trim().is_empty() {
             return;
         }
         let by = self.goal_by(&e.actor, None);
@@ -786,6 +798,9 @@ impl State {
     }
 
     pub(super) fn fold_goals(&mut self, e: &Event, k: &Known) {
+        if over_goal_limit(k).is_some() {
+            return;
+        }
         let re = e.re.as_deref();
         match k {
             Known::GoalCreated(d) => self.create_goal(e, d),
@@ -856,7 +871,6 @@ impl State {
                     && by.lead
                     && !g.phase.ended()
                     && !d.text.trim().is_empty()
-                    && d.text.chars().count() <= MAX_GOAL_SAID
                 {
                     g.said = Some(Said {
                         text: d.text.clone(),

@@ -447,21 +447,59 @@ pub enum Known {
     TaskLooked(TaskLooked),
 }
 
-/// The longest `goal.said` text, in characters.
-pub const MAX_GOAL_SAID: usize = 300;
+// The limits of the texts of goal events, in characters. What they say stays in the state: a lead
+// cannot put a whole plan in there.
 
-/// The longest text of a goal, and the longest "how we will know it", in characters.
+/// A goal's text, "how we will know it", a why, a wait's `what`, what is left, the words of a no.
 pub const MAX_GOAL_WORDS: usize = 500;
+/// The lead's own sentences on where the goal stands.
+pub const MAX_GOAL_SAID: usize = 300;
+/// A name: a project, whom a wait is on, its PR.
+pub const MAX_GOAL_NAME: usize = 100;
+/// What a proposal to close says was reached: this many lines, each this long.
+pub const MAX_REACHED: usize = 10;
+pub const MAX_REACHED_LINE: usize = 200;
 
-/// Whether `words` are too long to be a goal's text or its "how we will know it".
-pub fn too_long_for_a_goal(words: &str) -> bool {
-    words.chars().count() > MAX_GOAL_WORDS
+/// The first field of a goal event that is over its limit, and the limit. The hub refuses it,
+/// and the fold changes nothing for it.
+pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
+    fn long(field: &'static str, text: &str, max: usize) -> Option<(&'static str, usize)> {
+        (text.chars().count() > max).then_some((field, max))
+    }
+    fn words(field: &'static str, text: &Option<String>) -> Option<(&'static str, usize)> {
+        long(field, text.as_deref()?, MAX_GOAL_WORDS)
+    }
+    match k {
+        Known::GoalCreated(d) => long("text", &d.text, MAX_GOAL_WORDS)
+            .or_else(|| words("known", &d.known))
+            .or_else(|| long("project", &d.project, MAX_GOAL_NAME)),
+        Known::GoalChanged(d) => words("text", &d.text)
+            .or_else(|| words("known", &d.known))
+            .or_else(|| words("why", &d.why)),
+        Known::GoalChangeProposed(d) => words("text", &d.text)
+            .or_else(|| words("known", &d.known))
+            .or_else(|| long("why", &d.why, MAX_GOAL_WORDS)),
+        Known::GoalChangeRefused(d) => words("words", &d.words),
+        Known::GoalMoved(d) => long("project", &d.project, MAX_GOAL_NAME),
+        Known::GoalSaid(d) => long("text", &d.text, MAX_GOAL_SAID),
+        Known::GoalWaitAdded(d) => long("what", &d.what, MAX_GOAL_WORDS)
+            .or_else(|| long("on", &d.on, MAX_GOAL_NAME))
+            .or_else(|| long("pr", d.pr.as_deref()?, MAX_GOAL_NAME)),
+        Known::GoalCloseProposed(d) => (d.reached.len() > MAX_REACHED)
+            .then_some(("reached", MAX_REACHED))
+            .or_else(|| (d.reached.iter()).find_map(|l| long("reached", l, MAX_REACHED_LINE)))
+            .or_else(|| words("left", &d.left)),
+        Known::GoalReturned(d) => words("words", &d.words),
+        Known::GoalClosed(d) => words("why", &d.why),
+        _ => None,
+    }
 }
 
 /// `goal:<slug>`, the slug of `a-z`, `0-9` and `-`. One name in the whole fleet.
 pub fn is_goal_id(id: &str) -> bool {
     id.strip_prefix("goal:").is_some_and(|slug| {
         !slug.is_empty()
+            && slug.len() <= MAX_GOAL_NAME
             && slug
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -3501,23 +3539,15 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "{goal:?} is not a goal id (goal:<slug> of a-z, 0-9 and -)"
         )));
     }
-    let words = match &e.body {
-        Known::GoalCreated(d) => [Some(&d.text), d.known.as_ref()],
-        Known::GoalChanged(d) => [d.text.as_ref(), d.known.as_ref()],
-        Known::GoalChangeProposed(d) => [d.text.as_ref(), d.known.as_ref()],
-        _ => [None, None],
-    };
-    if words.into_iter().flatten().any(|w| too_long_for_a_goal(w)) {
+    if let Some((field, max)) = over_goal_limit(&e.body) {
+        let what = if field == "reached" && max == MAX_REACHED {
+            "lines"
+        } else {
+            "characters"
+        };
         return Err(Reject::BadRequest(format!(
-            "{}: `text` and `known` are at most {MAX_GOAL_WORDS} characters each",
+            "{}: `{field}` is at most {max} {what}",
             e.body.type_name()
-        )));
-    }
-    if let Known::GoalSaid(d) = &e.body
-        && d.text.chars().count() > MAX_GOAL_SAID
-    {
-        return Err(Reject::BadRequest(format!(
-            "goal.said `text` is at most {MAX_GOAL_SAID} characters"
         )));
     }
     // A host's escalation is about a cause, not one task (#567), and only a host writes one.

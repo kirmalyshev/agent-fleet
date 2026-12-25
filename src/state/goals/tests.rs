@@ -455,6 +455,14 @@ fn the_answers_table_lists_every_legal_move_and_no_other() {
         confirm(a, 2),
         confirm(a, 1),
         confirm(b, 2),
+        E::Wrote {
+            actor: a,
+            version: 3,
+        },
+        E::Wrote {
+            actor: b,
+            version: 3,
+        },
         E::NewSession { agent: a },
         E::NewSession { agent: b },
         E::Ended,
@@ -467,6 +475,11 @@ fn the_answers_table_lists_every_legal_move_and_no_other() {
         (confirmed(2), E::NewSession { agent: a }, unconfirmed(a)),
     ];
     for from in [unconfirmed(a), confirmed(1), confirmed(2)] {
+        let wrote = E::Wrote {
+            actor: a,
+            version: 3,
+        };
+        legal.push((from.clone(), wrote, confirmed(3)));
         legal.push((from.clone(), E::Given { lead: b }, unconfirmed(b)));
         legal.push((from, E::Ended, Nobody));
     }
@@ -639,6 +652,10 @@ fn a_leads_words_are_the_leads_until_the_person_takes_them() {
     l.refused(LEAD, proposed_change(1, "not needed"), None, None);
     l.by(LEAD, changed(1, Some("mine"), None));
     assert_eq!(l.goal().words.version, 2);
+    // Its own new version confirms it, so it can propose to close.
+    assert_eq!(l.s.goal_works_to(G), None);
+    let closing = l.by(LEAD, close_proposed(2));
+    l.re(PERSON, returned(), &closing);
     l.refused(PERSON, accepted(1), None, None);
     l.refused(LEAD, accepted(2), None, None);
     l.by(PERSON, accepted(2));
@@ -682,7 +699,10 @@ fn a_change_asked_for_waits_for_the_person_and_an_older_one_changes_nothing() {
     l.refused(PERSON, change_accepted(), None, Some(&first));
     l.refused(PERSON, change_refused(), None, Some(&first));
     l.refused(LEAD, change_accepted(), None, Some(&second));
+    l.by(LEAD, confirmed(1));
     l.re(PERSON, change_accepted(), &second);
+    // The lead has still to see the yes.
+    assert_eq!(l.s.goal_works_to(G), Some(1));
     let words = &l.goal().words;
     assert_eq!((words.version, words.text.as_str()), (2, "second"));
     assert_eq!((words.by.as_str(), words.persons), (ROOT, true));
@@ -1193,4 +1213,83 @@ fn a_goals_words_are_at_most_500_characters_each() {
         let got = parse_strict(&serde_json::to_value(e).unwrap());
         assert!(matches!(got, Err(Reject::BadRequest(_))), "{got:?}");
     }
+}
+
+#[test]
+fn every_text_that_stays_has_a_limit() {
+    let long = |n: usize| "ц".repeat(n);
+    let why = |text: String| {
+        Known::GoalChangeProposed(GoalChangeProposed {
+            goal: G.into(),
+            on: 1,
+            text: Some("t".into()),
+            known: None,
+            again: None,
+            why: text,
+        })
+    };
+    let wait = |what: String, on: String| {
+        Known::GoalWaitAdded(GoalWaitAdded {
+            goal: G.into(),
+            what,
+            on,
+            pr: None,
+            since: None,
+        })
+    };
+    let close = |reached: Vec<String>, left: Option<String>| {
+        Known::GoalCloseProposed(GoalCloseProposed {
+            goal: G.into(),
+            version: 1,
+            reached,
+            left,
+        })
+    };
+    let no = Known::GoalReturned(GoalReturned {
+        goal: G.into(),
+        words: Some(long(MAX_GOAL_WORDS + 1)),
+    });
+    for body in [
+        why(long(MAX_GOAL_WORDS + 1)),
+        wait(long(MAX_GOAL_WORDS + 1), "x".into()),
+        wait("x".into(), long(MAX_GOAL_NAME + 1)),
+        close(vec!["x".into(); MAX_REACHED + 1], None),
+        close(vec![long(MAX_REACHED_LINE + 1)], None),
+        close(vec![], Some(long(MAX_GOAL_WORDS + 1))),
+        no,
+    ] {
+        assert!(over_goal_limit(&body).is_some(), "{body:?}");
+        let mut l = Log::with_goal();
+        l.by(LEAD, confirmed(1));
+        l.refused(LEAD, body, None, None);
+    }
+    for body in [
+        why(long(MAX_GOAL_WORDS)),
+        wait(long(MAX_GOAL_WORDS), long(MAX_GOAL_NAME)),
+        close(vec![long(MAX_REACHED_LINE); MAX_REACHED], None),
+    ] {
+        assert_eq!(over_goal_limit(&body), None, "{body:?}");
+    }
+    assert!(!is_goal_id(&format!(
+        "goal:{}",
+        "a".repeat(MAX_GOAL_NAME + 1)
+    )));
+}
+
+#[test]
+fn a_leads_own_new_words_confirm_it_and_leave_its_tasks_to_look_at() {
+    let mut l = Log::new();
+    l.by(LEAD, created(G, false));
+    l.task(T, LEAD);
+    l.set_goal(LEAD, T, Some(G));
+    l.up(LEAD, "w2");
+    l.by(LEAD, changed(1, Some("mine"), None));
+    assert_eq!(
+        *l.goal().answers(),
+        Answers::Confirmed {
+            lead: LEAD.into(),
+            version: 2
+        }
+    );
+    assert_eq!(l.s.goal_not_looked(G), [T]);
 }
