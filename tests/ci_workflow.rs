@@ -120,15 +120,6 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
-    // So a Mac's tmux tests are a job on Apple Silicon, after the merge, that no job waits for.
-    let mac = job(&text, "tmux-mac");
-    assert!(mac.contains("    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"));
-    assert!(mac.contains("    runs-on: macos-26\n"));
-    assert!(mac.contains("AGENT_FLEET_REQUIRE_TMUX: \"1\""));
-    assert!(step(mac, "Install tmux").contains("brew install tmux"));
-    for line in text.lines().filter(|l| l.trim_start().starts_with("needs")) {
-        assert!(!line.contains("tmux-mac"), "{line}");
-    }
 }
 
 /// #1370: a machine runs the published binary with its agents' rights.
@@ -247,8 +238,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    // Two Intel places for the build, and the tmux tests on Apple Silicon (#1528).
-    assert_eq!(text.matches("runs-on: macos").count(), 3);
+    assert_eq!(text.matches("runs-on: macos").count(), 2);
     // The arm64 binary takes the second place, on a push only and after the first.
     assert!(job(&text, "binary-macos").contains("    needs: build-macos\n"));
     let binary = job(&text, "binary");

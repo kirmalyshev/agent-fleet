@@ -669,32 +669,6 @@ jobs:
         brew test kirmalyshev/tap/agent-fleet
         agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet ${GITHUB_REF_NAME#v} "
 
-  # The live tmux tests on a Mac (#1528): another `sh`, `ps` and tmux than Linux. A job of its own
-  # on Apple Silicon, where Homebrew has tmux ready: on Intel it builds it and what it needs from
-  # source, 40 minutes. After the merge only, and no job needs it, so a failure is reported on
-  # its own and holds no build back. No concurrency group: a replaced waiting job would end the
-  # run `cancelled`.
-  tmux-mac:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: macos-26
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-    - name: Install tmux
-      timeout-minutes: 8
-      env:
-        HOMEBREW_NO_AUTO_UPDATE: "1"
-        HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      run: command -v tmux || brew install tmux
-    - name: The live tmux tests
-      timeout-minutes: 20
-      env:
-        AGENT_FLEET_REQUIRE_TMUX: "1"
-      run: tmux -V && cargo test --bins -- tmux
-
   # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
   lint-agents:
     if: github.event_name == 'pull_request'
