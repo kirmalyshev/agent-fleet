@@ -3907,7 +3907,12 @@ and never an older one; `origin/main` moving alone changes nothing, `behind_sinc
 against that release, and with none after its commit an update answers `current`. A release is a
 tag of the remote named by a version, `0.1.2` or `v0.1.2`. A macOS host takes only a release that
 also has its `build-<commit>` tag: a tag pushed by hand exists before CI has tested the commit.
-With any other value the host takes nothing and answers `failed` with the reason. An older binary
+Only the `[update]` table is read, so a mistake in another does not stop updates. With a wrong
+one, or a file that is no TOML, the host takes nothing: once per reason it writes an
+`update.requested` for itself and answers it, as every request, `failed` with the reason, which
+`doctor` shows as `update` from any machine; `agent-fleet self-update` after the fix clears it.
+Until a release workflow tags only what passed (#2003), a Linux host on releases takes a tag pushed
+by hand before CI has finished, also one whose release then fails. An older binary
 refuses a fleet.toml with `[update]`, so take the table out before rolling a machine back past
 this.
 

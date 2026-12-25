@@ -758,8 +758,9 @@ trait Io {
     fn settled(&self, target: &str) -> Option<bool>;
     /// Whether the answer was written.
     async fn publish(&self, id: &str, r: UpdateResult) -> bool;
-    /// Writes an `update.requested` that asks this host only, for `target`; whether it was written.
-    async fn ask(&self, target: &str) -> bool;
+    /// Writes an `update.requested` that asks this host only, for `target` when there is one;
+    /// whether it was written.
+    async fn ask(&self, target: Option<&str>) -> bool;
     /// Spawn or handoff work in flight that an exit would cut short.
     fn busy(&self) -> bool;
     /// What that work is.
@@ -870,10 +871,10 @@ impl Io for HostIo {
             .await
     }
 
-    async fn ask(&self, target: &str) -> bool {
+    async fn ask(&self, target: Option<&str>) -> bool {
         let body = Known::UpdateRequested(UpdateRequested {
             host: Some(self.0.cfg.host.clone()),
-            target: Some(target.to_string()),
+            target: target.map(String::from),
         });
         self.0.publish(self.0.presence(body)).await
     }
@@ -1525,7 +1526,7 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                 ));
                 return;
             }
-            if io.ask(&target).await {
+            if io.ask(Some(&target)).await {
                 io.note(format!(
                     "update: running {}, {} is {}; asked this host to update",
                     short(c.running),
@@ -1571,6 +1572,28 @@ async fn refuse_updates<I: Io>(io: &I, me: &str, running: Option<&str>, why: &st
     }
 }
 
+/// The update setting cannot be read, so what this host is to take is unknown: it takes nothing.
+/// It asks itself once per reason (`told`) and answers that with it, as every request, so that
+/// `doctor` shows it from any machine and for as long as the host runs this commit.
+async fn take_nothing<I: Io>(
+    io: &I,
+    me: &str,
+    running: Option<&str>,
+    why: &str,
+    told: &mut Option<String>,
+) {
+    let why = format!(
+        "{why}; nothing is taken until it is right, then `agent-fleet self-update` clears this"
+    );
+    if told.as_ref() != Some(&why) {
+        io.note(format!("update: {why}"));
+        if io.ask(None).await {
+            *told = Some(why.clone());
+        }
+    }
+    refuse_updates(io, me, running, &why).await;
+}
+
 pub async fn update_loop(host: Arc<Host>) {
     // First: a scratch host of a Homebrew install builds nothing either, and follows upgrades.
     if let Some(stable) = crate::cmdline::homebrew() {
@@ -1597,7 +1620,7 @@ pub async fn update_loop(host: Arc<Host>) {
     let mut updates = HostUpdates::default();
     let mut timer_state = Timer::default();
     let mut swept = tokio::time::Instant::now();
-    let mut unreadable = None;
+    let mut told = None;
     // Apart from the loop below, which a build or a running gate keeps: the bound of a hold
     // must let the gates go all the same.
     let holds = host.clone();
@@ -1609,6 +1632,13 @@ pub async fn update_loop(host: Arc<Host>) {
     });
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        // A killed update's directory is too young to go at the start that follows it.
+        if swept.elapsed() >= CHECK_EVERY {
+            swept = tokio::time::Instant::now();
+            if let Some(dir) = exe.as_ref().ok().and_then(|e| e.parent()) {
+                sweep(dir, LEFTOVER);
+            }
+        }
         // Read each time: a change applies with no restart.
         let follows = host
             .cfg
@@ -1617,17 +1647,11 @@ pub async fn update_loop(host: Arc<Host>) {
             .map_or(Ok(Follows::Main), crate::fleet_config::update_follows);
         let takes = match follows {
             Ok(follows) => {
-                unreadable = None;
+                told = None;
                 Takes::here(follows)
             }
-            // What it asks for is unknown: take nothing, and say why.
             Err(e) => {
-                let why = format!("{e:#}");
-                if unreadable.as_ref() != Some(&why) {
-                    eprintln!("agent-fleet host: update: no update while {why}");
-                }
-                refuse_updates(&io, &me, COMMIT, &why).await;
-                unreadable = Some(why);
+                take_nothing(&io, &me, COMMIT, &format!("{e:#}"), &mut told).await;
                 continue;
             }
         };
@@ -1644,13 +1668,6 @@ pub async fn update_loop(host: Arc<Host>) {
         };
         tick(&io, &c, &mut updates).await;
         timer(&io, &c, &mut timer_state).await;
-        // A killed update's directory is too young to go at the start that follows it.
-        if swept.elapsed() >= CHECK_EVERY {
-            swept = tokio::time::Instant::now();
-            if let Some(dir) = exe.as_ref().ok().and_then(|e| e.parent()) {
-                sweep(dir, LEFTOVER);
-            }
-        }
         host.set_behind(timer_state.reported(Utc::now()));
     }
 }
@@ -2288,18 +2305,20 @@ chmod +x "$root/bin/agent-fleet"
             }
             !self.drop_publish.get()
         }
-        async fn ask(&self, target: &str) -> bool {
+        async fn ask(&self, target: Option<&str>) -> bool {
             self.log.borrow_mut().push("ask".into());
             if self.ask_fails.get() {
                 return false;
             }
             let n = self.asked.get() + 1;
             self.asked.set(n);
-            self.asked_targets.borrow_mut().push(target.to_string());
+            self.asked_targets
+                .borrow_mut()
+                .push(target.unwrap_or_default().to_string());
             self.requests.borrow_mut().push(Pending {
                 id: format!("own{n}"),
                 since: Utc::now(),
-                target: Some(target.to_string()),
+                target: target.map(String::from),
             });
             true
         }
@@ -2603,10 +2622,43 @@ chmod +x "$root/bin/agent-fleet"
             std::fs::write(t.path().join("fleet.toml"), toml).unwrap();
             assert_eq!(read().unwrap(), want, "{toml:?}");
         }
-        for wrong in ["follow = \"release\"", "folow = \"releases\""] {
-            std::fs::write(t.path().join("fleet.toml"), format!("[update]\n{wrong}\n")).unwrap();
-            assert!(read().is_err(), "{wrong}");
+        // A mistake in another table, or a key of a newer version, is not this setting's.
+        for (update, want) in [
+            ("", Follows::Main),
+            ("[update]\nfollow = \"releases\"\n", Follows::Releases),
+        ] {
+            let toml = format!("[doctor]\nnot_a_key = 1\n[newer]\nx = 1\n{update}");
+            std::fs::write(t.path().join("fleet.toml"), &toml).unwrap();
+            assert_eq!(read().unwrap(), want, "{toml:?}");
         }
+        for (wrong, names) in [
+            ("[update]\nfollow = \"release\"\n", "[update]"),
+            ("[update]\nfolow = \"releases\"\n", "folow"),
+            ("update = 1\n", "[update]"),
+            ("[update\n", "fleet.toml"),
+        ] {
+            std::fs::write(t.path().join("fleet.toml"), wrong).unwrap();
+            let err = format!("{:#}", read().unwrap_err());
+            assert!(err.contains(names), "{wrong:?}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_read_the_setting_says_so_where_doctor_looks() {
+        let io = Fake::default();
+        io.ask_fails.set(true);
+        let mut told = None;
+        take_nothing(&io, "h", Some("abc"), "bad [update]", &mut told).await;
+        assert!(told.is_none(), "not written: asked again");
+        io.ask_fails.set(false);
+        take_nothing(&io, "h", Some("abc"), "bad [update]", &mut told).await;
+        take_nothing(&io, "h", Some("abc"), "bad [update]", &mut told).await;
+        assert_eq!(io.asked.get(), 1, "one request per reason");
+        let results = io.results.borrow().clone();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].error().unwrap().starts_with("bad [update]; "));
+        take_nothing(&io, "h", Some("abc"), "another reason", &mut told).await;
+        assert_eq!(io.asked.get(), 2);
     }
 
     #[tokio::test]
