@@ -85,9 +85,16 @@ if (isIos)
     await driver.switchContext('NATIVE_APP');
     try {
       const screen = await driver.getWindowRect();
-      const view = await (await driver.$('-ios class chain:**/XCUIElementTypeWebView')).getLocation();
-      const size = await (await driver.$('-ios class chain:**/XCUIElementTypeWebView')).getSize();
-      assert.ok(view.y >= 40 && view.y + size.height <= screen.height - 20, `the web view is at ${view.y}, ${size.height} high, of ${screen.height}`);
+      // WebKit's tree names the web view more than once: every one of them is inside.
+      const views = await driver.$$('-ios class chain:**/XCUIElementTypeWebView');
+      let seen = 0;
+      for await (const view of views) {
+        const {y} = await view.getLocation();
+        const {height} = await view.getSize();
+        assert.ok(y >= 40 && y + height <= screen.height - 20, `a web view is at ${y}, ${height} high, of ${screen.height}`);
+        seen++;
+      }
+      assert.ok(seen > 0, 'no web view found');
     } finally {
       await inWeb();
     }
