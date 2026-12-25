@@ -83,6 +83,8 @@ pub(super) const PROGRAM: Program = Program {
         // Its npm package, so that `npx` does not start it past the hook.
         package: None,
     },
+    // With a command that only asks, `setup --check` says whether it is signed in.
+    sign_in: None,
 };
 
 /// Each answer above is the one the fleet gives a kind it has never heard of. A question added to
@@ -105,6 +107,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         start,
         account,
         commands,
+        sign_in,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input);
@@ -185,4 +188,5 @@ fn the_template_answers_as_an_unknown_program_does() {
         package,
     } = commands;
     assert!(admin.is_empty() && matches!(one_shot, OneShot::No) && package.is_none());
+    assert!(sign_in.is_none());
 }

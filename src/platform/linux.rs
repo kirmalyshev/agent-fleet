@@ -158,6 +158,22 @@ pub fn program_files() -> Vec<PathBuf> {
         .collect()
 }
 
+pub fn service_files(home: &Path, config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
+    let unit = format!("agent-fleet-{role}");
+    let user = config.unwrap_or_else(|| home.join(".config"));
+    vec![
+        (
+            user.join(format!("systemd/user/{unit}.service")),
+            format!("systemctl --user start {unit}"),
+        ),
+        // `host-install`'s, with a sealed token.
+        (
+            PathBuf::from(format!("/etc/systemd/system/{unit}.service")),
+            format!("sudo systemctl start {unit}"),
+        ),
+    ]
+}
+
 fn own_unit() -> Option<String> {
     service_unit(&text("/proc/self/cgroup")?)
 }

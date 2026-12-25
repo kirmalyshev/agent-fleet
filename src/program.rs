@@ -47,6 +47,17 @@ pub(crate) struct Program {
     pub account: account::Account,
     /// Which of its command lines are no session.
     pub commands: Commands,
+    /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.
+    pub sign_in: Option<SignIn>,
+}
+
+/// A run of the program that only says whether it is signed in.
+pub(crate) struct SignIn {
+    pub status: &'static [&'static str],
+    /// Its answer read; `None` when it proves neither.
+    pub says: fn(&str) -> Option<bool>,
+    /// The command a person signs in with.
+    pub login: &'static str,
 }
 
 /// The command lines of a program that start no session: the hook that refuses an agent outside

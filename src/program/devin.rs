@@ -65,6 +65,7 @@ pub(super) const DEVIN: Program = Program {
         one_shot: OneShot::No,
         package: None,
     },
+    sign_in: None,
 };
 
 pub(super) const LINES: Lines = Lines {
