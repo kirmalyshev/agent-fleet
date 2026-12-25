@@ -176,7 +176,7 @@ for (const width of [390, 1440, 2529]) {
       await tab.getByText('2 quiet worktrees').click();
       await tab.getByText('chore/remove-the-old-seasonal-banner-for-good').waitFor();
       // A fold slides open (Astryx 0.7.11), and a table in it does not scroll until the slide ends.
-      await tab.waitForFunction(() => [...document.querySelectorAll('.astryx-table-scroll-wrapper')].every(box => getComputedStyle(box).overflowX !== 'clip'));
+      await tab.waitForFunction(() => [...document.querySelectorAll('.astryx-table-scroll-wrapper')].every(box => box.scrollWidth <= box.clientWidth || getComputedStyle(box).overflowX !== 'clip'));
       assert.deepEqual(await overflow(tab), []);
       assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       // A phone scrolls inside the table; a desktop shows every column.
