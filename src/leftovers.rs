@@ -1054,6 +1054,39 @@ mod tests {
         assert!(why.contains("has an owner now"), "{why}");
     }
 
+    /// A clean, pushed, detached tree nobody owns, and the state host `h` scanned it into.
+    fn nobodys_tree() -> (tempfile::TempDir, PathBuf, String, State) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let co = root.join("co");
+        let tree = root.join("t").display().to_string();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir(&co).unwrap();
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(&["update-ref", "refs/remotes/origin/a", "HEAD"]);
+        git(&["worktree", "add", "-q", "--detach", &tree]);
+        let body = serde_json::json!({
+            "host": "h", "path": tree, "repo": co, "head": "a", "unpushed": 0, "dirty": 0,
+            "files": [], "last_commit": "2026-01-01T00:00:00Z",
+        });
+        let body = Known::WorktreeState(serde_json::from_value(body).unwrap());
+        let mut s = State::default();
+        s.apply(&event("t", 0, ActorKind::Host, body, None));
+        (d, root, tree, s)
+    }
+
     /// #1830: the operator's answer on the card lets the tree go before the host's pass has
     /// written it down; a `keep` holds it.
     #[test]
