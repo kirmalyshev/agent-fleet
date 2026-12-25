@@ -1313,7 +1313,7 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             crate::tmpdir::remove_logged(&d);
         }
         if let Some(wt) = &made.worktree
-            && let Err(e) = retire_in(host, &r.repo, wt, &r.agent).await
+            && let Err(e) = retire_in(host, &r.repo, wt, &r.agent, true).await
         {
             // Refused (or no script runnable): the tree may hold work, so it and its branch stay.
             host.retire_refused(&r.agent, &r.repo, r.issue, wt, &e)
@@ -11744,7 +11744,7 @@ profile = "devin"
         // No `retire` in fleet.toml: a close leaves the tree, though `agent-fleet retire` would not.
         let kept = dir.path().join("kept");
         std::fs::create_dir(&kept).unwrap();
-        retire_in(&host, "o/r", kept.to_str().unwrap(), a)
+        retire_in(&host, "o/r", kept.to_str().unwrap(), a, false)
             .await
             .unwrap();
         assert!(kept.exists());
@@ -11755,10 +11755,10 @@ profile = "devin"
         let wt = dir.path().join("wt");
         std::fs::create_dir(&wt).unwrap();
         let wt = wt.to_str().unwrap();
-        retire_in(&host, "o/r", wt, a).await.unwrap();
+        retire_in(&host, "o/r", wt, a, false).await.unwrap();
         assert!(co.join("retired-wt").exists());
         retire_cfg(&co, "#!/bin/sh\necho dirty >&2\nexit 1\n");
-        let e = retire_in(&host, "o/r", wt, a)
+        let e = retire_in(&host, "o/r", wt, a, false)
             .await
             .unwrap_err()
             .to_string();
@@ -11779,9 +11779,15 @@ profile = "devin"
         );
         let kept = dir.path().join("kept");
         std::fs::create_dir(&kept).unwrap();
-        retire_in(&host, "o/r", kept.to_str().unwrap(), "agent:h/s/a")
+        retire_in(&host, "o/r", kept.to_str().unwrap(), "agent:h/s/a", false)
             .await
             .unwrap();
+        assert!(kept.exists());
+        // A failed spawn asks the script: uncommitted here, so it refuses and the tree stays.
+        let e = retire_in(&host, "o/r", kept.to_str().unwrap(), "agent:h/s/a", true)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("not committed"), "{e:#}");
         assert!(kept.exists());
     }
     #[tokio::test]

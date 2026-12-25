@@ -352,7 +352,7 @@ A connected repository can hand the fleet its own scripts by their place, with n
 | File | Used when | Runs |
 |---|---|---|
 | `.agent-fleet/ready.sh` | no `ready` key applies | in a new worktree, `$1` the worktree |
-| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane or a failed spawn |
+| `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane |
 | `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, when the disk is short |
 
 A fourth, `.agent-fleet/left.sh`, will list what stayed behind; nothing runs it yet.
