@@ -81,7 +81,9 @@ pub(super) fn name_taken(error: &str) -> bool {
 pub(super) fn why(error: &str, session: &str) -> String {
     if name_taken(error) {
         return format!(
-            "another agent in the herdr session `{session}` already has the name `coordinator`"
+            "another agent in the herdr session `{session}` already has the name `coordinator`: \
+             end that agent, or move this fleet to another session (`agent-fleet setup --remove`, \
+             then `agent-fleet setup --session <name>`)"
         );
     }
     let said = error.find("{\"error\"").and_then(|at| {

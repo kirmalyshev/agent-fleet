@@ -773,10 +773,10 @@ async fn coordinator(
                 "the coordinator could not be started: {}",
                 session::why(&e, &panes.session)
             )),
-            None => stop(
-                "the coordinator has not taken its role: look at its pane (`herdr`, workspace \
-                 `coordinator`). A sign-in or a question about the folder is yours to answer",
-            ),
+            None => stop(format!(
+                "the coordinator has not taken its role: look at its pane (`{open}`, {place} \
+                 `coordinator`). A sign-in or a question about the folder is yours to answer"
+            )),
         },
     }
     Ok(())

@@ -101,6 +101,9 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table (a held answer and its Undo too), its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
+| `src/state/goals.rs` | The reducer's goals (#2130): the tables of a goal's phase, its lead and an asked change, its versions, who may change the words, `task.goal` and `task.looked`, and what other contexts tell goals (`goals_hear`). |
+| `src/state/goals/marks.rs` | What is worked out about goals: a task's place in the numbers, what waits for the person, tasks not looked at, and the marks (nobody, gone, does not move, a lead with no goal). |
+| `src/state/decisions.rs` | The decisions of a log (#2130), a `Book` folded beside `State` and not kept in it: answered questions and notes, their two tables, and which decision holds. |
 | `src/state/jobs.rs` | The reducer's jobs (#1412): long work a host detached from itself, its transition table, and which finished ones are dropped. |
 | `src/state/leads.rs` | The reducer's standing leads (#1265): one slot per declared lead (holder, last starts, phase) and its transition table, `LeadPhase::next`, moved by declarations, the host's starts, the holder's up and down, handoffs, renames, `retire --replace-lead` with its result, and `lead.stopped`; and which up lead already leads a repository (`other_lead`). |
 | `src/state/load.rs` | What waits on each lead (#2009): a direct report's `READY`, `PLAN`, question, blocker or card until a reply settles it (`GO`, `CHANGES`, `ANSWER`, `MERGED`, the lead's verdict, a merge, a closed card; a verdict or a merge finds it by the implementer or by the `ref`), without the time the report worked; what waits on the operator is left out. And the areas each lead's trees change. |
@@ -234,6 +237,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
 | `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
+| `src/merge/labels.rs` | `[merge] label_checks` (#1563): the check runs a PR's labels ask for at the head that merges, read at admission and again before the merge. |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
 | `src/merge/stack.rs` | `merge --batch` (#2006): which PRs go in, their stack, the gate on it, each PR landed only as covered, and the host ending a batch whose runner died. |
@@ -369,7 +373,8 @@ ones; a `target/` restored over its limit (unpacked bytes) is named in a warning
 builds clean. After each push `prune-caches` leaves the newest 2 Rust caches of each job. The macOS check comes after the merge: a push to `main` always runs `build-macos`, and a macOS
 host takes only a commit that it passed on. A PR that wants it before the merge (code only macOS
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
-`mac`, and the merger waits for the job: it is not a required check.
+`mac`, and the merger waits for the job: it is not a required check. `agent-fleet merge` holds the
+merge for it where `[merge] label_checks` names the label (#1563).
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and on a release tag, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.

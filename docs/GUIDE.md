@@ -1299,7 +1299,8 @@ Under each question a small line says why you are the one asked (`agent-fleet as
 --why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
 and a host's own escalation has none. It changes nothing in who decides what. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When someone else than the
+asker writes it, the hub tells the asker those words in the same step.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
