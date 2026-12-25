@@ -30,18 +30,20 @@ pub struct Pr {
 }
 
 /// Why `branch` at `tip` may be deleted, or `None` to keep it. `in_main`: the tip is an ancestor
-/// of the default branch; `pushed`: `origin/<branch>` contains it.
+/// of the default branch; `pushed`: `origin/<branch>` contains it; `behind`: its commits are on
+/// no remote and `in_merged_pr` finds them all in a merged PR of the branch.
 pub fn stale(
     branch: &str,
     tip: &str,
     prs: &[Pr],
     in_main: bool,
     pushed: bool,
+    behind: impl FnOnce() -> bool,
 ) -> Option<&'static str> {
     let mine = || prs.iter().filter(|p| p.branch == branch);
     if mine().any(|p| p.state == "OPEN") {
         None
-    } else if mine().any(|p| p.tip == tip) {
+    } else if mine().any(|p| p.tip == tip) || behind() {
         // Before `in main`: a PR merged with a merge commit has its tip in main too, and is done.
         Some("pr")
     } else if in_main {
@@ -51,6 +53,91 @@ pub fn stale(
     } else {
         None
     }
+}
+
+/// Whether every commit up to `tip` is in a merged PR of `branch`: `tip` is that PR's head or
+/// an ancestor of it (#1896; GitHub may add commits to a branch after the last push). Only the
+/// PR's own head commit proves it, fetched from `refs/pull/<n>/head` when the repository lacks
+/// it. `Err`: a head could not be read, which proves nothing. A closed PR, and a PR of another
+/// branch, prove nothing here.
+pub(crate) fn in_merged_pr(
+    tree: &Path,
+    branch: &str,
+    tip: &str,
+    prs: &[Pr],
+) -> Result<bool, String> {
+    let has = |sha: &str| git(tree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_some();
+    let mut unread = Ok(false);
+    for p in prs
+        .iter()
+        .filter(|p| p.state == "MERGED" && p.branch == branch)
+    {
+        if p.tip == tip {
+            return Ok(true);
+        }
+        if !p.tip.bytes().all(|b| b.is_ascii_hexdigit()) {
+            unread = Err(format!("PR #{}'s head is no commit id", p.number));
+            continue;
+        }
+        if !has(&p.tip) {
+            fetch_pr_head(tree, p.number);
+            if !has(&p.tip) {
+                unread = Err(format!("PR #{}'s head could not be fetched", p.number));
+                continue;
+            }
+        }
+        // A replace ref must not make up the ancestry.
+        let args = [
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            tip,
+            &p.tip,
+        ];
+        if git(tree, &args).is_some() {
+            return Ok(true);
+        }
+    }
+    unread
+}
+
+/// Fetches PR `number`'s head commit from `origin`, moving no ref. The caller looks for the
+/// commit, so a failure needs no answer here.
+fn fetch_pr_head(tree: &Path, number: u64) {
+    let head = format!("refs/pull/{number}/head");
+    let mut c = crate::git::untrusted(
+        tree,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "origin",
+            &head,
+        ],
+    );
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    let _ = crate::kill::limited_sync(c, GIT_LIMIT);
+}
+
+/// The merged PRs of `slug` whose head branch is `branch`, anyone's.
+pub(crate) fn merged_prs_of(
+    gh: &str,
+    slug: &str,
+    branch: &str,
+    limit: std::time::Duration,
+) -> Result<Vec<Pr>> {
+    let mut c = std::process::Command::new(gh);
+    c.args([
+        "pr", "list", "-R", slug, "--head", branch, "--state", "merged",
+    ])
+    .args(["--json", "headRefName,state,headRefOid,number"]);
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")
 }
 
 /// What a removal is judged on: this fleet's state, and the other instances' on this machine.
@@ -944,7 +1031,15 @@ async fn scan(
         let remote = format!("refs/remotes/origin/{b}");
         let pushed = git(dir, &["rev-parse", "-q", "--verify", &remote]).is_some()
             && ancestor(dir, tip, &remote);
-        stale(b, tip, &prs, ancestor(dir, tip, &base), pushed)
+        let in_main = ancestor(dir, tip, &base);
+        // Asked of a tip on no remote alone: a tree just made off another branch is not done.
+        let behind = || {
+            !in_main
+                && !pushed
+                && git(dir, &["branch", "-r", "--contains", tip]).is_some_and(|o| o.is_empty())
+                && in_merged_pr(dir, b, tip, &prs) == Ok(true)
+        };
+        stale(b, tip, &prs, in_main, pushed, behind)
     };
     let mut rows = Vec::new();
     for (i, (path, tip, branch)) in crate::scan::parse_worktrees(&list).into_iter().enumerate() {
@@ -1554,27 +1649,49 @@ mod tests {
             pr("open", "MERGED", "t3"),
             pr("moved", "MERGED", "old"),
         ];
-        assert_eq!(stale("merged", "t1", &prs, false, false), Some("pr"));
         assert_eq!(
-            stale("merged", "t1", &prs, true, true),
+            stale("merged", "t1", &prs, false, false, || false),
+            Some("pr")
+        );
+        assert_eq!(
+            stale("merged", "t1", &prs, true, true, || false),
             Some("pr"),
             "merge commit"
         );
-        assert_eq!(stale("closed", "t2", &prs, false, false), Some("pr"));
         assert_eq!(
-            stale("open", "t3", &prs, true, true),
+            stale("closed", "t2", &prs, false, false, || false),
+            Some("pr")
+        );
+        assert_eq!(
+            stale("open", "t3", &prs, true, true, || false),
             None,
             "an open PR is kept"
         );
         assert_eq!(
-            stale("moved", "new", &prs, false, false),
+            stale("moved", "new", &prs, false, false, || false),
             None,
             "commits after the PR"
         );
-        assert_eq!(stale("moved", "new", &prs, false, true), Some("pushed"));
-        assert_eq!(stale("fresh", "t", &prs, true, false), Some("in main"));
         assert_eq!(
-            stale("local", "t", &prs, false, false),
+            stale("moved", "new", &prs, false, true, || false),
+            Some("pushed")
+        );
+        assert_eq!(
+            stale("fresh", "t", &prs, true, false, || false),
+            Some("in main")
+        );
+        assert_eq!(
+            stale("moved", "new", &prs, false, false, || true),
+            Some("pr"),
+            "behind the merged head"
+        );
+        assert_eq!(
+            stale("open", "new", &prs, false, false, || true),
+            None,
+            "an open PR is kept"
+        );
+        assert_eq!(
+            stale("local", "t", &prs, false, false, || false),
             None,
             "local-only commits"
         );

@@ -140,7 +140,7 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
             None => (false, format!("no clone of {} on this host", req.repo)),
             Some(c) => {
                 let clones = clones(state, &host.cfg.host, &c);
-                let merged = |sha: &str| merged_head(&req.repo, sha);
+                let merged = |t: &std::path::Path, sha: &str| merged_head(t, &req.repo, sha);
                 sweep(state, &clones, &req.agent, &merged).await
             }
         };
@@ -827,6 +827,8 @@ pub(crate) async fn retire_in(
         return Err(crate::fleet_config::no_checkout(repo));
     };
     let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    // The `retire` key only: a pane somebody closed asked for no retire, so a script found by
+    // its place (#1897) must not remove the tree here.
     match cfg.retire_script() {
         Some(r) => {
             // No view, no proof: the caches, extra trees and claude leftovers stay (doctor

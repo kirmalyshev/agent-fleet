@@ -977,6 +977,19 @@ pub async fn run_hook(
 ) -> Result<()> {
     let (mut cmd, what) = match script {
         Some(script) => {
+            if let Some(why) = script_refuses(checkout, Some(script)) {
+                return Err(Keep::problem(format!("{why}; nothing removed")).into());
+            }
+            // Again after `assess`: written since, it would go with the script's removal. A
+            // script found by its place also gets no locked tree, whichever path came here.
+            let refused = if script == REPO_RETIRE {
+                removal_refuses(wt, reviewer)
+            } else {
+                work_refuses(Path::new(wt), reviewer)
+            };
+            if let Some(why) = refused {
+                return Err(Keep::work(format!("{why}; nothing removed")).into());
+            }
             let path = checkout.join(script);
             if !path.is_file() {
                 bail!("retire script {script:?} is not in {}", checkout.display());
@@ -1029,15 +1042,21 @@ pub async fn run_hook(
     }
     let out = crate::kill::limited_in_group(cmd, Duration::from_secs(5 * 60))
         .await
-        .with_context(|| format!("{what} did not finish"))?;
+        .with_context(|| format!("{what} did not start or finish; nothing removed"))?;
     if !out.status.success() {
         let said = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
         let (err, o) = (said(&out.stderr), said(&out.stdout));
-        let why = format!(
-            "{what} refused {wt} ({}): {}",
-            out.status,
-            crate::cmdline::tail(if err.is_empty() { &o } else { &err })
-        );
+        let tail = crate::cmdline::tail(if err.is_empty() { &o } else { &err });
+        // A shell's and `env`'s own codes: a program the script needs is not on the host's PATH,
+        // or may not run.
+        if script.is_some() && matches!(out.status.code(), Some(126 | 127)) {
+            return Err(Keep::problem(format!(
+                "{what} could not start a command for {wt} ({}): {tail}; nothing removed",
+                out.status
+            ))
+            .into());
+        }
+        let why = format!("{what} refused {wt} ({}): {tail}", out.status);
         return Err(match script {
             Some(_) => Keep::hook_said(why),
             None => Keep::plain(why),
@@ -1045,6 +1064,35 @@ pub async fn run_hook(
         .into());
     }
     Ok(())
+}
+
+/// A repository's own retire script, used when no `retire` key applies (#1897).
+pub const REPO_RETIRE: &str = ".agent-fleet/retire.sh";
+
+/// The script that retires a tree of `checkout`: the `retire` key that applies, else the
+/// checkout's own `REPO_RETIRE` as soon as one is in sight. `run_hook` proves that one before it
+/// runs, and one it cannot prove refuses the retire: a repository that has a cleanup never gets
+/// the plain removal in its place.
+pub fn script_of<'a>(
+    cfg: Option<&'a crate::fleet_config::FleetConfig>,
+    checkout: &Path,
+) -> Option<&'a str> {
+    cfg.and_then(crate::fleet_config::FleetConfig::retire_script)
+        .or_else(|| {
+            (crate::git::repo_script(checkout, REPO_RETIRE) != Ok(false)).then_some(REPO_RETIRE)
+        })
+}
+
+/// Why `REPO_RETIRE` may not run; None for any other script.
+fn script_refuses(checkout: &Path, script: Option<&str>) -> Option<String> {
+    if script != Some(REPO_RETIRE) {
+        return None;
+    }
+    match crate::git::repo_script(checkout, REPO_RETIRE) {
+        Ok(true) => None,
+        Ok(false) => Some(format!("{REPO_RETIRE} is gone")),
+        Err(why) => Some(why),
+    }
 }
 
 /// The checkout whose `retire` hook and locks a retire of `repo` uses: the connected one
@@ -1124,9 +1172,9 @@ pub struct Plan<'a> {
     pub extra: &'a [PathBuf],
     /// `Extras::kept`: named in the answer beside the extra trees that stayed.
     pub unproven: &'a [String],
-    /// Whether a commit is the head of a merged PR: commits on no remote keep an extra tree
-    /// unless its HEAD is one.
-    pub merged: &'a (dyn Fn(&str) -> bool + Sync),
+    /// Whether the HEAD of a tree is in a merged PR (`merged_head`): commits on no remote keep
+    /// an extra tree unless it is.
+    pub merged: &'a MergedHead<'a>,
     /// The tree is a reviewer's (`state::made`): it changes nothing, so a submodule whose HEAD
     /// its remote advertises (a PR head under `refs/pull/`) holds no work.
     pub reviewer: bool,
@@ -1145,8 +1193,11 @@ pub struct Plan<'a> {
     pub agent: Option<&'a str>,
 }
 
+/// `merged_head` as a retire asks it: of a tree and its HEAD.
+pub type MergedHead<'m> = dyn Fn(&Path, &str) -> bool + Sync + 'm;
+
 /// No PR is known merged: unpushed commits keep an extra tree.
-pub fn none_merged(_: &str) -> bool {
+pub fn none_merged(_: &Path, _: &str) -> bool {
     false
 }
 
@@ -1260,7 +1311,7 @@ pub async fn sweep(
     s: &crate::state::State,
     clones: &[PathBuf],
     agent: &str,
-    merged: &(dyn Fn(&str) -> bool + Sync),
+    merged: &MergedHead<'_>,
 ) -> (bool, String) {
     let Some(first) = clones.first() else {
         return (false, "no clone of the repository here".into());
@@ -1334,7 +1385,7 @@ pub(crate) fn repo_name(tree: &Path) -> Option<String> {
 }
 
 /// Take one extra tree: Ok(what it freed, its repository, the patch a stash wrote), Err(why it stays). A process inside, commits on no
-/// remote (unless HEAD is a merged PR's head), dirt written since `assess` without a decision, or
+/// remote (unless HEAD is in a merged PR), dirt written since `assess` without a decision, or
 /// a submodule with work keep it. `git worktree remove --force` then `prune`: never a bare delete.
 async fn take_extra(
     plan: &Plan<'_>,
@@ -1353,7 +1404,7 @@ async fn take_extra(
     let ahead = git(x, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
         .ok_or("git could not count its unpushed commits")?;
     let ahead = ahead.trim();
-    if ahead != "0" && !(plan.merged)(head.trim()) {
+    if ahead != "0" && !(plan.merged)(x, head.trim()) {
         let s = if ahead == "1" { "" } else { "s" };
         return Err(format!(
             "{ahead} commit{s} {}",
@@ -1415,8 +1466,9 @@ pub(crate) fn branch_of(tree: &Path) -> String {
 /// cannot read is an Err; a directory without one holds no git work, and the hook alone decides it.
 fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
     if tree.join(".git").exists() {
-        // A hook judges its own trees; `git worktree remove` keeps only what a branch holds.
-        if plan.script.is_none()
+        // A `retire` key's hook judges its own trees; `git worktree remove` keeps only what a
+        // branch holds, and so does a script found by its place.
+        if plan.script.is_none_or(|s| s == REPO_RETIRE)
             && git(
                 tree,
                 &[
@@ -1647,14 +1699,21 @@ fn removal_refuses(wt: &str, reviewer: bool) -> Option<String> {
     if locked.is_some_and(|l| Path::new(l.trim()).exists()) && !crate::treelock::ours(tree) {
         return Some(format!("{wt} is a locked worktree (`git worktree unlock`)"));
     }
-    if let Err(why) = repos_pushed(tree, reviewer) {
-        return Some(format!(
-            "`git worktree remove` would delete work in {wt}: {why}"
-        ));
+    work_refuses(tree, reviewer)
+}
+
+/// The repositories inside `tree` that hold work removing it would delete, whoever removes it: a
+/// `retire` script is not asked about them.
+fn work_refuses(tree: &Path, reviewer: bool) -> Option<String> {
+    if !tree.join(".git").exists() {
+        return None;
     }
-    (submodules_pushed(tree, reviewer) == Some(false)).then(|| {
-        format!("{wt} has a submodule with work `git worktree remove --force` would delete")
-    })
+    let wt = tree.display();
+    if let Err(why) = repos_pushed(tree, reviewer) {
+        return Some(format!("removing {wt} would delete work in it: {why}"));
+    }
+    (submodules_pushed(tree, reviewer) == Some(false))
+        .then(|| format!("{wt} has a submodule with work removing it would delete"))
 }
 
 /// Reads who is in the tree before any pane closes (#1444). Ok: the bare panes to close with
@@ -1665,10 +1724,19 @@ async fn clear_to_close(
     wt: &str,
     c: &Closing<'_>,
 ) -> std::result::Result<Vec<String>, String> {
+    let refused = match plan.script {
+        Some(REPO_RETIRE) => script_refuses(plan.checkout, plan.script)
+            .or_else(|| removal_refuses(wt, plan.reviewer)),
+        Some(_) => work_refuses(Path::new(wt), plan.reviewer),
+        None => removal_refuses(wt, plan.reviewer),
+    };
     if plan.script.is_some() {
-        return Ok(Vec::new());
+        return match refused {
+            Some(why) => Err(format!("{why}; nothing closed or removed")),
+            None => Ok(Vec::new()),
+        };
     }
-    if let Some(why) = removal_refuses(wt, plan.reviewer) {
+    if let Some(why) = refused {
         return Err(format!("{why}; nothing closed or removed"));
     }
     let end = tokio::time::Instant::now() + linger();
@@ -2319,11 +2387,14 @@ fn leaks_in(
     out
 }
 
-/// Whether `sha` is the head of one of your merged PRs in `repo` (`gh pr list`); false when gh
-/// cannot answer.
-pub fn merged_head(repo: &str, sha: &str) -> bool {
-    crate::worktree::prs(repo)
-        .is_ok_and(|prs| prs.iter().any(|p| p.state == "MERGED" && p.tip == sha))
+/// Whether `sha`, the HEAD of `tree`, is the head of one of your merged PRs in `repo`
+/// (`gh pr list`), or behind the head of one of its branch's (`worktree::in_merged_pr`); false
+/// when gh cannot answer.
+pub fn merged_head(tree: &Path, repo: &str, sha: &str) -> bool {
+    crate::worktree::prs(repo).is_ok_and(|prs| {
+        prs.iter().any(|p| p.state == "MERGED" && p.tip == sha)
+            || crate::worktree::in_merged_pr(tree, &branch_of(tree), sha, &prs) == Ok(true)
+    })
 }
 
 /// The retiring agent's attributed leftovers beyond the tree — its detached jobs (#449):
@@ -2867,7 +2938,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                                 .filter(|t| !t.is_empty())
                         })
                     });
-                let merged = |sha: &str| merged_head(&sp.request.repo, sha);
+                let merged = |t: &Path, sha: &str| merged_head(t, &sp.request.repo, sha);
                 let why = match tree.as_deref() {
                     Some(t) => live_work(Path::new(t), &merged),
                     None => Some("no recorded tree it leaves can be read".to_string()),
@@ -3038,7 +3109,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         });
         let mut d = match block {
             Some(crate::state::RetireBlock::NotFleetMade(tree)) => {
-                let merged = |sha: &str| merged_head(&sp.request.repo, sha);
+                let merged = |t: &Path, sha: &str| merged_head(t, &sp.request.repo, sha);
                 close_then_leave(&Leave {
                     state: h.state,
                     host: h.host,
@@ -3115,14 +3186,14 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         &wt,
         &sp.request.agent,
     );
-    let merged = |sha: &str| merged_head(&repo, sha);
+    let merged = |t: &Path, sha: &str| merged_head(t, &repo, sha);
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
         crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
     let devin = crate::devin::sessions_of(&cfg, Some(sp), &wt);
     let plan = Plan {
         checkout: &checkout,
-        script: cfg.retire_script(),
+        script: script_of(Some(&cfg), &checkout),
         base: &cfg.base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -3634,20 +3705,20 @@ async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Resul
 /// (#903).
 struct LeftTree<'a> {
     tree: &'a str,
-    merged: &'a (dyn Fn(&str) -> bool + Sync),
+    merged: &'a MergedHead<'a>,
 }
 
 /// Why `tree` still holds work a rule-driven retire may not leave behind: git cannot prove it
-/// clean, commits sit on no remote and no merged PR's head is it, or changes are uncommitted.
+/// clean, commits sit on no remote and no merged PR holds its HEAD, or changes are uncommitted.
 /// `None` — clean and pushed — lets the pane close (#903).
-fn live_work(tree: &Path, merged: &(dyn Fn(&str) -> bool + Sync)) -> Option<String> {
+fn live_work(tree: &Path, merged: &MergedHead<'_>) -> Option<String> {
     if !tree.join(".git").exists() {
         return Some("it is no git worktree".into());
     }
     let head = git(tree, &["rev-parse", "HEAD"]);
     let ahead = git(tree, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
     match (&head, &ahead) {
-        (Some(h), Some(n)) if n.trim() != "0" && !merged(h.trim()) => {
+        (Some(h), Some(n)) if n.trim() != "0" && !merged(tree, h.trim()) => {
             let n = n.trim();
             return Some(format!(
                 "{n} commit{} {}",
@@ -3893,9 +3964,9 @@ async fn try_path(
             match up {
                 Some((u, sock)) => {
                     let repo: Option<&Path> = $repo;
-                    let merged = |sha: &str| {
+                    let merged = |t: &Path, sha: &str| {
                         repo.and_then(crate::fleet_config::slug_of)
-                            .is_some_and(|s| merged_head(&s, sha))
+                            .is_some_and(|s| merged_head(t, &s, sha))
                     };
                     return close_then_leave(&Leave {
                         state: h.state,
@@ -4099,7 +4170,7 @@ async fn try_path(
         .map(|agent| extras(h.state, &clones(h.state, h.host, &repo), &wt, agent))
         .unwrap_or_default();
     let slug = crate::fleet_config::slug_of(&repo);
-    let merged = |sha: &str| slug.as_deref().is_some_and(|r| merged_head(r, sha));
+    let merged = |t: &Path, sha: &str| slug.as_deref().is_some_and(|r| merged_head(t, r, sha));
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
     // The spawn whose record names the tree, else the one its marker names: it is the
     // reviewer's answer and the profile `[retire] transcripts` is read from.
@@ -4146,7 +4217,7 @@ async fn try_path(
         };
         let plan = Plan {
             checkout: &repo,
-            script: cfg.as_ref().and_then(|c| c.retire_script()),
+            script: script_of(cfg.as_ref(), &repo),
             base: &base,
             patches: &patches,
             decide_cmd: &cmd,
@@ -4180,7 +4251,7 @@ async fn try_path(
         .map_or_else(Vec::new, |c| crate::devin::sessions_of(c, maker, &wt));
     let plan = Plan {
         checkout: &repo,
-        script: cfg.as_ref().and_then(|c| c.retire_script()),
+        script: script_of(cfg.as_ref(), &repo),
         base: &base,
         patches: &patches,
         decide_cmd: &cmd,
@@ -6982,7 +7053,7 @@ profile = "p"
             unpushed.clone(),
             merged.clone(),
         ];
-        let is_merged = |sha: &str| sha == merged_head;
+        let is_merged = |_: &Path, sha: &str| sha == merged_head;
         let mut plan = no_hook(&f);
         plan.extra = &trees;
         plan.merged = &is_merged;
@@ -7022,6 +7093,109 @@ profile = "p"
         let e = format!("{e:#}");
         assert!(e.contains("on no remote") && e.contains("only here"), "{e}");
         assert!(r.join(".git").is_dir());
+    }
+
+    /// `f`'s checkout with `body` committed on its default branch as `REPO_RETIRE`.
+    fn with_repo_retire(f: &Fx, body: &str) {
+        std::fs::create_dir_all(f.co.join(".agent-fleet")).unwrap();
+        crate::write_script(&f.co.join(REPO_RETIRE), body);
+        sh(&f.co, &["add", REPO_RETIRE]);
+        sh(&f.co, &["commit", "-qm", "retire.sh"]);
+        sh(&f.co, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let head = [
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ];
+        sh(&f.co, &head);
+    }
+
+    const REMOVES: &str = "#!/bin/sh\ngit worktree remove --force \"$1\"\n";
+
+    fn by_place(f: &Fx) -> Plan<'_> {
+        Plan {
+            script: script_of(None, &f.co),
+            ..f.plan()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retire_script_found_by_its_place_runs_only_when_no_key_applies() {
+        let f = fx();
+        assert_eq!(script_of(None, &f.co), None);
+        with_repo_retire(&f, REMOVES);
+        assert_eq!(script_of(None, &f.co), Some(REPO_RETIRE));
+        let cfg =
+            crate::fleet_config::FleetConfig::parse(&format!("retire = \"x.sh\"\n{FLEET_TOML}"))
+                .unwrap();
+        assert_eq!(script_of(Some(&cfg), &f.co), Some("x.sh"));
+        let outcome = guarded(&by_place(&f), f.wt(), None, WAIT).await.unwrap().0;
+        assert_eq!(outcome, Outcome::Retired);
+        assert!(!f.wt.exists());
+    }
+
+    /// An edited script, and one that names a program the host does not find: the tree stays,
+    /// with no plain removal in its place.
+    #[tokio::test]
+    async fn a_repo_retire_script_that_cannot_run_removes_nothing() {
+        let f = fx();
+        with_repo_retire(&f, "#!/bin/sh\nagent-fleet-no-such-program\n");
+        let e = guarded(&by_place(&f), f.wt(), None, WAIT).await;
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(e.contains("could not start"), "{e}");
+        assert!(f.wt.exists());
+        std::fs::write(f.co.join(REPO_RETIRE), REMOVES).unwrap();
+        assert_eq!(script_of(None, &f.co), Some(REPO_RETIRE));
+        let got = guarded(&by_place(&f), f.wt(), None, WAIT).await;
+        let got = format!("{got:?}");
+        assert!(got.contains("differs from origin/HEAD"), "{got}");
+        assert!(f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retire_script_found_by_its_place_is_given_no_locked_tree() {
+        let f = fx();
+        with_repo_retire(&f, REMOVES);
+        sh(&f.co, &["worktree", "lock", f.wt()]);
+        let got = format!("{:?}", guarded(&by_place(&f), f.wt(), None, WAIT).await);
+        assert!(got.contains("locked worktree"), "{got}");
+        assert!(f.wt.exists());
+    }
+
+    /// The script judges its tree; the work a removal would lose stays the fleet's to prove.
+    #[tokio::test]
+    async fn a_retire_script_is_never_given_a_tree_holding_unpushed_work() {
+        let nested = |f: &Fx| {
+            std::fs::write(f.co.join(".git/info/exclude"), "deps/\n").unwrap();
+            let r = f.wt.join("deps/r");
+            std::fs::create_dir_all(&r).unwrap();
+            sh(&r, &["init", "-q", "-b", "main"]);
+            sh(&r, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        };
+        let detached = |f: &Fx| {
+            sh(&f.wt, &["checkout", "-q", "--detach"]);
+            sh(
+                &f.wt,
+                &["commit", "-q", "--allow-empty", "-m", "on no branch"],
+            );
+        };
+        let key = fx();
+        nested(&key);
+        let placed = fx();
+        with_repo_retire(&placed, REMOVES);
+        nested(&placed);
+        let lost = fx();
+        with_repo_retire(&lost, REMOVES);
+        detached(&lost);
+        for (f, plan, why) in [
+            (&key, key.plan(), "only here"),
+            (&placed, by_place(&placed), "only here"),
+            (&lost, by_place(&lost), "a detached HEAD"),
+        ] {
+            let got = format!("{:?}", guarded(&plan, f.wt(), None, WAIT).await);
+            assert!(got.contains(why), "{got}");
+            assert!(f.wt.exists());
+        }
     }
 
     #[tokio::test]
@@ -7087,7 +7261,7 @@ profile = "p"
         assert_eq!(submodules_pushed(&x, false), None);
         let x_head = git(&x, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
         let trees = [x.clone()];
-        let is_merged = |sha: &str| sha == x_head;
+        let is_merged = |_: &Path, sha: &str| sha == x_head;
         let mut plan = no_hook(&f);
         plan.extra = &trees;
         plan.merged = &is_merged;
