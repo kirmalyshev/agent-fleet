@@ -22,7 +22,7 @@ export function TipBox({tip}: {tip: Tip}) {
     node.style.top = `${tip.y + 18 + height > innerHeight ? Math.max(8, tip.y - height - 12) : tip.y + 18}px`;
   }, [tip]);
   return (
-    <div ref={box} role="status" style={{position: 'fixed', zIndex: 10, pointerEvents: 'none', maxWidth: 290, padding: '12px 14px', borderRadius: 12, background: 'var(--color-background-popover)', border: '1px solid var(--color-border-emphasized)', boxShadow: '0 6px 24px #0004'}}>
+    <div ref={box} role="status" style={{position: 'fixed', zIndex: 10, pointerEvents: 'none', maxWidth: 290, padding: '12px 14px', borderRadius: 'var(--radius-container)', background: 'var(--color-background-popover)', border: '1px solid var(--color-border-emphasized)', boxShadow: '0 6px 24px #0004'}}>
       <VStack gap={0.5}>
         <Text weight="bold">{tip.title}</Text>
         {tip.facts.map(([label, value]) => (
@@ -37,7 +37,7 @@ export function TipBox({tip}: {tip: Tip}) {
 }
 
 export const Swatch = ({color}: {color: string}) => (
-  <span aria-hidden="true" style={{display: 'block', width: 10, height: 10, borderRadius: 3, background: color, flexShrink: 0}} />
+  <span aria-hidden="true" style={{display: 'block', width: 10, height: 10, borderRadius: 'var(--radius-inner)', background: color, flexShrink: 0}} />
 );
 
 /** The tip shown, and what gives a mark its handlers. Escape hides it. */
