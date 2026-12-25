@@ -1527,6 +1527,23 @@ default_expect = 30
     }
 
     #[test]
+    fn heavy_reads_with_and_without_commands() {
+        let machine = tempfile::tempdir().unwrap();
+        for (keys, commands) in [
+            ("max_load_per_core = 1.5", &[][..]),
+            (
+                r#"commands = ["bun run check", "test:pg"]"#,
+                &["bun run check", "test:pg"][..],
+            ),
+        ] {
+            let src = format!("{CFG}\n[heavy]\n{keys}\n");
+            assert_eq!(cfg(&src).unwrap().heavy.unwrap().commands, commands);
+            std::fs::write(machine.path().join("fleet.toml"), &src).unwrap();
+            assert!(heavy_config(machine.path()).unwrap().is_some(), "{keys}");
+        }
+    }
+
+    #[test]
     fn coordinator_config_defaults_parses_and_must_be_positive() {
         assert_eq!(cfg(CFG).unwrap().coordinator, CoordinatorConfig::default());
         let ok = format!(
