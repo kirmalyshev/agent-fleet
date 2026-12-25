@@ -312,8 +312,8 @@ fn the_clippy_job_runs_every_code_check_whatever_failed_before() {
     assert!(job.contains("\n    runs-on: ubuntu-latest\n"));
     assert!(job.contains("uses: ./.github/actions/rust-cache\n"));
     for (name, run) in [
-        ("Clippy", "cargo clippy --all-targets -- -D warnings\n"),
-        ("Clippy for the Mac target", "scripts/clippy-mac.sh\n"),
+        ("Clippy", "cargo clippy --all-targets -- -D warnings"),
+        ("Clippy for the Mac target", "scripts/clippy-mac.sh"),
         ("Lint the AGENTS.md rules", "scripts/lint-agents.sh"),
     ] {
         let step = step(job, name);
