@@ -561,6 +561,11 @@ impl Client {
         let (mut silent, mut answered, mut refused) = (None, None, 0);
         let mut dead: Option<(usize, reqwest::Error)> = None;
         while let Some((i, res)) = probes.next().await {
+            // `None`: the probe's limit ran out, the address connected or not yet given up on.
+            let Some(res) = res else {
+                silent = first(silent, i);
+                continue;
+            };
             match res {
                 Ok(r) if r.status().is_success() && from_hub(&r) => {
                     if let Some(line) = self.hubs.picked(i) {
@@ -592,15 +597,18 @@ impl Client {
 
     /// Asks URL `i` for `/schema`: every hub has it, behind the token, and answers it without its
     /// log's lock.
-    async fn probe(&self, i: usize) -> (usize, reqwest::Result<reqwest::Response>) {
+    ///
+    /// The limit is ours, not the request's: `timeout` looks at the request before its own clock,
+    /// reqwest at its deadline first. So a machine that stood still past both limits still hears
+    /// that it could not connect, and a dead address does not pass for a silent one (#2144).
+    async fn probe(&self, i: usize) -> (usize, Option<reqwest::Result<reqwest::Response>>) {
         tokio::time::sleep(NEXT_HUB_AFTER * i as u32).await;
         let res = self
             .http
             .get(format!("{}/schema", self.hubs.urls[i]))
             .bearer_auth(&self.token)
-            .timeout(PROBE_LIMIT)
-            .send()
-            .await;
+            .send();
+        let res = tokio::time::timeout(PROBE_LIMIT, res).await.ok();
         (i, res)
     }
 
@@ -1936,6 +1944,28 @@ mod tests {
         let err = err.downcast_ref::<Refused>().expect("the hub's own 401");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         hub.abort();
+    }
+
+    /// #2144: a machine that stands still while the probes are out, past both their limits, as a
+    /// loaded runner does: what could not be connected to is still dead, and nothing asks it again.
+    #[tokio::test]
+    async fn a_machine_that_stood_still_still_finds_a_dead_address_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let ((one, _held1), (two, _held2)) = tokio::join!(dropping_address(), dropping_address());
+        let c = Client::new(
+            &format!("{one},{two}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        // The test's one thread sleeps through both limits.
+        tokio::spawn(async {
+            tokio::time::sleep(CONNECT_LIMIT - Duration::from_millis(500)).await;
+            std::thread::sleep(PROBE_LIMIT - CONNECT_LIMIT + Duration::from_secs(1));
+        });
+        let err = c.events_after(None).await.unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(err.url().unwrap().path(), "/schema");
     }
 
     /// #1427: the first URL coming back does not take a client off the one that works.
