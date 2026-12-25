@@ -402,6 +402,10 @@ With no agent, `agent-fleet repo sample --write` puts the missing ones into the 
 samples that delete nothing: the fleet uses one only once its `agent-fleet:sample` line is gone
 and it is committed. `repo sample --print brief` is the text to give an agent that fills them in.
 
+On the board, the Hosts tab lists the repositories the hosts serve, each with **Set up cleanup…**:
+it asks first, then sends the coordinator one task to start such an agent. The line names the agent
+while it is there, and offers again when it is gone.
+
 | Script | Without it |
 |---|---|
 | `ready.sh` | a new worktree gets nothing prepared (dependencies, env files) |
