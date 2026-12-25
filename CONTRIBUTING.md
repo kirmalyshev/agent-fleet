@@ -362,7 +362,8 @@ beside the crate's own; the few it names run in `setup-e2e` instead (`ci-test.sh
 which also downloads the pinned toolchain meanwhile); a pull request restores it. `main` restores
 only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
 ones; a `target/` restored over its limit (unpacked bytes) is named in a warning, and `main` then
-builds clean. The `test` job alone optimises the dependencies (`.github/cargo-test.toml`, part of its\ncache key). After each push `prune-caches` leaves the newest 2 Rust caches of each job. The macOS check comes after the merge: a push to `main` always runs `build-macos`, and a macOS
+builds clean. The `test` job alone optimises the dependencies (`.github/cargo-test.toml`, part of its
+cache key). After each push `prune-caches` leaves the newest 2 Rust caches of each job. The macOS check comes after the merge: a push to `main` always runs `build-macos`, and a macOS
 host takes only a commit that it passed on. A PR that wants it before the merge (code only macOS
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check.
