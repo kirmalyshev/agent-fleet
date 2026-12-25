@@ -17,6 +17,7 @@ use crate::fleet_config::quota_kind;
 use crate::fleet_config::{Profile, load_in};
 use crate::handoff::{hand_off, host_handoff_request};
 use crate::host::Host;
+use crate::hub::{FNV_START, fnv1a};
 use crate::mux::herdr_call;
 use crate::program::Program;
 use crate::program::account::floors;
@@ -2037,7 +2038,8 @@ fn never_started(
             StuckCause::Unknown,
             None,
             format!(
-                "never reached working within {}m",
+                "{} within {}m",
+                crate::stall::NEVER_WORKED,
                 prof.handoff_min.unwrap_or(5)
             ),
         ));
@@ -2201,6 +2203,45 @@ pub(crate) async fn handoffs(
                 env = env.re(s);
             }
             host.publish(env).await;
+        }
+    }
+}
+
+/// One `PROFILE-HELD` to the coordinator for each outage of a profile on this host (#1881). The
+/// id is made of the profile and when the outage began, so a probe that fails, a later pass and
+/// a restarted host add nothing to the log.
+pub(crate) async fn tell_held_profiles(host: &Host, state: &State, told: &mut HashSet<String>) {
+    let Some(to) = state.coordinator() else {
+        return;
+    };
+    let mine = format!("{}:", host.cfg.host);
+    for (key, breaker) in &state.breakers {
+        let (Some(profile), Some(opened)) = (key.strip_prefix(&mine), breaker.opened()) else {
+            continue;
+        };
+        let at = u64::try_from(opened.timestamp_millis()).unwrap_or_default();
+        let hash = fnv1a(FNV_START, key.as_bytes());
+        let id = ulid::Ulid::from_parts(at, hash.into()).to_string();
+        if told.contains(&id) {
+            continue;
+        }
+        let mut env = host.presence(Known::MsgSent(MsgSent {
+            to: to.to_string(),
+            kind: TellKind::ProfileHeld.wire().into(),
+            reference: profile.to_string(),
+            text: format!(
+                "profile {profile} on {}: its last agents came up and never started work, so none \
+                 is spawned with it there; one spawn is tried again every {} min. See what one of \
+                 them shows.",
+                host.cfg.host,
+                crate::stall::BREAKER_WAIT.num_minutes()
+            ),
+            closes: Vec::new(),
+            group: None,
+        }));
+        env.id.clone_from(&id);
+        if host.publish(env).await {
+            told.insert(id);
         }
     }
 }
@@ -2483,6 +2524,50 @@ pub(crate) mod tests {
     use std::path::Path;
 
     const DEVIN_LOG_LIMIT: &str = "2026-12-19T08:42:03.123456Z  WARN chisel_core::translator: ACP: agent error (Unavailable): Reached free model rate limit. Upgrade to Max for higher limits. Your limit will reset in 19 minutes (at 09:01 UTC).";
+
+    #[tokio::test]
+    async fn the_coordinator_hears_of_a_held_profile_once_per_outage() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.agents
+            .insert("agent:h/s/root".into(), crate::spawn::tests::live_agent());
+        let opened = Utc::now();
+        for (key, since) in [("h:devin", opened), ("other:devin", opened)] {
+            s.breakers
+                .insert(key.into(), crate::stall::Breaker::Open { opened, since });
+        }
+        let mut told = HashSet::new();
+        tell_held_profiles(&host, &s, &mut told).await;
+        // A probe failed, and then the host restarted: still the same outage.
+        s.breakers.insert(
+            "h:devin".into(),
+            crate::stall::Breaker::Open {
+                opened,
+                since: opened + Duration::minutes(40),
+            },
+        );
+        tell_held_profiles(&host, &s, &mut told).await;
+        tell_held_profiles(&host, &s, &mut HashSet::new()).await;
+        let got: Vec<_> = msgs(&host)
+            .into_iter()
+            .filter(|m| m.kind == "PROFILE-HELD")
+            .collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reference, "devin");
+    }
 
     #[test]
     fn a_devin_log_rate_limit_line_names_its_reset() {
