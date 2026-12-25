@@ -61,8 +61,12 @@ On an Apple Silicon Mac or x86_64 Linux, with [Homebrew](https://brew.sh):
 
 ```sh
 brew install kirmalyshev/tap/agent-fleet
-agent-fleet init
+cd <checkout of owner/repo>
+agent-fleet setup
 ```
+
+[`setup`](docs/GUIDE.md#install) starts the fleet, connects the repository, starts the coordinator
+and opens the board. After a restart of the machine, run it again.
 
 Update it with `brew upgrade agent-fleet`. Anywhere else, or to follow `main` with automatic
 updates, [build it from source](docs/START.md#step-2-install).

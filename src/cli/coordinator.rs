@@ -60,12 +60,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 }
             }
             println!(
-                "\nNext:\n  1. Read the comments in fleet.toml and brief.md and adjust them.\n  \
-                 2. Start the hub: agent-fleet hub\n  \
-                 3. Start the host: agent-fleet host --herdr-socket <socket> --session <name>\n  \
-                 4. Connect a repository: agent-fleet repo add <owner/repo> [<checkout>]\n  \
-                 5. Start the coordinator: agent-fleet coordinator claude --pane <a herdr pane at a shell prompt>\n  \
-                 6. Open the web board: agent-fleet ui (agent-fleet ui --url prints its address)"
+                "\nNext: agent-fleet setup, in your repository's checkout. It starts the hub, \
+                 the host and the coordinator, and opens the board.\n\
+                 To change what the agents are told, read fleet.toml and brief.md."
             );
             print!("{}", for_the_person());
             let found = setup::terminal_skills(&setup::user_skill_dirs());

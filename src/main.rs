@@ -355,10 +355,31 @@ async fn main() -> Result<()> {
         let on = fleets.iter().position(|c| c.cli.instance == cli.instance);
         return tui::run(&fleets, on.unwrap_or(0)).await;
     }
-    // Before the context: `--check` only looks, and makes no data dir.
-    if let Cmd::Setup { .. } = cli.cmd {
+    // Before the context: no data dir is made before `setup` changes something.
+    if let Cmd::Setup {
+        check,
+        remove,
+        repo,
+        checkout,
+        program,
+        session,
+        port,
+    } = &cli.cmd
+    {
+        let answers = cli::onboard::Answers {
+            repo: repo.clone(),
+            checkout: checkout.clone(),
+            program: program.clone(),
+            session: session.clone(),
+            port: *port,
+        };
+        let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
-        return cli::onboard::check(&Ctx { cli, paths }).await;
+        let ctx = Ctx { cli, paths };
+        if check {
+            return cli::onboard::check(&ctx).await;
+        }
+        return cli::onboard::setup_fleet(ctx, remove, answers).await;
     }
     let ctx = Ctx {
         paths: Paths::from_env(&cli.instance)?,
