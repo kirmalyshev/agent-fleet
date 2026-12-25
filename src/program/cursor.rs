@@ -5,7 +5,7 @@ use anyhow::Result;
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
-use super::{Compaction, Offer, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program};
 
 /// It runs on its own bundled node, so both process tables give it this name
 /// (`kill::name_program`).
@@ -45,6 +45,11 @@ pub(super) const PROGRAM: Program = Program {
         account_per_home: false,
         endpoint: None,
         sessions: Sessions::Unknown,
+    },
+    commands: Commands {
+        admin: &["status", "whoami", "about", "--list-models"],
+        one_shot: OneShot::Option(&["-p", "--print"]),
+        package: None,
     },
 };
 

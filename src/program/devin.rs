@@ -11,7 +11,7 @@ use super::screen::{
     plain, retry_in,
 };
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Compaction, Offer, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const DEVIN: Program = Program {
@@ -59,6 +59,11 @@ pub(super) const DEVIN: Program = Program {
         account_per_home: false,
         endpoint: None,
         sessions: Sessions::Devin,
+    },
+    commands: Commands {
+        admin: &[],
+        one_shot: OneShot::No,
+        package: None,
     },
 };
 

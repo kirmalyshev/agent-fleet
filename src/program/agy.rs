@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::account::{Account, Floor, Floors, Gate, Quota, QuotaProbe, Run, Sessions, ts, ts_str};
 use super::screen::{ProgramScreen, StateReader, USUAL, last_said, plain};
 use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
-use super::{Compaction, Offer, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const AGY: Program = Program {
@@ -83,6 +83,11 @@ pub(super) const AGY: Program = Program {
         account_per_home: false,
         endpoint: None,
         sessions: Sessions::Unknown,
+    },
+    commands: Commands {
+        admin: &[],
+        one_shot: OneShot::Option(&["-p", "--print", "--prompt"]),
+        package: None,
     },
 };
 

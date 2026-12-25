@@ -6,7 +6,7 @@
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Compaction, Offer, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program};
 
 pub(super) const PROGRAM: Program = Program {
     // What a profile's `kind` says, and herdr's `agent start --kind`.
@@ -74,6 +74,15 @@ pub(super) const PROGRAM: Program = Program {
         // a reader beside `transcripts.rs`.
         sessions: Sessions::Unknown,
     },
+    commands: Commands {
+        // Its first words that start no session, such as `status`: the hook then lets an agent run
+        // them.
+        admin: &[],
+        // How it answers once and exits: the hook then lets an agent in herdr ask it.
+        one_shot: OneShot::No,
+        // Its npm package, so that `npx` does not start it past the hook.
+        package: None,
+    },
 };
 
 /// Each answer above is the one the fleet gives a kind it has never heard of. A question added to
@@ -95,6 +104,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         screen,
         start,
         account,
+        commands,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input);
@@ -168,4 +178,11 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert_eq!(shared_rate_limit, shares_rate_limit(none));
     assert!(!account_per_home && own_account(none, &Default::default()).is_none());
     assert!(sessions == sessions_of(none));
+
+    let Commands {
+        admin,
+        one_shot,
+        package,
+    } = commands;
+    assert!(admin.is_empty() && matches!(one_shot, OneShot::No) && package.is_none());
 }

@@ -3,7 +3,7 @@
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Compaction, Offer, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program};
 
 /// Its binary takes the name of the link it was started by (`grok`, `agent-host`, Cursor's
 /// `cursor-agent` and `agent`), so `kill::name_program` renames the last ones.
@@ -43,6 +43,11 @@ pub(super) const PROGRAM: Program = Program {
         account_per_home: false,
         endpoint: None,
         sessions: Sessions::Unknown,
+    },
+    commands: Commands {
+        admin: &["whoami", "usage", "inspect", "about"],
+        one_shot: OneShot::Option(&["-p", "--single", "--prompt-file", "--prompt-json"]),
+        package: None,
     },
 };
 
