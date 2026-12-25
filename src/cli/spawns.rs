@@ -101,10 +101,9 @@ pub(crate) async fn sample_agent(
         println!("{agent} is already on {repo}'s scripts");
         return Ok(None);
     }
-    let title = "fleet scripts";
     let issue = crate::brief::Issue {
         repo: repo.clone(),
-        title: title.into(),
+        title: "fleet scripts".into(),
         labels: Vec::new(),
     };
     let overrides = spawn::Overrides {
@@ -140,23 +139,28 @@ pub(crate) async fn sample_agent(
     )
     .with_context(|| format!("write {}", brief.display()))?;
     let brief = brief.to_string_lossy().into_owned();
-    // `--no-queue`: a queued retry would run this command again, not the spawn.
+    Ok(Some(sample_spawn(&repo, &name, &brief, &d.profile)?))
+}
+
+/// The `spawn` that `repo sample` runs.
+fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str) -> Result<Cmd> {
+    // `--no-queue`: a queued retry would run `repo sample` again, not the spawn.
     let args = [
         "agent-fleet",
         "spawn",
-        &repo,
+        repo,
         "--title",
-        title,
+        "fleet scripts",
         "--name",
-        &name,
+        name,
         "--brief",
-        &brief,
+        brief,
         "--profile",
-        &d.profile,
+        profile,
         "--no-queue",
     ];
     use clap::Parser;
-    Ok(Some(Cli::try_parse_from(args)?.cmd))
+    Ok(Cli::try_parse_from(args)?.cmd)
 }
 
 /// The `spawn.requested` of a spawn; `queued` is the entry it retries, its `re`.
@@ -1087,6 +1091,23 @@ mod sample_tests {
             assert_eq!(crate::state::name_problem(&name), None, "{name}");
         }
         assert_ne!(sample_name("o1/app"), sample_name("o2/app"));
+    }
+
+    #[test]
+    fn the_spawn_it_runs_parses_and_is_never_queued() {
+        let cmd = sample_spawn("o/demo", "scripts-o-demo", "/b.md", "p").unwrap();
+        let Cmd::Spawn {
+            target,
+            brief,
+            no_queue,
+            ..
+        } = cmd
+        else {
+            panic!("not a spawn")
+        };
+        assert_eq!(target, "o/demo");
+        assert_eq!(brief, Some("/b.md".into()));
+        assert!(no_queue);
     }
 
     #[test]
