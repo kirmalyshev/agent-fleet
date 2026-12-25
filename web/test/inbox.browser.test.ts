@@ -305,9 +305,13 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await option(page, 'first', 'Yearly first').click();
       const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
       await undo.waitFor();
-      // The hub's deadline passes before the page hears of it.
+      // The hub's deadline passes before the page hears of it: its polls wait until Undo is
+      // pressed, or one could come first and take the button away.
+      const isPoll = (url: URL) => url.pathname === '/board';
+      await page.route(isPoll, () => {});
       hub.send('first');
       await undo.click();
+      await page.unroute(isPoll);
       await card(page, 'first').getByText(/Undo came too late/).waitFor();
     }));
 
