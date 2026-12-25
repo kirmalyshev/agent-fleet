@@ -156,6 +156,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     }
     if let Some(wt) = worktree {
         let state = ctx.state().await?;
+        let mut left = Vec::new();
         if *give_up {
             let host = ctx.host_name();
             let caller = crate::signal::who(&host).await.map(|(agent, _)| agent);
@@ -170,12 +171,15 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             );
             let cleared = match checked {
                 Ok(()) => retire::close_idle_shells(sock.as_ref(), &tree).await,
-                refused => refused,
+                Err(why) => Err(why),
             };
-            if let Err(why) = cleared {
-                eprintln!("{why}; nothing removed");
-                std::process::exit(1);
-            }
+            left = match cleared {
+                Ok(left) => left,
+                Err(why) => {
+                    eprintln!("{why}; nothing removed");
+                    std::process::exit(1);
+                }
+            };
         }
         let done = retire::run_path(&retire::PathArgs {
             state: &state,
@@ -185,12 +189,15 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             machine: crate::fleet_config::machine_dir(&ctx.cli.instance),
             data_dir: &ctx.paths.dir,
             rule: false,
-            given_up: *give_up,
+            given_up: give_up.then_some(left.as_slice()),
             prs: &crate::retire::gh_prs,
         })
         .await;
         if done.ok {
             println!("{}", done.text);
+            for pid in &left {
+                println!("left running: an idle shell outside every herdr pane (pid {pid})");
+            }
         } else {
             eprintln!("{}", done.text);
             std::process::exit(1);

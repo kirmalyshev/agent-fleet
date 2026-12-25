@@ -974,6 +974,7 @@ pub async fn run_hook(
     extra: &[&str],
     held: &Held,
     reviewer: bool,
+    leave: &[u32],
 ) -> Result<()> {
     let (mut cmd, what) = match script {
         Some(script) => {
@@ -992,7 +993,10 @@ pub async fn run_hook(
             }
             if script == REPO_RETIRE {
                 let why = match table_or_why(crate::scan::table_wait().await) {
-                    Ok(procs) => stands_in(&procs, wt, &BTreeSet::new()),
+                    Ok(mut procs) => {
+                        procs.0.retain(|pid, _| !leave.contains(pid));
+                        stands_in(&procs, wt, &BTreeSet::new())
+                    }
                     Err(why) => Some(why),
                 };
                 if let Some(why) = why {
@@ -1809,45 +1813,71 @@ async fn bare_holders(
     Some(out)
 }
 
-/// Before a give-up by path (#1830): closes the herdr panes whose idle shells are all that runs
-/// in `wt`, on the sweep's proof (`sweep::idle_shell`, and nothing typed for `AWAY_KEPT`).
-/// Anything else in the tree closes nothing.
-pub async fn close_idle_shells(mux: Option<&Mux>, wt: &str) -> std::result::Result<(), String> {
+/// Before a give-up by path (#1830): closes the herdr panes whose idle shells run in `wt`, on
+/// the sweep's proof (`sweep::idle_shell`, and nothing typed for `AWAY_KEPT`). Such a shell
+/// outside every pane, a tab of another terminal app, is not the fleet's to stop: it stays, and
+/// is returned. Anything else in the tree closes nothing.
+pub async fn close_idle_shells(
+    mux: Option<&Mux>,
+    wt: &str,
+) -> std::result::Result<Vec<u32>, String> {
     let left = crate::scan::wait_free(Path::new(wt), Duration::ZERO).await;
     if left.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let busy = |pid: u32| format!("{wt} has a process in it that is no idle shell (pid {pid})");
     let mux = mux.ok_or_else(|| format!("{wt} has processes in it: run this in a herdr pane"))?;
     let procs = table_or_why(crate::scan::table_wait().await)?;
     let rows = pane_rows(mux)
         .await
         .ok_or_else(|| "herdr did not list its panes".to_string())?;
-    let mut shells = std::collections::HashMap::new();
-    for r in rows.iter().filter(|r| r["agent"].is_null()) {
+    let (mut bare, mut taken) = (std::collections::HashMap::new(), BTreeSet::new());
+    for r in &rows {
         let Some(pane) = r["pane_id"].as_str() else {
             continue;
         };
         if let Some(pid) = shell_of(mux, pane).await {
-            shells.insert(pid, pane.to_string());
+            if r["agent"].is_null() {
+                bare.insert(pid, pane.to_string());
+            } else {
+                taken.insert(pid);
+            }
         }
     }
-    let pids: BTreeSet<u32> = shells.keys().copied().collect();
     let untouched = chrono::Utc::now() - crate::presence::AWAY_KEPT;
-    let mut panes = Vec::new();
+    let fleet = crate::scan::fleet_pids(&procs);
+    let (mut panes, mut outside) = (Vec::new(), Vec::new());
     for pid in left {
-        let pane = shells.get(&pid).ok_or_else(|| busy(pid))?;
-        let typed = crate::platform::terminal_input(pid);
-        if !crate::sweep::idle_shell(&procs, pid, &pids)
-            || !crate::sweep::untyped_since(typed, untouched)
-        {
-            return Err(busy(pid));
+        let lineage = crate::scan::lineage(&procs, pid);
+        let in_agents = lineage.iter().any(|a| taken.contains(a));
+        let alone = BTreeSet::from([pid]);
+        if in_agents || !crate::sweep::idle_shell(&procs, pid, &alone) {
+            return Err(format!(
+                "{wt} has a process in it that is no idle shell (pid {pid})"
+            ));
         }
-        panes.push(pane.clone());
+        if !crate::sweep::untyped_since(crate::platform::terminal_input(pid), untouched) {
+            return Err(format!(
+                "{wt} has a shell in it that something was typed into within a day (pid {pid})"
+            ));
+        }
+        match bare.get(&pid) {
+            Some(pane) => panes.push(pane.clone()),
+            // Under a multiplexer or a pane's shell, it is in a pane after all.
+            None if lineage
+                .iter()
+                .any(|a| fleet.contains(a) || bare.contains_key(a)) =>
+            {
+                return Err(format!(
+                    "{wt} has a shell in it in a pane this herdr does not list (pid {pid})"
+                ));
+            }
+            None => outside.push(pid),
+        }
     }
     close_bare(&panes, Some(mux), wt)
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(outside)
 }
 
 /// What `run_hook`'s `git worktree remove` would refuse on, as far as it can be read while the
@@ -2205,6 +2235,16 @@ pub async fn finish(
     decide: Option<Decide>,
     b: &Held,
 ) -> Result<(Outcome, Clean)> {
+    finish_leaving(plan, wt, decide, b, &[]).await
+}
+
+async fn finish_leaving(
+    plan: &Plan<'_>,
+    wt: &str,
+    decide: Option<Decide>,
+    b: &Held,
+    leave: &[u32],
+) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
         return Ok((Outcome::Gone, Clean::default()));
@@ -2261,7 +2301,8 @@ pub async fn finish(
     // that is — is stopped now, TERM then KILL after a grace. Anything else stays: a cwd in
     // the tree alone never proves ownership (an ssh shell, an editor), and with no `retire`
     // hook to judge it, a refusal.
-    let left = crate::scan::wait_free(tree, linger()).await;
+    let mut left = crate::scan::wait_free(tree, linger()).await;
+    left.retain(|pid| !leave.contains(pid));
     if !left.is_empty() {
         let mut stop_err = String::new();
         if let Some(protect) = plan.protect.as_deref()
@@ -2276,6 +2317,7 @@ pub async fn finish(
             let them: Vec<crate::scan::Leftover> = own
                 .into_iter()
                 .chain(test_daemons(&procs, wt, &me, plan.agent))
+                .filter(|l| !leave.contains(&l.pid))
                 .collect();
             if !them.is_empty() {
                 match crate::scan::stop_guarded(&them, wt, crate::scan::GRACE, protect).await {
@@ -2284,7 +2326,8 @@ pub async fn finish(
                 }
             }
         }
-        let left = crate::scan::wait_free(tree, linger()).await;
+        let mut left = crate::scan::wait_free(tree, linger()).await;
+        left.retain(|pid| !leave.contains(pid));
         if plan.script.is_none() && !left.is_empty() {
             let mut note = match clean.text() {
                 t if t.is_empty() => String::new(),
@@ -2305,7 +2348,16 @@ pub async fn finish(
     let repo = repo_name(tree);
     // The dev claim is keyed by the real path, which a gone tree no longer resolves to.
     let real = crate::scan::real(wt);
-    run_hook(plan.checkout, wt, plan.script, &extra, b, plan.reviewer).await?;
+    run_hook(
+        plan.checkout,
+        wt,
+        plan.script,
+        &extra,
+        b,
+        plan.reviewer,
+        leave,
+    )
+    .await?;
     // A `retire` hook can answer success and leave the tree (#1343): only a tree that is gone
     // freed anything.
     match tree.try_exists() {
@@ -2802,6 +2854,17 @@ pub async fn guarded(
     decide: Option<Decide>,
     wait: Duration,
 ) -> Result<(Outcome, Clean)> {
+    guarded_leaving(plan, wt, decide, wait, &[]).await
+}
+
+/// `guarded`, with the pids in `leave` neither stopped nor a reason to keep the tree (#1830).
+async fn guarded_leaving(
+    plan: &Plan<'_>,
+    wt: &str,
+    decide: Option<Decide>,
+    wait: Duration,
+    leave: &[u32],
+) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
         return Ok((Outcome::Gone, Clean::default()));
@@ -2811,7 +2874,7 @@ pub async fn guarded(
         Ready::Gone => Ok((Outcome::Gone, Clean::default())),
         Ready::Kept => Ok((Outcome::Kept, Clean::default())),
         Ready::Refused(why) => Ok((Outcome::Refused(why), Clean::default())),
-        Ready::Go => finish(plan, wt, decide, &b).await,
+        Ready::Go => finish_leaving(plan, wt, decide, &b, leave).await,
     }
 }
 
@@ -3301,7 +3364,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         machine: h.machine.clone(),
                         data_dir: h.data_dir,
                         rule: h.rule,
-                        given_up: false,
+                        given_up: None,
                         prs: &gh_prs,
                     };
                     try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names).await?
@@ -3657,8 +3720,9 @@ pub struct PathArgs<'a> {
     /// tree left behind proven clean and pushed (#903).
     pub rule: bool,
     /// The host's record gives the tree up (`leftovers::may_give_up`): it stands in for the
-    /// proof that the fleet made it (#1830).
-    pub given_up: bool,
+    /// proof that the fleet made it (#1830). The pids are the idle shells outside every pane
+    /// (`close_idle_shells`) the removal leaves running.
+    pub given_up: Option<&'a [u32]>,
     /// The repo's PRs `attributed`'s record proof checks the head branch on: `gh pr list`
     /// in the binary (empty when it cannot answer), a stub in tests (#903).
     pub prs: &'a (dyn Fn(&str) -> Vec<crate::worktree::Pr> + Sync),
@@ -4368,7 +4432,7 @@ async fn try_path(
         .values()
         .any(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt));
     if !spawned
-        && !h.given_up
+        && h.given_up.is_none()
         && !crate::scan::fleet_marked(&wt, Some(&repo.to_string_lossy()))
         && att.record.is_none()
         && !att.clean_in_main
@@ -4505,7 +4569,10 @@ async fn try_path(
         agent: retiring,
     };
     let (outcome, clean) = match up {
-        None => guarded(&plan, &wt, h.decide, WAIT).await?,
+        None => {
+            let leave = h.given_up.unwrap_or_default();
+            guarded_leaving(&plan, &wt, h.decide, WAIT, leave).await?
+        }
         // As `try_here`: locked and read before the pane closes, so a refusal leaves it up.
         Some((u, sock)) => {
             let (_a, b) = locks(&repo, Path::new(&wt), WAIT).await?;
@@ -5953,7 +6020,7 @@ mod tests {
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         };
         let d = run_unrecorded(&u, &path, Some(&sock)).await;
@@ -8036,7 +8103,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
@@ -8154,7 +8221,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                given_up: false,
+                given_up: None,
                 prs: &|_| vec![],
             },
             Some(sock),
@@ -8241,7 +8308,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                given_up: false,
+                given_up: None,
                 prs: &|_| vec![],
             },
             Some(&sock),
@@ -8345,7 +8412,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                given_up: false,
+                given_up: None,
                 prs: &|_| {
                     vec![crate::worktree::Pr {
                         branch: "feat".into(),
@@ -8589,7 +8656,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule,
-                given_up: false,
+                given_up: None,
                 prs: &|_| vec![],
             }
         }
@@ -9070,6 +9137,7 @@ profile = "p"
         let f = fx();
         let s = crate::state::State::default();
         for given_up in [false, true] {
+            let proof: Option<&[u32]> = given_up.then_some(&[]);
             let done = run_path(&PathArgs {
                 state: &s,
                 wt: f.wt(),
@@ -9078,7 +9146,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                given_up,
+                given_up: proof,
                 prs: &|_| vec![],
             })
             .await;
@@ -9117,13 +9185,74 @@ profile = "p"
             let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), 1, bare.clone(), "");
             let got = close_idle_shells(Some(&sock), f.wt()).await;
             let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close p2");
-            assert_eq!((got.is_ok(), closed), (closes, closes), "{got:?}");
+            assert_eq!((got == Ok(Vec::new()), closed), (closes, closes), "{got:?}");
             if let Some(c) = bare.lock().unwrap().take() {
                 end(c);
             }
             if let Some(c) = other {
                 end(c);
             }
+        }
+    }
+
+    /// #1830: an idle shell outside every pane is someone's app tab: it stays running, and the
+    /// given-up tree goes. Typed into today, it keeps the tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_give_up_leaves_an_idle_shell_outside_every_pane_running() {
+        let f = fx();
+        let pty = crate::platform::pty::Pty::open();
+        // Reparented, so no pane's shell and nothing of the fleet's is above it: the shape the
+        // removal would stop as a leftover, were it not left.
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                "bash -c 'exec -a -bash bash --noprofile --norc <>\"$0\"' \"$0\" \
+                 >/dev/null 2>&1 & echo -n $!",
+            ])
+            .arg(&pty.path)
+            .current_dir(&f.wt)
+            .output()
+            .unwrap();
+        let shell: u32 = String::from_utf8(out.stdout).unwrap().parse().unwrap();
+        let elsewhere = standing_in(f.co.parent().unwrap());
+        let bare = Shell::new(std::sync::Mutex::new(Some(elsewhere)));
+        let (sock, calls) = herdr_two_panes(f.co.parent().unwrap(), u32::MAX - 1, bare.clone(), "");
+
+        pty.read_at(std::time::SystemTime::now());
+        let got = close_idle_shells(Some(&sock), f.wt()).await;
+        assert!(got.unwrap_err().contains("typed into within a day"));
+
+        pty.read_at(std::time::SystemTime::now() - Duration::from_secs(48 * 3600));
+        let left = close_idle_shells(Some(&sock), f.wt()).await.unwrap();
+        assert_eq!(left, [shell]);
+        let s = crate::state::State::default();
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+            rule: false,
+            given_up: Some(&left),
+            prs: &|_| vec![],
+        })
+        .await;
+        assert!(done.ok, "{}", done.text);
+        assert!(!f.wt.exists(), "{}", done.text);
+        assert!(crate::scan::Procs::read().0.contains_key(&shell));
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("pane.close"))
+        );
+        // SAFETY: the shell this test started.
+        unsafe { libc::kill(shell as i32, libc::SIGKILL) };
+        if let Some(c) = bare.lock().unwrap().take() {
+            end(c);
         }
     }
 
@@ -9139,7 +9268,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
@@ -9201,7 +9330,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
@@ -9272,7 +9401,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                given_up: false,
+                given_up: None,
                 prs: &|_| vec![],
             })
             .await;
@@ -9355,7 +9484,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
@@ -9380,7 +9509,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
@@ -9412,7 +9541,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
@@ -9427,7 +9556,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
@@ -9474,7 +9603,7 @@ profile = "p"
                     machine: None,
                     data_dir: f.co.parent().unwrap(),
                     rule: false,
-                    given_up: false,
+                    given_up: None,
                     prs: &|_| vec![],
                 })
                 .await
@@ -9596,7 +9725,7 @@ profile = "p"
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
                 rule: false,
-                given_up: false,
+                given_up: None,
                 prs: &|_| vec![],
             })
             .await;
@@ -9649,7 +9778,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
@@ -9668,7 +9797,7 @@ profile = "p"
             machine: None,
             data_dir: f.co.parent().unwrap(),
             rule: false,
-            given_up: false,
+            given_up: None,
             prs: &|_| vec![],
         })
         .await;
