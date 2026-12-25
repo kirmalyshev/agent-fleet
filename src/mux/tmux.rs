@@ -22,6 +22,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::cmdline::sh_quote;
 use crate::mux::NotTaken;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
 
@@ -284,6 +285,12 @@ impl Tmux {
             slow_table: AtomicU64::new(0),
             feed: OnceLock::new(),
         })
+    }
+
+    /// The command that shows a person the fleet's session, for a shell.
+    pub(crate) fn attach_command(&self) -> String {
+        let (server, session) = (sh_quote(&self.socket), sh_quote(&self.session));
+        format!("tmux -L {server} attach -t {session}")
     }
 
     /// `<server>/<session>`, for the host's start line: `tmux -L <server> attach -t <session>`.

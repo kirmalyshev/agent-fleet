@@ -7,10 +7,12 @@ use std::path::PathBuf;
 
 /// The end of `init`: what an agent that installs for somebody tells them (#1419). Printed to
 /// everyone; who runs `init` is not detected.
-fn for_the_person() -> String {
-    format!(
+fn for_the_person(instance: &str) -> String {
+    let text = format!(
         "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
-         1. The board: <the address `agent-fleet ui --url` prints>. `agent-fleet ui` opens it signed in.\n  \
+         1. The board: run `agent-fleet ui` for them: on their computer it opens their browser, signed \
+         in, and prints no token. Do not hand over the bare address of `agent-fleet ui --url`: that \
+         page asks for a token.\n  \
          2. Inbox: agents ask you their questions there.\n  \
          3. Panes: you talk to the coordinator and the leads there.\n  \
          4. An agent on an issue, from a herdr pane in the repository's checkout: \
@@ -18,7 +20,8 @@ fn for_the_person() -> String {
          5. The guide: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md\n\
          Board on another machine than theirs? The hub on your own server:\n{}\n",
         crate::cli::remote_board::STEPS
-    )
+    );
+    crate::cli::remote_board::in_fleet(&text, instance)
 }
 
 /// `init` and `repo`: the instance's config dir only; no hub.
@@ -64,7 +67,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                  the host and the coordinator, and opens the board.\n\
                  To change what the agents are told, read fleet.toml and brief.md."
             );
-            print!("{}", for_the_person());
+            print!("{}", for_the_person(instance));
             let found = setup::terminal_skills(&setup::user_skill_dirs());
             print!("{}", setup::skills_report(&found));
         }
