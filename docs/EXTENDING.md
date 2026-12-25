@@ -29,7 +29,7 @@ answer gets the careful answer, the one an unknown program gets:
 | `screen.state` | the phrases of its screen, in `working` and `idle` (both needed), `asking` and `limited` | the screen tells nothing, and tmux does not start it |
 | `screen.blocking` | a screen that holds it before its brief: a `cause` and the `lines` that all show | no such screen is known |
 
-`programs/opencode.toml` shows both tables; its words are not proven on a real pane. A phrase set
+`programs/opencode.toml` shows both tables; its words are read off its source, not off a pane. A phrase set
 matches when one of the screen's last 15 lines holds every phrase of it, case ignored. Read the
 words off real panes: a wrong one leaves an agent `unknown`, or rings it while it works.
 

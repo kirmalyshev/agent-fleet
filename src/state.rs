@@ -7488,8 +7488,6 @@ mod tests {
         assert!(!s.reports.contains_key(a));
     }
 
-    /// An older host's sample names no session, a newer one does, and a later one may carry more:
-    /// each parses and folds.
     /// #2007, the wire rule: a report with no program list reads as ever, and one with it too.
     #[test]
     fn old_and_new_shape_host_reports_both_fold() {
@@ -7517,6 +7515,8 @@ mod tests {
         }
     }
 
+    /// An older host's sample names no session, a newer one does, and a later one may carry more:
+    /// each parses and folds.
     #[test]
     fn old_and_new_shape_usage_samples_both_fold() {
         let a = "agent:h/s/a";

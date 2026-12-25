@@ -1,15 +1,23 @@
-# OpenCode. The screen words below are not read off a real pane: no signed-in OpenCode was there to
-# show one. Until they are, trust none of them further than "it starts".
+# OpenCode. Its process is `opencode` (an npm install links that name to `bin/opencode.exe`, and the
+# process is named by the link). Each phrase is read off the source of release v1.18.35
+# (anomalyco/opencode), in packages/tui/src/:
+#   working   component/prompt/index.tsx ("esc interrupt", "esc again to interrupt")
+#   asking    routes/session/permission.tsx (the options row, its footer, "Reject permission"),
+#             routes/session/question.tsx (its footer)
+#   limited   packages/opencode/src/session/retry.ts ("usage limit reached"), shown by
+#             component/prompt/index.tsx as "... [retrying in ..."
+#   idle      component/prompt/index.tsx ("<key> commands"), config/keybind.ts (ctrl+p)
+#   blocking  component/dialog-provider.tsx (title), ui/dialog-select.tsx ("Search")
+# No pane of it was seen: a user's own theme or key bindings show other words.
 
 # A phrase set matches when one of the last lines holds every phrase of it, case ignored.
 [screen.state]
-working = [["esc interrupt"]]
-asking = [["permission required"]]
-limited = [["rate limit exceeded"]]
+working = [["esc interrupt"], ["esc again to interrupt"]]
+asking = [["allow once", "allow always"], ["⇆ select", "enter confirm"], ["reject permission"], ["enter", "esc dismiss"]]
+limited = [["usage limit reached", "[retrying"]]
 idle = [["ctrl+p commands"]]
 
-# A screen that holds the agent before its brief: each of `lines` shows on a line. The fleet never
-# answers one.
+# A screen that holds the agent: each of `lines` shows on a line. The fleet never answers one.
 [[screen.blocking]]
-cause = "opencode is not signed in on this host: the operator runs `opencode auth login` there"
-lines = ["add credential", "select provider"]
+cause = "opencode asks to connect a provider: the operator does that (`opencode auth login` there)"
+lines = ["connect a provider", "search"]

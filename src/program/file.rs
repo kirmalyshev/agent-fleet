@@ -551,13 +551,21 @@ mod tests {
             Some(AgentState::Working)
         );
         assert_eq!(
-            read("Permission required\nesc interrupt"),
+            read("  Allow once   Allow always   Reject   ⇆ select  enter confirm\nesc interrupt"),
+            Some(AgentState::Blocked)
+        );
+        assert_eq!(
+            read("usage limit reached. It will reset in 2 hours [retrying in 2h attempt #1]"),
+            Some(AgentState::Blocked)
+        );
+        assert_eq!(
+            read("↑↓ select  enter submit  esc dismiss"),
             Some(AgentState::Blocked)
         );
         assert_eq!(read("$ ls"), None);
-        let signed_out = "Add credential\n  Select provider";
+        let signed_out = "  Connect a provider      esc\n  Search";
         assert!(blocking_screen(Some("opencode"), signed_out).is_some());
-        assert!(blocking_screen(Some("opencode"), "add credential").is_none());
+        assert!(blocking_screen(Some("opencode"), "Connect a provider").is_none());
         assert!(word_of_a_file(Some("opencode")));
         for kind in ["claude", "codex", "omp", "no-such-program"] {
             assert!(!word_of_a_file(Some(kind)), "{kind}");
