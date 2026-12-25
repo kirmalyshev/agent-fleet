@@ -427,6 +427,11 @@ or a shell stands in (a login shell, or one started with no arguments). The scri
 the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
 stop the processes it started, drop its databases and containers, and remove the worktree.
 
+With no script, `retire` of a down agent also closes a shell left standing in its tree, as a herdr
+restart leaves one, on the proof the sweep asks below: a pane no agent runs in, in the tree's own
+window labelled for that agent or for the tree's directory, its shell idle, and nothing typed into
+it since the agent ended. A typing time that cannot be told keeps it.
+
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
