@@ -1813,7 +1813,7 @@ only key. For the spawn repo of an agent, the first of these decides:
 
 1. the machine's `[idle.repos]` entry, over the repository's own `.agent-fleet/fleet.toml` too;
 2. the `[idle] auto_retire` of the file the repository is read from: its own fleet.toml when it
-   has one (which replaces the machine's whole file), else the machine's;
+   has one (which replaces the machine's whole file, unless it only adds to it), else the machine's;
 3. `true`.
 
 An entry never turns on the retire for a repository whose fleet.toml does not load. A bad value,
@@ -2194,7 +2194,8 @@ the host re-reads it each minute.
   name no live agent's tree claims. The count and bytes join the full sweep report, the bytes
   part of the notice's total freed. The folder a
   live agent's retire takes is under the same switch, read from the fleet.toml that routed the
-  agent (a checkout's own file replaces the machine's wholesale, as for every key).
+  agent (a checkout's own file replaces the machine's wholesale, as for every key, unless it only
+  adds to it).
 
 
 ## Signals
@@ -3107,12 +3108,15 @@ inside a new worktree before the agent starts (absent: the new tree's own
 committed on `origin/HEAD`, the trust rule of a repo's `[sweep] clean`; a copy that differs or is
 not committed there is logged and skipped, and a run that fails fails the spawn. So a repository
 brings its hook to a fleet.toml several repositories share, and a `ready` in fleet.toml replaces
-it), an optional `retire` script (same path rules; the
+it). `ready` and `retire` take a program of the checkout and arguments (`"./dev retire"`), split
+at spaces with no shell, the fleet's own arguments after them; a value that names a file as a
+whole is that file. An optional `retire` script (same path rules; the
 scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: the repository's own `.agent-fleet/retire.sh`,
 #1897, only as committed on `origin/HEAD`, unmodified, executable and inside the checkout; one
 that does not qualify or cannot start refuses the retire. A closed pane runs the key only. A repository inside the tree or a
-submodule with unpushed work refuses before any script; a script found by its place also gets
+submodule with unpushed work refuses before any script, and so does a tree an agent or a shell
+stands in; a script found by its place also gets
 no locked tree and no commit on no branch. With no script at all, `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
 processes still in the tree and unpushed submodule work, and forces only past changes
@@ -3330,6 +3334,10 @@ tmux's accepts only claude, codex, devin and agy, and Orca's detection of it is 
 that name herdr, tmux or cmux, and warns that in a fleet agents message each other with `tell`
 and start agents with `spawn`; it changes nothing about them. A checkout with its own
 `.agent-fleet/fleet.toml` uses that file instead, wholesale; otherwise the machine's applies.
+One that holds only `ready`, `retire`, `[sweep]` and `[heavy]` adds to the machine's file: its
+`ready`, `retire` and `[heavy]` stand over the machine's (a `retire` script keeps the machine's
+`[retire] transcripts`), its `[sweep]` is read as below, and `[merge]` and review routing stay the
+machine's. A machine with no file refuses it, as it has no profiles.
 Config errors name the file that was read.
 
 **Connected repositories.** The machine's `fleet.toml` has a `[repos]` table, `"owner/repo" =
@@ -3744,7 +3752,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    that runs the merge; `up_to_date = true` (default false) refuses a head that does not contain
    the base's tip, and is set only once every host runs a binary that knows it. Only GitHub's 404 means no file; then the
    `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
-   wholesale and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
+   wholesale (one that only adds to the machine's file counts as none here) and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
    is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
    `cargo clippy --all-targets -- -D warnings` and `cargo test` (which builds the binary too; `tests/two_hosts.rs` runs beside the other test binaries, #1790), printing the machine's load before the tests, how long each

@@ -1168,7 +1168,13 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_else(|| "origin/main".into());
     let show = |f: &str| git(&["show", &format!("{base}:.agent-fleet/{f}")]);
     // `cfg_dir`: where the brief is read when the base branch has no fleet.toml.
-    let (mut cfg, cfg_dir, mut note) = match show("fleet.toml") {
+    // One that only adds to the machine's file holds no profiles: the working tree's load reads
+    // both.
+    let at_base = show("fleet.toml");
+    let adds = at_base
+        .as_deref()
+        .is_some_and(crate::fleet_config::is_addition);
+    let (mut cfg, cfg_dir, mut note) = match at_base.filter(|_| !adds) {
         Some(src) => (
             FleetConfig::parse(&src).with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?,
             None,
@@ -1176,7 +1182,7 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         ),
         None => {
             let (cfg, cfg_dir) = load_in(dir, machine)?;
-            let note = dir.join(".agent-fleet/fleet.toml").exists().then(|| {
+            let note = (!adds && dir.join(".agent-fleet/fleet.toml").exists()).then(|| {
                 format!(
                     "{base}:.agent-fleet/fleet.toml unreadable in {}, using the working tree's",
                     dir.display()
@@ -4074,6 +4080,32 @@ mod tests {
             "the working tree's"
         );
         assert!(note.is_some_and(|n| n.contains("working tree")));
+    }
+
+    #[test]
+    fn a_base_file_that_only_adds_to_the_machines_still_has_its_reviewers() {
+        let d = tempfile::tempdir().unwrap();
+        let co = d.path().join("co");
+        let machine = d.path().join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), TOML).unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "ready = \"./dev ready\"\n",
+        )
+        .unwrap();
+        sh(&co, &["add", "."]);
+        sh(&co, &["commit", "-q", "-m", "keys"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        sh(&co, &["fetch", "-q", "origin"]);
+        let (repo, note) = load(&co, Some(&machine)).unwrap();
+        assert_eq!(note, None);
+        assert!(!repo.cfg.profiles["devin"].review.is_empty());
+        assert_eq!(repo.cfg.ready.as_deref(), Some("./dev ready"));
     }
 
     #[test]

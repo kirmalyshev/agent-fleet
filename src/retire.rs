@@ -991,24 +991,22 @@ pub async fn run_hook(
             if let Some(why) = refused {
                 return Err(Keep::work(format!("{why}; nothing removed")).into());
             }
-            if script == REPO_RETIRE {
-                let why = match table_or_why(crate::scan::table_wait().await) {
-                    Ok(mut procs) => {
-                        procs.0.retain(|pid, _| !leave.contains(pid));
-                        stands_in(&procs, wt, &BTreeSet::new())
-                    }
-                    Err(why) => Some(why),
-                };
-                if let Some(why) = why {
-                    return Err(Keep::plain(format!("{why}; nothing removed")).into());
+            let why = match table_or_why(crate::scan::table_wait().await) {
+                Ok(mut procs) => {
+                    procs.0.retain(|pid, _| !leave.contains(pid));
+                    stands_in(&procs, wt, &BTreeSet::new())
                 }
+                Err(why) => Some(why),
+            };
+            if let Some(why) = why {
+                return Err(Keep::plain(format!("{why}; nothing removed")).into());
             }
-            let path = checkout.join(script);
+            let (path, args) = crate::fleet_config::command_in(checkout, script);
             if !path.is_file() {
                 bail!("retire script {script:?} is not in {}", checkout.display());
             }
             let mut cmd = tokio::process::Command::new(&path);
-            cmd.arg(wt).args(extra);
+            cmd.args(args).arg(wt).args(extra);
             (cmd, format!("retire script {script}"))
         }
         None => {
@@ -1964,7 +1962,7 @@ fn work_refuses(tree: &Path, reviewer: bool) -> Option<String> {
         .then(|| format!("{wt} has a submodule with work removing it would delete"))
 }
 
-/// Who stands in `wt`, for a script found by its place (#1929): an agent, or a shell somebody
+/// Who stands in `wt`, for a `retire` script (#1929, #2027): an agent, or a shell somebody
 /// sits in. Not the tree's own services, which the script is there to stop; not this process's
 /// line, nor what is under `closing`, the shells of the panes this retire closes.
 fn stands_in(procs: &crate::scan::Procs, wt: &str, closing: &BTreeSet<u32>) -> Option<String> {
@@ -2003,7 +2001,7 @@ async fn clear_to_close(
         Some(_) => work_refuses(Path::new(wt), plan.reviewer),
         None => removal_refuses(wt, plan.reviewer),
     };
-    if plan.script == Some(REPO_RETIRE) && refused.is_none() {
+    if plan.script.is_some() && refused.is_none() {
         let procs = table_or_why(crate::scan::table_wait().await)?;
         let mut closing = BTreeSet::new();
         if let Some(mux) = c.sock {
@@ -7713,6 +7711,35 @@ profile = "p"
         let got = guarded(&by_place(&f), f.wt(), None, WAIT).await;
         let got = format!("{got:?}");
         assert!(got.contains("differs from origin/HEAD"), "{got}");
+        assert!(f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn a_retire_command_gets_its_own_arguments_then_the_worktree() {
+        let f = fx();
+        crate::write_script(
+            &f.co.join("x.sh"),
+            "#!/bin/sh\n[ \"$1 $2\" = \"retire --quick\" ] && git worktree remove --force \"$3\"\n",
+        );
+        let plan = Plan {
+            script: Some("./x.sh retire --quick"),
+            ..f.plan()
+        };
+        let got = guarded(&plan, f.wt(), None, WAIT).await;
+        assert!(got.is_ok() && !f.wt.exists(), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_retire_key_script_is_given_no_tree_a_shell_stands_in() {
+        let f = fx();
+        crate::write_script(
+            &f.co.join("x.sh"),
+            "#!/bin/sh\ngit worktree remove --force \"$1\"\n",
+        );
+        let shell = standing_in(&f.wt);
+        let got = format!("{:?}", guarded(&f.plan(), f.wt(), None, WAIT).await);
+        end(shell);
+        assert!(got.contains("a shell stands in"), "{got}");
         assert!(f.wt.exists());
     }
 
