@@ -1,7 +1,8 @@
 # The phone app
 
 An app for iOS and Android that shows the hub's own board over an encrypted connection (#1853).
-There is no app to install yet: `core/` is the connection, without a window.
+`core/` is the connection, without a window; `app/` is the Tauri app around it. It is unsigned and
+in no shop: it is built from here.
 
 A paired phone is as good as a shell on the hub's machine. The protocol and what a phone reaches
 are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
@@ -24,22 +25,22 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
 | iOS | Keychain, data protection keychain, through `apple-native-keyring-store` | `WhenUnlockedThisDeviceOnly`: not synced, and a backup of it opens on no other device |
 | Android | encrypted by an Android Keystore key, through `android-native-keyring-store` | the Keystore key never leaves the device. The app must also keep the encrypted file out of backups and device transfer (below) |
 
-## What the app around it must do
+## The app
 
-- Show the hub's address before it pairs: a link from a stranger pairs with a stranger's hub.
-- Hold one `Forwarder` at a time, and keep the web view on its origin, with a test of that rule:
-  `Host` and `Origin` are checked on a connection's first request only.
-- Before it opens a new `Forwarder` (another hub, or after the system suspended the app), unload
-  the old page (a blank page, or a new web view) and clear the web view's cookies and site data,
-  service workers included. A web view sends a cookie of `127.0.0.1` to every port of it, and
-  another app can take the port just freed: one request of the old page would hand it the new
-  launch secret.
-- Give the hub's page no Tauri capability.
-- On Android, keep the store's file (the shared preferences `keyring-agent-fleet`) out of both:
-  `allowBackup="false"` for backups, and `dataExtractionRules` that exclude it from cloud backup
-  and device transfer, which from Android 12 that flag alone does not stop on every phone.
-- On `VaultError::Damaged`, offer to start over (`platform_start_over`) and pair again. A phone
-  that got the file without the Keystore key can get past it in no other way.
+- **Pairing**: scan the QR code (`tauri-plugin-barcode-scanner`) or paste the link. The hub's name
+  and address are shown before anything is sent: a link from a stranger pairs with a stranger's hub.
+- **The board**: the hub's own page in the app's one web view, through one `Forwarder` at a time,
+  with a "Hubs" button the app puts on it. A hub that is away is tried again by itself.
+- **The hub's page gets nothing.** The one capability (`capabilities/local.json`) is for the app's
+  own page, so Tauri refuses a remote page every command (`src/tests.rs`). The web view stays on
+  the forwarder's origin and reaches the app's page only when the app asks (`src/nav.rs`).
+- **The launch secret**: a web view sends a cookie of `127.0.0.1` to every port of it, and another
+  app can take a port just freed. So before a new `Forwarder` the old page is left, its port
+  freed, the web view's data cleared, and only then is there a new secret.
+- **Android**: the keyboard is told to make no suggestions (`../.cargo/config.toml`); the app is
+  kept out of backups and device transfer (`platform/`), and its page's service workers reach no
+  network.
+- **A store that does not open** (`VaultError::Damaged`) is answered with "Start over".
 
 ## Build and test
 
@@ -54,5 +55,14 @@ cargo test --manifest-path mobile/Cargo.toml
 In a worktree whose `.cargo/config.toml` moves the target folder, name the binary in
 `AGENT_FLEET_BIN`.
 
-CI (`.github/workflows/mobile.yml`) does this on Linux and runs clippy for the Android and iOS
-targets. Neither key store has run on a device or simulator yet.
+To build the app, with `npm install -g @tauri-apps/cli@2.13.1`, in `app/`:
+
+```sh
+tauri android init && platform/android.sh && tauri android build --debug --apk
+tauri ios init && tauri ios build --target aarch64-sim --debug
+```
+
+CI (`.github/workflows/mobile.yml`) tests `core/` on Linux, lints it for Android and iOS, and
+builds both apps and drives them on an emulator and a simulator against scratch hubs
+(`app/e2e/`). Not run anywhere: a real phone, and so its camera, hardware-backed keys, backups and
+a restore.
