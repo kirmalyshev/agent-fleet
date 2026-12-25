@@ -1,0 +1,6 @@
+{
+  "name": "agent-fleet-phone-e2e",
+  "private": true,
+  "type": "module",
+  "dependencies": { "webdriverio": "10.2.0" }
+}

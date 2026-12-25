@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use crate::fleet_config::{
     MuxKind, coordinator_config, coordinator_model, coordinator_rules, registered, repos_of,
 };
-use crate::program::start::Coordinator;
-use crate::program::{Offer, PROGRAMS, Program};
+use crate::program::start::{Coordinator, coordinator_args};
+use crate::program::{self, Offer, Program};
 use anyhow::{Context, Result, bail};
 
 /// Grok Build installs itself as `cursor-agent` too, so that name is no proof of Cursor's CLI.
@@ -388,7 +388,7 @@ pub fn fleet_toml(found: &[&str]) -> String {
                 // Keep these (omp and cursor) out of the fallback chain, even when another program
                 // runs out of quota. Only replace the default rule when its whole chain is absent:
                 // its profile line goes, its stale chain comments too, other keys stay.
-                let alone = PROGRAMS.iter().filter(|p| p.offered == Offer::Alone);
+                let alone = program::all().iter().filter(|p| p.offered == Offer::Alone);
                 let standalone = alone.map(|p| p.kind).find(|p| kept(p));
                 if let Some(standalone) = standalone
                     && !block.iter().any(|l| l.starts_with("match = "))
@@ -777,11 +777,11 @@ pub fn coordinator_argv(
         ),
         Some(Coordinator::Args(args)) => {
             let mut argv = vec![executable(program).to_string()];
-            argv.extend(args(prompt, COORDINATOR_OPENING));
+            argv.extend(coordinator_args(args, &prompt, COORDINATOR_OPENING));
             Ok(argv)
         }
         Some(Coordinator::No) | None => {
-            let can = PROGRAMS
+            let can = program::all()
                 .iter()
                 .filter(|p| !matches!(p.start.coordinator, Coordinator::No));
             let can: Vec<String> = can.map(|p| format!("`{}`", p.kind)).collect();
@@ -891,7 +891,7 @@ fn skill_dirs_from(
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(dot)))
     };
-    PROGRAMS
+    program::all()
         .iter()
         .filter_map(|p| p.start.home.map(|h| (p.kind, h)))
         .filter_map(|(k, (var, dot))| Some((k, dir(var, dot)?.join("skills"))))
@@ -900,7 +900,7 @@ fn skill_dirs_from(
 
 /// A checkout's project-level skills dirs.
 pub fn project_skill_dirs(checkout: &Path) -> Vec<(&'static str, PathBuf)> {
-    PROGRAMS
+    program::all()
         .iter()
         .filter_map(|p| p.start.home.map(|(_, dot)| (p.kind, dot)))
         .map(|(k, dot)| (k, checkout.join(dot).join("skills")))

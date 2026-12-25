@@ -1,0 +1,200 @@
+//! What is on the screen, and which call may change it. A board is loaded only from the app's
+//! own page, and its forwarder (its port) is dropped only while that page is up: a web view
+//! sends a cookie of `127.0.0.1` to every port of it, and another app can take a freed one.
+
+use std::future::Future;
+use std::sync::{Mutex, MutexGuard};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    #[default]
+    App,
+    Board {
+        origin: String,
+    },
+}
+
+#[derive(Default)]
+pub struct Way {
+    place: Place,
+    turn: u64,
+}
+
+/// One call's turn. A later call, or the person going elsewhere, takes it away.
+#[derive(Clone, Copy)]
+pub struct Turn(u64);
+
+impl Way {
+    pub fn ask(&mut self) -> Turn {
+        self.turn += 1;
+        Turn(self.turn)
+    }
+
+    /// Every call made before this is stale.
+    pub fn cancel(&mut self) {
+        self.turn += 1;
+    }
+
+    /// To the app's page.
+    pub fn leave(&mut self) {
+        self.cancel();
+        self.place = Place::App;
+    }
+
+    /// Whether the call may still go on: it is the newest, and no board has been shown.
+    pub fn holds(&self, turn: Turn) -> bool {
+        turn.0 == self.turn && self.place == Place::App
+    }
+
+    /// From the app's page to the board, if the call still holds.
+    fn show(&mut self, turn: Turn, origin: String) -> bool {
+        let holds = self.holds(turn);
+        if holds {
+            self.place = Place::Board { origin };
+        }
+        holds
+    }
+
+    /// The origin of the board that is shown.
+    pub fn board(&self) -> Option<&str> {
+        match &self.place {
+            Place::App => None,
+            Place::Board { origin } => Some(origin),
+        }
+    }
+}
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Opens a board: `probe` asks the hub, `make` clears the web view and makes the forwarder and
+/// its origin, `go` loads it. `open` holds the forwarder of the last board; it is replaced only
+/// by a call that still holds once it has the lock, and `stale` is the answer to the others.
+pub async fn switch<F, E>(
+    way: &Mutex<Way>,
+    open: &tokio::sync::Mutex<Option<F>>,
+    probe: impl Future<Output = Result<(), E>>,
+    make: impl Future<Output = Result<(F, String), E>>,
+    go: impl FnOnce(&F) -> Result<(), E>,
+    stale: E,
+) -> Result<(), E> {
+    let turn = lock(way).ask();
+    let mut open = open.lock().await;
+    if !lock(way).holds(turn) {
+        return Err(stale);
+    }
+    probe.await?;
+    if !lock(way).holds(turn) {
+        return Err(stale);
+    }
+    *open = None;
+    let (made, origin) = make.await?;
+    if !lock(way).show(turn, origin) {
+        return Err(stale);
+    }
+    let gone = go(&made);
+    if gone.is_err() {
+        lock(way).leave();
+    }
+    *open = Some(made);
+    gone
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct App {
+        way: Mutex<Way>,
+        open: tokio::sync::Mutex<Option<&'static str>>,
+        /// The boards loaded, and the forwarders made.
+        shown: Mutex<Vec<&'static str>>,
+        made: Mutex<Vec<&'static str>>,
+    }
+
+    /// A call to open `hub`, whose probe answers when the sender says so.
+    fn call(
+        app: &Arc<App>,
+        hub: &'static str,
+    ) -> (
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<(), &'static str>>,
+    ) {
+        let (answer, answered) = oneshot::channel();
+        let app = app.clone();
+        let task = tokio::spawn(async move {
+            switch(
+                &app.way,
+                &app.open,
+                async {
+                    answered.await.ok();
+                    Ok(())
+                },
+                async {
+                    lock(&app.made).push(hub);
+                    Ok((hub, hub.to_owned()))
+                },
+                |hub| {
+                    lock(&app.shown).push(hub);
+                    Ok(())
+                },
+                "stale",
+            )
+            .await
+        });
+        (answer, task)
+    }
+
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn of_two_calls_at_once_only_the_later_one_opens_a_board() {
+        let app = Arc::new(App::default());
+        let (first, one) = call(&app, "a");
+        settle().await;
+        let (second, two) = call(&app, "b");
+        settle().await;
+        first.send(()).ok();
+        second.send(()).ok();
+        assert_eq!(one.await.unwrap(), Err("stale"));
+        assert_eq!(two.await.unwrap(), Ok(()));
+        assert_eq!(*lock(&app.made), ["b"]);
+        assert_eq!(*lock(&app.shown), ["b"]);
+    }
+
+    #[tokio::test]
+    async fn a_call_queued_behind_a_shown_board_leaves_its_port_alone() {
+        let app = Arc::new(App::default());
+        let (first, one) = call(&app, "a");
+        first.send(()).ok();
+        assert_eq!(one.await.unwrap(), Ok(()));
+        // Sent by the app's page before it was gone, and here only now.
+        let (second, two) = call(&app, "b");
+        second.send(()).ok();
+        assert_eq!(two.await.unwrap(), Err("stale"));
+        assert_eq!(*app.open.lock().await, Some("a"));
+        assert_eq!(*lock(&app.made), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_shows_nothing() {
+        let app = Arc::new(App::default());
+        let (first, one) = call(&app, "a");
+        settle().await;
+        lock(&app.way).cancel();
+        first.send(()).ok();
+        assert_eq!(one.await.unwrap(), Err("stale"));
+        assert!(lock(&app.shown).is_empty());
+        assert_eq!(lock(&app.way).board(), None);
+    }
+}
