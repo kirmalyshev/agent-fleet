@@ -266,7 +266,7 @@ fn no_runner_is_said_as_no_runner_and_releases_nothing() {
         code == 1 && said.contains("did not start as this release"),
         "{said}"
     );
-    assert!(job(&text, "mac-start").contains("runs-on: macos-26\n"));
+    assert!(job(&text, "mac-start").contains("runs-on: macos-15\n"));
 }
 
 #[test]

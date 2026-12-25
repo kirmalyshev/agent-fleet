@@ -116,10 +116,12 @@ jobs:
         path: agent-fleet-aarch64-apple-darwin
         if-no-files-found: error
 
+  # Apple Silicon, on `macos-15`: GitHub often has no `macos-26` there. The program asks for macOS
+  # 11 or newer.
   # A job no runner takes ends `cancelled`, and the run then ends red even when the retry passed.
   mac-start:
     needs: [guard, mac]
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 10
     outputs:
       started: ${{ steps.started.outputs.started }}
@@ -145,7 +147,7 @@ jobs:
     needs: [guard, mac, mac-start]
     if: >-
       !cancelled() && needs.mac.result == 'success' && needs.mac-start.outputs.started != 'true'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 10
     outputs:
       started: ${{ steps.started.outputs.started }}
