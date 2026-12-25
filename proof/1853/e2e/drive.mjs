@@ -108,6 +108,22 @@ const onApp = what => driver.execute(`mobile: ${what}`, isIos ? {bundleId: appId
 await step('01-board-loads', async () => {
   await see('Inbox', 90000);
 });
+// Control: the same taps into an ordinary text box of the board, not a terminal. What is lost
+// here is lost by the emulator or the driver, not by the terminal.
+await step('01b-control-text-box', async () => {
+  await tap(containing('Say it in your own words'));
+  await driver.$(keyboardRoot).waitForExist({timeout: 15000, timeoutMsg: 'the keyboard did not open'});
+  await sleep(2000);
+  const want = 'git status '.repeat(10);
+  await keys(want);
+  await sleep(2000);
+  const box = await driver.$(isIos ? '//XCUIElementTypeTextView' : '//android.widget.EditText');
+  const read = (isIos ? await box.getAttribute('value') : await box.getText()) ?? '';
+  await driver.hideKeyboard().catch(() => {});
+  const note = `${read.length} of ${want.length} characters: ${JSON.stringify(read)}`;
+  if (read.toLowerCase().trimEnd() !== want.trimEnd()) throw new Error(note);
+  return note;
+});
 await step('02-live-update', async () => {
   ask('blue', 'Ship the blue button?');
   await see('Ship the blue button?');
@@ -121,7 +137,9 @@ if (!isIos)
       await shot('02b-settings');
       await tap(containing('Languages'));
       await tap(containing('Add keyboard'));
-      await tap(containing('Search language'));
+      await sleep(2000);
+      await shot('02b-add');
+      await tap('//android.widget.EditText');
       execFileSync('adb', ['shell', 'input', 'text', 'Russian']);
       await sleep(2000);
       await shot('02b-search');
@@ -130,6 +148,9 @@ if (!isIos)
       await shot('02b-layout');
       await tap(containing('Done'));
       return 'added';
+    } catch (e) {
+      await shot('02b-failed');
+      throw e;
     } finally {
       execFileSync('adb', ['shell', 'am', 'force-stop', 'com.google.android.inputmethod.latin']);
       await onApp('activateApp');
@@ -194,6 +215,19 @@ await step('07b-ten-lines', async () => {
   for (let i = 0; i < 10; i++) {
     const from = typed().length;
     await keys('git status\r');
+    await got(from, 'git status\r').catch(() => wrong.push(typed().slice(from)));
+  }
+  if (wrong.length) throw new Error(`${wrong.length} of 10 lines differ: ${JSON.stringify(wrong)}`);
+  return '10 of 10 exact';
+});
+await step('07c-ten-lines-paced', async () => {
+  const wrong = [];
+  for (let i = 0; i < 10; i++) {
+    const from = typed().length;
+    for (const ch of 'git status\r') {
+      await press(ch);
+      await sleep(700);
+    }
     await got(from, 'git status\r').catch(() => wrong.push(typed().slice(from)));
   }
   if (wrong.length) throw new Error(`${wrong.length} of 10 lines differ: ${JSON.stringify(wrong)}`);
