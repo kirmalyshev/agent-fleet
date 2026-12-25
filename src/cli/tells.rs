@@ -405,9 +405,13 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.
     if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready {
         let repo = state::find_spawn(&state, &me.id).map(|sp| sp.request.repo.as_str());
-        let Some((slug, n)) = state::pr_of(reference, &said)
-            .filter(|(slug, _)| !repo.is_some_and(|own| state::names_a_task(slug, own)))
-        else {
+        let named = state::pr_of(reference, &said)
+            .filter(|(slug, _)| !repo.is_some_and(|own| state::names_a_task(slug, own)));
+        // With no forge there is no pull request to name: say what to tell instead.
+        if let Some(of) = named.as_ref().map(|(slug, _)| slug.as_str()).or(repo) {
+            crate::forge::require_github(of)?;
+        }
+        let Some((slug, n)) = named else {
             anyhow::bail!("{}", ready_unmatched(reference, repo));
         };
         let gh = crate::gh::bin();

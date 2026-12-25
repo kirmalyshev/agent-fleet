@@ -6,8 +6,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::event::SpawnRequested;
+use crate::event::{Level, SpawnRequested};
 use crate::state::{Spawn, State, task_project};
+
+/// What a brief says last for a repository with no forge (`forge::Forge::None`): it overrides
+/// the pull request and the issue the template speaks of.
+pub fn no_forge(level: Level, branch: &str) -> String {
+    let mut out = format!(
+        "This repository has no forge: it has no issues and no pull requests, and `gh` does not work for it. Where this brief says to open a pull request or to tell READY, do this instead:\n\
+         - Commit on `{branch}` and push it. Never push to the default branch.\n\
+         - Report with `agent-fleet tell <your lead> DONE <ref> \"<what changed>; branch {branch}, sha <the 40-hex head you pushed>\"`.\n\
+         - Your lead reviews that sha and merges exactly it."
+    );
+    if level != Level::Implementer {
+        out.push_str("\nWhen you merge an agent's work: read the sha it named, then merge exactly that sha with git (`git merge <sha>`), never the branch by its name, which may have moved since you read it.");
+    }
+    out
+}
 
 /// The text after a `--- brief ---` line, or the whole file.
 pub fn brief_body(src: &str) -> &str {

@@ -1173,15 +1173,21 @@ pub fn real_pr_head<'a>(
 /// `real_pr_head` with the `gh` to run. No GitHub slug, a `gh` that fails, hangs past
 /// `GH_LIMIT` or prints no answer, and a PR head that cannot be fetched are `Err`.
 async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> {
-    let slug = crate::fleet_config::slug_of(tree).ok_or("no GitHub slug")?;
+    let Some(slug) = crate::fleet_config::slug_of(tree) else {
+        // An origin that is no GitHub address has no pull request to hold the commit.
+        return match crate::worktree::git(tree, &["remote", "get-url", "origin"]) {
+            Some(_) => Ok(false),
+            None => Err("no GitHub slug".into()),
+        };
+    };
+    if crate::forge::for_proof(&slug, tree) != crate::forge::Forge::GitHub {
+        return Ok(false);
+    }
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
-    let mut c = tokio::process::Command::new(gh);
-    c.args([
-        "api",
-        &format!("repos/{slug}/commits/{sha}/pulls"),
-        "--jq",
-        &jq,
-    ]);
+    let path = format!("repos/{slug}/commits/{sha}/pulls");
+    let args = ["api", &path, "--jq", &jq];
+    let c =
+        tokio::process::Command::from(crate::gh::command(gh, &args).map_err(|e| format!("{e:#}"))?);
     let out = crate::kill::limited(c, GH_LIMIT)
         .await
         .map_err(|e| format!("gh: {e:#}"))?;
@@ -5228,6 +5234,20 @@ mod tests {
             tip: tip.into(),
             number,
         }
+    }
+
+    /// #2141: no pull request of a GitHub repository holds the commit of a tree whose origin is
+    /// elsewhere, however its path reads: `gh` is not asked, and the commit reads as unpushed.
+    #[tokio::test]
+    async fn a_tree_with_a_bare_origin_is_not_asked_of_gh() {
+        let root = tmp("no-forge");
+        let (tree, tip, _) = merged_behind(&root);
+        let gh = root.join("gh");
+        crate::write_script(&gh, "#!/bin/sh\necho 1\n");
+        assert_eq!(
+            pr_head_with(gh.to_str().unwrap(), &tree, &tip).await,
+            Ok(false)
+        );
     }
 
     /// #1896: a tip behind the head of a merged PR of its branch is in that PR; nothing else is.

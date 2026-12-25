@@ -1057,11 +1057,17 @@ impl Host {
             };
             if !cx.prs.contains_key(&slug) {
                 // `gh` blocks for up to a minute: off the executor (#925).
-                let s = slug.clone();
-                let got = tokio::task::spawn_blocking(move || crate::worktree::prs(&s))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-                    .map_err(|e| format!("{e:#}"));
+                let (s, t) = (slug.clone(), tree.to_path_buf());
+                let got = tokio::task::spawn_blocking(move || {
+                    // No pull request proves anything where fleet.toml says there is none.
+                    match crate::forge::for_proof(&s, &t) {
+                        crate::forge::Forge::GitHub => crate::worktree::prs(&s),
+                        _ => Ok(Vec::new()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+                .map_err(|e| format!("{e:#}"));
                 cx.prs.insert(slug.clone(), got);
             }
             match &cx.prs[&slug] {

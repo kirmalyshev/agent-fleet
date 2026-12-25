@@ -454,6 +454,9 @@ struct Machine {
     /// Raw for the same reason (`idle_repos`).
     #[serde(default)]
     idle: Option<toml::Value>,
+    /// Raw for the same reason (`forge_kinds`).
+    #[serde(default)]
+    forge: Option<toml::Value>,
     /// Raw for the same reason (`phones_config`).
     #[serde(default)]
     phones: Option<toml::Value>,
@@ -617,6 +620,22 @@ pub fn watch_prs(dir: &Path) -> Result<WatchPrs> {
             .try_into()
             .with_context(|| file(dir).display().to_string()),
     }
+}
+
+/// The `kind` of each `[forge."owner/repo"]` of the machine's file. Its other keys are read by no
+/// version yet (`url`, of a server still to come).
+pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
+    #[derive(Deserialize)]
+    struct Entry {
+        kind: String,
+    }
+    let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
+        return Ok(Default::default());
+    };
+    let entries: BTreeMap<String, Entry> = v
+        .try_into()
+        .with_context(|| file(dir).display().to_string())?;
+    Ok(entries.into_iter().map(|(n, e)| (n, e.kind)).collect())
 }
 
 /// The machine's `[idle.repos]`, none when there is no fleet.toml or no table. All of `[idle]`
