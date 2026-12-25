@@ -9,6 +9,8 @@ export type Fleet = {
   agents: Record<string, Agent>;
   tasks: Record<string, KTask>;
   asks?: Record<string, KAsk>;
+  /** The card of each open ask passed on to the operator (#1750); the ask is in `asks` too. */
+  passed?: Record<string, string>;
   queued?: Record<string, Spawn>;
   episodes?: Record<string, {cause: string; detail?: string; since: string; program?: {cause: string; detail?: string; since: string} | null}>;
   blockers?: Record<string, {task?: string | null; what: string; since: string}>;
@@ -31,7 +33,7 @@ const isOver = (t: KTask) => TERMINAL.includes(taskState(t) ?? '');
 const short = (id: string) => id.replace(/^task:/, '');
 
 /**
- * One card per open ask, per open task, per queued spawn, per agent with neither, and per task
+ * One card per open ask that no card passes on, per open task, per queued spawn, per agent with neither, and per task
  * finished in the last day. The first rule that matches picks the column. "owner" is not a
  * column: every open task with no live owner is in the "Needs an owner" group (#785).
  */
@@ -44,6 +46,9 @@ export function kanbanCards(s: Fleet, now: number): KCard[] {
   for (const b of Object.values(s.blockers ?? {})) if (b.task) (blockers[b.task] ??= []).push(b);
   // Every open ask is its own card, whoever asked and however many a task has (#1181).
   for (const [id, ask] of Object.entries(s.asks ?? {})) {
+    // One that another card passes on waits on that card, as in the Inbox (#1842). Its task and
+    // asker get the card they would have without it.
+    if (s.passed?.[id]) continue;
     if (ask.task) askTask.add(ask.task);
     askBy.add(ask.by);
     cards.push({col: 'you', ask, askId: id, who: ask.by, since: ask.since});
