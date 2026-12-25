@@ -2129,6 +2129,9 @@ the host re-reads it each minute.
   one deduplicated BLOCKED tell, never retried inside a sweep; its dedupe key names the
   repo and failure class, not the changing delta or output tail. In the machine's fleet.toml
   the key parses but is never run. The script reads `AGENT_FLEET_CLEAN`: `daily` or `pressure`.
+- A sweep or a daily clean whose result was not recorded was cut by what stopped the host: the
+  host that starts again gives its claim in `sweep-last.json` back and runs it again, at most
+  three times in a row, then waits the interval (#1896).
 - `[sweep] left` (the same committed file; else `.agent-fleet/left.sh`; #1891): run after the
   daily `clean`, proven and bounded the same way. It only lists, one thing a stdout line.
   The host judges each daily run for three reasons (`fails`, `leftovers`, `missing`), each with

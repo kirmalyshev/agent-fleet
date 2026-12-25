@@ -479,6 +479,8 @@ fn full_sweep_report(
 /// What a sweep task found, applied by the next scan.
 #[derive(Default)]
 struct SweepDone {
+    /// The sweep ran to its end, so its claim stands.
+    ran: bool,
     /// Per reaped agent, the trees still kept.
     reaped: Vec<(String, BTreeSet<String>)>,
     /// Keys of kept lines and asks whose tells were sent.
@@ -501,6 +503,8 @@ struct SweepDone {
 /// What a repo-clean task found, applied by the next scan.
 #[derive(Default, Debug)]
 struct CleanDone {
+    /// The cleans ran to their end, so the daily claims stand.
+    ran: bool,
     /// What the daily run saw, one entry a repository (#1891).
     seen: Vec<crate::cleanup_watch::Seen>,
     /// The full clean report, kept in `sweep-last.json`.
@@ -511,7 +515,7 @@ struct CleanDone {
 
 impl Sweeps {
     pub(super) fn load(dir: &Path) -> Self {
-        let schedule = crate::sweep::Schedule::load(dir);
+        let schedule = crate::sweep::Schedule::resume(dir);
         let told = schedule.told().iter().cloned().collect();
         Self {
             attr: crate::sweep::load(dir),
@@ -652,7 +656,11 @@ impl Host {
                     if let Some(trees) = done.unreadable.take() {
                         sw.schedule.note_unreadable(trees, &self.cfg.data_dir);
                     }
-                    sw.apply(done, &self.cfg.data_dir)
+                    let is_run = done.ran;
+                    sw.apply(done, &self.cfg.data_dir);
+                    if is_run {
+                        sw.schedule.swept(&self.cfg.data_dir);
+                    }
                 }
                 Err(e) => eprintln!("agent-fleet host: disk sweep task: {e}"),
             }
@@ -667,6 +675,9 @@ impl Host {
                     }
                     self.offer_cleanups(state, &mut sw.schedule, done.seen)
                         .await;
+                    if done.ran {
+                        sw.schedule.cleaned(&self.cfg.data_dir);
+                    }
                 }
                 Err(e) => eprintln!("agent-fleet host: repo clean task: {e}"),
             }
@@ -1383,6 +1394,7 @@ impl Host {
             done.answer = answer;
             done.asked = job.asked;
         }
+        done.ran = true;
         done
     }
 
@@ -1553,6 +1565,7 @@ impl Host {
         }
         if rep.empty() {
             return CleanDone {
+                ran: true,
                 seen: looked,
                 ..CleanDone::default()
             };
@@ -1568,6 +1581,7 @@ impl Host {
         })
         .await;
         CleanDone {
+            ran: true,
             seen: looked,
             report: Some(text),
             told: sent,
@@ -1927,6 +1941,7 @@ mod tests {
                 BTreeSet::new(),
             )
             .await;
+        assert!(done.ran, "a finished run keeps its claim");
         let seen = done.seen.clone();
         assert_eq!(seen[0].clean, Clean::Ok, "{:?}", done.report);
         assert_eq!(
