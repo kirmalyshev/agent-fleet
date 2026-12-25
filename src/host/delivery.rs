@@ -2519,6 +2519,69 @@ mod tests {
         assert!(fake.prompts.lock().unwrap()[1].contains(" IDLE "));
     }
 
+    /// #1930: a status line is rung once, however long it then stays unread.
+    #[tokio::test]
+    async fn a_status_line_rung_once_is_not_rung_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let append = |e: crate::event::Event| host.replica.lock().unwrap().append(&e).unwrap();
+        let actor = |kind, id: &str| crate::event::Actor {
+            kind,
+            id: id.into(),
+        };
+        // In the fleet tree: a pane outside it is never rung again for any tell.
+        for (agent, level, lead) in [
+            ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+            ("agent:h/s/lead", Level::RootCoordinator, None),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: None,
+            });
+            append(Envelope::new(actor(ActorKind::Agent, agent), "p", role).into_event());
+        }
+        // Both rung once 50 min ago and unread. The line's id sorts first, so without its cap
+        // it is typed before the lead's `ASK`, which is due again.
+        let now = chrono::Utc::now();
+        for (id, kind, from) in [
+            (
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "SLOW",
+                actor(ActorKind::Host, "host:h"),
+            ),
+            (
+                "01BX5ZZKBKACTAV9WEVGEMMVRZ",
+                "ASK",
+                actor(ActorKind::Agent, "agent:h/s/lead"),
+            ),
+        ] {
+            let mut sent = tell(kind).into_event();
+            (sent.id, sent.actor) = (id.into(), from);
+            sent.ts = now - chrono::Duration::hours(1);
+            append(sent);
+            let rung = Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+                taken: false,
+            });
+            let mut rung = Envelope::new(actor(ActorKind::Host, "host:h"), "p", rung).into_event();
+            rung.re = Some(id.into());
+            rung.ts = now - chrono::Duration::minutes(50);
+            append(rung);
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        let typed = fake.prompts.lock().unwrap()[0].clone();
+        assert!(typed.contains(" ASK "), "{typed}");
+    }
+
     /// #1930: a host that drains for an update still rings while it waits for other work.
     #[tokio::test]
     async fn a_draining_host_rings_while_other_work_holds_the_restart() {
