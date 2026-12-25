@@ -18,8 +18,10 @@ if [ "$system" = ios ]; then
 else
   main=$(find src-tauri/gen/android -name MainActivity.kt)
   cp MainActivity.kt "$main"
-  WRY_RUSTWEBVIEW_CLASS_EXTENSION=$(cat RustWebView.extension.kt)
-  export WRY_RUSTWEBVIEW_CLASS_EXTENSION
+  # Through cargo's config: the CLI does not hand the variable on to the cargo that gradle starts.
+  mkdir -p src-tauri/.cargo
+  { printf "[env]\nWRY_RUSTWEBVIEW_CLASS_EXTENSION = '''\n"; cat RustWebView.extension.kt; printf "'''\n"; } \
+    >src-tauri/.cargo/config.toml
   tauri android build --target x86_64 --debug --apk --ci
   grep -rq onCreateInputConnection src-tauri/gen/android/app/src/main/java
 fi
