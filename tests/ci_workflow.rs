@@ -51,9 +51,9 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     let macos = macos_job(&text);
     assert!(
         macos.contains(
-            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: false\n"
         ),
-        "main's macOS jobs run one at a time and a running one finishes; a PR's newer run stops the older"
+        "main's macOS jobs run one at a time, and a running one finishes"
     );
     let runner = macos
         .lines()
@@ -311,8 +311,16 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
 fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     let text = workflow();
     let macos = macos_job(&text);
+    // `!cancelled()`: without it a cancelled run's Mac job ran on and held the next run back.
     assert!(macos.contains(
-        "\n    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')\n"
+        "\n    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
+    ));
+    let desktop = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/desktop.yml"),
+    )
+    .unwrap();
+    assert!(desktop.contains(
+        "\n    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
     ));
     assert!(!macos.contains("\n    needs:"));
     assert!(text.contains(
