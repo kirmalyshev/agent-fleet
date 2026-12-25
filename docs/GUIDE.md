@@ -999,6 +999,9 @@ answer closes it; **Open in Inbox** goes to it.
 | Alt+Backquote | Back to the previous agent |
 | ⌘+K (Ctrl+K off a Mac) | The command menu: an agent's name and Enter open it here |
 | Alt+T | Focus the terminal |
+| Alt+I | Focus the composer |
+| Alt+U | Read back, or jump to live |
+| ⌘+F (Ctrl+F off a Mac) | Find, while reading back |
 | Alt+/ | Show every key |
 | Alt+D / Alt+Shift+D | Split right / down |
 | Alt+[ / Alt+] | Previous / next split |
@@ -1013,6 +1016,22 @@ panes go one way; the other chord turns them. The focused pane has a border, tak
 shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pane that has it. Drag
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
+
+**The composer** is the box under the focused pane, beside the terminal: typing into the terminal
+works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
+line and the button sends. A message goes whole, as one paste and then Enter, with the paths of its
+files. Each agent keeps its own draft, also over a reload, and the draft goes only once the hub says
+it was typed; a refused or unconfirmed one stays with the reason and is never sent again by itself.
+↑ in an empty composer brings back what you sent from here. While the agent waits at a prompt
+(`blocked`), where Enter would pick what is highlighted, the composer does not send: it offers the
+prompt's keys (`1` `2` `3`, the arrows, Enter, Esc) and **Send text anyway**.
+
+**Reading back:** scroll up at the top of the live screen, press **History** or Alt+U for the last
+2000 lines, with **Find** and **Jump to live**. New output is announced and the view stays; a key
+that types goes back to live and into the pane. A narrow screen wraps the lines to its width. On a
+phone the pane opens as **Read**, the last 200 lines brought up to date about every 2 s while the
+page is in sight; **Screen** is the exact terminal, and dragging up there reads back all 2000. An
+Orca pane has no read-back.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
@@ -1045,12 +1064,12 @@ What differs from the terminal:
   has no stream. No colors, no cursor, no blank rows, no `History` and no `Fit to this screen`.
   What is typed in the agent's composer shows on its prompt line.
 - No mouse.
-- No live scrollback: `History` reads the last 2000 lines once, to scroll through, by wheel
+- No live scrollback: reading back reads the last 2000 lines once, to scroll through, by wheel
   or by finger.
 - The browser keeps some shortcuts, such as Ctrl+W. Ctrl+V pastes.
 
 On a touch screen a row of keys under the terminal sends what a phone keyboard lacks: Esc,
-Ctrl+C, Tab and the arrows. On a phone the tab opens on the list, with what needs you and its
+Ctrl+C, Tab and the arrows, and `1` `2` `3` and Enter while the agent waits at a prompt. On a phone the tab opens on the list, with what needs you and its
 answer buttons first; a row opens that agent on a screen of its own, and the hint beside the
 buttons is left out, though a refusal and a lost connection still show.
 

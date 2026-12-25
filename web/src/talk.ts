@@ -67,7 +67,7 @@ export function nextWaiting(rows: Row[], from: string | null): string | null {
   return round.find(row => row.state === 'asking' && row.key !== from)?.key ?? null;
 }
 
-export type TalkKey = {do: 'row'; n: number} | {do: 'next'} | {do: 'back'} | {do: 'menu'} | {do: 'terminal'} | {do: 'help'} | {do: 'split'; isStacked: boolean} | {do: 'beside'; step: 1 | -1} | {do: 'close'};
+export type TalkKey = {do: 'row'; n: number} | {do: 'next'} | {do: 'back'} | {do: 'menu'} | {do: 'terminal'} | {do: 'compose'} | {do: 'read'} | {do: 'help'} | {do: 'split'; isStacked: boolean} | {do: 'beside'; step: 1 | -1} | {do: 'close'};
 
 type Press = {code: string; altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean};
 
@@ -87,6 +87,8 @@ export function talkKey(press: Press, isMac: boolean): TalkKey | null {
   if (code === 'KeyJ') return {do: 'next'};
   if (code === 'Backquote') return {do: 'back'};
   if (code === 'KeyT') return {do: 'terminal'};
+  if (code === 'KeyI') return {do: 'compose'};
+  if (code === 'KeyU') return {do: 'read'};
   if (code === 'Slash') return {do: 'help'};
   if (code === 'BracketLeft') return {do: 'beside', step: -1};
   if (code === 'BracketRight') return {do: 'beside', step: 1};

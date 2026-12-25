@@ -1,8 +1,8 @@
 # Design: talking with agents in the web UI, in Orca's language (#1465, step 1)
 
 Status: **approved by the operator on 2026-12-23, with one change: in the light theme the
-terminal is light.** Built in the order below, one PR per step. Steps 1 (#1546) and 2 (splits) are
-built; the rest is not.
+terminal is light.** Built in the order below, one PR per step. Steps 1 (#1546), 2 (splits) and 3
+(composer and read-back) are built; the rest is not.
 
 How it was looked at: Orca's source at commit `446c7c3f` (MIT) and the pictures its repository
 publishes. **Orca itself was not run yet**: computer-use access to the app was not approved. So
@@ -134,6 +134,9 @@ Built, in Panes:
 | Alt+J | Next agent that waits for you |
 | Alt+Backquote | Back to the previous agent |
 | Alt+T | Focus the terminal |
+| Alt+I | Focus composer |
+| Alt+U | Read back (history) / return to live |
+| Mod+F | Find, while reading back |
 | Alt+/ | All keys, the `?` list |
 | Alt+D / Alt+Shift+D | Split right / down, at 900 px and wider |
 | Alt+[ / Alt+] | Previous / next split |
@@ -148,9 +151,6 @@ Not built; each step adds its own rows to `keys.ts`:
 
 | Keys | Does | Step |
 |---|---|---|
-| Alt+I | Focus composer | 3 |
-| Alt+U | Read back (history) / return to live | 3 |
-| Mod+F | Find, while reading back | 3 |
 | Alt+O | Open pane, from the Inbox | 4 |
 
 The measure of done, by keyboard: Alt+1, type the task, Enter; Alt+J to the lead that waits;
@@ -271,6 +271,21 @@ visible delay; whether a program takes Enter right after a paste.
   the row of panes scrolls.
 - The split is kept while the page lives, not over a reload.
 - The divider is Astryx's own, so Orca's resize arithmetic is not taken.
+
+**Step 3 as built** differs from the text above:
+
+- A send is one `send` message; the hub pastes, then types Enter. It refuses while its own state has
+  the agent `blocked`, unless the person chose **Send text anyway**.
+- A file in the composer is a tile there and goes with the message; its path is not written into the
+  field.
+- An agent's question card is above the composer on a computer; on a phone it is where it was.
+- A phone is the board's own layout (below 768 px). It has Read and Screen; the question's note
+  field shows at once, and the list is unchanged.
+- The send-or-newline rule is written anew, so nothing is taken from Orca and there is still no
+  Orca licence file.
+- A phone's Read is the last 200 lines, not the whole history: it is sent again as output comes.
+- Read-back keeps the line breaks the multiplexer gives: a line it wrapped at the pane's width
+  stays broken there on a narrower screen.
 
 ## Decided
 

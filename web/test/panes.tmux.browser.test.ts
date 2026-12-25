@@ -135,10 +135,16 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
       assert.equal(said().slice(answers.length * 2), 'hello\r\x1b\x03\x1b[A');
 
       await page.getByRole('button', {name: 'History'}).click();
-      await page.getByRole('button', {name: 'Back to live'}).waitFor();
+      await page.getByRole('button', {name: 'Jump to live'}).waitFor();
       await page.getByText('ready').last().waitFor();
-      await page.getByRole('button', {name: 'Back to live'}).click();
+      await page.getByRole('button', {name: 'Jump to live'}).click();
 
+      // The composer (#1465): the lines as one paste, then Enter, and no other byte.
+      const sofar = read();
+      await page.getByRole('textbox', {name: 'Message to the agent'}).fill('from the\ncomposer');
+      await page.keyboard.press('Enter');
+      await until('the message arrived', () => read().endsWith('composer\r'));
+      assert.equal(read(), `${sofar}from the\rcomposer\r`);
       assert.equal(size(), '100x30', 'watching resized nothing');
       // Two panes at once: each takes its own typing, and neither window changes size.
       const before = read();

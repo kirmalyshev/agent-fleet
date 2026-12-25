@@ -70,7 +70,14 @@ async function undo(ask: string, held: string): Promise<Undone> {
 export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), keep: unsaved => write(UNSAVED, unsaved)});
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean; avoidable?: boolean};
+export type Card = {draft?: string; files?: Attached[]; note?: string; isConfirming?: boolean; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
+/** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
+/** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
+export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};
+
+/** A pane composer's place among the drafts; an ask's id never starts so. */
+export const paneField = (agent: string) => `pane:${agent}`;
+export const UNCONFIRMED = 'it is not confirmed that it reached the pane. Check the pane before you send it again';
 /** `open` holds which columns and questions a person opened or closed. */
 type Kept = {filter: string; cards: Readonly<Record<string, Card>>; open: Readonly<Record<string, boolean>>};
 
@@ -78,6 +85,7 @@ type Kept = {filter: string; cards: Readonly<Record<string, Card>>; open: Readon
 function reread(cards: Record<string, Card>) {
   for (const card of Object.values(cards)) {
     card.files = card.files?.map(file => moved(file, {do: 'fail', error: 'the page closed before it was uploaded; attach it again'}));
+    if (card.send?.at === 'sending') card.send = {at: 'failed', why: UNCONFIRMED};
   }
   return cards;
 }
@@ -137,7 +145,7 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
   const open = new Set(inbox.filter(i => !i.answer).map(i => i.id));
   const listed = new Set(inbox.map(i => i.id));
   // A press on its way keeps the note: Undo of a change brings it back.
-  const stays = ([ask, card]: [string, Card]) => ask === NEW_TASK || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
+  const stays = ([ask, card]: [string, Card]) => ask === NEW_TASK || ask.startsWith('pane:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
   const cards = Object.entries(kept.cards);
   if (cards.every(stays)) return;
   cards.filter(entry => !stays(entry)).forEach(([, card]) => card.files?.forEach(file => forgetFile(file.key)));
