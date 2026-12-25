@@ -134,6 +134,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
+    /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
+    /// `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub update: Option<toml::Value>,
     /// `[watch_prs]` (`fleet_config::watch_prs`). Read only from the machine's own fleet.toml; accepted
     /// and ignored in a checkout's, as `repos` is.
     #[serde(default)]
@@ -1524,6 +1530,23 @@ default_expect = 30
         .unwrap();
         assert_eq!(c.doctor.heavy_rss_gb, Some(2.0));
         assert_eq!(c.doctor.heavy_cpu_pct, Some(300));
+    }
+
+    #[test]
+    fn heavy_reads_with_and_without_commands() {
+        let machine = tempfile::tempdir().unwrap();
+        for (keys, commands) in [
+            ("max_load_per_core = 1.5", &[][..]),
+            (
+                r#"commands = ["bun run check", "test:pg"]"#,
+                &["bun run check", "test:pg"][..],
+            ),
+        ] {
+            let src = format!("{CFG}\n[heavy]\n{keys}\n");
+            assert_eq!(cfg(&src).unwrap().heavy.unwrap().commands, commands);
+            std::fs::write(machine.path().join("fleet.toml"), &src).unwrap();
+            assert!(heavy_config(machine.path()).unwrap().is_some(), "{keys}");
+        }
     }
 
     #[test]

@@ -1528,6 +1528,49 @@ fn table_or_why(
         .ok_or_else(|| "the process table cannot be read; nothing closed or removed".into())
 }
 
+/// The `dev up` services of `wt` that this retire stops with the tree (#2014): proven by the
+/// tree's own dev state (`dev::provable`), with no member somebody keeps and none this
+/// process runs under. With no `protect` rule a retire stops nothing.
+pub(crate) fn own_services(
+    protect: Option<&crate::scan::Protect<'_>>,
+    wt: &str,
+) -> Vec<crate::dev::Provable> {
+    let Some(protect) = protect else {
+        return Vec::new();
+    };
+    let procs = crate::scan::Procs::read();
+    let me = crate::scan::lineage(&procs, std::process::id());
+    let mut out = crate::dev::provable(Path::new(wt), &procs);
+    out.retain(|s| !s.pids.iter().any(|p| me.contains(p) || protect(&procs, *p)));
+    out
+}
+
+/// Stops `services` and says which in `clean`.
+async fn stop_services(wt: &str, services: &[crate::dev::Provable], clean: &mut Clean) {
+    if services.is_empty() {
+        return;
+    }
+    let names = services.iter().map(|s| s.name.clone()).collect();
+    let line = match crate::dev::stop_services(Path::new(wt), names).await {
+        Ok(s) if s.is_empty() => return,
+        Ok(s) => format!("stopped dev services: {}", s.join(", ")),
+        Err(e) => format!("dev services not stopped: {e:#}"),
+    };
+    if !clean.stopped.is_empty() {
+        clean.stopped += "; ";
+    }
+    clean.stopped += &line;
+}
+
+/// What a refusal over processes adds for a tree with `dev up` services on record.
+fn dev_hint(wt: &str) -> &'static str {
+    if crate::dev::has_services(Path::new(wt)) {
+        "; `./dev down --release` there stops its dev services"
+    } else {
+        ""
+    }
+}
+
 /// The processes in `wt` that `finish` may not stop and no `stop_detached` ends: all that a
 /// pane's close must take with it, or the tree stays busy.
 fn unstoppable_in(
@@ -1989,6 +2032,10 @@ async fn clear_to_close(
         for (shell, _) in &dead {
             left.remove(shell);
         }
+        // `finish` stops these, after every check (#2014).
+        for s in own_services(plan.protect.as_deref(), wt) {
+            left.retain(|p| !s.pids.contains(p));
+        }
         if let Some(mux) = c.sock
             && !left.is_empty()
         {
@@ -2017,8 +2064,9 @@ async fn clear_to_close(
                 .filter_map(|p| Some(format!("{} (pid {p})", procs.0.get(p)?.name)))
                 .collect();
             return Err(format!(
-                "{wt} has processes in it that closing the agent's pane does not end: {}; no `retire` hook judges them; nothing closed or removed",
-                who.join(", ")
+                "{wt} has processes in it that closing the agent's pane does not end: {}; no `retire` hook judges them; nothing closed or removed{}",
+                who.join(", "),
+                dev_hint(wt)
             ));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2301,6 +2349,13 @@ async fn finish_leaving(
     // that is — is stopped now, TERM then KILL after a grace. Anything else stays: a cwd in
     // the tree alone never proves ownership (an ssh shell, an editor), and with no `retire`
     // hook to judge it, a refusal.
+    // The tree's own dev services stay out of the leftover stop: they go through `dev`'s own
+    // stop, once nothing else refuses (#2014). A `retire` script judges its tree first.
+    let services = match plan.script {
+        None => own_services(plan.protect.as_deref(), wt),
+        Some(_) => Vec::new(),
+    };
+    let served: BTreeSet<u32> = services.iter().flat_map(|s| s.pids.clone()).collect();
     let mut left = crate::scan::wait_free(tree, linger()).await;
     left.retain(|pid| !leave.contains(pid));
     if !left.is_empty() {
@@ -2317,7 +2372,7 @@ async fn finish_leaving(
             let them: Vec<crate::scan::Leftover> = own
                 .into_iter()
                 .chain(test_daemons(&procs, wt, &me, plan.agent))
-                .filter(|l| !leave.contains(&l.pid))
+                .filter(|l| !leave.contains(&l.pid) && !served.contains(&l.pid))
                 .collect();
             if !them.is_empty() {
                 match crate::scan::stop_guarded(&them, wt, crate::scan::GRACE, protect).await {
@@ -2327,7 +2382,7 @@ async fn finish_leaving(
             }
         }
         let mut left = crate::scan::wait_free(tree, linger()).await;
-        left.retain(|pid| !leave.contains(pid));
+        left.retain(|pid| !leave.contains(pid) && !served.contains(pid));
         if plan.script.is_none() && !left.is_empty() {
             let mut note = match clean.text() {
                 t if t.is_empty() => String::new(),
@@ -2338,10 +2393,29 @@ async fn finish_leaving(
             }
             return Ok((
                 Outcome::Refused(Keep::plain(format!(
-                    "{wt} still has processes in it ({left:?}), and no `retire` hook judges them{note}; nothing removed"
+                    "{wt} still has processes in it ({left:?}), and no `retire` hook judges them{note}; nothing removed{}",
+                    dev_hint(wt)
                 ))),
                 clean,
             ));
+        }
+    }
+    if !services.is_empty() {
+        // What `git worktree remove` would refuse on, read before anything is stopped.
+        if let Some(why) = removal_refuses(wt, plan.reviewer) {
+            let why = Keep::work(format!("{why}; nothing removed"));
+            return Ok((Outcome::Refused(why), clean));
+        }
+        stop_services(wt, &services, &mut clean).await;
+        let mut left = crate::scan::wait_free(tree, linger()).await;
+        left.retain(|pid| !leave.contains(pid));
+        if !left.is_empty() {
+            let why = format!(
+                "{wt} still has processes in it ({left:?}) after its dev services; {}; nothing removed{}",
+                clean.stopped,
+                dev_hint(wt)
+            );
+            return Ok((Outcome::Refused(Keep::plain(why)), clean));
         }
     }
     let before = crate::scan::freeable_wait(tree).await;
@@ -2363,6 +2437,9 @@ async fn finish_leaving(
     match tree.try_exists() {
         Ok(false) => {
             clean.freed = before.map(|s| s.disk);
+            // A script's tree: what it left running is stopped once the tree is gone.
+            let after = own_services(plan.protect.as_deref(), &real);
+            stop_services(&real, &after, &mut clean).await;
             match crate::dev::forget_gone(&real) {
                 Ok(Some(crate::dev::Gone::Kept(line))) => clean.slot = Some(line),
                 Ok(_) => {}
@@ -5015,7 +5092,7 @@ mod tests {
         }
     }
     impl Fx {
-        fn plan(&self) -> Plan<'_> {
+        pub(super) fn plan(&self) -> Plan<'_> {
             Plan {
                 checkout: &self.co,
                 script: Some("x.sh"),
@@ -11197,5 +11274,189 @@ profile = "p"
         );
         let _ = unmarked.kill();
         let _ = unmarked.wait();
+    }
+}
+#[cfg(test)]
+pub(crate) mod dev_service_tests {
+    use super::tests::{Fx, fx};
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// A `dev up` service with its cwd in `cwd`: a group of its own, reaped as soon as it
+    /// ends. Its pid and recorded start.
+    pub(crate) struct Service {
+        pid: u32,
+        started: chrono::DateTime<chrono::Utc>,
+    }
+
+    impl Service {
+        pub(crate) fn start(cwd: &Path) -> Self {
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .current_dir(cwd)
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            std::thread::spawn(move || child.wait());
+            let started = crate::scan::Procs::read().0[&pid].started.unwrap();
+            Self { pid, started }
+        }
+
+        pub(crate) fn up(&self) -> bool {
+            // SAFETY: signal 0 only checks that the group exists.
+            (unsafe { libc::kill(-(self.pid as i32), 0) }) == 0
+        }
+    }
+
+    impl Drop for Service {
+        fn drop(&mut self) {
+            if self.up() {
+                // SAFETY: the group this test started and still finds running.
+                unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// The dev claims of one test, read by `dev::retire_dir` on this thread.
+    pub(crate) fn claims() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        crate::dev::TEST_DIR.set(Some(d.path().to_path_buf()));
+        d
+    }
+
+    pub(crate) fn record(dir: &tempfile::TempDir, slot: u32, root: &str, s: &Service) {
+        crate::dev::record_for_test(dir.path(), slot, root, "hub", s.pid, s.started);
+    }
+
+    /// `f`'s plan with no `retire` hook and nobody keeping anything.
+    fn plain(f: &Fx) -> Plan<'_> {
+        Plan {
+            script: None,
+            protect: Some(Box::new(|_: &crate::scan::Procs, _: u32| false)),
+            ..f.plan()
+        }
+    }
+
+    async fn refusal(plan: &Plan<'_>, wt: &str) -> String {
+        match guarded(plan, wt, None, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .0
+        {
+            Outcome::Refused(why) => why.to_string(),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retire_stops_the_recorded_service_of_the_tree_it_removes() {
+        let (f, dev) = (fx(), claims());
+        let s = Service::start(Path::new(f.wt()));
+        record(&dev, 1, f.wt(), &s);
+        let (outcome, clean) = guarded(&plain(&f), f.wt(), None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        assert_eq!(clean.stopped, "stopped dev services: hub");
+        assert!(!s.up() && !Path::new(f.wt()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_reused_pid_is_not_stopped_and_the_refusal_names_dev_down() {
+        let (f, dev) = (fx(), claims());
+        let s = Service::start(Path::new(f.wt()));
+        let earlier = s.started - chrono::Duration::seconds(60);
+        crate::dev::record_for_test(dev.path(), 1, f.wt(), "hub", s.pid, earlier);
+        let why = refusal(&plain(&f), f.wt()).await;
+        assert!(why.contains("`./dev down --release`"), "{why}");
+        assert!(s.up() && Path::new(f.wt()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_retire_refused_for_another_reason_stops_nothing() {
+        let (f, dev) = (fx(), claims());
+        let s = Service::start(Path::new(f.wt()));
+        record(&dev, 1, f.wt(), &s);
+        // Somebody else's process in the tree.
+        let other = Service::start(Path::new(f.wt()));
+        let why = refusal(&plain(&f), f.wt()).await;
+        assert!(why.contains("has processes in it"), "{why}");
+        assert!(s.up() && other.up());
+        drop(other);
+        // Uncommitted work.
+        std::fs::write(Path::new(f.wt()).join("a.txt"), "changed\n").unwrap();
+        refusal(&plain(&f), f.wt()).await;
+        assert!(s.up() && Path::new(f.wt()).exists());
+    }
+
+    #[tokio::test]
+    async fn the_read_before_a_pane_closes_allows_the_trees_own_service_and_stops_nothing() {
+        let (f, dev) = (fx(), claims());
+        let s = Service::start(Path::new(f.wt()));
+        let state = crate::state::State::default();
+        let closing = Closing {
+            state: &state,
+            host: "h",
+            agents: Vec::new(),
+            panes: Vec::new(),
+            sock: None,
+            rule: false,
+        };
+        let why = clear_to_close(&plain(&f), f.wt(), &closing).await;
+        assert!(why.is_err(), "no record: {why:?}");
+        record(&dev, 1, f.wt(), &s);
+        let cleared = clear_to_close(&plain(&f), f.wt(), &closing).await;
+        assert_eq!(cleared, Ok(Vec::new()));
+        assert!(s.up());
+    }
+
+    #[tokio::test]
+    async fn another_trees_service_and_a_kept_one_are_left_alone() {
+        let (f, dev) = (fx(), claims());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let theirs = Service::start(elsewhere.path());
+        record(&dev, 2, elsewhere.path().to_str().unwrap(), &theirs);
+        let s = Service::start(Path::new(f.wt()));
+        record(&dev, 1, f.wt(), &s);
+        let kept = s.pid;
+        let plan = Plan {
+            protect: Some(Box::new(move |_: &crate::scan::Procs, p: u32| p == kept)),
+            ..plain(&f)
+        };
+        refusal(&plan, f.wt()).await;
+        assert!(s.up() && theirs.up());
+        let (outcome, _) = guarded(&plain(&f), f.wt(), None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        assert!(!s.up() && theirs.up());
+    }
+
+    #[tokio::test]
+    async fn a_retire_script_judges_first_and_what_it_leaves_running_is_stopped_after() {
+        let (f, dev) = (fx(), claims());
+        let s = Service::start(Path::new(f.wt()));
+        record(&dev, 1, f.wt(), &s);
+        let plan = Plan {
+            protect: plain(&f).protect,
+            ..f.plan()
+        };
+        let hook = f.co.join(plan.script.unwrap());
+        let script = std::fs::read_to_string(&hook).unwrap();
+        crate::write_script(&hook, "#!/bin/sh\nexit 1\n");
+        let got = guarded(&plan, f.wt(), None, Duration::from_secs(5)).await;
+        assert!(!matches!(got, Ok((Outcome::Retired, _))), "{got:?}");
+        assert!(s.up() && Path::new(f.wt()).exists());
+        crate::write_script(&hook, &script);
+        let (outcome, clean) = guarded(&plan, f.wt(), None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        assert!(
+            clean.stopped.ends_with("stopped dev services: hub"),
+            "{clean:?}"
+        );
+        assert!(!s.up());
     }
 }
