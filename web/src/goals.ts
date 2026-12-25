@@ -1,6 +1,7 @@
 // Goals (#2130): what the hub sends the page, and what the page sends back. No DOM here.
 // Counts, waits, marks and "not looked at" mean what `src/state/goals/marks.rs` means by them.
 // An optional field or block that is absent draws as nothing: the hub fills them one by one.
+// What `src/state/goals*` does not keep needs no new event: its source is said at the field.
 // The hub counts and decides: states of tasks, waits, "does not move", "gone", order, who may
 // change the words, which decision holds. The page draws it and works none of it out again.
 // Times are RFC 3339 on the hub's clock.
@@ -29,6 +30,7 @@ export type GoalsBoard = {
 };
 
 export type GoalName = {id: string; text: string};
+/** `goneSince`: from the agent's presence. */
 export type Lead = {agent: string; goneSince?: string};
 /** The state mark beside a goal. */
 export type GoalMark = 'asking' | 'working' | 'stuck' | 'idle' | 'none';
@@ -50,7 +52,7 @@ export type GoalRow = {
   waits?: {n: number; ask?: 'close' | 'change'};
   tasks: {done: number; all: number; blocked: number};
   moved: string;
-  /** Days without a move, only for a goal that does not move. */
+  /** Days without a move, only for a goal that does not move: counted from `Goal.moved`. */
   stillDays?: number;
 };
 
@@ -93,8 +95,9 @@ export type GoalPage = {
   project: string;
   phase: 'proposed' | 'open' | 'closing' | 'reached' | 'dropped';
   /** Every `by` of this file is `you` or an agent id. */
+  /** `accepted`: from the log. */
   words: Words & {by: string; at: string; /** "you said yes" */ accepted?: boolean; /** "not accepted by you yet", with Accept. */ canAccept?: boolean};
-  /** Whether "History" shows. */
+  /** Whether "History" shows. From the log, as the history is. */
   versions: number;
   waits: number;
   /** Open questions, by the id of their Inbox card, and what each holds up. */
@@ -103,18 +106,20 @@ export type GoalPage = {
    *  the proposal's `left`. */
   closing?: {proposal: string; by: string; version: number; at: string; reached: string[]; left: {title: string; url?: string; ref?: string}[]; why?: string};
   change?: {proposal: string; by: string; at: string; why: string; on: number; diff: Compare};
-  /** The waits on the operator: "Look at PR #221". */
+  /** The waits on the operator: "Look at PR #221". `agentGone`: from the pull request's implementer. */
   forYou: {id: string; what: string; pr?: Pull; since: string; agentGone?: boolean}[];
   lead?: Lead;
   /** The yellow lines of the lead's card; absent when there is nothing to say. No `works`: the
-   *  lead has confirmed none. `toldAt` is the time of the tell to it; absent when none is found. */
+   *  lead has confirmed none. `toldAt` is the time of the tell to it, from the log; absent when
+   *  none is found. */
   behind?: {works?: number; newIn?: {was: string; now: string}[]; toldAt?: string; notLooked: number};
   said?: {text: string; at: string};
   counts: {done: number; all: number; working: number; blocked: number; todo: number; moved: string; stillDays?: number};
+  /** `followed` is false when the goal has no lead or a gone one. */
   others: {id: string; what: string; on: string; since: string; followed?: boolean}[];
   /** Grouped and ordered by the hub. */
   tasks: GoalTask[];
-  /** The newest three, and how many there are. */
+  /** The newest three, and how many there are. From the log, as every `Decision`. */
   decisions: Decision[];
   decisionsAll: number;
 };
@@ -133,6 +138,7 @@ export type GoalTask = {
   agents?: {agent: string; does: string}[];
 };
 
+/** From the log. */
 export type History = {
   text: string;
   /** Newest first; the first is current. */

@@ -4,6 +4,7 @@ import {useEffect, useRef, useState, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
+import {Divider} from '@astryxdesign/core/Divider';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
@@ -14,7 +15,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
-import {ChevronDown, ChevronLeft, ChevronUp, Plus} from 'lucide-react';
+import {ChevronRight, ChevronDown, ChevronLeft, ChevronUp, Plus} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {GOAL_PATHS, type Decision, type GoalMark, type GoalPage, type GoalRow, type GoalsBoard, type GoalTask, type Lead, type Pull} from '../goals.ts';
@@ -22,7 +23,7 @@ import {ago, brief, day, dayTime, goalAddress, headed, matches, plural, route, s
 import {usePanes} from '../OpenPane.tsx';
 import {Page} from '../Page.tsx';
 import {openStartNew, TitleStart} from '../StartNew.tsx';
-import {markOf, StateMark} from '../StateMark.tsx';
+import {markOf, StateMark, type Mark} from '../StateMark.tsx';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {Sheet, type Column} from './Sheet.tsx';
@@ -35,11 +36,17 @@ let opened: string | null = null;
 type Agents = Record<string, {state?: string; since?: string}>;
 const agentsOf = (board: Board) => board.state.agents as Agents;
 
+/** Every mark as wide as the others: the working one is smaller, and the text beside it would jump. */
+const Shape = (p: {state: Mark; label: string}) => (
+  <span style={{display: 'inline-flex', justifyContent: 'center', flexShrink: 0, width: 'var(--spacing-4)'}}>
+    <StateMark {...p} />
+  </span>
+);
 const Dim = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{children}</Text>;
 const Yellow = ({children}: {children: string}) => <Text type="supporting" display="block"><span style={{color: 'var(--color-text-yellow)'}}>{children}</span></Text>;
 const Tagged = ({label}: {label: string}) => <HStack><Token size="sm" color="yellow" label={label} /></HStack>;
-const AgentName = ({agent, to}: {agent: string; to: string | null}) => {
-  const name = <Text type="code" weight="semibold" wordBreak="break-word">{short(agent)}</Text>;
+const AgentName = ({agent, to, isGone, isStrong}: {agent: string; to: string | null; isGone?: boolean; isStrong?: boolean}) => {
+  const name = <Text type="code" weight={isStrong ? 'semibold' : undefined} color={isGone ? 'secondary' : undefined} wordBreak="break-word">{short(agent)}</Text>;
   return to ? <Link href={to}>{name}</Link> : name;
 };
 
@@ -56,7 +63,7 @@ function LeadCell({lead, noteLine, paneOf, now}: {lead?: Lead; noteLine: string 
   if (!lead) return <Tagged label="Nobody yet" />;
   return (
     <VStack gap={0.5}>
-      <AgentName agent={lead.agent} to={lead.goneSince ? null : paneOf(lead.agent)} />
+      <AgentName agent={lead.agent} to={lead.goneSince ? null : paneOf(lead.agent)} isGone={!!lead.goneSince} />
       {lead.goneSince ? <Tagged label={`Gone for ${brief(lead.goneSince, now)}`} /> : noteLine && <Yellow>{noteLine}</Yellow>}
     </VStack>
   );
@@ -69,10 +76,10 @@ const Moved = ({row, now}: {row: GoalRow; now: number}) =>
 function GoalLink({row}: {row: Pick<GoalRow, 'id' | 'text' | 'mark'>}) {
   return (
     <HStack gap={2} vAlign="start">
-      <span style={{paddingTop: 2}}><StateMark state={row.mark} label={SAYS[row.mark]} /></span>
+      <span style={{paddingTop: 'var(--spacing-0-5)'}}><Shape state={row.mark} label={SAYS[row.mark]} /></span>
       <StackItem size="fill" style={{minWidth: 0}}>
         <Link href={goalAddress(row.id)} color="primary">
-          <Text display="block" maxLines={2} wordBreak="break-word">{row.text}</Text>
+          <Text display="block" weight="medium" maxLines={2} wordBreak="break-word">{row.text}</Text>
         </Link>
       </StackItem>
     </HStack>
@@ -80,13 +87,13 @@ function GoalLink({row}: {row: Pick<GoalRow, 'id' | 'text' | 'mark'>}) {
 }
 
 const numbers = <T,>(row: (item: T) => GoalRow | undefined, now: number): Column<T & {key: string}>[] => [
-  {key: 'waits', header: 'Waits for you', width: 120, end: true, cell: item => <Text weight="semibold"><span style={{color: 'var(--color-text-orange)'}}>{row(item) ? waitsSays(row(item)!) : ''}</span></Text>},
-  {key: 'done', header: 'Tasks done', width: 110, end: true, cell: item => {
+  {key: 'waits', header: 'Waits for you', width: 120, isFixed: true, end: true, cell: item => <Text weight="semibold"><span style={{color: 'var(--color-text-orange)'}}>{row(item) ? waitsSays(row(item)!) : ''}</span></Text>},
+  {key: 'done', header: 'Tasks done', width: 104, isFixed: true, end: true, cell: item => {
     const r = row(item);
     return r && (r.tasks.all ? <Text hasTabularNumbers>{`${r.tasks.done} of ${r.tasks.all}`}</Text> : <Text color="secondary">No task yet</Text>);
   }},
-  {key: 'blocked', header: 'Blocked', width: 90, end: true, cell: item => <Text hasTabularNumbers>{row(item)?.tasks.blocked || ''}</Text>},
-  {key: 'moved', header: 'Last moved', width: 110, end: true, cell: item => row(item) && <Moved row={row(item)!} now={now} />},
+  {key: 'blocked', header: 'Blocked', width: 80, isFixed: true, end: true, cell: item => <Text hasTabularNumbers>{row(item)?.tasks.blocked || ''}</Text>},
+  {key: 'moved', header: 'Last moved', width: 112, isFixed: true, end: true, cell: item => row(item) && <Moved row={row(item)!} now={now} />},
 ];
 
 /** The same goal as a phone's row. */
@@ -95,10 +102,8 @@ function PhoneGoal({row, lead, now, isLeadNamed = true}: {row: GoalRow; lead?: L
   return (
     <ListItem
       align="first-line"
-      startContent={<StateMark state={row.mark} label={SAYS[row.mark]} />}
+      startContent={<Shape state={row.mark} label={SAYS[row.mark]} />}
       href={goalAddress(row.id)}
-     
-     
       label={<Text display="block" weight="medium" maxLines={3} textWrap="wrap" wordBreak="break-word">{row.text}</Text>}
       description={
         <VStack gap={0.5}>
@@ -146,12 +151,13 @@ function ByProject({goals, filter, paneOf, now}: ListProps) {
               </Card>
             ) : (
               <Sheet
+                isRoomy
                 filter=""
                 isWhole={isWhole}
                 rows={rows}
                 columns={[
-                  {key: 'goal', header: 'Goal', width: 370, cell: r => <GoalLink row={r} />},
-                  {key: 'lead', header: 'Lead', width: 250, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} />},
+                  {key: 'goal', header: 'Goal', width: 340, cell: r => <GoalLink row={r} />},
+                  {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} />},
                   ...numbers<GoalRow & {key: string}>(r => r, now),
                 ]}
               />
@@ -180,7 +186,7 @@ function ByLead({goals, filter, paneOf, now, board}: ListProps & {board: Board})
   if (!groups.length) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
   const mark = (lead: Lead) => {
     const state = agentsOf(board)[lead.agent]?.state;
-    return <StateMark state={markOf(state)} label={state ?? 'not up'} />;
+    return <Shape state={markOf(state)} label={state ?? 'not up'} />;
   };
   const noGoal = (since: string) => <Tagged label={`No goal, started ${ago(since, now)}`} />;
   if (isMobile) {
@@ -210,25 +216,26 @@ function ByLead({goals, filter, paneOf, now, board}: ListProps & {board: Board})
   );
   return (
     <Sheet
+      isRoomy
       filter=""
       isWhole={rows.some(r => r.row?.id === opened)}
       rows={rows}
       columns={[
-        {key: 'lead', header: 'Lead', width: 250, cell: ({lead, isFirst}) =>
+        {key: 'lead', header: 'Lead', width: 254, isFixed: true, cell: ({lead, isFirst}) =>
           isFirst && (!lead ? <Tagged label="Nobody yet" /> : (
             <HStack gap={2} vAlign="start">
-              {!lead.goneSince && <span style={{paddingTop: 2}}>{mark(lead)}</span>}
+              {!lead.goneSince && <span style={{paddingTop: 'var(--spacing-0-5)'}}>{mark(lead)}</span>}
               <VStack gap={0.5}>
-                <AgentName agent={lead.agent} to={lead.goneSince ? null : paneOf(lead.agent)} />
+                <AgentName agent={lead.agent} to={lead.goneSince ? null : paneOf(lead.agent)} isGone={!!lead.goneSince} isStrong />
                 {lead.goneSince && <Tagged label={`Gone for ${brief(lead.goneSince, now)}`} />}
               </VStack>
             </HStack>
           ))},
-        {key: 'goal', header: 'Goal', width: 370, cell: ({row, noGoalSince}) =>
+        {key: 'goal', header: 'Goal', width: 340, cell: ({row, noGoalSince}) =>
           row ? (
             <VStack gap={0.5}>
               <GoalLink row={row} />
-              {!row.lead?.goneSince && note(row) && <Yellow>{note(row)!}</Yellow>}
+              {!row.lead?.goneSince && note(row) && <div style={{paddingInlineStart: 'var(--spacing-6)'}}><Yellow>{note(row)!}</Yellow></div>}
             </VStack>
           ) : noGoalSince && noGoal(noGoalSince)},
         ...numbers<LeadRow>(r => r.row, now),
@@ -298,7 +305,7 @@ const PullLink = ({pr}: {pr: Pull}) => <ExtLink href={pr.url} type="supporting">
 function WaitsForYou({goal, board, now}: {goal: GoalPage; board: Board; now: number}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? ('md' as const) : ('sm' as const);
-  const asking = <StateMark state="asking" label="waits for you" />;
+  const asking = <Shape state="asking" label="waits for you" />;
   const rows: ReactNode[] = [];
   const by = (agent: string, at: string) => `${short(agent)} · ${ago(at, now)}`;
   if (goal.closing) rows.push(<ListItem key="close" align="first-line" startContent={asking} label={<Words>Is this goal reached?</Words>} description={<Dim>{by(goal.closing.by, goal.closing.at)}</Dim>} />);
@@ -312,6 +319,7 @@ function WaitsForYou({goal, board, now}: {goal: GoalPage; board: Board; now: num
         align="first-line"
         startContent={asking}
         label={<Words>{item.ask.question}</Words>}
+        href={isMobile ? `#inbox/${encodeURIComponent(id)}` : undefined}
         description={
           <VStack gap={0.5}>
             <Dim>
@@ -321,56 +329,67 @@ function WaitsForYou({goal, board, now}: {goal: GoalPage; board: Board; now: num
             {holds && (
               <Dim>
                 {`Holds up: ${holds.title}`}
-                {holds.url && holds.ref && <>{', '}<ExtLink href={holds.url} type="supporting">{holds.ref}</ExtLink></>}
-                {holds.pr && <>{', '}<PullLink pr={holds.pr} />{holds.pr.says ? `: ${holds.pr.says}` : ''}</>}
+                {/* A phone's whole row is a link already: a link does not stand in a link. */}
+                {holds.url && holds.ref && <>{', '}{isMobile ? holds.ref.slice(holds.ref.indexOf('#')) : <ExtLink href={holds.url} type="supporting">{holds.ref}</ExtLink>}</>}
+                {holds.pr && <>{', '}{isMobile ? `PR #${holds.pr.number}` : <PullLink pr={holds.pr} />}{holds.pr.says ? `: ${holds.pr.says}` : ''}</>}
               </Dim>
             )}
           </VStack>
         }
-        endContent={<Button size={size} variant="primary" label="Answer" href={`#inbox/${encodeURIComponent(id)}`} />}
+        endContent={isMobile ? <Icon icon={ChevronRight} color="secondary" size="sm" /> : <Button size="sm" variant="primary" label="Answer" href={`#inbox/${encodeURIComponent(id)}`} />}
       />,
     );
   }
   for (const {id, what, pr, since, agentGone} of goal.forYou) {
+    const open = pr && <Button size={size} variant="secondary" label={`Open PR #${pr.number}`} href={pr.url} target="_blank" />;
     rows.push(
       <ListItem
         key={id}
         align="first-line"
         startContent={asking}
         label={<Words>{pr ? `Look at PR #${pr.number}: ${what}` : what}</Words>}
-        description={<Dim>{`Since ${day(since)}.${agentGone ? ' Its agent is gone.' : ''}`}</Dim>}
-        endContent={pr && <Button size={size} variant="secondary" label={`Open PR #${pr.number}`} href={pr.url} target="_blank" />}
+        description={
+          <VStack gap={1.5} hAlign="start">
+            <Dim>{`Since ${day(since)}.${agentGone ? ' Its agent is gone.' : ''}`}</Dim>
+            {isMobile && open}
+          </VStack>
+        }
+        endContent={isMobile ? undefined : open}
       />,
     );
   }
   if (!rows.length) return null;
   return (
     <Section title={`Waits for you ${goal.waits}`}>
-      <Card padding={0}>
-        <List hasDividers density="spacious">{rows}</List>
-      </Card>
+      {rows.map((row, at) => (
+        <Card key={at} padding={0}>
+          <List density="spacious">{row}</List>
+        </Card>
+      ))}
     </Section>
   );
 }
 
 function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: number}) {
+  const {isMobile} = useAppShellMobile();
   const {lead, behind, said, words} = goal;
   const pane = lead && !lead.goneSince ? paneOf(lead.agent) : null;
   if (goal.phase !== 'open' && goal.phase !== 'closing' && !lead) return null;
+  const open = pane && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Open pane" href={pane} />;
   return (
     <Card padding={4}>
       <VStack gap={3}>
         <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
           <Words>
             {lead ? (
-              <><Text type="code" weight="semibold">{short(lead.agent)}</Text>{lead.goneSince ? '' : ' answers for this goal'}</>
+              <><Text type="code" weight="semibold" color={lead.goneSince ? 'secondary' : undefined}>{short(lead.agent)}</Text>{lead.goneSince ? '' : ' answers for this goal'}</>
             ) : 'Nobody answers for this goal yet'}
           </Words>
-          {pane && <Button size="sm" variant="secondary" label="Open pane" href={pane} />}
+          {!isMobile && open}
         </HStack>
         {lead?.goneSince && <Tagged label={`Gone for ${brief(lead.goneSince, now)}: nobody answers for this goal`} />}
         {behind && !lead?.goneSince && (
-          <div style={{borderInlineStart: '3px solid var(--color-text-yellow)', paddingInlineStart: 12}}>
+          <div style={{borderInlineStart: '3px solid var(--color-text-yellow)', paddingInlineStart: 'var(--spacing-3)'}}>
             {behind.works !== words.version && (
               <Text display="block" weight="semibold">
                 {behind.works ? `Works to version ${behind.works}. Version ${words.version} is current.` : `Has not confirmed version ${words.version} yet.`}
@@ -391,6 +410,7 @@ function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: num
             <Dim>{ago(said.at, now)}</Dim>
           </VStack>
         )}
+        {isMobile && open && <HStack>{open}</HStack>}
       </VStack>
     </Card>
   );
@@ -422,6 +442,9 @@ function Facts({goal, now}: {goal: GoalPage; now: number}) {
   );
 }
 
+/** A link a finger can hit. */
+const TALL = {display: 'inline-flex', alignItems: 'center', minHeight: 44, minWidth: 44} as const;
+
 const KINDS = [['blocked', 'Blocked', 'stuck'], ['working', 'In work', 'working'], ['todo', 'Not started', 'idle'], ['done', 'Done', 'done']] as const;
 const SINCE = {blocked: 'blocked', working: 'in work', todo: 'added', done: 'done'};
 /** How many of a group show before "n more". */
@@ -432,38 +455,48 @@ function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lea
   const [hasAgents, setAgents] = useState(false);
   const [open, setOpen] = useState<Partial<Record<GoalTask['kind'], boolean>>>({});
   const agents = new Set(tasks.flatMap(t => t.agents?.map(a => a.agent) ?? [])).size;
+  const when = (t: GoalTask) => `${SINCE[t.kind]} ${brief(t.since, now)}${t.kind === 'todo' || t.kind === 'done' ? ' ago' : ''}`;
   const task = (t: GoalTask, mark: 'stuck' | 'working' | 'idle' | 'done', says: string) => (
     <ListItem
       key={t.id}
       align="first-line"
-      startContent={<StateMark state={mark} label={says} />}
+      startContent={<Shape state={mark} label={says} />}
       label={<Words>{t.title}{t.notLooked && <>{' '}<Token size="sm" color="yellow" label="Not looked at" /></>}</Words>}
       description={
         <VStack gap={0.5}>
-          {(t.url || t.pr) && (
-            <Dim>
-              {t.url && t.ref && <ExtLink href={t.url} type="supporting">{t.ref}</ExtLink>}
-              {t.url && t.pr && ' · '}
-              {t.pr && <><PullLink pr={t.pr} />{t.pr.says ? `: ${t.pr.says}` : ''}</>}
-            </Dim>
+          {isMobile ? (
+            <Dim>{[when(t), t.pr?.says].filter(Boolean).join(' · ')}</Dim>
+          ) : (
+            (t.url || t.pr) && (
+              <Dim>
+                {t.url && t.ref && <ExtLink href={t.url} type="supporting">{t.ref}</ExtLink>}
+                {t.url && t.pr && ' · '}
+                {t.pr && <><PullLink pr={t.pr} />{t.pr.says ? `: ${t.pr.says}` : ''}</>}
+              </Dim>
+            )
           )}
           {t.why && <Dim>{t.why}</Dim>}
+          {isMobile && (t.url || t.pr) && (
+            <HStack gap={5} vAlign="center">
+              {t.url && t.ref && <ExtLink href={t.url} style={TALL}>{t.ref.slice(t.ref.indexOf('#'))}</ExtLink>}
+              {t.pr && <ExtLink href={t.pr.url} style={TALL}>{`PR #${t.pr.number}`}</ExtLink>}
+            </HStack>
+          )}
           {hasAgents && t.agents?.map(a => {
             const {state, since} = agentsOf(board)[a.agent] ?? {};
             const pane = paneOf(a.agent);
             return (
               <HStack key={a.agent} gap={2} vAlign="center" wrap="wrap">
-                <StateMark state={markOf(state)} label={state ?? 'not up'} />
+                <Shape state={markOf(state)} label={state ?? 'not up'} />
                 <Text type="code" color="secondary" wordBreak="break-word">{short(a.agent)}</Text>
                 <Text type="supporting" color="secondary">{[a.does, state && since ? `${state} for ${brief(since, now)}` : 'not up'].join(', ')}</Text>
                 {pane && <Link href={pane} type="supporting" style={isMobile ? {display: 'inline-flex', alignItems: 'center', minHeight: 44} : undefined}>Open pane</Link>}
               </HStack>
             );
           })}
-          {isMobile && <Dim>{`${SINCE[t.kind]} ${brief(t.since, now)}${t.kind === 'todo' || t.kind === 'done' ? ' ago' : ''}`}</Dim>}
         </VStack>
       }
-      endContent={isMobile ? undefined : <Text type="supporting" color="secondary" textWrap="nowrap">{`${SINCE[t.kind]} ${brief(t.since, now)}${t.kind === 'todo' || t.kind === 'done' ? ' ago' : ''}`}</Text>}
+      endContent={isMobile ? undefined : <Text type="supporting" color="secondary" textWrap="nowrap">{when(t)}</Text>}
     />
   );
   return (
@@ -480,7 +513,12 @@ function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lea
           const shown = open[kind] ? of : kind === 'done' ? [] : of.slice(0, CAP);
           return (
             <VStack key={kind} gap={0}>
-              {shown.length > 0 && kind !== 'done' && <div style={{padding: '8px 16px 0'}}><Dim>{`${title} ${of.length}`}</Dim></div>}
+              {kind !== tasks[0].kind && <Divider />}
+              {shown.length > 0 && kind !== 'done' && (
+                <div style={{padding: 'var(--spacing-3) var(--spacing-4) 0'}}>
+                  <Heading level={5} accessibilityLevel={3} color="secondary">{`${title} ${of.length}`}</Heading>
+                </div>
+              )}
               {shown.length > 0 && <Grow items={shown} row={t => task(t, mark, title)} />}
               {of.length > shown.length && (
                 <List density="spacious">
@@ -542,7 +580,11 @@ function OneGoal({id, board, token, now}: {id: string; board: Board; token: stri
   const paneOf = usePanes(token, goal !== null);
   const top = useRef<HTMLDivElement>(null);
   const isDrawn = goal !== null;
-  useEffect(() => void (opened = id), [id]);
+  useEffect(() => {
+    opened = id;
+    // Gone to another tab: coming to Goals later is no way back, and takes no focus.
+    return () => void (location.hash.startsWith('#goals') || (opened = null));
+  }, [id]);
   // The page opens at its top, and a screen reader at its name.
   useEffect(() => {
     if (isDrawn) top.current?.focus();
@@ -593,7 +635,7 @@ function OneGoal({id, board, token, now}: {id: string; board: Board; token: stri
           <Card padding={0}>
             <List hasDividers density="spacious">
               {goal.others.map(o => (
-                <ListItem key={o.id} align="first-line" startContent={<StateMark state="idle" label="waits" />} label={<Words>{o.what}</Words>}
+                <ListItem key={o.id} align="first-line" startContent={<Shape state="idle" label="waits" />} label={<Words>{o.what}</Words>}
                   description={<Dim>{`waits for ${o.on} since ${day(o.since)}${o.followed === false ? ', nobody follows it' : ''}`}</Dim>} />
               ))}
             </List>

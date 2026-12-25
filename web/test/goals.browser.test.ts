@@ -4,7 +4,7 @@ import {beforeEach, test} from 'node:test';
 import type {Page} from 'playwright';
 import type {Board} from '../src/board.ts';
 import {BOARD} from './fixture.ts';
-import {CHECKOUT, goalPage, WORDS, withGoals} from './goalsFixture.ts';
+import {agent, CHECKOUT, goalPage, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow, widen} from './harness.ts';
 
 let board: Board = withGoals();
@@ -12,6 +12,7 @@ let page: unknown = goalPage();
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
   if (path === '/board/goals/goal') return query?.get('id') === CHECKOUT ? page : undefined;
+  if (path === '/board/panes') return {panes: [{agent: agent('checkout-lead'), role: 'domain-lead', domain: 'storefront', host: 'studio', life: '1', state: 'working'}]};
 });
 beforeEach(() => {
   board = withGoals();
@@ -41,7 +42,7 @@ for (const options of WIDTHS) {
   test(`by project and by lead at ${width} px: every goal, its lead and what is wrong`, () =>
     open('#tab=goals&token=good', options, async tab => {
       await widen(tab);
-      await tab.getByText('8 goals, 5 things wait for you, 1 does not move, nobody answers for 2.').waitFor();
+      await tab.getByText('12 goals, 5 things wait for you, 1 does not move, nobody answers for 2.').waitFor();
       for (const words of [WORDS, 'works to version 2, version 3 is current', 'Nobody yet', 'Gone for 6h', '4 tasks not looked at since version 2']) await tab.getByText(words).first().waitFor();
       await fits(tab);
       await tab.getByRole('radio', {name: 'By lead'}).click();
@@ -60,14 +61,17 @@ for (const options of WIDTHS) {
       for (const words of ['Waits for you 2', 'What should the order button say?', 'Look at PR #221: Check addresses in Ireland', 'Works to version 2. Version 3 is current.', 'New in version 3: “two minutes” is now “a minute”.', 'Waits for others', 'Struck out: does not count']) {
         await tab.getByText(words).first().waitFor();
       }
-      // Five of a group, and the done ones folded.
-      assert.equal(await tab.getByText('Measure step 6 of').count(), 0);
-      await tab.getByText('2 more').click();
-      await tab.getByText('Measure step 7 of an order on a phone').waitFor();
+      // The numbers and the groups say the same; the done ones are folded.
+      for (const group of ['Blocked 1', 'In work 3', 'Not started 1']) await tab.getByRole('heading', {name: group}).waitFor();
       await tab.getByText('Done 9').click();
-      await tab.getByText('Done part 9 of the checkout').waitFor();
-      await tab.getByRole('button', {name: 'Show 1 agent'}).click();
+      await tab.getByText('Old checkout addresses lead to the new page').waitFor();
+      await tab.getByRole('button', {name: 'Show 5 agents'}).click();
       await tab.getByText('order-button-words').waitFor();
+      // Every press is high enough for a finger: the lead's pane, the question's, the pull request's.
+      if (width === 390) {
+        await tab.getByRole('link', {name: 'Open pane'}).first().waitFor();
+        assert.deepEqual(await small(tab), []);
+      }
       await fits(tab);
       await tab.goBack();
       await tab.waitForFunction(words => document.activeElement?.closest('li, tr')?.textContent?.includes(words), WORDS);
@@ -86,9 +90,33 @@ for (const options of WIDTHS) {
   });
 }
 
+test('a long group shows five, and the rest on a press', () => {
+  const [first] = goalPage().tasks;
+  page = {...goalPage(), tasks: Array.from({length: 40}, (_, i) => ({...first, id: `task:${i}`, kind: 'todo', title: `Measure step ${i + 1} of an order`}))};
+  return open(`#tab=goals&token=good`, PHONE, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByText('35 more').waitFor();
+    assert.equal(await tab.getByText('Measure step 6 of an order').count(), 0);
+    await tab.getByText('35 more').click();
+    await tab.getByText('Measure step 40 of an order').waitFor();
+    await fits(tab);
+  });
+});
+
+test('Back gives the row the focus; coming to Goals from another tab takes none', () =>
+  open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByRole('heading', {name: WORDS}).waitFor();
+    await tab.getByRole('link', {name: /^Tree\b/}).click();
+    await tab.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
+    await tab.getByRole('link', {name: /^Goals\b/}).click();
+    await tab.getByText('12 goals').waitFor();
+    assert.notEqual(await tab.evaluate(() => document.activeElement?.getAttribute('href')), `#goals/${CHECKOUT}`);
+  }));
+
 test('a goal the hub does not give says so and keeps asking', () =>
   open('#tab=goals&token=good', COMPUTER, async tab => {
-    await tab.getByText('8 goals').waitFor();
+    await tab.getByText('12 goals').waitFor();
     await tab.evaluate(() => void (location.hash = 'goals/goal:not-there'));
     await tab.getByText('The hub did not give this goal. Asking again.', {exact: true}).waitFor();
   }, /404/));

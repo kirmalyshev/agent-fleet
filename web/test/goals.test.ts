@@ -35,6 +35,6 @@ test('the filter looks at every word given to it', () => {
 });
 
 test('a hub that sends goals counts them beside the tab; one that sends none has no number', () => {
-  assert.equal(tabCounts(withGoals()).goals, 8);
+  assert.equal(tabCounts(withGoals()).goals, 12);
   assert.equal('goals' in tabCounts(BOARD), false);
 });

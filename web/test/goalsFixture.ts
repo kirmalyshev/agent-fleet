@@ -34,9 +34,13 @@ export function goalsBoard(): GoalsBoard {
     row('returns', 'storefront', 'Returns work without writing to support.', 0, 0, 35, {mark: 'none'}),
     row('no-downtime', 'storefront', 'The site is never down for a release.', 4, 7, H, {lead: {...lead('release-lead'), goneSince: ago(6 * H)}}),
     row('buy-without-seeing', 'storefront', 'Someone who cannot see can buy without help.', 3, 8, 6 * D, {mark: 'stuck', lead: lead('accessibility-lead'), tasks: {done: 3, all: 8, blocked: 1}, stillDays: 6}),
+    row('old-shop-off', 'storefront', 'The old shop can be switched off.', 38, 64, 25, {lead: lead('old-shop-move-lead'), tasks: {done: 38, all: 64, blocked: 2}}),
+    row('support-view', 'storefront', 'Support sees what the customer sees.', 5, 6, 3 * H, {lead: lead('support-tools-lead')}),
     row('full-price', 'storefront', LONG, 11, 22, 9 * H, {lead: lead('prices-lead'), notLooked: {tasks: 4, since: 2}, tasks: {done: 11, all: 22, blocked: 1}}),
+    row('why-they-leave', 'storefront', 'We know why people leave the basket.', 1, 5, 20 * H, {lead: lead('support-tools-lead')}),
     row('typo-search', 'search', 'A customer finds a product even with a typing mistake, also_with_a_very_long_word_that_has_nowhere_to_break_at_all_and_more.', 6, 9, 35, {mark: 'asking', lead: lead('search-lead'), waits: {n: 1}}),
     row('app-in-stores', 'shop-app', 'The app is in both app stores.', 12, 19, H, {mark: 'asking', lead: lead('store-app-lead'), waits: {n: 1, ask: 'change'}}),
+    row('basket-moves', 'shop-app', 'Nobody loses their basket when they change phones.', 2, 5, 2 * D, {lead: lead('store-app-lead')}),
   ];
   const of = (name: string) => rows.filter(r => r.lead && !r.lead.goneSince && r.lead.agent === agent(name)).map(r => r.id);
   const group = (name: string) => ({lead: lead(name), goals: of(name)});
@@ -66,8 +70,15 @@ export function withGoals(): Board {
     state: {
       ...BOARD.state,
       agents: {
-        [agent('checkout-lead')]: {state: 'working', since: ago(20)},
+        ...Object.fromEntries(
+          ['checkout-lead', 'store-app-lead', 'page-speed-lead', 'search-lead', 'stock-lead', 'support-tools-lead', 'prices-lead', 'old-shop-move-lead'].map(name => [agent(name), {state: 'working', since: ago(20)}]),
+        ),
+        [agent('accessibility-lead')]: {state: 'idle', since: ago(40)},
+        [agent('checkout-tax-rates')]: {state: 'idle', since: ago(25 * H)},
         [agent('order-button-words')]: {state: 'idle', since: ago(150)},
+        [agent('checkout-guest-order')]: {state: 'working', since: ago(12)},
+        [agent('review-233')]: {state: 'done', since: ago(40)},
+        [agent('checkout-card-field')]: {state: 'working', since: ago(48)},
       },
     },
     inbox: [{id: 'q1', blocks: true, ask: {by: agent('checkout-lead'), question: 'What should the order button say?', since: ago(2 * H)}}],
@@ -97,19 +108,22 @@ export function goalPage(): GoalPage {
     forYou: [{id: 'w1', what: 'Check addresses in Ireland', pr: pull(221), since: ago(3 * D), agentGone: true}],
     lead: lead('checkout-lead'),
     behind: {works: 2, newIn: [{was: 'two minutes', now: 'a minute'}], toldAt: ago(44), notLooked: 5},
-    said: {text: 'Address, delivery and card are on one page now.', at: ago(2 * H)},
+    said: {text: 'Address, delivery and card are on one page now. The words on the order button wait for you; tax waits for the rates of two countries.', at: ago(2 * H)},
     counts: {done: 9, all: 14, working: 3, blocked: 1, todo: 1, moved: ago(50)},
     others: [{id: 'w2', what: 'A test account for card payments', on: 'the bank', since: ago(4 * D), followed: false}],
     tasks: [
-      task(209, 'blocked', 'Tax for all five countries on the one page', 26 * H, {why: 'The tax rates for two countries are not in the shared list yet.'}),
-      task(212, 'working', 'The order button says what happens next', 6 * H, {pr: pull(231, 'checks pass'), agents: [{agent: agent('order-button-words'), does: 'writes the code'}]}),
-      ...Array.from({length: 7}, (_, i) => task(300 + i, 'todo', `Measure step ${i + 1} of an order on a phone`, 2 * D, i ? {} : {notLooked: true})),
-      ...Array.from({length: 9}, (_, i) => task(180 + i, 'done', `Done part ${i + 1} of the checkout`, (i + 1) * D)),
+      task(209, 'blocked', 'Tax for all five countries on the one page', 26 * H, {why: 'The tax rates for two countries are not in the shared list yet.', agents: [{agent: agent('checkout-tax-rates'), does: 'writes the code'}]}),
+      task(212, 'working', 'The order button says what happens next', 6 * H, {pr: pull(231, 'checks pass, ready to merge once you choose'), agents: [{agent: agent('order-button-words'), does: 'writes the code'}]}),
+      task(214, 'working', 'Pay without an account, and keep the order by e-mail', 3 * H, {pr: pull(233, 'in review, one change asked for'), agents: [{agent: agent('checkout-guest-order'), does: 'writes the code'}, {agent: agent('review-233'), does: 'reviews the pull request'}]}),
+      task(216, 'working', 'Card field: say what is wrong while it is typed', 50, {agents: [{agent: agent('checkout-card-field'), does: 'writes the code'}]}),
+      task(219, 'todo', 'Measure how long an order takes on a phone', 2 * D),
+      ...['One address form for delivery and billing', 'Delivery price before the last step', 'Remove the second “review your order” page', 'Keep the basket when the payment page comes back', 'Phone keyboard: numbers for the card, letters for the name', 'Errors stand beside the field they are about', 'The basket can be changed on the payment page', 'Payment with the phone’s own wallet', 'Old checkout addresses lead to the new page'].map((title, i) => task(180 + i * 3, 'done', title, (i + 1) * D)),
     ],
     decisions: [
       {id: 'd1', words: 'Keep paying by invoice, but only for firms.', noted: {by: agent('checkout-lead'), said: 'chat'}, at: ago(2 * H), version: 2, changes: {at: ago(6 * D), question: 'Pay by invoice: keep it?', words: 'Drop it.'}},
-      {id: 'd2', words: 'No gift cards on the first day.', noted: {by: agent('checkout-lead'), said: 'chat'}, at: ago(4 * H), struck: {id: 's1', at: ago(3 * H)}},
+      {id: 'd2', words: 'No gift cards on the first day.', noted: {by: agent('checkout-lead'), said: 'chat'}, at: ago(4 * H), struck: {id: 's1', at: ago(3 * H)}, version: 2},
+      {id: 'd3', question: 'Which countries must work on the first day?', words: 'All five. Do not start with one.', noted: {by: agent('checkout-lead'), said: 'chat'}, at: ago(D), version: 2},
     ],
-    decisionsAll: 2,
+    decisionsAll: 7,
   };
 }
