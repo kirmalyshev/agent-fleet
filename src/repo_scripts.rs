@@ -169,6 +169,57 @@ pub fn report(found: &[(Script, Found)]) -> String {
     out
 }
 
+/// A script longer than this, beside a `dev` that cleans, likely repeats that tool (#2027).
+const LONG_SCRIPT_LINES: usize = 30;
+
+/// Whether the text of a `dev` has a `clean` subcommand, as far as its lines tell: a case arm,
+/// a quoted name or a function.
+fn has_clean(dev: &str) -> bool {
+    dev.lines().map(str::trim).any(|l| {
+        !l.starts_with('#')
+            && (l.starts_with("clean)")
+                || l.starts_with("clean|")
+                || [
+                    "|clean)",
+                    "|clean|",
+                    "\"clean\"",
+                    "'clean'",
+                    "clean()",
+                    "cmd_clean",
+                    "def clean",
+                ]
+                .iter()
+                .any(|p| l.contains(p)))
+    })
+}
+
+/// The warnings of `repo check`: each `.agent-fleet/*.sh` of `checkout` that is long while its
+/// `./dev` has `clean`.
+pub fn long_scripts(checkout: &Path) -> String {
+    if !std::fs::read_to_string(checkout.join("dev")).is_ok_and(|d| has_clean(&d)) {
+        return String::new();
+    }
+    let mut long: Vec<(String, usize)> = std::fs::read_dir(checkout.join(".agent-fleet"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let lines = std::fs::read_to_string(e.path()).ok()?.lines().count();
+            (name.ends_with(".sh") && lines > LONG_SCRIPT_LINES).then_some((name, lines))
+        })
+        .collect();
+    long.sort();
+    long.iter()
+        .map(|(name, lines)| {
+            format!(
+                "  warning: .agent-fleet/{name} is {lines} lines and likely repeats `./dev clean`: \
+                 call `./dev`, and add what it lacks there\n"
+            )
+        })
+        .collect()
+}
+
 /// The repositories `repo check` looks at: the connected ones, and `here`, the slug and top of
 /// the checkout one stands in, when the file does not name it. With `one`, that one alone.
 pub fn to_check(
@@ -369,6 +420,23 @@ mod tests {
         let a = to_check(file.clone(), here("o/a"), Some("o/a"));
         assert_eq!(a["o/a"], PathBuf::from("/a"));
         assert!(to_check(file, here("o/b"), Some("o/c")).is_empty());
+    }
+
+    #[test]
+    fn a_long_script_beside_a_dev_that_cleans_is_warned_of() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |rel: &str| d.path().join(rel);
+        std::fs::create_dir(at(".agent-fleet")).unwrap();
+        std::fs::write(at(".agent-fleet/lib.sh"), "x\n".repeat(31)).unwrap();
+        std::fs::write(at(".agent-fleet/retire.sh"), "x\n".repeat(30)).unwrap();
+        std::fs::write(at(".agent-fleet/brief.md"), "x\n".repeat(99)).unwrap();
+        assert_eq!(long_scripts(d.path()), "", "no dev");
+        std::fs::write(at("dev"), "# clean) is not here\ncargo clean\n").unwrap();
+        assert_eq!(long_scripts(d.path()), "", "a dev with no clean");
+        std::fs::write(at("dev"), "case $1 in\n  clean) rm -r out ;;\nesac\n").unwrap();
+        let said = long_scripts(d.path());
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains(".agent-fleet/lib.sh is 31 lines"), "{said}");
     }
 
     #[test]
