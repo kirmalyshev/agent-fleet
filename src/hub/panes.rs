@@ -21,7 +21,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{OnceCell, mpsc, watch};
 
 use super::{Scope, Shared, Tokens, error, operator_only, reject};
 use crate::event::AgentState;
@@ -409,13 +409,14 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
     let (typed, mut inputs) = mpsc::channel::<(Input, Option<u64>)>(1024);
-    // Apart from the input task, so a probe's answer never waits for a pane call. One waiting
-    // is enough: the page asks again with a new number.
-    let (probe, mut probes) = mpsc::channel(1);
+    // Apart from the input task, so a probe's answer never waits for a pane call. Only the newest
+    // waits: the page asks several at once and listens for the last one's number.
+    let (probe, mut probes) = watch::channel(None);
     let prober = {
         let out = out.clone();
         async move {
-            while let Some(n) = probes.recv().await {
+            while probes.changed().await.is_ok() {
+                let n = *probes.borrow_and_update();
                 let said = json!({ "type": "probed", "n": n }).to_string();
                 if out.send(Message::Text(said.into())).await.is_err() {
                     return;
@@ -432,7 +433,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                     && let Ok(Sent { n, input }) = serde_json::from_str(&text)
                 {
                     if matches!(input, Input::Probe) {
-                        let _ = probe.try_send(n);
+                        let _ = probe.send(n);
                     } else if typed.send((input, n)).await.is_err() {
                         return;
                     }

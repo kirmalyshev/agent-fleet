@@ -120,8 +120,13 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
         onHeard(message);
         return move({state: 'live'});
       }
-      // Said in its own words: it is not unconfirmed any more.
-      if (message.type === 'refused' && message.n !== undefined) pending = pending.filter(p => p.n !== message.n);
+      // Said in the hub's own words, so none of it is unconfirmed. All up to the number: letters
+      // joined into one write are refused under the last one's, and what was written was said first.
+      const {type} = message;
+      if (type === 'refused' && message.n !== undefined) {
+        const upTo = message.n;
+        pending = pending.filter(p => p.n > upTo);
+      }
       if (message.type === 'gone') move({state: 'gone', why: message.why});
       onHeard(message);
     }

@@ -188,6 +188,19 @@ test('a refused input is said once, by the hub’s own words', () => {
   assert.deepEqual(unsent, []);
 });
 
+// The hub joins letters typed in a row into one write, and its refusal names the last of them.
+test('a refusal covers every letter of the joined write it names', () => {
+  const {socket, sockets, last, up, said, unsent} = view();
+  up();
+  for (const letter of 'abc') socket.send(text(letter));
+  last().hub({type: 'refused', reason: 'no agent', n: said()[2].n});
+  pass(60_000);
+  assert.equal(said().length, 3, 'no probe');
+  assert.equal(sockets.length, 1);
+  last().end();
+  assert.deepEqual(unsent, []);
+});
+
 test('what is typed while the pane is not live is said unsent and kept for no later', () => {
   const {socket, last, up, said, unsent} = view();
   up();

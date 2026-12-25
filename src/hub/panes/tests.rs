@@ -538,6 +538,19 @@ async fn numbered_input_is_confirmed_once_written_and_a_refused_one_is_named() {
     assert_eq!(next(&mut socket).await, json!({"type": "probed", "n": 4}));
 }
 
+/// The page's three signs of a return can fire at once, and it waits for the last one's answer.
+#[tokio::test]
+async fn of_probes_sent_at_once_the_newest_is_answered() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    for n in 1..=3 {
+        let probe = json!({"type": "probe", "n": n}).to_string();
+        socket.feed(Ws::Text(probe.into())).await.unwrap();
+    }
+    socket.flush().await.unwrap();
+    while next(&mut socket).await != json!({"type": "probed", "n": 3}) {}
+}
+
 /// An older page numbers nothing and is told of nothing new after the hello it ignores.
 #[tokio::test]
 async fn unnumbered_input_is_not_confirmed() {
