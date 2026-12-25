@@ -27,6 +27,42 @@ use crate::state::State;
 /// and escaping can make a byte six.
 const TEXT_MAX: usize = 4096;
 
+/// How long a running batch waits for a hub that does not answer: each of its merges moves
+/// main, and the hub then updates and restarts.
+pub(crate) const HUB_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `read`, again every `pause` while nothing answers, for at most `bound`. Every other error is
+/// the answer.
+pub(crate) async fn when_up<T, F, Fut>(
+    bound: std::time::Duration,
+    pause: std::time::Duration,
+    say: &(dyn Fn(String) + Sync),
+    read: F,
+) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let start = std::time::Instant::now();
+    let mut told = false;
+    loop {
+        match read().await {
+            Err(e)
+                if start.elapsed() < bound
+                    && e.downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_connect() || e.is_timeout()) =>
+            {
+                if !told {
+                    say(format!("batch: waiting for the hub ({e:#})"));
+                    told = true;
+                }
+                tokio::time::sleep(pause).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// A change under one of these is judged by the base's copy, so the PRs stacked on it would be
 /// checked by the old one: such a PR goes alone.
 const ALONE: [&str; 4] = [
@@ -351,6 +387,10 @@ struct Runner<'a, H: Hub> {
     /// merge left. `None` before the first stack.
     expect: Option<String>,
     report: String,
+    /// The PRs of the newest red stack.
+    red: Vec<u64>,
+    /// Gate runs beside the table's rounds: a PR run alone before it is blamed.
+    alone: u32,
     ran: Ran,
 }
 
@@ -405,11 +445,13 @@ pub(crate) async fn run<H: Hub>(
         stack: BTreeMap::new(),
         expect: None,
         report: String::new(),
+        red: Vec::new(),
+        alone: 0,
         ran: Ran::default(),
     };
     match r.drive().await {
         Ok(()) => {
-            r.ran.checks = r.table.round;
+            r.ran.checks = r.table.round + r.alone;
             r.ran.flakes = r.table.flakes.clone();
             Ok(r.ran)
         }
@@ -472,11 +514,31 @@ impl<H: Hub> Runner<'_, H> {
         Ok(m.context("not a member")?.sha.clone())
     }
 
-    /// Builds the stack of the first `n` queued PRs on the base as it is and runs the gate on
-    /// its tip. One that conflicts is left out instead.
+    /// The stack of the first `n` queued PRs on the base as it is, run through the gate.
     async fn check(&mut self, n: usize) -> Result<()> {
         let prs = self.table.queued()[..n].to_vec();
-        let tip = fetch(&self.co, &self.base, &prs).await?;
+        let Some((state, tip, tree)) = self.build(&prs).await? else {
+            return Ok(());
+        };
+        let round = self.table.round + 1;
+        self.step(BatchStep::Checking {
+            round,
+            prs: prs.clone(),
+            tree: tree.clone(),
+        })
+        .await?;
+        (self.say)(format!("batch: check {round}: the stack of {prs:?}"));
+        let ok = self.gate(&state, &prs, &tip, &tree).await?;
+        if !ok {
+            self.red = prs;
+        }
+        self.step(BatchStep::Checked { round, ok }).await
+    }
+
+    /// Stacks `prs` on the base as it is: the state it was built from, its tip and the tip's
+    /// tree. `None`: one conflicts, and was left out instead.
+    async fn build(&mut self, prs: &[u64]) -> Result<Option<(State, String, String)>> {
+        let tip = fetch(&self.co, &self.base, prs).await?;
         let mut prev = tip.clone();
         let mut before = tree_of(&self.co, &tip).await?;
         if self.expect.as_ref().is_some_and(|t| *t != before) {
@@ -488,7 +550,7 @@ impl<H: Hub> Runner<'_, H> {
         self.expect = Some(before.clone());
         let state = self.hub.state().await?;
         self.stack.clear();
-        for &pr in &prs {
+        for &pr in prs {
             let sha = self.sha_of(pr)?;
             let a = self.s.ask(pr, &sha, &state);
             // The head as it is now: a batch's own rebuild has not moved it yet.
@@ -497,9 +559,8 @@ impl<H: Hub> Runner<'_, H> {
                 Ok(t) => t,
                 Err(e) => {
                     let why = format!("CONFLICTS with {} and the PRs under it: {e}", self.base);
-                    (self.say)(format!("#{pr} left out: {why}"));
-                    let why = crate::cmdline::tail_bytes(&why, TEXT_MAX);
-                    return self.step(BatchStep::LeftOut { pr, why }).await;
+                    self.leave_out(pr, &why).await?;
+                    return Ok(None);
                 }
             };
             let message = format!("batch: #{pr}");
@@ -513,17 +574,13 @@ impl<H: Hub> Runner<'_, H> {
             );
             before = tree;
         }
-        let tree = before;
-        let round = self.table.round + 1;
-        self.step(BatchStep::Checking {
-            round,
-            prs: prs.clone(),
-            tree: tree.clone(),
-        })
-        .await?;
-        (self.say)(format!("batch: check {round}: the stack of {prs:?}"));
-        let ok = self.gate(&state, &prs, &prev, &tree).await?;
-        self.step(BatchStep::Checked { round, ok }).await
+        Ok(Some((state, prev, before)))
+    }
+
+    async fn leave_out(&mut self, pr: u64, why: &str) -> Result<()> {
+        (self.say)(format!("#{pr} left out: {why}"));
+        let why = crate::cmdline::tail_bytes(why, TEXT_MAX);
+        self.step(BatchStep::LeftOut { pr, why }).await
     }
 
     /// Ok(false) only when a step of the gate failed on the stack: everything else that goes
@@ -606,7 +663,26 @@ impl<H: Hub> Runner<'_, H> {
         Ok(())
     }
 
+    /// A red stack that held more PRs than this one proves nothing about it by itself: the
+    /// gate compares with the base and asks things of single PRs, so it runs alone first.
     async fn blame(&mut self, pr: u64) -> Result<()> {
+        if self.red.len() > 1 {
+            let others: Vec<String> = self
+                .red
+                .iter()
+                .filter(|n| **n != pr)
+                .map(|n| format!("#{n}"))
+                .collect();
+            let Some((state, tip, tree)) = self.build(&[pr]).await? else {
+                return Ok(());
+            };
+            (self.say)(format!("batch: #{pr} alone, before it is blamed"));
+            self.alone += 1;
+            if self.gate(&state, &[pr], &tip, &tree).await? {
+                let why = format!("red only together with {}", others.join(" "));
+                return self.leave_out(pr, &why).await;
+            }
+        }
         let report = crate::cmdline::tail_bytes(&self.report, TEXT_MAX);
         let under = self.ran.merged.clone();
         let sha = self.sha_of(pr)?;
@@ -789,7 +865,8 @@ mod tests {
                 &work.join("gate.sh"),
                 &format!(
                     "#!/bin/sh\necho \"$AGENT_FLEET_MERGE_STACK\" >> {d}/gated\n\
-                     if git cat-file -e \"$1:broken\" 2>/dev/null; then\n\
+                     pair() {{ [ -f {d}/pair ] && case \"$AGENT_FLEET_MERGE_STACK\" in \"1:\"*\" 2:\"*) ;; *) false ;; esac; }}\n\
+                     if pair || git cat-file -e \"$1:broken\" 2>/dev/null; then\n\
                      echo 'MERGE GATE: cargo test failed on the merge result' >&2; exit 1; fi\n\
                      echo \"merge gate: passed tree $(git rev-parse \"$1^{{tree}}\")\"\n",
                     d = d.display()
@@ -988,6 +1065,52 @@ esac
             panic!("{b:?}");
         };
         assert!(report.contains("cargo test failed"), "{report}");
+    }
+
+    /// The gate judges more than the tree: #1 and #2 are red together, each is green alone.
+    #[tokio::test]
+    async fn a_pr_red_only_in_company_is_left_out_and_not_blamed() {
+        let f = Fleet::new(&[(1, "a"), (2, "b")]);
+        std::fs::write(f.dir.path().join("pair"), "").unwrap();
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.merged, ran.broke), (vec![1], vec![]), "{said:?}");
+        // [1,2] twice, [1] once, then #2 alone.
+        assert_eq!(ran.checks, 4, "{said:?}");
+        let h = f.hub.0.lock().unwrap();
+        let b = h.0.batches.values().next().unwrap();
+        let why = "red only together with #1".to_string();
+        assert_eq!(b.members[1].state, MemberState::LeftOut { why });
+        assert!(!h.1.iter().any(|k| matches!(k, Known::MsgSent(_))));
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_restarts_is_waited_for_and_only_so_long() {
+        // A port nothing listens on: the error a restarting hub gives.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/");
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let read = |up_at: u32| {
+            let (url, tries) = (url.clone(), &tries);
+            async move {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < up_at {
+                    reqwest::Client::new().get(url).send().await?;
+                }
+                Ok(())
+            }
+        };
+        let (second, quiet) = (std::time::Duration::from_secs(1), |_| {});
+        let pause = std::time::Duration::from_millis(1);
+        when_up(second * 30, pause, &quiet, || read(3))
+            .await
+            .unwrap();
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let gone = when_up(second / 50, pause, &quiet, || read(u32::MAX)).await;
+        assert!(gone.is_err());
     }
 
     #[tokio::test]

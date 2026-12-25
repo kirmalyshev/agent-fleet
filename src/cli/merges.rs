@@ -380,12 +380,18 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+const HUB_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The hub as a batch's runner reads and writes it.
 struct BatchHub<'a>(&'a Ctx);
 
 impl merge::stack::Hub for BatchHub<'_> {
+    /// The hub's own state, never the replica's: waited for while it restarts.
     async fn state(&self) -> Result<State> {
-        self.0.state().await
+        let client = self.0.client()?;
+        let say = |l: String| eprintln!("{l}");
+        let read = || client.state();
+        merge::stack::when_up(merge::stack::HUB_WAIT, HUB_PAUSE, &say, read).await
     }
 
     async fn write(&self, re: Option<&str>, body: Known) -> Result<String> {
@@ -412,10 +418,12 @@ async fn merge_batch(ctx: &Ctx, repo: &str, max: usize, dry_run: bool) -> Result
         move || {
             let client = client.clone();
             Box::pin(async move {
-                match client {
-                    Some(c) => c.state().await.ok(),
-                    None => None,
-                }
+                let client = client?;
+                let say = |l: String| eprintln!("{l}");
+                let read = || client.state();
+                merge::stack::when_up(merge::stack::HUB_WAIT, HUB_PAUSE, &say, read)
+                    .await
+                    .ok()
             })
                 as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
         }

@@ -3894,6 +3894,8 @@ Every step but `stopped` is taken only from the writer of the `started`.
 `agent-fleet merge --batch <owner/repo> [--max 4] [--dry-run]` runs one, on the merge host, from
 the repository's connected checkout.
 
+- **A READY verdict means the PR may merge now:** a batch takes every one it finds. Whoever
+  holds a PR back (the wire rule, a workflow) gives the verdict when it may go.
 - **Gathered:** open PRs of the repository with a kept `ready` that pass every rule of a single
   merge that needs no gate, with green required checks, no draft, and not already blamed by a
   batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
@@ -3911,11 +3913,16 @@ the repository's connected checkout.
   after it the base must have that tree. Else the batch stops: a merge that is not the batch's
   voids the proof.
 - **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
-  parts merging at once; that PR's implementer is told `CHANGES` with the end of the gate's
+  parts merging at once. If the last red stack held more than that PR, the gate first runs on it
+  alone on the base as it is: the gate also compares with the base and asks things of single PRs
+  (the replay's line). Green alone, it is left out (`red only together with #n`) and nobody is
+  told; such a pair costs the red rounds. Red, that PR's implementer is told `CHANGES` with the end of the gate's
   output (4 KiB). No verdict is written. A batch leaves a blamed PR out until its head moves;
   a plain `merge` of it still runs, which is the way on when the gate failed for the host's
   reasons (a host that fails every check gets each PR blamed in turn). A gate that did not fail a step (a timeout, a fetch, a
   script that does not know stacks) stops the batch and blames nobody.
+- **The hub restarts** after each merge moved main. The runner waits up to 10 minutes for its
+  state, never taking the replica's; what it writes meanwhile is spooled.
 - **A dead runner:** it holds a lock on `agent-fleet-batch.lock` in the checkout's git common dir
   while it lives. Its host ends an open batch of its own runners whose lock is free
   (`stopped`), and so does the next batch of the repository. A batch leaves nothing else on disk:
