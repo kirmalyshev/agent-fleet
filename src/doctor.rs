@@ -922,7 +922,6 @@ pub const TARGET_MAX: u64 = 5 << 30;
 /// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
 /// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
 /// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
-/// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
 /// #1968: the agents whose program runs an older version than the one installed. `looked` is
 /// what this machine shows now (`behind::look`); an agent not in it is as its host sampled it.
 pub fn behind_findings(s: &State, looked: &BTreeMap<String, Option<Behind>>) -> Vec<Finding> {
@@ -946,6 +945,7 @@ pub fn behind_findings(s: &State, looked: &BTreeMap<String, Option<Behind>>) -> 
         .collect()
 }
 
+/// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
 pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
     s.context
         .iter()

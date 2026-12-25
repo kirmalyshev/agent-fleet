@@ -47,9 +47,9 @@ fn versioned(pid: u32) -> Option<(&'static Program, PathBuf)> {
 }
 
 /// Looks at the processes of this machine: for each agent of `host` whose program's process it
-/// finds, what that is behind, `None` when nothing. An agent it cannot find is left out. The process is the one that
-/// carries the agent's herdr pane and has no other such process above it: a `claude -p` the
-/// agent started is below. With two of them side by side it says nothing.
+/// finds, what that is behind, `None` when nothing. An agent it cannot find is left out. The
+/// process is the one that carries the agent's herdr pane and has no other such process above
+/// it: a `claude -p` the agent started is below. With two of them side by side it says nothing.
 pub(crate) fn look(state: &State, host: &str, procs: &Procs) -> BTreeMap<String, Option<Behind>> {
     let mut found: BTreeMap<(String, String, String), Vec<(u32, Versioned)>> = BTreeMap::new();
     for &pid in procs.0.keys() {
