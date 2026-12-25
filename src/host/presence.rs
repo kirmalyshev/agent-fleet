@@ -527,10 +527,7 @@ impl Host {
         // After a herdr restart the shell is in a new pane: the program ended all the same.
         self.ended(&agent);
         self.publish_cleared(&agent).await;
-        let resume = match sess.kind.as_str() {
-            "codex" => format!("codex resume {}", sess.id),
-            k => format!("{k} --resume {}", sess.id),
-        };
+        let resume = crate::program::start::resume_command(&sess.kind, &sess.id);
         let name = short(&agent);
         let text = format!(
             "{name} is back at its shell in {pane} after a herdr restart; nothing was started. Resume it with: herdr pane run {pane} '{resume}'"

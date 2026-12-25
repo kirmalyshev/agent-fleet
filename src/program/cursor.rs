@@ -1,7 +1,11 @@
 //! Cursor's CLI.
 
+use anyhow::Result;
+
+use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
-use super::{Compaction, Program};
+use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
+use super::{Compaction, Offer, Program};
 
 /// It runs on its own bundled node, so both process tables give it this name
 /// (`kill::name_program`).
@@ -10,7 +14,7 @@ pub(crate) const CURSOR: &str = "cursor-agent";
 pub(super) const PROGRAM: Program = Program {
     kind: "cursor",
     process: CURSOR,
-    offered: true,
+    offered: Offer::Alone,
     queues_input: false,
     compaction: Compaction::Before,
     cache_dir: Some("cursor"),
@@ -22,6 +26,25 @@ pub(super) const PROGRAM: Program = Program {
         typed: None,
         box_closed: false,
         lines: &USUAL,
+    },
+    start: Start {
+        setup: Setup::Untouched,
+        home: None,
+        before_brief: BeforeBrief::NoBlockingScreen,
+        args: Some(args),
+        log_flag: None,
+        resume: None,
+        resume_word: "--resume",
+        coordinator: Coordinator::Args(coordinator),
+        t3code: None,
+    },
+    account: Account {
+        quota: Quota::Unread,
+        gate: Gate::Spent,
+        shared_rate_limit: false,
+        account_per_home: false,
+        endpoint: None,
+        sessions: Sessions::Unknown,
     },
 };
 
@@ -68,6 +91,17 @@ fn cursor_trust_dialog(lines: &[String]) -> bool {
         options.iter().any(|l| l.contains("trust this workspace"))
             && options.iter().any(|l| l.contains("quit"))
     }
+}
+
+/// Every fresh worktree is a folder it has not seen, and it asks to trust it.
+fn args(at: &At<'_>) -> Result<Vec<String>> {
+    let given = at.args.iter().any(|a| a == "--trust");
+    Ok((!given).then(|| "--trust".into()).into_iter().collect())
+}
+
+/// It has no flag for a system prompt: the rules open its first message.
+fn coordinator(prompt: String, opening: &str) -> Vec<String> {
+    vec![format!("{prompt}\n\n{opening}")]
 }
 
 #[cfg(test)]

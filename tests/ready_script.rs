@@ -80,6 +80,11 @@ fn a_worktree_keeps_its_own_target_and_a_shared_one_is_dropped() {
             parsed["profile"][p]["debug"].as_str(),
             Some("line-tables-only")
         );
+        // Third-party crates, which nobody debugs here, carry none (#1829).
+        assert_eq!(
+            parsed["profile"][p]["package"]["*"]["debug"].as_bool(),
+            Some(false)
+        );
     }
 }
 

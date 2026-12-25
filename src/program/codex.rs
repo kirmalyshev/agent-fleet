@@ -1,15 +1,22 @@
 //! OpenAI's Codex CLI.
 
-use chrono::{DateTime, Duration, Utc};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
+use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
+use serde_json::Value;
+
+use super::account::{Account, Endpoint, Gate, Quota, QuotaFile, Sessions, ts};
 use super::screen::{Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows};
-use super::{Compaction, Program};
-use crate::event::{AgentState, StuckCause};
+use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
+use super::{Compaction, Offer, Program};
+use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const CODEX: Program = Program {
     kind: "codex",
     process: "codex",
-    offered: true,
+    offered: Offer::Rules,
     queues_input: false,
     compaction: Compaction::Before,
     cache_dir: Some("codex"),
@@ -21,6 +28,31 @@ pub(super) const CODEX: Program = Program {
         typed: Some(typed),
         box_closed: false,
         lines: &LINES,
+    },
+    start: Start {
+        setup: Setup::Codex,
+        home: Some(("CODEX_HOME", ".codex")),
+        before_brief: BeforeBrief::NoBlockingScreen,
+        args: Some(args),
+        log_flag: None,
+        resume: Some(resume),
+        resume_word: "resume",
+        coordinator: Coordinator::No,
+        t3code: Some("codex"),
+    },
+    account: Account {
+        quota: Quota::File(QuotaFile {
+            dir: sessions,
+            name: ("", "jsonl"),
+            last: Some(256 * 1024),
+            read: quota,
+            refresh: None,
+        }),
+        gate: Gate::Spent,
+        shared_rate_limit: false,
+        account_per_home: false,
+        endpoint: Some(endpoint),
+        sessions: Sessions::Unknown,
     },
 };
 
@@ -232,12 +264,114 @@ pub(crate) fn limit_reset(
     try_again_at(&notice, now, tz)
 }
 
+/// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
+/// worktree never is: the brief would land on the dialog. Trust the worktree for this run only;
+/// an inline table keys the path whole, where a dotted `-c` key splits it at its dots. The table
+/// replaces codex's own `projects` for the run, so the path is keyed as given and as resolved:
+/// codex looks up its cwd, which is the real path when the given one runs through a symlink.
+/// An outdated codex also asks to update before its prompt, and the brief would wait on that
+/// dialog until the spawn times out: the check is off for the run.
+fn args(at: &At<'_>) -> Result<Vec<String>> {
+    let keys: BTreeSet<String> = [at.tree.to_string(), at.real.clone()].into();
+    let table: Vec<String> = keys
+        .into_iter()
+        .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
+        .collect();
+    Ok(vec![
+        "-c".into(),
+        format!("projects={{{}}}", table.join(",")),
+        "-c".into(),
+        "check_for_update_on_startup=false".into(),
+    ])
+}
+
+/// `resume` is a word of its own there, before the arguments, with the session's id or `--last`.
+fn resume(session: &str, args: &[String]) -> Vec<String> {
+    let mut rest = args.iter().peekable();
+    if rest.next_if(|a| *a == "resume").is_some() {
+        rest.next_if(|a| !a.starts_with('-') || *a == "--last");
+    }
+    let rest: Vec<String> = rest.cloned().collect();
+    let mut out = vec!["resume".to_string(), session.to_string()];
+    out.extend(kept(&rest, |_| Old::Keep));
+    out
+}
+
+/// `$CODEX_HOME/sessions`, default `~/.codex/sessions`: a session's log per run.
+fn sessions() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| crate::tmpdir::home().map(|h| h.join(".codex")))
+        .map(|d| d.join("sessions"))
+}
+
+/// The provider its `-c` arguments choose: a later one wins.
+fn endpoint(args: &[String], _: &BTreeMap<String, String>) -> Option<Endpoint> {
+    let set = |key: &str| {
+        args.iter().rev().find_map(|a| {
+            let (k, v) = a.split_once('=')?;
+            (k == key).then(|| v.trim_matches(['"', '\'']).to_string())
+        })
+    };
+    let provider = set("model_provider")?;
+    Some(Endpoint {
+        url: set(&format!("model_providers.{provider}.base_url"))?,
+        key_var: set(&format!("model_providers.{provider}.env_key"))?,
+    })
+}
+
+fn window_name(minutes: u64) -> String {
+    match minutes {
+        300 => "5h".into(),
+        1440 => "day".into(),
+        10080 => "week".into(),
+        n => format!("{n}m"),
+    }
+}
+
+/// The last token count in a session's log.
+fn quota(host: &str, tail: &str) -> Option<AgentQuota> {
+    for line in tail.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let rl = &v["payload"]["rate_limits"];
+        if v["type"] != "event_msg" || v["payload"]["type"] != "token_count" || !rl.is_object() {
+            continue;
+        }
+        let read_at = ts(&v["timestamp"])?;
+        let windows: Vec<QuotaWindow> = ["primary", "secondary"]
+            .iter()
+            .filter_map(|k| {
+                let w = &rl[k];
+                Some(QuotaWindow {
+                    name: window_name(w["window_minutes"].as_u64()?),
+                    used_pct: w["used_percent"].as_f64()?,
+                    resets_at: ts(&w["resets_at"]),
+                })
+            })
+            .collect();
+        if !windows.is_empty() {
+            return Some(AgentQuota {
+                host: host.into(),
+                kind: "codex".into(),
+                windows,
+                plan: rl["plan_type"].as_str().map(str::to_string),
+                exhausted: !rl["rate_limit_reached_type"].is_null(),
+                read_at,
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::program::screen::{blocking_screen, screen_reader};
     use crate::spawn::tests::{HOOK_REVIEW, HOOKS_DIALOG, SWITCH_PICKER, codex_pane};
     use crate::stuck::tests::{CODEX_LIMIT, codex, utc};
+    use serde_json::json;
 
     #[test]
     fn only_a_known_startup_screen_blocks() {
@@ -348,5 +482,56 @@ mod tests {
         let later = "■ You’ve hit your usage limit. Upgrade to Pro or try again later.";
         let l = codex_screen(&codex(later, ""), utc(22, 0), cet).unwrap();
         assert_eq!((l.state, l.until), (AgentState::Blocked, None));
+    }
+
+    #[test]
+    fn codex_reads_the_last_token_count() {
+        let line = |payload: Value| {
+            json!({ "timestamp": "2026-10-17T10:00:00Z", "type": "event_msg", "payload": payload })
+                .to_string()
+        };
+        let limits = json!({
+            "primary": { "used_percent": 45.0, "window_minutes": 300, "resets_at": 1_800_000_000 },
+            "secondary": { "used_percent": 8.0, "window_minutes": 10080, "resets_at": 1_800_500_000 },
+            "plan_type": "Pro",
+            "rate_limit_reached_type": null,
+        });
+        let tail = [
+            line(json!({ "type": "other" })),
+            line(json!({ "type": "token_count", "rate_limits": limits })),
+            line(json!({ "type": "turn_context" })),
+            "not json".into(),
+        ]
+        .join("\n");
+        let q = quota("h", &tail).unwrap();
+        assert_eq!(q.kind, "codex");
+        assert_eq!(q.plan.as_deref(), Some("Pro"));
+        assert!(!q.exhausted);
+        assert_eq!(q.read_at.to_rfc3339(), "2026-10-17T10:00:00+00:00");
+        assert_eq!(
+            q.windows
+                .iter()
+                .map(|w| (w.name.as_str(), w.used_pct as u32, w.resets_at.is_some()))
+                .collect::<Vec<_>>(),
+            [("5h", 45, true), ("week", 8, true)]
+        );
+    }
+
+    #[test]
+    fn codex_exhausted_and_window_names() {
+        let line = |mins: u64, reached: Value| {
+            json!({ "timestamp": "2026-10-17T10:00:00Z", "type": "event_msg", "payload": {
+                "type": "token_count", "rate_limits": {
+                    "primary": { "used_percent": 100, "window_minutes": mins },
+                    "plan_type": "plus", "rate_limit_reached_type": reached } } })
+            .to_string()
+        };
+        let q = quota("h", &line(1440, json!("primary"))).unwrap();
+        assert_eq!(q.windows[0].name, "day");
+        assert!(q.exhausted);
+        let q = quota("h", &line(90, Value::Null)).unwrap();
+        assert_eq!(q.windows[0].name, "90m");
+        assert!(!q.exhausted);
+        assert!(quota("h", "{\"type\":\"x\"}\n").is_none());
     }
 }

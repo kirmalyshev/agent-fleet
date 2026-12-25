@@ -95,41 +95,10 @@ pub fn program_args<'a>(kind: &str, argv: &'a [String]) -> Option<&'a [String]> 
     (base(first) == "node" && base(argv.get(1)?) == kind).then(|| &argv[2..])
 }
 
-/// The arguments that resume `session` with what `args` started: the old session choice and the
-/// opening prompt go, everything else stays. `None` when `kind` cannot be resumed.
-pub fn resume_args(kind: &str, session: &str, args: &[String]) -> Option<Vec<String>> {
-    // Claude takes its opening after `--`; a hand start may put it first.
-    let args = args.split(|a| a == "--").next().unwrap_or_default();
-    let mut rest = args.iter().peekable();
-    let mut out: Vec<String> = match kind {
-        "claude" => vec!["--resume".into(), session.into()],
-        "codex" => {
-            if rest.next_if(|a| *a == "resume").is_some() {
-                rest.next_if(|a| !a.starts_with('-') || *a == "--last");
-            }
-            vec!["resume".into(), session.into()]
-        }
-        _ => return None,
-    };
-    while rest.next_if(|a| !a.starts_with('-')).is_some() {}
-    while let Some(a) = rest.next() {
-        match a.as_str() {
-            "--continue" | "--fork-session" => {}
-            "-c" if kind == "claude" => {}
-            "--resume" | "-r" | "--session-id" | "--from-pr" if kind == "claude" => {
-                rest.next_if(|v| !v.starts_with('-'));
-            }
-            a if kind == "claude"
-                && (a.starts_with("--resume=") || a.starts_with("--session-id=")) => {}
-            _ => out.push(a.clone()),
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::start::resume_args;
 
     fn phases() -> Vec<Phase> {
         use Phase as P;

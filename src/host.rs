@@ -3006,9 +3006,9 @@ fn gone_blockers(s: &State, host: &str, procs: &scan::Procs) -> Vec<(String, u32
         .collect()
 }
 
-/// The agy log `spawn` gives the program and `stuck::agy_logs` watches. One file per agent name
-/// under the host's data dir, truncated at spawn so its contents belong to that agent's run.
-pub(crate) fn agy_log_path(data_dir: &Path, name: &str) -> PathBuf {
+/// The log `spawn` gives a program that takes one (`Start::log_flag`); `stuck::agy_logs` watches
+/// agy's. One file per agent name in the kind's folder of the host's data dir, truncated at spawn so its contents belong to that agent's run.
+pub(crate) fn log_path(data_dir: &Path, kind: &str, name: &str) -> PathBuf {
     let clean: String = name
         .chars()
         .map(|c| {
@@ -3029,7 +3029,7 @@ pub(crate) fn agy_log_path(data_dir: &Path, name: &str) -> PathBuf {
     } else {
         format!("{clean}-{hash:x}")
     };
-    data_dir.join("agy").join(format!("{file}.log"))
+    data_dir.join(kind).join(format!("{file}.log"))
 }
 
 /// Sets this process's PATH to the login shell's dirs, then its own, then the system dirs. Every

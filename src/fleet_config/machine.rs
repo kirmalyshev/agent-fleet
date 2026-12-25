@@ -252,6 +252,10 @@ pub struct CoordinatorConfig {
     /// A file name in the config dir whose text is appended to the root's prompt.
     #[serde(default)]
     pub rules: Option<String>,
+    /// The folder both coordinator starts put the session in (#1828): the one above the
+    /// repositories it serves, say. Absent: where the pane's shell stands.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
 }
 
 impl CoordinatorConfig {
@@ -272,6 +276,12 @@ impl CoordinatorConfig {
             && (r.is_empty() || r == "." || r == ".." || r.contains(['/', '\\', '\0']))
         {
             bail!("coordinator.rules must be a file name in the config dir, not `{r}`");
+        }
+        // It is typed into a shell, so one line and no control characters.
+        if let Some(c) = &self.cwd
+            && (!c.is_absolute() || c.to_string_lossy().chars().any(char::is_control))
+        {
+            bail!("coordinator.cwd must be an absolute path on one line");
         }
         Ok(())
     }
