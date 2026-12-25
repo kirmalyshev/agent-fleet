@@ -927,7 +927,8 @@ impl Hub {
             .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
             .take(GIVEN_SHOWN)
             .map(|(since, id)| {
-                let m = mail.get(id);
+                // Also a chat's task, which `board_tasks` does not list.
+                let m = self.state.mail.get(id);
                 let state = match m.map(|m| m.state()) {
                     Some(S::Sent) if now - since >= crate::doctor::UNDELIVERED => "late",
                     Some(S::Sent) => "sent",

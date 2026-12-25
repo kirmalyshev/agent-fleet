@@ -25,7 +25,7 @@ pub use crate::retire_state::Retire;
 pub use gates::GateRun;
 #[cfg(test)]
 pub use given::MAX_ANSWER;
-pub use given::{BOARD_TASK, GivenPhase, GivenWork, Outcome};
+pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
 pub use giveups::Giveup;
 pub(crate) use goals::*;
 pub use jobs::Job;
