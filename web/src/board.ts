@@ -21,6 +21,8 @@ export type Board = {
     resources: Record<string, {holder?: unknown}>;
     mail: Record<string, {mail: {state: string}}>;
     hosts: Record<string, unknown>;
+    /** What an empty board has done of its first steps (#1899); an older hub sends none. */
+    first_steps?: {machine: boolean; repository: boolean; coordinator: boolean; agent: boolean};
   };
   findings: Finding[];
   inbox?: Item[];

@@ -162,6 +162,7 @@ export function GiveTask({
   skew,
   isPrompt,
   isDialog,
+  isAboveSteps,
   onSent,
   titleRow,
 }: {
@@ -169,6 +170,8 @@ export function GiveTask({
   skew: number;
   isPrompt: boolean;
   isDialog?: boolean;
+  /** The First steps stand below (#1899): they say how, so no command of the prompt's own. */
+  isAboveSteps?: boolean;
   /** The hub took a press made here. */
   onSent?: () => void;
   /** The window's title row, drawn with what belongs in it: a phone's Send. */
@@ -267,7 +270,13 @@ export function GiveTask({
     <>
       {hasField && !isUp && (
         <Text type="supporting" display="block" wordBreak="break-word">
-          No coordinator is up. Start one on a connected machine with <Text type="code">agent-fleet coordinator claude</Text>. What you type here is kept.
+          {isAboveSteps ? (
+            'No coordinator is up. The first steps are below. What you type here is kept.'
+          ) : (
+            <>
+              No coordinator is up. Start one on a connected machine with <Text type="code">agent-fleet coordinator claude</Text>. What you type here is kept.
+            </>
+          )}
         </Text>
       )}
       {isFailed && <Banner status="error" title={`Not sent: ${mine.error}`} description={`Your text is kept. ${hasField ? 'Send' : 'Start new, then Send,'} tries again.`} />}

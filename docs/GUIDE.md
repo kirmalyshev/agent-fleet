@@ -465,6 +465,11 @@ the path, its owner uid when proven and the repo retire hook that can make it re
 cache's), and the word `unshared` after a size says it was counted that way. A tree that is still
 there after its removal is named, with nothing counted for it.
 
+A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
+The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
+then that agent's lead to look inside, and lists what neither answered for on one card: keep or
+give up each. `agent-fleet doctor` names them all as `ownerless`.
+
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or
 branch names exactly that one agent. The fleet marker is written only when the tree provably
@@ -1202,14 +1207,14 @@ lead when the card names one and else the asker, has a terminal in Panes, **Open
 the card in focus) goes to it; a Kanban card has the same link for its agent. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 Under each question a small line says why you are the one asked (`agent-fleet ask --rule <name>
---why <sentence>`, both required). A tick beside the answer, **The asker should have answered this
+--why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
 and a host's own escalation has none. It changes nothing in who decides what. When the answer came
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
-`Approve…` signs off on the exact question text, never an option. A question whose asker is down,
+A question whose asker is down,
 with no agent renamed or handed over into its place, moves to a last section, "The agent that asked
 is gone", unless it blocks work; its card says who gets the answer. `ask` takes a question of at
 most 300 characters: put the facts in `--context` and the choices in `--option`. It refuses a
@@ -1232,6 +1237,10 @@ and read. Under it stand the agents started for it, each with its machine and st
 Tree; with all their tasks done it says so. A day after it was read, with no work on it unfinished,
 it leaves the list. One not delivered in 10 minutes says so. With
 no coordinator up the prompt says so and keeps your text.
+
+A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
+the coordinator is up, the first agent has been started. The first open step shows the command for it.
+A step stays ticked once the log has it, and the list is gone for good when all four are.
 
 On a phone (under 768 px wide) the menu gives way to a bar at the bottom: Inbox, Panes, Agents and
 More. More lists the other tabs with their counts, then sign out and the live status; light or

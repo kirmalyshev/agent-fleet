@@ -37,6 +37,7 @@ mod idle_state;
 mod job;
 mod kill;
 mod lean;
+mod leftovers;
 mod lock;
 mod merge;
 mod mux;
@@ -1103,12 +1104,19 @@ async fn main() -> Result<()> {
                 temp_min,
                 &scan::Procs::read(),
             ));
+            let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            let checkouts = machine
+                .as_deref()
+                .map(crate::fleet_config::registered)
+                .transpose()
+                .map(|c| c.into_iter().flat_map(|c| c.into_values()).collect())
+                .map_err(|e| format!("connected repos: {e:#}"));
             f.extend(
                 doctor::scratchpad_findings(
                     &transcripts::scratch_root(),
                     doctor::SCRATCHPAD_MIN,
                     sweep::real_probe,
-                    transcripts::live_owner_here,
+                    transcripts::config_dirs_here(checkouts, machine.as_deref()),
                 )
                 .await,
             );

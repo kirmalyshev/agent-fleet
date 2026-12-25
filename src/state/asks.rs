@@ -183,14 +183,15 @@ pub enum AskMove<'a> {
 }
 
 impl Ask {
-    /// A host's offer to have a repository's cleanup written (#1891), cause
-    /// `cleanup:<reason>:<owner/repo>@<host>`. No stall is behind it: the slow pass neither
-    /// withdraws it nor rings it as an escalation, and it blocks no work. Only the host that
-    /// raised it knows whether it still stands.
-    pub fn cleanup_offer(&self) -> bool {
+    /// A host's card with no stall behind it: its offer to have a repository's cleanup written
+    /// (#1891), cause `cleanup:<reason>:<owner/repo>@<host>`, or its worktrees nobody owns
+    /// (#1830), cause `ownerless@<host>`. The slow pass neither withdraws it nor rings it as an
+    /// escalation, and it blocks no work. Only the host that raised it knows whether it still
+    /// stands.
+    pub fn no_stall(&self) -> bool {
         self.cause
             .as_deref()
-            .is_some_and(|c| c.starts_with("cleanup:"))
+            .is_some_and(|c| c.starts_with("cleanup:") || c.starts_with("ownerless@"))
     }
 }
 
@@ -886,7 +887,7 @@ impl State {
     /// Whether answering `ask` unblocks work: a host's escalation (a stall only a person can
     /// clear), or its task is in the `blocked_by` of another task that is still open.
     pub fn ask_blocks(&self, ask: &Ask) -> bool {
-        ask.cause.is_some() && !ask.cleanup_offer()
+        ask.cause.is_some() && !ask.no_stall()
             || ask.task.as_ref().is_some_and(|t| {
                 self.tasks.values().any(|o| {
                     o.blocked_by.contains(t) && !matches!(o.phase, TaskPhase::Finished { .. })
