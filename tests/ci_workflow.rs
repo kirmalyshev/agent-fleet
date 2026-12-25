@@ -831,3 +831,63 @@ fn every_job_takes_buns_version_from_the_web_package() {
         assert!(!text.contains("bun-version:"));
     }
 }
+
+/// #1989: the built files are built by the pinned Bun only; a machine with another, or with
+/// none, is told in one line what to install. `--list` needs no Bun.
+#[cfg(unix)]
+#[test]
+fn the_rebuild_script_builds_with_the_pinned_bun_only() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join(".agent-fleet/rebuild.sh");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("web")).unwrap();
+    std::fs::write(
+        dir.path().join("web/package.json"),
+        "{\n  \"packageManager\": \"bun@1.2.3\"\n}\n",
+    )
+    .unwrap();
+    // Only what the script runs, so that the machine's own Bun is not found.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let sed = ["/usr/bin/sed", "/bin/sed"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sed");
+    std::os::unix::fs::symlink(sed, bin.join("sed")).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("/bin/sh")
+            .arg(&script)
+            .args(args)
+            .env("PATH", &bin)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let line = |found: &str| {
+        format!(
+            "rebuild.sh needs Bun 1.2.3, found {found}; install it: \
+             curl -fsSL https://bun.sh/install | bash -s bun-v1.2.3\n"
+        )
+    };
+    assert_eq!(run(&["--list"]), (true, String::new()));
+    assert_eq!(run(&[]), (false, line("none")));
+    // A child writes it: a descriptor held here would be shared by another test's fork.
+    let fake = |version: &str| {
+        let body = format!("#!/bin/sh\n[ \"$1\" != --version ] || echo {version}\n");
+        let wrote = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(bin.join("bun"))
+            .status()
+            .unwrap();
+        assert!(wrote.success());
+    };
+    fake("1.0.0");
+    assert_eq!(run(&[]), (false, line("1.0.0")));
+    fake("1.2.3");
+    assert_eq!(run(&[]), (true, String::new()));
+}

@@ -279,7 +279,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
   `bun run --bun playwright install chromium` once) and commit the built files with it.
   Never merge those by hand: on a conflict take either side and build again (`agent-fleet
   merge` does this itself for an approved PR whose only conflicts are the files
-  `.agent-fleet/rebuild.sh --list` names). `bun run dev`
+  `.agent-fleet/rebuild.sh --list` names; a machine that merges needs that Bun). `bun run dev`
   serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
   components and theme tokens, no CSS of our own; `bun run --bun astryx component <Name>` prints a
   component's props.
