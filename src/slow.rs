@@ -3469,6 +3469,7 @@ mod tests {
                     checks: None,
                     review: None,
                     mergeable: None,
+                    ci: None,
                 }),
             ));
             assert_eq!(!fold(&l).review_trust.is_empty(), open, "{phase:?}");
