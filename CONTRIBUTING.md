@@ -304,8 +304,12 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    `Cargo.toml` or is not on `main`.
 4. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
-5. When the release is out, fill the formula from its sums and push it to the tap
-   (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`):
+5. CI then fills the Homebrew formula from the sums, pushes it to the tap
+   (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and installs it by its full name on
+   Linux and Apple Silicon (jobs `homebrew` and `homebrew-proof`). It needs a deploy key with
+   write access to the tap, the secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment
+   `homebrew-tap`, which admits only `v*` tags. Without the key, or when the job fails, do it by
+   hand:
 
    ```sh
    gh release download v<version> -p SHA256SUMS

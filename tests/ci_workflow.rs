@@ -246,10 +246,14 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     // The web tests' two machines are Linux.
     let shards = job(&text, "web-shard");
     assert!(shards.contains("    runs-on: ubuntu-latest\n"));
+    // A release's Homebrew proof is one job for both systems, after a tag only.
+    let proof = job(&text, "homebrew-proof");
+    assert!(proof.contains("needs.homebrew.result == 'success'"));
     assert!(
         !text
             .replace(binary, "")
             .replace(shards, "")
+            .replace(proof, "")
             .contains("matrix")
     );
     let lint = step(macos_job(&text), "Lint AGENTS.md rules");
@@ -678,4 +682,23 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     let left = r#"d=${0%/*}; [ $n = 2 ] && { test -e "$d/done"; exit; }
 setsid sh -c "sleep 4; : >'$d/done'" & exec sleep 60"#;
     assert_eq!(browser_install(left), (0, "2".into()));
+}
+
+#[test]
+fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
+    let text = workflow();
+    let homebrew = job(&text, "homebrew");
+    assert!(homebrew.contains("startsWith(github.ref, 'refs/tags/v')"));
+    assert!(homebrew.contains("\n    environment: homebrew-tap\n"));
+    let (before, push) = homebrew
+        .split_once("    - name: Push it to the tap\n")
+        .expect("the step");
+    assert!(push.contains("KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}"));
+    assert!(push.contains("StrictHostKeyChecking=yes"));
+    // The other steps learn only whether there is a key.
+    assert!(!before.contains("${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}"));
+    assert_eq!(
+        text.matches("secrets.HOMEBREW_TAP_DEPLOY_KEY }}").count(),
+        1
+    );
 }
