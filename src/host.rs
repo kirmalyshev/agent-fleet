@@ -1783,6 +1783,7 @@ impl Host {
                         session: Some(local.session.clone()),
                         context_tokens,
                         context_session,
+                        behind: None,
                     })))
                     .await;
                 }
@@ -1809,6 +1810,7 @@ impl Host {
                 session: Some(local.session.clone()),
                 context_tokens,
                 context_session,
+                behind: None,
             })))
             .await;
         }

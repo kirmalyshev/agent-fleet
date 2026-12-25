@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
+use crate::event::Behind;
 use crate::event::{AgentState, Level};
 use crate::state::{Agent, Hold, State, Worktree};
 use crate::state::{workers, worktree_of};
@@ -130,7 +131,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -922,6 +923,29 @@ pub const TARGET_MAX: u64 = 5 << 30;
 /// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
 /// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
 /// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
+/// #1968: the agents whose program runs an older version than the one installed. `looked` is
+/// what this machine shows now (`behind::look`); an agent not in it is as its host sampled it.
+pub fn behind_findings(s: &State, looked: &BTreeMap<String, Option<Behind>>) -> Vec<Finding> {
+    s.agents
+        .iter()
+        .filter_map(|(id, a)| {
+            let b = match looked.get(id) {
+                Some(b) => b.as_ref(),
+                None => a.usage.as_ref()?.behind.as_ref(),
+            }?;
+            let kind = a.kind.as_deref().unwrap_or("its program");
+            Some(finding(
+                "behind",
+                id.clone(),
+                format!(
+                    "runs {kind} {}, {} is installed: `agent-fleet restart {id}`",
+                    b.running, b.installed
+                ),
+            ))
+        })
+        .collect()
+}
+
 pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
     s.context
         .iter()
@@ -3034,6 +3058,7 @@ mod tests {
                 procs: Some(3),
                 cwd: Some(cwd.into()),
                 ts: since,
+                behind: None,
             }),
         }
     }
@@ -3314,6 +3339,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             })
         };
         // First seen elsewhere: the tree is not its home.
@@ -3329,6 +3355,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             }),
         ));
         assert_eq!(
@@ -3348,6 +3375,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             }),
         ));
         assert_eq!(
@@ -6511,6 +6539,7 @@ mod tests {
                     procs: None,
                     cwd: Some(cwd),
                     ts: Utc::now(),
+                    behind: None,
                 }),
                 session: String::new(),
                 life: String::new(),

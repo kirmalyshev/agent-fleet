@@ -3978,6 +3978,7 @@ mod tests {
                 cpu_pct: None,
                 procs: None,
                 cwd: Some(wt3.to_string_lossy().into_owned()),
+                behind: None,
             }),
         );
         usage.ts = old + chrono::Duration::seconds(1);

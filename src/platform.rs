@@ -145,6 +145,10 @@ pub(crate) use os::environ;
 /// read, and on macOS, which reports neither.
 pub(crate) use os::program_file;
 
+/// The path of `pid`'s executable, links resolved; `None` when it cannot be read. Unlike
+/// `program_file` it answers on macOS too, and says nothing about deletion.
+pub(crate) use os::program_path;
+
 /// The program file of every process whose file can be read.
 pub(crate) use os::program_files;
 
@@ -241,6 +245,65 @@ pub(crate) mod pty {
         pub(crate) fn type_in(&mut self, text: &str) {
             self.master.write_all(text.as_bytes()).unwrap();
         }
+    }
+}
+
+/// A program of a test's own, running at a path the test chose.
+#[cfg(test)]
+pub(crate) mod running {
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+
+    const SLEEP: &str = "AGENT_FLEET_TEST_SLEEP";
+
+    /// What the copy `Running::copy` starts runs.
+    #[test]
+    #[ignore = "only the copy another test starts"]
+    fn sleeper() {
+        if std::env::var_os(SLEEP).is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+
+    pub(crate) struct Running(pub(crate) Child);
+
+    impl Running {
+        /// Copies this test binary to `at` and runs it with `env` besides the usual. By `cp`,
+        /// so no thread here holds the file open for writing when it is run; and not a
+        /// system program, whose copy macOS kills.
+        pub(crate) fn copy(at: &Path, env: &[(&str, &str)]) -> Running {
+            let me = std::env::current_exe().unwrap();
+            let ok = Command::new("cp").args([me.as_path(), at]).status();
+            assert!(ok.unwrap().success());
+            let child = Command::new(at)
+                .args(["--exact", "platform::running::sleeper", "--ignored"])
+                .env(SLEEP, "1")
+                .envs(env.iter().copied())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            Running(child)
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The updater removes old versions while agents still run them.
+    #[test]
+    fn a_programs_path_is_told_also_after_its_file_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = std::fs::canonicalize(dir.path()).unwrap().join("program");
+        let program = Running::copy(&at, &[]);
+        let before = super::program_path(program.0.id());
+        std::fs::remove_file(&at).unwrap();
+        let after = super::program_path(program.0.id());
+        assert_eq!(before.as_deref(), Some(at.as_path()));
+        assert_eq!(after.as_deref(), Some(at.as_path()));
     }
 }
 

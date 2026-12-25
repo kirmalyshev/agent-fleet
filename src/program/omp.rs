@@ -40,6 +40,7 @@ pub(super) const OMP: Program = Program {
         endpoint: None,
         sessions: Sessions::Unknown,
     },
+    version_of: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::No,

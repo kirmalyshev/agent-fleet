@@ -1,6 +1,7 @@
 mod adopt;
 mod agent_id;
 mod asklog;
+mod behind;
 mod bench;
 mod born;
 mod brief;
@@ -1056,8 +1057,11 @@ async fn main() -> Result<()> {
                 .map(|d| setup::heavy_limits(&d))
                 .transpose()?
                 .unwrap_or_default();
+            // This machine's agents are looked at now; the others are as their hosts sampled them.
+            let looked = behind::look(&state, &ctx.host_name(), &scan::Procs::read());
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
+            f.extend(doctor::behind_findings(&state, &looked));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {

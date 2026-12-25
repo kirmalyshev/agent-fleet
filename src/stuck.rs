@@ -4111,6 +4111,7 @@ profile = "work"
             procs: None,
             cwd: Some("/w/a".into()),
             ts: now,
+            behind: None,
         });
         let c = cause_of(&s2, id, &aq, None);
         assert_eq!(c.kind, StuckCause::Resource);
@@ -4402,6 +4403,7 @@ profile = "work"
             procs: Some(1),
             cwd: None,
             ts: Utc::now(),
+            behind: None,
         });
         s.episodes.get_mut("agent:h/s/a").unwrap().cause = crate::state::EpisodeCause::Unknown;
         if let Some(crate::stall::Ladder::Classified { cause, .. }) =
@@ -4501,6 +4503,7 @@ profile = "work"
                     procs: None,
                     cwd: Some("/w/a".into()),
                     ts: now,
+                    behind: None,
                 });
                 s.worktrees.insert(
                     crate::state::worktree_key("h", "/w/a"),

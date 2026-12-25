@@ -2167,6 +2167,7 @@ mod tests {
                     procs: None,
                     cwd: Some("/w/other".into()),
                     ts: now,
+                    behind: None,
                 }),
             },
         );
@@ -2463,6 +2464,7 @@ mod tests {
                     session: None,
                     context_tokens: None,
                     context_session: None,
+                    behind: None,
                 }),
             )
         };

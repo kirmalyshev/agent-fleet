@@ -9,6 +9,7 @@ use super::{Commands, Compaction, Offer, OneShot, Program, SignIn};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub(super) const CLAUDE: Program = Program {
     kind: "claude",
@@ -45,6 +46,7 @@ pub(super) const CLAUDE: Program = Program {
         endpoint: Some(endpoint),
         sessions: Sessions::Claude,
     },
+    version_of: Some(version_of),
     commands: Commands {
         admin: &[],
         one_shot: OneShot::Option(&["-p", "--print"]),
@@ -56,6 +58,18 @@ pub(super) const CLAUDE: Program = Program {
         login: "claude auth login",
     }),
 };
+
+/// Its native install keeps `…/claude/versions/<x.y.z>`, one executable each, and links
+/// `claude` to one of them. An npm install runs as `node` and tells nothing.
+fn version_of(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let numbered = name
+        .split('.')
+        .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let versions = path.parent()?;
+    let claude = versions.parent()?;
+    (numbered && versions.ends_with("versions") && claude.ends_with("claude")).then(|| name.into())
+}
 
 /// `loggedIn` of its JSON answer. The rest names the account and is never repeated.
 fn signed_in(said: &str) -> Option<bool> {
