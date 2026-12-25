@@ -235,6 +235,7 @@ board, built and tested by `.github/workflows/desktop.yml`, not by the commands 
 | `src/tui.rs` | The operator's screen. |
 | `src/asklog.rs` | `ask log` (#1741): every question in the log with what became of it, and sums per rule and asker. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
+| `src/cleanup_watch.rs` | The daily look at a repository's own cleanup (#1891): the verdicts, the offer's state table and the card; pure. The host runs the scripts (`src/host/disk.rs`). |
 | `src/freed.rs` | `stats --disk` and `GET /disk`: the space retires and sweeps freed, read off the text they logged; pure, a tally that only grows. |
 | `src/cleared.rs` | What one cleanup removed, by repository and kind, as measured where it was removed: the `disk.freed` records. |
 | `src/files.rs` | The files the operator attaches (#1713): the kinds taken, the `[file "name" af:<ulid>.<ext>]` reference a text carries and its swap for a local path, a copy's bring, and the 7-day cleanup. Hub side `src/hub/files.rs`, host side `src/host/files.rs`. |

@@ -384,6 +384,28 @@ pub struct Schedule {
     /// written before keys carried times still loads (#456).
     #[serde(default)]
     told_at: BTreeMap<String, i64>,
+    /// When each repository's daily cleanup run last started (#1891).
+    #[serde(default)]
+    daily_clean: BTreeMap<String, i64>,
+    /// Where each cleanup offer stands, by its cause; absent is clear (#1891).
+    #[serde(default)]
+    offers: BTreeMap<String, crate::cleanup_watch::Offer>,
+    /// The trees the last due sweep kept for files it could not read (#1891).
+    #[serde(default)]
+    unreadable: BTreeSet<String>,
+}
+
+/// How far into its first hour a host's first daily run of `repo` waits, so that many hosts, and
+/// many repositories, do not start theirs in the same minute.
+fn daily_offset(host: &str, repo: &str) -> i64 {
+    let hash = host
+        .bytes()
+        .chain([0])
+        .chain(repo.bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+    300 + (hash % 3600) as i64
 }
 
 impl Schedule {
@@ -519,6 +541,61 @@ impl Schedule {
     /// Whether the repos' own `[sweep] clean` commands run at `now` (#430): only under disk
     /// pressure, at most once a pressure interval. The claim is saved like `due`'s, so a host
     /// restart does not rerun them.
+    /// The repositories of `repos` whose daily cleanup run is due now, each claimed: a day after
+    /// its last one, and the first some minutes after this host first looked (`daily_offset`).
+    pub fn daily_due<'r>(
+        &mut self,
+        repos: impl Iterator<Item = &'r str>,
+        host: &str,
+        now: i64,
+        dir: &Path,
+    ) -> BTreeSet<String> {
+        let day = DAILY.as_secs() as i64;
+        let mut changed = false;
+        let mut due = BTreeSet::new();
+        for repo in repos {
+            let last = self.daily_clean.entry(repo.to_string()).or_insert_with(|| {
+                changed = true;
+                now - day + daily_offset(host, repo)
+            });
+            if now - *last >= day {
+                *last = now;
+                changed = true;
+                due.insert(repo.to_string());
+            }
+        }
+        if changed {
+            self.save(dir);
+        }
+        due
+    }
+
+    pub fn offer(&self, cause: &str) -> Option<crate::cleanup_watch::Offer> {
+        self.offers.get(cause).copied()
+    }
+
+    pub fn set_offer(&mut self, cause: &str, to: Option<crate::cleanup_watch::Offer>, dir: &Path) {
+        if self.offer(cause) == to {
+            return;
+        }
+        match to {
+            Some(to) => self.offers.insert(cause.to_string(), to),
+            None => self.offers.remove(cause),
+        };
+        self.save(dir);
+    }
+
+    pub fn unreadable(&self) -> &BTreeSet<String> {
+        &self.unreadable
+    }
+
+    pub fn note_unreadable(&mut self, trees: BTreeSet<String>, dir: &Path) {
+        if self.unreadable != trees {
+            self.unreadable = trees;
+            self.save(dir);
+        }
+    }
+
     pub fn clean_due(&mut self, disk_pressure: bool, now: i64, dir: &Path) -> bool {
         let stale = self
             .clean
@@ -2255,6 +2332,19 @@ pub(crate) const REPO_CLEAN_SH: &str = ".agent-fleet/clean.sh";
 /// `.agent-fleet/fleet.toml` must be tracked and unmodified — an uncommitted edit would
 /// otherwise become code the host runs.
 pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
+    committed_argv(dir, false).await
+}
+
+/// A repository's own listing of what stays behind, run when no `[sweep] left` is committed.
+const REPO_LEFT_SH: &str = ".agent-fleet/left.sh";
+
+/// The `left` argv, under the same proof as `repo_clean`.
+pub async fn repo_left(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
+    committed_argv(dir, true).await
+}
+
+async fn committed_argv(dir: &Path, left: bool) -> Result<Option<Vec<String>>, Keep> {
+    let by_place = if left { REPO_LEFT_SH } else { REPO_CLEAN_SH };
     #[derive(serde::Deserialize)]
     struct Fleet {
         #[serde(default)]
@@ -2264,6 +2354,8 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
     struct Sweep {
         #[serde(default)]
         clean: Vec<String>,
+        #[serde(default)]
+        left: Vec<String>,
     }
     let skipped = |why: String| Keep::problem(format!("skipped: {why}"));
     let key = "origin/HEAD:.agent-fleet/fleet.toml";
@@ -2271,21 +2363,17 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
     if git(dir, &["cat-file", "-e", key]).await.is_ok() {
         let src = git(dir, &["show", key]).await.map_err(skipped)?;
         let f: Fleet = toml::from_str(&src).map_err(|e| skipped(format!("{key}: {e}")))?;
-        argv = f.sweep.clean;
+        argv = if left { f.sweep.left } else { f.sweep.clean };
     }
     let Some(prog) = argv.first() else {
         // By its place, with no fleet.toml: the same proof, and nothing to skip aloud when
         // none is committed.
-        let own = git(
-            dir,
-            &["cat-file", "-e", &format!("origin/HEAD:{REPO_CLEAN_SH}")],
-        )
-        .await;
+        let own = git(dir, &["cat-file", "-e", &format!("origin/HEAD:{by_place}")]).await;
         if own.is_err() {
             return Ok(None);
         }
-        return match crate::git::repo_script(dir, REPO_CLEAN_SH) {
-            Ok(true) => Ok(Some(vec![REPO_CLEAN_SH.to_string()])),
+        return match crate::git::repo_script(dir, by_place) {
+            Ok(true) => Ok(Some(vec![by_place.to_string()])),
             Ok(false) => Ok(None),
             Err(why) => Err(skipped(why).stable(CLEAN_TOUCHED)),
         };
@@ -2342,8 +2430,55 @@ pub async fn repo_clean(dir: &Path) -> Result<Option<Vec<String>>, Keep> {
 /// a `clean <repo>: …` line with the exit status and the signed GB delta on the checkout's
 /// volume; a non-zero exit or a timeout is a line too — reported, never retried inside the
 /// sweep.
-pub async fn run_repo_clean(repo: &str, dir: &Path, argv: &[String], rep: &mut Report) {
-    run_repo_clean_with(repo, dir, argv, REPO_CLEAN_LIMIT, rep, free_gb).await;
+pub async fn run_repo_clean(
+    repo: &str,
+    dir: &Path,
+    argv: &[String],
+    pass: &str,
+    rep: &mut Report,
+) -> crate::cleanup_watch::Clean {
+    let kept = rep.kept.len();
+    clean_in(repo, dir, argv, Some(pass), REPO_CLEAN_LIMIT, rep, free_gb).await;
+    match rep.kept.get(kept) {
+        Some((.., why)) => crate::cleanup_watch::Clean::Failed(why.to_string()),
+        None => crate::cleanup_watch::Clean::Ok,
+    }
+}
+
+/// Run a repository's `left`, which only lists: each line of its output is one thing that
+/// belongs to no worktree. The same limits as `clean`; one that fails proves nothing and says so.
+pub async fn run_repo_left(
+    repo: &str,
+    dir: &Path,
+    argv: &[String],
+    rep: &mut Report,
+) -> crate::cleanup_watch::Left {
+    use crate::cleanup_watch::Left;
+    let Some((prog, args)) = argv.split_first() else {
+        return Left::None;
+    };
+    let mut c = tokio::process::Command::new(prog);
+    c.args(args).current_dir(dir);
+    crate::git::by_directory(c.as_std_mut());
+    let why = match crate::kill::limited_cap(c, REPO_CLEAN_LIMIT, CLEAN_OUT_CAP).await {
+        Ok(o) if o.status.success() => {
+            let out = String::from_utf8_lossy(&o.stdout);
+            let lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+            return Left::Listed(
+                lines
+                    .map(|l| l.chars().take(CLEAN_TAIL).collect())
+                    .collect(),
+            );
+        }
+        Ok(o) => format!("{}", o.status),
+        Err(e) => format!("{e:#}"),
+    };
+    rep.keep(
+        format!("left {repo}"),
+        0,
+        Keep::problem(why).stable("failed"),
+    );
+    Left::Unknown
 }
 
 /// The keep of a clean that gave no exit status, from what went wrong.
@@ -2357,10 +2492,24 @@ fn clean_error(what: &str) -> fn(String) -> Keep {
     }
 }
 
+#[cfg(test)]
 async fn run_repo_clean_with(
     repo: &str,
     dir: &Path,
     argv: &[String],
+    limit: Duration,
+    rep: &mut Report,
+    free: impl Fn(&Path) -> Result<f64, String>,
+) {
+    clean_in(repo, dir, argv, None, limit, rep, free).await;
+}
+
+/// `pass`: what the script reads as `AGENT_FLEET_CLEAN`, `daily` or `pressure`.
+async fn clean_in(
+    repo: &str,
+    dir: &Path,
+    argv: &[String],
+    pass: Option<&str>,
     limit: Duration,
     rep: &mut Report,
     free: impl Fn(&Path) -> Result<f64, String>,
@@ -2371,6 +2520,9 @@ async fn run_repo_clean_with(
     let before = free(dir).ok();
     let mut c = tokio::process::Command::new(prog);
     c.args(args).current_dir(dir);
+    if let Some(pass) = pass {
+        c.env("AGENT_FLEET_CLEAN", pass);
+    }
     crate::git::by_directory(c.as_std_mut());
     let (what, failed) = match crate::kill::limited_cap(c, limit, CLEAN_OUT_CAP).await {
         Ok(o) if o.status.success() => ("exit 0".to_string(), None),
@@ -3091,6 +3243,25 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_daily_run_is_a_day_apart_and_the_first_one_is_spread_over_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Schedule::default();
+        let due =
+            |s: &mut Schedule, now| s.daily_due(["o/a"].into_iter(), "h", now, dir.path()).len();
+        let wait = daily_offset("h", "o/a");
+        assert!((300..3900).contains(&wait));
+        assert_ne!(wait, daily_offset("other-host", "o/a"));
+        assert_eq!(due(&mut s, 1_000_000), 0, "not the moment it is first seen");
+        assert_eq!(due(&mut s, 1_000_000 + wait - 1), 0);
+        assert_eq!(due(&mut s, 1_000_000 + wait), 1);
+        assert_eq!(due(&mut s, 1_000_000 + wait + 3600), 0);
+        assert_eq!(
+            due(&mut Schedule::load(dir.path()), 1_000_000 + wait + 86_400),
+            1
+        );
+    }
+
     #[test]
     fn a_shell_is_untyped_until_its_terminal_is_read_after_the_agent_ended() {
         let ended = chrono::DateTime::from_timestamp(1_000_000, 0).unwrap();
