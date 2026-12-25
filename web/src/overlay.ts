@@ -1,13 +1,7 @@
-// The look the command menu and the list of keys share: a quiet panel over the page, a thin
-// border, soft depth, and a short, small entrance that reduced motion switches off.
-import {useEffect, useRef} from 'react';
-import type {CSSProperties} from 'react';
+// The windows of the board are the library's as the theme draws them. Ours is their short, small
+// entrance, which reduced motion switches off: the library's window has no setting for one.
 
-export const PANEL: CSSProperties = {
-  background: 'var(--color-background-popover)',
-  boxShadow: '0 24px 64px -16px var(--color-shadow), 0 8px 24px -12px var(--color-shadow)',
-  overflow: 'hidden',
-};
+import {useEffect, useRef} from 'react';
 
 /** Plays the entrance on the dialog each time it opens. */
 export function useEntrance(isOpen: boolean) {
