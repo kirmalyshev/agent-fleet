@@ -112,7 +112,16 @@ fn clean_takes_build_output_only_from_a_finished_tree_nobody_is_in() {
         "merge-gate.replay",
     ]
     .map(|name| worktree(&t, name));
-    let [dirty, untracked, unpushed, locked, cwd, open_file, command_line, ..] = &kept;
+    let [
+        dirty,
+        untracked,
+        unpushed,
+        locked,
+        cwd,
+        open_file,
+        command_line,
+        ..,
+    ] = &kept;
     for tree in kept.iter().chain([&repo, &finished]) {
         build(tree);
     }
