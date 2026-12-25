@@ -1,0 +1,208 @@
+use chrono::Duration;
+
+use super::*;
+use crate::event::{GoalChangeProposed, GoalCloseProposed, GoalConfirmed, GoalCreated, GoalGiven};
+use crate::hub::goals::board;
+use crate::hub::goals::tests::{LEAD, Log, ROOT};
+use crate::store::Store;
+
+fn now() -> DateTime<Utc> {
+    "2026-03-01T08:00:00Z".parse().unwrap()
+}
+
+/// A hub whose fold knows the fleet of the view's tests.
+fn hub() -> Hub {
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    h.state = Log::new().s;
+    h
+}
+
+fn says(h: &mut Hub, agent: &str, body: Known) -> String {
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: agent.into(),
+    };
+    let mut e = Envelope::new(actor, "project:p", body);
+    e.ts = now();
+    let id = e.id.clone();
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    id
+}
+
+/// What a lead says of `goal:a`.
+fn lead_says(h: &mut Hub, body: Known) -> String {
+    says(h, LEAD, body)
+}
+
+fn the_person_says(h: &mut Hub, body: Known) {
+    let e = event("project:p", now(), body, None);
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+}
+
+/// Only the root coordinator proposes one.
+fn proposed_goal(h: &mut Hub) {
+    says(h, ROOT, proposed());
+}
+
+fn proposed() -> Known {
+    Known::GoalCreated(GoalCreated {
+        goal: "goal:a".into(),
+        project: "project:p".into(),
+        text: "A".into(),
+        known: None,
+        proposed: true,
+    })
+}
+
+fn press(h: &mut Hub, id: &str, at: DateTime<Utc>, action: Value) -> Result<Value, Refused> {
+    let mut p = action;
+    p["press"] = json!(id);
+    h.goal_press(serde_json::from_value(p).unwrap(), at)
+}
+
+fn why(r: Result<Value, Refused>) -> String {
+    match r.unwrap_err().why {
+        Reject::Conflict(m) | Reject::BadRequest(m) => m,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn accept(version: u32) -> Value {
+    json!({"do": "accept", "goal": "goal:a", "version": version})
+}
+
+const NOT_A_GOAL: &str = r#"{"do":"close","goal":"goal:a","outcome":"dropped","hold":true}"#;
+
+fn not_a_goal() -> Value {
+    serde_json::from_str(NOT_A_GOAL).unwrap()
+}
+
+#[test]
+fn a_press_is_taken_once_and_one_on_older_words_gets_the_newest() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let refused = press(&mut h, "p1", now(), accept(7)).unwrap_err();
+    assert_eq!(refused.newest.unwrap(), json!({"version": 1, "text": "A"}));
+    press(&mut h, "p2", now(), accept(1)).unwrap();
+    assert_eq!(*h.state.goals["goal:a"].phase(), GoalPhase::Open);
+    let again = press(&mut h, "p2", now(), accept(1)).unwrap();
+    assert_eq!(again["duplicate"], true);
+    // A second press on an accepted goal writes nothing.
+    why(press(&mut h, "p3", now(), accept(1)));
+}
+
+#[test]
+fn new_words_with_the_yes_are_both_written_or_neither() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let reword = |on: u32, text: &str| json!({"do": "reword", "goal": "goal:a", "on": on, "text": text, "accept": true});
+    why(press(&mut h, "p1", now(), reword(1, &"x".repeat(501))));
+    assert_eq!(*h.state.goals["goal:a"].phase(), GoalPhase::Proposed);
+    press(&mut h, "p2", now(), reword(1, "B")).unwrap();
+    let g = &h.state.goals["goal:a"];
+    assert_eq!((g.words.text.as_str(), g.words.version), ("B", 2));
+    assert_eq!(*g.phase(), GoalPhase::Open);
+}
+
+#[test]
+fn not_a_goal_waits_for_an_undo_and_then_is_written() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let held = press(&mut h, "p1", now(), not_a_goal()).unwrap();
+    assert_eq!(held["until"], json!(now() + HOLD));
+    let row = serde_json::to_value(board(&h.state, &h.goal_presses.held, now())).unwrap();
+    assert_eq!(row["rows"][0]["notAGoal"]["held"], held["held"]);
+    why(press(&mut h, "p2", now(), accept(1)));
+    let back = json!({"do": "take-back", "goal": "goal:a", "held": held["held"]});
+    press(&mut h, "p3", now(), back.clone()).unwrap();
+    assert!(h.close_held_goals(now() + HOLD));
+    assert_eq!(*h.state.goals["goal:a"].phase(), GoalPhase::Proposed);
+
+    press(&mut h, "p4", now(), not_a_goal()).unwrap();
+    h.close_held_goals(now() + HOLD - Duration::seconds(1));
+    assert_eq!(*h.state.goals["goal:a"].phase(), GoalPhase::Proposed);
+    h.close_held_goals(now() + HOLD);
+    let phase = h.state.goals["goal:a"].phase();
+    assert!(
+        !matches!(phase, GoalPhase::Proposed | GoalPhase::Open),
+        "{phase:?}"
+    );
+    why(press(&mut h, "p5", now() + HOLD, back));
+}
+
+#[test]
+fn a_held_drop_of_words_that_changed_since_writes_nothing() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    press(&mut h, "p1", now(), not_a_goal()).unwrap();
+    let changed = GoalChanged {
+        goal: "goal:a".into(),
+        on: 1,
+        text: Some("B".into()),
+        known: None,
+        again: None,
+        why: None,
+    };
+    the_person_says(&mut h, Known::GoalChanged(changed));
+    assert_eq!(h.state.goals["goal:a"].words.version, 2);
+    h.close_held_goals(now() + HOLD);
+    assert!(h.goal_presses.held.is_empty());
+    assert_eq!(*h.state.goals["goal:a"].phase(), GoalPhase::Proposed);
+}
+
+#[test]
+fn a_change_and_a_request_to_close_are_answered() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    press(&mut h, "p0", now(), accept(1)).unwrap();
+    why(press(&mut h, "p1", now(), not_a_goal()));
+    let given = GoalGiven {
+        goal: "goal:a".into(),
+        lead: LEAD.into(),
+    };
+    the_person_says(&mut h, Known::GoalGiven(given));
+    let change = |h: &mut Hub| {
+        let change = GoalChangeProposed {
+            goal: "goal:a".into(),
+            on: h.state.goals["goal:a"].words.version,
+            text: Some("B".into()),
+            known: None,
+            again: None,
+            why: "clearer".into(),
+        };
+        lead_says(h, Known::GoalChangeProposed(change))
+    };
+    let first = change(&mut h);
+    let no = json!({"do": "change-no", "goal": "goal:a", "proposal": first});
+    press(&mut h, "p2", now(), no).unwrap();
+    let second = change(&mut h);
+    let stale = json!({"do": "change-yes", "goal": "goal:a", "proposal": first});
+    why(press(&mut h, "p3", now(), stale));
+    let yes = json!({"do": "change-yes", "goal": "goal:a", "proposal": second});
+    press(&mut h, "p4", now(), yes).unwrap();
+    assert_eq!(h.state.goals["goal:a"].words.text, "B");
+
+    // A lead asks to close only words it has confirmed.
+    let confirmed = GoalConfirmed {
+        goal: "goal:a".into(),
+        version: 2,
+    };
+    lead_says(&mut h, Known::GoalConfirmed(confirmed));
+    let ask = GoalCloseProposed {
+        goal: "goal:a".into(),
+        version: 2,
+        reached: vec!["done".into()],
+        left: None,
+    };
+    let asked = lead_says(&mut h, Known::GoalCloseProposed(ask));
+    let not_yet =
+        json!({"do": "not-yet", "goal": "goal:a", "proposal": asked, "words": "one more"});
+    press(&mut h, "p5", now(), not_yet).unwrap();
+    let close = json!({"do": "close", "goal": "goal:a", "outcome": "reached"});
+    press(&mut h, "p6", now(), close).unwrap();
+    let phase = h.state.goals["goal:a"].phase();
+    assert!(
+        !matches!(phase, GoalPhase::Proposed | GoalPhase::Open),
+        "{phase:?}"
+    );
+}

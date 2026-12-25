@@ -224,11 +224,9 @@ impl Hub {
                 if *on != version {
                     return Err(stale(g));
                 }
-                let same = *text == g.words.text
-                    && known
-                        .as_ref()
-                        .is_none_or(|k| Some(k) == g.words.known.as_ref() || k.trim().is_empty())
-                    && !(g.words.known.is_some() && known.as_deref() == Some(""));
+                let current = g.words.known.as_deref().unwrap_or("");
+                let same =
+                    *text == g.words.text && known.as_deref().is_none_or(|k| k.trim() == current);
                 let mut events = Vec::new();
                 if !same {
                     let d = GoalChanged {
