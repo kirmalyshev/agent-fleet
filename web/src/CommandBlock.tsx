@@ -10,7 +10,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {Check, Copy} from 'lucide-react';
 import {revealed, type Command} from './inbox.ts';
-import {Caps, Quiet} from './KeyHint.tsx';
+import {Caps} from './KeyHint.tsx';
 
 /** How long the button says "Copied". */
 const SAID_MS = 2000;
@@ -55,9 +55,7 @@ export function CommandBlock({of: {machine, command}, hasKey}: {of: Command; has
             </Text>
           </StackItem>
           {hasKey && !isMobile && !isHiding && (
-            <Quiet>
-              <Caps keys="y" />
-            </Quiet>
+            <Caps keys="y" />
           )}
           {!isHiding && (
             <Button
