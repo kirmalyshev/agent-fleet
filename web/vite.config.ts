@@ -55,7 +55,9 @@ function split() {
 }
 
 /** The chunks as CommonJS modules of one small registry, which the late part adds to. */
-const define = (file: string, code: string) => `__defined[${JSON.stringify(`./${file.split('/').pop()}`)}]=function(require,module,exports){\n${code}\n};\n`;
+// In parentheses: V8 then compiles the module as it reads it. Without them it skims the whole module
+// and parses it again at the call, which cost a phone 180 ms on every visit.
+const define = (file: string, code: string) => `__defined[${JSON.stringify(`./${file.split('/').pop()}`)}]=(function(require,module,exports){\n${code}\n});\n`;
 const REGISTRY = 'const __defined={},__ran={};function __require(name){let m=__ran[name];if(!m){m=__ran[name]={exports:{}};__defined[name](__require,m,m.exports)}return m.exports}\nglobalThis.agentFleetModules={__defined,__require};\n';
 /** Stands for the late file's first line until its bytes are known. */
 const LATE_MARK = '__agent_fleet_late_mark__';
