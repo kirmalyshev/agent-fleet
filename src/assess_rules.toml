@@ -1,6 +1,7 @@
 # The rules `agent-fleet assess` judges a task by (#2198). Each says why it is here.
 
-# A task is alike when its title shares enough rare words with this one.
+# A task is alike when its title shares enough rare words with this one: no other text of it is
+# in the record.
 [alike]
 # Fewer than this many alike earlier tasks: "no history for this".
 min = 3
@@ -8,57 +9,3 @@ min = 3
 take = 5
 # The share of the two titles' word weight they have in common.
 similarity = 0.12
-
-# The kind is the first rule below that the title matches: `starts` against its first words,
-# `words` against any of them. No match: a feature.
-[[kind]]
-name = "research"
-why = "a look without a change: a review, a measurement, an answer"
-starts = ["review", "re-review", "independent review", "team review", "investigate", "research", "audit", "measure", "compare", "verify", "overview", "analyse", "analyze", "study", "plan", "decide", "check"]
-words = ["investigate", "research", "audit", "security", "report", "findings"]
-
-[[kind]]
-name = "operation"
-why = "work on a running thing or on branches: merge main in, deploy, upgrade, remove"
-starts = ["merge main", "deploy", "bump", "upgrade", "release", "rerun", "re-run", "run", "remove", "rotate", "restart", "roll", "finish pr", "publish", "install", "clean up"]
-words = ["deploy", "bump", "rollout", "release", "version"]
-
-[[kind]]
-name = "fix"
-why = "the title says what goes wrong"
-starts = ["fix", "flaky", "hung", "stop", "bug"]
-words = ["fix", "fixes", "fails", "failed", "flaky", "bug", "cannot", "never", "not", "refused", "refuses", "false", "stale", "wrongly", "without", "silently", "still", "lose", "loses", "lost", "dead", "gone", "twice", "broke", "broken", "invisible", "stray", "leftovers", "follow-ups"]
-
-[[kind]]
-name = "data"
-why = "a protocol or stored data changes: a reader may meet what an older binary wrote"
-starts = ["wire", "schema", "migrate", "refactor"]
-words = ["schema", "protocol", "migration", "migrate", "wire", "event", "field", "backfill", "database", "decode", "writer"]
-
-[[kind]]
-name = "text-look"
-why = "what a person reads or sees, and no behaviour"
-starts = ["docs", "guide", "readme", "ui", "more detailed", "rename"]
-words = ["docs", "doc", "comments", "copy", "wording", "button", "colour", "color", "style", "css", "icon", "design", "guide", "readme", "layout", "page"]
-
-# What a task is worth being careful about: a word of its title.
-[[careful]]
-why = "a protocol or stored data"
-words = ["schema", "protocol", "migration", "migrate", "wire", "event", "state", "field", "database", "backfill"]
-
-[[careful]]
-why = "deletion or killing: what it takes cannot be had back"
-words = ["delete", "remove", "sweep", "kill", "retire", "clean", "drop", "prune"]
-
-[[careful]]
-why = "a workflow that guards the others: CI, merge, release"
-words = ["ci", "workflow", "merge", "gate", "release", "deploy"]
-
-[[careful]]
-why = "a secret or a person's data"
-words = ["security", "token", "secret", "auth", "password", "credential", "confidential", "permission"]
-
-# `area:` at the head of a title names a place; this many earlier fixes there make it one
-# where fixes came back.
-[came_back]
-fixes = 3

@@ -1,6 +1,7 @@
 //! The command line: the clap definitions of every command and subcommand, and the parsers of
 //! their argument values.
 
+pub(crate) mod assess;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod gate;
@@ -814,19 +815,25 @@ pub(crate) enum Cmd {
         #[arg(long = "for", value_name = "WHAT")]
         work: Option<String>,
     },
-    /// What tasks are, judged by rules from the record: kind, time, care (#2198).
+    /// How long a task may take, by rules from the record (#2198): the usual time and the slow
+    /// quarter of its repository, and of the tasks alike it.
     Assess {
-        /// How good the advice is over the newest third of the finished tasks: each judged only by
-        /// what had ended before it began.
-        #[arg(long, required = true)]
+        /// An issue: `owner/name#12`, or `12` with `--repo`.
+        #[arg(required_unless_present_any = ["title", "score"])]
+        issue: Option<String>,
+        /// What is to be done, in words, instead of an issue.
+        #[arg(long, requires = "repo", conflicts_with = "issue")]
+        title: Option<String>,
+        /// The repository, `owner/name`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// How good the advice is over the newest third of the finished tasks, each judged only
+        /// by what had ended before it began.
+        #[arg(long, conflicts_with_all = ["issue", "title", "repo"])]
         score: bool,
-        /// The event log, read only, as `stats --wakes` takes it.
+        /// Read this event log instead of asking the hub.
         #[arg(long)]
-        db: PathBuf,
-        /// Kinds a person gave, one `<task id> <kind>` a line.
-        #[arg(long)]
-        truth: Option<PathBuf>,
-        /// With each judged task and its title.
+        db: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },

@@ -885,21 +885,22 @@ async fn main() -> Result<()> {
             return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
         }
         Cmd::Assess {
-            db, truth, json, ..
+            issue,
+            title,
+            repo,
+            score,
+            db,
+            json,
         } => {
-            let records = assess::records(&store::Store::open_readonly(db)?.all()?);
-            let truth = truth.as_deref().map(assess::read_truth).transpose()?;
-            let s = assess::score(
-                &assess::Rules::shipped(),
-                &records,
-                records.len() / 3,
-                &truth.unwrap_or_default(),
-            );
-            if *json {
-                println!("{}", serde_json::to_string_pretty(&s)?);
-            } else {
-                print!("{}", assess::render(&s));
-            }
+            let asked = cli::assess::Asked {
+                issue: issue.as_deref(),
+                title: title.as_deref(),
+                repo: repo.as_deref(),
+                score: *score,
+                db: db.as_deref(),
+                json: *json,
+            };
+            return cli::assess::run(&ctx, asked).await;
         }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;

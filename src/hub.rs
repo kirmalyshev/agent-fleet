@@ -77,6 +77,8 @@ pub struct Hub {
     stats_gate: StatsGate,
     /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
     flow_gate: StatsGate,
+    /// The records `/assess` serves, read once at a time and kept for `ASSESS_FRESH`.
+    assess_gate: AssessGate,
     /// The freed-space tally and the log position it has read to (#1715): each `/disk` answer
     /// adds only what the log got since.
     freed: Arc<tokio::sync::Mutex<(crate::freed::Tally, i64)>>,
@@ -99,6 +101,8 @@ type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
 /// answer is never older than one poll.
 /// How long a `/flow` answer is served again (the log fold behind it is not cheap).
 const FLOW_FRESH: Duration = Duration::from_secs(60);
+const ASSESS_FRESH: Duration = Duration::from_secs(300);
+type AssessGate = Arc<tokio::sync::Mutex<Option<(Instant, Arc<Vec<crate::assess::Record>>)>>>;
 const STATS_FRESH: Duration = Duration::from_secs(25);
 
 /// The longest question `agent-fleet ask` raises (#1415): facts go in `--context`, choices in
@@ -356,6 +360,7 @@ impl Hub {
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            assess_gate: AssessGate::default(),
             freed: Default::default(),
             did: Default::default(),
             stats_folds: 0,
@@ -2226,6 +2231,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/state", get(get_state))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
+        .route("/assess", get(get_assess))
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
         .route("/kept", get(get_kept))
@@ -3257,6 +3263,52 @@ async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
     match r {
         Ok(Ok(v)) => Json((*v).clone()).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OfRepo {
+    repo: Option<String>,
+}
+
+/// The finished tasks of the whole log, as `assess` reads them; with `repo`, only that
+/// repository's, so that no other's titles leave with them.
+async fn get_assess(AxState(hub): AxState<Shared>, Query(q): Query<OfRepo>) -> Response {
+    let gate = hub.lock().unwrap().assess_gate.clone();
+    let last = gate.lock_owned().await;
+    let kept = last
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < ASSESS_FRESH)
+        .map(|(_, records)| records.clone());
+    let records = match kept {
+        Some(records) => Ok(records),
+        None => tokio::task::spawn_blocking(move || {
+            let mut last = last;
+            let db = hub.lock().unwrap().db.clone();
+            let read = |s: &Store| s.of_types(&crate::assess::TYPES, 0, "", usize::MAX);
+            let events = match db {
+                Some(db) => read(&Store::open_readonly(&db)?)?,
+                None => read(&hub.lock().unwrap().store)?,
+            };
+            let events: Vec<_> = events.into_iter().map(|(_, e)| e).collect();
+            let records = Arc::new(crate::assess::records(&events));
+            *last = Some((Instant::now(), records.clone()));
+            Ok::<_, anyhow::Error>(records)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r),
+    };
+    match records {
+        Ok(records) => {
+            let repo = q.repo.map(|r| r.to_lowercase());
+            let of: Vec<_> = records
+                .iter()
+                .filter(|r| repo.as_ref().is_none_or(|x| &r.scope == x))
+                .collect();
+            Json(of).into_response()
+        }
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
