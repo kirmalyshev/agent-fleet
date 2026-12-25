@@ -68,7 +68,6 @@ fn scratch_root_from(env: Option<std::ffi::OsString>) -> PathBuf {
 /// mentions. `Err` when a session or its transcript could not be read or found: nothing is
 /// proven ended.
 pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String>, String> {
-    const KEY: &str = "\"scratchpadDirectory\":\"";
     if configs.is_empty() {
         return Err("no Claude config dir to ask".into());
     }
@@ -111,7 +110,7 @@ pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String
             }
             let mut found = false;
             for t in projects.iter().map(|p| p.join(format!("{sid}.jsonl"))) {
-                let text = match std::fs::read(&t) {
+                let text = match std::fs::File::open(&t) {
                     // `NotADirectory`: a file beside the project dirs, such as macOS's
                     // `.DS_Store` (#1402).
                     Err(e)
@@ -125,21 +124,8 @@ pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String
                     r => r.map_err(|e| format!("{}: {e}", t.display()))?,
                 };
                 found = true;
-                let text = String::from_utf8_lossy(&text);
-                let mut recorded = false;
-                for rest in text.split(KEY).skip(1) {
-                    recorded = true;
-                    let path = Path::new(rest.split('"').next().unwrap_or_default());
-                    let id = path.parent().and_then(|p| p.file_name());
-                    owned.extend(
-                        ids.iter()
-                            .filter(|i| id.is_some_and(|d| d == i.as_str()))
-                            .cloned(),
-                    );
-                }
-                if !recorded {
-                    owned.extend(ids.iter().filter(|i| text.contains(i.as_str())).cloned());
-                }
+                named_in(std::io::BufReader::new(text), ids, &mut owned)
+                    .map_err(|e| format!("{}: {e}", t.display()))?;
             }
             if !found {
                 return Err(unread(format!("live session {sid} has no transcript")));
@@ -147,6 +133,81 @@ pub fn live_owners(configs: &[PathBuf], ids: &[String]) -> Result<HashSet<String
         }
     }
     Ok(owned)
+}
+
+/// Adds the `ids` a transcript claims: those of the scratchpads it records, or, when it records
+/// none, those it mentions. Read a line at a time: a transcript can be hundreds of MB (#2030).
+fn named_in(
+    mut transcript: impl std::io::BufRead,
+    ids: &[String],
+    owned: &mut HashSet<String>,
+) -> std::io::Result<()> {
+    const KEY: &str = "\"scratchpadDirectory\":\"";
+    let mut recorded = false;
+    let mut mentioned = HashSet::new();
+    let mut line = Vec::new();
+    while transcript.read_until(b'\n', &mut line)? > 0 {
+        let text = String::from_utf8_lossy(&line);
+        for rest in text.split(KEY).skip(1) {
+            recorded = true;
+            let path = Path::new(rest.split('"').next().unwrap_or_default());
+            let id = path.parent().and_then(|p| p.file_name());
+            owned.extend(
+                ids.iter()
+                    .filter(|i| id.is_some_and(|d| d == i.as_str()))
+                    .cloned(),
+            );
+        }
+        if !recorded {
+            for i in ids {
+                if !mentioned.contains(i) && text.contains(i.as_str()) {
+                    mentioned.insert(i);
+                }
+            }
+        }
+        line.clear();
+    }
+    if !recorded {
+        owned.extend(mentioned.into_iter().cloned());
+    }
+    Ok(())
+}
+
+/// The scratchpads the session running as process `pid` records (#2033): its
+/// `sessions/<pid>.json` under one of `configs` names it, and its transcript records each
+/// `scratchpadDirectory`. Empty when any of that cannot be read: nothing is proven.
+pub fn scratchpads_of(configs: &[PathBuf], pid: u32) -> Vec<PathBuf> {
+    const KEY: &str = "\"scratchpadDirectory\":\"";
+    let mut out = std::collections::BTreeSet::new();
+    for config in configs {
+        let session = std::fs::read(config.join(format!("sessions/{pid}.json")));
+        let Some(sid) = session
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| Some(v.get("sessionId")?.as_str()?.to_string()))
+        else {
+            continue;
+        };
+        let Ok(projects) = std::fs::read_dir(config.join("projects")) else {
+            continue;
+        };
+        for project in projects.flatten() {
+            let Ok(file) = std::fs::File::open(project.path().join(format!("{sid}.jsonl"))) else {
+                continue;
+            };
+            let mut lines = std::io::BufReader::new(file);
+            let mut line = Vec::new();
+            // A line at a time: a transcript can be hundreds of MB (#2030).
+            while std::io::BufRead::read_until(&mut lines, b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                for rest in text.split(KEY).skip(1) {
+                    out.extend(rest.split('"').next().map(PathBuf::from));
+                }
+                line.clear();
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// The encodings a directory entry named `name` could have produced: the per-char one claude
@@ -445,6 +506,29 @@ pub fn sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2033: a session's scratchpads are read from its own record, and no other's.
+    #[test]
+    fn a_sessions_scratchpads_are_those_its_transcript_records() {
+        let d = tempfile::tempdir().unwrap();
+        let c = d.path();
+        std::fs::create_dir_all(c.join("sessions")).unwrap();
+        std::fs::create_dir_all(c.join("projects/p")).unwrap();
+        std::fs::write(c.join("sessions/7.json"), r#"{"pid":7,"sessionId":"a"}"#).unwrap();
+        let record = r#"{"scratchpadDirectory":"/t/a/scratchpad"}"#;
+        let quoted = r#"{"out":"{\"scratchpadDirectory\":\"/t/b/scratchpad\"}"}"#;
+        std::fs::write(
+            c.join("projects/p/a.jsonl"),
+            format!("{record}\n{quoted}\n"),
+        )
+        .unwrap();
+        let configs = [c.to_path_buf()];
+        assert_eq!(
+            scratchpads_of(&configs, 7),
+            [PathBuf::from("/t/a/scratchpad")]
+        );
+        assert!(scratchpads_of(&configs, 8).is_empty(), "no such session");
+    }
 
     #[test]
     fn the_scratch_root_can_be_moved() {
@@ -805,5 +889,24 @@ profile = "sonnet"
         let configs = [d.path().to_path_buf()];
         let owned = live_owners(&configs, &ids).unwrap();
         assert_eq!(owned, HashSet::from(["777".to_string()]));
+    }
+
+    #[test]
+    fn a_recorded_scratchpad_on_a_later_line_outweighs_an_earlier_mention() {
+        let ids = ["mine".to_string(), "other".to_string()];
+        let claimed = |text: &str| {
+            let mut owned = HashSet::new();
+            named_in(text.as_bytes(), &ids, &mut owned).unwrap();
+            owned
+        };
+        let record = r#"{"scratchpadDirectory":"/t/mine/scratchpad"}"#;
+        assert_eq!(
+            claimed(&format!("saw other\n{record}\n")),
+            HashSet::from(["mine".to_string()])
+        );
+        assert_eq!(
+            claimed("a\nsaw other\n"),
+            HashSet::from(["other".to_string()])
+        );
     }
 }

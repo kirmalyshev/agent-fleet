@@ -308,7 +308,8 @@ pub(crate) enum Cmd {
     /// only your own processes, orphans `doctor` proved, and processes the watch reported hung
     /// that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a
     /// hub/host whose instance and data dir no registered instance owns, the dir under a temp
-    /// root or your tree) counts as your own like anything else. Your own includes what your
+    /// root or your tree) counts as your own like anything else; so does a hub whose --db and
+    /// --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your
     /// pane started after you did, wherever it runs (its environment carries your pane), and an
     /// `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills
     /// nothing and is logged.
@@ -596,7 +597,8 @@ pub(crate) enum Cmd {
         /// With --worktree: carry out a give-up of a tree with no owner, on the host's record
         /// that you were asked about it, that you are the root coordinator, or that the operator
         /// gave it up. It must be clean and pushed. An idle shell's pane in it is closed; an idle
-        /// shell outside every pane is left running.
+        /// shell outside every pane is left running. Who runs it is the agent of this pane: --as
+        /// is not read, so over ssh only what the operator gave up goes.
         #[arg(long, requires = "worktree", conflicts_with = "decide")]
         give_up: bool,
         /// What to do with real uncommitted changes: delete, keep, or stash.

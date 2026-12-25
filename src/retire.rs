@@ -1860,7 +1860,8 @@ async fn bare_holders(
 }
 
 /// Before a give-up by path (#1830): closes the herdr panes whose idle shells run in `wt`, on
-/// the sweep's proof (`sweep::idle_shell`, and nothing typed for `AWAY_KEPT`). Such a shell
+/// the sweep's proof (`sweep::idle_shell`, and nothing typed for `AWAY_KEPT`, or nothing ever
+/// since the shell started). Such a shell
 /// outside every pane, a tab of another terminal app, is not the fleet's to stop: it stays, and
 /// is returned. Anything else in the tree closes nothing.
 pub async fn close_idle_shells(
@@ -1901,7 +1902,11 @@ pub async fn close_idle_shells(
                 "{wt} has a process in it that is no idle shell (pid {pid})"
             ));
         }
-        if !crate::sweep::untyped_since(crate::platform::terminal_input(pid), untouched) {
+        let typed = crate::platform::terminal_input(pid);
+        let started = procs.0.get(&pid).and_then(|p| p.started);
+        if !crate::sweep::untyped_since(typed, untouched)
+            && !started.is_some_and(|at| crate::sweep::untyped_since(typed, at))
+        {
             return Err(format!(
                 "{wt} has a shell in it that something was typed into within a day (pid {pid})"
             ));
@@ -9287,11 +9292,15 @@ profile = "p"
     #[tokio::test]
     async fn a_give_up_closes_only_an_untouched_idle_shells_pane() {
         use std::os::unix::process::CommandExt;
-        let day = Duration::from_secs(24 * 3600);
-        for (idle_for, beside, closes) in [
-            (day * 2, false, true),
-            (Duration::ZERO, false, false),
-            (day * 2, true, false),
+        let now = std::time::SystemTime::now;
+        let (day, minute) = (Duration::from_secs(24 * 3600), Duration::from_secs(60));
+        // When the terminal was last read: long ago; as the shell started, so never typed into;
+        // a minute after it started; long ago, with another process beside the shell.
+        for (read, beside, closes) in [
+            (now() - day * 2, false, true),
+            (now(), false, true),
+            (now() + minute, false, false),
+            (now() - day * 2, true, false),
         ] {
             let f = fx();
             let pty = crate::platform::pty::Pty::open();
@@ -9305,7 +9314,7 @@ profile = "p"
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
-            pty.read_at(std::time::SystemTime::now() - idle_for);
+            pty.read_at(read);
             let other = beside.then(|| standing_in(&f.wt));
             let bare = Shell::new(std::sync::Mutex::new(Some(shell)));
             let (sock, calls) =
@@ -9355,7 +9364,7 @@ profile = "p"
             let (sock, calls) =
                 herdr_two_panes(f.co.parent().unwrap(), u32::MAX - 1, bare.clone(), "");
 
-            pty.read_at(std::time::SystemTime::now());
+            pty.read_at(std::time::SystemTime::now() + Duration::from_secs(60));
             let got = close_idle_shells(Some(&sock), f.wt()).await;
             assert!(got.unwrap_err().contains("typed into within a day"));
 

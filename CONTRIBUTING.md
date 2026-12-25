@@ -315,7 +315,7 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 
 ## Releases
 
-A version tag makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
+A version tag, `0.1.2` with no `v`, makes a release: CI builds the tagged commit and puts its programs, `SHA256SUMS`
 and the attestation on the GitHub release of that tag. Only a maintainer pushes a tag.
 
 1. Raise `version` in `Cargo.toml` and `desktop/Cargo.toml` (and both `Cargo.lock`) in a PR. A
@@ -324,7 +324,7 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a release
    does not carry half of one unnoticed. Machines on a release update by hand: a writer may only
    ship in a release after the one with its reader.
-3. Tag a commit of `main` `v<version>` and push the tag. CI refuses a tag that differs from
+3. Tag a commit of `main` `<version>` and push the tag. CI refuses a tag that differs from
    `Cargo.toml` or is not on `main`.
 4. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md). `desktop/Cargo.toml` has the same version.
@@ -332,14 +332,14 @@ and the attestation on the GitHub release of that tag. Only a maintainer pushes 
    (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and installs it by its full name on
    Linux and Apple Silicon (jobs `homebrew` and `homebrew-proof`). It needs a deploy key with
    write access to the tap, the secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment
-   `homebrew-tap`, which admits only `v*` tags.
+   `homebrew-tap`, which must admit the tag pattern `[0-9]*.[0-9]*.[0-9]*`.
 
    A job of the tag's run that failed for no fault of the commit (a flaky test stops the release
    too) is run again with `gh run rerun <run> --failed`: the tag stays. Without the key, or when
    the `homebrew` job cannot do it, do its work by hand from a checkout of the tag, then push:
 
    ```sh
-   gh release download v<version> -p SHA256SUMS
+   gh release download <version> -p SHA256SUMS
    git clone https://github.com/kirmalyshev/homebrew-tap ../homebrew-tap
    scripts/homebrew-tap-update.sh <version> SHA256SUMS ../homebrew-tap
    git -C ../homebrew-tap push
@@ -355,7 +355,7 @@ programs and their sums as a third argument, and install the result from a local
 checks formatting and runs clippy with warnings as errors in one job (`clippy`) and tests in another
 (`test`), both required of a PR; on macOS it runs
 the tests (and, for a version tag, clippy) on the Intel macOS runner image, without debug info, with the whole job bounded at
-34 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
+44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
 beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
@@ -367,7 +367,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
-by hand and on a `v*` tag, on Apple Silicon. A failure there opens or updates one issue; a day
+by hand and on a release tag, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
 A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
 finds what a Mac would not compile or lint, not what it would do differently.
@@ -396,5 +396,5 @@ CI must be green before a PR merges.
 On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
 by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
 two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
-A commit whose run was dropped or not green has no build, nor has one whose workflow files differ
-from `main`'s by the time it publishes (the job's token may not tag it); a later one holds its changes.
+A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
+because its workflow files differ from `main`'s; a later one holds its changes.
