@@ -380,6 +380,27 @@ pub(crate) mod tests {
                 typed.clone() + &user(json!("hi"), json!({})) + &answer,
                 None,
             ),
+            (
+                "a long one, wrapped as a paste",
+                user(
+                    json!(format!(
+                        "\n\n<pasted_content id=\"9f\">\n{}\n</pasted_content id=\"9f\">",
+                        bell("01A")
+                    )),
+                    json!({}),
+                ) + &answer,
+                Some("01A"),
+            ),
+            (
+                "a scheduled prompt since",
+                typed.clone()
+                    + &user(
+                        json!("check"),
+                        json!({ "isMeta": true, "promptSource": "system" }),
+                    )
+                    + &answer,
+                None,
+            ),
             ("compacted", typed.clone() + &summary + &answer, None),
             ("interrupted", typed.clone() + &interrupt + &answer, None),
             (
