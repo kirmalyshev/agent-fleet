@@ -77,6 +77,13 @@ pub fn repo_of(s: &State, agent: &str, checkouts: &Checkouts) -> Option<String> 
         .map(|(repo, _)| repo.clone())
 }
 
+/// The root coordinator, which serves every repository and so may stand in none (#1828).
+fn serves_all(s: &State, agent: &str) -> bool {
+    s.roles
+        .get(agent)
+        .is_some_and(|r| r.level == Level::RootCoordinator)
+}
+
 /// The agent on `host` whose tree contains `cwd`.
 pub(crate) fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a String> {
     s.agents
@@ -159,7 +166,7 @@ pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkou
             out.skipped += 1;
             continue;
         }
-        if wants_repo && repo_of(s, &a, checkouts).is_none() {
+        if wants_repo && repo_of(s, &a, checkouts).is_none() && !serves_all(s, &a) {
             continue;
         }
         out.to.push(a);
@@ -340,7 +347,7 @@ pub fn lock_notice(
             None => to.extend(holders(s, n, Some(host))),
         }
     }
-    to.retain(|a| s.in_tree(a) && repo_of(s, a, checkouts).is_some());
+    to.retain(|a| s.in_tree(a) && (repo_of(s, a, checkouts).is_some() || serves_all(s, a)));
     let at = |h: &Hold| h.cwd.as_deref().and_then(|c| agent_at(s, host, c));
     let me = at(hold);
     let old = s
@@ -545,6 +552,30 @@ mod tests {
         s.agents.remove("agent:h2/s/c");
         let out = resolve(&s, &Audience::Leads, "", &c);
         assert_eq!(ids(out.to), ["b", "boss"]);
+    }
+
+    #[test]
+    fn the_root_coordinator_outside_every_checkout_still_hears_a_host_broadcast() {
+        const ROOT: &str = "agent:h/s/coordinator";
+        let mut s = State::default();
+        s.agents.insert(
+            ROOT.into(),
+            serde_json::from_value(
+                serde_json::json!({"host": "h", "state": "idle", "since": Utc::now()}),
+            )
+            .unwrap(),
+        );
+        let none = Checkouts::new();
+        let to = |s: &State| resolve(s, &Audience::Host("h".into()), "", &none).to;
+        assert!(to(&s).is_empty(), "no repository and no role");
+        s.roles.insert(
+            ROOT.into(),
+            serde_json::from_value(serde_json::json!(
+                {"level": "root-coordinator", "by": "x", "since": Utc::now()}
+            ))
+            .unwrap(),
+        );
+        assert_eq!(to(&s), [ROOT]);
     }
 
     #[test]

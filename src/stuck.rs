@@ -19,6 +19,7 @@ use crate::handoff::{hand_off, host_handoff_request};
 use crate::host::Host;
 use crate::mux::herdr_call;
 use crate::program::Program;
+use crate::program::account::floors;
 use crate::program::screen::{
     Lines, SWITCH_PICKER_CAUSE, Screen, blocking_screen, chrome_lines, dialog_open, limit_reset,
     queued_text, reset_at, retry_in, screen_reader,
@@ -57,11 +58,11 @@ fn spent_reset(
         .filter(|w| w.used_pct >= 100.0)
         .filter_map(|w| w.resets_at)
         .filter(|r| *r > now);
-    if program == Some("agy") {
+    if let Some(floors) = program.and_then(floors) {
         return q
             .windows
             .iter()
-            .filter(|w| matches!(w.name.as_str(), "gemini 5h" | "gemini week"))
+            .filter(|w| floors.windows.iter().any(|f| f.window == w.name))
             .filter(|w| w.used_pct >= 100.0)
             .filter_map(|w| w.resets_at)
             .filter(|r| *r > now)

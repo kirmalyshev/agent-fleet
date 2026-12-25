@@ -1,6 +1,6 @@
 # agent-fleet
 
-Run a team of AI agents. Get the most from your machines. Save your attention and tokens.
+Run a team of AI agents. Get the most from your machines. Save your attention.
 
 ## The problem
 
@@ -26,6 +26,11 @@ An area of work that never ends, such as watching error reports, gets a
 [standing lead](docs/GUIDE.md#standing-leads) that is restarted if it disappears.
 
 ## What you see
+
+<img width="900" alt="The web board and a terminal in a short demo: a coordinator, a lead and two agents start, a question about a pricing page arrives in the Inbox and is answered, the task is merged and shown as done, and its worktree is removed" src="docs/images/demo.gif">
+
+A demo with an invented shop: scripts stand in for the agent program and for GitHub; the board,
+the fleet and git are real.
 
 `agent-fleet ui` opens the web board in the browser on your computer. Questions for you arrive in
 its Inbox.

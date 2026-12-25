@@ -1,5 +1,6 @@
 //! Claude Code.
 
+use super::account::{Account, Endpoint, Gate, Quota, Sessions};
 use super::screen::{
     Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open, draft,
 };
@@ -7,6 +8,7 @@ use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
 use super::{Compaction, Offer, Program};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
+use std::collections::BTreeMap;
 
 pub(super) const CLAUDE: Program = Program {
     kind: "claude",
@@ -34,6 +36,14 @@ pub(super) const CLAUDE: Program = Program {
         resume_word: "--resume",
         coordinator: Coordinator::PromptFile,
         t3code: Some("claudeAgent"),
+    },
+    account: Account {
+        quota: Quota::StatusLine,
+        gate: Gate::Spent,
+        shared_rate_limit: false,
+        account_per_home: true,
+        endpoint: Some(endpoint),
+        sessions: Sessions::Claude,
     },
 };
 
@@ -167,6 +177,13 @@ fn resume(session: &str, args: &[String]) -> Vec<String> {
         _ => Old::Keep,
     }));
     out
+}
+
+fn endpoint(_: &[String], env: &BTreeMap<String, String>) -> Option<Endpoint> {
+    Some(Endpoint {
+        url: env.get("ANTHROPIC_BASE_URL")?.clone(),
+        key_var: "ANTHROPIC_AUTH_TOKEN".into(),
+    })
 }
 
 #[cfg(test)]

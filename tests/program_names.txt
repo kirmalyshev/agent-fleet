@@ -1,23 +1,20 @@
 # How often each module names an agent program as a string. A count only goes down (#1823).
 cli/coordinator 1
-devin 2
+devin 1
 doctor 3
-fleet_config 1
 fleet_config/project 1
 host 3
 host/delivery 1
 host/presence 1
-host/quota 9
+host/quota 1
 kill/hook 3
 lean 2
 mux/t3code 1
-quota 7
+quota 1
 setup 3
 signal 1
 signal/card 1
 spawn 2
 standin 2
-state/episodes 5
-stuck 9
+stuck 8
 tokens 2
-transcripts 3

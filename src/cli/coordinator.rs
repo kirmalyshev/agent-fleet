@@ -3,6 +3,7 @@
 //! `coordinator tick` (wake the coordinator only on change).
 
 use crate::*;
+use std::path::PathBuf;
 
 /// The end of `init`: what an agent that installs for somebody tells them (#1419). Printed to
 /// everyone; who runs `init` is not detected.
@@ -21,7 +22,7 @@ fn for_the_person() -> String {
 }
 
 /// `init` and `repo`: the instance's config dir only; no hub.
-pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
+pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
     let (cmd, instance) = (&cli.cmd, cli.instance.as_str());
     let dir = crate::fleet_config::machine_dir(instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
@@ -88,6 +89,9 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
                 print!("{prompt}");
                 return Ok(());
             };
+            // Resolved before the start, and absolute: the program starts in another folder.
+            let folder = rotate::coordinator_folder(&dir)?;
+            let dir = std::path::absolute(&dir)?;
             let argv = setup::coordinator_argv(
                 program,
                 &dir,
@@ -107,9 +111,18 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
             }
             let Some(pane) = pane else {
                 use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
+                let mut start = std::process::Command::new(&argv[0]);
+                if let Some(folder) = &folder {
+                    start.current_dir(folder);
+                }
+                let err = start.args(&argv[1..]).exec();
                 return Err(anyhow::Error::new(err).context(format!("start {}", argv[0])));
             };
+            if let Some(folder) = &folder {
+                let sock = mux::Mux::herdr(herdr_socket()?);
+                rotate::folder_reachable(&sock, pane, folder).await?;
+                rotate::enter_folder(&sock, pane, folder, rotate::CD_WAIT).await?;
+            }
             let st = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .status()
@@ -135,6 +148,26 @@ pub(crate) fn machine_config(cli: &Cli) -> Result<()> {
         _ => unreachable!(),
     }
     Ok(())
+}
+
+/// The `[coordinator] cwd` folder of a rotation and the prompt file its new session reads.
+type Moved = (PathBuf, PathBuf);
+
+/// The socket the `herdr` CLI talks to from here.
+fn herdr_socket() -> Result<std::path::PathBuf> {
+    if let Some(s) = std::env::var_os("HERDR_SOCKET_PATH") {
+        return Ok(s.into());
+    }
+    let out = std::process::Command::new("herdr")
+        .args(["status", "server", "--json"])
+        .output()
+        .context("herdr status server")?;
+    let got: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("herdr status server --json")?;
+    got["socket"]
+        .as_str()
+        .map(Into::into)
+        .context("herdr status server names no socket")
 }
 
 /// What the detached finish child proved before its rotation attempt may start.
@@ -827,7 +860,9 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
             return Err(anyhow::Error::msg(reason));
         }
-        let prep = || -> Result<(String, Vec<String>)> {
+        let prep = || -> Result<(String, Vec<String>, Option<Moved>)> {
+            let folder = rotate::coordinator_folder(&dir)?;
+            let dir = std::path::absolute(&dir)?;
             let name = rotate::name_of(&me.id, pane)?.to_string();
             let prompt = rotate::rotated_prompt(
                 &setup::with_rules(&dir, setup::coordinator_prompt(&dir)?)?,
@@ -843,9 +878,9 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 crate::fleet_config::coordinator_model(&dir)?.as_deref(),
                 &setup::lean_args(&dir)?,
             );
-            Ok((name, argv))
+            Ok((name, argv, folder.map(|f| (f, file))))
         };
-        let (name, argv) = match prep() {
+        let (name, argv, folder) = match prep() {
             Ok(prepared) => prepared,
             Err(e) => {
                 let reason = format!("{e:#}");
@@ -908,6 +943,9 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 rotate::FinishWatch {
                     late: Some(&late_tx),
                     steps: Some(&step_tx),
+                    folder: folder
+                        .as_ref()
+                        .map(|(path, prompt)| rotate::Folder { path, prompt }),
                 },
             )
             .await;
@@ -916,7 +954,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             if let Err(e) = step_writer.await {
                 eprintln!("agent-fleet: rotate: rotation step writer: {e:#}");
             }
-            done.map(|()| name)
+            done.map(|elsewhere| (name, elsewhere))
         };
         let stalls = async {
             while let Some(why) = late_rx.recv().await {
@@ -929,7 +967,24 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         };
         let (done, ()) = tokio::join!(swap, stalls);
         let e = match done {
-            Ok(name) => {
+            Ok((name, elsewhere)) => {
+                if let Some(said) = elsewhere {
+                    eprintln!("agent-fleet: rotate: {said}");
+                    let body = Known::MsgSent(MsgSent {
+                        to: COORDINATOR.into(),
+                        kind: "BLOCKED".into(),
+                        reference: "coordinator-rotate".into(),
+                        text: said,
+                        closes: Vec::new(),
+                        group: None,
+                    });
+                    if let Err(w) = ctx
+                        .write(Envelope::new(me.clone(), &ctx.cli.project, body))
+                        .await
+                    {
+                        eprintln!("agent-fleet: rotate: tell the folder: {w:#}");
+                    }
+                }
                 // The file must know the swap succeeded before this process exits:
                 // the host fails a Rotating whose finish child is gone. A refusal is
                 // final; an I/O error is retried for a few seconds. Success is never
@@ -1055,6 +1110,9 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     rotate::read_handover(&dir, std::time::SystemTime::now())?;
     // A bad fleet.toml refuses here, before the old session is told to end its turn.
     crate::fleet_config::coordinator_model(&dir)?;
+    if let Some(folder) = rotate::coordinator_folder(&dir)? {
+        rotate::folder_reachable(&sock, &pane, &folder).await?;
+    }
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
