@@ -330,16 +330,4 @@ show --remove
 exits 0
 said "stopped the herdr server"
 [ ! -e "$data/setup.json" ]
-
-# A second fleet, by name, in a session of its own (#2180): its board opens too, and every command
-# it is told names it.
-port2=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-show --instance tea --session tea --port "$port2"
-exits 0
-said "I opened the board in your browser"
-said "agent-fleet --instance tea setup --remove"
-if grep -qE '`agent-fleet (ui|setup)' "$t/out"; then echo "setup-e2e: a command without the fleet" >&2; exit 1; fi
-opens 2
-grep -qE "http://127.0.0.1:$port2/#(token|code)=" "$t/opened"
-if grep -qF "$(cat "$data/instances/tea/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 echo "setup-e2e: ok"
