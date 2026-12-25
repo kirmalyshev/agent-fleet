@@ -8,8 +8,8 @@ import type {Key} from './keys.ts';
 
 /** One press: `mod+k` is two caps. The library's, which names each key to a screen reader. */
 export function Caps({keys}: {keys: string}) {
-  // The library spells `backquote` out. A cap takes its colour from the words around it.
-  return <Kbd keys={keys.replace('backquote', '`')} style={{color: 'inherit'}} />;
+  // The library spells `backquote` out.
+  return <Kbd keys={keys.replace('backquote', '`')} />;
 }
 
 /** `G` then `I`, or `1` to `9`. */
